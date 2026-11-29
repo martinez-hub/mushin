@@ -57,6 +57,7 @@ local pass therefore does not cover them, and you should not claim it does.
 | `src/mushin/agent_guide.md`, `__main__.py` | The usage guide for agents that *use* mushin, printed by `python -m mushin guide` and shown at `docs/for-agents.md`. |
 | `src/mushin/workflows.py`, `_sweep_decorator.py` | `MultiRunMetricsWorkflow` and `@mushin.sweep`: the core. |
 | `src/mushin/_resume.py`, `_sweep_io.py`, `_provenance.py` | Resumable sweeps, per-cell sidecars and manifest, provenance capture. |
+| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`version_base`, the ConfigStore, reading YAML back), each behind a helper. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning and GPU packing. |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
@@ -95,6 +96,13 @@ local pass therefore does not cover them, and you should not claim it does.
   `study/_study.py` and `study/_load.py` do. Touching an `eval` name without
   the extra must raise an `ImportError` that names `mushin-py[eval]`; the
   `core-only` CI job installs no extras and checks that.
+- **Upstream internals go through `src/mushin/_hydra.py`.** A private module
+  or attribute of Hydra, OmegaConf, hydra-zen or submitit (`hydra._internal`,
+  `omegaconf._utils`, `Zen._resolve`) is reached through a helper there, or
+  listed with its reason in `tests/test_upstream_internals.py`, whose scan of
+  `src/` fails on anything else. The `latest-deps` workflow runs the suite
+  each day against the newest releases and against Hydra's pre-releases, with
+  Hydra's deprecations raised as errors.
 - **Dependency floors are justified and tested.** Most floors in
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not

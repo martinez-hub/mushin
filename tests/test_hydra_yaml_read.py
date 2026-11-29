@@ -17,7 +17,18 @@ from hypothesis import given, settings
 from omegaconf import OmegaConf
 
 from mushin import _hydra_yaml
+from mushin._hydra import omegaconf_yaml_loader_factory
 from mushin._hydra_yaml import read_hydra_job
+
+# The fast read models OmegaConf 2.2-2.3's loader. From 2.4.1, which moved and
+# rewrote it (it parses with libyaml itself), every file goes to
+# OmegaConf.load by design (`_hydra_yaml._plain_codecs`): the tests of the
+# fast read itself apply only where it runs. The tests that compare a read
+# with OmegaConf.load, or check what reaches OmegaConf, run everywhere.
+needs_fast_read = pytest.mark.skipif(
+    omegaconf_yaml_loader_factory() is None,
+    reason="OmegaConf 2.4.1 and later: the fast read steps aside by design",
+)
 
 # These tests are what guarantees the fast read matches OmegaConf.load, and the
 # repo's `fast` profile (10 examples) would barely exercise them.
@@ -111,6 +122,7 @@ def _read_in_subprocess(path) -> subprocess.CompletedProcess:
 # --- The fast path -----------------------------------------------------------
 
 
+@needs_fast_read
 def test_reads_a_real_sweep_without_omegaconf(tmp_path, monkeypatch):
     """Hydra's own hydra.yaml (interpolations, `???` fields, long help text)
     takes the fast path: a silent fallback would lose the speedup."""
@@ -134,6 +146,7 @@ def test_reads_a_real_sweep_without_omegaconf(tmp_path, monkeypatch):
     assert all(choices for _, choices in got)  # Hydra records its own groups
 
 
+@needs_fast_read
 def test_types_values_as_omegaconf_does(tmp_path, monkeypatch):
     """Option names that YAML 1.1 would read as a date, a float or a bool stay
     the strings OmegaConf reads, on the fast path."""
@@ -160,6 +173,7 @@ def test_types_values_as_omegaconf_does(tmp_path, monkeypatch):
     assert repr(read_hydra_job(p)) == repr(expected)
 
 
+@needs_fast_read
 def test_takes_files_the_two_emitters_write_differently(tmp_path, monkeypatch):
     """libyaml's emitter writes a character outside the BMP escaped, and a
     long key as `? key`, where Hydra's (OmegaConf's Python dumper) writes them
@@ -180,6 +194,7 @@ def test_takes_files_the_two_emitters_write_differently(tmp_path, monkeypatch):
     assert read_hydra_job(p) == expected == (4, {"db": "mysql"})
 
 
+@needs_fast_read
 def test_takes_a_str_path_and_pathlib_values(tmp_path, monkeypatch):
     tree = {"hydra": {"job": {"num": 3}, "runtime": {"cwd": Path("/tmp")}}}
     p = tmp_path / "hydra.yaml"
@@ -189,6 +204,7 @@ def test_takes_a_str_path_and_pathlib_values(tmp_path, monkeypatch):
     assert read_hydra_job(str(p)) == (3, None)
 
 
+@needs_fast_read
 def test_plain_codecs_parse_in_c_and_compose_in_python():
     """libyaml parses; PyYAML's Python composer builds the tree, so deep
     nesting raises RecursionError instead of crashing (see below)."""
@@ -212,6 +228,7 @@ def test_plain_codecs_parse_in_c_and_compose_in_python():
     assert omegaconf_dumper is get_omega_conf_dumper()
 
 
+@needs_fast_read
 def test_plain_codecs_follow_pyyaml_tables(monkeypatch):
     """OmegaConf builds its loader afresh from PyYAML's tables on each load;
     the cached codecs are rebuilt when a library changes those tables."""
@@ -246,6 +263,7 @@ def test_plain_codecs_follow_a_replaced_constructor(tmp_path, monkeypatch):
     assert read_hydra_job(p) == (103, None)
 
 
+@needs_fast_read
 def test_a_helper_of_another_shape_steps_aside(tmp_path, monkeypatch):
     """If OmegaConf's loader helper returns something other than a loader
     class, the fast read steps aside (the file then goes to OmegaConf.load,
@@ -259,6 +277,7 @@ def test_a_helper_of_another_shape_steps_aside(tmp_path, monkeypatch):
     assert _hydra_yaml._parse_plain(p) is None
 
 
+@needs_fast_read
 @pytest.mark.parametrize("helper", ["get_yaml_loader", "get_omega_conf_dumper"])
 def test_plain_codecs_step_aside_if_omegaconf_changes(monkeypatch, helper):
     """The codecs copy the tables of OmegaConf's loader and dumper and the
@@ -349,7 +368,8 @@ def test_survives_deep_nesting(tmp_path):
 
 def test_a_cyclic_alias_raises_as_before(tmp_path):
     """A YAML alias inside its own anchor builds a cyclic tree. OmegaConf.load
-    raises RecursionError on it; a tree walk without a seen-set never ends."""
+    raises on it (RecursionError, or from 2.4.1 a ConstructorError), and the
+    read raises the same; a tree walk without a seen-set never ends."""
     files = {
         "list": "hydra:\n  job:\n    num: 5\n  junk: &a [*a, *a]\n",
         "mapping": "hydra:\n  job:\n    num: 5\n  junk: &h\n    me: *h\n",
@@ -359,8 +379,11 @@ def test_a_cyclic_alias_raises_as_before(tmp_path):
         p.write_text(text, encoding="utf-8")
         r = _read_in_subprocess(p)
         assert r.returncode == 0, (name, r.returncode, r.stderr[-2000:])
-        assert r.stdout.strip() == "RecursionError", name
-        assert _outcome(_read_as_before, p) == ("raises", "RecursionError"), name
+        # The installed OmegaConf's own error: RecursionError up to 2.3,
+        # ConstructorError ("recursive aliases") from 2.4.1, which checks.
+        outcome, error = _outcome(_read_as_before, p)
+        assert outcome == "raises" and error in ("RecursionError", "ConstructorError")
+        assert r.stdout.strip() == error, name
 
 
 # --- Same as before, on every kind of file -----------------------------------
@@ -599,6 +622,7 @@ def test_matches_the_old_read_on_random_files():
     check()
 
 
+@needs_fast_read
 def test_emitted_yaml_parses_alike_in_libyaml_and_python():
     """What the canonical-text check rests on: YAML that either emitter the
     check uses writes (libyaml's, or OmegaConf's own in pure Python, with
@@ -767,6 +791,7 @@ def test_a_patched_safe_loader_sends_files_to_omegaconf(tmp_path, monkeypatch):
     assert _outcome(read_hydra_job, p) == _outcome(_read_as_before, p)
 
 
+@needs_fast_read
 def test_the_second_write_back_runs_only_where_the_emitters_differ(
     tmp_path, monkeypatch
 ):
@@ -800,6 +825,7 @@ def test_the_second_write_back_runs_only_where_the_emitters_differ(
     assert len(calls) == 2
 
 
+@needs_fast_read
 def test_a_path_resolver_on_safe_loader_sends_files_to_omegaconf(tmp_path, monkeypatch):
     """A path resolver registered on yaml.SafeLoader retypes a field for
     OmegaConf's loader (a SafeLoader subclass) and not for the plain loader,

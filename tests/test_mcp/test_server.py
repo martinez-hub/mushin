@@ -7,6 +7,7 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+from mushin._hydra import omegaconf_yaml_loader_factory
 from mushin.mcp.server import RootError, _resolve, _to_jsonable
 
 
@@ -595,6 +596,10 @@ def test_job_sort_key_ignores_out_of_root_hydra_yaml(tmp_path):
     assert _job_sort_key(run / ".hydra", root.resolve()) == (0, 7, "")
 
 
+@pytest.mark.skipif(
+    omegaconf_yaml_loader_factory() is None,
+    reason="OmegaConf 2.4.1 and later: the fast hydra.yaml read steps aside by design",
+)
 def test_job_sort_key_reads_hydra_yaml_without_omegaconf(tmp_path, monkeypatch):
     """The sort key takes the plain YAML read; the full OmegaConf load it
     replaced was most of describe_experiment's and get_metrics' time."""

@@ -11,7 +11,6 @@ from time import sleep
 from typing import Any, TypeVar
 
 from hydra.core.hydra_config import HydraConfig
-from hydra_zen import load_from_yaml
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Trainer
 from pytorch_lightning.strategies.ddp import DDPStrategy
@@ -21,6 +20,7 @@ from pytorch_lightning.strategies.launchers.subprocess_script import (
 )
 from torch import distributed
 
+from .._hydra import load_yaml as load_from_yaml
 from ..workflows import _hydra_quoted
 
 R = TypeVar("R")

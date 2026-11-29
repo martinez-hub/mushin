@@ -73,12 +73,16 @@ jobs:
           uv pip list
 
       # Over the synced environment, so everything else stays at its latest
-      # release. The launcher plugins move with hydra-core.
+      # release. The launcher plugins move with hydra-core. `explicit` admits a
+      # pre-release only where a specifier asks for one, so a dependency of
+      # these (PyYAML, submitit, antlr4) stays on its release and an issue
+      # this files is Hydra's or OmegaConf's.
       - name: Install Hydra's newest pre-releases
         if: matrix.prerelease
         run: |
-          uv pip install --prerelease=allow --upgrade \
-            hydra-core omegaconf hydra-submitit-launcher hydra-joblib-launcher
+          uv pip install --prerelease=explicit --upgrade \
+            "hydra-core>=0.0.0.dev0" "omegaconf>=0.0.0.dev0" \
+            "hydra-submitit-launcher>=0.0.0.dev0" "hydra-joblib-launcher>=0.0.0.dev0"
           uv pip list | grep -i -E '^(hydra|omegaconf)'
 
       # What actually changed versus the committed lock. Printed before the tests
@@ -94,6 +98,12 @@ jobs:
 
       - name: Run tests
         id: tests
+        # On the pre-release entry, Hydra's own deprecation warnings raise
+        # (its `deprecation_warning` reads this), so a new "change this before
+        # Hydra 1.5" in a path mushin uses fails here rather than reaching
+        # users as a warning.
+        env:
+          HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: ${{ matrix.prerelease && '1' || '' }}
         # --no-sync so this cannot quietly re-resolve back to the committed lock,
         # the same guard `min-versions` uses in the opposite direction.
         run: uv run --no-sync pytest tests/ -p no:cacheprovider

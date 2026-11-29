@@ -27,10 +27,21 @@ import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.core.override_parser.types import Quote, QuotedString
 from hydra.core.utils import JobReturn, JobStatus
-from hydra_zen import hydra_list, launch, load_from_yaml, make_config, multirun, zen
-from hydra_zen._launch import _NotSet
+from hydra_zen import hydra_list, launch, make_config, multirun, zen
 
 from ._console import echo
+from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
+from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
+from ._hydra import (
+    forget_config,
+    hydra_at_least_14,
+    not_set,
+    resolve_version_base,
+    store_config,
+    version_base_kwargs,
+    zen_resolves,
+)
+from ._hydra import load_yaml as load_from_yaml
 from ._validate import value_check
 
 LoadedValue: TypeAlias = str | int | float | bool | list[Any] | dict[str, Any]
@@ -46,9 +57,11 @@ T = TypeVar("T", list[Any], tuple[Any])
 T1 = TypeVar("T1")
 
 
-# "1.1"-compat is deprecated (Hydra 1.4 removes it); the workflow keeps its
-# per-job chdir behavior by setting `hydra.job.chdir=True` explicitly in run().
-_VERSION_BASE_DEFAULT = "1.3"
+# hydra-zen's marker for "do not pass this to Hydra", in run()'s annotations.
+# `_VERSION_BASE_DEFAULT` ("1.3" on Hydra 1.3, not passed on 1.4, which
+# deprecates the parameter) comes from `_hydra`. Either way the workflow keeps
+# its per-job chdir behavior by setting `hydra.job.chdir=True` in run().
+_NotSet = not_set()
 
 
 def _mtime(path: Path) -> float:
@@ -247,10 +260,6 @@ def _job_read(job: str) -> Any:
         return _UNPARSED
 
 
-#: The sweeper whose way of writing each job's value the check models.
-_BASIC_SWEEPER = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
-
-
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -276,18 +285,19 @@ def _composed_for_launch(
     clears Hydra's global state on its way out. A compose that fails here
     fails in ``launch`` too, from the same inputs, so it is not caught."""
     from hydra import initialize
-    from hydra.core.config_store import ConfigStore
     from hydra.core.global_hydra import GlobalHydra
     from hydra.types import RunMode
     from omegaconf import OmegaConf
 
     if to_dictconfig and dataclasses.is_dataclass(cfg):
         cfg = OmegaConf.create(OmegaConf.to_container(OmegaConf.structured(cfg)))
-    ConfigStore.instance().store(name=config_name, node=cfg)
+    # Replacing what a previous run() stored there, without Hydra 1.4's
+    # warning for a name stored twice (`launch` stores it again, after this).
+    store_config(config_name, cfg)
     with initialize(
         config_path=None,
         job_name=job_name,
-        **({} if version_base is _NotSet else {"version_base": version_base}),
+        **version_base_kwargs(version_base),
     ):
         hydra = GlobalHydra.instance()
         master = hydra.hydra.compose_config(
@@ -808,6 +818,15 @@ def _holds_interpolation(text: str) -> bool:
     """Whether an override's text holds an interpolation, which each job
     resolves for itself (#353)."""
     return "${" in text
+
+
+_RESOLVER = re.compile(r"\$\{[^{}]*:")
+
+
+def _holds_resolver(text: str) -> bool:
+    """Whether ``text`` holds a resolver interpolation (``${name:...}``, such
+    as ``${oc.env:X}``), as distinct from a plain one (``${key}``)."""
+    return bool(_RESOLVER.search(text))
 
 
 def _sets_interpolation(overrides: Any) -> bool:
@@ -3696,6 +3715,10 @@ class BaseWorkflow:
             - An explicit version string like "1.3" selects the defaults of
               that Hydra version.
             - `None` selects the defaults of the installed Hydra version.
+            On Hydra 1.4 and later, which deprecate the parameter, the
+            default and `None` are not passed to Hydra (1.4 has only its own
+            defaults); an explicit version is, so Hydra warns, and raises for
+            one it no longer supports, such as "1.1".
             Regardless of `version_base`, `run` sets ``hydra.job.chdir=True``
             (unless you override it); each job runs in its own working
             directory, which the workflow's metrics sidecars depend on.
@@ -4127,6 +4150,53 @@ class BaseWorkflow:
         # makes of the value beside the string a fixed value gives (a `str`
         # field turns 1 back into '1'). A raw `overrides=[...]` sweep is the
         # user's own Hydra syntax and is left to Hydra.
+        # Hydra 1.4 substitutes only another group's choice (`${group}`) in a
+        # config-group choice, and raises on a resolver (`${oc.env:X}`), which
+        # 1.3 resolved (#392). Swept, it raised mid-run, after multirun.yaml
+        # was written and earlier cells had run, under on_error="nan" too; so
+        # it is refused here, fixed or swept, before anything runs. Composed
+        # without the overrides that hold a resolver, which would fail the
+        # composition itself; and only when some value holds one.
+        if hydra_at_least_14():
+            resolving = {
+                k: found
+                for k, v in workflow_overrides.items()
+                if not isinstance(v, hydra_list)
+                and (
+                    found := [
+                        s
+                        for s in (v if isinstance(v, multirun) else [v])
+                        if isinstance(s, str) and _holds_resolver(s)
+                    ]
+                )
+            }
+            if resolving:
+                try:
+                    _, groups, _ = _composed_for_launch(
+                        self.eval_task_cfg,
+                        [o for o in launch_overrides if not _holds_resolver(o)],
+                        list(resolving),
+                        to_dictconfig=to_dictconfig,
+                        config_name=config_name,
+                        job_name=job_name,
+                        version_base=version_base,
+                    )
+                except Exception as e:
+                    amended = _with_launcher_hint(e, launcher)
+                    if amended is not None:
+                        raise amended from e
+                    raise
+                for k, found in resolving.items():
+                    if k in groups:
+                        raise ValueError(
+                            f"`{k}` is a config group, chosen through "
+                            f"{found[0]!r}: Hydra 1.4 resolves no resolver "
+                            "(`${name:...}`) in a config-group choice, only "
+                            "another group's (`${group}`), so its job would "
+                            "fail to compose. Pass the option's name itself, "
+                            "resolved in Python (for example from "
+                            "`os.environ`)."
+                        )
         # OmegaConf reads the string '???' as its marker for a missing value
         # wherever a config holds it, however it is quoted: a cell swept to it
         # ran with the key missing, and the run raised a KeyError naming the
@@ -4365,7 +4435,7 @@ class BaseWorkflow:
         # Whether each job's config holds the values its task ran with: a
         # wrapper that resolves it in place first (hydra-zen's `zen`) leaves
         # them there; a raw task may change it (`_resolved_by_jobs`, #392).
-        self._task_resolves = getattr(_wrapped_task, "_resolve", False) is True
+        self._task_resolves = zen_resolves(_wrapped_task)
         # The run's notes and tags, resolved now for collect to record, as
         # `jobs_post_process` would resolve them once the jobs end (#345).
         _lineage = None
@@ -4418,6 +4488,9 @@ class BaseWorkflow:
 
         # Run a Multirun over epsilons
         try:
+            # hydra-zen stores the task config under `config_name` without
+            # `replace=`: a second run() in one process would warn on Hydra 1.4.
+            forget_config(config_name)
             jobs = launch(
                 self.eval_task_cfg,
                 task_call,
@@ -4430,7 +4503,7 @@ class BaseWorkflow:
                     f"++hydra.job.mushin_run_id='{task_call.run_id}'",
                 ],
                 multirun=True,
-                version_base=version_base,
+                version_base=resolve_version_base(version_base),
                 to_dictconfig=to_dictconfig,
                 config_name=config_name,
                 job_name=job_name,

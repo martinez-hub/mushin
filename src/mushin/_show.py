@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ._console import echo
+from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 
 
 def _ordered_union(dicts: list[dict]) -> list[str]:
@@ -361,9 +362,6 @@ def _apply_metric_filter(
     return list(dict.fromkeys(metrics))
 
 
-_BASIC_SWEEPER = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
-
-
 @dataclass(frozen=True)
 class SweepProgress:
     """How far the latest run on a sweep directory has got: ``show``'s
@@ -495,10 +493,10 @@ def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
     directory names no run: no readable ``multirun.yaml``, one from before
     runs were named, or cells in dirs that may nest below ``root``, which
     ``show`` does not read, so none of them would be counted."""
-    from hydra_zen import load_from_yaml
     from omegaconf import OmegaConf
 
     from ._collect import grid_size
+    from ._hydra import load_yaml as load_from_yaml
     from ._hydra_yaml import hydra_run_stamp
     from ._sweep_io import Manifest
 

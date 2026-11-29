@@ -213,6 +213,7 @@ def _finish(wf, root: Path, launches, runner, jobs) -> None:
     pickled with its jobs."""
     from hydra.core.utils import JobStatus
 
+    from ._hydra import zen_resolves
     from ._jobs import forget_launch
     from .workflows import _remove_budget_start
 
@@ -229,7 +230,7 @@ def _finish(wf, root: Path, launches, runner, jobs) -> None:
     # As run() leaves the workflow for `jobs_post_process`.
     wf.working_dir = root
     wf._on_error = runner.on_error
-    wf._task_resolves = getattr(runner.task, "_resolve", False) is True
+    wf._task_resolves = zen_resolves(runner.task)
     lineage = runner.lineage or {}
     wf._notes, wf._tags = lineage.get("notes"), lineage.get("tags")
     wf._lineage_from_prior = False
@@ -266,8 +267,7 @@ def _forget_run(wf) -> None:
 def _run_id(root: Path) -> str | None:
     """The run ``root``'s multirun.yaml names (`run()` sets it); None for a
     sweep from before runs were named."""
-    from hydra_zen import load_from_yaml
-
+    from ._hydra import load_yaml as load_from_yaml
     from ._hydra_yaml import hydra_run_stamp
 
     path = root / "multirun.yaml"
@@ -330,7 +330,7 @@ def _refuse_missing(root: Path, launches) -> None:
     so a launch file was removed (by hand, or by `cancel` once its jobs were
     cancelled), and a dataset of the rest would read as the whole sweep.
     Hydra numbers a sweep's cells 0, 1, ... across its batches."""
-    from hydra_zen import load_from_yaml
+    from ._hydra import load_yaml as load_from_yaml
 
     named = {cell.num for launch in launches for cell in launch.cells}
     named |= {cell.num for launch in launches for cell in launch.settled}

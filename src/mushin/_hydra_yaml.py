@@ -131,9 +131,9 @@ def load_hydra_record(hydra_yaml: Path | str) -> Any:
     doc = _parse_plain(hydra_yaml)
     if doc is not None:
         return doc
-    from hydra_zen import load_from_yaml
+    from ._hydra import load_yaml
 
-    return load_from_yaml(hydra_yaml)
+    return load_yaml(hydra_yaml)
 
 
 def hydra_job_fields(record: Any) -> tuple[Any, dict | None]:
@@ -249,6 +249,13 @@ def _plain_codecs() -> tuple[type, type, type] | None:
     as OmegaConf does, or None (no libyaml, or OmegaConf's private helpers
     moved or changed shape), which sends every file to OmegaConf.
 
+    On OmegaConf 2.4.1 and later the helpers moved and changed: the loader
+    parses with libyaml itself and limits alias expansion and document size.
+    The fast read does not model that loader, so every file goes to
+    ``OmegaConf.load``, which parses in C there and is no longer the bulk of a
+    reload; and a reload of a sweep from mushin 0.17 or later reads each
+    cell's job fields from its status record without parsing its hydra.yaml.
+
     OmegaConf builds its loader afresh on every load. These are rebuilt
     whenever anything they are built from changes: OmegaConf's two helpers, or
     any entry of the PyYAML tables those start from, as when a library adds or
@@ -257,6 +264,8 @@ def _plain_codecs() -> tuple[type, type, type] | None:
     if CParser is None:
         return None
     inputs = _omegaconf_inputs()
+    if inputs is None:
+        return None
     cached = _codecs_cache
     if cached is not None and cached[0] == inputs:
         return cached[1]
@@ -265,15 +274,20 @@ def _plain_codecs() -> tuple[type, type, type] | None:
     return codecs
 
 
-def _omegaconf_inputs() -> tuple:
+def _omegaconf_inputs() -> tuple | None:
     """Everything OmegaConf's loader and dumper are built from, by value,
     including what ``yaml.SafeLoader`` itself defines, so a later patch of it
-    is seen."""
+    is seen; None where OmegaConf's loader is not the one modelled here."""
     from omegaconf import _utils
 
+    from ._hydra import omegaconf_yaml_loader_factory
+
+    get_yaml_loader = omegaconf_yaml_loader_factory()
+    if get_yaml_loader is None:  # OmegaConf 2.4.1 on: see `_plain_codecs`
+        return None
     dumper = _utils.get_omega_conf_dumper()
     return (
-        _utils.get_yaml_loader,
+        get_yaml_loader,
         _utils.get_omega_conf_dumper,
         dumper,
         tuple(

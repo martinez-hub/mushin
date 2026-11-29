@@ -137,7 +137,10 @@ list of values, and every combination is one cell.
   register your options (e.g. `cs.store(group="model", name="small", ...)`),
   give the workflow `eval_task_cfg=make_config(model=None)`, and sweep
   `model=multirun(["small", "big"])`. The dataset coordinate is the chosen
-  option *name*.
+  option *name*. On Hydra 1.4, an option chosen through a resolver
+  (`model="${oc.env:MODEL}"`) is refused before launch, fixed or swept: 1.4
+  resolves only another group's choice (`${group}`) there, so the job would
+  fail to compose. Pass the option's name, read in Python (`os.environ`).
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused
@@ -411,6 +414,26 @@ carrying a callable there, which is why the floor is 1.3.7.
     `zen(fn)`, the callable wrapper mushin itself uses to let a function take a
     config, is a different feature and was never affected. Only the
     `builds(..., zen_wrappers=...)` argument was.
+
+## Hydra 1.4
+
+mushin runs on hydra-core 1.3 and 1.4. On 1.4, three things differ:
+
+- **`version_base`.** Hydra 1.4 deprecates the parameter and warns whenever
+  it is given. `run()`'s default (`"1.3"`) is then not passed at all, since
+  1.4 has only its own defaults left, and each job's `hydra.yaml` records
+  `version_base: '1.4'`. A version you pass yourself still reaches Hydra,
+  which warns, and raises for one it no longer supports, such as `"1.1"`.
+- **A config-group option chosen through a resolver** is refused before
+  launch (see [Sweep-axis support and limits](#sweep-axis-support-and-limits)).
+- **Reading a sweep back.** OmegaConf 2.4.1, which Hydra 1.4 requires, by
+  default refuses a YAML file of more than 10,000 nodes, which a config
+  holding one long fixed list passes. mushin reads its own sweep files with a
+  limit of 10,000,000 nodes instead, unless you set
+  `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
+  than 1,000 levels deep is refused with a `RecursionError`: OmegaConf raises
+  one past about 110 levels anyway, but 2.4.1 crashes the process on a file
+  nested some 30,000 levels deep.
 
 ## See also
 

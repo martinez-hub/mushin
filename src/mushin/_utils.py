@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from hydra_zen import load_from_yaml
 from omegaconf import DictConfig, ListConfig
+
+from ._hydra import load_yaml as load_from_yaml
 
 if TYPE_CHECKING:
     from torch import nn
