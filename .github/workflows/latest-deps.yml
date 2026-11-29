@@ -16,6 +16,13 @@ name: Latest dependencies
 # Deliberately NOT part of CI: it can go red because someone else published
 # something, and that must never block a merge here. It runs on a schedule and
 # files an issue instead.
+#
+# A second entry, `hydra-prerelease`, then installs the newest pre-releases of
+# Hydra, OmegaConf and Hydra's launcher plugins over that environment. mushin
+# reaches into Hydra and OmegaConf internals (src/mushin/_hydra.py lists them),
+# and a Hydra minor release has changed them: 1.4.0rc3 broke 26 tests here,
+# none of which a release-only job could see until 1.4.0 shipped to users. It
+# files its own issue, so a pre-release failure never hides a release one.
 on:
   schedule:
     # Daily. Weekly would be no faster than the Dependabot bump it exists to beat.
@@ -32,7 +39,20 @@ concurrency:
 
 jobs:
   latest:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: latest
+            prerelease: false
+            label: latest-deps
+            title: Failure against latest dependencies
+          - name: hydra-prerelease
+            prerelease: true
+            label: hydra-prerelease
+            title: Failure against Hydra pre-releases
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -51,6 +71,15 @@ jobs:
         run: |
           uv sync --extra eval --extra viz --extra netcdf
           uv pip list
+
+      # Over the synced environment, so everything else stays at its latest
+      # release. The launcher plugins move with hydra-core.
+      - name: Install Hydra's newest pre-releases
+        if: matrix.prerelease
+        run: |
+          uv pip install --prerelease=allow --upgrade \
+            hydra-core omegaconf hydra-submitit-launcher hydra-joblib-launcher
+          uv pip list | grep -i -E '^(hydra|omegaconf)'
 
       # What actually changed versus the committed lock. Printed before the tests
       # so a failure can be read against it without digging through the diff.
@@ -77,6 +106,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: ${{ matrix.label }}
+          TITLE: ${{ matrix.title }}
+          PRERELEASE: ${{ matrix.prerelease }}
           LOCK: ${{ steps.lock.outcome }}
           SYNC: ${{ steps.sync.outcome }}
           TESTS: ${{ steps.tests.outcome }}
@@ -84,8 +116,8 @@ jobs:
           # Create the label on first use, so this step needs no manual repo
           # setup. --force makes it idempotent: it updates the label if it
           # already exists instead of failing.
-          gh label create latest-deps --force --color B60205 \
-            --description "A failure against the latest allowed dependency versions"
+          gh label create "$LABEL" --force --color B60205 \
+            --description "$TITLE"
           # Say which step failed. Only a test failure points at an upstream
           # release that breaks mushin. A failed re-resolve leaves no version
           # diff, and its cause can be uv itself (setup-uv installs the latest)
@@ -96,6 +128,9 @@ jobs:
           elif [ "$SYNC" = failure ]; then
             stage="installing the resolved versions (\`uv sync\`)"
             cause="Read the install error in the run log. A new release may have no wheel for this platform, or its source distribution may fail to build."
+          elif [ "$TESTS" = failure ] && [ "$PRERELEASE" = true ]; then
+            stage="the tests, with Hydra's pre-releases installed"
+            cause="**A coming Hydra or OmegaConf release likely breaks mushin.** No user has it yet: fix it before it ships. The install step's log lists the pre-release versions."
           elif [ "$TESTS" = failure ]; then
             stage="the tests"
             cause="**A released upstream version likely breaks mushin.** Anyone installing today may hit it, since our constraints permit that version. The step summary lists which versions differ from \`uv.lock\`."
@@ -103,20 +138,20 @@ jobs:
             stage="another step"
             cause="Read the run log."
           fi
-          existing=$(gh issue list --state open --label latest-deps \
+          existing=$(gh issue list --state open --label "$LABEL" \
             --json number --jq '.[0].number // empty')
           if [ -n "$existing" ]; then
             # Repeat the cause: the open issue's body describes the stage that
             # first failed, which may not be this run's.
             gh issue comment "$existing" --body "$(printf '%s\n' \
-              "Still failing on latest dependencies, at $stage: $RUN_URL" \
+              "Still failing ($TITLE), at $stage: $RUN_URL" \
               "" \
               "$cause")"
           else
-            gh issue create --title "Failure against latest dependencies" \
-              --label latest-deps \
+            gh issue create --title "$TITLE" \
+              --label "$LABEL" \
               --body "$(printf '%s\n' \
-                "The scheduled \`Latest dependencies\` run failed at $stage." \
+                "The scheduled \`Latest dependencies\` run ($TITLE) failed at $stage." \
                 "" \
                 "This job re-resolves every dependency to the newest version our constraints allow, ignoring \`uv.lock\`, then runs the tests." \
                 "" \
