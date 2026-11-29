@@ -269,6 +269,7 @@ in a script, like the template, with a fixed `working_dir` under the gitignored
 
 ```bash
 mkdir -p runs
+date -u "+%Y-%m-%d %H:%M"  # note when it started, in UTC
 nohup python experiment.py > runs/compare-v1.log 2>&1 &
 ```
 
@@ -279,15 +280,33 @@ python -c "import mushin; mushin.show('runs/compare-v1')"
 ```
 
 `show` prints one row per cell that has started, with its status (`running`,
-`completed`, `failed` or `skipped`) and metrics, and returns the rows. A cell
-that has not started has no row yet; on the submitit launchers, a cell whose
-job is submitted but has not started is `queued`. This counts the finished
-cells; the sweep is done when the count reaches the dry run's `num_cells`, or
-when the process has exited and `mushin_sweep_manifest.json` exists:
+`completed`, `failed` or `skipped`) and metrics; on the submitit launchers, a
+cell whose job is submitted but has not started is `queued`. After the rows
+it prints the latest run's progress, for example `run 3f2a9c1e, started
+2026-11-29 10:02 UTC: 12 of 24 cells done (11 completed, 1 failed), 2
+running, 10 not started; not finished`, and returns it as `.progress`. Go by
+that line, not by counting rows: a reused `working_dir` keeps an earlier
+run's rows, `completed` ones included, until this run reaches each cell, and
+the line counts them as rows from an earlier run, not as done.
+
+The line describes the run your script started only once its `started` time
+is no earlier than the time you noted. Before the script launches its cells
+(while it imports and checks its arguments), the line is still the previous
+run's, which may read `finished`; with a fresh `working_dir` there is no
+line yet, and `.progress` is `None`. If the script exits before its run
+appears, it failed before launching: its log says why. The run has finished
+once it has written its manifest:
 
 ```bash
-python -c "import mushin; r = mushin.show('runs/compare-v1'); print(sum(x['status'] == 'completed' for x in r.rows))"
+python -c "import mushin; p = mushin.show('runs/compare-v1').progress; print(p and (p.started.isoformat(), p.finished))"
 ```
+
+If the process has exited and `finished` is `False`, the run stopped early:
+it raised (under the default `on_error="raise"`, a failed cell makes the run
+raise, and the log ends with the traceback) or it was killed. Fix the cause,
+then rerun with `resume=True`. In mushin 0.20 and earlier, `show` prints no
+progress line: there, count the `completed` rows against the dry run's
+`num_cells`, in a `working_dir` no earlier run used.
 
 Use the default launcher for a sweep you run this way. If the process died
 with cells still `running`, check that nothing from that run is still alive
@@ -342,18 +361,19 @@ and `is_complete` was always true for a reloaded sweep. There, check that
 comparing.
 
 `mushin.show(root)`, `mushin.best(root, metric)` and `mushin.diff(root_a,
-root_b)` read a sweep directory directly; `show` prints its table and also
-returns it. To let an MCP client such as Claude Code inspect the runs, install
+root_b)` read a sweep directory directly; `show` prints its table and the
+progress line, and also returns them. To let an MCP client such as Claude Code inspect the runs, install
 `"mushin-py[mcp]"` and see the MCP guide.
 
 ## Before reporting to the scientist
 
 Check each of these:
 
-- Every cell of the grid completed: `mushin.show(root)` lists one `completed`
-  row per cell, as many as the dry run's `num_cells`. (From the mushin that
-  ships this guide, `wf.is_complete` on a reloaded sweep says the same.) If
-  not, report the failed or missing cells.
+- Every cell of the grid completed: the progress line of
+  `mushin.show(root)` reads `N of N cells done (N completed)` and
+  `finished`, with `N` the dry run's `num_cells`. (`wf.is_complete` on a
+  reloaded sweep says the same.) If not, report the failed or missing
+  cells.
 - There are enough seeds for the number of methods compared (see Rules).
 - The report gives corrected p-values (`p_corrected`) and effect sizes
   (`mean_diff`, `effect_size`), with the direction stated, not raw means alone.

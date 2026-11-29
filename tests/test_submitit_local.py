@@ -1765,6 +1765,13 @@ def test_wait_false_returns_while_the_jobs_wait(tmp_path, monkeypatch, left):
         "job_ids": [cell["job_id"] for cell in cells],
     }
     assert _show(wd) == {0: "queued", 1: "queued", 2: "queued"}
+    progress = mushin.show(wd).progress
+    assert (progress.run_id, progress.cells, progress.queued) == (
+        summary["run_id"],
+        3,
+        3,
+    )
+    assert (progress.done, progress.finished) == (0, False)
     # The launcher holds the jobs' processes; a collect, whose Hydra state
     # swap runs the plugin scan again (re-executing the module), keeps them.
     launcher = sys.modules["hydra_plugins.mushin_submitit.launcher"]
@@ -1785,6 +1792,9 @@ def test_wait_false_returns_while_the_jobs_wait(tmp_path, monkeypatch, left):
     assert all(any(p is q for q in launcher._HELD) for p in held)
     assert wf.is_complete and _launches(wd) == []
     assert (wd / "mushin_sweep_manifest.json").is_file()
+    # The collect wrote the run's manifest: its progress has finished.
+    progress = mushin.show(wd).progress
+    assert (progress.completed, progress.queued, progress.finished) == (3, 0, True)
     # Collected: a second collect reloads, to the same dataset.
     again = mushin.collect(wd)
     for name in ("v", "pid"):
