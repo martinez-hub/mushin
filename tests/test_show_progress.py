@@ -306,9 +306,12 @@ def test_another_sweeper_leaves_the_cell_count_unknown(tmp_path):
     basic = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
     assert basic in text
     path.write_text(text.replace(basic, "my_pkg.MySweeper"))
+    # A finished run's manifest gives the count; an unfinished one has none.
+    assert mushin.show(wd).progress.cells == 3
+    (wd / MANIFEST_FILE).unlink()
     p = mushin.show(wd).progress
     assert (p.cells, p.not_started, p.completed) == (None, None, 3)
-    assert "3 cells done (3 completed); finished" in str(p)
+    assert "3 cells done (3 completed); not finished" in str(p)
 
 
 def test_queued_rows_count_for_their_own_run_only(tmp_path):
@@ -371,3 +374,66 @@ def test_a_manifest_round_trips_its_run_id(tmp_path):
     Manifest(tmp_path, ["x"]).save()
     assert "run_id" not in json.loads((tmp_path / MANIFEST_FILE).read_text())
     assert Manifest.load_or_new(tmp_path, []).run_id is None
+
+
+def test_a_finished_runs_counts_are_its_manifests(tmp_path):
+    # A cell whose job died before its first record keeps another run's
+    # record in its dir (as the submitit launchers leave it); the run's
+    # manifest still names the cell's failure, and a finished run counts it.
+    from mushin._resume import write_cell_status
+
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2], fail_at=1, on_error="nan")
+    d = next(
+        p
+        for p in wd.iterdir()
+        if p.is_dir()
+        and (p / "mushin_cell_status.json").is_file()
+        and json.loads((p / "mushin_cell_status.json").read_text())["status"]
+        == "failed"
+    )
+    combo = json.loads((d / "mushin_cell_status.json").read_text())["combo"]
+    write_cell_status(d, status="completed", combo=combo, attempt=1, run_id="f" * 32)
+    p = mushin.show(wd).progress
+    assert (p.cells, p.completed, p.failed, p.earlier, p.finished) == (
+        3,
+        2,
+        1,
+        1,
+        True,
+    )
+
+
+def test_a_record_with_an_odd_status_is_not_counted(tmp_path):
+    from mushin._resume import write_cell_status
+
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    (wd / MANIFEST_FILE).unlink()  # unfinished: the rows are counted
+    d = wd / "0"
+    combo = json.loads((d / "mushin_cell_status.json").read_text())["combo"]
+    write_cell_status(d, status="completed", combo=combo, attempt=1, run_id=_run_id(wd))
+    record = json.loads((d / "mushin_cell_status.json").read_text())
+    record["status"] = ["not", "a", "status"]
+    (d / "mushin_cell_status.json").write_text(json.dumps(record))
+    p = mushin.show(wd).progress
+    assert (p.completed, p.finished) == (1, False)
+
+
+def test_override_dirname_over_a_path_gives_no_progress(tmp_path):
+    # Hydra makes one dir per path component of such an override.
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    path = wd / "multirun.yaml"
+    text = path.read_text()
+    text = text.replace(
+        "subdir: ${hydra.job.num}", "subdir: ${hydra.job.override_dirname}"
+    )
+    assert mushin.show(wd).progress is not None
+    path.write_text(text)
+    assert mushin.show(wd).progress is not None  # no override holds a path
+    assert "- +x=choice(0,1)" in text
+    path.write_text(
+        text.replace("- +x=choice(0,1)", "- +x=choice(0,1)\n    - +data=/x/y")
+    )
+    assert mushin.show(wd).progress is None

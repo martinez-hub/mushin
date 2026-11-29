@@ -35,7 +35,10 @@ recorded for a dead job.
 - `finished`: the manifest names the latest run. `Manifest` gains a `run_id`,
   which `jobs_post_process` takes from the jobs' own Hydra config, so a run
   `collect` finishes is stamped the same way. A manifest from before has no
-  `run_id` and finishes nothing.
+  `run_id` and finishes nothing. A finished run's counts and cell count come
+  from its manifest, the run's verdict on every cell: a cell whose submitit
+  job died before its first record keeps another run's record in its dir,
+  which the rows alone would miss.
 - Queued rows (from launch files) carry their launch's run, so a killed
   driver's leftover launch counts as earlier.
 - The grid size is the product of the swept overrides' lengths, parsed as
@@ -43,8 +46,14 @@ recorded for a dead job.
   launch file. Only for Hydra's basic sweeper; another decides its own cells,
   and `cells` is None.
 - No progress (None, no line) when `multirun.yaml` is missing, unreadable or
-  names no run, or when `hydra.sweep.subdir` nests the cells below the root,
-  which `show` does not read.
+  names no run, or when the cells may nest below the root, which `show` does
+  not read: a `hydra.sweep.subdir` of several levels, or one built from
+  `override_dirname` over an override holding a path.
+- `multirun.yaml` is rewritten only when a run launches. Until then (the
+  script importing, `run()` checking its arguments), and for good if the run
+  raises before launching, the progress is the previous run's, which may be
+  `finished`. The agent guide has the agent note the time it started the
+  script and trust the line only once `started` is no earlier.
 
 ## Not done
 

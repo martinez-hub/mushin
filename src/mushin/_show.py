@@ -374,7 +374,11 @@ class SweepProgress:
     every cell record it writes carries its id. Only that run's rows are
     counted. Rows another run left in a reused ``working_dir`` stay in the
     table but count as ``earlier``, so an earlier run's ``completed`` cells
-    never make the latest run look further along than it is.
+    never make the latest run look further along than it is. Until a new
+    ``run()`` launches (while its script imports and its arguments are
+    checked), and for good if it raises before launching, the latest run is
+    still the one before it: compare ``started`` with when the new run was
+    started.
 
     Attributes
     ----------
@@ -389,15 +393,20 @@ class SweepProgress:
     completed, failed, skipped, running, queued : int
         Its cells in each status. A cell a resume or ``cache_dir=`` reused
         counts as ``completed`` once the run reaches it, and one ``sample=``
-        or a ``max_total_seconds`` budget left out as ``skipped``.
+        or a ``max_total_seconds`` budget left out as ``skipped``. Once the
+        run has finished, they are its manifest's verdicts on every cell of
+        its grid, which include a cell whose job died before it recorded
+        anything.
     earlier : int
         Rows in the table that another run wrote, not counted above.
     finished : bool
         Whether the run ended and wrote its ``mushin_sweep_manifest.json``.
-        A run that raised (``on_error="raise"``, the default, raises after
-        its cells have run when one failed) or was killed writes none, so a
-        run whose process has exited unfinished stopped early: its log says
-        why. A ``wait=False`` run finishes when ``collect`` gathers it.
+        A run that raised (under the default ``on_error="raise"``, a failed
+        cell makes it raise) or was killed writes none, so a run whose
+        process has exited unfinished stopped early: its log says why. A
+        ``wait=False`` run finishes when ``collect`` gathers it. A workflow
+        whose ``jobs_post_process`` writes no manifest (a subclass that
+        overrides it) never reads as finished.
 
     ``done`` is ``completed + failed + skipped``, and ``not_started`` the
     cells of the grid not yet counted (None when ``cells`` is)."""
@@ -457,13 +466,35 @@ class SweepProgress:
         return head + ("; finished" if self.finished else "; not finished")
 
 
+_STATUSES = ("completed", "failed", "skipped", "running", "queued")
+
+
+def _has_path(text: Any) -> bool:
+    return isinstance(text, str) and ("/" in text or "\\" in text)
+
+
+def _nests(hydra: dict) -> bool:
+    """Whether the run's cell dirs may lie below the root rather than in
+    it: a ``hydra.sweep.subdir`` of several levels, or one built from
+    ``override_dirname`` over an override that holds a path (as a sweep of
+    earlier job dirs does)."""
+    sweep = hydra.get("sweep")
+    subdir = sweep.get("subdir") if isinstance(sweep, dict) else None
+    if _has_path(subdir):
+        return True
+    if not (isinstance(subdir, str) and "override_dirname" in subdir):
+        return False
+    overrides = hydra.get("overrides")
+    task = overrides.get("task") if isinstance(overrides, dict) else None
+    return isinstance(task, list) and any(_has_path(text) for text in task)
+
+
 def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
     """The latest run's progress over ``cells`` (``show``'s rows before
     rendering, each with its record's ``run_id``), or None when the
     directory names no run: no readable ``multirun.yaml``, one from before
-    runs were named, or cells in dirs nested below ``root`` (a
-    ``hydra.sweep.subdir`` of several levels), which ``show`` does not
-    read, so none of them would be counted."""
+    runs were named, or cells in dirs that may nest below ``root``, which
+    ``show`` does not read, so none of them would be counted."""
     from hydra_zen import load_from_yaml
     from omegaconf import OmegaConf
 
@@ -479,26 +510,33 @@ def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
     except Exception:  # noqa: BLE001 - no readable multirun.yaml: no run
         return None
     run_id = hydra_run_stamp(cfg)
-    if run_id is None or not isinstance(hydra, dict):
+    if run_id is None or not isinstance(hydra, dict) or _nests(hydra):
         return None
-    sweep = hydra.get("sweep")
-    subdir = sweep.get("subdir") if isinstance(sweep, dict) else None
-    if isinstance(subdir, str) and ("/" in subdir or "\\" in subdir):
-        return None
-    sweeper = hydra.get("sweeper")
-    target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
-    size = grid_size(cfg) if target == _BASIC_SWEEPER else None
-    counts = dict.fromkeys(("completed", "failed", "skipped", "running", "queued"), 0)
+    counts = dict.fromkeys(_STATUSES, 0)
     earlier = 0
     for c in cells:
+        status = c.get("status")
         if c.get("run_id") != run_id:
             earlier += 1
-        elif c.get("status") in counts:
-            counts[c["status"]] += 1
+        elif isinstance(status, str) and status in counts:
+            counts[status] += 1
     try:
-        finished = Manifest.load_or_new(root, []).run_id == run_id
+        manifest = Manifest.load_or_new(root, [])
     except Exception:  # noqa: BLE001 - an unreadable manifest finishes nothing
-        finished = False
+        manifest = None
+    finished = manifest is not None and manifest.run_id == run_id
+    if finished:
+        # The run's verdict on every cell of its grid. A cell whose job died
+        # before its first record has no record of this run (the dir keeps
+        # another run's, or `_scan` drops it), but the manifest names its
+        # failure; and the grid needs no parsing.
+        verdicts = [v.get("status") for v in manifest.cells.values()]
+        counts = {s: sum(v == s for v in verdicts) for s in _STATUSES}
+        size = len(verdicts)
+    else:
+        sweeper = hydra.get("sweeper")
+        target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
+        size = grid_size(cfg) if target == _BASIC_SWEEPER else None
     return SweepProgress(
         run_id=run_id,
         started=started,

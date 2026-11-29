@@ -269,6 +269,7 @@ in a script, like the template, with a fixed `working_dir` under the gitignored
 
 ```bash
 mkdir -p runs
+date -u "+%Y-%m-%d %H:%M"  # note when it started, in UTC
 nohup python experiment.py > runs/compare-v1.log 2>&1 &
 ```
 
@@ -286,20 +287,26 @@ it prints the latest run's progress, for example `run 3f2a9c1e, started
 running, 10 not started; not finished`, and returns it as `.progress`. Go by
 that line, not by counting rows: a reused `working_dir` keeps an earlier
 run's rows, `completed` ones included, until this run reaches each cell, and
-the line counts them as rows from an earlier run, not as done. The run has
-finished once it has written its manifest:
+the line counts them as rows from an earlier run, not as done.
+
+The line describes the run your script started only once its `started` time
+is no earlier than the time you noted. Before the script launches its cells
+(while it imports and checks its arguments), the line is still the previous
+run's, which may read `finished`; with a fresh `working_dir` there is no
+line yet, and `.progress` is `None`. If the script exits before its run
+appears, it failed before launching: its log says why. The run has finished
+once it has written its manifest:
 
 ```bash
-python -c "import mushin; print(mushin.show('runs/compare-v1').progress.finished)"
+python -c "import mushin; p = mushin.show('runs/compare-v1').progress; print(p and (p.started.isoformat(), p.finished))"
 ```
 
-If the process has exited and `finished` is `False`, the run stopped early.
-Under the default `on_error="raise"`, a failed cell makes the run raise once
-the other cells have run, so the log ends with its traceback; otherwise the
-process was killed. Fix the cause, then rerun with `resume=True`. In mushin
-0.20 and earlier, `show` prints no progress line: there, count the
-`completed` rows against the dry run's `num_cells`, in a `working_dir` no
-earlier run used.
+If the process has exited and `finished` is `False`, the run stopped early:
+it raised (under the default `on_error="raise"`, a failed cell makes the run
+raise, and the log ends with the traceback) or it was killed. Fix the cause,
+then rerun with `resume=True`. In mushin 0.20 and earlier, `show` prints no
+progress line: there, count the `completed` rows against the dry run's
+`num_cells`, in a `working_dir` no earlier run used.
 
 Use the default launcher for a sweep you run this way. If the process died
 with cells still `running`, check that nothing from that run is still alive

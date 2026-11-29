@@ -220,11 +220,13 @@ status, from any machine that sees the filesystem: `queued` (its job has not
 started), `running`, `completed`, `failed` or `skipped`. During a resume, a
 cell sent to a job again is `queued` in place of the earlier run's status
 until that job starts. After the rows, a line gives the latest run's
-progress, such as `12 of 24 cells done (12 completed), 2 running, 10 queued;
-not finished`, also returned as `.progress`. It counts only that run's cells
-(rows an earlier run left are counted apart), and says `finished` once the
-run has written its manifest, which on `wait=False` is when `collect`
-gathers it.
+progress, such as `run 3f2a9c1e, started 2026-11-29 10:02 UTC: 12 of 24
+cells done (12 completed), 2 running, 10 queued; not finished`, also
+returned as `.progress`. It counts only that run's cells (rows an earlier
+run left are counted apart), and says `finished` once the run has written
+its manifest, which on `wait=False` is when `collect` gathers it. Until a new
+`run()` has submitted its jobs, the line is still the previous run's: check
+that `started` is when you launched.
 `mushin.show("/scratch/me/lr-sweep", jobs=True)` also lists each cell's job id
 (`job`), the node it ran on (`host`) and the folder of its logs (`logs`); a
 queued cell has only its job id. With `cells_per_job`, the cells a running job
