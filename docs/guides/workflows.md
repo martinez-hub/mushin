@@ -155,7 +155,9 @@ list of values, and every combination is one cell.
   as (`multirun([True, False])`), or pass a single one as a fixed value
   (`flag="true"`). Under a sweeper other than Hydra's basic one, chosen with
   `sweeper=` or in the config's defaults list, nothing is refused: that
-  sweeper writes its jobs its own way.
+  sweeper writes its jobs its own way. The string `"???"` is refused under
+  any sweeper: OmegaConf reads it as a missing value wherever a config holds
+  it, so its cell would run with the key unset.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

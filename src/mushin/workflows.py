@@ -4127,6 +4127,21 @@ class BaseWorkflow:
         # makes of the value beside the string a fixed value gives (a `str`
         # field turns 1 back into '1'). A raw `overrides=[...]` sweep is the
         # user's own Hydra syntax and is left to Hydra.
+        # OmegaConf reads the string '???' as its marker for a missing value
+        # wherever a config holds it, however it is quoted: a cell swept to it
+        # ran with the key missing, and the run raised a KeyError naming the
+        # swept key once the cells were launched. Refused here, before the
+        # dry-run preview or any write, under every sweeper. A fixed '???'
+        # fails in each job, naming the key, as OmegaConf raises it.
+        for name, _key, items, _written, _targets in swept:
+            if any(isinstance(item, str) and item == "???" for item in items):
+                raise ValueError(
+                    f"`{name}` sweeps the string '???', which OmegaConf reads "
+                    "as a missing value wherever a config holds it, so its "
+                    f"cell would run with `{name}` unset. Sweep another "
+                    "string in its place, and map it to '???' in the task if "
+                    "that is the value meant."
+                )
         odd = []
         for name, key, items, written, targets in swept:
             quoted = [
