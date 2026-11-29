@@ -4,14 +4,18 @@
 
 Reads each cell's status sidecar (its swept-param ``combo`` and ``status``) and
 metrics sidecar directly: pure JSON, so it works mid-sweep and needs neither
-Hydra nor xarray. Handy for watching a live sweep or eyeballing a finished one
-before committing to the full ``to_xarray`` load."""
+a Hydra composition nor xarray. ``show`` also reads the sweep's
+``multirun.yaml``, as written, for the latest run's progress. Handy for
+watching a live sweep or eyeballing a finished one before committing to the
+full ``to_xarray`` load."""
 
 from __future__ import annotations
 
 import math
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -285,6 +289,7 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
                 "metrics": {},
                 "dir": None,
                 "status_mtime": 0.0,
+                "run_id": launch.run_id,
                 "job": {"job_id": cell.job_id},
             }
         )
@@ -356,18 +361,171 @@ def _apply_metric_filter(
     return list(dict.fromkeys(metrics))
 
 
+_BASIC_SWEEPER = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
+
+
+@dataclass(frozen=True)
+class SweepProgress:
+    """How far the latest run on a sweep directory has got: ``show``'s
+    ``.progress``, also printed as one line after its table.
+
+    The latest run is the one the directory's ``multirun.yaml`` names: each
+    ``run()`` (a resume included) rewrites that file when it launches, and
+    every cell record it writes carries its id. Only that run's rows are
+    counted. Rows another run left in a reused ``working_dir`` stay in the
+    table but count as ``earlier``, so an earlier run's ``completed`` cells
+    never make the latest run look further along than it is.
+
+    Attributes
+    ----------
+    run_id : str
+        The latest run's id.
+    started : datetime
+        When it launched (its ``multirun.yaml``'s modification time), in UTC.
+    cells : int | None
+        The cells of its grid, ``sample=``'s left-out ones included; None
+        when the grid cannot be read, or another sweeper than Hydra's basic
+        one chose the cells.
+    completed, failed, skipped, running, queued : int
+        Its cells in each status. A cell a resume or ``cache_dir=`` reused
+        counts as ``completed`` once the run reaches it, and one ``sample=``
+        or a ``max_total_seconds`` budget left out as ``skipped``.
+    earlier : int
+        Rows in the table that another run wrote, not counted above.
+    finished : bool
+        Whether the run ended and wrote its ``mushin_sweep_manifest.json``.
+        A run that raised (``on_error="raise"``, the default, raises after
+        its cells have run when one failed) or was killed writes none, so a
+        run whose process has exited unfinished stopped early: its log says
+        why. A ``wait=False`` run finishes when ``collect`` gathers it.
+
+    ``done`` is ``completed + failed + skipped``, and ``not_started`` the
+    cells of the grid not yet counted (None when ``cells`` is)."""
+
+    run_id: str
+    started: datetime
+    cells: int | None
+    completed: int
+    failed: int
+    skipped: int
+    running: int
+    queued: int
+    earlier: int
+    finished: bool
+
+    @property
+    def done(self) -> int:
+        return self.completed + self.failed + self.skipped
+
+    @property
+    def not_started(self) -> int | None:
+        if self.cells is None:
+            return None
+        return max(self.cells - self.done - self.running - self.queued, 0)
+
+    def __str__(self) -> str:
+        # ASCII only: it is printed to consoles of any encoding as it is.
+        head = f"run {self.run_id[:8]}, started {self.started:%Y-%m-%d %H:%M} UTC: "
+        if self.cells is None:
+            head += f"{self.done} cell{'' if self.done == 1 else 's'} done"
+        else:
+            head += f"{self.done} of {self.cells} cells done"
+        kinds = [
+            f"{n} {name}"
+            for n, name in (
+                (self.completed, "completed"),
+                (self.failed, "failed"),
+                (self.skipped, "skipped"),
+            )
+            if n
+        ]
+        if kinds:
+            head += f" ({', '.join(kinds)})"
+        for n, name in (
+            (self.running, "running"),
+            (self.queued, "queued"),
+            (self.not_started, "not started"),
+        ):
+            if n:
+                head += f", {n} {name}"
+        if self.earlier:
+            head += (
+                "; 1 row is from an earlier run"
+                if self.earlier == 1
+                else f"; {self.earlier} rows are from earlier runs"
+            )
+        return head + ("; finished" if self.finished else "; not finished")
+
+
+def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
+    """The latest run's progress over ``cells`` (``show``'s rows before
+    rendering, each with its record's ``run_id``), or None when the
+    directory names no run: no readable ``multirun.yaml``, one from before
+    runs were named, or cells in dirs nested below ``root`` (a
+    ``hydra.sweep.subdir`` of several levels), which ``show`` does not
+    read, so none of them would be counted."""
+    from hydra_zen import load_from_yaml
+    from omegaconf import OmegaConf
+
+    from ._collect import grid_size
+    from ._hydra_yaml import hydra_run_stamp
+    from ._sweep_io import Manifest
+
+    path = root / "multirun.yaml"
+    try:
+        started = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        cfg = load_from_yaml(path)
+        hydra = OmegaConf.to_container(cfg.hydra, resolve=False)
+    except Exception:  # noqa: BLE001 - no readable multirun.yaml: no run
+        return None
+    run_id = hydra_run_stamp(cfg)
+    if run_id is None or not isinstance(hydra, dict):
+        return None
+    sweep = hydra.get("sweep")
+    subdir = sweep.get("subdir") if isinstance(sweep, dict) else None
+    if isinstance(subdir, str) and ("/" in subdir or "\\" in subdir):
+        return None
+    sweeper = hydra.get("sweeper")
+    target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
+    size = grid_size(cfg) if target == _BASIC_SWEEPER else None
+    counts = dict.fromkeys(("completed", "failed", "skipped", "running", "queued"), 0)
+    earlier = 0
+    for c in cells:
+        if c.get("run_id") != run_id:
+            earlier += 1
+        elif c.get("status") in counts:
+            counts[c["status"]] += 1
+    try:
+        finished = Manifest.load_or_new(root, []).run_id == run_id
+    except Exception:  # noqa: BLE001 - an unreadable manifest finishes nothing
+        finished = False
+    return SweepProgress(
+        run_id=run_id,
+        started=started,
+        cells=size,
+        earlier=earlier,
+        finished=finished,
+        **counts,
+    )
+
+
 class ShowResult:
     """The result of ``show``: ``rows`` (one dict per cell, keyed by the
     table's column names: the swept params, ``status``, with ``jobs=True``
     ``job``, ``host`` and ``logs``, and the metrics) plus a rendered
-    ``table``. ``str()`` returns the table. ``status`` is the cell status: a
-    swept param of that name is ``"status (param)"``, and a metric named like
-    a param or ``status`` is ``"<name> (metric)"``; with ``jobs=True`` the
-    same holds for ``job``, ``host`` and ``logs``."""
+    ``table``, and ``progress``, the latest run's `SweepProgress` (None for
+    a directory whose ``multirun.yaml`` names no run). ``str()`` returns the
+    table. ``status`` is the cell status: a swept param of that name is
+    ``"status (param)"``, and a metric named like a param or ``status`` is
+    ``"<name> (metric)"``; with ``jobs=True`` the same holds for ``job``,
+    ``host`` and ``logs``."""
 
-    def __init__(self, rows: list[dict], table: str):
+    def __init__(
+        self, rows: list[dict], table: str, progress: SweepProgress | None = None
+    ):
         self.rows = rows
         self.table = table
+        self.progress = progress
 
     def __str__(self) -> str:
         return self.table
@@ -441,6 +599,21 @@ def show(
     until its processes have exited). A launch of cells whose dirs nest
     below ``root`` (a ``hydra.sweep.subdir`` of several levels) lists none.
 
+    After the table, ``show`` prints the latest run's progress (its
+    `SweepProgress`, also returned as ``.progress``), for example::
+
+        run 3f2a9c1e, started 2026-11-29 10:02 UTC: 12 of 24 cells done
+        (11 completed, 1 failed), 2 running, 10 not started; 4 rows are
+        from earlier runs; not finished
+
+    (one line). The latest run is the one ``root/multirun.yaml`` names,
+    which each ``run()``, a resume included, rewrites when it launches.
+    Only its own cells are counted: rows an earlier run left in a reused
+    ``working_dir`` stay in the table, as ``earlier``. ``finished`` says
+    whether the run ended and wrote its manifest. A directory whose
+    ``multirun.yaml`` names no run (missing, or from before runs were
+    named) prints no progress line.
+
     Parameters
     ----------
     root :
@@ -466,13 +639,19 @@ def show(
     Returns
     -------
     ShowResult
-        ``.rows`` (one dict per cell) and ``.table`` (the rendered string); the
-        table is also printed.
+        ``.rows`` (one dict per cell), ``.table`` (the rendered string) and
+        ``.progress`` (the latest run's `SweepProgress`, or None); the table
+        and the progress line are also printed. ``.progress`` holds
+        ``run_id``, ``started`` (UTC), ``cells`` (the grid's, None when
+        unknown), the run's ``completed``, ``failed``, ``skipped``,
+        ``running`` and ``queued`` cells, ``earlier`` (rows other runs
+        wrote), ``finished``, and ``done`` and ``not_started``.
     """
     records: list[dict] = []
     cells, _ = _scan(root, records=records)
     queued, replaced = _queued(root, cells, records)
     cells = [c for i, c in enumerate(cells) if i not in replaced] + queued
+    progress = _progress(Path(root), cells)
     param_cols, columns, rows = _cell_rows(cells, metrics, jobs=jobs)
     if sort is not None:
         if sort not in columns:
@@ -488,7 +667,9 @@ def show(
     # cannot encode it gets escapes, laid out again from escaped cells so the
     # columns still line up; one that can gets the table as it is.
     echo(table, relayout=lambda cell: _render(columns, rows, cell))
-    return ShowResult(rows, table)
+    if progress is not None:
+        echo(str(progress))
+    return ShowResult(rows, table, progress)
 
 
 def _sortable(v: Any):

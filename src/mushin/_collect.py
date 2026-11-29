@@ -306,25 +306,39 @@ def _refuse_elsewhere(root: Path, path: str) -> None:
     )
 
 
+def grid_size(multirun_cfg) -> int | None:
+    """The number of cells in the grid a sweep's ``multirun.yaml`` (as
+    `load_from_yaml` reads it) launches: the product of its swept
+    overrides' lengths, parsed as `run()` parses them. None when its task
+    overrides cannot be read or parsed. A basic sweeper's count: another
+    sweeper decides its own cells."""
+    import math
+
+    from .workflows import BaseWorkflow, _override_texts, multirun
+
+    try:
+        task = multirun_cfg.hydra.overrides.task
+        parsed = BaseWorkflow._parse_overrides(_override_texts(task))
+        return math.prod(len(v) for v in parsed.values() if isinstance(v, multirun))
+    except Exception:  # noqa: BLE001 - an unreadable grid has no count
+        return None
+
+
 def _refuse_missing(root: Path, launches) -> None:
     """Refuse a run some of whose cells no launch file names: its sweep has
     more cells (as its multirun.yaml gives the grid) than its launches hold,
     so a launch file was removed (by hand, or by `cancel` once its jobs were
     cancelled), and a dataset of the rest would read as the whole sweep.
     Hydra numbers a sweep's cells 0, 1, ... across its batches."""
-    import math
-
     from hydra_zen import load_from_yaml
-
-    from .workflows import BaseWorkflow, _override_texts, multirun
 
     named = {cell.num for launch in launches for cell in launch.cells}
     named |= {cell.num for launch in launches for cell in launch.settled}
     try:
-        task = load_from_yaml(root / "multirun.yaml").hydra.overrides.task
-        parsed = BaseWorkflow._parse_overrides(_override_texts(task))
-        cells = math.prod(len(v) for v in parsed.values() if isinstance(v, multirun))
+        cells = grid_size(load_from_yaml(root / "multirun.yaml"))
     except Exception:  # noqa: BLE001 - only gaps among the named are seen
+        cells = None
+    if cells is None:
         cells = max(named) + 1
     missing = sorted(set(range(max(cells, max(named) + 1))) - named)
     if missing:

@@ -5263,8 +5263,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # and an explicit `tags=[]` clears. (The fresh Manifest below is
         # deliberately not load_or_new — that is only to drop stale *cells*.)
         _notes, _tags = self._lineage_of(self.working_dir)
+        # The run's id, as each job's hydra.yaml and multirun.yaml name it, so
+        # `show` can tell this run's manifest from an earlier run's (one a
+        # run that raised or was killed left in place). The same for a run
+        # `collect` finishes: its jobs carry the id they were launched with.
+        from ._hydra_yaml import hydra_run_stamp
+
         manifest = Manifest(
-            self.working_dir, swept_names, notes=_notes, tags=_tags or []
+            self.working_dir,
+            swept_names,
+            notes=_notes,
+            tags=_tags or [],
+            run_id=hydra_run_stamp(hydra_cfg),
         )
 
         self._metrics_by_combo = {}

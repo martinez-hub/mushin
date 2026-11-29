@@ -1,0 +1,373 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""`mushin.show(root).progress`: how far the latest run on a sweep directory
+has got, counting only that run's cells.
+
+The mid-run views are taken from inside a cell: the default launcher runs the
+cells in turn, in this process, so a task that calls `show` sees the sweep as
+a reader would while that cell runs."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from hydra_zen import load_from_yaml
+
+import mushin
+from mushin import multirun
+from mushin._sweep_io import MANIFEST_FILE, Manifest
+from mushin.workflows import MultiRunMetricsWorkflow
+
+SEEN: list = []  # the progress a cell saw, in the order the cells ran
+
+
+@pytest.fixture(autouse=True)
+def _clear_seen():
+    SEEN.clear()
+    yield
+    SEEN.clear()
+
+
+def _sweep(wd, xs, *, look_at=None, fail_at=None, **run_kwargs):
+    """Run ``task(x)`` over ``xs`` into ``wd``. The cell ``x == look_at``
+    records what `show` says while it runs; ``x == fail_at`` raises."""
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            if x == look_at:
+                SEEN.append(mushin.show(wd).progress)
+            if x == fail_at:
+                raise RuntimeError("boom")
+            return dict(score=float(x))
+
+    W().run(x=multirun(xs), working_dir=str(wd), **run_kwargs)
+
+
+def _counts(p) -> dict:
+    return {
+        k: getattr(p, k)
+        for k in (
+            "cells",
+            "completed",
+            "failed",
+            "skipped",
+            "running",
+            "queued",
+            "not_started",
+            "earlier",
+            "finished",
+        )
+    }
+
+
+def _run_id(wd) -> str:
+    return load_from_yaml(wd / "multirun.yaml").hydra.job.mushin_run_id
+
+
+def test_a_finished_run(tmp_path, capsys):
+    wd = tmp_path / "s"
+    before = datetime.now(UTC)
+    _sweep(wd, [0, 1, 2, 3])
+    capsys.readouterr()
+    res = mushin.show(wd)
+    p = res.progress
+    assert _counts(p) == dict(
+        cells=4,
+        completed=4,
+        failed=0,
+        skipped=0,
+        running=0,
+        queued=0,
+        not_started=0,
+        earlier=0,
+        finished=True,
+    )
+    assert p.done == 4
+    assert p.run_id == _run_id(wd)
+    # The run's manifest names it: that is what `finished` reads.
+    saved = json.loads((wd / MANIFEST_FILE).read_text())
+    assert saved["run_id"] == p.run_id
+    assert p.started.tzinfo is UTC
+    assert before - timedelta(minutes=1) <= p.started <= datetime.now(UTC)
+    line = str(p)
+    assert line == (
+        f"run {p.run_id[:8]}, started {p.started:%Y-%m-%d %H:%M} UTC: "
+        "4 of 4 cells done (4 completed); finished"
+    )
+    assert line.isascii()
+    # Printed after the table, which `.table` and str() keep as they were.
+    out = capsys.readouterr().out
+    assert out.rstrip("\n").endswith(line)
+    assert line not in res.table and line not in str(res)
+
+
+def test_mid_run_view_of_a_fresh_sweep(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2, 3], look_at=2)
+    (seen,) = SEEN
+    assert _counts(seen) == dict(
+        cells=4,
+        completed=2,
+        failed=0,
+        skipped=0,
+        running=1,
+        queued=0,
+        not_started=1,
+        earlier=0,
+        finished=False,
+    )
+    assert str(seen).endswith(
+        "2 of 4 cells done (2 completed), 1 running, 1 not started; not finished"
+    )
+
+
+def test_a_rerun_does_not_count_an_earlier_runs_cells(tmp_path):
+    # The same grid again, without resume: until the rerun reaches a cell,
+    # the cell's row is the first run's, completed. It counts as earlier,
+    # and the first run's manifest does not make the rerun finished.
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2, 3])
+    first = _run_id(wd)
+    _sweep(wd, [0, 1, 2, 3], look_at=2)
+    (seen,) = SEEN
+    assert seen.run_id != first
+    assert _counts(seen) == dict(
+        cells=4,
+        completed=2,
+        failed=0,
+        skipped=0,
+        running=1,
+        queued=0,
+        not_started=1,
+        earlier=1,
+        finished=False,
+    )
+    assert "; 1 row is from an earlier run; not finished" in str(seen)
+    after = mushin.show(wd).progress
+    assert (after.completed, after.earlier, after.finished) == (4, 0, True)
+
+
+def test_a_narrower_rerun_counts_its_own_grid(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2, 3])
+    _sweep(wd, [0, 1], look_at=1)
+    (seen,) = SEEN
+    # Dirs 2 and 3 hold the wider run's cells: rows, not this run's.
+    assert _counts(seen) == dict(
+        cells=2,
+        completed=1,
+        failed=0,
+        skipped=0,
+        running=1,
+        queued=0,
+        not_started=0,
+        earlier=2,
+        finished=False,
+    )
+    assert "; 2 rows are from earlier runs;" in str(seen)
+    # Once it finishes, its manifest scopes the table to its grid.
+    after = mushin.show(wd).progress
+    assert (after.cells, after.completed, after.earlier, after.finished) == (
+        2,
+        2,
+        0,
+        True,
+    )
+
+
+def test_a_run_that_raised_is_not_finished(tmp_path):
+    # on_error="raise" raises once the cells have run, before the manifest is
+    # written: every cell is settled, the earlier run's manifest stays, and
+    # the run is not finished.
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2])
+    with pytest.raises(RuntimeError, match="boom"):
+        _sweep(wd, [0, 1, 2], fail_at=1)
+    p = mushin.show(wd).progress
+    assert _counts(p) == dict(
+        cells=3,
+        completed=2,
+        failed=1,
+        skipped=0,
+        running=0,
+        queued=0,
+        not_started=0,
+        earlier=0,
+        finished=False,
+    )
+    assert str(p).endswith("3 of 3 cells done (2 completed, 1 failed); not finished")
+
+
+def test_failures_under_nan_finish(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2], fail_at=1, on_error="nan")
+    p = mushin.show(wd).progress
+    assert (p.completed, p.failed, p.finished) == (2, 1, True)
+
+
+def test_cells_sample_left_out_count_as_skipped(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2, 3], sample=2)
+    p = mushin.show(wd).progress
+    assert (p.cells, p.completed, p.skipped, p.not_started, p.finished) == (
+        4,
+        2,
+        2,
+        0,
+        True,
+    )
+    assert "4 of 4 cells done (2 completed, 2 skipped)" in str(p)
+
+
+def test_a_resume_counts_the_cells_it_reuses(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2, 3], fail_at=1, on_error="nan")
+    first = _run_id(wd)
+    # The resume re-runs only the failed cell 1: a reused cell does not call
+    # the task, so the view is taken from cell 1. By then the resume has
+    # reached cell 0 and recorded it, reused, as its own; cells 2 and 3 are
+    # still the first run's rows.
+    _sweep(wd, [0, 1, 2, 3], look_at=1, resume=True)
+    (seen,) = SEEN
+    assert seen.run_id != first
+    assert _counts(seen) == dict(
+        cells=4,
+        completed=1,
+        failed=0,
+        skipped=0,
+        running=1,
+        queued=0,
+        not_started=2,
+        earlier=2,
+        finished=False,
+    )
+    after = mushin.show(wd).progress
+    assert (after.completed, after.failed, after.finished) == (4, 0, True)
+
+
+def test_no_progress_without_a_named_run(tmp_path, capsys):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    (wd / "multirun.yaml").unlink()
+    capsys.readouterr()
+    res = mushin.show(wd)
+    assert res.progress is None
+    assert capsys.readouterr().out.rstrip("\n") == res.table
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda text: text.replace("mushin_run_id:", "not_a_run_id:"),
+        lambda text: "{ not: [valid yaml",
+    ],
+    ids=["unnamed", "corrupt"],
+)
+def test_no_progress_from_a_multirun_yaml_that_names_no_run(tmp_path, edit):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    path = wd / "multirun.yaml"
+    path.write_text(edit(path.read_text()))
+    assert mushin.show(wd).progress is None
+
+
+def test_a_manifest_from_before_run_ids_finishes_nothing(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    path = wd / MANIFEST_FILE
+    saved = json.loads(path.read_text())
+    del saved["run_id"]
+    path.write_text(json.dumps(saved))
+    p = mushin.show(wd).progress
+    assert (p.completed, p.finished) == (2, False)
+
+
+def test_cells_in_nested_dirs_give_no_progress(tmp_path):
+    # `show` reads the root's direct children only, so it would count none.
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1])
+    path = wd / "multirun.yaml"
+    text = path.read_text()
+    assert "subdir: ${hydra.job.num}" in text
+    path.write_text(
+        text.replace("subdir: ${hydra.job.num}", "subdir: a/${hydra.job.num}")
+    )
+    assert mushin.show(wd).progress is None
+
+
+def test_another_sweeper_leaves_the_cell_count_unknown(tmp_path):
+    wd = tmp_path / "s"
+    _sweep(wd, [0, 1, 2])
+    path = wd / "multirun.yaml"
+    text = path.read_text()
+    basic = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
+    assert basic in text
+    path.write_text(text.replace(basic, "my_pkg.MySweeper"))
+    p = mushin.show(wd).progress
+    assert (p.cells, p.not_started, p.completed) == (None, None, 3)
+    assert "3 cells done (3 completed); finished" in str(p)
+
+
+def test_queued_rows_count_for_their_own_run_only(tmp_path):
+    # Hand-written: a launch file of the latest run and a leftover one of an
+    # earlier run. Only the latest run's queued cells count as queued.
+    from mushin._resume import write_cell_status
+
+    latest, older = "b" * 32, "a" * 32
+    (tmp_path / "multirun.yaml").write_text(
+        "hydra:\n"
+        "  sweep:\n"
+        "    dir: .\n"
+        "    subdir: ${hydra.job.num}\n"
+        "  sweeper:\n"
+        f"    _target_: {'hydra._internal.core_plugins.basic_sweeper.BasicSweeper'}\n"
+        "  overrides:\n"
+        "    task:\n"
+        "    - lr=0.1,0.2,0.3\n"
+        "  job:\n"
+        f"    mushin_run_id: '{latest}'\n"
+    )
+    d = tmp_path / "0"
+    d.mkdir()
+    write_cell_status(
+        d, status="completed", combo={"lr": 0.1}, attempt=1, run_id=latest
+    )
+    for run, num, lr in ((latest, 1, 0.2), (older, 2, 0.3)):
+        path = tmp_path / "mushin_jobs" / f"{run}.{num}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "run_id": run,
+                    "executor": "slurm",
+                    "folder": str(tmp_path / ".submitit"),
+                    "clusters": None,
+                    "host": "login1",
+                    "depth": 1,
+                    "cells": [{"num": num, "job_id": f"7_{num}", "combo": {"lr": lr}}],
+                }
+            )
+        )
+    res = mushin.show(tmp_path)
+    assert sorted(r["status"] for r in res.rows) == ["completed", "queued", "queued"]
+    p = res.progress
+    assert (p.cells, p.completed, p.queued, p.earlier, p.not_started) == (
+        3,
+        1,
+        1,
+        1,
+        1,
+    )
+    assert "1 of 3 cells done (1 completed), 1 queued, 1 not started" in str(p)
+
+
+def test_a_manifest_round_trips_its_run_id(tmp_path):
+    Manifest(tmp_path, ["x"], run_id="e" * 32).save()
+    assert Manifest.load_or_new(tmp_path, []).run_id == "e" * 32
+    Manifest(tmp_path, ["x"]).save()
+    assert "run_id" not in json.loads((tmp_path / MANIFEST_FILE).read_text())
+    assert Manifest.load_or_new(tmp_path, []).run_id is None

@@ -321,6 +321,7 @@ class Manifest:
         notes: str | None = None,
         tags: list[str] | None = None,
         interpolated: dict | None = None,
+        run_id: str | None = None,
     ):
         self.root = Path(root)
         self.params = list(params)
@@ -331,6 +332,12 @@ class Manifest:
         # The coordinates the run gave each swept axis whose override holds
         # an interpolation, with the run's id (#353): {"run_id", "coords"}.
         self.interpolated = interpolated
+        # The run that wrote this manifest (`hydra.job.mushin_run_id`), so a
+        # reader can tell whether the latest run (the one multirun.yaml
+        # names) has finished, or the file is an earlier run's: a run that
+        # raises, or is killed, writes none and leaves the last one in place.
+        # None for a manifest from before it was recorded.
+        self.run_id = run_id
 
     @classmethod
     def load_or_new(cls, root, params: list[str]) -> Manifest:
@@ -363,6 +370,7 @@ class Manifest:
                 notes=d.get("notes"),
                 tags=d.get("tags"),
                 interpolated=d.get("interpolated"),
+                run_id=d["run_id"] if isinstance(d.get("run_id"), str) else None,
             )
         return cls(root, params)
 
@@ -418,4 +426,6 @@ class Manifest:
             payload["tags"] = self.tags
         if self.interpolated:
             payload["interpolated"] = self.interpolated
+        if self.run_id is not None:
+            payload["run_id"] = self.run_id
         _atomic_write_json(self.root / MANIFEST_FILE, payload)
