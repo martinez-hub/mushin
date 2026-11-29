@@ -604,6 +604,7 @@ def test_the_config_is_composed_only_for_a_value_read_back_differently(monkeypat
 @example(text="1")
 @example(text="it's")
 @example(text="a b")
+@example(text="???")
 def test_a_swept_string_reaches_the_task_as_a_fixed_one_or_is_refused(
     tmp_path, typed, text
 ):
@@ -624,6 +625,23 @@ def test_a_swept_string_reaches_the_task_as_a_fixed_one_or_is_refused(
     fixed.run(a=multirun(["anchor"]), b=text, working_dir=str(base / "fixed"))
     swept = wf.to_xarray()["a_repr"].values.tolist()
     assert swept == fixed.to_xarray()["b_repr"].values.tolist()
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_the_missing_value_marker_is_refused_before_launch(tmp_path, typed):
+    """OmegaConf reads '???' as a missing value, so a cell swept to it ran
+    with the key unset and the run raised a KeyError after launching every
+    cell; it is refused first, a dry run included, beside other strings."""
+    make = _typed(str, "") if typed else _Seen
+    wd = tmp_path / "s"
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match=r"`a` sweeps the string '\?\?\?'"):
+            make().run(a=multirun(["x", "???"]), working_dir=str(wd), dry_run=dry_run)
+    assert not wd.exists()
+    # Other strings of question marks are not the marker.
+    wf = make()
+    wf.run(a=multirun(["??", "????"]), working_dir=str(wd))
+    assert sorted(wf.to_xarray()["a_repr"].values.tolist()) == ["'??'", "'????'"]
 
 
 class _SeenList(MultiRunMetricsWorkflow):

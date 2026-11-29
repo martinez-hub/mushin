@@ -1,0 +1,1 @@
+A sweep over the string `"???"` (`multirun(["???", ...])`) is now refused before launch, a dry run included, with a `ValueError` naming the key. OmegaConf reads `"???"` as a missing value wherever a config holds it, so the cell ran with the key unset, and the run raised a `KeyError` ("swept override ... not found in the job config") once its cells had been launched.
