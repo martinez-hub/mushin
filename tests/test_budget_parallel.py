@@ -432,11 +432,14 @@ def test_budget_expired_never_starts_the_clock(tmp_path, monkeypatch):
     compute, starts the clock, so a stray check cannot start it early."""
     root = tmp_path / "s"
     _cell(root, 0, monkeypatch)
-    copy = _copy(_runner(max_total_seconds=0.2))
+    # A budget the start itself fits in on a loaded runner: the cell that
+    # creates the start file dates it from before the create, so a slow
+    # create (0.2 s was too little on Windows CI) counts against it.
+    copy = _copy(_runner(max_total_seconds=1.0))
     assert copy._budget_expired() is False
     assert _start_files(root) == []
     assert copy.budget_id not in wf_mod._BUDGET_DEADLINES
-    time.sleep(0.3)
+    time.sleep(1.1)  # past the whole budget: a stray check started nothing
     assert copy._start_budget() is True  # the clock starts here, not above
     assert _start_files(root) == [copy.budget_start_path(root).name]
     assert copy._budget_expired() is False
