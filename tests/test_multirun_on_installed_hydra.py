@@ -3,18 +3,18 @@
 """Canary for sweeper construction breaking under the installed Hydra.
 
 Every ``mushin.sweep().run()`` is a Hydra multirun, and a multirun only happens
-if hydra-zen can build a sweeper from the installed hydra-core. That pairing has
-broken before: hydra-core 1.3.7 began refusing to instantiate the
-``hydra._internal`` sweeper target that hydra-zen named directly, which took out
-every sweep on a fresh install. hydra-zen 0.17.0 builds the sweeper through
-Hydra's plugin registry instead, and ``pyproject.toml`` floors hydra-zen above
-it (0.17.1, the first release that also imports on Python 3.15).
+if a sweeper can be built from the installed hydra-core. That has broken
+before: hydra-core 1.3.7 began refusing to instantiate the ``hydra._internal``
+sweeper target that hydra-zen, which launched mushin's sweeps then, named
+directly, which took out every sweep on a fresh install. hydra-zen 0.17.0 built
+the sweeper through Hydra's plugin registry instead. mushin now launches
+through Hydra's own multirun (``mushin._hydra.launch``), which does so itself.
 
 Sweeper construction happens in the one ``launch`` call every sweep goes
 through, so a break of that kind fails most of the suite at once. This file
 exists so that one of those failures is named for the cause: read it first. The
-``latest-deps`` CI job, which resolves new releases of both packages, is where
-it is expected to fire first.
+``latest-deps`` CI job, which resolves new releases of Hydra (pre-releases
+included), is where it is expected to fire first.
 """
 
 from __future__ import annotations

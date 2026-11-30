@@ -12,7 +12,7 @@ from hydra_zen import builds, instantiate, launch, load_from_yaml, make_config
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Trainer
 
-from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.lightning import HydraDDP
 from mushin.lightning._pl_main import task as pl_main_task
 from mushin.lightning.callbacks import MetricsCallback
@@ -99,7 +99,7 @@ def test_ddp_with_hydra_raises_misconfiguration():
         launch(
             Config,
             task_fn_raises,
-            version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
         )
 
 
@@ -172,7 +172,7 @@ def test_ddp_with_hydra_with_datamodule():
     launch(
         Config,
         task_fn_with_datamodule,
-        version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
     )
 
 
@@ -200,7 +200,7 @@ def test_ddp_with_hydra_runjob(num_jobs):
         task_fn,
         overrides,
         multirun=multirun,
-        version_base=resolve_version_base(VERSION_BASE_DEFAULT),  # type: ignore
+        **version_base_kwargs(VERSION_BASE_DEFAULT),  # type: ignore
     )
 
     if multirun:

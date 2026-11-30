@@ -27,19 +27,16 @@ import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.core.override_parser.types import Quote, QuotedString
 from hydra.core.utils import JobReturn, JobStatus
-from hydra_zen import hydra_list, launch, make_config, multirun, zen
+from hydra_zen import hydra_list, make_config, multirun, zen
 
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
-    forget_config,
     hydra_at_least_14,
+    initialized,
     job_return_value,
-    not_set,
-    resolve_version_base,
-    store_config,
-    version_base_kwargs,
+    launch,
     zen_resolves,
 )
 from ._hydra import load_yaml as load_from_yaml
@@ -58,11 +55,11 @@ T = TypeVar("T", list[Any], tuple[Any])
 T1 = TypeVar("T1")
 
 
-# hydra-zen's marker for "do not pass this to Hydra", in run()'s annotations.
 # `_VERSION_BASE_DEFAULT` ("1.3" on Hydra 1.3, not passed on 1.4, which
-# deprecates the parameter) comes from `_hydra`. Either way the workflow keeps
-# its per-job chdir behavior by setting `hydra.job.chdir=True` in run().
-_NotSet = not_set()
+# deprecates the parameter) and `_hydra.NotSet` ("do not pass version_base";
+# a caller's hydra-zen `_NotSet` means the same) come from `_hydra`. Either
+# way the workflow keeps its per-job chdir behavior by setting
+# `hydra.job.chdir=True` in run().
 
 
 def _mtime(path: Path) -> float:
@@ -272,35 +269,28 @@ def _composed_for_launch(
     version_base: Any,
 ) -> tuple[Any, set[str], set[str]]:
     """The config Hydra composes for this sweep before its sweeper writes the
-    jobs, composed as hydra-zen's ``launch`` composes it; which of ``names``
-    are config groups; and the config paths of the groups the sweep sweeps
-    (#319).
+    jobs, composed as `launch` composes it; which of ``names`` are config
+    groups; and the config paths of the groups the sweep sweeps (#319).
 
     The config is where a job's override lands: it holds the fields' types
     (a ``str`` field from a defaults-list group's config included, and none
     under ``to_dictconfig``) and names the sweeper. A config group's
     override names an option, not a value, and a swept group picks each
     job's schema for what lies under it, while this config holds only its
-    default's. ``cfg`` is stored under
-    ``config_name``, as ``launch`` is about to store it; ``initialize``
-    clears Hydra's global state on its way out. A compose that fails here
-    fails in ``launch`` too, from the same inputs, so it is not caught."""
-    from hydra import initialize
-    from hydra.core.global_hydra import GlobalHydra
+    default's. ``cfg`` is stored and Hydra initialized as `launch` does it
+    (`mushin._hydra.initialized`), which replaces what is stored under
+    ``config_name`` (`launch` stores it again, after this) and clears
+    Hydra's global state on its way out. A compose that fails here fails in
+    ``launch`` too, from the same inputs, so it is not caught."""
     from hydra.types import RunMode
-    from omegaconf import OmegaConf
 
-    if to_dictconfig and dataclasses.is_dataclass(cfg):
-        cfg = OmegaConf.create(OmegaConf.to_container(OmegaConf.structured(cfg)))
-    # Replacing what a previous run() stored there, without Hydra 1.4's
-    # warning for a name stored twice (`launch` stores it again, after this).
-    store_config(config_name, cfg)
-    with initialize(
-        config_path=None,
+    with initialized(
+        cfg,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
         job_name=job_name,
-        **version_base_kwargs(version_base),
-    ):
-        hydra = GlobalHydra.instance()
+        version_base=version_base,
+    ) as hydra:
         master = hydra.hydra.compose_config(
             config_name=config_name,
             overrides=list(overrides),
@@ -424,11 +414,18 @@ def _resolved_working_dir(working_dir) -> str:
     if "${" not in text:
         return text
     try:
-        from omegaconf import OmegaConf
-
-        return str(OmegaConf.create({"dir": text.replace("\\", "\\\\")})["dir"])
+        return _resolved_working_dir_or_raise(text)
     except Exception:  # noqa: BLE001 - checked as written
         return text
+
+
+def _resolved_working_dir_or_raise(working_dir) -> str:
+    """`_resolved_working_dir`, raising OmegaConf's error where it cannot
+    resolve, for a refusal to name the reason."""
+    from omegaconf import OmegaConf
+
+    text = str(working_dir)
+    return str(OmegaConf.create({"dir": text.replace("\\", "\\\\")})["dir"])
 
 
 def _quoted(text: str) -> str:
@@ -3648,7 +3645,7 @@ class BaseWorkflow:
         | None = zen,
         pre_task_fn_wrapper: Callable[[Callable[..., None]], Callable[[Any], None]]
         | None = zen,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         to_dictconfig: bool = False,
         config_name: str = "mushin_workflow",
         job_name: str = "mushin_workflow",
@@ -3831,6 +3828,34 @@ class BaseWorkflow:
 
         if resume and working_dir is None:
             raise ValueError("`resume=True` requires `working_dir` to be provided.")
+        # run() reads the sweep dir before the launch: to resume from its
+        # cells, and to refuse a second driver on a sweep whose submitit jobs
+        # still run (#345). A `${hydra:...}` resolves only inside the launch,
+        # so both would read the text instead, and a resume re-ran every
+        # cell. Hydra 1.3 failed such a dir in the launch ("HydraConfig was
+        # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
+        # the same on both.
+        # A `${hydra:...}` is refused by its text: resolved here it would read
+        # whatever HydraConfig the process holds (a Hydra app's own, or one an
+        # earlier launch left), not the sweep's.
+        if working_dir is not None and (
+            "${hydra:" in str(working_dir) or "${" in _resolved_working_dir(working_dir)
+        ):
+            if "${hydra:" in str(working_dir):
+                why = "resolves only inside the launch"
+                advice = "`${hydra:runtime.cwd}` is `os.getcwd()`"
+            else:  # an unset variable, an unknown resolver
+                try:
+                    _resolved_working_dir_or_raise(working_dir)
+                    why = "cannot be resolved before the launch"
+                except Exception as e:  # noqa: BLE001 - its message is the reason
+                    why = f"cannot be resolved ({type(e).__name__}: {e})"
+                advice = "or set what it reads"
+            raise ValueError(
+                f"`working_dir` {str(working_dir)!r} {why}, but run() reads the "
+                "sweep dir before the launch (to resume, and to refuse a second "
+                f"driver on a running sweep). Pass the dir itself: {advice}."
+            )
 
         if max_total_seconds is not None and max_total_seconds <= 0:
             raise ValueError(
@@ -4410,8 +4435,11 @@ class BaseWorkflow:
         _prior_manifest = None
         if resume:
             _prior_manifest = _PriorCells.from_manifest(
+                # The dir Hydra writes to, not the text of an interpolation
+                # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410).
                 Manifest.from_cell_status(
-                    Path(working_dir).resolve(), list(_swept_names)
+                    Path(_resolved_working_dir(working_dir)).resolve(),
+                    list(_swept_names),
                 )
             )
             # A resume whose grid shape differs from the prior sweep (an axis
@@ -4511,9 +4539,6 @@ class BaseWorkflow:
 
         # Run a Multirun over epsilons
         try:
-            # hydra-zen stores the task config under `config_name` without
-            # `replace=`: a second run() in one process would warn on Hydra 1.4.
-            forget_config(config_name)
             jobs = launch(
                 self.eval_task_cfg,
                 task_call,
@@ -4525,8 +4550,7 @@ class BaseWorkflow:
                     *_route_to_mushin_launchers(launch_overrides),
                     f"++hydra.job.mushin_run_id='{task_call.run_id}'",
                 ],
-                multirun=True,
-                version_base=resolve_version_base(version_base),
+                version_base=version_base,
                 to_dictconfig=to_dictconfig,
                 config_name=config_name,
                 job_name=job_name,
@@ -4932,7 +4956,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         launcher: str | None = None,
         launcher_config: Mapping[str, Any] | None = None,
         overrides: list[str] | None = None,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         target_job_dirs: Sequence[str | Path] | None = None,
         to_dictconfig: bool = False,
         config_name: str = "mushin_workflow",
@@ -6364,7 +6388,7 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
         pre_task_fn_wrapper: Callable[[Callable[..., None]], Callable[[Any], None]]
         | None = zen,
         target_job_dirs: Sequence[str | Path] | None = None,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         working_dir: str | None = None,
         sweeper: str | None = None,
         launcher: str | None = None,

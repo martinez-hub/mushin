@@ -3,11 +3,11 @@
 """A minimal sweeper plugin for ``tests/test_workflows.py``.
 
 Hydra's plugin registry admits a sweeper only if it is defined under the
-``hydra_plugins`` namespace package. hydra-zen's ``launch`` is moving onto that
-registry (mit-ll-responsible-ai/hydra-zen#885), after which a sweeper defined
-inside a test module is refused. Living here keeps the test valid on both the
-current and the upcoming hydra-zen. ``pyproject.toml`` puts ``tests/plugins``
-on ``pythonpath`` so Hydra's scanner finds it before any launch.
+``hydra_plugins`` namespace package. ``run()`` builds its sweeper through that
+registry (Hydra's own multirun does, as hydra-zen's ``launch`` has since
+mit-ll-responsible-ai/hydra-zen#885), so a sweeper defined inside a test module
+is refused. ``pyproject.toml`` puts ``tests/plugins`` on ``pythonpath`` so
+Hydra's scanner finds it before any launch.
 """
 
 import inspect

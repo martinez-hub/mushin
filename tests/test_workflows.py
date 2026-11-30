@@ -356,7 +356,7 @@ def test_xarray_from_loaded_workflow():
 def test_return_not_list_jobreturn():
     # `hydra/sweeper=local_test` is the plugin in tests/plugins/hydra_plugins/
     # mushin_test_sweeper: Hydra only admits sweepers defined under
-    # `hydra_plugins`, and hydra-zen's launch is moving onto Hydra's registry.
+    # `hydra_plugins`, and run() builds its sweeper through Hydra's registry.
     wf = MyWorkflow()
     wf.run(epsilon=multirun([1.0, 3.0, 2.0]), overrides=["hydra/sweeper=local_test"])
     assert wf.jobs == dict(hi=1)
@@ -1116,8 +1116,9 @@ def test_run_defaults_pin_chdir_and_version_base(tmp_path):
     # removed in Hydra 1.4). Hydra 1.4 deprecates version_base and warns
     # whenever it is given, and has no older defaults left to fall back to, so
     # there the default is not passed at all. Assert the mechanism at the
-    # launch boundary: reverting either default must fail here.
-    from mushin._hydra import hydra_at_least_14, not_set
+    # launch boundary, as what Hydra's `initialize` receives from what run()
+    # hands its launch: reverting either default must fail here.
+    from mushin._hydra import hydra_at_least_14, version_base_kwargs
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
@@ -1140,10 +1141,8 @@ def test_run_defaults_pin_chdir_and_version_base(tmp_path):
         mp.setattr(_wf_mod, "launch", _spy_launch)
         wf.run(seed=multirun([0, 1]), working_dir=str(tmp_path / "d"))
 
-    if hydra_at_least_14():
-        assert captured["version_base"] is not_set()
-    else:
-        assert captured["version_base"] == "1.3"
+    expected = {} if hydra_at_least_14() else {"version_base": "1.3"}
+    assert version_base_kwargs(captured["version_base"]) == expected
     assert "hydra.job.chdir=True" in captured["overrides"]
     # behavior preserved: the sweep still assembles a labeled dataset
     assert wf.to_xarray().sizes == {"seed": 2}

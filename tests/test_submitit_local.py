@@ -35,7 +35,7 @@ from mushin import multirun  # noqa: E402
 from mushin._hydra import (  # noqa: E402
     VERSION_BASE_DEFAULT,
     execution_whitelist,
-    resolve_version_base,
+    version_base_kwargs,
 )
 from mushin._resume import snapshot_run_stamp  # noqa: E402
 from mushin.workflows import MultiRunMetricsWorkflow  # noqa: E402
@@ -317,7 +317,7 @@ def test_a_plain_hydra_task_on_mushins_launcher_sees_the_plugins_error(
                 f"hydra.sweep.dir={tmp_path / 's'}",
             ],
             multirun=True,
-            version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
         )
     # Only mushin's runner names its jobs for `show` (#345), and another
     # task is not even tried.

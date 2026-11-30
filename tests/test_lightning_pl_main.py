@@ -37,7 +37,7 @@ import pytest
 from hydra_zen import builds, launch, make_config
 from pytorch_lightning import Trainer
 
-from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.testing.lightning import SimpleDataModule, SimpleLightningModule
 
 # CPU-only and deliberately tiny: `fast_dev_run` runs a single batch through
@@ -76,7 +76,7 @@ def _job_dir(tmp_path: Path) -> Path:
         Config,
         _noop,  # the parent does nothing; the child is under test
         [f"hydra.run.dir={out}"],
-        version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
         with_log_configuration=True,
     )
     # NB: `job.working_dir` is the ORIGINAL cwd, not the job dir — under

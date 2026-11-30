@@ -423,7 +423,9 @@ carrying a callable there, which is why the floor is 1.3.7.
 
 ## Hydra 1.4
 
-mushin runs on hydra-core 1.3 and 1.4. On 1.4, four things differ:
+mushin runs on hydra-core 1.3 and 1.4. `run()` launches each sweep through
+Hydra's own multirun, as `--multirun` on the command line does. On 1.4, five
+things differ:
 
 - **`version_base`.** Hydra 1.4 deprecates the parameter and warns whenever
   it is given. `run()`'s default (`"1.3"`) is then not passed at all, since
@@ -432,12 +434,19 @@ mushin runs on hydra-core 1.3 and 1.4. On 1.4, four things differ:
   which warns, and raises for one it no longer supports, such as `"1.1"`.
 - **A config-group option chosen through a resolver** is refused before
   launch (see [Sweep-axis support and limits](#sweep-axis-support-and-limits)).
+- **Hydra callbacks end cleanly.** `run()` launches through Hydra's own
+  multirun, which on 1.4 calls a callback's `on_multirun_end` even when a
+  cell raises, where 1.3 calls it only when the sweep returns. A
+  `working_dir` that names `${hydra:...}` is refused on every Hydra: it
+  resolves only inside the launch, and `run()` reads the sweep dir before it
+  (to resume, and to refuse a second driver on a running sweep). Pass the
+  dir itself; `${hydra:runtime.cwd}` is `os.getcwd()`.
 - **Reading a sweep back.** OmegaConf 2.4.1, which Hydra 1.4 requires, by
   default refuses a YAML file of more than 10,000 nodes, which a config
   holding one long fixed list passes. mushin reads its own sweep files with a
   limit of 10,000,000 nodes instead, unless you set
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
-  than 1,000 levels deep is refused with a `RecursionError`: OmegaConf raises
+  than 500 levels deep is refused with a `RecursionError`: OmegaConf raises
   one past about 80 levels of mappings anyway, but 2.4.1 crashes the process
   on a file nested some 30,000 levels deep.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
