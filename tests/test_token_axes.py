@@ -551,3 +551,49 @@ def test_with_the_flag_off_nothing_is_a_token_axis(tmp_path):
     hydra = OmegaConf.load(wd / "0" / ".hydra" / "hydra.yaml").hydra
     assert hydra.sweeper._target_.startswith("hydra._internal")
     assert not any("_mushin_" in o for o in _task_overrides(wd))
+
+
+# --- 8. a HydraDDP child rank reads the values -------------------------------
+
+
+@pytest.mark.usefixtures("tokens_on")
+@pytest.mark.filterwarnings("ignore::UserWarning", "ignore::DeprecationWarning")
+def test_a_hydra_ddp_child_rank_reads_the_values(tmp_path):
+    """HydraDDP starts each child rank from the job's saved config.yaml, so
+    that file must hold the values. Two CPU processes over gloo: the GPU
+    tests skip without two GPUs."""
+    pytest.importorskip("pytorch_lightning")
+    from hydra_zen import builds, make_config
+    from pytorch_lightning import Trainer
+
+    from mushin.lightning import HydraDDP
+    from mushin.testing.lightning import SimpleLightningModule
+
+    trainer = builds(
+        Trainer,
+        max_epochs=1,
+        accelerator="cpu",
+        devices=2,
+        strategy=builds(HydraDDP),
+        fast_dev_run=True,
+        enable_progress_bar=False,
+        logger=False,
+        enable_checkpointing=False,
+    )
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(trainer, module, tag):
+            trainer.fit(module)
+            tag = OmegaConf.to_container(tag) if OmegaConf.is_config(tag) else tag
+            return dict(r=repr(tag))
+
+    values = [None, "it's", {"a b": [None]}]
+    wd = tmp_path / "s"
+    wf = W(make_config(trainer=trainer, module=builds(SimpleLightningModule)))
+    wf.run(working_dir=str(wd), tag=multirun(values))
+    assert [str(r) for r in wf.to_xarray()["r"].values] == [repr(v) for v in values]
+    for i, v in enumerate(values):
+        child = OmegaConf.load(wd / str(i) / ".pl_hydra_rank_1" / "config.yaml")
+        assert child.tag == v if v is not None else child.tag is None
+        assert not [k for k in child if str(k).startswith("_mushin")]
