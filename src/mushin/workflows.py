@@ -3999,6 +3999,27 @@ class BaseWorkflow:
                         "distinct values, or add a separate axis (e.g. seed) for "
                         "repeat trials."
                     )
+                # Hydra's `choice()` takes no null element (its arguments are
+                # typed), so an axis holding None failed with Hydra's parse
+                # error, in a dry run too, out of the grid count below. A
+                # comma sweep takes one, so the error names it; None inside a
+                # list or dict element is written as `null` there and runs.
+                if any(item is None for item in v):
+                    if len(v) > 1:
+                        raw = ",".join(_to_override_element(item) for item in v)
+                        advice = (
+                            "Sweep it with a raw comma sweep in place of "
+                            f"`{k}=multirun(...)`: "
+                            f"`overrides=[{f'{prefix}{k}={raw}'!r}]`. Each "
+                            "value then reaches its job as Hydra reads it "
+                            "there; a quoted string keeps its quotes."
+                        )
+                    else:
+                        advice = f"Pass it as a fixed value: `{k}=None`."
+                    raise ValueError(
+                        f"`{k}` sweeps None, which Hydra's choice(), the sweep "
+                        f"`multirun` writes, does not accept. {advice}"
+                    )
                 # Build a Hydra `choice(...)` sweep rather than a comma-joined
                 # string. `choice(...)` always yields a sweep – even for a
                 # single element (so length-1 multiruns remain swept dimensions)
