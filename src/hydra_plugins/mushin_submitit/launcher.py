@@ -40,8 +40,10 @@ mushin's runner.
 
 import contextlib
 import copy
+import inspect
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -284,10 +286,13 @@ if _plugin_launcher is not None:
             return settled
 
         def _submit(self, job_overrides, initial_job_idx, skip=()):
-            """hydra-submitit-launcher 1.2.0's `launch()` up to its submission,
+            """hydra-submitit-launcher 1.4's `launch()` up to its submission,
             but for the cells in ``skip``, which need no job
             (`tests/test_submitit_launcher.py` pins that body, so a
-            plugin release that changes it fails until this is compared)."""
+            plugin release that changes it fails until this is compared).
+            1.2.0's differs only in leaving ``python`` out of
+            ``specific_init_keys``; its config has no ``python`` field, so
+            on 1.2.0 the key changes nothing."""
             import submitit
 
             assert self.config is not None
@@ -297,7 +302,7 @@ if _plugin_launcher is not None:
             params = self.params
             # build executor
             init_params = {"folder": self.params["submitit_folder"]}
-            specific_init_keys = {"max_num_timeout"}
+            specific_init_keys = {"max_num_timeout", "python"}
 
             init_params.update(
                 **{
@@ -552,7 +557,13 @@ if _plugin_launcher is not None:
             (`tests/test_submitit_launcher.py` pins the part of `run_job`
             mirrored here), in the driver, with the global HydraConfig set to
             the job's config inside and restored after. ``job_id`` is the
-            scheduler's, or ``driver_<n>`` for a cell the driver settles."""
+            scheduler's, or ``driver_<n>`` for a cell the driver settles.
+
+            On Hydra 1.4, ``hydra.job.env_set`` is resolved before the Hydra
+            config is copied, as `run_job` does there (`_resolve_env_set`).
+            1.4's `run_job` also runs the job under the launch's execution
+            whitelist, which governs `instantiate`; composing a config calls
+            none, so that part is not mirrored."""
             from hydra.core.hydra_config import HydraConfig
 
             assert self.hydra_context is not None and self.config is not None
@@ -580,9 +591,14 @@ if _plugin_launcher is not None:
                     with open_dict(task_cfg):
                         del task_cfg["hydra"]
                 ret.cfg = task_cfg
-                ret.hydra_cfg = copy.deepcopy(HydraConfig.instance().cfg)
+                hydra_cfg = HydraConfig.instance().cfg
+                if _RUN_JOB_RESOLVES_ENV_SET:
+                    _resolve_env_set(hydra_cfg.hydra.job.env_set)
+                ret.hydra_cfg = copy.deepcopy(hydra_cfg)
                 ret.overrides = OmegaConf.to_container(config.hydra.overrides.task)
-                # run_job's rule; mushin sets chdir, so this is the cell dir.
+                # run_job's rule (1.4's exactly; 1.3's also changes into the
+                # dir when chdir is unset under version_base < 1.2). mushin
+                # sets chdir, so this is the cell dir.
                 chdir = config.hydra.job.chdir
                 ret.working_dir = output_dir if chdir else os.getcwd()
                 yield ret
@@ -613,6 +629,44 @@ if _plugin_launcher is not None:
                     "record holds one, which stands for it (#345)"
                 )
             return ret
+
+    def _hydra_at_least_14() -> bool:
+        import hydra
+
+        major, minor = (int(n) for n in re.findall(r"\d+", hydra.__version__)[:2])
+        return (major, minor) >= (1, 4)
+
+    # Whether Hydra's `run_job` resolves `hydra.job.env_set` in place before
+    # it copies the Hydra config, as 1.4's does (a job's `.hydra/hydra.yaml`
+    # holds the values; 1.3 copies them as written). No API marks it, so it
+    # goes by version; `tests/test_submitit_launcher.py` checks this flag
+    # against each `run_job` it knows, so a release that changes it fails
+    # there.
+    _RUN_JOB_RESOLVES_ENV_SET = _hydra_at_least_14()
+
+    def _resolve_env_set(env_set) -> None:
+        """Resolve ``hydra.job.env_set`` in place, as Hydra 1.4's `run_job`
+        does before it copies the Hydra config, so a cell the driver settles
+        gets the ``.hydra/hydra.yaml`` its job would write. All or nothing,
+        and not at all when a value reads the environment
+        (``${oc.env:...}``, which the job's may hold differently) or cannot
+        be resolved here: then they stay as written, as on Hydra 1.3, and
+        the runner, which reads that text (`_reads_environment`), leaves
+        such a cell to its job."""
+        from mushin.workflows import _ENV_READ
+
+        if not OmegaConf.is_dict(env_set):
+            return
+        written = OmegaConf.to_container(env_set, resolve=False)
+        if any(isinstance(v, str) and _ENV_READ.search(v) for v in written.values()):
+            return
+        try:
+            values = OmegaConf.to_container(env_set, resolve=True)
+        except Exception:  # noqa: BLE001 - its job resolves them
+            return
+        with read_write(env_set):
+            for key, value in values.items():
+                env_set[key] = value
 
     def _outcome(job, collects):
         """A job's ``(results, error, ended)``: its results, or the error
@@ -1175,15 +1229,27 @@ if _plugin_launcher is not None:
         _target_: str = "hydra_plugins.mushin_submitit.launcher.MushinLocalLauncher"
         cells_per_job: int = 1
 
+    # Replacing what is there: Hydra 1.4 warns of a name stored twice (and
+    # says 1.5 will raise), which happens when this module first runs in a
+    # process whose ConfigStore already holds these entries, as in a worker
+    # that restores the driver's Hydra state and then scans the plugins.
+    # Hydra 1.3 has no `replace=`, and replaces silently.
+    _replace = (
+        {"replace": True}
+        if "replace" in inspect.signature(ConfigStore.store).parameters
+        else {}
+    )
     ConfigStore.instance().store(
         group="hydra/launcher",
         name="mushin_submitit_slurm",
         node=MushinSlurmQueueConf(),
         provider="mushin",
+        **_replace,
     )
     ConfigStore.instance().store(
         group="hydra/launcher",
         name="mushin_submitit_local",
         node=MushinLocalQueueConf(),
         provider="mushin",
+        **_replace,
     )

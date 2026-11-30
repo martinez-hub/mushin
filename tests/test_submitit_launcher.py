@@ -87,9 +87,14 @@ def test_the_submission_is_the_plugins_own():
         for line in theirs.splitlines()
         if line.strip() and not line.strip().startswith("#")
     )
-    assert hashlib.sha256(code.encode()).hexdigest() == (
-        "51b35854f952463663508f230f5a860c435689c329bb2a184b1cc876ffb69a2e"
-    ), f"hydra-submitit-launcher {stock.__version__} changed launch()"
+    # Each release's `launch()` that `_submit` has been compared with.
+    known = {
+        "51b35854f952463663508f230f5a860c435689c329bb2a184b1cc876ffb69a2e": "1.2.0",
+        "6a92ac106952a8f62ca91b0192a4844c68f0e4cb05eeea03241f533be1342cd7": "1.4",
+    }
+    assert hashlib.sha256(code.encode()).hexdigest() in known, (
+        f"hydra-submitit-launcher {stock.__version__} changed launch()"
+    )
 
     def body(source, start, end):
         lines = textwrap.dedent(source).splitlines()
@@ -126,33 +131,116 @@ def test_the_submission_is_the_plugins_own():
     assert lines[-1].startswith("jobs = executor.map_array")
     copied = "\n".join(lines)
     # The copy's only edits: names it reaches through the plugin's modules,
-    # and the builtin generic.
-    original = original.replace(
-        "structured(BaseQueueConf)", "structured(_plugin_config.BaseQueueConf)"
-    ).replace("List[Any]", "list[Any]")
+    # and the builtin generic (1.2.0's spelling; 1.4 has the copy's). The
+    # copy is 1.4's: 1.2.0 leaves `python` out of the executor's init keys,
+    # and its config has no `python` field, so there the key changes nothing.
+    original = (
+        original.replace(
+            "structured(BaseQueueConf)", "structured(_plugin_config.BaseQueueConf)"
+        )
+        .replace("List[Any]", "list[Any]")
+        .replace(
+            'specific_init_keys = {"max_num_timeout"}',
+            'specific_init_keys = {"max_num_timeout", "python"}',
+        )
+    )
     assert copied == original
 
 
-def test_the_job_is_composed_as_hydras_run_job_composes_it():
-    """`_dead_return` mirrors the part of Hydra's `run_job` that places a job
-    (its dir, `runtime.output_dir`, the JobReturn's fields, the chdir rule).
-    A hydra-core release that changes that part fails here: compare it with
-    `_dead_return`, then update the digest."""
-    from hydra.core.utils import run_job
+def test_the_plugin_registers_its_launchers_again_without_a_warning():
+    """Hydra 1.4 warns when a ConfigStore name is stored twice, which happens
+    when this module first runs in a process that already holds its entries
+    (a worker that restores the driver's Hydra state, then scans plugins)."""
+    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    code = (
+        "import importlib, warnings\n"
+        "from hydra_plugins.mushin_submitit import launcher\n"
+        "warnings.simplefilter('error')\n"
+        "importlib.reload(launcher)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
 
-    lines = inspect.getsource(run_job).splitlines()
+
+def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatch):
+    """hydra-submitit-launcher 1.4's `python` (the interpreter a SLURM job
+    runs) is an argument of the executor's constructor, which
+    `update_parameters` refuses: `_submit` sends it as 1.4's `launch()`."""
+    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import submitit
+    from omegaconf import OmegaConf
+
+    from hydra_plugins.mushin_submitit.launcher import MushinSlurmLauncher
+
+    seen = {}
+
+    class Executor:
+        def __init__(self, cluster, **kwargs):
+            seen["init"] = kwargs
+
+        def update_parameters(self, **kwargs):
+            seen["params"] = kwargs
+
+        def map_array(self, fn, *args):
+            return []
+
+    monkeypatch.setattr(submitit, "AutoExecutor", Executor)
+    launcher = MushinSlurmLauncher(
+        submitit_folder=str(tmp_path / "%j"), python="/opt/py", timeout_min=1
+    )
+    launcher.config = OmegaConf.create({"hydra": {"sweep": {"dir": str(tmp_path)}}})
+    launcher._submit([["seed=0"]], 0)
+    assert seen["init"]["slurm_python"] == "/opt/py"
+    assert not [k for k in seen["params"] if k.endswith("python")]
+
+
+def test_the_job_is_composed_as_hydras_run_job_composes_it():
+    """`_composed` mirrors the part of Hydra's `run_job` that places a job
+    (its dir, `runtime.output_dir`, the JobReturn's fields, `env_set`, the
+    chdir rule). A hydra-core release that changes that part fails here:
+    compare it with `_composed`, then add its digest, with whether it
+    resolves `hydra.job.env_set` before copying the Hydra config."""
+    from hydra.core import utils
+
+    from hydra_plugins.mushin_submitit import launcher as ours
+
+    def digest_of(text):
+        code = "\n".join(
+            line.strip()
+            for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    # Hydra 1.4 moved run_job's body into `_run_job`, which run_job calls
+    # under the launch's execution whitelist. `_composed` leaves that out (it
+    # governs `instantiate`, which composing calls none of), so a wrapper that
+    # comes to do more fails here too.
+    if hasattr(utils, "_run_job"):
+        assert digest_of(inspect.getsource(utils.run_job)) in {
+            # hydra-core 1.4
+            "ab369535d836ef384cc1770ede9d6af832439ceeae40e1c37e1ab5985e8d2b0e",
+        }
+    source = inspect.getsource(getattr(utils, "_run_job", utils.run_job))
+    lines = source.splitlines()
     i = next(n for n, line in enumerate(lines) if "job_dir_key))" in line)
     j = next(
         n for n, line in enumerate(lines) if "ret.working_dir = os.getcwd()" in line
     )
-    code = "\n".join(
-        line.strip()
-        for line in lines[i : j + 1]
-        if line.strip() and not line.strip().startswith("#")
-    )
-    assert hashlib.sha256(code.encode()).hexdigest() == (
-        "7990aa89eac439de7d4fffa47c6f5efa2c54eceb00d79664060797ee743e91fa"
-    )
+    # Each run_job compared with `_composed`, and whether it resolves
+    # `hydra.job.env_set` in place before it copies the Hydra config.
+    known = {
+        # hydra-core 1.3.7, 1.3.8
+        "7990aa89eac439de7d4fffa47c6f5efa2c54eceb00d79664060797ee743e91fa": False,
+        # hydra-core 1.4
+        "16085383eec8a2c445a994cd5fcfbe1904d3bc8ec51d95279bbec3a6e89f77dc": True,
+    }
+    digest = digest_of("\n".join(lines[i : j + 1]))
+    assert digest in known
+    if ours._plugin_launcher is not None:
+        assert ours._RUN_JOB_RESOLVES_ENV_SET is known[digest]
 
 
 def test_recording_a_dead_cell_never_fails_the_run(tmp_path):

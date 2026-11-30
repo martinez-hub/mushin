@@ -1037,6 +1037,57 @@ def test_setting_variables_alone_still_settles_in_the_driver(tmp_path):
     assert len(_job_dirs(wd)) == submitted
 
 
+def _env_sets(wd: Path, cells) -> list:
+    from omegaconf import OmegaConf
+
+    return [
+        OmegaConf.to_container(
+            OmegaConf.load(wd / cell / ".hydra" / "hydra.yaml").hydra.job.env_set,
+            resolve=False,
+        )
+        for cell in cells
+    ]
+
+
+def test_a_settled_cell_holds_env_set_as_its_job_would(tmp_path):
+    """The `.hydra/` snapshot the driver writes for a cell it settles holds
+    `hydra.job.env_set` as the job's own does: resolved under Hydra 1.4,
+    whose run_job resolves it before saving, as written under 1.3."""
+    wd = tmp_path / "s"
+    sweep = dict(
+        seed=multirun([0, 1]),
+        working_dir=str(wd),
+        overrides=["++hydra.job.env_set.MUSHIN_TEST_N=n${hydra:job.num}"],
+    )
+    tasks.record_pid.run(**sweep, **LOCAL)
+    by_jobs = _env_sets(wd, ("0", "1"))
+    submitted = len(_job_dirs(wd))
+    tasks.record_pid.run(**sweep, resume=True, **LOCAL)
+    assert len(_job_dirs(wd)) == submitted  # both settled in the driver
+    assert _env_sets(wd, ("0", "1")) == by_jobs
+
+
+def test_variables_read_from_the_drivers_environment_leave_cells_to_jobs(
+    tmp_path, monkeypatch
+):
+    """`hydra.job.env_set` reading a variable the driver holds too is not
+    resolved in the driver (a job resolves it in its own environment), so
+    the runner still sees that it reads the environment and leaves each
+    cell to its job."""
+    monkeypatch.setenv("MUSHIN_TEST_N", "1")
+    wd = tmp_path / "s"
+    sweep = dict(
+        seed=multirun([0, 1]),
+        working_dir=str(wd),
+        overrides=["++hydra.job.env_set.MUSHIN_JOB=${oc.env:MUSHIN_TEST_N}"],
+    )
+    tasks.record_pid.run(**sweep, **LOCAL)
+    submitted = len(_job_dirs(wd))
+    again = tasks.record_pid.run(**sweep, resume=True, **LOCAL)
+    assert len(_job_dirs(wd)) == submitted + 2
+    assert again["v"].values.tolist() == [0.0, 1.0]
+
+
 def test_settling_is_best_effort_under_warnings_as_errors(tmp_path, monkeypatch):
     import warnings
 
