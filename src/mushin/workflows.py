@@ -414,11 +414,18 @@ def _resolved_working_dir(working_dir) -> str:
     if "${" not in text:
         return text
     try:
-        from omegaconf import OmegaConf
-
-        return str(OmegaConf.create({"dir": text.replace("\\", "\\\\")})["dir"])
+        return _resolved_working_dir_or_raise(text)
     except Exception:  # noqa: BLE001 - checked as written
         return text
+
+
+def _resolved_working_dir_or_raise(working_dir) -> str:
+    """`_resolved_working_dir`, raising OmegaConf's error where it cannot
+    resolve, for a refusal to name the reason."""
+    from omegaconf import OmegaConf
+
+    text = str(working_dir)
+    return str(OmegaConf.create({"dir": text.replace("\\", "\\\\")})["dir"])
 
 
 def _quoted(text: str) -> str:
@@ -3829,11 +3836,20 @@ class BaseWorkflow:
         # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
         # the same on both.
         if working_dir is not None and "${" in _resolved_working_dir(working_dir):
+            if "${hydra:" in str(working_dir):
+                why = "resolves only inside the launch"
+                advice = "`${hydra:runtime.cwd}` is `os.getcwd()`"
+            else:  # an unset variable, an unknown resolver
+                try:
+                    _resolved_working_dir_or_raise(working_dir)
+                    why = "cannot be resolved before the launch"
+                except Exception as e:  # noqa: BLE001 - its message is the reason
+                    why = f"cannot be resolved ({type(e).__name__}: {e})"
+                advice = "or set what it reads"
             raise ValueError(
-                f"`working_dir` {str(working_dir)!r} resolves only inside the "
-                "launch, but run() reads the sweep dir before it (to resume, "
-                "and to refuse a second driver on a running sweep). Pass the "
-                "dir itself: `${hydra:runtime.cwd}` is `os.getcwd()`."
+                f"`working_dir` {str(working_dir)!r} {why}, but run() reads the "
+                "sweep dir before the launch (to resume, and to refuse a second "
+                f"driver on a running sweep). Pass the dir itself: {advice}."
             )
 
         if max_total_seconds is not None and max_total_seconds <= 0:

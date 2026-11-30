@@ -667,6 +667,22 @@ def test_a_working_dir_only_the_launch_resolves_is_refused(tmp_path, monkeypatch
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_working_dir_that_cannot_resolve_is_refused_with_its_reason(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MUSHIN_TEST_UNSET_ROOT", raising=False)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            return dict(val=float(seed))
+
+    with pytest.raises(ValueError, match="cannot be resolved .*MUSHIN_TEST_UNSET_ROOT"):
+        W().run(seed=multirun([0]), working_dir="${oc.env:MUSHIN_TEST_UNSET_ROOT}/d")
+    assert list(tmp_path.iterdir()) == []
+
+
 #: The cells `CountsCalls` ran, by seed.
 _CALLS: list[int] = []
 
