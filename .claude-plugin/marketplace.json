@@ -5,7 +5,7 @@
     "url": "https://github.com/martinez-hub"
   },
   "metadata": {
-    "description": "Plugins for mushin, the boilerplate-free sweep engine built on hydra-zen."
+    "description": "Plugins for mushin, the boilerplate-free sweep engine built on Hydra."
   },
   "plugins": [
     {

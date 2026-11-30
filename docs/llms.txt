@@ -1,6 +1,6 @@
 # mushin
 
-> Boilerplate-free, reproducible machine-learning experiment sweeps: a framework-agnostic sweep engine built on hydra-zen, with first-class PyTorch Lightning integration. Decorate an experiment, sweep its parameters, and get the results back as a labeled `xarray.Dataset`.
+> Boilerplate-free, reproducible machine-learning experiment sweeps: a framework-agnostic sweep engine built on Hydra, with first-class PyTorch Lightning integration. Decorate an experiment, sweep its parameters, and get the results back as a labeled `xarray.Dataset`.
 
 Facts to get right when writing code that uses mushin:
 

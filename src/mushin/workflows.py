@@ -3851,7 +3851,11 @@ class BaseWorkflow:
             # nothing. Then as a Python string literal, so the line pastes as
             # written whatever quotes or backslashes the value holds: JSON's
             # is one, and always double-quoted.
-            override = json.dumps(f"++wait={_override_value(wait)}", ensure_ascii=False)
+            # hydra-zen's markers as run()'s own (a choice() sweep, not a list).
+            override = json.dumps(
+                f"++wait={_override_value(as_mushin_marker('wait', wait))}",
+                ensure_ascii=False,
+            )
             raise ValueError(
                 "`wait` is run()'s own parameter (it leaves the jobs running for "
                 "`mushin.collect` when False), and this sweep's task, pre_task or "

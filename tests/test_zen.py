@@ -187,6 +187,38 @@ def test_pre_calls_run_in_order_and_validate_through_zen():
         zen(_take, pre_call=zen(lambda s: None)).validate({"x": 1})
 
 
+def _defaulted(x, y=2):
+    return x + y
+
+
+@pytest.mark.parametrize(
+    "pre_call",
+    [lambda: None, lambda a, b: None, 5],
+    ids=["no_argument", "two_arguments", "not_callable"],
+)
+def test_a_pre_call_that_cannot_take_the_config_is_refused_as_hydra_zen_refuses(
+    pre_call,
+):
+    def outcome(wrapper):
+        # The validation errors are each library's own class; the message,
+        # and whether it is a TypeError (not callable), must match.
+        try:
+            wrapper(_take, pre_call=pre_call)
+        except Exception as error:  # noqa: BLE001 - the error is the outcome
+            return isinstance(error, TypeError), str(error)
+        return None
+
+    assert outcome(zen) is not None
+    assert outcome(zen) == outcome(_hydra_zen().zen)
+
+
+def test_validate_recurses_into_hydra_zens_zen_as_a_pre_call():
+    hz = _hydra_zen()
+    wrapped = zen(_take, pre_call=hz.zen(lambda s: None))
+    with pytest.raises(Exception, match="missing the following fields: s"):
+        wrapped.validate({"x": 1})
+
+
 @pytest.mark.parametrize(
     "task, cfg",
     [
@@ -197,6 +229,10 @@ def test_pre_calls_run_in_order_and_validate_through_zen():
         (_positional, {"_args_": 1, "b": 1}),
         (_variadic, {}),
         (_with_cfg, {}),
+        # A defaulted parameter's field is read too: `???` and an
+        # unresolvable interpolation fail validation, as in each job.
+        (_defaulted, {"x": 1, "y": "???"}),
+        (_defaulted, {"x": 1, "y": "${nope}"}),
     ],
 )
 def test_validate_says_what_hydra_zens_says(task, cfg):

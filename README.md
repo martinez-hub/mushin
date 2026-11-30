@@ -19,7 +19,7 @@
 <p align="center">
   <b>Boilerplate-free, reproducible machine-learning experiment sweeps</b>:<br>
   a framework-agnostic sweep engine built on
-  <a href="https://github.com/mit-ll-responsible-ai/hydra-zen">hydra-zen</a>,
+  <a href="https://hydra.cc">Hydra</a>,
   with first-class <a href="https://lightning.ai/">PyTorch Lightning</a> integration.
 </p>
 
@@ -221,5 +221,5 @@ subpackage from MIT Lincoln Laboratory's
 [responsible-ai-toolbox](https://github.com/mit-ll-responsible-ai/responsible-ai-toolbox)
 (no longer maintained). This is a fork/extraction, not a replacement endorsed by
 MIT-LL; the original MIT copyright is retained (see [`LICENSE.txt`](LICENSE.txt)).
-The configuration engine it builds on, `hydra-zen`, is actively maintained by the
-same group.
+`hydra-zen`, which mushin's configs are often written with, is actively
+maintained by the same group.

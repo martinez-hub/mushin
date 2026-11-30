@@ -194,6 +194,17 @@ class Zen:
             self._pre_calls = tuple(f for f in pre_call if f is not None)
         else:
             self._pre_calls = (pre_call,)
+        # As hydra-zen's zen does: a pre_call that cannot take the config
+        # fails here, in the driver, not in each job.
+        for f in self._pre_calls:
+            pre_params = inspect.signature(f).parameters  # TypeError: not callable
+            if not pre_params or (
+                sum(p.default is p.empty for p in pre_params.values()) > 1
+            ):
+                raise validation_error(
+                    f"pre_call function {f} must be able to accept a single "
+                    "positional argument"
+                )
         self._takes_cfg = self.CFG_NAME in parameters
         kept = [p for name, p in parameters.items() if name != self.CFG_NAME]
         self._names = tuple(p.name for p in kept)
@@ -250,8 +261,13 @@ class Zen:
         ``pre_call`` that is a `Zen` validates it too. Calls nothing."""
         import inspect
 
+        # hydra-zen's own Zen as a pre_call validates too, as it did; looked
+        # up, not imported, as everywhere in mushin.
+        theirs = getattr(sys.modules.get("hydra_zen.wrapper"), "Zen", None)
         for pre_call in self._pre_calls:
-            if isinstance(pre_call, Zen):
+            if isinstance(pre_call, Zen) or (
+                isinstance(theirs, type) and isinstance(pre_call, theirs)
+            ):
                 pre_call.validate(cfg)
         cfg = _as_dictconfig(cfg)
         args = getattr(cfg, "_args_", [])
@@ -265,10 +281,14 @@ class Zen:
                 f"arguments, but `cfg` specifies {len(args)} positional "
                 "arguments via `_args_`."
             )
+        # The field is read first, whatever the default: reading it raises
+        # for a `???` or an interpolation that cannot resolve, as hydra-zen's
+        # validate() and the call itself do. Checking the default first
+        # skipped the read, so such a field passed here and failed in every job.
         missing = [
             name
             for name, default in self._fields.items()
-            if default is inspect.Parameter.empty and not hasattr(cfg, name)
+            if not hasattr(cfg, name) and default is inspect.Parameter.empty
         ]
         if missing:
             raise validation_error(
