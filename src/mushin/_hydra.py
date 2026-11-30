@@ -495,11 +495,12 @@ NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 #: A YAML file nested deeper than this is refused with RecursionError before
 #: OmegaConf reads it. OmegaConf builds a config by recursion and raises
 #: RecursionError past about 80 levels of mappings (110 of lists), on every
-#: version mushin supports; but
-#: OmegaConf 2.4.1 first composes the file in C, which on a file nested some
-#: 30,000 levels deep crashes the process (SIGSEGV) instead. So the error is
-#: the one OmegaConf gives, without the crash, for a file of any depth.
-YAML_MAX_NESTING = 1_000
+#: version mushin supports; but OmegaConf 2.4.1 first composes the file in C,
+#: which on a file nested some 30,000 levels deep crashes the process
+#: (SIGSEGV) instead. So the error is the one OmegaConf gives, without the
+#: crash, for a file of any depth. Below the 1,000 levels from which libyaml
+#: 0.2.6 (PyYAML 6.0.4) refuses nesting itself (`check_yaml_nesting`).
+YAML_MAX_NESTING = 500
 
 
 def load_yaml(path: Any) -> Any:
@@ -555,7 +556,15 @@ def check_yaml_nesting(text: str, where: Any) -> None:
                     )
             elif isinstance(event, closing):
                 depth -= 1
-    except yaml.YAMLError:
+    except yaml.YAMLError as e:
+        # libyaml 0.2.6 (PyYAML 6.0.4) refuses nesting from 1,000 levels with
+        # an error of its own, which its scanner can raise before yielding any
+        # event counted above; it means the same as the limit here.
+        if "maximum nesting depth" in str(e):
+            raise RecursionError(
+                f"{where}: YAML nested more than {YAML_MAX_NESTING} levels "
+                "deep, deeper than OmegaConf can build a config"
+            ) from e
         return
 
 
