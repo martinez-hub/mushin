@@ -19,7 +19,7 @@
 <p align="center">
   <b>Boilerplate-free, reproducible machine-learning experiment sweeps</b>:<br>
   a framework-agnostic sweep engine built on
-  <a href="https://github.com/mit-ll-responsible-ai/hydra-zen">hydra-zen</a>,
+  <a href="https://hydra.cc">Hydra</a>,
   with first-class <a href="https://lightning.ai/">PyTorch Lightning</a> integration.
 </p>
 
@@ -157,8 +157,10 @@ The core install is the sweep → dataset workflow. The **`eval`** extra adds th
 evaluation layer (`compare`, the metric batteries, LLM evaluation, `Study`) and
 its heavier dependencies (torchmetrics, scipy), keeping the core lean; using
 those features without it raises a clear install hint. The other extras are
-`viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, and `slurm`; the three battery
-extras pull in `eval` for you. Combine them with commas, e.g.
+`viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, and `zen`; the three battery
+extras pull in `eval` for you. `zen` is hydra-zen, which mushin still installs
+in this release and installs only with that extra from the next: if your code
+imports hydra-zen, depend on `mushin-py[zen]`. Combine them with commas, e.g.
 `"mushin-py[eval,viz]"`, which works verbatim with `pip install`, `uv add`, or
 `uv pip install`.
 
@@ -219,5 +221,5 @@ subpackage from MIT Lincoln Laboratory's
 [responsible-ai-toolbox](https://github.com/mit-ll-responsible-ai/responsible-ai-toolbox)
 (no longer maintained). This is a fork/extraction, not a replacement endorsed by
 MIT-LL; the original MIT copyright is retained (see [`LICENSE.txt`](LICENSE.txt)).
-The configuration engine it builds on, `hydra-zen`, is actively maintained by the
-same group.
+`hydra-zen`, which mushin's configs are often written with, is actively
+maintained by the same group.

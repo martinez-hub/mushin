@@ -76,9 +76,10 @@ def _outcome(read, path):
 
 
 def _forbid_rereading(monkeypatch):
-    """Make a full OmegaConf.load of the file fail. Skips where PyYAML has no
-    libyaml, which has no fast path."""
-    import hydra_zen
+    """Make a full OmegaConf.load of the file fail: the read mushin falls
+    back to (`mushin._hydra.load_yaml`, which `_hydra_yaml` looks up when it
+    falls back). Skips where PyYAML has no libyaml, which has no fast path."""
+    from mushin import _hydra
 
     if _hydra_yaml.CParser is None:
         pytest.skip("PyYAML built without libyaml: reloads take OmegaConf's path")
@@ -86,7 +87,7 @@ def _forbid_rereading(monkeypatch):
     def _slow(path):
         raise AssertionError(f"read_hydra_job fell back to OmegaConf.load for {path}")
 
-    monkeypatch.setattr(hydra_zen, "load_from_yaml", _slow)
+    monkeypatch.setattr(_hydra, "load_yaml", _slow)
 
 
 def _forbid_omegaconf(monkeypatch):
@@ -295,6 +296,7 @@ def test_plain_codecs_step_aside_if_omegaconf_changes(monkeypatch, helper):
     assert _hydra_yaml._plain_codecs() is None
 
 
+@needs_fast_read
 def test_finishes_odd_fields_without_rereading(tmp_path, monkeypatch):
     """A `???` or `${...}` job number (Hydra writes `???` for a single run), or
     an interpolated choice, goes to OmegaConf.create on the tree already

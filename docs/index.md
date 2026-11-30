@@ -1,11 +1,10 @@
 # mushin
 
 Boilerplate-free, reproducible machine-learning experiment sweeps: a framework-agnostic
-sweep engine built on
-[hydra-zen](https://github.com/mit-ll-responsible-ai/hydra-zen), with
+sweep engine built on [Hydra](https://hydra.cc), with
 first-class [PyTorch Lightning](https://lightning.ai/) integration.
 
-`mushin` is the evaluate-and-report layer sitting on top of hydra-zen and,
+`mushin` is the evaluate-and-report layer sitting on top of Hydra and,
 for deep learning, Lightning. Define your experiment as a function, sweep over
 parameters with Hydra, and get results back as a labeled `xarray.Dataset`, not
 rows in a dashboard you have to export.

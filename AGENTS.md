@@ -8,11 +8,17 @@ breaking them.
 
 ## What mushin is
 
-A boilerplate-free sweep engine built on hydra-zen: decorate an experiment, sweep
+A boilerplate-free sweep engine built on Hydra: decorate an experiment, sweep
 its parameters, and get the results back as a labeled `xarray.Dataset`. The core
 install is that sweep -> dataset path. An optional evaluation layer (`compare`,
 the metric batteries, LLM evaluation, `Study`) lives behind the `eval` extra.
 The PyPI distribution is `mushin-py`; the import name is `mushin`.
+
+mushin launches sweeps through Hydra itself and no longer imports hydra-zen,
+which users build their configs with (`builds`, `make_config`): the task
+wrapper and the `multirun`/`hydra_list` markers it took from hydra-zen are
+its own. hydra-zen stays a core dependency for one release, and is the `zen`
+extra too; the next release keeps it only in the extra.
 
 ## Commands
 
@@ -57,7 +63,8 @@ local pass therefore does not cover them, and you should not claim it does.
 | `src/mushin/agent_guide.md`, `__main__.py` | The usage guide for agents that *use* mushin, printed by `python -m mushin guide` and shown at `docs/for-agents.md`. |
 | `src/mushin/workflows.py`, `_sweep_decorator.py` | `MultiRunMetricsWorkflow` and `@mushin.sweep`: the core. |
 | `src/mushin/_resume.py`, `_sweep_io.py`, `_provenance.py` | Resumable sweeps, per-cell sidecars and manifest, provenance capture. |
-| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; reading YAML back), each behind a helper. |
+| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; `instantiate` and Hydra 1.4's execution whitelist; reading YAML back; the two fixes hydra-zen's import applied, now applied where mushin needs them), each behind a helper. |
+| `src/mushin/_zen.py` | What mushin took from hydra-zen, as its own: `zen` (`run()`'s default task wrapper), the `multirun`/`hydra_list` markers, `ConfigValidationError`, and the shims that still take hydra-zen's. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning and GPU packing. |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
@@ -82,8 +89,9 @@ local pass therefore does not cover them, and you should not claim it does.
 ## Invariants that CI enforces
 
 - **`import mushin` stays light.** A bare import must not load `torch`,
-  `pytorch_lightning`, `torchmetrics`, `scipy`, `mushin.benchmark` or
-  `mushin.llm` (`tests/test_lazy_imports.py` checks each one). Expose a name
+  `pytorch_lightning`, `torchmetrics`, `scipy`, `hydra_zen`, `mushin.benchmark`
+  or `mushin.llm` (`tests/test_lazy_imports.py` checks each one, and that no
+  module under `src/` imports `hydra_zen` other than inside a function). Expose a name
   from a heavy subpackage by adding it to the `_LAZY_BENCHMARK` /
   `_LAZY_LIGHTNING` tables, the `TYPE_CHECKING` block, and `__all__` in
   `src/mushin/__init__.py`; never import it eagerly.

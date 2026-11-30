@@ -19,7 +19,7 @@ import pytest
 from _docs_site import ROOT, _mkdocs, _nav_pages
 
 # Documented in prose on the workflows page rather than through a directive:
-# the two hydra-zen re-exports, whose own docs the page links to.
+# the two sweep markers, plain lists to the reader.
 PROSE_ONLY = {"multirun", "hydra_list"}
 # Subpackages exposed as names, not objects to document.
 MODULES = {"export", "llm"}

@@ -4,7 +4,8 @@
 
 On Python 3.14+ a definition may name what is not defined yet (PEP 649), and
 evaluating its annotations raises ``NameError``. mushin reads the signatures
-it needs (and hands hydra-zen's ``zen``) with those annotations kept as text.
+it needs (and hands the task's wrapper, ``zen``: mushin's own by default, or
+hydra-zen's) with those annotations kept as text.
 """
 
 import inspect
@@ -13,11 +14,15 @@ import sys
 
 import pytest
 from hydra_zen import make_config, zen
-from hydra_zen.errors import HydraZenValidationError
 
 import mushin
 from mushin import multirun
-from mushin.workflows import MultiRunMetricsWorkflow, _prepare_task
+from mushin.workflows import (
+    ConfigValidationError,
+    MultiRunMetricsWorkflow,
+    _prepare_task,
+)
+from mushin.workflows import zen as mushin_zen
 
 lazy = pytest.mark.skipif(
     sys.version_info < (3, 14), reason="PEP 649: annotations evaluated lazily"
@@ -59,7 +64,7 @@ class _NoSignatureWF(MultiRunMetricsWorkflow):
 def test_validate_leaves_a_task_without_a_signature_to_zen():
     """zen says what is wrong with a task it cannot inspect, as before."""
     wf = _NoSignatureWF(eval_task_cfg=make_config(a=1))
-    with pytest.raises(HydraZenValidationError, match="inspectable signatures"):
+    with pytest.raises(ConfigValidationError, match="inspectable signatures"):
         wf.validate(include_pre_task=False)
 
 
@@ -68,7 +73,7 @@ def test_validate_hides_mushin_resume_as_run_does(tmp_path):
     reports only the swept `a` missing, as run() never asks for it."""
     wf = _ResumableWF()
     wf.run(a=multirun([1]), working_dir=str(tmp_path / "s"))
-    with pytest.raises(HydraZenValidationError) as err:
+    with pytest.raises(ConfigValidationError) as err:
         wf.validate(include_pre_task=False)
     assert "mushin_resume" not in str(err.value)
 
@@ -92,13 +97,9 @@ def test_a_workflow_whose_task_and_pre_task_name_one_runs(tmp_path):
     assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
     # zen reads both signatures with the annotations as text: it reports the
     # swept `a` missing from the base config, not a NameError.
-    with pytest.raises(
-        HydraZenValidationError, match="missing the following fields: a"
-    ):
+    with pytest.raises(ConfigValidationError, match="missing the following fields: a"):
         wf.validate()
-    with pytest.raises(
-        HydraZenValidationError, match="missing the following fields: a"
-    ):
+    with pytest.raises(ConfigValidationError, match="missing the following fields: a"):
         wf.validate(include_pre_task=False)
 
 
@@ -138,10 +139,12 @@ def test_the_signed_task_reads_annotations_as_text_and_pickles():
     prepared, wants = _prepare_task(tasks.task)
     assert isinstance(prepared, _SignedTask) and wants is False
     assert inspect.signature(prepared).parameters["h"].annotation == "Decimal"
-    # Text, so zen's parameters pickle without the module's globals.
+    # Text, so a wrapper's parameters pickle without the module's globals:
+    # hydra-zen's keeps them; mushin's keeps their defaults alone.
     pickle.loads(pickle.dumps(prepared))
-    pickle.loads(pickle.dumps(zen(prepared)))
-    assert b"TYPE_CHECKING" not in pickle.dumps(zen(prepared))
+    for wrapper in (mushin_zen, zen):
+        pickle.loads(pickle.dumps(wrapper(prepared)))
+        assert b"TYPE_CHECKING" not in pickle.dumps(wrapper(prepared))
 
 
 @lazy

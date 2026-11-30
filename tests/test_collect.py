@@ -165,6 +165,22 @@ def test_wait_is_refused_where_it_names_the_tasks_own_value(tmp_path, sweep):
     assert [cfg["wait"] for cfg in workflow.cfgs] == [2]
 
 
+def test_a_hydra_zen_multirun_for_wait_is_refused_with_mushins_override(tmp_path):
+    """hydra-zen's `multirun` given as `wait` is advised as the `choice()`
+    sweep run() writes for its own, not as a list, with the deprecation
+    the other keywords give."""
+    hydra_zen = pytest.importorskip("hydra_zen")
+    wd = tmp_path / "s"
+    with (
+        pytest.warns(DeprecationWarning, match="mushin.multirun"),
+        pytest.raises(ValueError, match=re.escape("++wait=choice(1,2)")),
+    ):
+        _waits.run(
+            lr=multirun([1.0]), wait=hydra_zen.multirun([1, 2]), working_dir=str(wd)
+        )
+    assert not wd.exists()
+
+
 @pytest.mark.parametrize(
     "wait, received",
     [

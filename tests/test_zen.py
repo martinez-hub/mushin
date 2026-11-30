@@ -1,0 +1,422 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""mushin's own `zen`, sweep markers and validation error (`mushin._zen`),
+which stand in for hydra-zen's.
+
+`zen` is the wrapper every task runs through by default, so it is compared
+with hydra-zen's, case by case, while hydra-zen is installed: the two must
+call a task with the same values and fail with the same messages.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import pickle
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+import pytest
+from omegaconf import DictConfig, OmegaConf
+
+import mushin
+from mushin import MultiRunMetricsWorkflow
+from mushin._zen import ConfigValidationError, Zen, validation_error, zen
+from mushin.workflows import ConfigValidationError as PublicConfigValidationError
+
+
+@dataclasses.dataclass
+class Inner:
+    lr: float = 0.1
+    depth: int = 2
+
+
+@dataclasses.dataclass
+class Outer:
+    x: int = 1
+    inner: Inner = dataclasses.field(default_factory=Inner)
+
+
+def _sum(x, y=10):
+    return x + y
+
+
+def _take(x):
+    return x
+
+
+def _with_cfg(x, zen_cfg):
+    return x, zen_cfg
+
+
+def _positional(a, /, b):
+    return a, b
+
+
+def _variadic(x, *args, **kwargs):
+    return x, args, kwargs
+
+
+def _structured() -> DictConfig:
+    return OmegaConf.structured(Outer)
+
+
+#: (task, config) pairs both wrappers are called with. A config is built
+#: fresh for each wrapper, since a call resolves it in place.
+CASES = {
+    "fields by name": (_sum, lambda: {"x": 1, "y": 2, "unused": 3}),
+    "a default for a field the config lacks": (_sum, lambda: {"x": 1}),
+    "an interpolation": (_sum, lambda: {"x": 1, "y": "${x}"}),
+    "a target instantiated": (
+        _take,
+        lambda: {"x": {"_target_": "builtins.dict", "a": 1}},
+    ),
+    "a node with no target as a dict": (_take, lambda: {"x": {"a": "${b}"}, "b": 2}),
+    "a list node as a list": (_take, lambda: {"x": [1, {"a": 2}]}),
+    "a structured node as its dataclass": (_take, lambda: {"x": _structured()}),
+    "a whole structured config": (_take, _structured),
+    "the whole config as zen_cfg": (_with_cfg, lambda: {"x": 1, "y": "${x}"}),
+    "_args_ by position": (_positional, lambda: {"_args_": [1], "b": 2}),
+    "variadic parameters skipped": (_variadic, lambda: {"x": 1, "args": 2}),
+    "a partial": (functools.partial(_sum, y=5), lambda: {"x": 1}),
+    "a dataclass config": (_sum, lambda: Outer),
+    "a YAML string": (_sum, lambda: "x: 1\ny: 4\n"),
+    "a missing field": (_sum, lambda: {"y": 1}),
+    "a config that is not one": (_sum, lambda: 5),
+}
+
+
+def _outcome(wrapper, task, make_cfg):
+    cfg = make_cfg()
+    try:
+        result = wrapper(task)(cfg)
+    except Exception as error:  # noqa: BLE001 - the error is the outcome
+        return "raises", type(error).__name__, str(error)
+    if (
+        isinstance(result, tuple)
+        and len(result) == 2
+        and OmegaConf.is_config(result[1])
+    ):
+        # zen_cfg: the config itself, compared by its values
+        result = (result[0], OmegaConf.to_container(result[1]))
+    return "returns", type(result).__name__, result
+
+
+def _hydra_zen():
+    return pytest.importorskip("hydra_zen")
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_zen_calls_a_task_as_hydra_zens_does(case):
+    task, make_cfg = CASES[case]
+    ours = _outcome(zen, task, make_cfg)
+    theirs = _outcome(_hydra_zen().zen, task, make_cfg)
+    if ours[0] == "raises":
+        # The same message, and the same error; or for a config that is not
+        # one, mushin's own (which, hydra-zen imported, is hydra-zen's too).
+        assert ours[2] == theirs[2]
+        assert ours[1] == theirs[1] or (
+            ours[1] == "ConfigValidationError"
+            and theirs[1] == "HydraZenValidationError"
+        )
+    else:
+        assert ours == theirs
+
+
+@pytest.mark.parametrize("option", [{}, {"zen_partial": True}, {"zen_meta": {"m": 2}}])
+def test_zen_instantiates_hydra_zens_configs_as_hydra_zens_does(option):
+    """Configs built with hydra-zen (`builds`, `just`), which users keep
+    writing: each instantiates through mushin's `zen` to what hydra-zen's
+    gives."""
+    hydra_zen = _hydra_zen()
+
+    def outcome(wrapper):
+        made = wrapper(_take)(
+            {"x": hydra_zen.builds(dict, a=1, **option), "f": hydra_zen.just(dict)}
+        )
+        return made() if isinstance(made, functools.partial) else made
+
+    assert outcome(zen) == outcome(hydra_zen.zen)
+    assert zen(lambda f: f)({"f": hydra_zen.just(dict)}) is dict
+
+
+@pytest.mark.parametrize("resolve", [True, False])
+def test_the_config_is_resolved_in_place_before_pre_call(resolve, monkeypatch):
+    """`run()` relies on it: provenance is taken before the wrapper runs
+    (#383), a reload reads a job's resolved config (#392), and an
+    environment variable `pre_task` sets reaches the task only when the
+    config was not resolved first (#353)."""
+    monkeypatch.delenv("MUSHIN_TEST_ZEN", raising=False)
+    seen = {}
+
+    def pre_call(cfg):
+        seen["at pre_call"] = OmegaConf.is_interpolation(cfg, "y")
+        monkeypatch.setenv("MUSHIN_TEST_ZEN", "set")
+
+    for wrapper in (zen, _hydra_zen().zen):
+        cfg = OmegaConf.create({"x": 1, "y": "${oc.env:MUSHIN_TEST_ZEN,unset}"})
+        wrapped = wrapper(lambda y: y, pre_call=pre_call, resolve_pre_call=resolve)
+        monkeypatch.delenv("MUSHIN_TEST_ZEN", raising=False)
+        assert wrapped(cfg) == ("unset" if resolve else "set")
+        assert seen["at pre_call"] is not resolve
+        assert OmegaConf.is_interpolation(cfg, "y") is not resolve
+
+
+def test_resolve_pre_call_is_what_run_reads():
+    from mushin._hydra import zen_resolves
+
+    assert zen(_take).resolve_pre_call is True
+    assert zen(_take, resolve_pre_call=False).resolve_pre_call is False
+    assert zen_resolves(zen(_take)) is True
+    assert zen_resolves(zen(resolve_pre_call=False)(_take)) is False
+    with pytest.raises(TypeError, match="resolve_pre_call"):
+        zen(_take, resolve_pre_call=1)
+
+
+def test_pre_calls_run_in_order_and_validate_through_zen():
+    order = []
+    wrapped = zen(
+        _take,
+        pre_call=[lambda cfg: order.append("a"), None, lambda cfg: order.append("b")],
+    )
+    assert wrapped({"x": 1}) == 1
+    assert order == ["a", "b"]
+    with pytest.raises(ConfigValidationError, match="missing the following fields: s"):
+        zen(_take, pre_call=zen(lambda s: None)).validate({"x": 1})
+
+
+def _defaulted(x, y=2):
+    return x + y
+
+
+@pytest.mark.parametrize(
+    "pre_call",
+    [lambda: None, lambda a, b: None, 5],
+    ids=["no_argument", "two_arguments", "not_callable"],
+)
+def test_a_pre_call_that_cannot_take_the_config_is_refused_as_hydra_zen_refuses(
+    pre_call,
+):
+    def outcome(wrapper):
+        # The validation errors are each library's own class; the message,
+        # and whether it is a TypeError (not callable), must match.
+        try:
+            wrapper(_take, pre_call=pre_call)
+        except Exception as error:  # noqa: BLE001 - the error is the outcome
+            return isinstance(error, TypeError), str(error)
+        return None
+
+    assert outcome(zen) is not None
+    assert outcome(zen) == outcome(_hydra_zen().zen)
+
+
+def test_validate_recurses_into_hydra_zens_zen_as_a_pre_call():
+    hz = _hydra_zen()
+    wrapped = zen(_take, pre_call=hz.zen(lambda s: None))
+    with pytest.raises(Exception, match="missing the following fields: s"):
+        wrapped.validate({"x": 1})
+
+
+@pytest.mark.parametrize(
+    "task, cfg",
+    [
+        (_sum, {"y": 1}),
+        (_sum, {"x": 1}),
+        (_positional, {"b": 1}),
+        (_positional, {"_args_": [1], "b": 1}),
+        (_positional, {"_args_": 1, "b": 1}),
+        (_variadic, {}),
+        (_with_cfg, {}),
+        # A defaulted parameter's field is read too: `???` and an
+        # unresolvable interpolation fail validation, as in each job.
+        (_defaulted, {"x": 1, "y": "???"}),
+        (_defaulted, {"x": 1, "y": "${nope}"}),
+    ],
+)
+def test_validate_says_what_hydra_zens_says(task, cfg):
+    def outcome(wrapper):
+        try:
+            wrapper(task).validate(cfg)
+        except Exception as error:  # noqa: BLE001 - the error is the outcome
+            return str(error)
+        return None
+
+    assert outcome(zen) == outcome(_hydra_zen().zen)
+
+
+def test_a_callable_without_a_signature_is_refused():
+    class NoSignature:
+        __signature__ = 5
+
+        def __call__(self, x):
+            return x
+
+    with pytest.raises(ConfigValidationError, match="inspectable signatures"):
+        zen(NoSignature())
+
+
+class _Unpicklable:
+    def __reduce__(self):
+        raise TypeError("an annotation that does not pickle")
+
+
+def _annotated(x: int, y: int = 2):
+    return x + y
+
+
+_annotated.__annotations__["x"] = _Unpicklable()
+
+
+def test_zen_pickles_without_the_annotations():
+    """The runner, and the wrapper in it, is pickled to a parallel launcher's
+    workers. The wrapper keeps its parameters' defaults, not their
+    annotations, so one that does not pickle (a ``ForwardRef`` holding a
+    module, #330) is no matter."""
+    wrapped = pickle.loads(pickle.dumps(zen(_annotated)))
+    assert wrapped({"x": 1}) == 3
+    assert repr(wrapped) == "zen[_annotated(x, y)](cfg, /)"
+
+
+def test_the_repr_is_hydra_zens():
+    for task in (_sum, _with_cfg, _positional, _variadic):
+        assert repr(zen(task)) == repr(_hydra_zen().zen(task))
+
+
+# --- the validation error -----------------------------------------------------
+
+
+def test_the_error_is_a_value_error_and_public():
+    assert PublicConfigValidationError is ConfigValidationError
+    assert issubclass(ConfigValidationError, ValueError)
+    assert "ConfigValidationError" in mushin.workflows.__all__
+
+
+def test_the_error_is_hydra_zens_too_once_hydra_zen_is_imported():
+    from hydra_zen.errors import HydraZenValidationError
+
+    error = validation_error("boom")
+    assert isinstance(error, ConfigValidationError)
+    assert isinstance(error, HydraZenValidationError)
+    assert type(error).__name__ == "ConfigValidationError"
+    assert type(validation_error("again")) is type(error)  # one class, cached
+    with pytest.raises(HydraZenValidationError, match="missing the following"):
+        zen(_sum).validate({})
+
+
+def test_the_error_pickles_by_its_message():
+    """A job's error reaches the driver pickled; the driver decides which
+    class it gets (`test_without_hydra_zen_the_error_is_mushins_alone`)."""
+    sent = validation_error("boom")
+    sent.add_note("a note")
+    error = pickle.loads(pickle.dumps(sent))
+    assert type(error) is type(sent)
+    assert str(error) == "boom"
+    assert error.__notes__ == ["a note"]
+
+
+def test_without_hydra_zen_the_error_is_mushins_alone(tmp_path):
+    """A process that never imports hydra-zen gets mushin's error, and
+    raising it imports nothing."""
+    code = (
+        "import pickle, sys\n"
+        "from mushin.workflows import ConfigValidationError, MultiRunMetricsWorkflow\n"
+        "class W(MultiRunMetricsWorkflow):\n"
+        "    @staticmethod\n"
+        "    def task(a): ...\n"
+        "try:\n"
+        "    W().validate()\n"
+        "except ConfigValidationError as error:\n"
+        "    caught = error\n"
+        "assert type(caught) is ConfigValidationError, type(caught).__mro__\n"
+        "assert type(pickle.loads(pickle.dumps(caught))) is ConfigValidationError\n"
+        "assert 'hydra_zen' not in sys.modules\n"
+        "print('missing the following fields: a' in str(caught))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "True"
+
+
+# --- the markers --------------------------------------------------------------
+
+
+def test_the_markers_are_mushins_own_lists():
+    hydra_zen = _hydra_zen()
+    assert mushin.multirun is mushin.workflows.multirun
+    assert mushin.hydra_list is mushin.workflows.hydra_list
+    assert mushin.multirun is not hydra_zen.multirun
+    swept = mushin.multirun([1, 2])
+    # As hydra-zen's: a list in all but its type.
+    assert repr(swept) == repr(hydra_zen.multirun([1, 2])) == "[1, 2]"
+    assert swept == [1, 2]
+    assert type(swept[:1]) is mushin.multirun
+    assert type(swept + [3]) is mushin.multirun
+    assert mushin.multirun[int] is not None  # generic, for annotations
+    assert pickle.loads(pickle.dumps(swept)) == swept
+
+
+class _Sweep(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a, widths):
+        return dict(v=float(a + sum(widths)))
+
+
+def test_hydra_zens_markers_still_sweep_with_a_deprecation_warning(tmp_path):
+    hydra_zen = _hydra_zen()
+    wf = _Sweep()
+    with pytest.warns(DeprecationWarning) as seen:
+        wf.run(
+            a=hydra_zen.multirun([1, 2]),
+            widths=hydra_zen.hydra_list([10, 20]),
+            working_dir=str(tmp_path / "s"),
+        )
+    assert wf.to_xarray()["v"].values.tolist() == [31.0, 32.0]
+    messages = sorted(str(w.message) for w in seen)
+    assert len(messages) == 2
+    assert "`a` was given hydra-zen's `multirun`" in messages[0]
+    assert "pass `mushin.multirun` instead" in messages[0]
+    assert "`widths` was given hydra-zen's `hydra_list`" in messages[1]
+    assert "pass `mushin.hydra_list` instead" in messages[1]
+    # Attributed to the caller, so Python's default filters show it to a
+    # script, whose code runs as __main__.
+    assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
+
+
+def test_a_sweep_handle_attributes_the_warning_to_its_caller(tmp_path):
+    hydra_zen = _hydra_zen()
+
+    @mushin.sweep
+    def experiment(a):
+        return dict(v=float(a))
+
+    with pytest.warns(DeprecationWarning, match="mushin.multirun") as seen:
+        experiment.run(a=hydra_zen.multirun([1]), working_dir=str(tmp_path / "s"))
+    assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
+
+
+def test_mushins_markers_warn_of_nothing(tmp_path):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        _Sweep().run(
+            a=mushin.multirun([1]),
+            widths=mushin.hydra_list([1]),
+            working_dir=str(tmp_path / "s"),
+        )
+
+
+def test_zen_is_the_default_wrapper():
+    import inspect
+
+    for cls in (MultiRunMetricsWorkflow, mushin.workflows.RobustnessCurve):
+        params = inspect.signature(cls.run).parameters
+        assert params["task_fn_wrapper"].default is zen
+        assert params["pre_task_fn_wrapper"].default is zen
+    assert isinstance(zen(_take), Zen)

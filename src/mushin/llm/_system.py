@@ -5,8 +5,10 @@ from __future__ import annotations
 import dataclasses
 from typing import Any
 
-from hydra_zen import instantiate
 from omegaconf import DictConfig, ListConfig
+
+# hydra-zen's `instantiate`, as mushin has it: configs are the caller's code.
+from .._hydra import instantiate
 
 
 def _is_config(value: Any) -> bool:

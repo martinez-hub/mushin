@@ -43,6 +43,7 @@ from mushin._hydra import (
     version_base_kwargs,
     zen_resolves,
 )
+from mushin._zen import zen as mushin_zen
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -886,16 +887,80 @@ def test_the_callers_execution_whitelist_reaches_the_driver_and_the_jobs(
                 run()
 
 
-# --- hydra-zen's zen ---------------------------------------------------------
+# --- zen: mushin's and hydra-zen's -------------------------------------------
 
 
-def test_zen_resolves():
+@pytest.mark.parametrize("wrapper", [mushin_zen, zen], ids=["mushin", "hydra_zen"])
+def test_zen_resolves(wrapper):
+    """mushin's `zen` says so through its documented `resolve_pre_call`;
+    hydra-zen's, which a caller may pass, through its private `_resolve`."""
+
     def f(x):
         return x
 
-    assert zen_resolves(zen(f)) is True
-    assert zen_resolves(zen(f, resolve_pre_call=False)) is False
+    assert zen_resolves(wrapper(f)) is True
+    assert zen_resolves(wrapper(f, resolve_pre_call=False)) is False
     assert zen_resolves(f) is False
+
+
+# --- instantiate ----------------------------------------------------------------
+
+
+class Holds:
+    """A target `instantiate` builds."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+@dataclasses.dataclass
+class _HoldsConfig:
+    _target_: str = f"{__name__}.Holds"
+    value: object = None
+
+
+def test_instantiate_takes_a_dataclass_config_holding_an_object():
+    """As hydra-zen's did: Hydra 1.4 refuses an object in a structured config
+    unless it allows them (hydra-zen#911)."""
+    held = object()
+    assert _hydra.instantiate(_HoldsConfig(value=held)).value is held
+
+
+def test_instantiate_shows_no_warning_without_a_whitelist():
+    """On Hydra 1.4, Hydra warns of each target instantiated under no
+    whitelist; the config is the caller's code, as hydra-zen treats it, so
+    the checks are off. Hydra 1.3 has none to warn of."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        built = _hydra.instantiate({"_target_": f"{__name__}.Holds", "value": 1})
+    assert built.value == 1
+
+
+@pytest.mark.skipif(not hydra_at_least_14(), reason="Hydra 1.3 has no whitelist")
+def test_instantiate_keeps_an_active_whitelist():
+    """A whitelist the caller made active decides, as it did for hydra-zen's
+    `instantiate`; so does one passed to the call."""
+    from hydra.errors import InstantiationException
+    from hydra.utils import execution_whitelist
+
+    config = {"_target_": f"{__name__}.Holds", "value": 1}
+    with execution_whitelist("collections.*"):
+        with pytest.raises(InstantiationException, match="Holds"):
+            _hydra.instantiate(config)
+    with execution_whitelist(f"{__name__}.Holds"):
+        assert _hydra.instantiate(config).value == 1
+    with pytest.raises(InstantiationException, match="Holds"):
+        _hydra.instantiate(config, _execution_whitelist_=["collections.*"])
+
+
+def test_an_unreadable_whitelist_counts_as_active(monkeypatch):
+    """Where Hydra's private read is gone, mushin does not turn the checks
+    off: Hydra applies its own default instead."""
+    pytest.importorskip("hydra._internal.execution_policy")
+    from hydra._internal import execution_policy
+
+    monkeypatch.delattr(execution_policy, "_get_active_execution_whitelist")
+    assert _hydra._execution_whitelist_active() is True
 
 
 # --- reading YAML back --------------------------------------------------------

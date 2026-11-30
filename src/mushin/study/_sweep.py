@@ -11,11 +11,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Union
 
-from hydra_zen import multirun  # import from source, not `mushin`, to avoid a
-
-from mushin.workflows import (
-    MultiRunMetricsWorkflow,  # circular import via mushin/__init__
-)
+# From the source module, not `mushin`, to avoid a circular import via
+# mushin/__init__.
+from mushin.workflows import MultiRunMetricsWorkflow, multirun
 
 TrainFn = Callable[[int], Union[str, "os.PathLike[str]"]]
 

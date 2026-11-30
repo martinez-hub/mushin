@@ -171,7 +171,7 @@ list of values, and every combination is one cell.
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
   as `outputs\${now:%Y}` resolves as written, and an escaped `\${...}` cannot
-  be passed this way. The default wrapper (hydra-zen's `zen`) also resolves the
+  be passed this way. The default wrapper (mushin's `zen`) also resolves the
   config before the task runs, so a task may not receive the text `${...}`
   even from the config. To hand a task such text, pass it without the `$` and
   add the `$` in the task.
@@ -417,9 +417,37 @@ carrying a callable there, which is why the floor is 1.3.7.
     hardening; only a code change can, which is what hydra-zen 0.17.0 is.
 
 !!! note "Not to be confused with `zen()`"
-    `zen(fn)`, the callable wrapper mushin itself uses to let a function take a
-    config, is a different feature and was never affected. Only the
-    `builds(..., zen_wrappers=...)` argument was.
+    `zen(fn)`, the wrapper `run()` applies to a task so that it takes a
+    config (mushin's own now, hydra-zen's before), is a different feature
+    and was never affected. Only the `builds(..., zen_wrappers=...)`
+    argument was.
+
+## hydra-zen
+
+mushin no longer imports hydra-zen. `run()` launches each sweep through
+Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
+behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
+`pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
+the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
+
+hydra-zen is still installed with mushin in this release, for the configs
+you build with it (`builds`, `make_config`, as this site's examples do). The
+next release makes it the `zen` extra. If your code imports hydra-zen,
+prepare by depending on it yourself, or on the extra:
+
+```bash
+pip install "mushin-py[zen]"
+```
+
+Code written against hydra-zen's pieces keeps working in this release:
+
+- `run()` takes hydra-zen's `multirun` and `hydra_list` as mushin's, with a
+  `DeprecationWarning`. Pass `mushin.multirun` and `mushin.hydra_list`.
+- hydra-zen's `zen` can still be passed as `task_fn_wrapper` or
+  `pre_task_fn_wrapper`, with its options (`resolve_pre_call=False`).
+- While hydra-zen is imported, the error `validate()` raises is also
+  hydra-zen's `HydraZenValidationError`, so an `except` for that one still
+  catches it. Catch `ConfigValidationError`, a `ValueError`.
 
 ## Hydra 1.4
 

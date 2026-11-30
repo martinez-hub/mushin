@@ -11,6 +11,12 @@ across versions is tested, or listed in ``tests/test_upstream_internals.py``
 with the reason it stays where it is, so the next upstream release has one
 list to check.
 
+That includes what mushin took from hydra-zen and now does itself
+(`mushin._zen` holds the rest): the launch (`launch`), ``instantiate``, and
+the two fixes hydra-zen's import applied to Hydra and OmegaConf
+(`patch_yaml_loader_for_paths`, `patch_hydra_main_parser`). It also reads
+what a caller may still pass from hydra-zen (its ``zen``, its ``_NotSet``).
+
 Imports nothing heavy at module level: `import mushin` loads it.
 """
 
@@ -53,12 +59,164 @@ def job_return_value(job: Any) -> Any:
 
 
 def zen_resolves(task: Any) -> bool:
-    """Whether ``task`` is a hydra-zen ``zen`` wrapper that resolves the job's
-    config in place before calling (``zen``'s default), so the job's config
-    holds the values its task ran with. ``Zen._resolve`` is private; a wrapper
-    without it (a raw task, ``task_fn_wrapper=None``) counts as one that may
-    not, which is the cautious reading."""
-    return getattr(task, "_resolve", False) is True
+    """Whether ``task`` is a wrapper that resolves the job's config in place
+    before calling, so the job's config holds the values its task ran with:
+    mushin's ``zen`` (its ``resolve_pre_call``, True by default), or
+    hydra-zen's (its private ``Zen._resolve``), which a caller may pass as
+    ``task_fn_wrapper``, and which a runner pickled by an earlier mushin
+    holds (`mushin.collect` reads one). A wrapper with neither (a raw task,
+    ``task_fn_wrapper=None``) counts as one that may not, which is the
+    cautious reading."""
+    resolves = getattr(task, "resolve_pre_call", None)
+    if resolves is None:
+        resolves = getattr(task, "_resolve", False)
+    return resolves is True
+
+
+def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
+    """``hydra.utils.instantiate(config, *args, **kwargs)``, as hydra-zen's
+    ``instantiate`` called it for mushin (``zen`` instantiates each config
+    field a task takes through it, and `mushin.llm` each system config).
+
+    A dataclass config (a type or an instance, as ``builds`` makes) becomes
+    a structured config that may hold any object: Hydra 1.4 stopped allowing
+    objects in one by default (hydra-zen#911). On Hydra 1.4, which checks
+    each target against an execution whitelist and warns of one
+    instantiated under none (Hydra 1.5 refuses it), the whitelist active
+    here (``hydra.utils.execution_whitelist``; in a job, the one the caller
+    of ``run()`` made active) decides when there is one; otherwise the
+    checks are off, since the config is the caller's own code, as hydra-zen
+    treats it (hydra-zen#892). A caller's own ``_execution_whitelist_`` is
+    passed on as given. Hydra 1.3 has no whitelist, and applies its own
+    rules either way."""
+    import dataclasses
+
+    import hydra.utils
+
+    unchecked = getattr(hydra.utils, "UNSAFE_DISABLE_EXECUTION_CHECKS", None)
+    if (
+        unchecked is not None
+        and "_execution_whitelist_" not in kwargs
+        and not _execution_whitelist_active()
+    ):
+        kwargs["_execution_whitelist_"] = unchecked
+    if dataclasses.is_dataclass(config):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.structured(config, flags={"allow_objects": True})
+    return hydra.utils.instantiate(config, *args, **kwargs)
+
+
+def _execution_whitelist_active() -> bool:
+    """Whether a ``hydra.utils.execution_whitelist`` context is active here
+    (Hydra 1.4). Hydra has no public way to ask; its own multirun reads the
+    private ``_get_active_execution_whitelist``, as hydra-zen does. Where
+    that cannot be read, a whitelist counts as active: Hydra then applies
+    its own default, which may warn, rather than mushin turning off checks
+    a caller may have set."""
+    try:
+        from hydra._internal import execution_policy
+
+        return execution_policy._get_active_execution_whitelist() is not None
+    except (ImportError, AttributeError):
+        return True
+
+
+#: The YAML tag prefix of a ``pathlib`` path in a config OmegaConf wrote on
+#: Python 3.13, where ``pathlib.Path`` and its subclasses live in
+#: ``pathlib._local`` (3.14 moved them back to ``pathlib``).
+_PATHLIB_LOCAL_TAG = "tag:yaml.org,2002:python/object/apply:pathlib._local."
+
+
+@functools.cache
+def patch_yaml_loader_for_paths() -> None:
+    """Teach OmegaConf's YAML loader to read back a ``pathlib`` path written
+    on Python 3.13, where it lacks that. OmegaConf writes a Path in a config
+    with its class's module in the tag
+    (``!!python/object/apply:pathlib._local.PosixPath`` on 3.13), and
+    OmegaConf before 2.4, which hydra-core 1.3 requires, has no constructor
+    for that tag: a sweep whose config holds a Path ran on 3.13 and then
+    failed to read its own multirun.yaml back, and its files cannot be read
+    on another Python either. OmegaConf 2.4 reads them itself. Gated on the
+    loader alone, then, not on the Python, as hydra-zen gates it.
+
+    mushin had this through its import of hydra-zen, which applies it when
+    imported. Now mushin applies it where it reads such YAML: `load_yaml`,
+    the loader the fast hydra.yaml read models
+    (`omegaconf_yaml_loader_factory`), and the HydraDDP child
+    (`mushin.lightning._pl_main`), whose ``hydra.main`` reads the job's
+    config.yaml. Once applied, it holds for the process, as hydra-zen's
+    did. Adapted from hydra-zen 0.17.2
+    (``hydra_zen/structured_configs/_implementations.py``), Copyright (c)
+    2026 Massachusetts Institute of Technology, under the MIT License, as
+    mushin is."""
+    try:
+        from omegaconf import _utils
+
+        original = _utils.get_yaml_loader
+    except (ImportError, AttributeError):
+        return  # OmegaConf 2.4.1 moved its loader, which reads the tags
+    if f"{_PATHLIB_LOCAL_TAG}PosixPath" in original().yaml_constructors:
+        return  # OmegaConf 2.4.0, or hydra-zen's patch, already reads them
+    import pathlib
+
+    def construct(cls):
+        return lambda loader, node: cls(*loader.construct_sequence(node))
+
+    @functools.wraps(original)
+    def get_yaml_loader(*args: Any, **kwargs: Any) -> Any:
+        loader = original(*args, **kwargs)
+        for name in ("Path", "PosixPath", "WindowsPath"):
+            loader.add_constructor(
+                f"{_PATHLIB_LOCAL_TAG}{name}", construct(getattr(pathlib, name))
+            )
+        return loader
+
+    _utils.get_yaml_loader = get_yaml_loader
+
+
+@functools.cache
+def patch_hydra_main_parser() -> None:
+    """Let a ``hydra.main`` app build its argument parser on Python 3.14 and
+    later with hydra-core before 1.4. argparse 3.14 checks each argument's
+    help string as it is added (``'%' in help``), which Hydra 1.3's lazy
+    completion help cannot answer, so the app fails (``ValueError: badly
+    formed help string``) before it runs; hydra-core 1.4 fixed it. The check
+    is off while Hydra builds its parser, and only then.
+
+    mushin's one ``hydra.main`` app is the HydraDDP child
+    (`mushin.lightning._pl_main`), which had this through its import of
+    hydra-zen, which applies it when imported; it applies it now. mushin's
+    sweeps build no parser. Adapted from hydra-zen 0.17.2
+    (``hydra_zen/_py314_compat.py``), Copyright (c) 2026 Massachusetts
+    Institute of Technology, under the MIT License, as mushin is."""
+    import sys
+
+    if sys.version_info < (3, 14) or hydra_at_least_14():
+        return
+    import argparse
+
+    from hydra._internal import utils as hydra_utils
+
+    original = hydra_utils.get_args_parser
+    check_help = getattr(argparse.ArgumentParser, "_check_help", None)
+    if check_help is None:
+        return  # an argparse without the check
+
+    @functools.wraps(original)
+    def get_args_parser() -> Any:
+        argparse.ArgumentParser._check_help = lambda self, action: None
+        try:
+            return original()
+        finally:
+            argparse.ArgumentParser._check_help = check_help
+
+    hydra_utils.get_args_parser = get_args_parser
+    # `hydra.main` imports it by name; the module, not the decorator that
+    # `hydra.main` names on the package.
+    main_module = sys.modules.get("hydra.main")
+    if main_module is not None:
+        main_module.get_args_parser = get_args_parser
 
 
 class NotSet:
@@ -313,9 +471,13 @@ def omegaconf_yaml_loader_factory() -> Any:
     try:
         from omegaconf import _utils
 
-        return _utils.get_yaml_loader
+        _utils.get_yaml_loader  # noqa: B018 - absent on 2.4.1
     except (ImportError, AttributeError):
         return None
+    # Its tables are the fast read's, so it reads a Path's tag as the
+    # loader does once patched.
+    patch_yaml_loader_for_paths()
+    return _utils.get_yaml_loader
 
 
 #: The node limit mushin passes when it reads back a YAML file of a sweep, on
@@ -344,12 +506,15 @@ YAML_MAX_NESTING = 500
 def load_yaml(path: Any) -> Any:
     """``OmegaConf.load(path)`` (as hydra-zen's ``load_from_yaml`` calls it),
     with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
-    user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides; and a
-    file nested deeper than `YAML_MAX_NESTING` refused first."""
+    user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides; a
+    file nested deeper than `YAML_MAX_NESTING` refused first; and a
+    ``pathlib`` path written on Python 3.13 read back
+    (`patch_yaml_loader_for_paths`)."""
     from pathlib import Path
 
     from omegaconf import OmegaConf
 
+    patch_yaml_loader_for_paths()
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError, TypeError):
