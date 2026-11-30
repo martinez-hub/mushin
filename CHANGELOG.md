@@ -8,6 +8,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.21.0] - 2026-11-29
+
+### Added
+
+- `mushin.show` now ends its table with the latest run's progress, such as `run 3f2a9c1e, started 2026-11-29 10:02 UTC: 12 of 24 cells done (11 completed, 1 failed), 2 running, 10 not started; not finished`, and returns it as `.progress` (`completed`, `failed`, `skipped`, `running`, `queued`, `cells`, `finished` and more). It counts only the cells of the run the sweep's `multirun.yaml` names, so an earlier run's `completed` rows in a reused `working_dir` no longer make a rerun look further along, and `finished` says whether that run has written its `mushin_sweep_manifest.json`, which a run that raised or was killed has not. A finished run's counts are its manifest's verdicts, so a cell whose job died before recording anything is counted too. The manifest now records the run that wrote it (`run_id`). The agent guide tells a finished sweep by it: its earlier recipe, counting `completed` rows or finding a manifest, could call a rerun done before it was. (#434)
+
+### Fixed
+
+- A sweep over the string `"???"` (`multirun(["???", ...])`) is now refused before launch, a dry run included, with a `ValueError` naming the key. OmegaConf reads `"???"` as a missing value wherever a config holds it, so the cell ran with the key unset, and the run raised a `KeyError` ("swept override ... not found in the job config") once its cells had been launched. (#435)
+
+### Misc
+
+- #418, #424, #425, #426, #427, #428, #429, #431, #432
+
+
 ## [0.20.0] - 2026-11-14
 
 ### Added
@@ -824,7 +839,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/martinez-hub/mushin/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/martinez-hub/mushin/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/martinez-hub/mushin/compare/v0.18.2...v0.19.0
 [0.18.2]: https://github.com/martinez-hub/mushin/compare/v0.18.1...v0.18.2
