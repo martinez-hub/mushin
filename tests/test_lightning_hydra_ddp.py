@@ -12,6 +12,7 @@ from hydra_zen import builds, instantiate, launch, load_from_yaml, make_config
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Trainer
 
+from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base
 from mushin.lightning import HydraDDP
 from mushin.lightning._pl_main import task as pl_main_task
 from mushin.lightning.callbacks import MetricsCallback
@@ -95,7 +96,11 @@ def test_ddp_with_hydra_raises_misconfiguration():
     module = builds(SimpleLightningModule)
     Config = make_config(trainer=TrainerConfig, wrong_config_name=module, devices=2)
     with pytest.raises(ConfigAttributeError):
-        launch(Config, task_fn_raises, version_base="1.3")
+        launch(
+            Config,
+            task_fn_raises,
+            version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+        )
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -164,7 +169,11 @@ def test_ddp_with_hydra_with_datamodule():
     Config = make_config(
         trainer=TrainerConfig, module=module, datamodule=datamodule, devices=2
     )
-    launch(Config, task_fn_with_datamodule, version_base="1.3")
+    launch(
+        Config,
+        task_fn_with_datamodule,
+        version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+    )
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
@@ -191,7 +200,7 @@ def test_ddp_with_hydra_runjob(num_jobs):
         task_fn,
         overrides,
         multirun=multirun,
-        version_base="1.3",  # type: ignore
+        version_base=resolve_version_base(VERSION_BASE_DEFAULT),  # type: ignore
     )
 
     if multirun:

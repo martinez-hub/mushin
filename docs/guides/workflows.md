@@ -140,7 +140,9 @@ list of values, and every combination is one cell.
   option *name*. On Hydra 1.4, an option chosen through a resolver
   (`model="${oc.env:MODEL}"`) is refused before launch, fixed or swept: 1.4
   resolves only another group's choice (`${group}`) there, so the job would
-  fail to compose. Pass the option's name, read in Python (`os.environ`).
+  fail to compose. Pass the option's name, read in Python (`os.environ`). A
+  raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
+  which then fails in each job.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused

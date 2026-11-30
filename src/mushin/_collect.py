@@ -213,7 +213,7 @@ def _finish(wf, root: Path, launches, runner, jobs) -> None:
     pickled with its jobs."""
     from hydra.core.utils import JobStatus
 
-    from ._hydra import zen_resolves
+    from ._hydra import job_return_value, zen_resolves
     from ._jobs import forget_launch
     from .workflows import _remove_budget_start
 
@@ -226,7 +226,7 @@ def _finish(wf, root: Path, launches, runner, jobs) -> None:
             # second collect reloads, as `load_from_dir` after a raising run.
             for launch in launches:
                 forget_launch(launch.path)
-            raise failed[0]._return_value
+            raise job_return_value(failed[0])
     # As run() leaves the workflow for `jobs_post_process`.
     wf.working_dir = root
     wf._on_error = runner.on_error

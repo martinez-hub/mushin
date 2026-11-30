@@ -35,6 +35,7 @@ from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
     forget_config,
     hydra_at_least_14,
+    job_return_value,
     not_set,
     resolve_version_base,
     store_config,
@@ -3562,7 +3563,7 @@ class BaseWorkflow:
             else:
                 dir_ = self.multirun_working_dirs[i]
                 path = dir_ / str(self.output_subdir) / "overrides.yaml"
-                texts = OmegaConf.to_container(OmegaConf.load(path), resolve=False)
+                texts = OmegaConf.to_container(load_from_yaml(path), resolve=False)
             return self._parse_overrides(texts)
         except Exception:  # noqa: BLE001 - its cell keys by its record
             return {}
@@ -4538,9 +4539,9 @@ class BaseWorkflow:
             jobs = flat
             if detach:
                 pending = [
-                    j._return_value
+                    job_return_value(j)
                     for j in jobs
-                    if isinstance(getattr(j, "_return_value", None), _Pending)
+                    if isinstance(job_return_value(j), _Pending)
                 ]
                 summary = self._detached_summary(working_dir, task_call, pending)
                 if pending:
@@ -5402,7 +5403,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 exc = rv.exception if isinstance(rv, _FailedRun) else None
             else:
                 rv = None
-                exc = job._return_value
+                exc = job_return_value(job)
 
             if exc is not None:
                 if on_error == "raise":

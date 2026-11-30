@@ -42,6 +42,19 @@ def _restore_task_registry():
     _TASKS.update(snapshot)
 
 
+@pytest.fixture(autouse=True)
+def _forget_zen_launch_config():
+    """Tests that call hydra-zen's `launch` directly store their config under
+    its default name, `zen_launch`, without `replace=`, which Hydra 1.4 warns
+    of on the next such test in the process (and raises under
+    HYDRA_DEPRECATION_WARNINGS_AS_ERRORS). `run()` itself replaces its own
+    entry (`mushin._hydra.forget_config`)."""
+    from mushin._hydra import forget_config
+
+    forget_config("zen_launch")
+    yield
+
+
 @pytest.fixture
 def restore_config_group(request):
     """Remove a user-stored top-level ConfigStore group after the test so it

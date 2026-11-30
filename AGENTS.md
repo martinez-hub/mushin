@@ -98,9 +98,12 @@ local pass therefore does not cover them, and you should not claim it does.
   `core-only` CI job installs no extras and checks that.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen or submitit (`hydra._internal`,
-  `omegaconf._utils`, `Zen._resolve`) is reached through a helper there, or
-  listed with its reason in `tests/test_upstream_internals.py`, whose scan of
-  `src/` fails on anything else. The `latest-deps` workflow runs the suite
+  `omegaconf._utils`, `JobReturn._return_value`) is reached through a helper
+  there, or listed with its reason in `tests/test_upstream_internals.py`.
+  Its scan of `src/` fails on any other private import from upstream, string
+  naming an upstream private module, or private attribute that only
+  upstream's classes define, read off any object. Read YAML back through
+  `_hydra.load_yaml`, not `OmegaConf.load`. The `latest-deps` workflow runs the suite
   each day against the newest releases and against Hydra's pre-releases, with
   Hydra's deprecations raised as errors.
 - **Dependency floors are justified and tested.** Most floors in

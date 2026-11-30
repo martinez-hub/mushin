@@ -32,6 +32,7 @@ pytestmark = pytest.mark.skipif(
 import _submitit_tasks as tasks  # noqa: E402
 import mushin  # noqa: E402
 from mushin import multirun  # noqa: E402
+from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base  # noqa: E402
 from mushin._resume import snapshot_run_stamp  # noqa: E402
 from mushin.workflows import MultiRunMetricsWorkflow  # noqa: E402
 
@@ -312,7 +313,7 @@ def test_a_plain_hydra_task_on_mushins_launcher_sees_the_plugins_error(
                 f"hydra.sweep.dir={tmp_path / 's'}",
             ],
             multirun=True,
-            version_base="1.3",
+            version_base=resolve_version_base(VERSION_BASE_DEFAULT),
         )
     # Only mushin's runner names its jobs for `show` (#345), and another
     # task is not even tried.
@@ -991,10 +992,7 @@ def test_a_config_that_reads_the_environment_is_left_to_its_jobs(tmp_path, monke
 def test_a_sweep_with_hydra_callbacks_settles_nothing_in_the_driver(tmp_path):
     # A settled cell would skip the callbacks Hydra's run_job calls per job.
     wd = tmp_path / "s"
-    callback = (
-        "+hydra.callbacks.log_return._target_="
-        "hydra.experimental.callbacks.LogJobReturnCallback"
-    )
+    callback = "+hydra.callbacks.note._target_=_submitit_tasks.NoteJobEnd"
     sweep = dict(seed=multirun([0, 1]), working_dir=str(wd), overrides=[callback])
     tasks.record_pid.run(**sweep, **LOCAL)
     tasks.record_pid.run(**sweep, resume=True, **LOCAL)

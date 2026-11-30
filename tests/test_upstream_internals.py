@@ -13,6 +13,8 @@ upstream release has one list to check.
 from __future__ import annotations
 
 import ast
+import functools
+import importlib
 import subprocess
 import sys
 import textwrap
@@ -62,16 +64,26 @@ ALLOWED: dict[str, dict[str, str]] = {
         "dumper, built from these, and steps aside where it no longer holds "
         "(tests/test_hydra_yaml_read.py pins the model).",
     ),
-    "src/hydra_plugins/mushin_submitit/launcher.py": dict.fromkeys(
-        (
-            "hydra.core.singleton.Singleton._instances",
-            "omegaconf.basecontainer.BaseContainer._resolvers",
+    "src/hydra_plugins/mushin_submitit/launcher.py": {
+        **dict.fromkeys(
+            (
+                "hydra.core.singleton.Singleton._instances",
+                "omegaconf.basecontainer.BaseContainer._resolvers",
+            ),
+            "Hydra imports the plugin in every app, so it imports nothing of "
+            "mushin's; it composes a cell in the driver under the job's Hydra "
+            "state and restores the driver's after "
+            "(tests/test_submitit_launcher.py pins what it copies from Hydra "
+            "and the plugin).",
         ),
-        "Hydra imports the plugin in every app, so it imports nothing of "
-        "mushin's; it composes a cell in the driver under the job's Hydra "
-        "state and restores the driver's after (tests/test_submitit_launcher.py "
-        "pins what it copies from Hydra and the plugin).",
-    ),
+        "._return_value": "A JobReturn's value or stored exception, read and "
+        "set as Hydra's own launchers do, where a job's outcome is decided.",
+        **dict.fromkeys(
+            ("._sub_jobs", "._results_timeout_s", "._process"),
+            "submitit's job internals, where the plugin waits on its jobs and "
+            "reads why one ended (tests/test_submitit_local.py runs them).",
+        ),
+    },
     "src/mushin/_jobs.py": {
         "submitit.local._local": "The module a submitit_local job's controller "
         "runs, which `show` looks for in the process table to tell whether a "
@@ -104,11 +116,72 @@ def _names_private_module(text: str) -> bool:
     )
 
 
-def _private_uses(path: Path) -> set[str]:
+def _defined_private_names(tree: ast.AST) -> set[str]:
+    """The private attribute names a module's classes define: methods and
+    class attributes in a class body, and attributes set on ``self`` or
+    ``cls``."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    targets = [item.name]
+                elif isinstance(item, ast.Assign):
+                    targets = [t.id for t in item.targets if isinstance(t, ast.Name)]
+                elif isinstance(item, ast.AnnAssign) and isinstance(
+                    item.target, ast.Name
+                ):
+                    targets = [item.target.id]
+                else:
+                    targets = []
+                names.update(t for t in targets if _private(t))
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.ctx, ast.Store)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in ("self", "cls")
+            and _private(node.attr)
+        ):
+            names.add(node.attr)
+    return names
+
+
+def _package_roots(name: str) -> list[Path]:
+    try:
+        module = importlib.import_module(name)
+    except ImportError:
+        return []
+    return [Path(p) for p in getattr(module, "__path__", [])]
+
+
+@functools.cache
+def _foreign_private_names() -> frozenset[str]:
+    """Private attribute names that upstream classes define and mushin's do
+    not, so ``obj._name`` with such a name, on an object of any type, reads
+    an upstream internal (``job_return._return_value``)."""
+
+    def defined(roots):
+        names: set[str] = set()
+        for root in roots:
+            for f in root.rglob("*.py"):
+                try:
+                    names |= _defined_private_names(ast.parse(f.read_bytes()))
+                except (SyntaxError, ValueError):
+                    pass
+        return names
+
+    upstream = defined(r for name in UPSTREAM for r in _package_roots(name))
+    ours = defined([SRC])
+    return frozenset(upstream - ours)
+
+
+def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]:
     """Upstream internals ``path`` reaches: a private module or name it
-    imports from upstream, a private attribute of a name it imported from
-    upstream, a private attribute it gets by name (``getattr(x, "_name")``),
-    and a string naming an upstream private module (a ``_target_``)."""
+    imports from upstream; a private attribute of a name it imported from
+    upstream; a private attribute named in ``foreign`` (one only upstream
+    classes define), read off any object but ``self``/``cls`` or by name
+    (``getattr(job, "_name")``), reported as ``._name``; and a string naming
+    an upstream private module (a ``_target_``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     origins: dict[str, str] = {}
     found: set[str] = set()
@@ -130,13 +203,12 @@ def _private_uses(path: Path) -> set[str]:
                 local = alias.asname or alias.name.split(".")[0]
                 origins[local] = alias.asname and alias.name or local
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in origins
-            and _private(node.attr)
-        ):
-            found.add(f"{origins[node.value.id]}.{node.attr}")
+        if isinstance(node, ast.Attribute) and _private(node.attr):
+            owner = node.value.id if isinstance(node.value, ast.Name) else None
+            if owner in origins:
+                found.add(f"{origins[owner]}.{node.attr}")
+            elif owner not in ("self", "cls") and node.attr in foreign:
+                found.add(f".{node.attr}")
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -144,9 +216,9 @@ def _private_uses(path: Path) -> set[str]:
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
-            and _private(node.args[1].value)
+            and node.args[1].value in foreign
         ):
-            found.add(f"{node.func.id}(..., {node.args[1].value!r})")
+            found.add(f".{node.args[1].value}")
         elif (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
@@ -164,13 +236,9 @@ def _sources() -> list[Path]:
 
 def test_upstream_internals_are_used_only_where_listed():
     found = {}
+    foreign = _foreign_private_names()
     for path in _sources():
-        uses = _private_uses(path)
-        # getattr of a private name is listed only when it is an upstream
-        # object's; mushin's own (``getattr(self, "_x")``) are many and fine.
-        uses = {
-            u for u in uses if not u.startswith(("getattr(", "hasattr(", "setattr("))
-        }
+        uses = _private_uses(path, foreign)
         if uses:
             found[path.relative_to(ROOT).as_posix()] = uses
     allowed = {f: set(uses) for f, uses in ALLOWED.items()}
@@ -178,6 +246,24 @@ def test_upstream_internals_are_used_only_where_listed():
         "An upstream internal is used outside src/mushin/_hydra.py. Put it "
         "behind a helper there, or list it in ALLOWED with the reason it stays."
     )
+
+
+def test_yaml_is_read_back_through_the_boundary():
+    """`load_yaml` sets the node limit OmegaConf 2.4.1 needs for a long list
+    and refuses a file nested deep enough to crash its C composer; a direct
+    `OmegaConf.load` gets neither."""
+    direct = []
+    for path in _sources():
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "load"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "OmegaConf"
+            ):
+                direct.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
+    assert direct == []
 
 
 def test_the_scan_finds_each_kind_of_use(tmp_path):
@@ -193,6 +279,11 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
 
             Singleton._instances
             Singleton.instance
+            job._return_value
+            getattr(job, "_sub_jobs", None)
+            self._return_value
+            getattr(self, "_mine")
+            ours._mine
             target = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
             controller = "submitit.local._local"
             label = "hydra._internal is private"
@@ -200,7 +291,9 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
             """
         )
     )
-    assert _private_uses(probe) == {
+    assert _private_uses(probe, frozenset({"_return_value", "_sub_jobs"})) == {
+        "._return_value",
+        "._sub_jobs",
         "hydra_zen._launch._NotSet",
         "omegaconf._utils",
         "hydra.core.singleton.Singleton._instances",
@@ -208,6 +301,14 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
         "hydra._internal.core_plugins.basic_sweeper.BasicSweeper",
         "submitit.local._local",
     }
+
+
+def test_the_scan_knows_upstreams_private_attributes():
+    """The names the scan looks for off any object come from upstream's own
+    classes; if that read came back empty, every such use would pass."""
+    foreign = _foreign_private_names()
+    assert {"_return_value", "_sub_jobs", "_instances"} <= foreign
+    assert "_task_resolves" not in foreign  # mushin's own
 
 
 def test_the_boundary_imports_nothing_heavy_at_module_level():
@@ -229,9 +330,20 @@ def test_the_boundary_imports_nothing_heavy_at_module_level():
 
 
 def test_the_default_version_base_reads_as_1_3_but_is_not_a_callers():
+    import copy
+    import pickle
+
     assert VERSION_BASE_DEFAULT == "1.3"
     assert isinstance(VERSION_BASE_DEFAULT, str)
-    assert "1.3" is not VERSION_BASE_DEFAULT  # noqa: F632 - identity is the point
+    # A caller's "1.3" is passed on as given; the default, copied or not, is not.
+    assert resolve_version_base("1.3") == "1.3"
+    for same in (
+        copy.copy(VERSION_BASE_DEFAULT),
+        copy.deepcopy(VERSION_BASE_DEFAULT),
+        pickle.loads(pickle.dumps(VERSION_BASE_DEFAULT)),
+    ):
+        assert resolve_version_base(same) == resolve_version_base(VERSION_BASE_DEFAULT)
+        assert version_base_kwargs(same) == version_base_kwargs(VERSION_BASE_DEFAULT)
 
 
 @pytest.mark.parametrize("given", [VERSION_BASE_DEFAULT, None, "1.3", "1.2"])

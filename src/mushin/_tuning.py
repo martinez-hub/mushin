@@ -61,13 +61,15 @@ def _read_pin(path) -> dict | None:
     """Return the sidecar's contents as a plain dict, or None if it is absent."""
     from omegaconf import OmegaConf
 
+    from ._hydra import load_yaml
+
     p = Path(path)
     if not p.exists():
         return None
     # Return the container as-is (may be a list/scalar for a malformed pin);
     # callers' `isinstance(pin, dict)` guard then surfaces the friendly
     # "delete it or pass retune=True" error instead of an opaque TypeError.
-    return OmegaConf.to_container(OmegaConf.load(p), resolve=True)
+    return OmegaConf.to_container(load_yaml(p), resolve=True)
 
 
 def _write_pin(path, mapping: dict) -> None:

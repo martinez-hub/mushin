@@ -672,6 +672,37 @@ def test_a_group_choice_through_a_resolver_is_refused_on_hydra_14(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.config_group("mushin_pin")
+def test_hydra_resolves_a_resolver_in_a_group_choice_only_before_1_4(
+    restore_config_group, monkeypatch
+):
+    """run() refuses a resolver in a config-group choice on Hydra 1.4 (the
+    test above) because Hydra 1.4 itself composes no such choice. This pins
+    that behaviour of plain Hydra, so a release that resolves one again fails
+    here, and the refusal can go."""
+    from hydra import compose, initialize
+    from hydra.core.config_store import ConfigStore
+    from hydra.errors import ConfigCompositionException
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, forget_config, version_base_kwargs
+
+    cs = ConfigStore.instance()
+    cs.store(group="mushin_pin", name="small", node={"width": 4})
+    cs.store(name="mushin_pin_cfg", node={"mushin_pin": None})
+    monkeypatch.setenv("MUSHIN_TEST_MODEL", "small")
+    choice = "+mushin_pin=${oc.env:MUSHIN_TEST_MODEL}"
+    try:
+        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+            if hydra_at_least_14():
+                with pytest.raises(ConfigCompositionException, match="interpolation"):
+                    compose("mushin_pin_cfg", overrides=[choice])
+            else:
+                cfg = compose("mushin_pin_cfg", overrides=[choice])
+                assert cfg.mushin_pin.width == 4
+    finally:
+        forget_config("mushin_pin_cfg")
+
+
 @pytest.mark.config_group("model")
 def test_a_resolver_beside_a_plain_group_choice_runs(
     tmp_path, restore_config_group, monkeypatch

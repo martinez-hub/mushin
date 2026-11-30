@@ -48,6 +48,14 @@ def not_set() -> Any:
     return _NotSet
 
 
+def job_return_value(job: Any) -> Any:
+    """What a Hydra ``JobReturn`` holds, read without its ``return_value``
+    property, which re-raises a failed job's exception: the task's return, or
+    the exception a failed job stored. ``_return_value`` is private, and None
+    on a JobReturn that holds neither."""
+    return getattr(job, "_return_value", None)
+
+
 def zen_resolves(task: Any) -> bool:
     """Whether ``task`` is a hydra-zen ``zen`` wrapper that resolves the job's
     config in place before calling (``zen``'s default), so the job's config
@@ -82,11 +90,11 @@ def resolve_version_base(version_base: Any) -> Any:
     see. On 1.4, leaving it out changes only ``hydra.runtime.version_base`` in
     each job's hydra.yaml ('1.4' for '1.3'): 1.4 has no older defaults left to
     choose."""
+    # By type, not identity: a copy or an unpickled default is still one.
+    default = isinstance(version_base, _VersionBaseDefault)
     if not hydra_at_least_14():
-        return (
-            str(version_base) if version_base is VERSION_BASE_DEFAULT else version_base
-        )
-    if version_base is VERSION_BASE_DEFAULT or version_base is None:
+        return str(version_base) if default else version_base
+    if default or version_base is None:
         return not_set()
     return version_base
 
@@ -130,7 +138,9 @@ def omegaconf_yaml_loader_factory() -> Any:
     hydra.yaml read (`mushin._hydra_yaml`) models, or None. OmegaConf 2.4.1
     moved it to ``omegaconf._yaml`` and rewrote it (it parses with libyaml,
     and limits alias expansion); the fast read does not model that one, so
-    every file goes to ``OmegaConf.load``, which is then already faster."""
+    every file goes to ``OmegaConf.load``. That is about 8 ms a hydra.yaml
+    there, against about 2 ms for the fast read on 2.3 (and 10 ms for
+    ``OmegaConf.load`` on 2.3): modelling 2.4.1's loader would win it back."""
     try:
         from omegaconf import _utils
 
@@ -147,7 +157,8 @@ def omegaconf_yaml_loader_factory() -> Any:
 #: server reads such dirs).
 YAML_READ_NODE_LIMIT = 10_000_000
 
-_NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
+#: The variable through which a user sets OmegaConf's node limit (2.4.1 on).
+NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 
 
 #: A YAML file nested deeper than this is refused with RecursionError before
@@ -174,7 +185,7 @@ def load_yaml(path: Any) -> Any:
         text = None  # OmegaConf.load raises its own error, or reads it
     if text is not None:
         check_yaml_nesting(text, path)
-    if os.environ.get(_NODE_LIMIT_ENV) is None and _load_takes_node_limit():
+    if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
         return OmegaConf.load(path, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
     return OmegaConf.load(path)
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base
 from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
@@ -275,6 +276,7 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
     def fake_popen(command, env=None, cwd=None):
         captured["command"] = list(command)
         captured["cwd"] = cwd
+        captured["env"] = dict(env or {})
         return _FakeProc()
 
     def task(cfg):
@@ -290,7 +292,12 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
     # config.yaml saved by Hydra must contain `trainer` and `module` keys
     # (the launcher validates them before spawning child ranks).
     Config = make_config(trainer=1, module=2)
-    jr = launch(Config, task, overrides=overrides, version_base="1.3")
+    jr = launch(
+        Config,
+        task,
+        overrides=overrides,
+        version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+    )
     assert jr.return_value is None  # surfaces any exception raised in the task
     return captured
 
@@ -337,6 +344,21 @@ def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
     assert cmd[12] == "hydra.output_subdir=.pl_hydra_rank_5"
     assert cmd[13].startswith("hydra.job.name=")
     assert len(cmd) == 14
+
+
+def test_subprocess_call_gives_the_child_mushins_node_limit(monkeypatch, tmp_path):
+    """A child rank reads config.yaml through Hydra's loader, which on
+    OmegaConf 2.4.1 refuses a file past 10,000 nodes unless told otherwise:
+    it gets the limit this rank read the file with, or the user's own."""
+    from mushin._hydra import NODE_LIMIT_ENV, YAML_READ_NODE_LIMIT
+
+    monkeypatch.delenv(NODE_LIMIT_ENV, raising=False)
+    got = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])
+    assert got["env"][NODE_LIMIT_ENV] == str(YAML_READ_NODE_LIMIT)
+    monkeypatch.setenv(NODE_LIMIT_ENV, "123456")
+    (tmp_path / "b").mkdir()
+    got = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path / "b", [])
+    assert got["env"][NODE_LIMIT_ENV] == "123456"
 
 
 def test_subprocess_call_quotes_the_job_name(monkeypatch, tmp_path):

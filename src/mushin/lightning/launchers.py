@@ -20,6 +20,7 @@ from pytorch_lightning.strategies.launchers.subprocess_script import (
 )
 from torch import distributed
 
+from .._hydra import NODE_LIMIT_ENV, YAML_READ_NODE_LIMIT
 from .._hydra import load_yaml as load_from_yaml
 from ..workflows import _hydra_quoted
 
@@ -114,6 +115,12 @@ def _subprocess_call(
 ) -> subprocess.Popen:
     env_copy = os.environ.copy()
     env_copy["LOCAL_RANK"] = f"{local_rank}"
+    # The child reads config.yaml through Hydra's own loader, which on
+    # OmegaConf 2.4.1 refuses a file past 10,000 nodes; this rank read it
+    # with mushin's limit (`load_yaml`), so a config holding a long list
+    # would pass here and fail in every other rank, leaving this one waiting
+    # at the rendezvous. A limit the user set stands.
+    env_copy.setdefault(NODE_LIMIT_ENV, str(YAML_READ_NODE_LIMIT))
     hydra_cfg = HydraConfig.get()
     # The job's output directory (== its working directory when chdir is on).
     # Resolved from HydraConfig rather than os.getcwd(): under version_base
