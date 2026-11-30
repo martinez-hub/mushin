@@ -3835,7 +3835,12 @@ class BaseWorkflow:
         # cell. Hydra 1.3 failed such a dir in the launch ("HydraConfig was
         # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
         # the same on both.
-        if working_dir is not None and "${" in _resolved_working_dir(working_dir):
+        # A `${hydra:...}` is refused by its text: resolved here it would read
+        # whatever HydraConfig the process holds (a Hydra app's own, or one an
+        # earlier launch left), not the sweep's.
+        if working_dir is not None and (
+            "${hydra:" in str(working_dir) or "${" in _resolved_working_dir(working_dir)
+        ):
             if "${hydra:" in str(working_dir):
                 why = "resolves only inside the launch"
                 advice = "`${hydra:runtime.cwd}` is `os.getcwd()`"

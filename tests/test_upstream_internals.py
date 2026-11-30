@@ -649,21 +649,45 @@ def test_run_sweeps_through_hydras_own_multirun(tmp_path):
     assert calls == ["mushin_workflow"]
 
 
-def test_a_working_dir_only_the_launch_resolves_is_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale_hydra_config"])
+def test_a_working_dir_only_the_launch_resolves_is_refused(
+    tmp_path, monkeypatch, stale
+):
     """run() reads the sweep dir before the launch (to resume, and to refuse a
     second driver on a running sweep), so a `${hydra:...}`, which only the
     launch resolves, is refused before anything is written, on every Hydra.
     Hydra 1.3 failed it in the launch; 1.4's multirun would resolve it, and a
-    resume then re-ran every cell."""
+    resume then re-ran every cell. Refused by its text: a HydraConfig the
+    process still holds (a Hydra app's, or one an earlier launch left) would
+    resolve it to a dir that is not the sweep's."""
+    from hydra import compose
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.hydra_config import HydraConfig
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, forget_config, version_base_kwargs
+
     monkeypatch.chdir(tmp_path)
+    outer = HydraConfig.instance().cfg
+    if stale:
+        ConfigStore.instance().store(name="mushin_test_stale", node={"a": 1})
+        from hydra import initialize
+
+        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+            HydraConfig.instance().set_config(
+                compose("mushin_test_stale", return_hydra_config=True)
+            )
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(seed):
             return dict(val=float(seed))
 
-    with pytest.raises(ValueError, match="resolves only inside the launch"):
-        W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.cwd}/s")
+    try:
+        with pytest.raises(ValueError, match="resolves only inside the launch"):
+            W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.cwd}/s")
+    finally:
+        HydraConfig.instance().cfg = outer
+        forget_config("mushin_test_stale")
     assert list(tmp_path.iterdir()) == []
 
 
