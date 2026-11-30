@@ -4153,9 +4153,10 @@ class BaseWorkflow:
         # user's own Hydra syntax and is left to Hydra.
         # Hydra 1.4 substitutes only another group's choice (`${group}`) in a
         # config-group choice, and raises on a resolver (`${oc.env:X}`), which
-        # 1.3 resolved (#392). Swept, it raised mid-run, after multirun.yaml
-        # was written and earlier cells had run, under on_error="nan" too; so
-        # it is refused here, fixed or swept, before anything runs. Composed
+        # 1.3 resolved (#392). Swept, the sweeper's check of the batch raised
+        # out of run() after multirun.yaml was written, under on_error="nan"
+        # too (and after earlier batches ran, with `max_batch_size`); so it
+        # is refused here, fixed or swept, before anything is written. Composed
         # without the overrides that hold a resolver, which would fail the
         # composition itself; and only when some value holds one.
         if hydra_at_least_14():

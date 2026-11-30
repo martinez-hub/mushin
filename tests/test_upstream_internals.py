@@ -76,8 +76,9 @@ ALLOWED: dict[str, dict[str, str]] = {
             "(tests/test_submitit_launcher.py pins what it copies from Hydra "
             "and the plugin).",
         ),
-        "._return_value": "A JobReturn's value or stored exception, read and "
-        "set as Hydra's own launchers do, where a job's outcome is decided.",
+        "hydra.core.utils.JobReturn()._return_value": "A JobReturn's value or "
+        "stored exception, read and set as Hydra's own launchers do, where a "
+        "job's outcome is decided.",
         **dict.fromkeys(
             ("._sub_jobs", "._results_timeout_s", "._process"),
             "submitit's job internals, where the plugin waits on its jobs and "
@@ -97,8 +98,11 @@ def _is_upstream(module: str) -> bool:
 
 
 def _private(dotted: str) -> bool:
+    """Whether a dotted name has a private part: ``_name``, but not a dunder
+    nor one of Hydra's config fields, spelled ``_name_`` (``_target_``)."""
     return any(
-        part.startswith("_") and not part.startswith("__") for part in dotted.split(".")
+        part.startswith("_") and not part.startswith("__") and not part.endswith("_")
+        for part in dotted.replace("()", "").replace("[]", "").split(".")
     )
 
 
@@ -175,16 +179,12 @@ def _foreign_private_names() -> frozenset[str]:
     return frozenset(upstream - ours)
 
 
-def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]:
-    """Upstream internals ``path`` reaches: a private module or name it
-    imports from upstream; a private attribute of a name it imported from
-    upstream; a private attribute named in ``foreign`` (one only upstream
-    classes define), read off any object but ``self``/``cls`` or by name
-    (``getattr(job, "_name")``), reported as ``._name``; and a string naming
-    an upstream private module (a ``_target_``)."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _origins(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
+    """What each local name stands for upstream (``{"OC": "omegaconf.OmegaConf"}``),
+    from imports and from plain aliases of such names (``s = Singleton``), and
+    the private modules or names imported from upstream."""
     origins: dict[str, str] = {}
-    found: set[str] = set()
+    private: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             if not _is_upstream(node.module):
@@ -192,22 +192,77 @@ def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]
             for alias in node.names:
                 dotted = f"{node.module}.{alias.name}"
                 if _private(dotted):
-                    found.add(dotted)
+                    private.add(dotted)
                 origins[alias.asname or alias.name] = dotted
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if not _is_upstream(alias.name):
                     continue
                 if _private(alias.name):
-                    found.add(alias.name)
+                    private.add(alias.name)
                 local = alias.asname or alias.name.split(".")[0]
                 origins[local] = alias.asname and alias.name or local
+    # Aliases, to a fixed point, since an alias can name another alias.
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id not in origins
+            ):
+                target = _resolved(node.value, origins)
+                if target is not None:
+                    origins[node.targets[0].id] = target
+                    changed = True
+    return origins, private
+
+
+def _resolved(node: ast.AST, origins: dict[str, str]) -> str | None:
+    """The upstream dotted path an expression names, through a chain of
+    attributes, calls and subscripts back to an imported name
+    (``hydra.core.singleton.Singleton``, ``HydraConfig.instance()``), or
+    None when its root is not an upstream name."""
+    parts: list[str] = []
+    while True:
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        elif isinstance(node, ast.Call):
+            parts.append("()")
+            node = node.func
+        elif isinstance(node, ast.Subscript):
+            parts.append("[]")
+            node = node.value
+        else:
+            break
+    if not isinstance(node, ast.Name) or node.id not in origins:
+        return None
+    dotted = origins[node.id]
+    for part in reversed(parts):
+        dotted += part if part in ("()", "[]") else f".{part}"
+    return dotted
+
+
+def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]:
+    """Upstream internals ``path`` reaches: a private module or name it
+    imports from upstream; a private attribute of anything that resolves to
+    an upstream name (`_resolved`: through attribute chains, calls and local
+    aliases); a private attribute named in ``foreign`` (one only upstream
+    classes define), read off any other object but ``self``/``cls`` or by
+    name (``getattr(job, "_name")``), reported as ``._name``; and a string
+    naming an upstream private module (a ``_target_``)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    origins, found = _origins(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and _private(node.attr):
-            owner = node.value.id if isinstance(node.value, ast.Name) else None
-            if owner in origins:
-                found.add(f"{origins[owner]}.{node.attr}")
-            elif owner not in ("self", "cls") and node.attr in foreign:
+            owner = _resolved(node.value, origins)
+            bare = node.value.id if isinstance(node.value, ast.Name) else None
+            if owner is not None:
+                found.add(f"{owner}.{node.attr}")
+            elif bare not in ("self", "cls") and node.attr in foreign:
                 found.add(f".{node.attr}")
         elif (
             isinstance(node, ast.Call)
@@ -216,9 +271,14 @@ def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]
             and len(node.args) >= 2
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
-            and node.args[1].value in foreign
+            and _private(node.args[1].value)
         ):
-            found.add(f".{node.args[1].value}")
+            name = node.args[1].value
+            owner = _resolved(node.args[0], origins)
+            if owner is not None:
+                found.add(f"{owner}.{name}")
+            elif name in foreign:
+                found.add(f".{name}")
         elif (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
@@ -226,6 +286,27 @@ def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]
         ):
             found.add(node.value)
     return found
+
+
+#: Upstream YAML readers that bypass `_hydra.load_yaml`.
+_YAML_READERS = frozenset({"omegaconf.OmegaConf.load", "hydra_zen.load_from_yaml"})
+
+
+def _direct_yaml_reads(path: Path) -> list[int]:
+    """Lines of ``path`` that import or reach an upstream YAML reader, however
+    spelled (``OmegaConf.load``, ``OC.load``, ``omegaconf.OmegaConf.load``,
+    ``from hydra_zen import load_from_yaml``)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    origins, _ = _origins(tree)
+    lines = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if any(f"{node.module}.{a.name}" in _YAML_READERS for a in node.names):
+                lines.append(node.lineno)
+        elif isinstance(node, ast.Attribute):
+            if _resolved(node, origins) in _YAML_READERS:
+                lines.append(node.lineno)
+    return sorted(set(lines))
 
 
 def _sources() -> list[Path]:
@@ -251,19 +332,37 @@ def test_upstream_internals_are_used_only_where_listed():
 def test_yaml_is_read_back_through_the_boundary():
     """`load_yaml` sets the node limit OmegaConf 2.4.1 needs for a long list
     and refuses a file nested deep enough to crash its C composer; a direct
-    `OmegaConf.load` gets neither."""
-    direct = []
-    for path in _sources():
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "load"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "OmegaConf"
-            ):
-                direct.append(f"{path.relative_to(ROOT).as_posix()}:{node.lineno}")
-    assert direct == []
+    `OmegaConf.load`, or hydra-zen's `load_from_yaml`, gets neither."""
+    direct = {
+        path.relative_to(ROOT).as_posix(): lines
+        for path in _sources()
+        if (lines := _direct_yaml_reads(path))
+    }
+    assert direct == {}
+
+
+def test_the_yaml_scan_finds_each_spelling(tmp_path):
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import omegaconf
+            from omegaconf import OmegaConf
+            from omegaconf import OmegaConf as OC
+            from hydra_zen import load_from_yaml
+            from mushin._hydra import load_yaml
+
+            OmegaConf.load("a")
+            OC.load("b")
+            omegaconf.OmegaConf.load("c")
+            reader = OmegaConf
+            reader.load("d")
+            load_yaml("e")
+            OmegaConf.create({})
+            """
+        )
+    )
+    assert _direct_yaml_reads(probe) == [5, 8, 9, 10, 12]
 
 
 def test_the_scan_finds_each_kind_of_use(tmp_path):
@@ -284,6 +383,13 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
             self._return_value
             getattr(self, "_mine")
             ours._mine
+            import hydra
+            hydra.core.singleton.Singleton._state
+            s = Singleton
+            s._aliased
+            HydraConfig.instance()._cfg
+            getattr(Singleton, "_by_name")
+            from hydra.core.hydra_config import HydraConfig
             target = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
             controller = "submitit.local._local"
             label = "hydra._internal is private"
@@ -294,6 +400,10 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
     assert _private_uses(probe, frozenset({"_return_value", "_sub_jobs"})) == {
         "._return_value",
         "._sub_jobs",
+        "hydra.core.singleton.Singleton._state",
+        "hydra.core.singleton.Singleton._aliased",
+        "hydra.core.hydra_config.HydraConfig.instance()._cfg",
+        "hydra.core.singleton.Singleton._by_name",
         "hydra_zen._launch._NotSet",
         "omegaconf._utils",
         "hydra.core.singleton.Singleton._instances",
@@ -357,6 +467,27 @@ def test_resolve_version_base(given):
         # what Hydra's own initialize/main receive: a plain str, not the marker
         assert type(resolved) is (type(None) if given is None else str)
         assert version_base_kwargs(given) == {"version_base": resolved}
+
+
+def test_version_base_on_hydra_14_whatever_hydra_is_installed(monkeypatch):
+    """The Hydra 1.4 rules, run on any Hydra, so the checks that gate a merge
+    (on the locked 1.3) cover them: the default, copied or not, and None are
+    not passed; a caller's version is."""
+    import copy
+    import pickle
+
+    monkeypatch.setattr(_hydra, "hydra_at_least_14", lambda: True)
+    for default in (
+        VERSION_BASE_DEFAULT,
+        copy.copy(VERSION_BASE_DEFAULT),
+        copy.deepcopy(VERSION_BASE_DEFAULT),
+        pickle.loads(pickle.dumps(VERSION_BASE_DEFAULT)),
+        None,
+    ):
+        assert resolve_version_base(default) is not_set()
+        assert version_base_kwargs(default) == {}
+    assert resolve_version_base("1.3") == "1.3"
+    assert version_base_kwargs("1.2") == {"version_base": "1.2"}
 
 
 def test_two_runs_in_one_process_show_no_warning(tmp_path):
@@ -475,6 +606,15 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "refused"
+
+
+def test_the_nesting_check_stops_at_a_second_document():
+    """The reader takes one document and refuses a second with its own error,
+    before composing it; the check stops there too, so it raises for no
+    more than the reader would compose."""
+    check_yaml_nesting("a: 1\n---\n" + _nested(YAML_MAX_NESTING + 5), "x.yaml")
+    with pytest.raises(RecursionError):
+        check_yaml_nesting(_nested(YAML_MAX_NESTING + 5) + "---\na: 1\n", "x.yaml")
 
 
 def test_the_nesting_check_leaves_bad_yaml_to_the_reader():

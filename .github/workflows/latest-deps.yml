@@ -140,7 +140,7 @@ jobs:
             cause="Read the install error in the run log. A new release may have no wheel for this platform, or its source distribution may fail to build."
           elif [ "$TESTS" = failure ] && [ "$PRERELEASE" = true ]; then
             stage="the tests, with Hydra's pre-releases installed"
-            cause="**A coming Hydra or OmegaConf release likely breaks mushin.** No user has it yet: fix it before it ships. The install step's log lists the pre-release versions."
+            cause="If the \`latest\` entry of this run failed too, a released dependency is the likely cause: see that entry's issue. Otherwise **a coming Hydra or OmegaConf release likely breaks mushin**, or one of Hydra's deprecations (raised as errors here) reaches a path mushin uses; no user has it yet, so fix it before it ships. The install step's log lists the pre-release versions."
           elif [ "$TESTS" = failure ]; then
             stage="the tests"
             cause="**A released upstream version likely breaks mushin.** Anyone installing today may hit it, since our constraints permit that version. The step summary lists which versions differ from \`uv.lock\`."

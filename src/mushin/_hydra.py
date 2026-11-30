@@ -107,6 +107,21 @@ def version_base_kwargs(version_base: Any) -> dict[str, Any]:
     return {} if resolved is not_set() else {"version_base": resolved}
 
 
+def execution_whitelist(targets: Any) -> Any:
+    """A context in which Hydra may instantiate the config targets named in
+    ``targets`` (a target, a list of them, ``"pkg.*"`` for a package):
+    Hydra 1.4's ``hydra.utils.execution_whitelist``, which warns of a target
+    instantiated outside one (Hydra 1.5 refuses it), and does so for
+    ``hydra.callbacks``; nothing on Hydra 1.3, which has no such check. The
+    launch carries the whitelist into each job."""
+    import contextlib
+
+    import hydra.utils
+
+    allow = getattr(hydra.utils, "execution_whitelist", None)
+    return contextlib.nullcontext() if allow is None else allow(targets)
+
+
 def store_config(name: str, node: Any) -> None:
     """Store ``node`` in Hydra's ConfigStore under ``name``, replacing what is
     there. Hydra 1.3 replaced it silently; Hydra 1.4 warns
@@ -163,7 +178,8 @@ NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 
 #: A YAML file nested deeper than this is refused with RecursionError before
 #: OmegaConf reads it. OmegaConf builds a config by recursion and raises
-#: RecursionError past about 110 levels, on every version mushin supports; but
+#: RecursionError past about 80 levels of mappings (110 of lists), on every
+#: version mushin supports; but
 #: OmegaConf 2.4.1 first composes the file in C, which on a file nested some
 #: 30,000 levels deep crashes the process (SIGSEGV) instead. So the error is
 #: the one OmegaConf gives, without the crash, for a file of any depth.
@@ -191,19 +207,27 @@ def load_yaml(path: Any) -> Any:
 
 
 def check_yaml_nesting(text: str, where: Any) -> None:
-    """Raise RecursionError if ``text`` nests deeper than `YAML_MAX_NESTING`.
-    Counts YAML's events, which libyaml's parser produces without recursing,
-    so the check itself cannot overflow. Text that does not parse is left to
-    the reader, which raises its own error."""
+    """Raise RecursionError if ``text``'s first document nests deeper than
+    `YAML_MAX_NESTING`. Counts YAML's events, which libyaml's parser produces
+    without recursing, so the check itself cannot overflow. It stops where
+    the reader would: at text libyaml cannot parse, and at a second
+    document; the reader raises its own error for either. Text that nests
+    too deep before such an error is refused here first."""
     import yaml
 
     loader = getattr(yaml, "CBaseLoader", None) or yaml.BaseLoader
     opening = (yaml.MappingStartEvent, yaml.SequenceStartEvent)
     closing = (yaml.MappingEndEvent, yaml.SequenceEndEvent)
-    depth = 0
+    depth = documents = 0
     try:
         for event in yaml.parse(text, Loader=loader):
-            if isinstance(event, opening):
+            if isinstance(event, yaml.DocumentStartEvent):
+                # The reader takes one document and refuses a second with its
+                # own error, before composing anything past it.
+                documents += 1
+                if documents > 1:
+                    return
+            elif isinstance(event, opening):
                 depth += 1
                 if depth > YAML_MAX_NESTING:
                     raise RecursionError(
