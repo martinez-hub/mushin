@@ -121,11 +121,14 @@ def test_a_swept_none_is_refused_before_anything_runs(tmp_path, dry_run):
     assert not wd.exists()
 
 
-def test_a_swept_none_alone_is_refused_with_the_fixed_value_advice(tmp_path):
-    with pytest.raises(
-        ValueError, match=re.escape("Pass it as a fixed value: `a=None`")
-    ):
+def test_a_swept_none_alone_is_refused_with_advice_that_runs(tmp_path):
+    """A one-value axis is told to pass None as a raw override: a keyword
+    `a=None` is refused by run()'s type check, and the override runs."""
+    with pytest.raises(ValueError, match=re.escape("`overrides=['+a=null']`")):
         _WritesA().run(a=multirun([None]), working_dir=str(tmp_path / "s"))
+    wd = tmp_path / "t"
+    _WritesA().run(overrides=["+a=null"], working_dir=str(wd))
+    assert json.loads(Path(wd, "0", "a.json").read_text()) is None
 
 
 def test_the_raw_sweep_the_refusal_names_runs(tmp_path):

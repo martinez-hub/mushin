@@ -4005,20 +4005,20 @@ class BaseWorkflow:
                 # comma sweep takes one, so the error names it; None inside a
                 # list or dict element is written as `null` there and runs.
                 if any(item is None for item in v):
-                    if len(v) > 1:
-                        raw = ",".join(_to_override_element(item) for item in v)
-                        advice = (
-                            "Sweep it with a raw comma sweep in place of "
-                            f"`{k}=multirun(...)`: "
-                            f"`overrides=[{f'{prefix}{k}={raw}'!r}]`. Each "
-                            "value then reaches its job as Hydra reads it "
-                            "there; a quoted string keeps its quotes."
-                        )
-                    else:
-                        advice = f"Pass it as a fixed value: `{k}=None`."
+                    raw = ",".join(_to_override_element(item) for item in v)
+                    which = (
+                        "a raw comma sweep"
+                        if len(v) > 1
+                        # A keyword None is refused by the type check above.
+                        else "a raw override (a one-value axis is then fixed)"
+                    )
                     raise ValueError(
                         f"`{k}` sweeps None, which Hydra's choice(), the sweep "
-                        f"`multirun` writes, does not accept. {advice}"
+                        f"`multirun` writes, does not accept. Pass it with "
+                        f"{which} in place of `{k}=multirun(...)`: "
+                        f"`overrides=[{f'{prefix}{k}={raw}'!r}]`. Each value "
+                        "then reaches its job as Hydra reads it there; a "
+                        "quoted string keeps its quotes."
                     )
                 # Build a Hydra `choice(...)` sweep rather than a comma-joined
                 # string. `choice(...)` always yields a sweep – even for a
