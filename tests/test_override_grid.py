@@ -8,6 +8,7 @@ that already exists must not crash; and a batching sweeper's nested job list
 must be flattened.
 """
 
+import json
 import re
 import string
 from pathlib import Path
@@ -92,6 +93,64 @@ def test_duplicate_sweep_value_is_rejected_before_a_dry_run(values, shown):
         ValueError, match=rf"`a` has duplicate sweep values {re.escape(shown)};"
     ):
         W().run(a=multirun(values), dry_run=True)
+
+
+class _WritesA(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a=0, seed=0):
+        from omegaconf import OmegaConf
+
+        plain = OmegaConf.to_container(a) if OmegaConf.is_config(a) else a
+        Path("a.json").write_text(json.dumps(plain))
+        return dict(v=0.0)
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry_run"])
+def test_a_swept_none_is_refused_before_anything_runs(tmp_path, dry_run):
+    """Hydra's choice() takes no null element, so an axis holding None failed
+    with Hydra's parse error, in a dry run too. It is refused before launch,
+    naming the raw comma sweep that takes it."""
+    wd = tmp_path / "s"
+    with pytest.raises(
+        ValueError,
+        match=re.escape("`a` sweeps None, which Hydra's choice()")
+        + ".*"
+        + re.escape("""overrides=["+a=null,1,'x'"]"""),
+    ):
+        _WritesA().run(a=multirun([None, 1, "x"]), working_dir=str(wd), dry_run=dry_run)
+    assert not wd.exists()
+
+
+def test_a_swept_none_alone_is_refused_with_advice_that_runs(tmp_path):
+    """A one-value axis is told to pass None as a raw override: a keyword
+    `a=None` is refused by run()'s type check, and the override runs."""
+    with pytest.raises(ValueError, match=re.escape("`overrides=['+a=null']`")):
+        _WritesA().run(a=multirun([None]), working_dir=str(tmp_path / "s"))
+    wd = tmp_path / "t"
+    _WritesA().run(overrides=["+a=null"], working_dir=str(wd))
+    assert json.loads(Path(wd, "0", "a.json").read_text()) is None
+
+
+def test_the_raw_sweep_the_refusal_names_runs(tmp_path):
+    """What the error advises does what it says: each job gets None and 1."""
+    wd = tmp_path / "s"
+    wf = _WritesA()
+    wf.run(overrides=["+a=null,1"], working_dir=str(wd))
+    assert sorted(Path(wd, d, "a.json").read_text() for d in ("0", "1")) == [
+        "1",
+        "null",
+    ]
+    assert sorted(wf.to_xarray().coords["a"].values.tolist(), key=str) == [1, None]
+
+
+@pytest.mark.parametrize("axis", [[[None, 1], [2]], [{"k": None}, {"k": 1}]])
+def test_none_inside_a_swept_value_runs(tmp_path, axis):
+    """Only a top-level None is refused: Hydra writes one inside a list or
+    dict element as `null`, and the job reads it back as None."""
+    wd = tmp_path / "s"
+    _WritesA().run(a=multirun(axis), working_dir=str(wd))
+    got = [json.loads(Path(wd, d, "a.json").read_text()) for d in "01"]
+    assert got == axis
 
 
 @pytest.mark.parametrize(
