@@ -437,7 +437,7 @@ mushin runs on hydra-core 1.3 and 1.4. On 1.4, four things differ:
   holding one long fixed list passes. mushin reads its own sweep files with a
   limit of 10,000,000 nodes instead, unless you set
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
-  than 1,000 levels deep is refused with a `RecursionError`: OmegaConf raises
+  than 500 levels deep is refused with a `RecursionError`: OmegaConf raises
   one past about 80 levels of mappings anyway, but 2.4.1 crashes the process
   on a file nested some 30,000 levels deep.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
