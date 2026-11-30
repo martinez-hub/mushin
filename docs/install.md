@@ -31,9 +31,19 @@ extra. Accessing those features without it raises a clear install hint.
 | `netcdf` | netCDF4 (save/load datasets as `.nc` files) | `pip install "mushin-py[netcdf]"` |
 | `mcp` | MCP server (`mushin-mcp`) for Claude Code integration | `pip install "mushin-py[mcp]"` |
 | `slurm` | the Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell to a SLURM cluster (adds hydra-submitit-launcher) | `pip install "mushin-py[slurm]"` |
+| `zen` | hydra-zen, to build configs with `builds` and `make_config` (installed with mushin until the next release; see below) | `pip install "mushin-py[zen]"` |
 | `detection` / `image` / `audio` | extra metric batteries (imply `eval`) | `pip install "mushin-py[detection]"` |
 
 Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
+
+!!! note "hydra-zen becomes the `zen` extra"
+    mushin no longer imports hydra-zen: the task wrapper and the
+    `multirun`/`hydra_list` markers it used from hydra-zen are its own. This
+    release still installs hydra-zen with mushin; the next one installs it
+    only with the `zen` extra. If your code imports hydra-zen (`builds`,
+    `make_config`, as the guides' examples do), add `mushin-py[zen]`, or
+    hydra-zen itself, to your dependencies now. See
+    [hydra-zen](guides/workflows.md#hydra-zen) in the workflows guide.
 
 ## Support matrix
 
