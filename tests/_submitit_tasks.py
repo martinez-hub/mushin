@@ -15,6 +15,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any
 
+from hydra.experimental.callback import Callback
 from omegaconf import OmegaConf
 
 import mushin
@@ -100,6 +101,13 @@ def die_when_told_over_x(x, seed):
     if os.environ.get("MUSHIN_TEST_DIE") == str(seed):
         os._exit(9)
     return dict(v=float(seed))
+
+
+class NoteJobEnd(Callback):
+    """A Hydra callback that does nothing, so a sweep has one. (Hydra's
+    `LogJobReturnCallback` served before; Hydra 1.4 deprecates it.) Hydra
+    instantiates it by its `_target_` in each job, which imports this
+    module there."""
 
 
 def _die_before_start(num):

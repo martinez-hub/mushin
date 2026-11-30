@@ -15,6 +15,7 @@ import pytest
 
 import mushin
 from mushin import _slurm
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 
 # One record per line, as `scontrol --all --oneliner show partition` prints
 # it. The first is the "show part debug" example of SLURM's scontrol man page
@@ -288,7 +289,7 @@ def test_the_setup_lines_reach_the_launcher_as_written():
     override = "hydra.launcher.setup=" + _to_override_element(
         mushin.slurm(setup=setup)["setup"]
     )
-    with initialize(version_base="1.3", config_path=None):
+    with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
         cfg = compose(
             overrides=["hydra/launcher=submitit_slurm", override],
             return_hydra_config=True,

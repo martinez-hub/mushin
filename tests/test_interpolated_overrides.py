@@ -19,6 +19,7 @@ from hydra_zen import make_config
 from omegaconf import OmegaConf
 
 from mushin import MultiRunMetricsWorkflow, hydra_list, multirun
+from mushin._hydra import hydra_at_least_14
 from mushin._sweep_io import MANIFEST_FILE
 
 HYDRA_DIR = "${hydra:runtime.output_dir}"
@@ -598,6 +599,11 @@ def test_a_fixed_container_is_read_only_from_jobs_that_resolved_it(tmp_path):
     assert wf.multirun_task_overrides["stamps"] == _seen_in(tmp_path / ran[0])
 
 
+@pytest.mark.skipif(
+    hydra_at_least_14(),
+    reason="Hydra 1.4 resolves no resolver in a config-group choice; "
+    "run() refuses one there (the test below)",
+)
 @pytest.mark.config_group("model")
 def test_a_fixed_interpolated_group_choice_reads_its_option_name(
     tmp_path, restore_config_group, monkeypatch
@@ -629,6 +635,103 @@ def test_a_fixed_interpolated_group_choice_reads_its_option_name(
         tmp_path, "mushin_metrics.json"
     )
     assert back.multirun_task_overrides["model"] == "small"
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("swept", [False, True], ids=["fixed", "swept"])
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry_run"])
+def test_a_group_choice_through_a_resolver_is_refused_on_hydra_14(
+    tmp_path, restore_config_group, monkeypatch, swept, dry_run
+):
+    """Hydra 1.4 composes a config-group choice with only another group's
+    interpolation resolved, and fails on a resolver (`${oc.env:X}`). Swept,
+    that failed the launch after multirun.yaml was written, under
+    on_error="nan" too; so run() refuses it, fixed or swept, before writing
+    anything. On Hydra 1.3 the refusal is switched on, so the checks that
+    gate a merge run it too."""
+    from hydra.core.config_store import ConfigStore
+
+    monkeypatch.setattr("mushin.workflows.hydra_at_least_14", lambda: True)
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="small", node={"width": 4})
+    cs.store(group="model", name="big", node={"width": 8})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed, model=None):
+            return dict(w=float(model["width"]))
+
+    monkeypatch.setenv("MUSHIN_TEST_MODEL", "small")
+    env = "${oc.env:MUSHIN_TEST_MODEL}"
+    model = multirun(["big", env]) if swept else env
+    wf = Grouped(make_config(model=None))
+    with pytest.raises(ValueError, match="`model` is a config group, chosen through"):
+        wf.run(
+            model=model, seed=multirun([0, 1]), working_dir=tmp_path, dry_run=dry_run
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.config_group("mushin_pin")
+def test_hydra_resolves_a_resolver_in_a_group_choice_only_before_1_4(
+    restore_config_group, monkeypatch
+):
+    """run() refuses a resolver in a config-group choice on Hydra 1.4 (the
+    test above) because Hydra 1.4 itself composes no such choice. This pins
+    that behaviour of plain Hydra, so a release that resolves one again fails
+    here, and the refusal can go."""
+    from hydra import compose, initialize
+    from hydra.core.config_store import ConfigStore
+    from hydra.errors import ConfigCompositionException
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, forget_config, version_base_kwargs
+
+    cs = ConfigStore.instance()
+    cs.store(group="mushin_pin", name="small", node={"width": 4})
+    cs.store(name="mushin_pin_cfg", node={"mushin_pin": None})
+    monkeypatch.setenv("MUSHIN_TEST_MODEL", "small")
+    choice = "+mushin_pin=${oc.env:MUSHIN_TEST_MODEL}"
+    try:
+        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+            if hydra_at_least_14():
+                with pytest.raises(ConfigCompositionException, match="interpolation"):
+                    compose("mushin_pin_cfg", overrides=[choice])
+            else:
+                cfg = compose("mushin_pin_cfg", overrides=[choice])
+                assert cfg.mushin_pin.width == 4
+    finally:
+        forget_config("mushin_pin_cfg")
+
+
+@pytest.mark.config_group("model")
+def test_a_resolver_beside_a_plain_group_choice_runs(
+    tmp_path, restore_config_group, monkeypatch
+):
+    """The Hydra 1.4 refusal above is asked only of a key that is a config
+    group: a resolver in an ordinary field, beside a group chosen by name,
+    runs on every Hydra."""
+    from hydra.core.config_store import ConfigStore
+
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="small", node={"width": 4})
+    cs.store(group="model", name="big", node={"width": 8})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed, token, model=None):
+            _seen(token)
+            return dict(w=float(model["width"]))
+
+    monkeypatch.setenv("MUSHIN_TEST_TOKEN", "abc")
+    wf = Grouped(make_config(model=None, token=None))
+    wf.run(
+        model=multirun(["small", "big"]),
+        token="${oc.env:MUSHIN_TEST_TOKEN}",
+        seed=0,
+        working_dir=tmp_path,
+    )
+    assert sorted(wf.to_xarray()["w"].values.ravel().tolist()) == [4.0, 8.0]
+    assert _seen_in(tmp_path / "0") == "abc"
 
 
 class Weighted(MultiRunMetricsWorkflow):

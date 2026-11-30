@@ -64,4 +64,6 @@ def _task(trainer: pl.Trainer, module: pl.LightningModule) -> None:
 if __name__ == "__main__":
     store(Config, name="config")
     store.add_to_hydra_store()
+    # Hydra 1.3 needs version_base="1.3" for its current defaults. Hydra 1.4
+    # deprecates the parameter and warns when it is given: on 1.4, leave it out.
     zen(_task).hydra_main(config_name="config", config_path=None, version_base="1.3")

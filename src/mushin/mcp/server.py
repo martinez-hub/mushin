@@ -16,10 +16,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from hydra_zen import load_from_yaml
 from omegaconf import OmegaConf
 
 from mushin.__main__ import guide_text
+from mushin._hydra import load_yaml as load_from_yaml
 from mushin._hydra_yaml import read_hydra_job
 from mushin._resume import (
     STATUS_FILE,

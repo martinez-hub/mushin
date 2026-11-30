@@ -12,6 +12,8 @@ import hydra
 from hydra_zen import zen
 from pytorch_lightning import LightningDataModule, LightningModule, Trainer
 
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+
 log = logging.getLogger(__name__)
 
 
@@ -38,7 +40,10 @@ def task(
         trainer.fit(module, datamodule=datamodule)
 
 
-@hydra.main(config_path=None, config_name="config", version_base="1.3")
+# On Hydra 1.4, which deprecates version_base, it is not passed (as in run()).
+@hydra.main(
+    config_path=None, config_name="config", **version_base_kwargs(VERSION_BASE_DEFAULT)
+)
 def main(cfg):
     zen(task)(cfg)
 

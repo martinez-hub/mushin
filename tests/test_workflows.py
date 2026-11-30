@@ -1113,8 +1113,12 @@ def test_run_defaults_pin_chdir_and_version_base(tmp_path):
     # metrics sidecar in its own dir), which is OFF by default under
     # version_base >= 1.2 — so `run` must pin `hydra.job.chdir=True` explicitly
     # and default version_base to "1.3" (the 1.1 compat mode is deprecated and
-    # removed in Hydra 1.4). Assert the mechanism at the launch boundary:
-    # reverting either default must fail here.
+    # removed in Hydra 1.4). Hydra 1.4 deprecates version_base and warns
+    # whenever it is given, and has no older defaults left to fall back to, so
+    # there the default is not passed at all. Assert the mechanism at the
+    # launch boundary: reverting either default must fail here.
+    from mushin._hydra import hydra_at_least_14, not_set
+
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(seed):
@@ -1136,18 +1140,25 @@ def test_run_defaults_pin_chdir_and_version_base(tmp_path):
         mp.setattr(_wf_mod, "launch", _spy_launch)
         wf.run(seed=multirun([0, 1]), working_dir=str(tmp_path / "d"))
 
-    assert captured["version_base"] == "1.3"
+    if hydra_at_least_14():
+        assert captured["version_base"] is not_set()
+    else:
+        assert captured["version_base"] == "1.3"
     assert "hydra.job.chdir=True" in captured["overrides"]
     # behavior preserved: the sweep still assembles a labeled dataset
     assert wf.to_xarray().sizes == {"seed": 2}
 
 
 def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
-    # Until Hydra 1.4 removes the 1.1 compat mode, a caller may still pass
-    # version_base="1.1" explicitly — it must be forwarded verbatim and the
-    # sweep must complete. (hydra-core >= 1.3.5 emits a Hydra14MigrationWarning
-    # for it; that is expected and the caller's concern, not an error.)
+    # A caller may pass version_base="1.1" explicitly: it is forwarded verbatim.
+    # Hydra 1.3 runs the sweep (hydra-core >= 1.3.5 warns, the caller's
+    # concern); Hydra 1.4 removed 1.1's compat mode and raises, which is the
+    # caller's to see rather than mushin's to hide.
     import warnings
+
+    from hydra.errors import HydraException
+
+    from mushin._hydra import hydra_at_least_14
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
@@ -1170,14 +1181,23 @@ def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
         with warnings.catch_warnings():
             # hydra-core >= 1.3.5 warns on 1.1 compat; expected, not under test
             warnings.simplefilter("ignore")
-            wf.run(
-                seed=multirun([0, 1]),
-                working_dir=str(tmp_path / "d"),
-                version_base="1.1",
-            )
+            if hydra_at_least_14():
+                with pytest.raises(HydraException, match="1.1"):
+                    wf.run(
+                        seed=multirun([0, 1]),
+                        working_dir=str(tmp_path / "d"),
+                        version_base="1.1",
+                    )
+            else:
+                wf.run(
+                    seed=multirun([0, 1]),
+                    working_dir=str(tmp_path / "d"),
+                    version_base="1.1",
+                )
 
     assert captured["version_base"] == "1.1"
-    assert wf.to_xarray().sizes == {"seed": 2}
+    if not hydra_at_least_14():
+        assert wf.to_xarray().sizes == {"seed": 2}
 
 
 def test_run_does_not_duplicate_a_caller_hydra_chdir_override(tmp_path):
