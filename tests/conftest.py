@@ -48,7 +48,7 @@ def _forget_zen_launch_config():
     its default name, `zen_launch`, without `replace=`, which Hydra 1.4 warns
     of on the next such test in the process (and raises under
     HYDRA_DEPRECATION_WARNINGS_AS_ERRORS). `run()` itself replaces its own
-    entry (`mushin._hydra.forget_config`)."""
+    entry (`mushin._hydra.store_config`)."""
     from mushin._hydra import forget_config
 
     forget_config("zen_launch")

@@ -1,0 +1,1 @@
+`run()` launches each sweep through Hydra's own multirun, as `--multirun` on the command line does, in place of hydra-zen's `launch`. On Hydra 1.4, a `working_dir` that names `${hydra:...}`, such as `"${hydra:runtime.cwd}/sweeps"`, now resolves instead of failing with `HydraConfig was not set`, and a Hydra callback's `on_multirun_end` runs even when a cell raises.

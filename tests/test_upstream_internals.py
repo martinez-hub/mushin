@@ -13,26 +13,31 @@ upstream release has one list to check.
 from __future__ import annotations
 
 import ast
+import contextlib
+import dataclasses
 import functools
 import importlib
+import os
 import subprocess
 import sys
 import textwrap
+import types
 import warnings
 from pathlib import Path
 
 import pytest
+from hydra.experimental.callback import Callback
 from hydra_zen import make_config, zen
 
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
     YAML_MAX_NESTING,
+    NotSet,
     check_yaml_nesting,
     forget_config,
     hydra_at_least_14,
     load_yaml,
-    not_set,
     resolve_version_base,
     store_config,
     version_base_kwargs,
@@ -323,7 +328,7 @@ def test_the_boundary_imports_nothing_heavy_at_module_level():
             else [ast.alias(name=node.module or "")]
         )
     }
-    assert top <= {"__future__", "functools", "os", "typing"}
+    assert top <= {"__future__", "contextlib", "functools", "os", "typing"}
 
 
 # --- version_base -----------------------------------------------------------
@@ -350,13 +355,33 @@ def test_the_default_version_base_reads_as_1_3_but_is_not_a_callers():
 def test_resolve_version_base(given):
     resolved = resolve_version_base(given)
     if hydra_at_least_14() and (given is VERSION_BASE_DEFAULT or given is None):
-        assert resolved is not_set()
+        assert resolved is NotSet
         assert version_base_kwargs(given) == {}
     else:
         assert resolved == given
         # what Hydra's own initialize/main receive: a plain str, not the marker
         assert type(resolved) is (type(None) if given is None else str)
         assert version_base_kwargs(given) == {"version_base": resolved}
+
+
+def test_hydra_zens_marker_is_mushins():
+    """``run(version_base=...)`` took hydra-zen's ``_NotSet`` while hydra-zen
+    launched the sweep, and is typed to; mushin's own marker means the same,
+    and so does hydra-zen's, on every Hydra."""
+    from hydra_zen._launch import _NotSet
+
+    for given in (NotSet, _NotSet):
+        assert resolve_version_base(given) is NotSet
+        assert version_base_kwargs(given) == {}
+
+
+def test_a_hydra_zen_without_the_marker_leaves_none_alone(monkeypatch):
+    """hydra-zen's marker is looked up, not imported; a hydra-zen that no
+    longer has it must not turn a caller's None (on Hydra 1.3, "the
+    installed Hydra's defaults") into "leave it out"."""
+    monkeypatch.setitem(sys.modules, "hydra_zen._launch", types.ModuleType("x"))
+    expected = NotSet if hydra_at_least_14() else None
+    assert resolve_version_base(None) is expected
 
 
 def test_two_runs_in_one_process_show_no_warning(tmp_path):
@@ -384,9 +409,15 @@ def test_two_runs_in_one_process_show_no_warning(tmp_path):
 # --- the ConfigStore --------------------------------------------------------
 
 
-def test_store_config_replaces_without_a_warning():
+@pytest.mark.parametrize("takes_replace", [True, False])
+def test_store_config_replaces_without_a_warning(takes_replace, monkeypatch):
+    """Both routes: ``replace=True`` where Hydra takes it (1.4), and dropping
+    the entry first where it does not (1.3)."""
     from hydra.core.config_store import ConfigStore
 
+    if takes_replace and not _hydra._store_takes_replace():
+        pytest.skip("this Hydra's ConfigStore.store takes no replace=")
+    monkeypatch.setattr(_hydra, "_store_takes_replace", lambda: takes_replace)
     name = "mushin_test_store_config"
     try:
         with warnings.catch_warnings():
@@ -399,6 +430,241 @@ def test_store_config_replaces_without_a_warning():
         forget_config(name)
     assert f"{name}.yaml" not in ConfigStore.instance().repo
     forget_config(name)  # absent: nothing to do
+
+
+# --- launch -----------------------------------------------------------------
+
+_LAUNCH_NAME = "mushin_test_launch"
+
+
+@pytest.fixture
+def launch_in(tmp_path, monkeypatch):
+    """`_hydra.launch` as run() calls it, sweeping into ``tmp_path``; the
+    config it stores is dropped afterwards."""
+    monkeypatch.chdir(tmp_path)
+
+    def launch(config, task, *overrides, to_dictconfig=False):
+        return _hydra.launch(
+            config,
+            task,
+            overrides=[*overrides, f"hydra.sweep.dir={tmp_path / 's'}"],
+            version_base=VERSION_BASE_DEFAULT,
+            to_dictconfig=to_dictconfig,
+            config_name=_LAUNCH_NAME,
+            job_name=_LAUNCH_NAME,
+            with_log_configuration=False,
+        )
+
+    yield launch
+    forget_config(_LAUNCH_NAME)
+
+
+@pytest.mark.parametrize("to_dictconfig", [False, True])
+def test_to_dictconfig_stores_a_dataclass_without_its_types(launch_in, to_dictconfig):
+    """As hydra-zen's ``launch`` did: a ``str`` field turns Hydra's 1 back
+    into '1', and ``to_dictconfig`` stores the values alone, so 1 stays 1.
+    Neither empties the config, so neither warns that it did."""
+
+    @dataclasses.dataclass
+    class Config:
+        x: str = "0"
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cloudpickle")
+        (batch,) = launch_in(
+            Config, lambda cfg: cfg.x, "x=1,2", to_dictconfig=to_dictconfig
+        )
+    assert [job.return_value for job in batch] == (
+        [1, 2] if to_dictconfig else ["1", "2"]
+    )
+
+
+def test_a_dataclass_config_the_sweep_empties_is_warned_of(launch_in):
+    """cloudpickle before 3.0 empties a dataclass defined at run time when it
+    unpickles the class in the process that defined it, as the driver does
+    with what submitit's jobs send back (cloudpipe/cloudpickle#386). The
+    cloudpickle CI installs no longer does, so the task empties it here."""
+    Config = dataclasses.make_dataclass("Config", [("x", int, 0)])
+
+    def empty(cfg):
+        Config.__dataclass_fields__.clear()
+
+    with pytest.warns(UserWarning, match=r"to_dictconfig=True"):
+        launch_in(Config, empty, "x=1")
+
+
+@pytest.mark.skipif(
+    not hydra_at_least_14(),
+    reason="Hydra 1.3's own multirun does not install the sweep's config either",
+)
+def test_a_hydra_interpolation_in_working_dir_resolves(tmp_path, monkeypatch):
+    """Hydra 1.4's multirun installs the sweep's config while its sweeper and
+    launcher run, so the sweep dir may name ``${hydra:...}``. hydra-zen's
+    ``launch``, which repeats multirun's steps itself, did not, and the
+    launcher raised "HydraConfig was not set"."""
+    monkeypatch.chdir(tmp_path)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            return dict(val=float(seed))
+
+    wf = W()
+    wf.run(
+        seed=multirun([0, 1]),
+        working_dir="${hydra:runtime.cwd}/s_${hydra:job.name}",
+    )
+    assert Path(wf.working_dir).resolve() == (tmp_path / "s_mushin_workflow").resolve()
+    assert wf.to_xarray().sizes == {"seed": 2}
+
+
+#: The `on_multirun_end` calls `MultirunEnd` saw, by job name.
+_MULTIRUN_ENDS: list[str] = []
+
+
+class MultirunEnd(Callback):
+    """A Hydra callback that notes each sweep's end."""
+
+    def on_multirun_end(self, config, **kwargs):
+        _MULTIRUN_ENDS.append(config.hydra.job.name)
+
+
+@pytest.mark.skipif(
+    not hydra_at_least_14(),
+    reason="Hydra 1.3's own multirun calls on_multirun_end only on a return",
+)
+def test_on_multirun_end_runs_when_a_cell_raises(tmp_path):
+    """Hydra 1.4's multirun calls ``on_multirun_end`` in a ``finally``, so a
+    callback that releases what ``on_multirun_start`` took does so when a
+    cell raises (``on_error="raise"``). hydra-zen's ``launch`` skipped it."""
+    from hydra.utils import execution_whitelist
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            raise RuntimeError("boom")
+
+    target = f"{__name__}.MultirunEnd"
+    _MULTIRUN_ENDS.clear()
+    # Hydra 1.4 instantiates `hydra.callbacks` under the active execution
+    # whitelist, and deprecates instantiating a target with none.
+    with execution_whitelist(target), pytest.raises(RuntimeError, match="boom"):
+        W().run(
+            seed=multirun([0]),
+            working_dir=str(tmp_path / "s"),
+            overrides=[f"+hydra.callbacks.end._target_={target}"],
+        )
+    assert _MULTIRUN_ENDS == ["mushin_workflow"]
+
+
+@pytest.mark.parametrize(
+    "whitelisted",
+    [
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                hydra_at_least_14(),
+                reason="Hydra 1.4's multirun builds `hydra.callbacks` under the "
+                "caller's execution whitelist, and deprecates building one "
+                "under none; run() makes none active",
+                strict=True,
+            ),
+        ),
+        True,
+    ],
+)
+def test_a_run_with_a_hydra_callback_shows_no_warning(tmp_path, whitelisted):
+    """On the basic launcher. Hydra 1.3 has no execution whitelist. Hydra
+    1.4's multirun instantiates the callbacks (``Callbacks(cfg)``) under the
+    whitelist the caller made active (``hydra.utils.execution_whitelist``),
+    as hydra-zen's ``launch`` did, and with none active warns that the
+    target is unchecked (an error from Hydra 1.5, and under
+    ``HYDRA_DEPRECATION_WARNINGS_AS_ERRORS``). A caller who names the
+    callback there sees no warning."""
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            return dict(val=float(seed))
+
+    target = f"{__name__}.MultirunEnd"
+    allowed = contextlib.nullcontext()
+    if whitelisted and hydra_at_least_14():
+        from hydra.utils import execution_whitelist
+
+        allowed = execution_whitelist(target)
+    with warnings.catch_warnings(record=True) as seen, allowed:
+        warnings.simplefilter("always")
+        W().run(
+            seed=multirun([0, 1]),
+            working_dir=str(tmp_path / "s"),
+            overrides=[f"+hydra.callbacks.end._target_={target}"],
+        )
+    shown = [
+        f"{w.category.__name__}: {w.message}"
+        for w in seen
+        if not issubclass(w.category, (DeprecationWarning, PendingDeprecationWarning))
+    ]
+    assert shown == []
+
+
+class WhitelistTarget:
+    """A target each job of `InstantiatesInItsJob` instantiates."""
+
+
+class InstantiatesInItsJob(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed):
+        from hydra.utils import instantiate
+
+        # No whitelist passed: the job's active one decides.
+        instantiate({"_target_": f"{__name__}.WhitelistTarget"})
+        return dict(val=float(seed))
+
+
+@pytest.mark.skipif(not hydra_at_least_14(), reason="Hydra 1.3 has no whitelist")
+@pytest.mark.parametrize("launcher", ["basic", "submitit_local"])
+@pytest.mark.parametrize("allowed", ["the module", "the callback alone"])
+def test_the_callers_execution_whitelist_reaches_the_driver_and_the_jobs(
+    tmp_path, monkeypatch, launcher, allowed
+):
+    """Hydra 1.4's multirun builds the callbacks in the driver under the
+    whitelist the caller made active, and hands that whitelist to the jobs
+    (``HydraContext``), as hydra-zen's ``launch`` did. Each job's
+    ``run_job`` then applies exactly the one it was handed, so a launch that
+    dropped it would leave the jobs none. Whitelisting the callback alone
+    lets the driver through and has each job refuse its target, which shows
+    the jobs check against the caller's whitelist."""
+    from hydra.errors import InstantiationException
+    from hydra.utils import execution_whitelist
+
+    kwargs = {}
+    if launcher == "submitit_local":
+        pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+        if sys.platform == "win32":
+            pytest.skip("submitit's local executor sends POSIX signals")
+        # Each job imports this module, the task's, by name from tests/.
+        path = [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
+        kwargs = dict(launcher=launcher, launcher_config={"timeout_min": 1})
+    callback = f"{__name__}.MultirunEnd"
+    wf = InstantiatesInItsJob()
+    with execution_whitelist(
+        [f"{__name__}.*"] if allowed == "the module" else [callback]
+    ):
+        run = functools.partial(
+            wf.run,
+            seed=multirun([0, 1]),
+            working_dir=str(tmp_path / "s"),
+            overrides=[f"+hydra.callbacks.end._target_={callback}"],
+            **kwargs,
+        )
+        if allowed == "the module":
+            run()
+            assert wf.to_xarray()["val"].values.tolist() == [0.0, 1.0]
+        else:
+            with pytest.raises(InstantiationException, match="WhitelistTarget"):
+                run()
 
 
 # --- hydra-zen's zen ---------------------------------------------------------

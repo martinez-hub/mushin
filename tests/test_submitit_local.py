@@ -32,7 +32,7 @@ pytestmark = pytest.mark.skipif(
 import _submitit_tasks as tasks  # noqa: E402
 import mushin  # noqa: E402
 from mushin import multirun  # noqa: E402
-from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base  # noqa: E402
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs  # noqa: E402
 from mushin._resume import snapshot_run_stamp  # noqa: E402
 from mushin.workflows import MultiRunMetricsWorkflow  # noqa: E402
 
@@ -313,7 +313,7 @@ def test_a_plain_hydra_task_on_mushins_launcher_sees_the_plugins_error(
                 f"hydra.sweep.dir={tmp_path / 's'}",
             ],
             multirun=True,
-            version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
         )
     # Only mushin's runner names its jobs for `show` (#345), and another
     # task is not even tried.

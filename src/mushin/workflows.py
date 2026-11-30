@@ -27,19 +27,17 @@ import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.core.override_parser.types import Quote, QuotedString
 from hydra.core.utils import JobReturn, JobStatus
-from hydra_zen import hydra_list, launch, make_config, multirun, zen
+from hydra_zen import hydra_list, make_config, multirun, zen
 
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
+from ._hydra import NotSet as _NotSet
 from ._hydra import (
-    forget_config,
     hydra_at_least_14,
+    initialized,
     job_return_value,
-    not_set,
-    resolve_version_base,
-    store_config,
-    version_base_kwargs,
+    launch,
     zen_resolves,
 )
 from ._hydra import load_yaml as load_from_yaml
@@ -58,11 +56,11 @@ T = TypeVar("T", list[Any], tuple[Any])
 T1 = TypeVar("T1")
 
 
-# hydra-zen's marker for "do not pass this to Hydra", in run()'s annotations.
-# `_VERSION_BASE_DEFAULT` ("1.3" on Hydra 1.3, not passed on 1.4, which
-# deprecates the parameter) comes from `_hydra`. Either way the workflow keeps
-# its per-job chdir behavior by setting `hydra.job.chdir=True` in run().
-_NotSet = not_set()
+# `_NotSet` ("do not pass version_base to Hydra", in run()'s annotations; a
+# caller's hydra-zen `_NotSet` means the same) and `_VERSION_BASE_DEFAULT`
+# ("1.3" on Hydra 1.3, not passed on 1.4, which deprecates the parameter) come
+# from `_hydra`. Either way the workflow keeps its per-job chdir behavior by
+# setting `hydra.job.chdir=True` in run().
 
 
 def _mtime(path: Path) -> float:
@@ -272,35 +270,28 @@ def _composed_for_launch(
     version_base: Any,
 ) -> tuple[Any, set[str], set[str]]:
     """The config Hydra composes for this sweep before its sweeper writes the
-    jobs, composed as hydra-zen's ``launch`` composes it; which of ``names``
-    are config groups; and the config paths of the groups the sweep sweeps
-    (#319).
+    jobs, composed as `launch` composes it; which of ``names`` are config
+    groups; and the config paths of the groups the sweep sweeps (#319).
 
     The config is where a job's override lands: it holds the fields' types
     (a ``str`` field from a defaults-list group's config included, and none
     under ``to_dictconfig``) and names the sweeper. A config group's
     override names an option, not a value, and a swept group picks each
     job's schema for what lies under it, while this config holds only its
-    default's. ``cfg`` is stored under
-    ``config_name``, as ``launch`` is about to store it; ``initialize``
-    clears Hydra's global state on its way out. A compose that fails here
-    fails in ``launch`` too, from the same inputs, so it is not caught."""
-    from hydra import initialize
-    from hydra.core.global_hydra import GlobalHydra
+    default's. ``cfg`` is stored and Hydra initialized as `launch` does it
+    (`mushin._hydra.initialized`), which replaces what is stored under
+    ``config_name`` (`launch` stores it again, after this) and clears
+    Hydra's global state on its way out. A compose that fails here fails in
+    ``launch`` too, from the same inputs, so it is not caught."""
     from hydra.types import RunMode
-    from omegaconf import OmegaConf
 
-    if to_dictconfig and dataclasses.is_dataclass(cfg):
-        cfg = OmegaConf.create(OmegaConf.to_container(OmegaConf.structured(cfg)))
-    # Replacing what a previous run() stored there, without Hydra 1.4's
-    # warning for a name stored twice (`launch` stores it again, after this).
-    store_config(config_name, cfg)
-    with initialize(
-        config_path=None,
+    with initialized(
+        cfg,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
         job_name=job_name,
-        **version_base_kwargs(version_base),
-    ):
-        hydra = GlobalHydra.instance()
+        version_base=version_base,
+    ) as hydra:
         master = hydra.hydra.compose_config(
             config_name=config_name,
             overrides=list(overrides),
@@ -4489,9 +4480,6 @@ class BaseWorkflow:
 
         # Run a Multirun over epsilons
         try:
-            # hydra-zen stores the task config under `config_name` without
-            # `replace=`: a second run() in one process would warn on Hydra 1.4.
-            forget_config(config_name)
             jobs = launch(
                 self.eval_task_cfg,
                 task_call,
@@ -4503,8 +4491,7 @@ class BaseWorkflow:
                     *_route_to_mushin_launchers(launch_overrides),
                     f"++hydra.job.mushin_run_id='{task_call.run_id}'",
                 ],
-                multirun=True,
-                version_base=resolve_version_base(version_base),
+                version_base=version_base,
                 to_dictconfig=to_dictconfig,
                 config_name=config_name,
                 job_name=job_name,

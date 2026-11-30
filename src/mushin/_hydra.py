@@ -16,9 +16,13 @@ Imports nothing heavy at module level: `import mushin` loads it.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
 
 #: Hydra's basic sweeper, as a config's ``hydra.sweeper._target_`` names it.
 #: mushin models the way it writes each job's overrides, and counts its grid.
@@ -40,14 +44,6 @@ def hydra_at_least_14() -> bool:
     return (major, minor) >= (1, 4)
 
 
-def not_set() -> Any:
-    """hydra-zen's private marker for "do not pass this to Hydra", which its
-    ``launch`` accepts as ``version_base``."""
-    from hydra_zen._launch import _NotSet
-
-    return _NotSet
-
-
 def job_return_value(job: Any) -> Any:
     """What a Hydra ``JobReturn`` holds, read without its ``return_value``
     property, which re-raises a failed job's exception: the task's return, or
@@ -63,6 +59,29 @@ def zen_resolves(task: Any) -> bool:
     without it (a raw task, ``task_fn_wrapper=None``) counts as one that may
     not, which is the cautious reading."""
     return getattr(task, "_resolve", False) is True
+
+
+class NotSet:
+    """The ``version_base`` that means "leave it out": Hydra is then called
+    without one, and picks its own default (Hydra 1.3 warns, and picks
+    1.1's). Like hydra-zen's ``_NotSet``, which it stands in for now that
+    mushin launches on its own (`launch`), the class itself is the marker,
+    so ``run()``'s annotation (``type[_NotSet]``) is unchanged; a caller who
+    still passes hydra-zen's gets the same (`resolve_version_base`)."""
+
+
+def _is_hydra_zens_not_set(value: Any) -> bool:
+    """Whether ``value`` is hydra-zen's private ``_NotSet``, which ``run()``
+    handed on to hydra-zen's ``launch`` before mushin launched on its own.
+    Looked up rather than imported: a caller who holds it has imported it,
+    and this way the check does not import hydra-zen."""
+    import sys
+
+    module = sys.modules.get("hydra_zen._launch")
+    # Not `value is getattr(...)` alone: a hydra-zen without the name would
+    # make a caller's None its marker.
+    marker = getattr(module, "_NotSet", None)
+    return marker is not None and value is marker
 
 
 class _VersionBaseDefault(str):
@@ -81,56 +100,189 @@ VERSION_BASE_DEFAULT = _VersionBaseDefault("1.3")
 
 
 def resolve_version_base(version_base: Any) -> Any:
-    """The ``version_base`` to hand hydra-zen's ``launch`` for what a caller
-    passed to ``run()``: as given on Hydra 1.3 (the default being "1.3"); on
-    Hydra 1.4, `not_set()` for the default and for None, which there means
-    the same as omitting it and warns as any value does. An explicit version
-    is passed on: Hydra 1.4 warns that the parameter is deprecated, and raises
-    for one it no longer supports (such as "1.1"), which is the caller's to
-    see. On 1.4, leaving it out changes only ``hydra.runtime.version_base`` in
-    each job's hydra.yaml ('1.4' for '1.3'): 1.4 has no older defaults left to
-    choose."""
+    """The ``version_base`` to give Hydra for what a caller passed to
+    ``run()``: as given on Hydra 1.3 (the default being "1.3"); on Hydra 1.4,
+    `NotSet` for the default and for None, which there means the same as
+    omitting it and warns as any value does. An explicit version is passed
+    on: Hydra 1.4 warns that the parameter is deprecated, and raises for one
+    it no longer supports (such as "1.1"), which is the caller's to see. On
+    1.4, leaving it out changes only ``hydra.runtime.version_base`` in each
+    job's hydra.yaml ('1.4' for '1.3'): 1.4 has no older defaults left to
+    choose. hydra-zen's ``_NotSet`` is `NotSet`, on every version."""
+    if version_base is NotSet or _is_hydra_zens_not_set(version_base):
+        return NotSet
     # By type, not identity: a copy or an unpickled default is still one.
     default = isinstance(version_base, _VersionBaseDefault)
     if not hydra_at_least_14():
         return str(version_base) if default else version_base
     if default or version_base is None:
-        return not_set()
+        return NotSet
     return version_base
 
 
 def version_base_kwargs(version_base: Any) -> dict[str, Any]:
-    """Keyword arguments for Hydra's own ``initialize`` or ``hydra.main``,
-    which do not know hydra-zen's marker: ``version_base`` as
-    `resolve_version_base` gives it, or nothing when it is not set."""
+    """Keyword arguments for anything that reads a missing ``version_base`` as
+    "Hydra's own default" (Hydra's ``initialize`` and ``hydra.main``, and
+    hydra-zen's ``launch``, which tests call): ``version_base`` as
+    `resolve_version_base` gives it, or nothing when that is `NotSet`."""
     resolved = resolve_version_base(version_base)
-    return {} if resolved is not_set() else {"version_base": resolved}
+    return {} if resolved is NotSet else {"version_base": resolved}
+
+
+@functools.cache
+def _store_takes_replace() -> bool:
+    import inspect
+
+    from hydra.core.config_store import ConfigStore
+
+    try:
+        return "replace" in inspect.signature(ConfigStore.store).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def store_config(name: str, node: Any) -> None:
     """Store ``node`` in Hydra's ConfigStore under ``name``, replacing what is
-    there. Hydra 1.3 replaced it silently; Hydra 1.4 warns
-    (Hydra15MigrationWarning, a UserWarning shown by default) when a name is
-    stored twice without ``replace=`` and says 1.5 will raise, and 1.3 has no
-    ``replace=``. Dropping the entry first gives the same end state on every
-    version, with no warning."""
+    there. Hydra 1.4 warns (Hydra15MigrationWarning, a UserWarning shown by
+    default) when a name is stored twice without ``replace=`` and says 1.5
+    will raise, so it is told to replace. Hydra 1.3 has no ``replace=``, and
+    replaced silently; there the entry is dropped first, which gives the same
+    end state."""
     from hydra.core.config_store import ConfigStore
 
-    forget_config(name)
-    ConfigStore.instance().store(name=name, node=node)
+    # By the parameter, not the version: what matters is whether this store
+    # takes `replace=`, which Hydra 1.5 needs on a collision.
+    if _store_takes_replace():
+        ConfigStore.instance().store(name=name, node=node, replace=True)
+    else:
+        forget_config(name)
+        ConfigStore.instance().store(name=name, node=node)
 
 
 def forget_config(name: str) -> None:
-    """Drop ``name`` from Hydra's ConfigStore, if it is there, right before
-    hydra-zen's ``launch`` stores the task config under it: ``launch`` stores
-    without ``replace=``, so a second ``run()`` in one process would warn on
-    Hydra 1.4 (and raise on 1.5). The store keys a top-level config as
-    ``<name>.yaml``, as ``ConfigStore.store`` does; ``repo`` is its table in
-    every Hydra mushin supports."""
+    """Drop ``name`` from Hydra's ConfigStore, if it is there: what
+    `store_config` does on a Hydra without ``replace=``, and what tests do
+    after hydra-zen's ``launch``, which stores without ``replace=`` (so its
+    next store under that name would warn on Hydra 1.4, and raise on 1.5).
+    The store keys a top-level config as ``<name>.yaml``, as
+    ``ConfigStore.store`` does; ``repo`` is its table in every Hydra mushin
+    supports."""
     from hydra.core.config_store import ConfigStore
 
     key = name if name.endswith(".yaml") else f"{name}.yaml"
     ConfigStore.instance().repo.pop(key, None)
+
+
+def _task_config(config: Any, to_dictconfig: bool) -> Any:
+    """``config`` as `launch` stores it. With ``to_dictconfig``, a dataclass
+    (type or instance) becomes a plain ``DictConfig`` of its values, without
+    the types a structured config checks overrides against; anything else is
+    stored as given, as hydra-zen's ``launch`` did."""
+    import dataclasses
+
+    if to_dictconfig and dataclasses.is_dataclass(config):
+        from omegaconf import OmegaConf
+
+        return OmegaConf.create(OmegaConf.to_container(OmegaConf.structured(config)))
+    return config
+
+
+@contextlib.contextmanager
+def initialized(
+    config: Any,
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> Iterator[Any]:
+    """Hydra set up to compose ``config`` as `launch` composes it: stored
+    (`_task_config`, `store_config`) under ``config_name``, and Hydra
+    initialized with no config dir, ``job_name`` and ``version_base`` (what a
+    caller passed to ``run()``; `version_base_kwargs`). Yields
+    ``GlobalHydra.instance()``; ``initialize`` clears Hydra's global state on
+    the way out. The config stays stored, for the next store to replace."""
+    from hydra import initialize
+    from hydra.core.global_hydra import GlobalHydra
+
+    store_config(config_name, _task_config(config, to_dictconfig))
+    with initialize(
+        config_path=None, job_name=job_name, **version_base_kwargs(version_base)
+    ):
+        yield GlobalHydra.instance()
+
+
+def launch(
+    config: Any,
+    task_function: Callable[[Any], Any],
+    *,
+    overrides: Sequence[str],
+    version_base: Any,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    with_log_configuration: bool,
+) -> Any:
+    """Run ``task_function`` over the sweep ``overrides`` describe, on
+    ``config``, as ``python app.py --multirun <overrides>`` would: Hydra's own
+    multirun (``Hydra.multirun``) composes the config (`initialized`), runs
+    the callbacks, and builds the sweeper through its plugin registry.
+    Returns what the sweeper returns: for Hydra's basic sweeper, a list of
+    batches, each a list of ``JobReturn``.
+
+    In place of hydra-zen's ``launch``, which repeats those steps itself,
+    through Hydra internals of its own, and so lacks what Hydra has added to
+    them since. On Hydra 1.4, ``Hydra.multirun`` installs the sweep's own
+    config while the sweeper and launcher run, so a ``${hydra:...}`` in
+    ``hydra.sweep.dir`` (``run(working_dir=...)``) resolves, and it calls the
+    callbacks' ``on_multirun_end`` even when a job raises. ``Hydra.multirun``
+    is internal, but takes the same arguments in every Hydra mushin supports
+    (1.3.7 to 1.4)."""
+    import dataclasses
+
+    # A dataclass config can come back from a sweep emptied: cloudpickle
+    # before 3.0 resets the fields of a class defined at run time
+    # (`make_config`, `builds`) when it unpickles that class in the process
+    # that defined it (cloudpipe/cloudpickle#386), as the driver does with
+    # what the submitit launchers' jobs send back. Checked through
+    # `submitit_local`: cloudpickle 2.2.1 empties it, 3.0.0 does not.
+    # submitit accepts cloudpickle 1.2.1 and later, so a user can still have
+    # it, and the next run() of that config then fails on parameters it says
+    # no config provides, far from the cause. hydra-zen's `launch` warned of
+    # it, and so does this: two counts of a dataclass's fields.
+    fields_before = (
+        len(dataclasses.fields(config)) if dataclasses.is_dataclass(config) else 0
+    )
+    with initialized(
+        config,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
+        job_name=job_name,
+        version_base=version_base,
+    ) as global_hydra:
+        hydra = global_hydra.hydra
+        assert hydra is not None  # set by `initialize`
+        jobs = hydra.multirun(
+            config_name=config_name,
+            task_function=task_function,
+            overrides=list(overrides),
+            with_log_configuration=with_log_configuration,
+        )
+    if fields_before and not dataclasses.fields(config):
+        import warnings
+
+        warnings.warn(
+            "The sweep emptied its dataclass config: cloudpickle older than "
+            "3.0, which the submitit launchers use, clears the fields of a "
+            "dataclass defined at run time (make_config's, builds') when it "
+            "unpickles it in the process that defined it "
+            "(https://github.com/cloudpipe/cloudpickle/issues/386). This "
+            "process cannot run that config again. Upgrade cloudpickle, or "
+            "pass run(to_dictconfig=True), which stores a DictConfig in its "
+            "place.",
+            stacklevel=2,
+        )
+    return jobs
 
 
 def omegaconf_yaml_loader_factory() -> Any:

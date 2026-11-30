@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from mushin._hydra import VERSION_BASE_DEFAULT, resolve_version_base
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
@@ -296,7 +296,7 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
         Config,
         task,
         overrides=overrides,
-        version_base=resolve_version_base(VERSION_BASE_DEFAULT),
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
     )
     assert jr.return_value is None  # surfaces any exception raised in the task
     return captured

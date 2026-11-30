@@ -57,7 +57,7 @@ local pass therefore does not cover them, and you should not claim it does.
 | `src/mushin/agent_guide.md`, `__main__.py` | The usage guide for agents that *use* mushin, printed by `python -m mushin guide` and shown at `docs/for-agents.md`. |
 | `src/mushin/workflows.py`, `_sweep_decorator.py` | `MultiRunMetricsWorkflow` and `@mushin.sweep`: the core. |
 | `src/mushin/_resume.py`, `_sweep_io.py`, `_provenance.py` | Resumable sweeps, per-cell sidecars and manifest, provenance capture. |
-| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`version_base`, the ConfigStore, reading YAML back), each behind a helper. |
+| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; reading YAML back), each behind a helper. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning and GPU packing. |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
