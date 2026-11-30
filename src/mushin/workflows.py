@@ -30,7 +30,7 @@ from hydra.core.utils import JobReturn, JobStatus
 from hydra_zen import hydra_list, launch, make_config, multirun, zen
 
 from ._console import echo
-from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
+from ._hydra import BASIC_SWEEPERS as _BASIC_SWEEPERS
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
     forget_config,
@@ -837,12 +837,24 @@ def _sets_interpolation(overrides: Any) -> bool:
     cannot be read counts as one."""
     for text in overrides or ():
         try:
-            value = _override_parser().parse_override(str(text)).value()
+            override = _override_parser().parse_override(str(text))
+            _, value = _token_axes_decode(
+                override.get_key_element().split("+")[-1], override.value()
+            )
         except Exception:  # noqa: BLE001 - not readable: as if it did
             return True
         if _holds_interpolation(str(value)):
             return True
     return False
+
+
+def _token_axes_decode(name: str, value: Any) -> tuple[str, Any]:
+    """SPIKE: `_token_axes.decode_override`, for each reader of override
+    text: a token axis's reserved key and tokens read back as its
+    parameter's name and values."""
+    from ._token_axes import decode_override
+
+    return decode_override(name, value)
 
 
 def _value_key(value: Any) -> str:
@@ -2321,9 +2333,11 @@ class _TaskRunner:
             for text in overrides:
                 if text not in parsed:
                     (override,) = parser.parse_overrides([text])
-                    name = override.get_key_element().split("+")[-1]
+                    name, value = _token_axes_decode(
+                        override.get_key_element().split("+")[-1], override.value()
+                    )
                     keep = name in swept and not override.is_delete()
-                    parsed[text] = (name, sanitize(override.value())) if keep else None
+                    parsed[text] = (name, sanitize(value)) if keep else None
                 if parsed[text] is not None:
                     name, value = parsed[text]
                     combo[name] = value  # the last override of a name wins
@@ -3208,6 +3222,9 @@ class BaseWorkflow:
                         "syntax are not supported."
                     )
 
+            # SPIKE: a token axis (or a job's token) reads back as its
+            # parameter's name and values.
+            param_name, val = _token_axes_decode(param_name, val)
             output[param_name] = val
 
         return output
@@ -3985,6 +4002,24 @@ class BaseWorkflow:
                         f"`{near[0]}=` if that was intended."
                     )
 
+        # SPIKE (swept values as data, `_token_axes`): under its flag, a
+        # multirun axis whose values Hydra's override text cannot carry as
+        # themselves is written as a token axis, which mushin's sweeper
+        # applies as values at composition. Only where that sweeper can take
+        # the basic sweeper's place: no other sweeper chosen here.
+        from . import _token_axes
+
+        tokens_ok = (
+            _token_axes.enabled()
+            and sweeper in (None, "basic")
+            and not any(
+                o.lstrip("+~").partition("=")[0].strip() == "hydra/sweeper"
+                for o in overrides or []
+            )
+            and not _token_axes.config_chooses_sweeper(self.eval_task_cfg)
+        )
+        token_axes: list[str] = []
+
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
@@ -4028,8 +4063,18 @@ class BaseWorkflow:
                 # – and each element is serialized/quoted so that values
                 # containing commas, spaces, or '=' are not silently re-split by
                 # Hydra's override parser.
-                written = [_to_override_element(item) for item in v]
-                launch_overrides.append(f"{prefix}{k}=choice({','.join(written)})")
+                values = _token_axes.token_values(k, v) if tokens_ok else None
+                if values is not None:
+                    # SPIKE: one token axis in the axis's place, so Hydra
+                    # numbers the jobs as before.
+                    launch_overrides.append(
+                        _token_axes.axis_override(k, bool(prefix), values)
+                    )
+                    token_axes.append(k)
+                    written = [_token_axes.encode(x) for x in values]
+                else:
+                    written = [_to_override_element(item) for item in v]
+                    launch_overrides.append(f"{prefix}{k}=choice({','.join(written)})")
                 swept.append(
                     (k, f"{prefix}{k}", list(v), written, isinstance(v, _TargetDirs))
                 )
@@ -4044,6 +4089,13 @@ class BaseWorkflow:
                 # accidental sweep) and a string like "true"/"1" is not coerced
                 # to a bool/int.
                 launch_overrides.append(f"{prefix}{k}={_to_override_element(v)}")
+
+        if token_axes:
+            # SPIKE: mushin's sweeper in the basic sweeper's place.
+            launch_overrides = [
+                o for o in launch_overrides if o != "hydra/sweeper=basic"
+            ]
+            launch_overrides.append(f"hydra/sweeper={_token_axes.SWEEPER_CHOICE}")
 
         for _name in self._REQUIRED_STATIC_METHODS:
             if not isinstance(getattr_static(self, _name), staticmethod):
@@ -4247,7 +4299,7 @@ class BaseWorkflow:
                 if amended is not None:
                     raise amended from e
                 raise
-            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
+            if master.hydra.sweeper._target_ not in _BASIC_SWEEPERS:
                 odd = []
         for name, key, written, targets, values in odd:
             # A copy per axis: a key's value written here must not reach

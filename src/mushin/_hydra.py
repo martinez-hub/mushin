@@ -24,6 +24,49 @@ from typing import Any
 #: mushin models the way it writes each job's overrides, and counts its grid.
 BASIC_SWEEPER = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
 
+#: SPIKE (swept values as data): mushin's sweeper for a sweep with token axes
+#: (`mushin._token_axes`), Hydra's basic sweeper with each job's tokens
+#: applied as values at composition. It writes its jobs as the basic sweeper
+#: does, so every check of "the basic sweeper" takes it too.
+MUSHIN_BASIC_SWEEPER = "hydra_plugins.mushin_sweeper.sweeper.MushinBasicSweeper"
+BASIC_SWEEPERS = frozenset({BASIC_SWEEPER, MUSHIN_BASIC_SWEEPER})
+
+
+def basic_sweeper(**params: Any) -> Any:
+    """SPIKE: an instance of Hydra's basic sweeper, which mushin's sweeper
+    plugin wraps. Its module is private (``hydra._internal``); the plugin
+    module, which Hydra imports in every app, imports nothing of it."""
+    from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
+
+    return BasicSweeper(**params)
+
+
+def apply_value_overrides(entries: Any, cfg: Any) -> None:
+    """SPIKE: apply ``entries`` (``(key, value, add)`` triples, ``value`` a
+    Python value) to the composed config ``cfg`` exactly as Hydra applies a
+    parsed override's value: through ``ConfigLoaderImpl._apply_overrides_to_config``,
+    with an ``Override`` of type ADD (``+key=``) or CHANGE (``key=``) holding the
+    value itself rather than the text it would parse from. So a typed field
+    validates and converts it as it does a value from text, and a missing key
+    is added under ``+`` as Hydra adds it. ``Override`` is public, but its
+    value field (``_value``) and the applier are not: pinned in
+    ``tests/test_token_axes.py`` for each Hydra mushin supports."""
+    from hydra._internal.config_loader_impl import ConfigLoaderImpl
+    from hydra.core.override_parser.types import Override, OverrideType, ValueType
+
+    overrides = [
+        Override(
+            type=OverrideType.ADD if add else OverrideType.CHANGE,
+            key_or_group=key,
+            value_type=ValueType.ELEMENT,
+            _value=value,
+            # What Hydra's messages quote: the key and the value as data.
+            input_line=f"{'+' if add else ''}{key}={value!r}",
+        )
+        for key, value, add in entries
+    ]
+    ConfigLoaderImpl._apply_overrides_to_config(overrides, cfg)
+
 
 @functools.cache
 def hydra_at_least_14() -> bool:

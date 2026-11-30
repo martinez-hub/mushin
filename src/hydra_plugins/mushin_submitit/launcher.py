@@ -704,10 +704,10 @@ if _plugin_launcher is not None:
         a config's defaults list chooses. Only the basic sweeper submits
         every cell at once: another chooses its next batch from the last
         one's results, which a detached launch does not have."""
-        from mushin.workflows import _BASIC_SWEEPER
+        from mushin.workflows import _BASIC_SWEEPERS
 
         target = OmegaConf.select(config, "hydra.sweeper._target_")
-        if target != _BASIC_SWEEPER:
+        if target not in _BASIC_SWEEPERS:
             raise ValueError(
                 f"`wait=False` needs Hydra's basic sweeper, and this sweep's is "
                 f"{target!r}: another sweeper chooses its next cells from the "

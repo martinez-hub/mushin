@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ._console import echo
-from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
+from ._hydra import BASIC_SWEEPERS as _BASIC_SWEEPERS
 
 
 def _ordered_union(dicts: list[dict]) -> list[str]:
@@ -534,7 +534,7 @@ def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
     else:
         sweeper = hydra.get("sweeper")
         target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
-        size = grid_size(cfg) if target == _BASIC_SWEEPER else None
+        size = grid_size(cfg) if target in _BASIC_SWEEPERS else None
     return SweepProgress(
         run_id=run_id,
         started=started,
