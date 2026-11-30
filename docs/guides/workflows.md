@@ -142,7 +142,8 @@ list of values, and every combination is one cell.
   resolves only another group's choice (`${group}`) there, so the job would
   fail to compose. Pass the option's name, read in Python (`os.environ`). A
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
-  which then fails in each job.
+  which then fails the whole run before any cell starts (its sweeper composes
+  every job's config first), so `on_error` does not apply.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused
@@ -420,7 +421,7 @@ carrying a callable there, which is why the floor is 1.3.7.
 ## Hydra 1.4
 
 mushin runs on hydra-core 1.3 and 1.4. `run()` launches each sweep through
-Hydra's own multirun, as `--multirun` on the command line does. On 1.4, four
+Hydra's own multirun, as `--multirun` on the command line does. On 1.4, five
 things differ:
 
 - **`version_base`.** Hydra 1.4 deprecates the parameter and warns whenever
@@ -441,8 +442,20 @@ things differ:
   limit of 10,000,000 nodes instead, unless you set
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
   than 1,000 levels deep is refused with a `RecursionError`: OmegaConf raises
-  one past about 110 levels anyway, but 2.4.1 crashes the process on a file
-  nested some 30,000 levels deep.
+  one past about 80 levels of mappings anyway, but 2.4.1 crashes the process
+  on a file nested some 30,000 levels deep.
+- **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
+  instantiates a `_target_` that no execution whitelist allows (Hydra 1.5
+  refuses it), and it instantiates each `hydra.callbacks` entry that way.
+  Allow your targets around the call; the launch carries the whitelist into
+  each job:
+
+  ```python
+  from hydra.utils import execution_whitelist  # Hydra 1.4 and later
+
+  with execution_whitelist(["my_project.callbacks.*"]):
+      wf.run(overrides=["+hydra.callbacks.log._target_=my_project.callbacks.Log"])
+  ```
 
 ## See also
 

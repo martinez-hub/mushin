@@ -637,9 +637,6 @@ def test_a_fixed_interpolated_group_choice_reads_its_option_name(
     assert back.multirun_task_overrides["model"] == "small"
 
 
-@pytest.mark.skipif(
-    not hydra_at_least_14(), reason="Hydra 1.3 resolves a resolver in a group choice"
-)
 @pytest.mark.config_group("model")
 @pytest.mark.parametrize("swept", [False, True], ids=["fixed", "swept"])
 @pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry_run"])
@@ -648,10 +645,13 @@ def test_a_group_choice_through_a_resolver_is_refused_on_hydra_14(
 ):
     """Hydra 1.4 composes a config-group choice with only another group's
     interpolation resolved, and fails on a resolver (`${oc.env:X}`). Swept,
-    that failed mid-run, after multirun.yaml was written and the earlier cells
-    had run; so run() refuses it, fixed or swept, before writing anything."""
+    that failed the launch after multirun.yaml was written, under
+    on_error="nan" too; so run() refuses it, fixed or swept, before writing
+    anything. On Hydra 1.3 the refusal is switched on, so the checks that
+    gate a merge run it too."""
     from hydra.core.config_store import ConfigStore
 
+    monkeypatch.setattr("mushin.workflows.hydra_at_least_14", lambda: True)
     cs = ConfigStore.instance()
     cs.store(group="model", name="small", node={"width": 4})
     cs.store(group="model", name="big", node={"width": 8})

@@ -32,7 +32,11 @@ pytestmark = pytest.mark.skipif(
 import _submitit_tasks as tasks  # noqa: E402
 import mushin  # noqa: E402
 from mushin import multirun  # noqa: E402
-from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs  # noqa: E402
+from mushin._hydra import (  # noqa: E402
+    VERSION_BASE_DEFAULT,
+    execution_whitelist,
+    version_base_kwargs,
+)
 from mushin._resume import snapshot_run_stamp  # noqa: E402
 from mushin.workflows import MultiRunMetricsWorkflow  # noqa: E402
 
@@ -994,8 +998,11 @@ def test_a_sweep_with_hydra_callbacks_settles_nothing_in_the_driver(tmp_path):
     wd = tmp_path / "s"
     callback = "+hydra.callbacks.note._target_=_submitit_tasks.NoteJobEnd"
     sweep = dict(seed=multirun([0, 1]), working_dir=str(wd), overrides=[callback])
-    tasks.record_pid.run(**sweep, **LOCAL)
-    tasks.record_pid.run(**sweep, resume=True, **LOCAL)
+    # Hydra 1.4 warns of a callback instantiated outside an execution
+    # whitelist (an error in 1.5, and under the pre-release job's setting).
+    with execution_whitelist("_submitit_tasks.*"):
+        tasks.record_pid.run(**sweep, **LOCAL)
+        tasks.record_pid.run(**sweep, resume=True, **LOCAL)
     assert len(_job_dirs(wd)) == 4
 
 

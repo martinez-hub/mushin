@@ -268,6 +268,11 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
 
     from hydra_zen import launch, make_config
 
+    from mushin._hydra import forget_config
+
+    # hydra-zen's launch stores under `zen_launch` without `replace=`, which
+    # Hydra 1.4 warns of when a test calls this helper twice.
+    forget_config("zen_launch")
     captured = {}
 
     class _FakeProc:
