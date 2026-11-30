@@ -9,10 +9,23 @@ This script is called from `mushin.lightning.launchers.HydraDDP
 import logging
 
 import hydra
-from hydra_zen import zen
 from pytorch_lightning import LightningDataModule, LightningModule, Trainer
 
-from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+from mushin._hydra import (
+    VERSION_BASE_DEFAULT,
+    patch_hydra_main_parser,
+    patch_yaml_loader_for_paths,
+    version_base_kwargs,
+)
+from mushin._zen import zen
+
+# A `hydra.main` app in a process of its own: Hydra builds its argument
+# parser, which Python 3.14 refuses on hydra-core 1.3 unpatched, and reads
+# the job's config.yaml, whose `pathlib` paths (written on Python 3.13)
+# OmegaConf 2.3 cannot read back unpatched. Each patch applies only where
+# needed; mushin had both through its import of hydra-zen.
+patch_hydra_main_parser()
+patch_yaml_loader_for_paths()
 
 log = logging.getLogger(__name__)
 

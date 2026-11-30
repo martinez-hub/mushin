@@ -17,7 +17,6 @@ import pytest
 import torch as tr
 import xarray as xr
 from hydra_zen import builds, load_from_yaml, make_config
-from hydra_zen.errors import HydraZenValidationError
 from hypothesis import given, settings
 from hypothesis.extra.numpy import array_shapes, arrays
 from numpy.testing import assert_allclose
@@ -26,6 +25,7 @@ from xarray.testing import assert_duckarray_equal, assert_identical
 from mushin import multirun
 from mushin.workflows import (
     BaseWorkflow,
+    ConfigValidationError,
     MultiRunMetricsWorkflow,
     RobustnessCurve,
     hydra_list,
@@ -86,7 +86,7 @@ def test_robustnesscurve_validate():
     task.validate()
 
     task = LocalRobustness()
-    with pytest.raises(HydraZenValidationError):
+    with pytest.raises(ConfigValidationError):
         task.validate()
 
 

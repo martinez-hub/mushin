@@ -332,9 +332,9 @@ def authored_config(cfg):
     read. Its interpolations are never evaluated (e.g. `${oc.env:SECRET}`,
     which would bake a resolved secret into the on-disk record), and an Enum
     is its name (json cannot write the Enum, and the record would be lost).
-    The runner takes it before the task's wrapper runs: hydra-zen's ``zen``
-    resolves the job's config in place, so a config read after it holds
-    every resolved value (#383)."""
+    The runner takes it before the task's wrapper runs: ``zen`` (mushin's
+    by default, or hydra-zen's) resolves the job's config in place, so a
+    config read after it holds every resolved value (#383)."""
     try:
         from omegaconf import OmegaConf
 

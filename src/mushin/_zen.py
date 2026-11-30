@@ -1,0 +1,334 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""mushin's own versions of what it took from hydra-zen at run time: the
+sweep markers `multirun` and `hydra_list`, the wrapper ``run()`` applies to
+``task`` and ``pre_task`` by default (`zen`), and the error ``validate()``
+raises (`ConfigValidationError`).
+
+mushin launches each sweep through Hydra itself (`mushin._hydra.launch`),
+and with these it no longer imports hydra-zen: hydra-zen stays installed
+with mushin for a release, for the configs users build with it (``builds``,
+``make_config``), and then becomes the ``zen`` extra. Each piece behaves as
+hydra-zen's did for mushin (hydra-zen 0.17; the tests compare `zen` with
+hydra-zen's while it is installed). Code written against hydra-zen's keeps
+working for a release: ``run()`` takes hydra-zen's markers, with a
+DeprecationWarning (`as_mushin_marker`), and hydra-zen's ``zen`` as a
+wrapper (``_hydra.zen_resolves``); and while hydra-zen is imported, the
+error ``validate()`` raises is hydra-zen's too (`validation_error`).
+
+Imports nothing heavy at module level: `import mushin` loads it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import os
+import sys
+from collections import UserList
+from collections.abc import Iterable, Sequence
+from typing import Any, TypeVar
+
+from ._hydra import instantiate
+
+T = TypeVar("T")
+
+
+class multirun(UserList[T]):
+    """A sweep axis: ``run(lr=multirun([0.01, 0.1]))`` runs a cell per value,
+    and the values become a dimension of the result. A ``UserList``, so it
+    behaves as a list."""
+
+
+class hydra_list(UserList[T]):
+    """A list passed to each cell as one value, not swept:
+    ``run(widths=hydra_list([64, 64]))``. A ``UserList``, so it behaves as a
+    list."""
+
+
+def as_mushin_marker(name: str, value: Any) -> Any:
+    """``value``; or, for hydra-zen's ``multirun`` or ``hydra_list`` (what
+    ``mushin.multirun`` and ``mushin.hydra_list`` were until mushin had its
+    own), mushin's marker of that name holding its values, with a
+    DeprecationWarning. ``name`` is the ``run()`` keyword it was passed to.
+    Looked up in ``sys.modules``, not imported: a caller who holds one has
+    imported hydra-zen, and this way mushin does not."""
+    module = sys.modules.get("hydra_zen")
+    if module is None or not isinstance(value, UserList):
+        return value
+    for ours in (multirun, hydra_list):
+        theirs = getattr(module, ours.__name__, None)
+        if isinstance(theirs, type) and isinstance(value, theirs):
+            _warn_from_caller(
+                f"`{name}` was given hydra-zen's `{ours.__name__}`; pass "
+                f"`mushin.{ours.__name__}` instead. run() takes hydra-zen's "
+                "markers as mushin's own for now, and will stop in a future "
+                "release.",
+                DeprecationWarning,
+            )
+            return ours(value)
+    return value
+
+
+def _warn_from_caller(message: str, category: type[Warning]) -> None:
+    """``warnings.warn`` as from the first frame outside mushin: the user's
+    call, however many of mushin's frames lie between (a ``sweep`` handle's
+    ``run`` calls the workflow's, which calls ``BaseWorkflow.run``). Python
+    shows a DeprecationWarning by default only when it is attributed to
+    ``__main__``, so a fixed ``stacklevel`` would hide it from a script."""
+    import warnings
+
+    package = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    frame, level = sys._getframe(0), 1
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(package):
+        frame, level = frame.f_back, level + 1
+    warnings.warn(message, category, stacklevel=level)
+
+
+class ConfigValidationError(ValueError):
+    """A config a task cannot be called with: one that lacks a field the
+    task requires, or a task whose signature cannot be read.
+    ``BaseWorkflow.validate()`` raises it.
+
+    A ``ValueError``, as is the error ``run()`` raises before it launches
+    for a parameter no config field or override provides. While hydra-zen
+    is imported, the error raised is also hydra-zen's
+    ``HydraZenValidationError``, which ``validate()`` raised before mushin
+    had a ``zen`` of its own, so an ``except`` written for that one still
+    catches it. Catch this one: hydra-zen leaves mushin's dependencies in
+    the next release.
+    """
+
+    def __reduce__(self):
+        # By its message, not its class, which may be the one made to be
+        # hydra-zen's error too (`validation_error`): the process that
+        # unpickles it may not have imported hydra-zen. Its state (notes)
+        # as an exception's.
+        return (validation_error, self.args, self.__dict__ or None)
+
+
+def validation_error(message: str) -> ConfigValidationError:
+    """A `ConfigValidationError`, which is also hydra-zen's
+    ``HydraZenValidationError`` when hydra-zen's errors are loaded. Code
+    that catches that one has imported it before the error is raised (an
+    ``except`` names the class), so the check imports nothing."""
+    errors = sys.modules.get("hydra_zen.errors")
+    theirs = getattr(errors, "HydraZenValidationError", None)
+    if isinstance(theirs, type) and issubclass(theirs, Exception):
+        return _also(theirs)(message)
+    return ConfigValidationError(message)
+
+
+@functools.cache
+def _also(theirs: type[Exception]) -> type[ConfigValidationError]:
+    """`ConfigValidationError` that is also ``theirs``, named as it is, so a
+    traceback reads the same with hydra-zen imported or not."""
+    return type(
+        ConfigValidationError.__name__,
+        (ConfigValidationError, theirs),
+        {"__module__": __name__, "__qualname__": ConfigValidationError.__qualname__},
+    )
+
+
+class Zen:
+    """``func`` wrapped to be called with a Hydra config. A call resolves
+    the config's interpolations in place (``resolve_pre_call``), calls each
+    ``pre_call`` with it, and then ``func`` with the config's fields its
+    signature names, a parameter's default standing in for a field the
+    config lacks. A field that is itself a config (a dict, list, dataclass,
+    ``DictConfig`` or ``ListConfig``) is instantiated first
+    (`mushin._hydra.instantiate`), and one that stays a config after that
+    arrives as a plain dict or list, or as a dataclass instance for a
+    structured node. A parameter named ``zen_cfg`` receives the whole
+    config, and a config's ``_args_`` are passed by position. ``run()``
+    wraps ``task`` and ``pre_task`` in one by default (`zen`).
+
+    hydra-zen's ``zen`` did this for mushin before (hydra-zen 0.17,
+    ``hydra_zen.wrapper.Zen``), and this one behaves the same. hydra-zen's
+    options that mushin never used (``exclude``, ``unpack_kwargs``,
+    ``run_in_context``, ``instantiation_wrapper``, ``hydra_main``) are not
+    here: pass hydra-zen's ``zen`` as ``task_fn_wrapper`` for those.
+
+    Attributes
+    ----------
+    func : Callable
+        The wrapped callable.
+    resolve_pre_call : bool
+        Whether a call resolves the config's interpolations in place before
+        anything reads it (the default), or leaves each to resolve where it
+        is read, after ``pre_call``. ``run()`` reads it
+        (``mushin._hydra.zen_resolves``): a wrapper that resolves the job's
+        config in place leaves it holding the values the task ran with,
+        which a reload then reads (#392).
+    """
+
+    #: The parameter that receives the whole config.
+    CFG_NAME = "zen_cfg"
+
+    def __init__(
+        self,
+        func: Any,
+        /,
+        *,
+        pre_call: Any = None,
+        resolve_pre_call: bool = True,
+    ) -> None:
+        import inspect
+
+        if not isinstance(resolve_pre_call, bool):
+            raise TypeError(
+                f"`resolve_pre_call` must be type `bool` got {resolve_pre_call}"
+            )
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError) as error:
+            raise validation_error(
+                "zen can only wrap callables that possess inspectable "
+                f"signatures; got {func!r}."
+            ) from error
+        self.func = func
+        self.resolve_pre_call = resolve_pre_call
+        if pre_call is None:
+            self._pre_calls: tuple[Any, ...] = ()
+        elif isinstance(pre_call, Iterable):
+            self._pre_calls = tuple(f for f in pre_call if f is not None)
+        else:
+            self._pre_calls = (pre_call,)
+        self._takes_cfg = self.CFG_NAME in parameters
+        kept = [p for name, p in parameters.items() if name != self.CFG_NAME]
+        self._names = tuple(p.name for p in kept)
+        self._positional_only = sum(p.kind is p.POSITIONAL_ONLY for p in kept)
+        # Each parameter a config field fills, by name, with its default
+        # (`Parameter.empty` for none). The defaults only, not the
+        # `Parameter`s: the wrapper is pickled with the run's runner, and an
+        # annotation that is a `ForwardRef` pickles its module's globals,
+        # which a parallel launcher cannot send when they hold a module
+        # (#330).
+        skipped = (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.VAR_POSITIONAL,
+            inspect.Parameter.VAR_KEYWORD,
+        )
+        self._fields = {p.name: p.default for p in kept if p.kind not in skipped}
+
+    def __repr__(self) -> str:
+        name = getattr(self.func, "__name__", repr(self.func))
+        return f"zen[{name}({', '.join(self._names)})](cfg, /)"
+
+    def __call__(self, cfg: Any, /) -> Any:
+        import inspect
+
+        from omegaconf import OmegaConf
+
+        cfg = _as_dictconfig(cfg)
+        if self.resolve_pre_call:
+            OmegaConf.resolve(cfg)  # in place: the job's config is this one
+        for pre_call in self._pre_calls:
+            pre_call(cfg)
+        args = list(getattr(cfg, "_args_", []))
+        # Every field read before any is instantiated, as hydra-zen's does:
+        # with `resolve_pre_call=False` a field resolves as it is read, and
+        # instantiating an earlier one could change what it reads.
+        kwargs = {
+            name: (
+                getattr(cfg, name)
+                if default is inspect.Parameter.empty
+                else getattr(cfg, name, default)
+            )
+            for name, default in self._fields.items()
+        }
+        args = [_instantiated(value) for value in args]
+        kwargs = {name: _instantiated(value) for name, value in kwargs.items()}
+        if self._takes_cfg:
+            kwargs[self.CFG_NAME] = cfg
+        return self.func(*args, **kwargs)
+
+    def validate(self, cfg: Any, /) -> None:
+        """Raise `ConfigValidationError` if ``cfg`` cannot be passed to a
+        call: it lacks a field for a parameter that has no default, or its
+        ``_args_`` do not match the positional-only parameters. Each
+        ``pre_call`` that is a `Zen` validates it too. Calls nothing."""
+        import inspect
+
+        for pre_call in self._pre_calls:
+            if isinstance(pre_call, Zen):
+                pre_call.validate(cfg)
+        cfg = _as_dictconfig(cfg)
+        args = getattr(cfg, "_args_", [])
+        if not isinstance(args, Sequence):
+            raise validation_error(
+                f"`cfg._args_` must be a sequence type (e.g. a list), got {args}"
+            )
+        if self._positional_only and len(args) != self._positional_only:
+            raise validation_error(
+                f"{self.func} has {self._positional_only} positional-only "
+                f"arguments, but `cfg` specifies {len(args)} positional "
+                "arguments via `_args_`."
+            )
+        missing = [
+            name
+            for name, default in self._fields.items()
+            if default is inspect.Parameter.empty and not hasattr(cfg, name)
+        ]
+        if missing:
+            raise validation_error(
+                f"`cfg` is missing the following fields: {', '.join(missing)}"
+            )
+
+
+def zen(
+    func: Any = None,
+    /,
+    *,
+    pre_call: Any = None,
+    resolve_pre_call: bool = True,
+) -> Any:
+    """``Zen(func, ...)``, the wrapper ``run()`` applies to ``task`` and
+    ``pre_task`` by default. Without ``func``, a wrapper that makes one with
+    the options given, as hydra-zen's ``zen`` takes them:
+    ``run(task_fn_wrapper=zen(resolve_pre_call=False))``."""
+    if func is None:
+        return functools.partial(
+            Zen, pre_call=pre_call, resolve_pre_call=resolve_pre_call
+        )
+    return Zen(func, pre_call=pre_call, resolve_pre_call=resolve_pre_call)
+
+
+def _as_dictconfig(cfg: Any) -> Any:
+    """``cfg`` as the ``DictConfig`` a `Zen` reads: a job's config as it
+    is; a dataclass (type or instance) as a structured config; a dict, or
+    the YAML text of one, created."""
+    from omegaconf import DictConfig, OmegaConf
+
+    if dataclasses.is_dataclass(cfg):
+        cfg = OmegaConf.structured(cfg)
+    elif not OmegaConf.is_config(cfg):
+        if not isinstance(cfg, (dict, str)):
+            raise validation_error(
+                "`cfg` must be a dataclass, dict/DictConfig, or dict-style "
+                f"yaml-string. Got {cfg}"
+            )
+        cfg = OmegaConf.create(cfg)
+    if not isinstance(cfg, DictConfig):
+        raise validation_error(
+            "`cfg` must be a dataclass, dict/DictConfig, or dict-style "
+            f"yaml-string. Got {cfg}"
+        )
+    return cfg
+
+
+def _instantiated(value: Any) -> Any:
+    """``value`` instantiated if it is a config, and converted from
+    OmegaConf's containers if it stays one (a node without ``_target_``);
+    any other value as it is."""
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+
+    if not (
+        dataclasses.is_dataclass(value)
+        or isinstance(value, (dict, list, DictConfig, ListConfig))
+    ):
+        return value
+    value = instantiate(value)
+    if isinstance(value, (DictConfig, ListConfig)):
+        return OmegaConf.to_object(value)
+    return value

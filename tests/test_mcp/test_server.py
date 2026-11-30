@@ -603,9 +603,7 @@ def test_job_sort_key_ignores_out_of_root_hydra_yaml(tmp_path):
 def test_job_sort_key_reads_hydra_yaml_without_omegaconf(tmp_path, monkeypatch):
     """The sort key takes the plain YAML read; the full OmegaConf load it
     replaced was most of describe_experiment's and get_metrics' time."""
-    import hydra_zen
-
-    from mushin import _hydra_yaml
+    from mushin import _hydra, _hydra_yaml
     from mushin.mcp.server import _job_sort_key
 
     if _hydra_yaml.CParser is None:
@@ -620,7 +618,7 @@ def test_job_sort_key_reads_hydra_yaml_without_omegaconf(tmp_path, monkeypatch):
     def _slow(*args, **kwargs):
         raise AssertionError("fell back to OmegaConf")
 
-    monkeypatch.setattr(hydra_zen, "load_from_yaml", _slow)
+    monkeypatch.setattr(_hydra, "load_yaml", _slow)
     monkeypatch.setattr(OmegaConf, "create", staticmethod(_slow))
     # A fallback that failed would give the directory-name key (1, 0, "zzz").
     assert _job_sort_key(hydra_dir, None) == (0, 4, "")

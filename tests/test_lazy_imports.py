@@ -1,7 +1,9 @@
 """The top-level import stays light; peripheral subsystems load on first use."""
 
+import ast
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -46,6 +48,70 @@ def test_import_mushin_does_not_load_eval_dependencies():
         "print('torchmetrics' in sys.modules, 'scipy' in sys.modules)"
     )
     assert out == "False False"
+
+
+def test_import_mushin_does_not_load_hydra_zen():
+    # mushin has its own `zen`, markers and launch, and hydra-zen leaves its
+    # dependencies in the next release: a sweep must not need it, and
+    # `import hydra_zen` patches Hydra and OmegaConf for the whole process.
+    out = _fresh_import_probe("import sys, mushin; print('hydra_zen' in sys.modules)")
+    assert out == "False"
+
+
+def _imports_hydra_zen(node) -> bool:
+    if isinstance(node, ast.Import):
+        return any(a.name.split(".")[0] == "hydra_zen" for a in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return node.level == 0 and (node.module or "").split(".")[0] == "hydra_zen"
+    return False
+
+
+def _run_at_import(body):
+    """The statements of ``body`` that run when their module is imported:
+    those in a class body or an ``if``/``try``/``with`` too, but not a
+    function's, and not an ``if TYPE_CHECKING:`` block's."""
+    for node in body:
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
+            yield from _run_at_import(node.orelse)
+            continue
+        for field in ("body", "orelse", "finalbody", "handlers"):
+            yield from _run_at_import(getattr(node, field, []))
+
+
+def test_no_module_imports_hydra_zen_when_imported():
+    """Every module under src/, not only those `import mushin` loads (the
+    Lightning and eval layers load later): one may import hydra_zen inside
+    a function, on a path only hydra-zen's own objects take."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    found = [
+        f"{path.relative_to(src)}:{node.lineno}"
+        for path in sorted(src.rglob("*.py"))
+        for node in _run_at_import(ast.parse(path.read_text(encoding="utf-8")).body)
+        if _imports_hydra_zen(node)
+    ]
+    assert found == []
+
+
+def test_the_hydra_zen_import_scan_finds_one():
+    tree = ast.parse(
+        "import hydra_zen\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from hydra_zen import builds\n"
+        "try:\n"
+        "    from hydra_zen.errors import HydraZenValidationError\n"
+        "except ImportError:\n"
+        "    pass\n"
+        "class A:\n"
+        "    import hydra_zen as hz\n"
+        "def f():\n"
+        "    from hydra_zen import zen\n"
+    )
+    lines = [n.lineno for n in _run_at_import(tree.body) if _imports_hydra_zen(n)]
+    assert lines == [1, 6, 10]
 
 
 def test_lightning_names_resolve_lazily():

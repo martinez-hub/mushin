@@ -27,7 +27,6 @@ import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from hydra.core.override_parser.types import Quote, QuotedString
 from hydra.core.utils import JobReturn, JobStatus
-from hydra_zen import hydra_list, make_config, multirun, zen
 
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
@@ -42,12 +41,23 @@ from ._hydra import (
 from ._hydra import load_yaml as load_from_yaml
 from ._validate import value_check
 
+# mushin's own, in place of hydra-zen's (`_zen`); `multirun` and `hydra_list`
+# are public, as `mushin.multirun` and `mushin.hydra_list` too.
+from ._zen import (
+    ConfigValidationError,
+    as_mushin_marker,
+    hydra_list,
+    multirun,
+    zen,
+)
+
 LoadedValue: TypeAlias = str | int | float | bool | list[Any] | dict[str, Any]
 
 __all__ = [
     "BaseWorkflow",
     "RobustnessCurve",
     "MultiRunMetricsWorkflow",
+    "ConfigValidationError",
 ]
 
 
@@ -60,6 +70,13 @@ T1 = TypeVar("T1")
 # a caller's hydra-zen `_NotSet` means the same) come from `_hydra`. Either
 # way the workflow keeps its per-job chdir behavior by setting
 # `hydra.job.chdir=True` in run().
+
+
+@dataclasses.dataclass
+class _EmptyConfig:
+    """``eval_task_cfg``'s default: a config with no fields, which each run's
+    overrides add to (``+name=...``), as hydra-zen's ``make_config()``, the
+    default while mushin imported hydra-zen, did."""
 
 
 def _mtime(path: Path) -> float:
@@ -2771,10 +2788,10 @@ class _TaskRunner:
                 attempt=rc.attempt,
                 budget_id=self.budget_id,
             )
-            # The record's config as written, taken before pre_task: hydra-zen's
-            # `zen` (the default wrapper of both hooks) resolves the job's config
-            # in place, and a config read after that holds every resolved
-            # `${oc.env:...}` value (#383).
+            # The record's config as written, taken before pre_task: `zen`
+            # (the default wrapper of both hooks, mushin's or hydra-zen's)
+            # resolves the job's config in place, and a config read after
+            # that holds every resolved `${oc.env:...}` value (#383).
             authored = authored_config(cfg)
             self.pre_task(cfg)
             if rc.is_resume:
@@ -2899,7 +2916,8 @@ def _task_signature(fn):
     ``NameError``; a submodule imported so, ``AttributeError``; a string
     stand-in in ``X | None``, ``TypeError``; #330), its signature with every
     annotation kept as its text, which never evaluates them. Text, not
-    ``ForwardRef``: hydra-zen's ``zen`` keeps the parameters, and a
+    ``ForwardRef``: a wrapper such as hydra-zen's ``zen`` keeps the
+    parameters (mushin's keeps their defaults alone), and a
     ``ForwardRef`` pickles its module's globals, which a parallel run cannot
     send when they hold a module. When the text cannot be read either, the
     evaluation's own error is raised (with the text read's as its context);
@@ -2923,7 +2941,7 @@ def _task_signature(fn):
 
 
 class _SignedTask:
-    """A callable for hydra-zen's ``zen`` that reads its task's signature
+    """A callable for a wrapper (``zen``) that reads its task's signature
     without evaluating its annotations (``_task_signature``): a task whose
     annotations name what is not defined when the run starts (3.14+, #330).
     It carries the task's names and docstring for a custom wrapper and for
@@ -2955,7 +2973,7 @@ class _SignedTask:
 
 class _ResumeInjector(_SignedTask):
     """Picklable replacement for the old `_bind_resume_kwarg` closure. Hides a
-    task's `mushin_resume` parameter from hydra-zen's `zen` (via a stripped
+    task's `mushin_resume` parameter from its wrapper, `zen` (via a stripped
     __signature__, so zen never tries to resolve it from config) and injects the
     current cell's ResumeContext from a contextvar at call time. Unlike a closure,
     an instance holding a module-level task + a Signature is stdlib-picklable."""
@@ -3029,7 +3047,7 @@ def _check_sent_by_value(fns) -> None:
 
 def _signed(fn, read=None):
     """``fn``, or a `_SignedTask` of it when its annotations cannot be
-    evaluated yet (3.14+, #330), for hydra-zen's ``zen``. ``read`` is
+    evaluated yet (3.14+, #330), for the task's wrapper (``zen``). ``read`` is
     ``_task_signature(fn)`` when the caller has it."""
     if read is None:
         try:
@@ -3138,7 +3156,7 @@ class BaseWorkflow:
         """
         # we can do validation checks here
         self.eval_task_cfg = (
-            eval_task_cfg if eval_task_cfg is not None else make_config()
+            eval_task_cfg if eval_task_cfg is not None else _EmptyConfig
         )
 
         # initialize attributes
@@ -3370,9 +3388,9 @@ class BaseWorkflow:
         a config group's option name from the job's choices (main reads the
         name, not the composed node); any other value from the job's config,
         when the task's wrapper resolved that config in place before the
-        task ran (hydra-zen's ``zen``) and it holds no interpolation there
-        any more. A raw task gets the config itself and may change it, so
-        its jobs' configs say nothing (#392)."""
+        task ran (``zen``, mushin's or hydra-zen's) and it holds no
+        interpolation there any more. A raw task gets the config itself and
+        may change it, so its jobs' configs say nothing (#392)."""
         from omegaconf import OmegaConf
 
         jobs = getattr(self, "jobs", None)
@@ -3622,7 +3640,16 @@ class BaseWorkflow:
         raise NotImplementedError()
 
     def validate(self, include_pre_task: bool = True):
-        """Validates that the configuration will execute with the user-defined evaluation task"""
+        """Validates that the configuration will execute with the user-defined evaluation task
+
+        Raises
+        ------
+        ConfigValidationError
+            The config lacks a field that ``task`` (or ``pre_task``)
+            requires, or a signature cannot be read. While hydra-zen is
+            imported, it is also hydra-zen's ``HydraZenValidationError``,
+            which this raised before mushin had a ``zen`` of its own.
+        """
         if include_pre_task:
             zen(_signed(self.pre_task)).validate(self.eval_task_cfg)
 
@@ -3670,9 +3697,14 @@ class BaseWorkflow:
 
         Parameters
         ----------
-        task_fn_wrapper: Callable[[Callable[..., T1]], Callable[[Any], T1]] | None, optional (default=hydra_zen.zen)
+        task_fn_wrapper: Callable[[Callable[..., T1]], Callable[[Any], T1]] | None, optional (default=zen)
             A wrapper applied to `self.task` prior to launching the task.
-            The default wrapper is `hydra_zen.zen`. Specify `None` for no
+            The default is mushin's own `zen`
+            (``mushin.workflows.zen``), which behaves as hydra-zen's
+            ``zen`` did as this default: it resolves the job's config in
+            place, then calls the task with the config fields its
+            signature names, each config among them instantiated.
+            hydra-zen's ``zen`` may still be passed. Specify `None` for no
             wrapper to be applied.
 
         working_dir: str (default: None, the Hydra default will be used)
@@ -3740,7 +3772,9 @@ class BaseWorkflow:
 
             Passing `param=multirun([1, 2, 3])` will perform a multirun over those
             three param values, whereas passing `param=hydra_list([1, 2, 3])` will
-            pass the entire list as a single input.
+            pass the entire list as a single input. Both are mushin's own
+            (`mushin.multirun`, `mushin.hydra_list`); hydra-zen's are
+            taken as mushin's, with a ``DeprecationWarning``.
 
             These values will be appended to the `overrides` for the Hydra job.
 
@@ -3791,6 +3825,12 @@ class BaseWorkflow:
             ``working_dir``, and Hydra's basic sweeper. See
             `MultiRunMetricsWorkflow.run`.
         """
+        # hydra-zen's `multirun` and `hydra_list`, which mushin's were until
+        # mushin had its own, are taken as mushin's, with a warning; every
+        # check below reads mushin's.
+        workflow_overrides = {
+            k: as_mushin_marker(k, v) for k, v in workflow_overrides.items()
+        }
         if on_error not in {"raise", "nan"}:
             raise ValueError(
                 f"`on_error` must be one of {{'raise', 'nan'}}, got {on_error!r}"
@@ -4484,7 +4524,7 @@ class BaseWorkflow:
         _code_roots = (self.task, *getattr(self, "_mushin_code_roots", ()))
         _wrapped_task = task_fn_wrapper(_task_fn)
         # Whether each job's config holds the values its task ran with: a
-        # wrapper that resolves it in place first (hydra-zen's `zen`) leaves
+        # wrapper that resolves it in place first (`zen`'s default) leaves
         # them there; a raw task may change it (`_resolved_by_jobs`, #392).
         self._task_resolves = zen_resolves(_wrapped_task)
         # The run's notes and tags, resolved now for collect to record, as
@@ -6412,9 +6452,14 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             this parameter can be a list of floats that will be converted into a
             multirun sequence override for Hydra.
 
-        task_fn_wrapper: Callable[[Callable[..., T1]], Callable[[Any], T1]] | None, optional (default=hydra_zen.zen)
+        task_fn_wrapper: Callable[[Callable[..., T1]], Callable[[Any], T1]] | None, optional (default=zen)
             A wrapper applied to `self.task` prior to launching the task.
-            The default wrapper is `hydra_zen.zen`. Specify `None` for no
+            The default is mushin's own `zen`
+            (``mushin.workflows.zen``), which behaves as hydra-zen's
+            ``zen`` did as this default: it resolves the job's config in
+            place, then calls the task with the config fields its
+            signature names, each config among them instantiated.
+            hydra-zen's ``zen`` may still be passed. Specify `None` for no
             wrapper to be applied.
 
         working_dir: str (default: None, the Hydra default will be used)
