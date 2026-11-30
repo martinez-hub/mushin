@@ -1,0 +1,1 @@
+Sweeping `None` (`x=multirun([None, 1])`) is refused before launch, in a dry run too, with an error that names the raw comma sweep that runs it (`overrides=["+x=null,1"]`). Before, it failed with Hydra's parse error from `choice()`, which takes no null element.
