@@ -40,7 +40,6 @@ mushin's runner.
 
 import contextlib
 import copy
-import inspect
 import logging
 import os
 import re
@@ -292,7 +291,7 @@ if _plugin_launcher is not None:
             plugin release that changes it fails until this is compared).
             1.2.0's differs only in leaving ``python`` out of
             ``specific_init_keys``; its config has no ``python`` field, so
-            on 1.2.0 the key changes nothing."""
+            on 1.2.0 the key changes nothing unless a config adds one."""
             import submitit
 
             assert self.config is not None
@@ -630,19 +629,23 @@ if _plugin_launcher is not None:
                 )
             return ret
 
-    def _hydra_at_least_14() -> bool:
+    def _run_job_resolves_env_set() -> bool:
+        """Whether Hydra's `run_job` resolves `hydra.job.env_set` in place
+        before it copies the Hydra config, as 1.4's does (a job's
+        `.hydra/hydra.yaml` holds the values; 1.3 copies them as written).
+        No API marks it, so it goes by version: the resolve arrived in
+        1.4.0.dev6, so 1.4.0.dev1 to dev5 copy as 1.3 does.
+        `tests/test_submitit_launcher.py` checks this against each `run_job`
+        it knows, so a release that changes it fails there."""
         import hydra
 
-        major, minor = (int(n) for n in re.findall(r"\d+", hydra.__version__)[:2])
+        version = hydra.__version__
+        if re.fullmatch(r"1\.4\.0\.dev[1-5]", version):
+            return False
+        major, minor = (int(n) for n in re.findall(r"\d+", version)[:2])
         return (major, minor) >= (1, 4)
 
-    # Whether Hydra's `run_job` resolves `hydra.job.env_set` in place before
-    # it copies the Hydra config, as 1.4's does (a job's `.hydra/hydra.yaml`
-    # holds the values; 1.3 copies them as written). No API marks it, so it
-    # goes by version; `tests/test_submitit_launcher.py` checks this flag
-    # against each `run_job` it knows, so a release that changes it fails
-    # there.
-    _RUN_JOB_RESOLVES_ENV_SET = _hydra_at_least_14()
+    _RUN_JOB_RESOLVES_ENV_SET = _run_job_resolves_env_set()
 
     def _resolve_env_set(env_set) -> None:
         """Resolve ``hydra.job.env_set`` in place, as Hydra 1.4's `run_job`
@@ -1229,27 +1232,15 @@ if _plugin_launcher is not None:
         _target_: str = "hydra_plugins.mushin_submitit.launcher.MushinLocalLauncher"
         cells_per_job: int = 1
 
-    # Replacing what is there: Hydra 1.4 warns of a name stored twice (and
-    # says 1.5 will raise), which happens when this module first runs in a
-    # process whose ConfigStore already holds these entries, as in a worker
-    # that restores the driver's Hydra state and then scans the plugins.
-    # Hydra 1.3 has no `replace=`, and replaces silently.
-    _replace = (
-        {"replace": True}
-        if "replace" in inspect.signature(ConfigStore.store).parameters
-        else {}
-    )
     ConfigStore.instance().store(
         group="hydra/launcher",
         name="mushin_submitit_slurm",
         node=MushinSlurmQueueConf(),
         provider="mushin",
-        **_replace,
     )
     ConfigStore.instance().store(
         group="hydra/launcher",
         name="mushin_submitit_local",
         node=MushinLocalQueueConf(),
         provider="mushin",
-        **_replace,
     )

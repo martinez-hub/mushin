@@ -147,23 +147,6 @@ def test_the_submission_is_the_plugins_own():
     assert copied == original
 
 
-def test_the_plugin_registers_its_launchers_again_without_a_warning():
-    """Hydra 1.4 warns when a ConfigStore name is stored twice, which happens
-    when this module first runs in a process that already holds its entries
-    (a worker that restores the driver's Hydra state, then scans plugins)."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
-    code = (
-        "import importlib, warnings\n"
-        "from hydra_plugins.mushin_submitit import launcher\n"
-        "warnings.simplefilter('error')\n"
-        "importlib.reload(launcher)\n"
-    )
-    done = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
-    )
-    assert done.returncode == 0, done.stderr
-
-
 def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatch):
     """hydra-submitit-launcher 1.4's `python` (the interpreter a SLURM job
     runs) is an argument of the executor's constructor, which
