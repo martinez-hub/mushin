@@ -32,7 +32,6 @@ from hydra_zen import hydra_list, make_config, multirun, zen
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
-from ._hydra import NotSet as _NotSet
 from ._hydra import (
     hydra_at_least_14,
     initialized,
@@ -56,11 +55,11 @@ T = TypeVar("T", list[Any], tuple[Any])
 T1 = TypeVar("T1")
 
 
-# `_NotSet` ("do not pass version_base to Hydra", in run()'s annotations; a
-# caller's hydra-zen `_NotSet` means the same) and `_VERSION_BASE_DEFAULT`
-# ("1.3" on Hydra 1.3, not passed on 1.4, which deprecates the parameter) come
-# from `_hydra`. Either way the workflow keeps its per-job chdir behavior by
-# setting `hydra.job.chdir=True` in run().
+# `_VERSION_BASE_DEFAULT` ("1.3" on Hydra 1.3, not passed on 1.4, which
+# deprecates the parameter) and `_hydra.NotSet` ("do not pass version_base";
+# a caller's hydra-zen `_NotSet` means the same) come from `_hydra`. Either
+# way the workflow keeps its per-job chdir behavior by setting
+# `hydra.job.chdir=True` in run().
 
 
 def _mtime(path: Path) -> float:
@@ -3639,7 +3638,7 @@ class BaseWorkflow:
         | None = zen,
         pre_task_fn_wrapper: Callable[[Callable[..., None]], Callable[[Any], None]]
         | None = zen,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         to_dictconfig: bool = False,
         config_name: str = "mushin_workflow",
         job_name: str = "mushin_workflow",
@@ -3822,6 +3821,20 @@ class BaseWorkflow:
 
         if resume and working_dir is None:
             raise ValueError("`resume=True` requires `working_dir` to be provided.")
+        # run() reads the sweep dir before the launch: to resume from its
+        # cells, and to refuse a second driver on a sweep whose submitit jobs
+        # still run (#345). A `${hydra:...}` resolves only inside the launch,
+        # so both would read the text instead, and a resume re-ran every
+        # cell. Hydra 1.3 failed such a dir in the launch ("HydraConfig was
+        # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
+        # the same on both.
+        if working_dir is not None and "${" in _resolved_working_dir(working_dir):
+            raise ValueError(
+                f"`working_dir` {str(working_dir)!r} resolves only inside the "
+                "launch, but run() reads the sweep dir before it (to resume, "
+                "and to refuse a second driver on a running sweep). Pass the "
+                "dir itself: `${hydra:runtime.cwd}` is `os.getcwd()`."
+            )
 
         if max_total_seconds is not None and max_total_seconds <= 0:
             raise ValueError(
@@ -4380,8 +4393,11 @@ class BaseWorkflow:
         _prior_manifest = None
         if resume:
             _prior_manifest = _PriorCells.from_manifest(
+                # The dir Hydra writes to, not the text of an interpolation
+                # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410).
                 Manifest.from_cell_status(
-                    Path(working_dir).resolve(), list(_swept_names)
+                    Path(_resolved_working_dir(working_dir)).resolve(),
+                    list(_swept_names),
                 )
             )
             # A resume whose grid shape differs from the prior sweep (an axis
@@ -4898,7 +4914,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         launcher: str | None = None,
         launcher_config: Mapping[str, Any] | None = None,
         overrides: list[str] | None = None,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         target_job_dirs: Sequence[str | Path] | None = None,
         to_dictconfig: bool = False,
         config_name: str = "mushin_workflow",
@@ -6330,7 +6346,7 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
         pre_task_fn_wrapper: Callable[[Callable[..., None]], Callable[[Any], None]]
         | None = zen,
         target_job_dirs: Sequence[str | Path] | None = None,
-        version_base: str | type[_NotSet] | None = _VERSION_BASE_DEFAULT,
+        version_base: str | type[Any] | None = _VERSION_BASE_DEFAULT,
         working_dir: str | None = None,
         sweeper: str | None = None,
         launcher: str | None = None,

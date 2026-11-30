@@ -431,11 +431,13 @@ things differ:
   which warns, and raises for one it no longer supports, such as `"1.1"`.
 - **A config-group option chosen through a resolver** is refused before
   launch (see [Sweep-axis support and limits](#sweep-axis-support-and-limits)).
-- **Hydra's multirun does more.** It resolves a `${hydra:...}` in
-  `working_dir`, such as `"${hydra:runtime.cwd}/sweeps"`, which on 1.3
-  fails with `HydraConfig was not set`. And it calls a Hydra callback's
-  `on_multirun_end` even when a cell raises, where 1.3 calls it only when
-  the sweep returns.
+- **Hydra callbacks end cleanly.** `run()` launches through Hydra's own
+  multirun, which on 1.4 calls a callback's `on_multirun_end` even when a
+  cell raises, where 1.3 calls it only when the sweep returns. A
+  `working_dir` that names `${hydra:...}` is refused on every Hydra: it
+  resolves only inside the launch, and `run()` reads the sweep dir before it
+  (to resume, and to refuse a second driver on a running sweep). Pass the
+  dir itself; `${hydra:runtime.cwd}` is `os.getcwd()`.
 - **Reading a sweep back.** OmegaConf 2.4.1, which Hydra 1.4 requires, by
   default refuses a YAML file of more than 10,000 nodes, which a config
   holding one long fixed list passes. mushin reads its own sweep files with a

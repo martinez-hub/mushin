@@ -624,15 +624,37 @@ def test_a_dataclass_config_the_sweep_empties_is_warned_of(launch_in):
         launch_in(Config, empty, "x=1")
 
 
-@pytest.mark.skipif(
-    not hydra_at_least_14(),
-    reason="Hydra 1.3's own multirun does not install the sweep's config either",
-)
-def test_a_hydra_interpolation_in_working_dir_resolves(tmp_path, monkeypatch):
-    """Hydra 1.4's multirun installs the sweep's config while its sweeper and
-    launcher run, so the sweep dir may name ``${hydra:...}``. hydra-zen's
-    ``launch``, which repeats multirun's steps itself, did not, and the
-    launcher raised "HydraConfig was not set"."""
+def test_run_sweeps_through_hydras_own_multirun(tmp_path):
+    """run() launches through Hydra's own multirun on every Hydra, so the
+    checks that gate a merge (on the locked 1.3, where hydra-zen's launch
+    behaves the same) fail on a change back to a copy of it, which would
+    lose what 1.4's multirun adds (the tests below, on the pre-release job)."""
+    from hydra._internal.hydra import Hydra
+
+    calls = []
+    real = Hydra.multirun
+
+    def spy(self, *args, **kwargs):
+        calls.append(kwargs.get("config_name"))
+        return real(self, *args, **kwargs)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            return dict(val=float(seed))
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Hydra, "multirun", spy)
+        W().run(seed=multirun([0, 1]), working_dir=str(tmp_path / "s"))
+    assert calls == ["mushin_workflow"]
+
+
+def test_a_working_dir_only_the_launch_resolves_is_refused(tmp_path, monkeypatch):
+    """run() reads the sweep dir before the launch (to resume, and to refuse a
+    second driver on a running sweep), so a `${hydra:...}`, which only the
+    launch resolves, is refused before anything is written, on every Hydra.
+    Hydra 1.3 failed it in the launch; 1.4's multirun would resolve it, and a
+    resume then re-ran every cell."""
     monkeypatch.chdir(tmp_path)
 
     class W(MultiRunMetricsWorkflow):
@@ -640,13 +662,39 @@ def test_a_hydra_interpolation_in_working_dir_resolves(tmp_path, monkeypatch):
         def task(seed):
             return dict(val=float(seed))
 
-    wf = W()
-    wf.run(
-        seed=multirun([0, 1]),
-        working_dir="${hydra:runtime.cwd}/s_${hydra:job.name}",
+    with pytest.raises(ValueError, match="resolves only inside the launch"):
+        W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.cwd}/s")
+    assert list(tmp_path.iterdir()) == []
+
+
+#: The cells `CountsCalls` ran, by seed.
+_CALLS: list[int] = []
+
+
+class CountsCalls(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed):
+        _CALLS.append(seed)
+        return dict(val=float(seed))
+
+
+def test_a_resume_reads_an_interpolated_working_dir(tmp_path, monkeypatch):
+    """A resume reads the cells of the dir the interpolation names, not of
+    its text, which named no dir, so every cell ran again (#410)."""
+    monkeypatch.setenv("MUSHIN_TEST_SWEEP_ROOT", str(tmp_path))
+    sweep = dict(
+        seed=multirun([0, 1, 2]),
+        working_dir="${oc.env:MUSHIN_TEST_SWEEP_ROOT}/d",
+        resume=True,
     )
-    assert Path(wf.working_dir).resolve() == (tmp_path / "s_mushin_workflow").resolve()
-    assert wf.to_xarray().sizes == {"seed": 2}
+    _CALLS.clear()
+    CountsCalls().run(**sweep)
+    assert sorted(_CALLS) == [0, 1, 2]
+    _CALLS.clear()
+    wf = CountsCalls()
+    wf.run(**sweep)
+    assert _CALLS == []
+    assert wf.to_xarray().sizes == {"seed": 3}
 
 
 #: The `on_multirun_end` calls `MultirunEnd` saw, by job name.

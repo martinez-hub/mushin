@@ -65,9 +65,10 @@ class NotSet:
     """The ``version_base`` that means "leave it out": Hydra is then called
     without one, and picks its own default (Hydra 1.3 warns, and picks
     1.1's). Like hydra-zen's ``_NotSet``, which it stands in for now that
-    mushin launches on its own (`launch`), the class itself is the marker,
-    so ``run()``'s annotation (``type[_NotSet]``) is unchanged; a caller who
-    still passes hydra-zen's gets the same (`resolve_version_base`)."""
+    mushin launches on its own (`launch`), the class itself is the marker; a
+    caller who still passes hydra-zen's gets the same
+    (`resolve_version_base`), and ``run()``'s annotation (``type[Any]``)
+    takes either."""
 
 
 def _is_hydra_zens_not_set(value: Any) -> bool:
@@ -248,8 +249,9 @@ def launch(
     In place of hydra-zen's ``launch``, which repeats those steps itself,
     through Hydra internals of its own, and so lacks what Hydra has added to
     them since. On Hydra 1.4, ``Hydra.multirun`` installs the sweep's own
-    config while the sweeper and launcher run, so a ``${hydra:...}`` in
-    ``hydra.sweep.dir`` (``run(working_dir=...)``) resolves, and it calls the
+    config while the sweeper and launcher run, so a ``${hydra:...}`` in a
+    raw ``hydra.sweep.dir`` override resolves (``run()`` refuses one in
+    ``working_dir``, which it reads before the launch), and it calls the
     callbacks' ``on_multirun_end`` even when a job raises. ``Hydra.multirun``
     is internal, but takes the same arguments in every Hydra mushin supports
     (1.3.7 to 1.4)."""
