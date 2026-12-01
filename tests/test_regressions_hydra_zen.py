@@ -196,6 +196,12 @@ def _outcome(call) -> tuple:
     cfg={"a": 1, "b": "${nope}"},
     resolve=False,
 ).via("#445 review: and one whose interpolation cannot resolve")
+@example(
+    signature=inspect.Signature(), cfg={"a": "???", "b": "${a}"}, resolve=True
+).via(
+    "found on OmegaConf 2.4.1rc3, whose resolve raises for an interpolation to a "
+    "missing value, where 2.3's leaves it missing"
+)
 def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
     """For any signature and any config, mushin's `zen` returns what
     hydra-zen's returns, or raises the same error with the same message,
@@ -204,7 +210,11 @@ def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
     Regression: unreleased (856d5c9, #445): `validate()` checked a
     parameter's default before reading its field, so a `???` or an
     interpolation that cannot resolve, in a field a defaulted parameter
-    reads, passed validation and failed in every job.
+    reads, passed validation and failed in every job. Regression:
+    unreleased (found on the Hydra pre-release run): on OmegaConf 2.4.1,
+    whose ``resolve`` raises for a value that interpolates to a missing
+    one, mushin's resolve left it missing as 2.3's does, so a task that
+    does not read it ran where hydra-zen's ``zen`` raised.
     """
     task = _Task(signature)
 

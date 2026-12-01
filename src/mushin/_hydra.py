@@ -121,8 +121,10 @@ def resolve_in_place(cfg: Any) -> None:
     string a resolver returns holding ``${`` is text as well. Each node is
     resolved once, in order, where it sits, as OmegaConf does: a node
     interpolation (``${model}``) after the node it names, then copied in,
-    and a value that interpolates to a missing one is left missing
-    (``???``). Hydra 1.3's ``instantiate`` itself still unescapes, as it
+    and a value that interpolates to a missing one (``b: ${a}`` where ``a:
+    ???``) is left missing on an OmegaConf whose ``resolve`` leaves it so
+    (2.2 and 2.3), and raises its error where ``resolve`` raises it (2.4.1;
+    `_resolve_refuses_a_missing_interpolation`). Hydra 1.3's ``instantiate`` itself still unescapes, as it
     resolves with ``OmegaConf.resolve``, and Hydra 1.4's does under
     ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both)."""
     from omegaconf import OmegaConf
@@ -137,6 +139,8 @@ def resolve_in_place(cfg: Any) -> None:
             try:
                 value = cfg[key]
             except InterpolationToMissingValueError:
+                if _resolve_refuses_a_missing_interpolation():
+                    raise
                 _set_resolved(cfg, key, "???")
                 continue
             if OmegaConf.is_config(value):
@@ -150,6 +154,23 @@ def resolve_in_place(cfg: Any) -> None:
             child = cfg[key]
             if OmegaConf.is_config(child):
                 resolve_in_place(child)
+
+
+@functools.cache
+def _resolve_refuses_a_missing_interpolation() -> bool:
+    """Whether this OmegaConf's ``OmegaConf.resolve`` raises for a value
+    that interpolates to a missing one (``b: ${a}`` where ``a: ???``), as
+    2.4.1 does, where 2.2 and 2.3 leave the value missing. Asked of
+    OmegaConf itself, not of its version: `resolve_in_place` does what the
+    installed ``resolve`` does, which hydra-zen's ``zen`` calls."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationToMissingValueError
+
+    try:
+        OmegaConf.resolve(OmegaConf.create({"a": "???", "b": "${a}"}))
+    except InterpolationToMissingValueError:
+        return True
+    return False
 
 
 def _set_resolved(node: Any, key: Any, value: Any) -> None:
