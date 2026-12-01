@@ -745,10 +745,10 @@ def _is_count(value: Any, *, positive: bool) -> bool:
 
 
 def _with_advice(error: Exception, advice: list[str]) -> Exception:
-    """``error``'s refusal of a run() keyword with ``advice`` after it, as a
-    TypeError or ValueError (an AttributeError a value of the wrong type
-    raised as a TypeError)."""
-    kind = type(error) if type(error) in (TypeError, ValueError) else TypeError
+    """``error``'s refusal of a run() keyword with ``advice`` after it: a
+    ValueError for one (of any ValueError subclass), else a TypeError (an
+    AttributeError a value of the wrong type raised included)."""
+    kind = ValueError if isinstance(error, ValueError) else TypeError
     return kind(" ".join([str(error), *advice]))
 
 
@@ -958,7 +958,7 @@ def _override_texts(overrides, root: Any = None) -> list[str]:
     raw = OmegaConf.to_container(overrides, resolve=False)
     raw_root = None if root is None else OmegaConf.to_container(root, resolve=False)
     texts = []
-    for i, text in enumerate(raw):  # type: ignore[arg-type]
+    for i, text in enumerate(raw):
         if _reaches_hydra_resolver(str(text), raw_root):
             texts.append(text)
             continue
@@ -3975,7 +3975,7 @@ class BaseWorkflow:
             f"`overrides=[{json.dumps(override, ensure_ascii=False)}]`."
         )
 
-    def _own_keyword_advice(self, name: str, value: Any = None) -> str | None:
+    def _own_keyword_advice(self, name: str, value: Any = _NOT_GIVEN) -> str | None:
         """For a refusal that concerns run()'s keyword ``name``: where this
         sweep's task, pre_task or config takes a ``name`` too, the sentences
         that say so and how to pass ``value`` to it (`_NOT_GIVEN` when the
