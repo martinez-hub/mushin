@@ -201,20 +201,14 @@ def test_one_pr_leg_runs_the_suite_shuffled_with_the_commits_seed():
     Serial (no `-n`), so the seed names the order the tests ran in. Every
     other leg keeps the fixed order (the step runs only on that leg)."""
     job = _workflow("ci.yml")["jobs"]["test"]
-    shuffled = [
-        leg for leg in job["strategy"]["matrix"]["include"] if "random-order" in leg
-    ]
+    shuffled = [leg for leg in job["strategy"]["matrix"]["include"] if "order" in leg]
     assert shuffled == [
-        {
-            "os": "ubuntu-latest",
-            "python-version": _newest_python(),
-            "random-order": True,
-        }
+        {"os": "ubuntu-latest", "python-version": _newest_python(), "order": "shuffled"}
     ]
     steps = job["steps"]
     order = _step(steps, id="order")
     suite = _step(steps, name="Run tests")
-    assert order["if"] == "matrix.random-order"
+    assert order["if"] == "matrix.order == 'shuffled'"
     assert steps.index(order) < steps.index(suite)
     assert order["env"]["HEAD_SHA"] == (
         "${{ github.event.pull_request.head.sha || github.sha }}"
@@ -427,11 +421,19 @@ def test_short(s):
 """
 
 
-def test_the_nightly_report_holds_what_reproduces_each_failure(pytester):
+@pytest.mark.parametrize("ci", [True, False], ids=["ci", "not-ci"])
+def test_the_nightly_report_holds_what_reproduces_each_failure(
+    pytester, monkeypatch, ci
+):
     """Run on what Hypothesis and pytest print for real (under xdist, as
     the property legs run), the report has the commit, the run, the
     reproduce command, the failing tests, and each `@reproduce_failure`
-    line with its test."""
+    line once, with its test. Under CI, pytest's short summary repeats
+    each failure's message whole, the decorator included."""
+    for name in ("CI", "BUILD_NUMBER"):  # what pytest reads to tell CI
+        monkeypatch.delenv(name, raising=False)
+    if ci:
+        monkeypatch.setenv("CI", "true")
     pytester.makepyfile(test_props=_FAILING_PROPERTY)
     log = "\n".join(
         pytester.runpytest_subprocess("-p", "no:cacheprovider", "-n", "2").outlines
@@ -455,7 +457,9 @@ def test_the_nightly_report_holds_what_reproduces_each_failure(pytester):
     ):
         assert part in text, part
     blobs = nightly_report.reproduce_failures(log)
-    assert [b.split(":")[0] for b in blobs] == ["test_small", "test_short"], log
+    assert sorted(b.split(":")[0] for b in blobs) == ["test_short", "test_small"], log
+    if ci:  # the short summary repeated each decorator
+        assert all(log.count(b.split(": ", 1)[1]) == 2 for b in blobs), log
     for blob in blobs:
         assert blob.split(": ", 1)[1].startswith("@reproduce_failure(")
         assert blob in text

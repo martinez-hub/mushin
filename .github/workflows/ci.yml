@@ -114,7 +114,7 @@ jobs:
           - { os: macos-latest, python-version: "3.14" }
           # This leg runs the suite in a shuffled order (the "Choose the test
           # order" step); every other leg keeps the fixed one.
-          - { os: ubuntu-latest, python-version: "3.15", random-order: true }
+          - { os: ubuntu-latest, python-version: "3.15", order: shuffled }
           - { os: windows-latest, python-version: "3.15" }
           - { os: macos-latest, python-version: "3.15" }
 
@@ -149,7 +149,7 @@ jobs:
       # nightly workflow shuffles across modules too, with a fresh seed.
       - name: Choose the test order
         id: order
-        if: matrix.random-order
+        if: matrix.order == 'shuffled'
         shell: bash
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

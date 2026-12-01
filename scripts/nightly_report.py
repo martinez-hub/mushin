@@ -37,24 +37,28 @@ OUT = Path("nightly-report")
 REPRODUCE_FAILURE = re.compile(r"@reproduce_failure\('[^']*', b'[^']*'\)")
 #: The header of a failure's section in pytest's report: ``____ test ____``.
 SECTION = re.compile(r"^_{3,} (.+?) _{3,}$")
-#: pytest's short summary of a failing test (``-rfE``, its default).
-SUMMARY = re.compile(r"^(?:FAILED|ERROR) ")
+#: pytest's short summary of a failing test (``-rfE``, its default), with
+#: the test's name.
+SUMMARY = re.compile(r"^(?:FAILED|ERROR) \S*?::(\S+)")
 #: pytest's last line: ``==== 2 failed, 10 passed in 3.21s ====``.
 FINISHED = re.compile(r"^=+ .* in [\d.]+s\b.*=+$")
 
 
 def reproduce_failures(log: str) -> list[str]:
     """Each distinct ``@reproduce_failure(...)`` line in ``log``, after the
-    name of the test whose section it is in."""
-    found: dict[str, None] = {}
+    name of the test it is for: the test whose failure section it is in,
+    or whose short-summary line it follows. Under CI pytest does not cut
+    the short summary to one line, so a decorator shows twice, and the
+    first, in its section, names its test."""
+    found: dict[str, str] = {}
     test = "(no test named)"
     for line in log.splitlines():
-        section = SECTION.match(line.strip())
-        if section:
-            test = section.group(1)
+        named = SECTION.match(line.strip()) or SUMMARY.match(line)
+        if named:
+            test = named.group(1)
         for decorator in REPRODUCE_FAILURE.findall(line):
-            found[f"{test}: {decorator}"] = None
-    return list(found)
+            found.setdefault(decorator, test)
+    return [f"{test}: {decorator}" for decorator, test in found.items()]
 
 
 def report(
