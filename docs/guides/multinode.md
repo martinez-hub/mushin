@@ -145,11 +145,11 @@ Two multi-rank cautions:
 
 ## Runbook (manual check)
 
-No automated test runs multi-node DDP: CI has no cluster. On every Linux CI
-run, `HydraDDP` trains a two-cell sweep on two CPU ranks of one node (each cell
-completes, `MetricsCallback` writes once, from rank 0, and the sweep reloads),
-which covers the single-node launch. To check a real multi-node run on your
-cluster, by hand:
+No automated test runs multi-node DDP: CI has no cluster. On every CI run
+(Linux, macOS and Windows), `HydraDDP` trains a two-cell sweep on two CPU ranks
+of one node (each cell completes, `MetricsCallback` writes once, from rank 0,
+and the sweep reloads), which covers the single-node launch. To check a real
+multi-node run on your cluster, by hand:
 
 1. `pip install "mushin-py[slurm]"` on the cluster.
 2. Build the launcher config with `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition=<P>, account=<A>)`.
