@@ -33,6 +33,9 @@ of them away. Four options make that cheap:
   anything; catch a `range(100)` you meant to be `range(10)` before it costs you.
 - **`confirm_above=N`** (or the `MUSHIN_MAX_CELLS` environment variable) refuses a
   grid larger than `N` cells, so an accidental combinatorial blow-up fails fast.
+  A `MUSHIN_MAX_CELLS` that is not a whole number of cells (`1e4`, `10,000`,
+  `5k`) raises a `ValueError` rather than turning the gate off; an empty one
+  means unset.
 - **`max_total_seconds=T`** time-boxes a run: once the budget is spent the
   remaining cells are skipped (NaN) rather than the sweep running to the end, and
   a later `resume=True` finishes them when you have more time. That run has no

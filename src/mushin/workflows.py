@@ -752,6 +752,29 @@ def _with_advice(error: Exception, advice: list[str]) -> Exception:
     return kind(" ".join([str(error), *advice]))
 
 
+def _max_cells_from_env() -> int | None:
+    """The cell-count ceiling ``MUSHIN_MAX_CELLS`` sets, or None where it is
+    unset or empty. A value that is not a whole number of cells (``1e4``,
+    ``10,000``, ``5k``, a negative one) raises a ValueError: it is the gate a
+    shared cluster or CI profile sets against an accidental blow-up, and
+    reading a malformed one as no gate would leave a sweep the profile meant
+    to stop free to launch."""
+    env = os.environ.get("MUSHIN_MAX_CELLS", "").strip()
+    if not env:
+        return None
+    try:
+        limit = int(env)
+    except ValueError:
+        limit = -1
+    if limit < 0:
+        raise ValueError(
+            f"MUSHIN_MAX_CELLS={os.environ['MUSHIN_MAX_CELLS']!r} is not a "
+            "number of cells: set it to a whole number (such as 10000), or "
+            "unset it for no ceiling."
+        )
+    return limit
+
+
 def _detach_refusal(launcher, sweeper, overrides, working_dir) -> str | None:
     """Why ``run(wait=False)`` cannot leave its jobs for `mushin.collect`,
     or None when it can: only mushin's submitit launchers leave their jobs
@@ -4093,7 +4116,10 @@ class BaseWorkflow:
 
         confirm_above : int | None (default: None)
             Refuse to launch a sweep with more than this many cells (raising a
-            ``ValueError``). ``MUSHIN_MAX_CELLS`` supplies a default ceiling.
+            ``ValueError``). ``MUSHIN_MAX_CELLS`` supplies a default ceiling;
+            one that is not a whole number of cells (``1e4``, ``10,000``)
+            raises a ``ValueError`` instead of turning the gate off, and an
+            empty one means unset.
 
         max_total_seconds : float | None (default: None)
             Graceful wall-clock budget: once exhausted, remaining cells are
@@ -4774,13 +4800,8 @@ class BaseWorkflow:
         limit = confirm_above
         limit_src = "confirm_above"
         if limit is None:
-            env = os.environ.get("MUSHIN_MAX_CELLS")
-            if env:
-                try:
-                    limit = int(env)
-                    limit_src = "MUSHIN_MAX_CELLS"
-                except ValueError:
-                    limit = None  # malformed env -> no gate
+            limit = _max_cells_from_env()
+            limit_src = "MUSHIN_MAX_CELLS"
         if limit is not None and num_cells > limit:
             sample_note = (
                 ""
@@ -5508,7 +5529,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             Refuse to launch a sweep with more than this many grid cells,
             raising a ``ValueError`` instead: a guard against an accidentally
             huge grid. The ``MUSHIN_MAX_CELLS`` environment variable supplies a
-            default ceiling when this is not set (an explicit value wins). Use
+            default ceiling when this is not set (an explicit value wins); one
+            that is not a whole number of cells raises a ``ValueError``, and
+            an empty one means unset. Use
             ``dry_run=True`` to preview an over-limit sweep. ``sample=`` does
             not lower this gate: every grid cell is still composed, and
             launched, but on mushin's submitit launchers, which usually submit
