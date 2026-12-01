@@ -359,13 +359,16 @@ def _unreadable(path: Path) -> bool:
 )
 # The reported input: one half-written config (78e8386, #109).
 @example(n=2, broken=[(1, b":\n- [broken")])
-def test_a_corrupt_config_leaves_every_other_run_queryable(tmp_path, n, broken):
+def test_a_corrupt_config_leaves_every_other_run_queryable(
+    tmp_path, n, broken, load_yaml_contract
+):
     """Whichever runs' configs cannot be parsed, every MCP tool still answers
-    for the whole experiment: those runs report no config, and every run
-    keeps its metrics, the others their configs.
+    for the whole experiment: those runs report no config, saying why, and
+    every run keeps its metrics, the others their configs.
 
     Regression: 0.9.0 (78e8386, #109): one unparsable config made every
-    tool raise for the whole experiment."""
+    tool raise for the whole experiment; unreleased: such a run read as one
+    with no config, the error that refused it dropped."""
     exp = _fresh(tmp_path) / "exp"
     for i in range(n):
         d = _job(exp, str(i), {"x": i})
@@ -379,11 +382,21 @@ def test_a_corrupt_config_leaves_every_other_run_queryable(tmp_path, n, broken):
             corrupt.add(i)
     assume(corrupt)
     configs = [None if i in corrupt else {"x": i} for i in range(n)]
-    assert _get_config(exp)["configs"] == configs
+    out = _get_config(exp)
+    assert out["configs"] == configs
+    assert sorted(map(int, out["config_errors"])) == sorted(corrupt)
     for i in range(n):
-        assert _get_config(exp, job=i)["config"] == configs[i]
+        one = _get_config(exp, job=i)
+        assert one["config"] == configs[i]
+        assert one.get("config_error") == out["config_errors"].get(str(i))
+    for why in out["config_errors"].values():
+        assert why.startswith("YamlReadError: ") and "config.yaml" in why
     described = _describe_experiment(exp)
     assert described["num_runs"] == n
+    assert {
+        job: files[".hydra/config.yaml"]
+        for job, files in described["unreadable"].items()
+    } == out["config_errors"]
     out = _get_metrics(exp, reduce="mean")
     assert [run["mushin_metrics"] for run in out["per_run"]] == [
         {"acc": float(i)} for i in range(n)
@@ -392,81 +405,137 @@ def test_a_corrupt_config_leaves_every_other_run_queryable(tmp_path, n, broken):
 
 # --- Any JSON in a manifest or a provenance record -----------------------------
 
-_FAILED_ENTRY = st.fixed_dictionaries(
+_MANIFEST_ENTRY = st.fixed_dictionaries(
     {"status": st.sampled_from(["failed", "completed", "running"])},
     optional={"dir": st.sampled_from(["0", "1", "nope"]), "error": st.text(max_size=5)},
 )
-_MANIFESTS = st.one_of(
-    _JSON,
-    st.builds(lambda cells: {"cells": cells}, _JSON),
-    st.builds(
-        lambda cells: {"schema": 1, "cells": cells},
-        st.dictionaries(st.text(max_size=6), _FAILED_ENTRY | _JSON, max_size=4),
-    ),
-)
 
 
-@_SETTINGS
-@given(payload=_MANIFESTS)
-# The reported inputs (313bed0, #118): a manifest that is a list, and one
-# whose cells hold a value that is not an object.
-@example(payload=[1, 2])
-@example(payload={"cells": {"a=1": 5, "a=2": {"dir": "0", "status": "failed"}}})
-def test_mcp_lists_a_manifests_failed_cells_whatever_else_it_holds(tmp_path, payload):
-    """`get_failures` lists exactly the manifest's cell entries that are
-    objects recorded failed, in order, each with its cell's traceback when
-    its dir holds one, and lists none for a manifest that is not an object of
-    cells, rather than raising.
-
-    Regression: 0.10.0 (313bed0, #118): valid JSON of the wrong shape (a
-    list, cells that are not objects) raised out of the tool."""
-    exp = _fresh(tmp_path) / "exp"
-    _job(exp, "0", {"x": 0})
-    (exp / "0" / "mushin_error.txt").write_text("boom", encoding="utf-8")
-    (exp / MANIFEST_FILE).write_text(json.dumps(payload), encoding="utf-8")
-    cells = payload.get("cells") if isinstance(payload, dict) else None
-    failed = [
-        (key, entry)
-        for key, entry in (cells.items() if isinstance(cells, dict) else ())
-        if isinstance(entry, dict) and entry.get("status") == "failed"
-    ]
-    out = _get_failures(exp)
-    assert out["count"] == len(failed)
-    assert [f["combo"] for f in out["failures"]] == [key for key, _ in failed]
-    for f, (_, entry) in zip(out["failures"], failed, strict=True):
-        assert f.get("traceback") == ("boom" if entry.get("dir") == "0" else None)
+@st.composite
+def _manifests(draw):
+    """Any JSON as a manifest: of any shape, or one of cells keyed by the
+    cells' own combos, as `run()` writes it, with any entries."""
+    keys = st.sampled_from(["x=0", "x=1", "x=2"]) | st.text(max_size=6)
+    return draw(
+        st.one_of(
+            _JSON,
+            st.builds(lambda cells: {"cells": cells}, _JSON),
+            st.builds(
+                lambda cells: {"schema": 1, "cells": cells},
+                st.dictionaries(keys, _MANIFEST_ENTRY | _JSON, max_size=4),
+            ),
+        )
+    )
 
 
 @_SETTINGS
 @given(
-    records=st.lists(st.one_of(_JSON, st.just("{not json")), min_size=1, max_size=3),
+    statuses=st.lists(st.sampled_from(_STATUSES), min_size=1, max_size=3),
+    text=_manifests().map(json.dumps) | st.just("{not json"),
+)
+# The reported inputs (313bed0, #118): a manifest that is a list, and one
+# whose cells hold a value that is not an object.
+@example(statuses=["failed"], text="[1, 2]")
+@example(
+    statuses=["completed", "failed"],
+    text='{"cells": {"x=0": 5, "x=1": {"dir": "1", "status": "failed"}}}',
+)
+# Unreleased: an unreadable manifest gave {"count": 0} for a failed cell.
+@example(statuses=["failed"], text="{not json")
+def test_mcp_lists_the_failed_cells_show_lists_whatever_the_manifest(
+    tmp_path, statuses, text
+):
+    """`get_failures` lists exactly the cells `show` lists as failed (those
+    of the sweep whose records say so), in dir order, each with its traceback when its dir
+    holds one, and with the manifest's error only when the manifest's entry
+    for that cell names its dir; whatever the manifest holds (any shape,
+    entries that disagree with the records, or no JSON at all) it neither
+    raises nor changes which cells failed.
+
+    Regression: 0.10.0 (313bed0, #118): valid JSON of the wrong shape (a
+    list, cells that are not objects) raised out of the tool; unreleased: the
+    failures were the manifest's, so one it could not read listed none."""
+    exp = _fresh(tmp_path) / "exp"
+    for i, status in enumerate(statuses):
+        d = _job(exp, str(i), {"x": i})
+        write_cell_status(d, status=status, combo={"x": i}, attempt=1)
+        (d / "mushin_error.txt").write_text(f"boom {i}", encoding="utf-8")
+    (exp / MANIFEST_FILE).write_text(text, encoding="utf-8")
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    out = _get_failures(exp)
+    shown = [r["x"] for r in mushin.show(exp).rows if r["status"] == "failed"]
+    cells = payload.get("cells") if isinstance(payload, dict) else None
+    cells = cells if isinstance(cells, dict) else {}
+    usable = all(isinstance(e, dict) for e in cells.values())
+    # With no run named (hand-written cells), a usable manifest scopes the
+    # dir to the cells it lists in their dirs (`latest_run_dirs`); any other
+    # scopes nothing.
+    listed = [
+        i
+        for i, _ in enumerate(statuses)
+        if not (usable and cells)
+        or (
+            isinstance(cells.get(f"x={i}"), dict)
+            and cells[f"x={i}"].get("dir") == str(i)
+        )
+    ]
+    assert sorted(shown) == [i for i in listed if statuses[i] == "failed"]
+    assert out["count"] == len(shown)
+    for f, x in zip(out["failures"], sorted(shown), strict=True):
+        assert (f["combo"], f["dir"], f["traceback"]) == (f"x={x}", str(x), f"boom {x}")
+        entry = cells.get(f"x={x}") if usable else None
+        names_it = isinstance(entry, dict) and entry.get("dir") == str(x)
+        assert f["error"] == (entry.get("error") if names_it else None)
+    assert ("unreadable" in out) == (text == "{not json")
+
+
+#: Records that are not JSON: cut short, and nested past the parser's depth.
+_NOT_JSON = ("{not json", "[" * 10_000)
+
+
+@_SETTINGS
+@given(
+    records=st.lists(
+        st.one_of(_JSON.map(json.dumps), st.sampled_from(_NOT_JSON)),
+        min_size=1,
+        max_size=3,
+    ),
     include_config=st.booleans(),
 )
 # The reported input (313bed0, #118): a record that is a list.
 @example(
-    records=[[1, 2], {"git": {"sha": "a"}, "config": {"lr": 1}}], include_config=False
+    records=["[1, 2]", '{"git": {"sha": "a"}, "config": {"lr": 1}}'],
+    include_config=False,
 )
+# Unreleased: a record nested too deep raised RecursionError out of the tool.
+@example(records=["[" * 10_000], include_config=False)
 def test_mcp_lists_every_provenance_record_that_is_an_object(
     tmp_path, records, include_config
 ):
     """`get_provenance` lists every run's provenance record that is a JSON
-    object (its config left out unless asked for), and skips the others,
-    whatever they hold, rather than raising.
+    object (its config left out unless asked for), and the others apart,
+    under `unreadable`, whatever they hold, rather than raising.
 
     Regression: 0.10.0 (313bed0, #118): a record of the wrong shape raised
     out of the tool."""
     exp = _fresh(tmp_path) / "exp"
     expected = {}
-    for i, rec in enumerate(records):
+    for i, text in enumerate(records):
         d = _job(exp, str(i), {"x": i})
-        text = rec if rec == "{not json" else json.dumps(rec)
         (d / "mushin_provenance.json").write_text(text, encoding="utf-8")
+        rec = None if text in _NOT_JSON else json.loads(text)
         if isinstance(rec, dict):
             expected[str(i)] = {
                 k: v for k, v in rec.items() if include_config or k != "config"
             }
     out = _get_provenance(exp, include_config=include_config)
     assert out["runs"] == expected and out["num_runs"] == len(expected)
+    # The others are listed apart, with why, not left out in silence.
+    unread = sorted(set(map(str, range(len(records)))) - set(expected))
+    assert sorted(out.get("unreadable", {})) == unread
 
 
 # --- load_experiment ------------------------------------------------------------

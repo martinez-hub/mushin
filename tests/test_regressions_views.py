@@ -567,12 +567,18 @@ class _Steps(MultiRunMetricsWorkflow):
 
 
 def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
-    """``(views, reloaded, failed, not_run)``: `_views` of ``root``, and
-    what `load_from_dir` reads of it: its value per grid cell (NaN for one
-    without), and the cells it records as failed and as not run."""
+    """``(views, reloaded, failed, not_run)``: `_views` of ``root`` (with
+    the MCP server's failures), and what `load_from_dir` reads of it: its
+    value per grid cell (NaN for one without), and the cells it records as
+    failed and as not run."""
+    from mushin.mcp.server import _get_failures
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a reload of failed cells warns
         views = _views(root)
+        views["mcp_failures"] = sorted(
+            f["combo"] for f in _get_failures(root)["failures"]
+        )
         wf = _Grid().load_from_dir(root, "mushin_metrics.json")
         reloaded = _values(wf.to_xarray())
     failed = sorted(f["combo"] for f in wf.failures)
@@ -583,7 +589,7 @@ def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
 def _assert_agree(snapshot) -> None:
     """The views list the cells a reload reads, each as the reload has it:
     the completed ones with its values, the failed ones as it records them
-    failed, and the running ones (a killed cell, or the cell running now)
+    failed (as the MCP server's `get_failures` lists them), and the running ones (a killed cell, or the cell running now)
     as cells it records as not run; and no other row."""
     views, reloaded, failed, not_run = snapshot
     done = {x: v for x, v in reloaded.items() if v == v}
@@ -591,6 +597,7 @@ def _assert_agree(snapshot) -> None:
     assert views["show_other"] == views["export_other"]
     other = views["show_other"]
     assert sorted(f"x={x}" for x, s in other.items() if s == "failed") == failed
+    assert views["mcp_failures"] == failed
     running = [f"x={x}" for x, s in other.items() if s == "running"]
     assert set(running) <= set(not_run), (running, not_run)
     assert set(other.values()) <= {"failed", "running"}
@@ -645,8 +652,9 @@ def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
     """Run any sequence of sweeps into one working_dir: fresh, then reused
     with another grid or fixed value, killed at a cell, with a failed cell
     (`on_error="nan"`), resumed. After each one, and from inside any cell
-    while it runs, `show`, the CSV export, `best` and `diff` list exactly
-    the cells `load_from_dir` reads, with its values; and after a run that
+    while it runs, `show`, the CSV export, `best`, `diff` and the MCP
+    server's `get_failures` list exactly the cells `load_from_dir` reads,
+    with its values; and after a run that
     finished, both give the values that run returned in-process.
 
     Regression: unreleased: the views scoped a reused dir by its manifest,

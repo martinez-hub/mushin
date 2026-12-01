@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +46,14 @@ def original_cwd() -> Path:
         data = load(mushin.original_cwd() / "data" / "train.csv")
 
     Outside a Hydra run this is just the current working directory.
+
+    Raises
+    ------
+    Exception
+        Inside a Hydra run whose config cannot give the launch directory
+        (its ``hydra.runtime.cwd`` missing, say), what Hydra's
+        ``get_original_cwd`` raises: the process's working directory there
+        is the job's own output directory, the wrong place to anchor a path.
     """
     launch = _hydra_original_cwd()
     return Path(launch) if launch is not None else Path.cwd()
@@ -136,10 +144,31 @@ def load_from_checkpoint(
 
 @dataclass
 class Experiment:
+    """One run of an experiment directory, as `load_experiment` and the MCP
+    server read it.
+
+    Attributes
+    ----------
+    working_dir : str
+        The run's directory.
+    cfg : dict | ListConfig | DictConfig | None
+        Its ``.hydra/config.yaml``; None when it has none, or (from the MCP
+        server) when it could not be read, which ``errors`` then names.
+    ckpts : list[str]
+        Its checkpoint files.
+    metrics : dict
+        Its metrics files, by name.
+    errors : dict[str, str]
+        The files of the run that could not be read, by their path in the
+        run's directory, each with why. The MCP server serves a run without
+        such a file and says so; `load_experiment` raises instead.
+    """
+
     working_dir: str
     cfg: dict | ListConfig | DictConfig | None
     ckpts: list[str]
     metrics: dict
+    errors: dict[str, str] = field(default_factory=dict)
 
 
 def load_experiment(
@@ -157,6 +186,16 @@ def load_experiment(
     ----------
     exps: Union[Experiment, List[Experiment]]
 
+    Raises
+    ------
+    FileNotFoundError
+        ``exp_path`` does not exist.
+    OSError
+        A run's ``config.yaml`` cannot be read.
+    ValueError
+        A run's ``config.yaml`` holds no config (cut short, damaged); the
+        error names the file. The experiment is not loaded with that run's
+        config left out, which would read as a run that has none.
     """
     if not Path(exp_path).exists():
         raise FileNotFoundError(f"{exp_path} not found")
