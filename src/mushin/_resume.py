@@ -368,17 +368,29 @@ def snapshot_run_stamp(hydra_yaml) -> str | None:
     return value
 
 
-#: What ``resolved_config`` returns for a config that cannot be resolved.
-_UNRESOLVED = object()
+class Unresolved:
+    """What ``resolved_config`` returns for a config that cannot be
+    resolved, with the ``error`` resolving it raised: a resume names it when
+    it declines to reuse a cell it cannot check (`_TaskRunner._settle`)."""
+
+    __slots__ = ("error",)
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
 
 
 def resolved_config(cfg):
     """A job config as plain containers with its interpolations resolved, or
-    ``_UNRESOLVED`` when it cannot be. A cell resolves its config once, here,
+    an `Unresolved` when it cannot be. A cell resolves its config once, here,
     and its fingerprint and its ``_target_`` scan share the result: resolving
     a large structured config is not free, and a resolver that reads a clock
     or a counter then gives both the same values. A config that is already
-    plain containers is returned as it is."""
+    plain containers (or an `Unresolved`) is returned as it is.
+
+    Any error is caught, since a resolver is the user's code and can raise
+    anything: the config then has no fingerprint, so a resume does not reuse
+    a cell whose prior result has one, and the job's own resolution (its
+    task wrapper's) raises the error where the cell runs."""
     try:
         from omegaconf import OmegaConf
 
@@ -387,8 +399,8 @@ def resolved_config(cfg):
             if OmegaConf.is_config(cfg)
             else cfg
         )
-    except Exception:  # noqa: BLE001 - unresolvable config -> no guard
-        return _UNRESOLVED
+    except Exception as error:  # noqa: BLE001 - a resolver's error; the cell's own resolution raises it
+        return Unresolved(error)
 
 
 def config_fingerprint(cfg) -> str | None:
@@ -404,14 +416,29 @@ def config_fingerprint(cfg) -> str | None:
 
 
 def resolved_config_hash(data) -> str | None:
-    """``config_fingerprint`` of a config ``resolved_config`` returned."""
-    if data is _UNRESOLVED:
+    """``config_fingerprint`` of a config ``resolved_config`` returned, or
+    None for an `Unresolved` one, or one that cannot be serialized
+    (`resolved_config_error`)."""
+    if isinstance(data, Unresolved):
         return None
     try:
         payload = json.dumps(data, sort_keys=True, default=str)
-    except Exception:  # noqa: BLE001 - unserializable config -> no guard
+    except Exception:  # noqa: BLE001 - no fingerprint; resolved_config_error says why
         return None
     return _short_hash(payload.encode())
+
+
+def resolved_config_error(data) -> BaseException | None:
+    """What serializing a resolved config for its fingerprint raises (keys
+    of mixed types that cannot be sorted, a structure nested too deep), or
+    None; asked only of one with no fingerprint, to name the reason."""
+    if isinstance(data, Unresolved):
+        return data.error
+    try:
+        json.dumps(data, sort_keys=True, default=str)
+    except Exception as error:  # noqa: BLE001 - the error is what is asked for
+        return error
+    return None
 
 
 def code_fingerprint(fn) -> str | None:
@@ -5493,7 +5520,7 @@ def _config_targets(cfg) -> list[str]:
     or one already resolved by ``resolved_config``. An unresolvable config
     has none."""
     data = resolved_config(cfg)
-    if data is _UNRESOLVED:
+    if isinstance(data, Unresolved):
         return []
     found: list[str] = []
     pending = [data]
@@ -5881,10 +5908,13 @@ _cell_watch()
 
 @contextlib.contextmanager
 def judging_quietly():
-    """Warnings off, and every warn-once memory as it was on the way out.
-    What mushin's submitit driver sees while it judges a cell (a module it
-    finds edited, a project past the file cap) is the job's to warn about, in
-    the job's process; a later run in this process must still warn (#345)."""
+    """Warnings recorded, not shown, and every warn-once memory as it was on
+    the way out; yields the list they are recorded in. What mushin's
+    submitit driver sees while it judges a cell (a module it finds edited, a
+    project past the file cap) is the job's to warn about, in the job's
+    process, when the cell is submitted; for a cell the driver settles, no
+    job will, and the driver shows what was recorded. A later run in this
+    process must still warn (#345)."""
     import warnings
 
     flags = (
@@ -5904,9 +5934,11 @@ def judging_quietly():
     # replaces its entry, whose flag must start unwarned, not the old load's.
     loads = {id(seen[2]): (seen[2], seen[2][0]) for seen in _LOAD_BASELINE.values()}
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            yield
+        with warnings.catch_warnings(record=True) as caught:
+            # Every one, whatever the filters say now: they are applied when
+            # a recorded warning is shown.
+            warnings.simplefilter("always")
+            yield caught
     finally:
         for flag, before in zip(flags, saved, strict=True):
             flag[:] = before

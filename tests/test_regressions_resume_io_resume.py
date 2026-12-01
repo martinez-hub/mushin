@@ -77,36 +77,59 @@ _lrs = st.sampled_from([0.1, 0.2, 0.3, None])
     resumes=st.lists(_lrs, min_size=1, max_size=4),
 )
 @example(grid=[1], first=0.1, resumes=[0.2])  # a changed non-swept value
-@example(grid=[1], first=0.1, resumes=[None, 0.2])  # #396's sequence
+@example(grid=[1], first=0.1, resumes=[None, 0.1])  # #396's sequence
+@example(grid=[1], first=0.1, resumes=[None, 0.2])
 def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     tmp_path, monkeypatch, grid, first, resumes
 ):
     """Over any sequence of resumes under changed, unchanged or unresolvable
     configs, a completed cell is reused exactly when the config that
-    computed it is the resume's or the resume's cannot be resolved, and
-    otherwise re-run: the dataset always holds the result of the last config
-    that could be resolved.
+    computed it is the resume's, and otherwise runs: under a config that
+    cannot be resolved it runs and fails (its task cannot resolve it
+    either), with a warning that it was not reused; the dataset always holds
+    the result of the last config, or NaN where that config failed.
 
     Regression: 0.9.0 (5cb4062, #111): a resume reused a cell whose
     non-swept config had changed, mixing two configs in one dataset.
     Regression: 0.20.0 (d578aaf, #400): a reuse under an unresolvable config
     dropped the cell's fingerprint, and the next resume under another config
-    reused it unchecked."""
+    reused it unchecked. Regression: unreleased (E-core-04): a resume under
+    an unresolvable config reused the cell in silence, a result its config
+    could not be checked against."""
     monkeypatch.delenv(_UNSET, raising=False)
     wd = str(_fresh(tmp_path))
-    computed = first
+    computed: float | None = first  # None: the cells' last run failed
     _CALLS.clear()
     _quietly(_ByLr().run, x=multirun(grid), lr=first, working_dir=wd)
     for lr in resumes:
         _CALLS.clear()
         wf = _ByLr()
         given_lr = lr if lr is not None else "${oc.env:" + _UNSET + "}"
-        _quietly(wf.run, x=multirun(grid), lr=given_lr, working_dir=wd, resume=True)
-        rerun = lr is not None and lr != computed
+        said = _quietly(
+            wf.run,
+            x=multirun(grid),
+            lr=given_lr,
+            working_dir=wd,
+            resume=True,
+            on_error="nan",
+        )
+        if lr is None:
+            assert _CALLS == []  # the cells ran, and failed resolving lr
+            assert all(math.isnan(v) for v in _all_values(wf, len(grid)))
+            if computed is not None:
+                assert any("its config could not be resolved" in m for m in said)
+            computed = None
+            continue
+        rerun = lr != computed
         assert _CALLS == ([(x, lr) for x in grid] if rerun else []), (lr, computed)
-        if rerun:
-            computed = lr
+        computed = lr
         assert _values(wf) == [computed + x / 100 for x in grid], (lr, computed)
+
+
+def _all_values(wf, n: int, name="v") -> list[float]:
+    """`_values`, NaN for every cell when no cell gave the variable."""
+    ds = wf.to_xarray()
+    return _values(wf, name) if name in ds.data_vars else [math.nan] * n
 
 
 _SOURCE = """
@@ -302,59 +325,124 @@ def test_a_resume_with_sample_is_refused_before_it_touches_a_cell(
     assert {p: p.read_bytes() for p in wd.glob("*/mushin_*.json")} == before
 
 
+_STEP_LRS = (0.1, 0.2, None)  # None: an lr whose interpolation cannot resolve
+
+
+class _Stopped(BaseException):
+    """What a kill looks like to the run: not an Exception, so nothing in
+    mushin or Hydra catches it, and the jobs after it never start."""
+
+
 class _Stops(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x, lr):
         if x == _STOP:
             raise RuntimeError("the run stops here, before it saves its manifest")
+        if x == _KILL:
+            raise _Stopped
         return dict(v=float(lr) + x / 100)
 
 
-_STOP = 99
+_STOP, _KILL = 98, 99
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: a resume takes a cell's prior dir from the manifest an "
-    "earlier run left (a later run that raised, or was killed, saved none) "
-    "and never checks that the record now in that dir is the cell's: when "
-    "it cannot compare fingerprints (an unresolvable config, or records from "
-    "before them) it returns another cell's metrics as this cell's",
+@st.composite
+def _stopped_runs(draw):
+    """Runs into one working_dir: each over its own grid (cells may move,
+    appear and go), fresh or a resume, under an lr that resolves or not;
+    each may stop before saving its manifest, after every job ran (a cell
+    raised) or part way (a kill), and its records may then lose their
+    fingerprints (a sweep from before them)."""
+    steps = []
+    for _ in range(draw(st.integers(2, 4))):
+        grid = draw(st.lists(st.integers(0, 4), min_size=1, max_size=3, unique=True))
+        stop = draw(st.sampled_from([None, _STOP, _KILL]))
+        if stop is not None:
+            grid.insert(draw(st.integers(0, len(grid))), stop)
+        # A run that a cell stops raises that cell's error (on_error="raise"):
+        # under an lr that resolves, so that it is the error it raises.
+        lrs = _STEP_LRS if stop != _STOP else _STEP_LRS[:2]
+        steps.append(
+            (
+                grid,
+                draw(st.sampled_from(lrs)),
+                bool(steps) and draw(st.booleans()),  # resume
+                draw(st.booleans()),  # legacy records afterwards
+            )
+        )
+    return steps
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 15))
+@given(steps=_stopped_runs())
+@example(  # the reported case: a run that raised left x=3 in x=1's dir
+    steps=[
+        ([1], 0.1, False, False),
+        ([3, _STOP], 0.1, False, False),
+        ([1], None, True, False),
+    ]
 )
-@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 10))
-@given(
-    first=st.lists(st.integers(0, 5), min_size=1, max_size=3, unique=True),
-    second=st.lists(st.integers(0, 5), min_size=1, max_size=3, unique=True),
-    unresolvable=st.booleans(),
+@example(
+    steps=[
+        ([1], 0.1, False, False),
+        ([3, _STOP], 0.1, False, True),
+        ([1], 0.1, True, False),
+    ]
 )
-@example(first=[1], second=[3], unresolvable=True)
-@example(first=[1], second=[3], unresolvable=False)
+@example(  # killed part way: x=3's job took x=1's dir, x=1's never ran
+    steps=[
+        ([1, 2], 0.1, False, False),
+        ([3, _KILL, 1], 0.2, True, True),
+        ([2, 1], 0.1, True, False),
+    ]
+)
 def test_a_resume_never_takes_another_cells_result_for_its_own(
-    tmp_path, monkeypatch, first, second, unresolvable
+    tmp_path, monkeypatch, steps
 ):
-    """After a run into the working_dir stops before saving its manifest (it
-    raised), a resume of the earlier grid gives each cell its own result or,
-    where it must re-run and cannot, NaN: never the result of the cell the
-    stopped run left in that cell's dir. Found while writing the properties
-    above; not a fixed bug."""
+    """Over any sequence of runs into one working_dir, some stopped before
+    they save their manifest (a cell raised, or the run was killed part
+    way), some resumed, some under an lr that cannot resolve, and some
+    leaving records without fingerprints: every value a run gives a cell is
+    NaN or the cell's own result under an lr it ran with, never another
+    cell's; and, while no record lost its fingerprints, a run under an lr
+    that resolves gives every cell it ran or reused exactly that lr's
+    result.
+
+    Regression: unreleased (found by the properties above): a resume took a
+    cell's prior dir from the manifest an earlier run left (a later run
+    that raised, or was killed, saved none) and never checked that the
+    record in that dir was the cell's: when it could not compare
+    fingerprints (an unresolvable config, or records from before them) it
+    returned another cell's metrics as this cell's."""
     monkeypatch.delenv(_UNSET, raising=False)
     wd = _fresh(tmp_path)
-    _quietly(_Stops().run, x=multirun(first), lr=0.1, working_dir=str(wd))
-    with pytest.raises(RuntimeError):
-        _quietly(
-            _Stops().run, x=multirun([*second, _STOP]), lr=0.1, working_dir=str(wd)
-        )
-    if not unresolvable:
-        _legacy(wd)
-    lr = "${oc.env:" + _UNSET + "}" if unresolvable else 0.1
-    wf = _Stops()
-    _quietly(
-        wf.run,
-        x=multirun(first),
-        lr=lr,
-        working_dir=str(wd),
-        resume=True,
-        on_error="nan",
-    )
-    for x, v in zip(first, _values(wf), strict=True):
-        assert math.isnan(v) or v == 0.1 + x / 100, (x, v)
+    ran: dict[int, set] = {}  # x -> the lrs it was computed under
+    legacy = False
+    for grid, lr, resume, strip in steps:
+        given_lr = lr if lr is not None else "${oc.env:" + _UNSET + "}"
+        wf = _Stops()
+        on_error = "raise" if _STOP in grid else "nan"
+        kwargs = dict(working_dir=str(wd), on_error=on_error, resume=resume)
+        # A kill is the task's: under an lr that cannot resolve, no task
+        # runs, and every cell fails instead.
+        stopped = _STOP in grid or (_KILL in grid and lr is not None)
+        if stopped:
+            with pytest.raises((_Stopped, RuntimeError)):
+                _quietly(wf.run, x=multirun(grid), lr=given_lr, **kwargs)
+        else:
+            _quietly(wf.run, x=multirun(grid), lr=given_lr, **kwargs)
+        cells = grid if _KILL not in grid else grid[: grid.index(_KILL)]
+        if lr is not None:
+            for x in cells:
+                if x != _STOP:
+                    ran.setdefault(x, set()).add(lr)
+        if not stopped:
+            values = dict(zip(grid, _all_values(wf, len(grid)), strict=True))
+            for x, v in values.items():
+                own = {lr_ + x / 100 for lr_ in ran.get(x, ())}
+                assert math.isnan(v) or v in own, (x, v, own)
+                if lr is not None and not legacy:
+                    assert v == lr + x / 100, (x, v, lr)
+        if strip:
+            _legacy(wd)
+            legacy = True

@@ -791,6 +791,40 @@ class _PriorCells:
         }
         return cls(str(m.root), tuple(m.params), completed)
 
+    @classmethod
+    def for_resume(cls, root: Path, params: list[str]) -> "_PriorCells":
+        """The prior sweep a resume in sweep root ``root`` reuses cells
+        from, every completed cell set aside first (`_sweep_io.set_aside`),
+        so the resume reads each from its own entry: no job of the resume
+        reads a reused result from a dir another job of it writes, whatever
+        order they run in and wherever the grid moved the cell. A cell that
+        cannot be set aside is not reused (it runs again), with a warning:
+        its dir may be rewritten before its job reads it."""
+        from ._console import warn_best_effort
+        from ._sweep_io import Manifest, is_displaced, set_aside
+
+        prior = cls.from_manifest(Manifest.from_cell_status(root, params))
+        failed: list[tuple[str, OSError]] = []
+        for key, where in list(prior.completed.items()):
+            if is_displaced(where):
+                continue
+            try:
+                prior.completed[key] = set_aside(root, key, where)
+            except OSError as error:
+                failed.append((key, error))
+                del prior.completed[key]
+        if failed:
+            key, error = failed[0]
+            warn_best_effort(
+                f"resume: {len(failed)} completed cell(s) could not be set aside "
+                f"before the launch (cell {key!r}: {error}), so they run again: "
+                "a job that takes their dir could rewrite it before theirs reads "
+                "it.",
+                UserWarning,
+                stacklevel=4,
+            )
+        return prior
+
 
 _MISSING_SWEPT = object()
 
@@ -1322,12 +1356,15 @@ def _record_dead_cell(
 
     try:
         cell_dir = _job_dir(ret)
-        hydra = ret.hydra_cfg.hydra
-        job_id = _job_id_or_none(OmegaConf.select(hydra, "job.id"))
-        num = hydra.job.num
     except Exception as error:  # noqa: BLE001 - no dir to record in; warned
         _warn_unrecorded_failure(None, [], error)
         return
+    try:
+        hydra = ret.hydra_cfg.hydra
+        job_id = _job_id_or_none(OmegaConf.select(hydra, "job.id"))
+        num = hydra.job.num
+    except Exception:  # noqa: BLE001 - a record without them is judged by its combo
+        job_id = num = None
     stays: list[Path] = []
     errors: list[BaseException] = []
     try:
@@ -1450,17 +1487,6 @@ def _covers(deps: Any, prior: Any) -> bool:
         return set(code) if isinstance(code, dict) else set()
 
     return files(prior) <= files(deps)
-
-
-def _resolved(path: Path) -> Path:
-    """``path`` resolved, or made absolute when it cannot be (a symlink
-    loop, an unreadable parent): the same path always gives the same answer."""
-    import os
-
-    try:
-        return path.resolve()
-    except (OSError, RuntimeError):
-        return Path(os.path.abspath(path))
 
 
 # An interpolation that reads the environment: ``${oc.env:...}``, OmegaConf's
@@ -1726,6 +1752,36 @@ def _remove_budget_start(runner, jobs, working_dir) -> None:
             if d == stop or d.parent == d:
                 break
             d = d.parent
+
+
+def _config_failure(resolved: Any) -> str:
+    """Why a cell's config has no fingerprint, completing "its config could
+    not be ...": what resolving it raised (`resolved_config`'s `Unresolved`),
+    or what serializing its resolved form raised."""
+    from ._resume import Unresolved, resolved_config_error
+
+    if isinstance(resolved, Unresolved):
+        return f"resolved ({_error_line(resolved.error)})"
+    error = resolved_config_error(resolved)
+    return "fingerprinted" if error is None else f"fingerprinted ({_error_line(error)})"
+
+
+def _error_line(error: BaseException) -> str:
+    """``Type: first line of the message``: OmegaConf's errors go on to
+    list the key and the object's type on lines of their own."""
+    lines = str(error).splitlines()
+    return f"{type(error).__name__}: {lines[0]}" if lines else type(error).__name__
+
+
+def _done_with_prior(root: str, where: str) -> None:
+    """After a resume reused a cell from ``where`` (relative to sweep root
+    ``root``): an entry the resume set aside goes, its files being in the
+    cell's own dir again (`_sweep_io.remove_displaced`; one that stays is
+    removed with the rest when the run saves its manifest)."""
+    from ._sweep_io import is_displaced, remove_displaced
+
+    if is_displaced(where):
+        remove_displaced(root, where)
 
 
 class _TaskRunner:
@@ -2109,6 +2165,12 @@ class _TaskRunner:
         the cell and for the driver that decides, before submitting it,
         whether it needs a job (#345).
 
+        A resume reuses a completed cell from the record its prior sweep's
+        map names only when that record is the cell's own (`_prior_record`),
+        and not when the cell's config has no fingerprint while the prior
+        record has one (the job runs it, with a warning: a result cannot be
+        checked against a config that cannot be resolved).
+
         ``strict`` is the driver's. A resume does not reuse a cell whose
         prior record has a fingerprint this process cannot take (a config it
         cannot resolve, a project-code record it cannot compare), as the job
@@ -2127,7 +2189,6 @@ class _TaskRunner:
             cell_project_record,
             changed_project_code,
             merge_project_records,
-            read_cell_status,
             wrote_no_metrics,
         )
         from ._sweep_io import (
@@ -2187,9 +2248,11 @@ class _TaskRunner:
             sc = self._combo(cfg, self.swept_names)
             key = combo_key(sc)
             dir_ = self.prior_manifest.completed.get(key)
+            prior = None
             if dir_ is not None:
                 cell_dir = Path(self.prior_manifest.root) / dir_
-                prior = read_cell_status(cell_dir) or {}
+                prior = self._prior_record(cell_dir, sc)
+            if prior is not None:
                 prior_config = prior.get("config_hash")
                 prior_code = prior.get("code_hash")
                 prior_deps = prior.get("code_deps")
@@ -2216,8 +2279,15 @@ class _TaskRunner:
                 deps_changed = bool(changed_deps)
                 if strict and prior_deps is not None and not _covers(deps, prior_deps):
                     return _COMPUTE, deps, None
+                # A prior result computed under a config fingerprint cannot be
+                # shown to be this config's when this one has none (it cannot
+                # be resolved, or serialized): the cell runs, as the job
+                # defines it, rather than return a result its config cannot be
+                # checked against. A prior with no fingerprint (a sweep from
+                # before them) has nothing to check, and is reused as before.
+                unchecked = prior_config is not None and chash is None
                 if strict and (
-                    (prior_config is not None and chash is None)
+                    unchecked
                     or (prior_code is not None and self.code_hash is None)
                     or (prior_deps is not None and changed_deps is None)
                     or config_changed
@@ -2225,6 +2295,14 @@ class _TaskRunner:
                     or deps_changed
                 ):
                     pass  # not reused here; the cache below may still hold it
+                elif unchecked:
+                    warnings.warn(
+                        f"resume: cell {key!r}: its config could not be "
+                        f"{_config_failure(resolved)}; its prior result cannot be "
+                        "checked against it, so it runs instead of being reused.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
                 elif config_changed or code_changed or deps_changed:
                     parts = []
                     if config_changed:
@@ -2248,15 +2326,18 @@ class _TaskRunner:
                 else:
                     # A reused cell's result was computed under the prior
                     # record's fingerprint: keep it where this run has none (a
-                    # config that cannot be resolved), or a later resume under
-                    # another config would have nothing to compare and would
-                    # reuse it (#396).
+                    # task whose source cannot be read), or a later resume
+                    # under other code would have nothing to compare and would
+                    # reuse it (#396). A config without one is never reused
+                    # over a prior with one (above), so `chash` is the prior's
+                    # (or, for a record from before fingerprints, its first).
                     kept = {
-                        "config_hash": chash if chash is not None else prior_config,
+                        "config_hash": chash,
                         "code_hash": (
                             self.code_hash if self.code_hash is not None else prior_code
                         ),
                     }
+                    root, where = self.prior_manifest.root, dir_
                     cached = read_metrics_sidecar(cell_dir)
                     if cached is not None:
                         # Refresh THIS job dir so its metrics/status match the
@@ -2286,6 +2367,7 @@ class _TaskRunner:
                                 # that computation (#345).
                                 submitit=prior.get("submitit"),
                             )
+                            _done_with_prior(root, where)
 
                         return cached, deps, reused
                     if wrote_no_metrics(prior):
@@ -2307,6 +2389,7 @@ class _TaskRunner:
                                 **kept,
                                 submitit=prior.get("submitit"),
                             )
+                            _done_with_prior(root, where)
 
                         return None, deps, reused_none
 
@@ -2338,6 +2421,26 @@ class _TaskRunner:
                 return cached, deps, cache_hit
 
         return _COMPUTE, deps, None
+
+    @staticmethod
+    def _prior_record(cell_dir: Path, combo: dict) -> dict | None:
+        """The record a resume may reuse cell ``combo`` from, in
+        ``cell_dir`` (where the prior sweep's map says it completed): its
+        status record, when it is this cell's (`same_cell`); an empty one
+        when there is none, as in a sweep from before records, whose
+        manifest alone says the cell completed there; else None. The map is
+        built from records, but a later run that raised, or was killed,
+        saves no manifest, so the one an earlier run left can name a dir
+        another cell's job has since rewritten: that cell's record and
+        metrics are not this cell's, whatever fingerprints they hold (or
+        lack), and a record that cannot be read cannot be shown to be this
+        cell's either."""
+        from ._resume import STATUS_FILE, read_cell_status, same_cell
+
+        record = read_cell_status(cell_dir)
+        if record is None:
+            return None if (cell_dir / STATUS_FILE).exists() else {}
+        return record if same_cell(record.get("combo"), combo) else None
 
     def _left_out(self, job_num: int | None) -> bool:
         """Whether ``sample=`` leaves job ``job_num``'s cell out."""
@@ -2420,27 +2523,6 @@ class _TaskRunner:
                     combo[name] = value  # the last override of a name wins
             combos.append(combo)
         return combos
-
-    def dirs_of(self, ret: JobReturn) -> tuple[Path, Path | None]:
-        """The dir of the cell of ``ret``, and the dir a resume reads it
-        from (its completed prior cell's, or None), both resolved. Called in
-        the driver, with HydraConfig set to the job's config; raises when
-        the cell's combo cannot be taken."""
-        from ._sweep_io import combo_key
-
-        own = _resolved(_job_dir(ret))
-        prior = self.prior_manifest
-        if prior is None:
-            return own, None
-        name = prior.completed.get(combo_key(self._combo(ret.cfg, self.swept_names)))
-        return own, None if name is None else _resolved(Path(prior.root) / name)
-
-    def prior_dirs(self) -> set[Path]:
-        """Every dir a resume may read a completed prior cell from."""
-        prior = self.prior_manifest
-        if prior is None:
-            return set()
-        return {_resolved(Path(prior.root) / name) for name in prior.completed.values()}
 
     def _status_writer(self, chash, job_num, choices, job_id, submitit=None):
         """`write_cell_status` with what every record of this cell carries."""
@@ -2577,7 +2659,8 @@ class _TaskRunner:
         cache dir when the key cannot be taken)."""
         from ._sweep_io import METRICS_FILE, remove_sidecar
 
-        if not self.cache_dir:
+        # A runner built without one (a stand-in) has no cache to clean.
+        if not getattr(self, "cache_dir", None):
             return []
         try:
             key = self._cache_key(record.get("config_hash"), record.get("code_deps"))
@@ -4571,7 +4654,6 @@ class BaseWorkflow:
         )
 
         from ._provenance import capture_base
-        from ._sweep_io import Manifest
 
         _base_provenance = capture_base()
 
@@ -4582,13 +4664,11 @@ class BaseWorkflow:
         # across an N-cell sweep.
         _prior_manifest = None
         if resume:
-            _prior_manifest = _PriorCells.from_manifest(
+            _prior_manifest = _PriorCells.for_resume(
                 # The dir Hydra writes to, not the text of an interpolation
                 # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410).
-                Manifest.from_cell_status(
-                    Path(_resolved_working_dir(working_dir)).resolve(),
-                    list(_swept_names),
-                )
+                Path(_resolved_working_dir(working_dir)).resolve(),
+                list(_swept_names),
             )
             # A resume whose grid shape differs from the prior sweep (an axis
             # added or removed) cannot reuse the old cells — their combo keys
@@ -5621,6 +5701,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         manifest.interpolated = getattr(self, "_interpolated_decision", None)
         manifest.save()
         self._manifest = manifest
+        # The run is recorded: the completed cells a resume set aside are
+        # each in its own dir again, or no longer this sweep's.
+        from ._sweep_io import clear_displaced
+
+        clear_displaced(self.working_dir)
 
         if self.failures:
             import warnings
@@ -5873,13 +5958,23 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # fails partway is retried, not half-reused.
         self.multirun_working_dirs = None
 
-        self.output_subdir = load_from_yaml(
-            self.working_dir / "multirun.yaml"
-        ).hydra.output_subdir
+        from ._hydra_yaml import hydra_run_stamp
+        from ._sweep_io import latest_run_dirs
 
-        job_dirs = [
-            x.parent for x in self.working_dir.glob(f"**/*/{self.output_subdir}")
-        ]
+        multirun_cfg = load_from_yaml(self.working_dir / "multirun.yaml")
+        self.output_subdir = multirun_cfg.hydra.output_subdir
+
+        # The latest run's job dirs only (`latest_run_dirs`): an earlier run
+        # in this working_dir can leave a cell of the latest grid's combo in
+        # a dir of its own, which a reload keyed by combo would take for the
+        # latest run's, where the run itself, `show` and the export give the
+        # latest run's value.
+        job_dirs = latest_run_dirs(
+            self.working_dir,
+            [x.parent for x in self.working_dir.glob(f"**/*/{self.output_subdir}")],
+            output_subdir=self.output_subdir,
+            run_id=hydra_run_stamp(multirun_cfg),
+        )
         if not job_dirs:
             if self.output_subdir is None:
                 why = (
@@ -5888,9 +5983,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             else:
                 why = (
-                    "no job has started yet (a sweep still queued on a cluster), "
-                    "the sweep was killed before its first job started, or its "
-                    "job directories were removed"
+                    "no job of its latest run has started yet (a sweep still "
+                    "queued on a cluster), the run was killed before its first "
+                    "job started, or its job directories were removed"
                 )
             raise FileNotFoundError(
                 f"no job directories (**/*/{self.output_subdir}) under "
@@ -5907,7 +6002,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # job never reached its first status write); otherwise, as for a sweep
         # from before they were recorded, from hydra.yaml, whose parse is most
         # of a reload's time.
-        from ._hydra_yaml import hydra_job_fields, hydra_run_stamp, load_hydra_record
+        from ._hydra_yaml import hydra_job_fields, load_hydra_record
         from ._resume import sidecar_state
 
         hydra_yamls = [d / f"{self.output_subdir}/hydra.yaml" for d in job_dirs]

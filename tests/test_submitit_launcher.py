@@ -1144,19 +1144,6 @@ def test_judging_in_the_driver_keeps_every_warn_once_memory():
         _resume._TRUNCATION_WARNED[:] = before
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
-def test_a_dir_that_cannot_be_resolved_is_taken_as_written(tmp_path):
-    """A symlink loop raises from `Path.resolve` on some Pythons; judging a
-    cell in the driver must not."""
-    import os
-
-    from mushin.workflows import _resolved
-
-    os.symlink(tmp_path / "b", tmp_path / "a")
-    os.symlink(tmp_path / "a", tmp_path / "b")
-    assert _resolved(tmp_path / "a" / "0").is_absolute()
-
-
 @pytest.mark.parametrize("x", [float("inf"), float("nan")], ids=["inf", "nan"])
 def test_a_dead_job_keeps_a_swept_non_finite_cells_own_result(tmp_path, x):
     """The record stores the combo's NaN or inf tagged; the dead job still

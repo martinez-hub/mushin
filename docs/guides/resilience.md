@@ -80,9 +80,13 @@ status says so, otherwise as skipped (not run), which covers a cell still
 `running` and one a killed sweep never started. A completed cell whose task
 returned None has a result with no metrics (NaN), as it does in the run. Its `to_xarray()` then has the
 same attrs, `is_complete` is `False`, and `compare_methods` refuses it too.
-Give each sweep its own `working_dir` (resuming it is fine): job dirs that an
-earlier sweep left in a reused one can stand in for cells the new sweep has not
-run yet.
+In a reused `working_dir`, a reload reads only the job dirs of the latest run,
+the one the sweep's `multirun.yaml` names (as `mushin.show` does): an earlier
+run's dirs, even ones holding a cell of the latest grid, are not its cells. A
+sweep from before runs were named (mushin 0.20.0 and earlier) is scoped by its
+manifest instead, and where an earlier sweep's job dirs can then stand in for
+cells the new sweep has not run yet; give each sweep its own `working_dir`
+(resuming it is fine).
 
 ## Resume: fill only the failed cells
 
@@ -106,7 +110,12 @@ compare_methods(wf.to_xarray())  # no longer raises
 
 `resume=True` requires `working_dir` to be set (there is nothing to resume from
 without a stable location). The completed cells are not recomputed, so a resume
-of a mostly-successful sweep is cheap.
+of a mostly-successful sweep is cheap. That holds wherever the new grid puts
+them: values added in front of an axis, or its values reordered, give each
+completed cell another job dir, so before it launches a resume sets every
+completed cell aside under `working_dir/.mushin/` and reuses each from there.
+The folder goes once the run has saved its manifest; one that a killed or
+failed resume leaves is read by the next.
 
 That holds when the cause was outside your code: a full disk, a lost node, a
 flaky download. If the fix is an edit to the task or to a project file its
@@ -118,13 +127,22 @@ can reach by name counts (its helpers and constants), not the `run(...)`
 call, other top-level calls, `print` calls or what only they read, so
 extending the grid and resuming reuses the completed cells. The task
 function's own source is compared as text, so a comment inside its body is an
-edit. If you edit a module and resume in the same Python process without
-reloading it, the old code still runs: reload it (or restart) first. The
+edit. So are the arguments a `functools.partial` task binds: change one and
+its cells run again (a value mushin cannot compare faithfully, such as an
+object of a class of yours, is named in a warning instead). If you edit a
+module and resume in the same Python process without reloading it, the old
+code still runs: reload it (or restart) first. The
 script rule follows names, so a statement that changes an object in place
 (`CFG["lr"] = 0.1`), a function that rebinds a global when called, a
 definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
+
+If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
+is unset, say), no completed cell can be checked against it, so each runs
+again, with a warning saying so, rather than return a result its config cannot
+be compared with; its task, which cannot resolve that config either, then
+fails.
 
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,

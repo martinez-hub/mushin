@@ -189,14 +189,16 @@ if _plugin_launcher is not None:
 
             A cell is composed in the driver only when it may need no job, and
             not at all when the sweep has Hydra callbacks, which `run_job`
-            calls for each job. Every cell is decided before any is recorded,
-            and a settled cell whose dir a cell left to its job reads its
-            prior result from is not recorded but submitted, as before (a
-            resume over a renumbered grid finds cells' prior results in dirs
-            other cells now take). A cell that cannot be settled here, for
-            whatever reason, is left to its job, which decides as before; the
-            driver warns once. Warnings from judging a cell are the job's to
-            give, and are not shown here."""
+            calls for each job. Every cell is decided before any is recorded.
+            A resume reads each completed cell from where it set it aside
+            before the launch (`_PriorCells.for_resume`), never from a dir
+            another cell's job writes, so every reusable cell is settled here,
+            whatever dirs a renumbered grid gives the cells. A cell that
+            cannot be settled here, for whatever reason, is left to its job,
+            which decides as before; the driver warns once. The warnings
+            judging a cell gives (`judging_quietly`) are shown, once each,
+            for the cells settled here, which no job of their own will judge
+            again; a submitted cell's job gives its own."""
             runner = self.task_function
             settles = getattr(runner, "settles_in_driver", None)
             if not (
@@ -209,7 +211,7 @@ if _plugin_launcher is not None:
             from mushin._console import warn_best_effort
             from mushin._resume import judging_quietly
 
-            settled, writes, own, reads, errors = {}, {}, {}, {}, []
+            settled, writes, said, errors = {}, {}, {}, []
             environment = 0
             reuses = runner._reuses()
             for i, overrides in enumerate(job_overrides):
@@ -218,32 +220,16 @@ if _plugin_launcher is not None:
                     continue
                 try:
                     with self._composed(overrides, idx, f"driver_{idx}") as ret:
-                        with judging_quietly():
-                            own[idx], reads[idx] = runner.dirs_of(ret)
+                        with judging_quietly() as caught:
                             result = runner.settle_in_driver(ret)
                             if result is None and runner.reads_environment(ret):
                                 environment += 1
                         if result is not None:
                             ret.status, ret.return_value, writes[idx] = result
                             settled[idx] = ret
+                            said[idx] = list(caught)
                 except Exception as exc:  # noqa: BLE001 - its job decides
                     errors.append((idx, exc))
-            # The prior dirs the jobs will read; all but the settled cells'
-            # when a cell's is unknown.
-            if any(idx not in reads for idx, _ in errors):
-                taken = {reads[n] for n in settled}
-                protected = runner.prior_dirs() - taken
-            else:
-                protected = {d for n, d in reads.items() if n not in settled}
-            # A cell submitted for that reads its own prior dir in its job, which
-            # no settled cell may then take either: drop until none does.
-            kept = 0
-            while dropped := [n for n in settled if own[n] in protected]:
-                for idx in dropped:
-                    del settled[idx]
-                    kept += 1
-                    if reads[idx] is not None:
-                        protected.add(reads[idx])
             for idx in list(settled):
                 try:
                     for write in writes[idx]:
@@ -251,6 +237,17 @@ if _plugin_launcher is not None:
                 except Exception as exc:  # noqa: BLE001 - its job rewrites the dir
                     errors.append((idx, exc))
                     del settled[idx]
+            # What judging the settled cells gave (a module edited since this
+            # process loaded it, a project past the fingerprint's file cap):
+            # no job of theirs will say it. Once each, however many cells
+            # gave it; through `warn_best_effort`, so a filter that turns it
+            # into an error logs it rather than failing the launch.
+            shown: set = set()
+            for idx in sorted(settled):
+                for w in said[idx]:
+                    if (w.category, str(w.message)) not in shown:
+                        shown.add((w.category, str(w.message)))
+                        warn_best_effort(str(w.message), w.category, stacklevel=3)
             if errors:
                 idx, exc = errors[0]
                 # The cells are submitted and their jobs decide, so a filter
@@ -268,12 +265,6 @@ if _plugin_launcher is not None:
                     f"{environment} of {len(job_overrides)} cells read the "
                     "environment (${oc.env:...}), which their jobs' may hold "
                     "differently: they are submitted, and their jobs decide."
-                )
-            if kept:
-                log.info(
-                    f"{kept} of {len(job_overrides)} cells that need no job are "
-                    "submitted anyway: their dirs hold the prior results other "
-                    "cells' jobs read."
                 )
             if settled:
                 listed = ", ".join(f"#{n}" for n in sorted(settled))

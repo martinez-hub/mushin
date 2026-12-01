@@ -15,7 +15,6 @@ local executor and hand-written launch files, so nothing is queued.
 from __future__ import annotations
 
 import contextlib
-import itertools
 import os
 import string
 import tempfile
@@ -36,14 +35,14 @@ def _fresh(tmp_path) -> Path:
 
 
 class _Driver:
-    """A stand-in for mushin's runner in the driver: cell ``n`` writes its
-    own dir ``own[n]`` and reads its prior result from ``reads[n]``; the cells
-    in ``reusable`` need no job. Logs each judgement and each write."""
+    """A stand-in for mushin's runner in the driver: the cells in
+    ``reusable`` need no job, and judging each gives ``said[n]``, a
+    warning per text. Logs each judgement and each write."""
 
     _mushin_collects_dead_jobs = True
 
-    def __init__(self, own, reads, reusable):
-        self.own, self.reads, self.reusable = own, reads, reusable
+    def __init__(self, reusable, said=None, broken=()):
+        self.reusable, self.said, self.broken = reusable, said or {}, broken
         self.log = []
 
     def settles_in_driver(self):
@@ -55,68 +54,33 @@ class _Driver:
     def may_settle(self, idx, reuses):
         return True
 
-    def dirs_of(self, ret):
-        return self.own[ret.idx], self.reads[ret.idx]
-
     def settle_in_driver(self, ret):
+        import warnings
+
         from hydra.core.utils import JobStatus
 
         self.log.append(("judge", ret.idx))
+        for text in self.said.get(ret.idx, ()):
+            warnings.warn(text, UserWarning)
         if ret.idx not in self.reusable:
             return None
-        write = lambda n=ret.idx: self.log.append(("write", n))  # noqa: E731
+
+        def write(n=ret.idx):
+            if n in self.broken:
+                raise OSError("disk full")
+            self.log.append(("write", n))
+
         return JobStatus.COMPLETED, {"reused": float(ret.idx)}, [write]
 
     def reads_environment(self, ret):
         return False
 
-    def prior_dirs(self):
-        return {d for d in self.reads.values() if d is not None}
 
-
-@st.composite
-def _resumes(draw):
-    """A resume over a reordered grid: the prior run's grid (a subset of the
-    seeds, in some order, cell i in dir i), this run's grid (every seed, in
-    some order, cell i in dir i), and the seeds whose prior result is
-    reusable (each had a prior cell)."""
-    n = draw(st.integers(min_value=1, max_value=6))
-    seeds = list(range(n))
-    prior = draw(st.permutations(seeds))
-    prior = prior[: draw(st.integers(min_value=0, max_value=n))]
-    grid = draw(st.permutations(seeds))
-    reusable = draw(st.sets(st.sampled_from(prior))) if prior else set()
-    return prior, grid, reusable
-
-
-@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(scenario=_resumes())
-# The reported case: [3,1,2] resumed after [1,2,3], seed 1 left to its job.
-@example(scenario=([1, 2, 3], [3, 1, 2], {2, 3}))
-def test_the_driver_settles_no_cell_into_a_dir_a_job_reads(monkeypatch, scenario):
-    """Over any resume of a reordered grid, the cells the driver settles are
-    the largest set of reusable cells none of which writes a dir that a cell
-    left to its job reads its prior result from; every cell is judged before
-    any is written, and only the settled cells are written.
-
-    Regression: 0.20.0 (#359, f020fe7): one pass
-    dropped the settled cells whose dir a job reads, but a dropped cell
-    becomes a job that reads its own prior dir, which another settled cell
-    still took: [3,1,2] after [1,2,3] with seed 1 left to its job wrote
-    seed 2 into dir 2, where seed 3's job reads."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+def _driver_launcher(monkeypatch, driver):
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
 
-    prior, grid, reusable_seeds = scenario
-    own = {n: f"dir{n}" for n in range(len(grid))}
-    reads = {
-        n: (f"dir{prior.index(seed)}" if seed in prior else None)
-        for n, seed in enumerate(grid)
-    }
-    reusable = {n for n, seed in enumerate(grid) if seed in reusable_seeds}
-    driver = _Driver(own, reads, reusable)
     launcher = MushinLocalLauncher()
     launcher.task_function = driver
     launcher.config = OmegaConf.create({"hydra": {}})
@@ -126,25 +90,57 @@ def test_the_driver_settles_no_cell_into_a_dir_a_job_reads(monkeypatch, scenario
         yield SimpleNamespace(idx=idx)
 
     monkeypatch.setattr(launcher, "_composed", composed)
-    settled = set(launcher._settled_in_driver([[f"seed={s}"] for s in grid], 0))
+    return launcher
 
-    def safe(cells):
-        submitted = set(own) - cells
-        read = {reads[m] for m in submitted if reads[m] is not None}
-        return all(own[n] not in read for n in cells)
 
-    assert settled <= reusable and safe(settled)
-    # The largest such set: every safe set of reusable cells is within it.
-    for k in range(len(reusable) + 1):
-        for cells in itertools.combinations(sorted(reusable), k):
-            if safe(set(cells)):
-                assert set(cells) <= settled
-    judged = [n for what, n in driver.log if what == "judge"]
-    written = [n for what, n in driver.log if what == "write"]
-    assert driver.log == [("judge", n) for n in judged] + [
-        ("write", n) for n in written
+_TEXTS = st.sampled_from(["module a changed", "past the file cap", "other"])
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    n=st.integers(1, 6),
+    data=st.data(),
+)
+def test_the_driver_settles_every_reusable_cell_and_shows_what_judging_them_said(
+    monkeypatch, n, data
+):
+    """Over any cells, those that need no job are all settled (a resume
+    reads each completed cell from where it set it aside before the launch,
+    so no settled cell can rewrite a dir a job still reads, #359), but one
+    whose writes fail, which is submitted; every cell is judged before any
+    is written; and the warnings judging the settled cells gave are shown,
+    once per text, where those of a submitted cell are not (its job gives
+    them).
+
+    Regression: 0.20.0 (#359, f020fe7): settled cells took dirs that a cell
+    left to its job read its prior result from; that was guarded by
+    submitting such cells, which the cells set aside before the launch now
+    make needless. Regression: unreleased (S07): what judging a settled cell
+    warned of was never shown, since no job of its own judged it again."""
+    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import warnings
+
+    cells = range(n)
+    reusable = data.draw(st.sets(st.sampled_from(cells)))
+    broken = data.draw(st.sets(st.sampled_from(cells)))
+    said = {i: data.draw(st.lists(_TEXTS, max_size=2)) for i in cells}
+    driver = _Driver(reusable, said, broken)
+    launcher = _driver_launcher(monkeypatch, driver)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        settled = set(launcher._settled_in_driver([[f"seed={s}"] for s in cells], 0))
+    assert settled == reusable - broken
+    judged = [i for what, i in driver.log if what == "judge"]
+    written = [i for what, i in driver.log if what == "write"]
+    assert driver.log == [("judge", i) for i in judged] + [
+        ("write", i) for i in written
     ]
     assert sorted(written) == sorted(settled)
+    shown = [
+        str(w.message) for w in caught if "could not be settled" not in str(w.message)
+    ]
+    expected = {t for i in settled for t in said[i]}
+    assert sorted(shown) == sorted(expected)
 
 
 _SPACES = st.sampled_from(["", " ", "  ", "\t"])

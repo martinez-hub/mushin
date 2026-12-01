@@ -13,9 +13,8 @@ sweep directory from mushin's own record writers (pure JSON, so an example
 costs milliseconds); the ones that compare with a run or a reload run real
 sweeps, under ``tmp_path``.
 
-One property fails on main and is marked ``xfail(strict=True)``: a reload of
-a reused working_dir can take an earlier run's cell for one of the latest
-grid's (`test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views`)."""
+`load_from_dir` and the views scope a reused working_dir to its latest run
+by one rule (`mushin._sweep_io.latest_run_dirs`)."""
 
 from __future__ import annotations
 
@@ -552,24 +551,13 @@ def test_views_list_only_the_latest_sweep_of_a_reused_dir(
         t = (wd / MANIFEST_FILE).stat().st_mtime_ns + 10**9
         os.utime(d / STATUS_FILE, ns=(t, t))
         other = {9: "running"}
-    # The reload is left out: it disagrees on some of these dirs (below).
-    _assert_views_list(wd, live, later, other, reload=False)
+    _assert_views_list(wd, live, later, other)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "new bug: in a reused working_dir, load_from_dir takes an earlier "
-        "run's completed cell for a cell of the latest grid when the earlier "
-        "run left that combo in a later-numbered dir (it keys cells by combo "
-        "in job order, last wins), where the run itself, show, best, diff "
-        "and the export give the latest run's value"
-    ),
-)
 @_SETTINGS
 @given(earlier=_GRIDS, later=_GRIDS)
 # Minimal reproducer: x=1 is in dir 1 from the earlier run, dir 0 from the
-# later one; the reload gives the earlier run's 1.0, not the later's 101.0.
+# later one; the reload gave the earlier run's 1.0, not the later's 101.0.
 @example(earlier=[3, 1], later=[1])
 def test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views(
     tmp_path, earlier, later
@@ -578,9 +566,9 @@ def test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views(
     sweep's cells the values that run returned in-process, as the views list
     them.
 
-    Regression: unreleased (no fix yet; found by this property): a reload
-    pairs each grid cell with the last job dir whose config has its combo,
-    an earlier run's included."""
+    Regression: unreleased (found by this property): a reload paired each
+    grid cell with the last job dir whose config had its combo, an earlier
+    run's included."""
     wd, own = _two_sweeps(_fresh(tmp_path), earlier, later)
     assert _views(wd)["show"] == own
     assert _reloaded(wd) == own

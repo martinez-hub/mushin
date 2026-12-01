@@ -56,11 +56,18 @@ def _value(x: int) -> float:
     return x + 0.5
 
 
+class _Killed(BaseException):
+    """A kill, as the run sees it: no handler in mushin or Hydra catches it,
+    so the run stops there, saving nothing more."""
+
+
 class _Planned(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x):
         _CALLS.append(x)
         outcome = _PLAN[x]
+        if outcome == "kill":
+            raise _Killed
         if outcome == "fail":
             raise RuntimeError(f"planned failure of x={x}")
         if outcome == "none":
@@ -107,8 +114,8 @@ class _Model:
             # so a later resume can tell which cells were left out.
             rng = random.Random(f"{n}:{step.sample}:0")
             sampled = set(rng.sample(range(n), step.sample))
-        # A resume reuses each cell its prior run completed, from that cell's
-        # dir (the plans below never rewrite that dir before it is read).
+        # A resume reuses each cell its prior run completed, wherever the
+        # resume's grid puts it.
         completed = (
             {c.x: c for c in self.dirs if c.status == "completed"}
             if step.resume
@@ -140,26 +147,23 @@ class _Model:
 @st.composite
 def _sweeps(draw, max_steps=4):
     """Sweeps of n cells into one working_dir. A resume may change the grid
-    (a=[1,2,3] then a=[3,5,6], #124), but keeps each earlier value at or
-    before its earlier position: a value moved later is read from a dir an
-    earlier job of the resume rewrote (see the xfail below).
+    (a=[1,2,3] then a=[3,5,6], #124), keeping any of the earlier values, in
+    any order: a value moved later in the grid is read from a dir an earlier
+    job of the resume rewrites, unless the resume set it aside first.
 
-    Every sweep has the same n: a smaller sweep after a larger one leaves the
-    larger one's higher-numbered dirs, which a reload reads as results of the
-    latest grid (a known bug, pinned as an xfail in
-    tests/test_regressions_views.py::
-    test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views)."""
+    Every sweep has the same n, so each run rewrites every cell dir, which
+    the model relies on: a resume reuses the cells its prior run completed,
+    in dirs that run wrote."""
     n = draw(st.integers(1, 3))
     steps: list[_Step] = []
     for _ in range(draw(st.integers(1, max_steps))):
         prev = steps[-1].grid if steps else None
         resume = prev is not None and draw(st.booleans())
         if resume:
-            grid: list[int] = []
-            for i in range(n):
-                kept = [v for j, v in enumerate(prev) if j >= i and v not in grid]
-                fresh = [v for v in _POOL if v not in prev and v not in grid]
-                grid.append(draw(st.sampled_from(kept + fresh)))
+            pool = draw(st.permutations(sorted(set(_POOL) | set(prev))))
+            grid = draw(
+                st.lists(st.sampled_from(pool), min_size=n, max_size=n, unique=True)
+            )
         else:
             grid = draw(
                 st.lists(st.sampled_from(_POOL), min_size=n, max_size=n, unique=True)
@@ -272,6 +276,13 @@ def _check_dirs(wd: Path, model: _Model) -> None:
         _Step([3, 5, 4], {3: "fail", 5: "ok", 4: "ok"}, resume=True),
     ]
 )
+@example(  # a resume that moves every completed cell later in the grid
+    steps=[
+        _Step([1, 2], {1: "ok", 2: "none"}),
+        _Step([5, 1], {5: "ok", 1: "fail"}, resume=True),
+        _Step([2, 5], {2: "fail", 5: "fail"}, resume=True),
+    ]
+)
 @example(  # #388: a resume reuses a completed cell whose task returned None
     steps=[
         _Step([1, 2], {1: "ok", 2: "none"}),
@@ -315,33 +326,100 @@ def test_a_reload_gives_what_the_run_gave_over_any_sequence_of_sweeps(tmp_path, 
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: a resume reads a completed cell's result from the dir its "
-    "record is in, but runs its cells in grid order, each job writing its "
-    "'running' record into its own dir first; a completed cell moved later in "
-    "the grid (a value prepended to an axis) finds its dir rewritten, and is "
-    "re-run with a false 'completed under a different config' warning",
-)
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 10))
 @given(
     grid=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
     added=st.lists(st.sampled_from(range(10, 13)), min_size=1, max_size=2, unique=True),
+    order=st.randoms(use_true_random=False),
 )
-@example(grid=[1, 2, 3], added=[10])
+@example(grid=[1, 2, 3], added=[10], order=random.Random(0))
 def test_a_resume_reuses_every_completed_cell_wherever_the_grid_moves_it(
-    tmp_path, grid, added
+    tmp_path, grid, added, order
 ):
-    """A resume whose grid adds values to an axis, ahead of the values a
-    completed sweep ran, runs only the added cells: the completed ones are
-    reused, whatever their new positions. Found while writing the property
-    above (which therefore keeps earlier values at or before their
-    positions); not a fixed bug."""
+    """A resume whose grid adds values to an axis and reorders it, so that
+    every completed cell may land in a dir another cell's job writes first,
+    runs only the added cells: the completed ones are reused, whatever their
+    new positions, each with its own result, and nothing is left set aside
+    once the run has saved its manifest.
+
+    Regression: unreleased (found by the property above): a resume read a
+    completed cell's result from the dir its record was in, but ran its
+    cells in grid order, each job writing its 'running' record into its own
+    dir first; a completed cell moved later in the grid (a value prepended
+    to an axis) found its dir rewritten, and was re-run with a false
+    'completed under a different config' warning."""
     wd = _fresh(tmp_path)
     _launch(wd, _Step(grid, {x: "ok" for x in grid}))
     resumed = [*added, *grid]
+    order.shuffle(resumed)
+    wf = _launch(wd, _Step(resumed, {x: "ok" for x in resumed}, resume=True))
+    assert sorted(_CALLS) == sorted(added)
+    assert _seen(wf, resumed)["values"] == {x: _value(x) for x in resumed}
+    assert not (wd / ".mushin").exists()
+
+
+# Where a resume can be killed while it has completed cells set aside: in a
+# job of its own (one that computes), while the driver sets them aside, after
+# a job reused a cell but before its set-aside entry went, and after the run
+# saved its manifest but before the entries went.
+_KILL_POINTS = st.sampled_from(
+    ["job", "set_aside", "remove_displaced", "clear_displaced"]
+)
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 10))
+@given(
+    grid=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+    added=st.lists(st.sampled_from(range(10, 13)), min_size=1, max_size=2, unique=True),
+    order=st.randoms(use_true_random=False),
+    point=_KILL_POINTS,
+    nth=st.integers(0, 2),
+)
+@example(grid=[1, 2], added=[10], order=random.Random(0), point="job", nth=0)
+def test_a_resume_killed_with_cells_set_aside_loses_none_of_them(
+    tmp_path, monkeypatch, grid, added, order, point, nth
+):
+    """A resume that moves completed cells in the grid, killed at any point
+    while it holds them set aside (in a job, while setting them aside, after
+    reusing one, or after saving its manifest), loses none of them: the next
+    resume of the same grid runs only the added cells that did not complete
+    before the kill, gives every cell its own result, and leaves nothing set
+    aside once it has saved its manifest."""
+    from mushin import _sweep_io
+
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step(grid, {x: "ok" for x in grid}))
+    resumed = [*added, *grid]
+    order.shuffle(resumed)
+    plan = {x: "ok" for x in resumed}
+    calls_before = 0  # set_aside/remove_displaced calls before the kill
+    if point == "job":
+        killed = [x for x in resumed if x in added][min(nth, len(added) - 1)]
+        plan[killed] = "kill"
+    else:
+        real = getattr(_sweep_io, point)
+
+        def kill_at_nth(*args, **kwargs):
+            nonlocal calls_before
+            if calls_before >= nth:
+                raise _Killed
+            calls_before += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(_sweep_io, point, kill_at_nth)
+    killed_run = _Step(resumed, plan, resume=True)
+    try:
+        _launch(wd, killed_run)
+    except _Killed:
+        pass
+    monkeypatch.undo()
+    done = [x for x in _CALLS if plan[x] == "ok"]  # computed before the kill
+
     _launch(wd, _Step(resumed, {x: "ok" for x in resumed}, resume=True))
-    assert _CALLS == added
+    assert sorted(_CALLS) == sorted(x for x in added if x not in done)
+    back = _Planned().load_from_dir(wd, METRICS_FILE)
+    assert _seen(back, resumed)["values"] == {x: _value(x) for x in resumed}
+    assert not (wd / ".mushin").exists()
 
 
 # --------------------------------------------------------------------------

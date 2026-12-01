@@ -166,7 +166,8 @@ rules:
   names as `_target_`, each with its packages' `__init__.py`. An edit anywhere
   in such a file re-runs the cells; a comment, a docstring or formatting
   does not (any edit to the task function's own source does, a comment
-  included). In the driver script, only what the task's definition can
+  included, and so does a change to the arguments a `functools.partial`
+  task binds). In the driver script, only what the task's definition can
   reach by name counts, not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
   an edit. In a notebook, the functions and classes its cells define that
@@ -208,7 +209,9 @@ rules:
   such a
   change, use a new `working_dir`. `cache_dir=` keys on the same fingerprints. Hydra still
   lists every cell when a resume launches; the completed ones return their
-  saved metrics without running.
+  saved metrics without running, wherever the new grid puts them. A resume
+  whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
+  it cannot check: each runs again, and fails, with a warning.
 - **`compare_methods` needs exactly two dims, `method` and `seed`,** and string
   `method` values. Select or average away other dims on the Dataset first:
   `ds.sel(lr=0.01)`, or `ds.mean("lr", keep_attrs=True)` (older xarray drops
