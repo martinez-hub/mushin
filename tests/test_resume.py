@@ -520,23 +520,18 @@ def test_a_checkpoint_staged_with_an_old_time_is_the_cells_own(tmp_path):
     assert rc.last_ckpt is not None and rc.last_ckpt.name == "staged.ckpt"
 
 
-RECIPE = "ModelCheckpoint(dirpath=mushin_resume.dir, save_last=True)"
-
-
 def test_the_guides_lightning_recipe_resumes_from_its_checkpoint(tmp_path):
     """#368: the resilience guide's Lightning recipe writes `last.ckpt` at the
     cell dir's top, where `last_ckpt` looks (and where another cell's
     checkpoints are set aside), so a resumed cell starts from it. Lightning's
-    default folder, `lightning_logs/.../checkpoints/`, is not looked in."""
-    pl = pytest.importorskip("pytorch_lightning")
+    default folder, `lightning_logs/.../checkpoints/`, is not looked in.
+    (tests/test_docs_claims.py checks that the guide shows this recipe.)"""
+    import pytorch_lightning as pl
     from pytorch_lightning.callbacks import ModelCheckpoint
 
     from mushin import multirun
     from mushin.testing.lightning import SimpleLightningModule
     from mushin.workflows import MultiRunMetricsWorkflow
-
-    guide = Path(__file__).parents[1] / "docs" / "guides" / "resilience.md"
-    assert RECIPE in guide.read_text(encoding="utf-8")
 
     seen = []
 

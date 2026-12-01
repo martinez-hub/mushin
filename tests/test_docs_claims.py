@@ -235,3 +235,68 @@ def test_statistics_guide_quotes_the_warnings_the_code_emits():
         underpowered_warnings(compare_methods, separated(3, 6), alpha=ALPHA)[0],
     ]
     assert quoted == emitted
+
+
+# --- Other pages pinned to the code ------------------------------------------
+# These were checks inside the tests of the code they describe, which CI's
+# `test` job runs and a docs-only PR skips. Here they run in the docs job too.
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_the_resilience_guide_shows_the_lightning_recipe():
+    """#368: the recipe that tests/test_resume.py runs
+    (test_the_guides_lightning_recipe_resumes_from_its_checkpoint), which
+    writes `last.ckpt` where `last_ckpt` looks."""
+    guide = (ROOT / "docs" / "guides" / "resilience.md").read_text(encoding="utf-8")
+    assert "ModelCheckpoint(dirpath=mushin_resume.dir, save_last=True)" in guide
+
+
+def test_the_workflows_guide_quotes_the_yaml_limits():
+    from mushin._hydra import YAML_MAX_NESTING, YAML_READ_NODE_LIMIT
+
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert f"limit of {YAML_READ_NODE_LIMIT:,} nodes" in guide
+    assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
+
+
+def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
+    """The docs name the prompt and the resource as the server registers them,
+    in the forms each page uses (the MCP guide and llms.txt name them, the
+    For AI agents page shows Claude Code's slash command and @-mention).
+    Claude Code builds those from the name given to `claude mcp add`, which
+    the MCP guide's setup line fixes, not from the server's own name."""
+    import anyio
+    from mcp import Client
+
+    from mushin.mcp.server import create_server
+
+    server = create_server(root=tmp_path)
+
+    async def listed():
+        async with Client(server, raise_exceptions=True) as client:
+            return await client.list_prompts(), await client.list_resources()
+
+    prompts, resources = anyio.run(listed)
+    [prompt_name] = [p.name for p in prompts.prompts]
+    [resource_uri] = [str(r.uri) for r in resources.resources]
+    mcp_guide = (ROOT / "docs/guides/mcp.md").read_text(encoding="utf-8")
+    [client_name] = re.findall(r"^claude mcp add (\S+) ", mcp_guide, re.M)
+    assert client_name == server.name  # one name everywhere
+    expected = {
+        "docs/guides/mcp.md": (
+            f"`{prompt_name}`",
+            f"`{resource_uri}`",
+            f"/{client_name}:{prompt_name} (MCP)",
+        ),
+        "docs/llms.txt": (f"`{prompt_name}`", f"`{resource_uri}`"),
+        "docs/for-agents.md": (
+            f"/{client_name}:{prompt_name} (MCP)",
+            f"@{client_name}:{resource_uri}",
+        ),
+    }
+    for page, names in expected.items():
+        text = (ROOT / page).read_text(encoding="utf-8")
+        for name in names:
+            assert name in text, (page, name)
