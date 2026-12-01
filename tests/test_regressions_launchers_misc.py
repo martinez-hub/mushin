@@ -206,6 +206,86 @@ def test_the_accelerator_record_names_the_device_the_run_had(
         assert device is None
 
 
+_QUERY_ERRORS = st.sampled_from(
+    [
+        # cuDNN loaded at another version than torch was built with.
+        RuntimeError("cuDNN version incompatibility"),
+        # A torch another thread of a threaded launcher is still importing.
+        AttributeError("partially initialized module 'torch'"),
+        AssertionError("Torch not compiled with CUDA enabled"),
+    ]
+)
+
+
+def _torch_whose_queries_fail(failing, error):
+    """A loaded torch with CUDA initialized and cuDNN present, each of whose
+    ``cuda``, ``cudnn`` and ``device`` queries raises ``error`` when named in
+    ``failing``."""
+
+    def answer(field, value):
+        def query(*args):
+            if field in failing:
+                raise error
+            return value
+
+        return query
+
+    class Version:
+        cuda = property(lambda self: answer("cuda", "12.1")())
+
+    return SimpleNamespace(
+        version=Version(),
+        backends=SimpleNamespace(
+            cudnn=SimpleNamespace(
+                is_available=lambda: True, version=answer("cudnn", 90100)
+            ),
+            mps=SimpleNamespace(is_available=lambda: False),
+        ),
+        cuda=SimpleNamespace(
+            is_initialized=lambda: True,
+            get_device_name=answer("device", "NVIDIA A100"),
+        ),
+    )
+
+
+@given(
+    failing=st.sets(st.sampled_from(["cuda", "cudnn", "device"])),
+    error=_QUERY_ERRORS,
+)
+@example(failing={"cudnn"}, error=RuntimeError("cuDNN version incompatibility"))
+def test_a_failed_accelerator_query_is_recorded_as_failed_and_not_kept(failing, error):
+    """Whichever of the accelerator's queries raise, the record holds every
+    other answer, None for each that failed, and an ``error`` naming exactly
+    those fields and why; and such a record is not kept for the worker's
+    later cells, which ask again.
+
+    Regression: none released; found in review. A failed query left its
+    field None with no reason, which the record's own docstring defines as a
+    CPU-only build or no device, and the answer was cached for every later
+    cell of the worker."""
+    from mushin import _provenance
+
+    torch = _torch_whose_queries_fail(failing, error)
+    answers = {"cuda": "12.1", "cudnn": 90100, "device": "NVIDIA A100"}
+    with (
+        mock.patch.object(_provenance, "_loaded_torch", lambda: torch),
+        mock.patch.object(_provenance, "_ACCELERATOR_SEEN", {}) as seen,
+    ):
+        record = _provenance._seen_accelerator()
+        kept = dict(seen)
+    for field, value in answers.items():
+        assert record[field] == (None if field in failing else value)
+    if failing:
+        reason = f"{type(error).__name__}: {error}"
+        assert record["error"] == "; ".join(
+            f"{field}: {reason}" for field in answers if field in failing
+        )
+        assert kept == {}
+    else:
+        assert "error" not in record
+        assert kept == {True: record}
+
+
 # --- tuning pins (#118) ---------------------------------------------------------
 
 _KEY = "found_max_device_batch"
