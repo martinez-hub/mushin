@@ -420,12 +420,15 @@ def test_representative_record_prefers_a_cell_with_an_accelerator(tmp_path):
     import json
 
     from mushin._provenance import representative_record
-    from mushin._show import _read_provenance
+    from mushin._resume import write_cell_status
+    from mushin._show import _read_cells, _read_provenance
 
     def cell(i, record):
         d = tmp_path / str(i)
-        d.mkdir()
-        (d / "mushin_provenance.json").write_text(json.dumps(record))
+        # A cell of the sweep, as `diff` lists it: its status record.
+        write_cell_status(d, status="completed", combo={"x": i}, attempt=1)
+        if record is not None:
+            (d / "mushin_provenance.json").write_text(json.dumps(record))
         return d / "mushin_provenance.json"
 
     gpu = {"git": {"sha": "b"}, "accelerator": {"cuda": "12.8", "device": "H100"}}
@@ -434,9 +437,9 @@ def test_representative_record_prefers_a_cell_with_an_accelerator(tmp_path):
         cell(1, ["not a record"]),
         cell(2, gpu),
     ]
-    (tmp_path / "3").mkdir()  # a cell without a record
+    cell(3, None)  # a cell without a provenance record
     assert representative_record(paths) == gpu
-    assert _read_provenance(tmp_path) == gpu
+    assert _read_provenance(_read_cells(tmp_path)) == gpu
     # Only the first few cells are looked at: a sweep without torch is not
     # read whole for a record it does not have.
     far = [

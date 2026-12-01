@@ -1474,7 +1474,11 @@ def test_dead_before_start_over_an_earlier_terminal_record(
     """A resubmitted job dies before its runner, in a dir holding the first
     run's failure, which the driver does not overwrite. The cell is queued
     until the job has ended; then, its launch no longer read (a local job's
-    process has exited), the dir's earlier record shows."""
+    process has exited), it is no longer queued, and `show` lists it as a
+    reload reads it (`latest_run_dirs`): the dir holds only the first run's
+    record and snapshot, no cell of the resume's, so neither takes that
+    record for the resume's. The resume's progress counts the failure its
+    manifest records."""
     wd = tmp_path / "s"
     sweep = dict(seed=multirun([0, 1, 2]), working_dir=str(wd), **LOCAL)
     monkeypatch.setenv("MUSHIN_TEST_DIE", "1")
@@ -1490,9 +1494,14 @@ def test_dead_before_start_over_an_earlier_terminal_record(
         )
     assert seen["before"][1] == "queued"
     assert len(seen["launches after"]) == 1  # still there after `_wait`
-    assert seen["after"][1] == "failed"
+    assert seen["after"].get(1) != "queued"
     assert (wd / "1" / "mushin_cell_status.json").read_text() == first
-    assert _show(wd)[1] == "failed" and _launches(wd) == []
+    assert _launches(wd) == []
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(wd, "mushin_metrics.json")
+    failed = "seed=1" in [f["combo"] for f in reloaded.failures]
+    assert _show(wd).get(1) == ("failed" if failed else None)
+    progress = mushin.show(wd).progress
+    assert (progress.failed, progress.finished) == (1, True)
 
 
 def test_dead_before_start_in_a_fresh_dir_is_queued_then_failed(
