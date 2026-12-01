@@ -1,0 +1,460 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for the fixed bugs of mushin's Lightning integration:
+`HydraDDP`/`HydraFSDP`'s launcher (which entry point each child rank runs,
+the children it tracks, the stagger between them, the run dir it hands
+them), `MetricsCallback`'s series, and the experiment and checkpoint
+loaders.
+
+No GPU is needed: the launcher is driven with Lightning's single-node
+environment and `_subprocess_call` captured, as
+`tests/test_lightning_launchers.py` does, so no child process starts.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import os
+import string
+import tempfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from unittest import mock
+
+import pytest
+from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import strategies as st
+
+pytest.importorskip("pytorch_lightning")
+
+# `tmp_path` is shared by every example of a test, so each example makes its
+# own directory under it.
+_PER_EXAMPLE_DIRS = settings(
+    deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+
+# Trainer's entry points, and the private method each hands its strategy's
+# launcher (the name `_HydraReattachLauncher.launch` maps to a child's mode).
+_ENTRY_POINTS = ("fit", "validate", "test", "predict")
+
+# Any text an environment variable can hold (encodable, no NUL).
+_ENV_TEXT = st.text(st.characters(codec="utf-8", exclude_characters="\x00"), max_size=8)
+
+
+def _fresh(tmp_path) -> Path:
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+@contextlib.contextmanager
+def _launched_children(delay=None):
+    """Patch the launcher module so `launch` spawns nothing: each child's
+    `_subprocess_call` arguments, the sleeps between them, the process
+    observer's and the thread cap's arguments are recorded. The environment
+    (which `_call_children_scripts` exports into) is restored after."""
+    import mushin.lightning.launchers as L
+
+    seen = {"children": [], "sleeps": [], "observed": [], "threads": []}
+
+    def subprocess_call(local_rank, global_rank, testing, predicting, validating):
+        proc = object()  # stands in for the child's Popen
+        seen["children"].append(
+            dict(
+                local=local_rank,
+                rank=global_rank,
+                testing=testing,
+                predicting=predicting,
+                validating=validating,
+                proc=proc,
+            )
+        )
+        return proc
+
+    with mock.patch.dict(os.environ), contextlib.ExitStack() as stack:
+        # LightningEnvironment creates processes externally when LOCAL_RANK
+        # (or a rank variable) is set: cleared, so the spawning branch runs.
+        for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+            os.environ.pop(name, None)
+        if delay is None:
+            os.environ.pop("MUSHIN_DDP_LAUNCH_DELAY", None)
+        else:
+            os.environ["MUSHIN_DDP_LAUNCH_DELAY"] = delay
+        stack.enter_context(mock.patch.object(L, "_subprocess_call", subprocess_call))
+        stack.enter_context(
+            mock.patch.object(L, "sleep", lambda s: seen["sleeps"].append(s))
+        )
+        stack.enter_context(
+            mock.patch.object(
+                L,
+                "_launch_process_observer",
+                lambda procs: seen["observed"].append(procs),
+            )
+        )
+        stack.enter_context(
+            mock.patch.object(
+                L,
+                "_set_num_threads_if_needed",
+                lambda num_processes: seen["threads"].append(num_processes),
+            )
+        )
+        try:
+            yield seen
+        finally:
+            L._MUSHIN_SET_ENV.clear()
+
+
+def _impl(entry):
+    """A stand-in for the Trainer's private method for ``entry``, named as
+    Lightning names it."""
+
+    def impl():
+        return entry
+
+    impl.__name__ = f"_{entry}_impl"
+    return impl
+
+
+def _child_runs(child) -> list[str]:
+    """The Trainer methods `_pl_main`'s task calls in a child rank given the
+    flags the launcher passed it."""
+    from unittest.mock import MagicMock
+
+    from mushin.lightning._pl_main import task
+
+    trainer = MagicMock()
+    task(
+        trainer,
+        object(),
+        datamodule=None,
+        pl_testing=child["testing"],
+        pl_predicting=child["predicting"],
+        pl_validating=child["validating"],
+        pl_local_rank=child["local"],
+    )
+    return [e for e in _ENTRY_POINTS if getattr(trainer, e).called]
+
+
+@settings(deadline=None)
+@given(
+    entry=st.sampled_from(_ENTRY_POINTS),
+    devices=st.integers(min_value=1, max_value=8),
+    nodes=st.integers(min_value=1, max_value=4),
+)
+@example(entry="validate", devices=2, nodes=1)  # the reported case
+def test_every_child_rank_runs_the_entry_point_rank_0_runs(entry, devices, nodes):
+    """Whichever Trainer entry point rank 0 runs under `HydraDDP` (fit,
+    validate, test, predict), on any number of devices and nodes, each child
+    rank the launcher starts runs that same entry point, and only it.
+
+    Regression: 0.10.0 (5b1f148, #117): `trainer.validate()` was not mapped,
+    so the child ranks ran `fit` while rank 0 validated, a collective
+    mismatch that hangs or crashes."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    with _launched_children() as seen:
+        launcher = L._HydraReattachLauncher(
+            cluster_environment=LightningEnvironment(),
+            num_processes=devices,
+            num_nodes=nodes,
+        )
+        assert launcher.launch(_impl(entry), trainer=None) == entry
+    assert len(seen["children"]) == devices - 1
+    for child in seen["children"]:
+        assert _child_runs(child) == [entry]
+
+
+@settings(deadline=None)
+@given(
+    devices=st.integers(min_value=1, max_value=8),
+    nodes=st.integers(min_value=1, max_value=4),
+    node_rank=st.integers(min_value=0, max_value=3),
+    delay=st.one_of(
+        st.none(),
+        st.floats(min_value=0, max_value=60, allow_nan=False).map(repr),
+        _ENV_TEXT,
+    ),
+)
+@example(devices=4, nodes=1, node_rank=0, delay=None)
+def test_the_launcher_owns_every_child_rank_it_starts(devices, nodes, node_rank, delay):
+    """On any number of devices and nodes, the launcher keeps a handle on
+    each child rank it starts (local ranks 1 to devices - 1, with their
+    global ranks), hands that same list to Lightning's process observer,
+    which reaps them if rank 0 dies, caps each rank's thread pool for that
+    many processes, and staggers the children by one fixed delay.
+
+    Regression: 0.9.0 (78e8386, #109): `self.procs` stayed empty and no
+    observer ran, so a crash of rank 0 orphaned its children holding GPU
+    memory, and kill/signal forwarding did nothing. 0.9.0 (5cb4062, #111):
+    each child waited a random 1 to 5 s, compounding over a sweep."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    node_rank %= nodes
+    with _launched_children(delay) as seen:
+        # This node's rank, as a multi-node launch sets it; without
+        # LOCAL_RANK, Lightning's environment still spawns the children here.
+        os.environ["NODE_RANK"] = str(node_rank)
+        launcher = L._HydraReattachLauncher(
+            cluster_environment=LightningEnvironment(),
+            num_processes=devices,
+            num_nodes=nodes,
+        )
+        expected_delay = L._interrank_delay()
+        launcher.launch(_impl("fit"), trainer=None)
+    children = seen["children"]
+    assert [c["local"] for c in children] == list(range(1, devices))
+    assert [c["rank"] for c in children] == [
+        node_rank * devices + local for local in range(1, devices)
+    ]
+    assert launcher.procs == [c["proc"] for c in children]
+    assert len(seen["observed"]) == 1 and seen["observed"][0] is launcher.procs
+    assert seen["threads"] == [devices]
+    assert seen["sleeps"] == [expected_delay] * (devices - 1)
+
+
+@given(
+    raw=st.one_of(
+        st.none(),
+        st.floats(allow_nan=False, allow_infinity=False).map(repr),
+        _ENV_TEXT,
+    )
+)
+@example(raw=None)
+@example(raw="0")
+@example(raw="-3")
+def test_the_rank_stagger_is_a_fixed_tunable_delay(raw):
+    """The delay between child ranks is a function of
+    ``MUSHIN_DDP_LAUNCH_DELAY`` alone: the number it names (clamped at 0) when
+    it names a finite one, else the 1 s default; the same on every read.
+
+    Regression: 0.9.0 (5cb4062, #111): each child rank waited a random 1 to
+    5 s, which no setting could shorten."""
+    from mushin.lightning.launchers import _interrank_delay
+
+    with mock.patch.dict(os.environ):
+        os.environ.pop("MUSHIN_DDP_LAUNCH_DELAY", None)
+        if raw is not None:
+            os.environ["MUSHIN_DDP_LAUNCH_DELAY"] = raw
+        reads = [_interrank_delay() for _ in range(3)]
+    try:
+        named = float(raw) if raw is not None else None
+    except ValueError:
+        named = None
+    if named is None:
+        expected = 1.0
+    elif math.isnan(named):
+        expected = 0.0  # `max(0.0, nan)`: a NaN delay waits nothing
+    else:
+        expected = max(0.0, named)
+    assert reads == [expected] * 3
+
+
+# Characters a Windows file name may hold (none of `<>:"/\|?*`), less `$`,
+# which OmegaConf would read as the start of an interpolation.
+_WINDOWS_NAME_CHARS = string.ascii_letters + string.digits + " -_.=,'()[]{}+!@#%&;~`"
+_WINDOWS_PATHS = st.builds(
+    lambda drive, parts: PureWindowsPath(f"{drive}:\\", *parts),
+    st.sampled_from("CDZ"),
+    st.lists(
+        st.text(_WINDOWS_NAME_CHARS, min_size=1, max_size=10).filter(str.strip),
+        min_size=1,
+        max_size=4,
+    ),
+)
+
+
+@given(
+    path=st.one_of(
+        _WINDOWS_PATHS, _WINDOWS_PATHS.map(lambda p: PurePosixPath(p.as_posix()))
+    )
+)
+@example(path=PureWindowsPath(r"C:\Users\me\out"))
+@example(path=PureWindowsPath(r"C:\runs\lr=0.1, it's"))
+def test_a_relaunched_ranks_run_dir_reads_back_as_the_jobs_dir(path):
+    """The ``hydra.run.dir`` a child rank is relaunched with, read back by
+    Hydra's override parser and then by OmegaConf, is the job's dir with
+    forward slashes, for any Windows path (and its POSIX form).
+
+    Regression: 0.9.0 (5cb4062, #111): the override held the raw Windows
+    path, whose backslashes Hydra's quoted grammar reads as escapes."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from omegaconf import OmegaConf
+
+    from mushin.lightning.launchers import _hydra_run_dir_override
+
+    override = f"hydra.run.dir={_hydra_run_dir_override(path)}"
+    read = OverridesParser.create().parse_overrides([override])[0].value()
+    assert read == path.as_posix()
+    assert OmegaConf.create({"d": read}).d == path.as_posix()
+
+
+# --- MetricsCallback -----------------------------------------------------------
+
+_ROUNDS = st.lists(
+    st.dictionaries(
+        st.sampled_from(["loss", "acc", "f1", "epoch", "val/x"]),
+        st.one_of(
+            st.floats(allow_nan=False, allow_infinity=False, width=32),
+            st.integers(min_value=-(10**6), max_value=10**6),
+        ),
+        max_size=4,
+    ),
+    min_size=1,
+    max_size=6,
+)
+
+
+@given(rounds=_ROUNDS, tensors=st.booleans(), with_epoch=st.booleans())
+# The reported case: a metric logged only from the second round on.
+@example(
+    rounds=[{"loss": 1.0}, {"loss": 0.5, "acc": 0.9}], tensors=False, with_epoch=True
+)
+def test_every_metric_series_stays_aligned_to_the_rounds(rounds, tensors, with_epoch):
+    """After any sequence of rounds, each logging any subset of metrics,
+    every series `MetricsCallback` keeps has one entry per round: the
+    round's value, or NaN where it logged none; with the epoch axis, the
+    ``epoch`` series is the callback's own, whatever a user metric of that
+    name says.
+
+    Regression: 0.4.0 (cf10162, #49): a metric absent from a round was not
+    padded, so the series fell out of step with the epoch axis and
+    `list index == epoch` no longer held."""
+    # A first round that logs nothing, off the epoch axis, is the xfail below.
+    assume(with_epoch or rounds[0])
+    _assert_aligned(rounds, tensors, with_epoch)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "new bug: off the epoch axis (on_test_end), rounds that log nothing "
+        "before the first metric leave no trace, so the series are shorter "
+        "than the rounds recorded and index != round"
+    ),
+)
+@given(
+    empty=st.integers(min_value=1, max_value=3),
+    rounds=_ROUNDS.filter(lambda rs: rs[0]),
+)
+@example(empty=1, rounds=[{"loss": 0.0}])
+def test_a_test_round_that_logs_nothing_still_counts(empty, rounds):
+    """Off the epoch axis too (test rounds), a round that logs no metric is
+    a round: the series that start later are backfilled with NaN for it.
+
+    Regression: none yet; found by this property (cf10162, #49, aligns the
+    series to the rounds, but counts the rounds from the series kept)."""
+    _assert_aligned([{}] * empty + rounds, False, False)
+
+
+def _assert_aligned(rounds, tensors, with_epoch):
+    import torch
+
+    from mushin.lightning import MetricsCallback
+
+    callback = MetricsCallback()
+    stored = callback.val_metrics
+    for epoch, metrics in enumerate(rounds):
+        logged = {
+            k: torch.tensor(float(v)) if tensors else v for k, v in metrics.items()
+        }
+        callback._record(stored, logged, epoch if with_epoch else None)
+    names = {k for r in rounds for k in r if not (with_epoch and k == "epoch")}
+    assert set(stored) == names | ({"epoch"} if with_epoch else set())
+    for name, series in stored.items():
+        assert len(series) == len(rounds)
+        for epoch, (value, metrics) in enumerate(zip(series, rounds)):
+            if with_epoch and name == "epoch":
+                assert value == epoch
+            elif name in metrics:
+                assert value == pytest.approx(float(metrics[name]), nan_ok=False)
+            else:
+                assert math.isnan(value)
+
+
+# --- loading experiments and checkpoints ---------------------------------------
+
+
+@st.composite
+def _experiment_dirs(draw):
+    """A multirun's job dirs (Hydra's numbered ones, or a nested custom
+    subdir), each with a `.hydra/config.yaml`, some with the DDP child
+    ranks' own config dirs beside it."""
+    nested = draw(st.booleans())
+    n = draw(st.integers(min_value=1, max_value=4))
+    jobs = [f"a_{i}/b_{i % 2}" if nested else str(i) for i in range(n)]
+    ranks = draw(
+        st.lists(st.integers(min_value=0, max_value=3), min_size=n, max_size=n)
+    )
+    return list(zip(jobs, ranks))
+
+
+@_PER_EXAMPLE_DIRS
+@given(layout=_experiment_dirs())
+@example(layout=[("0", 1), ("1", 1)])  # DDP jobs of two ranks each
+def test_each_job_loads_with_its_own_dir_and_config(tmp_path, layout):
+    """`load_experiment` over a multirun returns one experiment per job dir,
+    each naming that job's own dir and holding that job's own config, however
+    many DDP child ranks wrote their configs beside it.
+
+    Regression: 0.4.0 (cf10162, #49): a job with child ranks' configs loaded
+    with cfg=None, and every job was labeled with the shared sweep root."""
+    import yaml
+
+    from mushin._utils import load_experiment
+
+    root = _fresh(tmp_path)
+    for i, (job, ranks) in enumerate(layout):
+        hydra = root / job / ".hydra"
+        hydra.mkdir(parents=True)
+        (hydra / "config.yaml").write_text(yaml.safe_dump({"job": i, "lr": i / 10}))
+        for rank in range(1, ranks + 1):
+            child = root / job / f".pl_hydra_rank_{rank}"
+            child.mkdir()
+            (child / "config.yaml").write_text(yaml.safe_dump({"rank": rank}))
+    loaded = load_experiment(root)
+    exps = loaded if isinstance(loaded, list) else [loaded]
+    by_dir = {Path(e.working_dir): e for e in exps}
+    assert set(by_dir) == {(root / job).absolute() for job, _ in layout}
+    for i, (job, _) in enumerate(layout):
+        cfg = by_dir[(root / job).absolute()].cfg
+        assert cfg is not None and cfg.job == i
+
+
+@_PER_EXAMPLE_DIRS
+@given(
+    keys=st.sets(
+        st.text(string.ascii_letters + "._", min_size=1, max_size=8), max_size=4
+    ),
+    wanted=st.text(string.ascii_letters + "._", min_size=1, max_size=8),
+    attr=st.text(string.ascii_lowercase, min_size=1, max_size=8).map(
+        lambda s: f"no_{s}"
+    ),
+)
+@example(keys={"state_dict"}, wanted="model", attr="no_backbone")
+def test_a_checkpoint_that_cannot_be_loaded_says_why(tmp_path, keys, wanted, attr):
+    """Loading weights under a key the checkpoint lacks raises a `KeyError`
+    that names every key it has; into an attribute the model lacks, an
+    `AttributeError` naming it; from an experiment dir that does not exist,
+    a `FileNotFoundError`: never a bare assert, which `python -O` strips.
+
+    Regression: 0.9.0 (78e8386, #109): each was a bare `assert`, so the
+    error said nothing, and under `-O` the load went on to fail elsewhere."""
+    import torch
+
+    from mushin._utils import load_experiment, load_from_checkpoint
+
+    keys = keys - {wanted}
+    path = _fresh(tmp_path) / "weights.ckpt"
+    torch.save({k: {"w": torch.zeros(1)} for k in keys}, path)
+    model = torch.nn.Module()
+    with pytest.raises(KeyError) as missing:
+        load_from_checkpoint(model, ckpt=path, weights_key=wanted)
+    for key in keys:
+        assert repr(key) in str(missing.value)
+    torch.save({}, path)
+    with pytest.raises(AttributeError, match=attr):
+        load_from_checkpoint(model, ckpt=path, model_attr=attr)
+    with pytest.raises(FileNotFoundError):
+        load_experiment(path.parent / "no-such-dir")
