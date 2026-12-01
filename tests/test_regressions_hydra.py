@@ -180,34 +180,49 @@ class _Seed(MultiRunMetricsWorkflow):
         return dict(val=float(seed))
 
 
+#: Config names run() may store its task's config under.
+_CONFIG_NAMES = ["mushin_workflow", "mushin_regress_a", "mushin_regress_b"]
+
+
 @_SWEEP
 @given(
-    names=st.lists(
-        st.sampled_from(["mushin_workflow", "mushin_regress_a", "mushin_regress_b"]),
-        min_size=1,
-        max_size=3,
-    ),
+    names=st.lists(st.sampled_from(_CONFIG_NAMES), min_size=1, max_size=3),
     takes_replace=st.booleans(),
+    own=st.sets(st.sampled_from(_CONFIG_NAMES)),
 )
-@example(names=["mushin_workflow", "mushin_workflow"], takes_replace=False).via(
-    "#437: a second run() in one process re-stored its config"
-)
-def test_any_number_of_runs_in_one_process_store_their_configs_without_a_warning(
-    tmp_path, names, takes_replace
+@example(
+    names=["mushin_workflow", "mushin_workflow"],
+    takes_replace=False,
+    own={"mushin_workflow"},
+).via("#437: a second run() in one process re-stored its config")
+def test_any_number_of_runs_in_one_process_leave_the_config_store_as_they_found_it(
+    tmp_path, names, takes_replace, own
 ):
     """For any sequence of run() calls in one process, under any config
-    names, on a store that takes ``replace=`` or not, with Hydra 1.4's
-    warning for a name stored twice in place: no run shows a warning, and
-    the store ends holding each name.
+    names, some of which hold a config the caller stored itself, on a store
+    that takes ``replace=`` or not, with Hydra 1.4's warning for a name
+    stored twice in place: no run shows a warning, and the store ends as it
+    began, holding the caller's own configs (the same objects) and none of
+    the runs'.
 
     Regression: unreleased (77312ef, #437): each run() stored its config
     under its name again, which Hydra 1.4 warns of (and 1.5 will refuse);
     and Hydra 1.4 warned over the default version_base at every call.
+    Regression: unreleased (34a40cd, found in review): a run() left its
+    task's config stored under its name, in place of the config a caller
+    (a `@hydra.main` app, which composes it later) had stored there.
     """
     from hydra.core.config_store import ConfigStore
 
+    def stored():
+        repo = ConfigStore.instance().repo
+        return {name: repo.get(f"{name}.yaml") for name in _CONFIG_NAMES}
+
     base = _fresh(tmp_path)
     try:
+        for name in own:
+            _hydra.store_config(name, {"mine": name})
+        before = stored()
         with (
             pytest.MonkeyPatch.context() as mp,
             warnings.catch_warnings(record=True) as seen,
@@ -221,10 +236,12 @@ def test_any_number_of_runs_in_one_process_store_their_configs_without_a_warning
                     config_name=name,
                 )
         assert _shown(seen) == []
-        for name in names:
-            assert f"{name}.yaml" in ConfigStore.instance().repo
+        after = stored()
+        assert after.keys() == before.keys()
+        for name, node in before.items():
+            assert after[name] is node, name
     finally:
-        for name in set(names) - {"mushin_workflow"}:
+        for name in _CONFIG_NAMES:
             forget_config(name)
 
 

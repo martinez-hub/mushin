@@ -303,10 +303,10 @@ def _composed_for_launch(
     override names an option, not a value, and a swept group picks each
     job's schema for what lies under it, while this config holds only its
     default's. ``cfg`` is stored and Hydra initialized as `launch` does it
-    (`mushin._hydra.initialized`), which replaces what is stored under
-    ``config_name`` (`launch` stores it again, after this) and clears
-    Hydra's global state on its way out. A compose that fails here fails in
-    ``launch`` too, from the same inputs, so it is not caught."""
+    (`mushin._hydra.initialized`), which puts the caller's Hydra state back
+    on its way out, what the store held under ``config_name`` included
+    (`launch` stores ``cfg`` again, after this). A compose that fails here
+    fails in ``launch`` too, from the same inputs, so it is not caught."""
     from hydra.types import RunMode
 
     with initialized(
@@ -4671,7 +4671,10 @@ class BaseWorkflow:
             will remove Hydra's capability for validation with structured configurations.
 
         config_name : str (default: "mushin_workflow")
-            Name of the stored configuration in Hydra's ConfigStore API.
+            Name of the stored configuration in Hydra's ConfigStore API. It
+            is stored there for the launch only: afterwards the store holds
+            under this name what it held before (a config of the caller's
+            own, or nothing).
 
         job_name : str (default: "mushin_workflow")
             Name of job for logging.

@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Property tests for the remaining fixed bugs of the launchers area: the
 console mushin prints to, the accelerator provenance records, the tuning
-pins, and the working directory each launched cell runs in.
+pins, and the Hydra state of the process that calls run(), a `@hydra.main`
+app's included. (Each cell running in its own working directory, #82, is
+pinned in tests/test_regressions_hydra.py.)
 """
 
 from __future__ import annotations
@@ -12,7 +14,6 @@ import io
 import json
 import string
 import tempfile
-import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -22,6 +23,13 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from mushin import multirun
+from mushin._hydra import (
+    VERSION_BASE_DEFAULT,
+    forget_config,
+    hydra_at_least_14,
+    store_config,
+    version_base_kwargs,
+)
 from mushin.workflows import MultiRunMetricsWorkflow
 
 # `tmp_path` is shared by every example of a test, so each example makes its
@@ -542,57 +550,7 @@ def test_a_pin_path_that_cannot_be_read_is_refused_with_how_to_recover(
     assert isinstance(info.value.__cause__, OSError)
 
 
-# --- each cell in its own working directory (#82) ------------------------------
-
-
-def _marking_task(x):
-    # Written into the working directory the cell runs in.
-    Path("ran_here.txt").write_text(str(x))
-    return dict(v=float(x))
-
-
-@settings(
-    max_examples=4,  # each example runs a sweep
-    deadline=None,
-    suppress_health_check=[HealthCheck.function_scoped_fixture],
-)
-@given(
-    xs=st.lists(
-        st.integers(min_value=-100, max_value=100), min_size=1, max_size=3, unique=True
-    ),
-    version_base=st.sampled_from(["1.1", "1.2", "1.3", None]),
-)
-@example(xs=[1, 2], version_base="1.1")  # the reported case
-def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
-    tmp_path, xs, version_base
-):
-    """Under any ``version_base``, a sweep runs each cell in its own job dir
-    (its files land there, and its metrics are its own) and Hydra issues no
-    warning that it will stop changing the working directory.
-
-    Regression: 0.6.0 (66fb7dd, #82): `run` left ``hydra.job.chdir`` unset,
-    so every sweep emitted Hydra's "Future Hydra versions will no longer
-    change working directory at job runtime" deprecation warning."""
-    from mushin import multirun
-    from mushin.workflows import MultiRunMetricsWorkflow
-
-    class Marking(MultiRunMetricsWorkflow):
-        task = staticmethod(_marking_task)
-
-    base = _fresh(tmp_path)
-    wf = Marking()
-    # Contained: a cell that ran in the process's cwd would write here.
-    with contextlib.chdir(base), warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("always")
-        wf.run(x=multirun(xs), working_dir=str(base / "wd"), version_base=version_base)
-    assert not [w for w in seen if "working directory" in str(w.message)]
-    marks = sorted(int(p.read_text()) for p in (base / "wd").glob("*/ran_here.txt"))
-    assert marks == sorted(xs)
-    assert not (base / "ran_here.txt").exists()
-    assert wf.to_xarray()["v"].values.tolist() == [float(x) for x in xs]
-
-
-# --- the caller's HydraConfig survives a sweep (found here) -------------------
+# --- the caller's Hydra state survives a sweep (found here) -------------------
 
 
 class _Leaves(MultiRunMetricsWorkflow):
@@ -611,43 +569,74 @@ def _caller_hydra_config(job_name: str):
     return cfg
 
 
-@pytest.mark.parametrize(
-    "launcher_kwargs",
-    [
-        pytest.param({}, id="basic"),
-        pytest.param(
-            dict(launcher="joblib", launcher_config={"n_jobs": 2}), id="joblib-2"
-        ),
-        pytest.param(
-            dict(launcher="joblib", launcher_config={"n_jobs": 1}), id="joblib-1"
-        ),
-        pytest.param(
-            dict(
-                launcher="joblib",
-                launcher_config={"n_jobs": 2, "backend": "threading"},
-            ),
-            id="joblib-threading",
-        ),
-    ],
-)
+#: The version bases an app's VersionBase can hold on this Hydra: Hydra 1.4
+#: refuses one below 1.3, and its own is 1.4.
+_VERSION_BASES = ["1.3", "1.4"] if hydra_at_least_14() else ["1.1", "1.2", "1.3"]
+
+
+def _as_version_base(text: str):
+    """``text`` as this Hydra's VersionBase holds a version: a string on
+    Hydra 1.4, a ``packaging`` Version on Hydra 1.3."""
+    if hydra_at_least_14():
+        return text
+    from packaging.version import Version
+
+    return Version(text)
+
+
+def _store_entries(repo, prefix: str = "") -> dict:
+    """Each entry of a ConfigStore's table, by its path, as the id of the
+    node stored there."""
+    entries = {}
+    for key, value in repo.items():
+        if isinstance(value, dict):
+            entries.update(_store_entries(value, f"{prefix}{key}/"))
+        else:
+            entries[f"{prefix}{key}"] = id(value)
+    return entries
+
+
+#: The launchers each sweep below runs under: Hydra's basic one, and joblib's
+#: in other processes and in this one (``n_jobs=1``). No joblib launcher runs
+#: its jobs on threads (tests/test_upstream_internals.py pins it).
+_LAUNCHERS = [
+    pytest.param({}, id="basic"),
+    pytest.param(dict(launcher="joblib", launcher_config={"n_jobs": 2}), id="joblib-2"),
+    pytest.param(dict(launcher="joblib", launcher_config={"n_jobs": 1}), id="joblib-1"),
+]
+
+
+@pytest.mark.parametrize("launcher_kwargs", _LAUNCHERS)
 @settings(_PER_EXAMPLE_DIRS, max_examples=4)  # each example runs two sweeps
 @given(
     caller=st.none() | st.text(string.ascii_letters, min_size=1, max_size=8),
     in_app=st.booleans(),
+    version_base=st.sampled_from(_VERSION_BASES),
+    job_name=st.text(string.ascii_letters, min_size=1, max_size=8),
+    own_config=st.booleans(),
 )
-@example(caller=None, in_app=False)
-@example(caller="app", in_app=True)
-def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
-    tmp_path, launcher_kwargs, caller, in_app
+@example(caller=None, in_app=False, version_base="1.3", job_name="x", own_config=False)
+@example(
+    caller="app",
+    in_app=True,
+    version_base=_VERSION_BASES[0],
+    job_name="an_app",
+    own_config=True,
+)
+def test_a_sweep_leaves_the_callers_hydra_state_as_it_found_it(
+    tmp_path, launcher_kwargs, caller, in_app, version_base, job_name, own_config
 ):
     """Whatever Hydra state the calling process holds (no HydraConfig, or
-    an app's own, and Hydra initialized or not, as inside a `@hydra.main`
-    app's body), two run()s in a row leave it as it was, under every
-    launcher, one that runs its jobs in the caller's process (joblib with
-    ``n_jobs=1``, or with its threading backend where the plugin honours
-    it) included: the same HydraConfig config, the same ConfigStore, and the
-    same GlobalHydra holding the same Hydra (or none). The second run() is
-    the proof that the first left Hydra fit to launch again.
+    an app's own; Hydra initialized or not, as inside a `@hydra.main` app's
+    body; any version base and job name; a config of its own stored under
+    the name run() stores its task's config under, or none), two run()s in
+    a row leave it as it was, under every launcher, one that runs its jobs
+    in the caller's process (joblib with ``n_jobs=1``) included: the same
+    HydraConfig config, the same ConfigStore holding the same entries, the
+    same GlobalHydra holding the same Hydra (or none), and the same
+    VersionBase and JobRuntime holding the same version base and job name.
+    The second run() is the proof that the first left Hydra fit to launch
+    again.
 
     Regression: unreleased (found with this property): joblib's in-process
     job installs the driver's whole Singleton state, a deep copy, so
@@ -656,32 +645,62 @@ def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
     `${hydra:...}` override resolved against it. Regression: 0.2.0 or
     earlier (on main, 856d5c9, and before #441 under hydra-zen's launch): a
     run() with Hydra initialized, as in an app, raised "GlobalHydra is
-    already initialized"."""
+    already initialized". Regression: unreleased (34a40cd, found in review):
+    a run() set VersionBase and JobRuntime to its own version base and job
+    name and left them so, and left its task's config stored in place of
+    the caller's own."""
     from hydra import initialize
     from hydra.core.config_store import ConfigStore
     from hydra.core.global_hydra import GlobalHydra
     from hydra.core.hydra_config import HydraConfig
+    from hydra.core.plugins import Plugins
+    from hydra.core.utils import JobRuntime
+    from hydra.version import VersionBase
 
     def installed():
-        # Read the singleton afresh each time: a launch can replace the
-        # HydraConfig object itself (joblib's in-process job restores the
-        # driver's whole Singleton state), so a reference taken before the
-        # run would not see what the caller sees after it.
+        # Read the singletons afresh each time: a launch can replace the
+        # objects themselves (joblib's in-process job restores the driver's
+        # whole Singleton state), so a reference taken before the run would
+        # not see what the caller sees after it.
         cfg = HydraConfig.instance().cfg
-        return None if cfg is None else cfg.hydra.job.name
+        return {
+            "hydra_config": None if cfg is None else cfg.hydra.job.name,
+            "version_base": VersionBase.instance().version_base,
+            "job_name": JobRuntime.instance().get("name"),
+            "store": _store_entries(ConfigStore.instance().repo),
+        }
 
+    # Hydra stores each plugin's configs when it first scans for plugins,
+    # which a process's first launch does: scanned here, before the state is
+    # taken, so the store holds them already.
+    Plugins.instance()
     saved = HydraConfig.instance().cfg
+    version = VersionBase.instance()
+    saved_version_base = version.version_base
+    runtime = JobRuntime.instance()
+    saved_job_name = runtime.get("name")
     app = (
-        initialize(version_base=None, config_path=None, job_name="an_app")
+        initialize(
+            config_path=None,
+            job_name="an_app",
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
+        )
         if in_app
         else contextlib.nullcontext()
     )
     try:
         with app:
+            if own_config:
+                store_config("mushin_workflow", {"mine": 1})
             if caller is None:
                 HydraConfig.instance().cfg = None
             else:
                 HydraConfig.instance().set_config(_caller_hydra_config(caller))
+            # As an app's `@hydra.main(version_base=...)` and its job name
+            # leave them; set on the objects, as `initialize` does, which on
+            # Hydra 1.4 warns of any version_base passed to it.
+            version.setbase(_as_version_base(version_base))
+            runtime.set("name", job_name)
             before = installed()
             store = ConfigStore.instance()
             global_hydra = GlobalHydra.instance()
@@ -695,21 +714,34 @@ def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
                 )
                 assert installed() == before
                 assert ConfigStore.instance() is store
+                assert VersionBase.instance() is version
+                assert JobRuntime.instance() is runtime
                 assert GlobalHydra.instance() is global_hydra
                 assert GlobalHydra.instance().hydra is hydra
     finally:
         HydraConfig.instance().cfg = saved
+        version.version_base = saved_version_base
+        runtime.set("name", saved_job_name)
+        forget_config("mushin_workflow")
 
 
-#: A `@hydra.main` app whose body runs a sweep twice and reports its own
-#: Hydra state before and after, and whether its own log still gets its lines.
+#: A `@hydra.main` app, run as a multirun of two jobs on Hydra's basic
+#: launcher (so in one process, one after the other), each of which runs a
+#: sweep twice and reports its own Hydra state before and after, and logs a
+#: line before and after its sweeps: to its job's log, a FileHandler in mode
+#: 'w' (`hydra.job_logging.handlers.file.mode=w`), and to a MemoryHandler
+#: whose target writes `buffered.log` in its job's dir, which logging flushes
+#: when the next job configures logging, or at exit.
 _APP = """
-import json, logging, os
+import json, logging, logging.handlers, os
 
 import hydra
+from hydra import compose
 from hydra.core.config_store import ConfigStore
 from hydra.core.global_hydra import GlobalHydra
 from hydra.core.hydra_config import HydraConfig
+from hydra.core.utils import JobRuntime
+from hydra.version import getbase
 
 from mushin import multirun
 from mushin._hydra import patch_hydra_main_parser
@@ -722,76 +754,143 @@ class W(MultiRunMetricsWorkflow):
         return dict(v=float(x))
 
 
+# The app's own config, under the name run() stores its task's config under.
+ConfigStore.instance().store(name="mushin_workflow", node={"mine": 1})
+
+
 def state():
     global_hydra = GlobalHydra.instance()
+    hydra_config = HydraConfig.get()
+    composed = compose("mushin_workflow", return_hydra_config=True)
     return {
-        "hydra_config": [HydraConfig.get().job.name, HydraConfig.get().runtime.output_dir],
+        "hydra_config": [hydra_config.job.name, hydra_config.runtime.output_dir],
         "global_hydra": [id(global_hydra), id(global_hydra.hydra)],
         "search_path": [
             [s.provider, s.path] for s in global_hydra.config_loader().get_sources()
         ],
         "config_store": id(ConfigStore.instance()),
         "root_handlers": [id(h) for h in logging.getLogger().handlers],
+        "version_base": str(getbase()),
+        "job_runtime": JobRuntime.instance().get("name"),
+        "composed": [
+            composed.hydra.job.name,
+            str(composed.hydra.runtime.version_base),
+            composed.mine,
+        ],
+        "in_job_dir": os.path.samefile(os.getcwd(), hydra_config.runtime.output_dir),
     }
 
 
-@hydra.main(version_base=None)
 def main(cfg):
+    out = HydraConfig.get().runtime.output_dir
+    buffered = logging.getLogger("buffered")
+    buffered.propagate = False
+    buffered.addHandler(
+        logging.handlers.MemoryHandler(
+            capacity=1000,
+            flushLevel=logging.CRITICAL,
+            target=logging.FileHandler(os.path.join(out, "buffered.log"), mode="w"),
+        )
+    )
+    for log in (logging.getLogger("app"), buffered):
+        log.info("the app's line, before its sweeps")
     before = state()
     launcher = json.loads(os.environ["LAUNCHER"])
     results = []
     for i in range(2):
         w = W()
-        w.run(x=multirun([1, 2]), working_dir=f"sweep{i}", **launcher)
+        w.run(
+            x=multirun([1, 2]), working_dir=os.path.join(out, f"sweep{i}"), **launcher
+        )
         results.append(w.to_xarray()["v"].values.tolist())
-    logging.getLogger("app").info("the app's line, after its sweeps")
+    for log in (logging.getLogger("app"), buffered):
+        log.info("the app's line, after its sweeps")
     print("REPORT:" + json.dumps({"before": before, "after": state(), "results": results}))
 
 
+version_base = os.environ["APP_VERSION_BASE"]
 patch_hydra_main_parser()
-main()
+hydra.main(**({"version_base": version_base} if version_base else {}))(main)()
 """
 
 
-@pytest.mark.parametrize(
-    "launcher",
-    [
-        pytest.param({}, id="basic"),
-        pytest.param(
-            {"launcher": "joblib", "launcher_config": {"n_jobs": 1}}, id="joblib-1"
-        ),
-        pytest.param(
-            {"launcher": "joblib", "launcher_config": {"n_jobs": 2}}, id="joblib-2"
-        ),
-    ],
-)
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
 def test_a_hydra_app_runs_sweeps_and_keeps_its_own_hydra_state(tmp_path, launcher):
-    """A real `@hydra.main` app whose body calls run() twice: both sweeps
-    run, and afterwards the app's HydraConfig, its GlobalHydra (the same
-    object, holding the same Hydra, with the same config search path), its
-    ConfigStore and its logging handlers are as before, and a line it logs
-    lands in its own log. Regression: on main (856d5c9), and before #441
-    under hydra-zen's launch, the first run() raised "GlobalHydra is already
-    initialized"."""
+    """A real `@hydra.main` app, run as a multirun of two jobs in one
+    process, each of whose bodies calls run() twice: every sweep runs, and
+    afterwards each job's HydraConfig, its GlobalHydra (the same object,
+    holding the same Hydra, with the same config search path), its
+    ConfigStore (and the config the app stored under run()'s config name),
+    its version base and job name (what a `compose` reads too) and its
+    logging handlers are as before; each line it logs before and after its
+    sweeps lands in its own log, opened in mode 'w', and through a
+    MemoryHandler; and the second job starts as the first did, with the
+    app's job name, version base and working directory.
+
+    Regression: on main (856d5c9), and before #441 under hydra-zen's
+    launch, the first run() raised "GlobalHydra is already initialized".
+    Regression: unreleased (34a40cd, found in review): the launch closed the
+    app's handlers and put them back closed, and a closed mode-'w'
+    FileHandler never reopens, nor does a MemoryHandler get its target back,
+    so the app's later lines were lost with no error; and the launch left
+    VersionBase and JobRuntime as it set them, so the app's next job was
+    named after the sweep, logged to its file, and, where the app's version
+    base differed from run()'s, ran in another working directory."""
     import os
     import subprocess
     import sys
 
     script = tmp_path / "an_app.py"
     script.write_text(_APP, encoding="utf-8")
+    env = {**os.environ, "LAUNCHER": json.dumps(launcher)}
+    if hydra_at_least_14():
+        # Hydra 1.4 deprecates any version_base: the app passes none, and
+        # holds Hydra's own, 1.4, as run() does.
+        env["APP_VERSION_BASE"] = ""
+    else:
+        # One that differs from run()'s ("1.3"), and under which Hydra 1.3
+        # changes into each job's dir by default. Hydra 1.3 warns that this
+        # default is deprecated, an error under the variable below, which
+        # only the Hydra 1.4 pre-release job sets.
+        env["APP_VERSION_BASE"] = "1.1"
+        env.pop("HYDRA_DEPRECATION_WARNINGS_AS_ERRORS", None)
+    sweep = tmp_path / "app_out"
     done = subprocess.run(
-        [sys.executable, str(script), f"hydra.run.dir={tmp_path / 'app_out'}"],
+        [
+            sys.executable,
+            str(script),
+            "--multirun",
+            "+a=1,2",
+            f"hydra.sweep.dir={sweep}",
+            "+hydra.job_logging.handlers.file.mode=w",
+        ],
         cwd=tmp_path,
-        env={**os.environ, "LAUNCHER": json.dumps(launcher)},
+        env=env,
         capture_output=True,
         text=True,
         timeout=600,
     )
     assert done.returncode == 0, done.stderr[-3000:]
-    (line,) = [x for x in done.stdout.splitlines() if x.startswith("REPORT:")]
-    report = json.loads(line[len("REPORT:") :])
-    assert report["results"] == [[1.0, 2.0], [1.0, 2.0]]
-    assert report["after"] == report["before"]
-    assert report["before"]["hydra_config"] == ["an_app", str(tmp_path / "app_out")]
-    log = (tmp_path / "app_out" / "an_app.log").read_text(encoding="utf-8")
-    assert "the app's line, after its sweeps" in log
+    reports = [
+        json.loads(x[len("REPORT:") :])
+        for x in done.stdout.splitlines()
+        if x.startswith("REPORT:")
+    ]
+    assert len(reports) == 2
+    app_version_base = env["APP_VERSION_BASE"] or "1.4"
+    for num, report in enumerate(reports):
+        assert report["results"] == [[1.0, 2.0], [1.0, 2.0]]
+        assert report["after"] == report["before"]
+        before = report["before"]
+        assert before["hydra_config"] == ["an_app", str(sweep / str(num))]
+        assert before["job_runtime"] == "an_app"
+        assert before["version_base"] == app_version_base
+        assert before["composed"] == ["an_app", app_version_base, 1]
+        # Hydra 1.3 under version_base 1.1 changes into the job's dir; 1.4
+        # never does by default.
+        assert before["in_job_dir"] is (not hydra_at_least_14())
+        for log in ("an_app.log", "buffered.log"):
+            lines = (sweep / str(num) / log).read_text(encoding="utf-8")
+            assert lines.count("the app's line, before its sweeps") == 1, log
+            assert lines.count("the app's line, after its sweeps") == 1, log
+    assert sorted(p.name for p in sweep.iterdir() if p.is_dir()) == ["0", "1"]

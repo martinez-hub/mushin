@@ -458,9 +458,13 @@ Code written against hydra-zen's pieces keeps working in this release:
 `run()` can be called from the body of a `@hydra.main` app, as often as you
 like. Each sweep is launched with Hydra's global state set aside, and the
 app's is put back afterwards, an error included: its `HydraConfig`, its
-initialized Hydra (with its config search path), its `ConfigStore` and the
-logging it configured, so its own log keeps getting its lines. Each sweep
-logs to its jobs' logs as it would outside an app.
+initialized Hydra (with its config search path), its version base and job
+name (which a later `compose`, and the app's next job in a multirun, read),
+its `ConfigStore` (a config the app stored under `run()`'s `config_name`
+included) and the logging it configured. The app's log handlers are kept
+open through the sweep rather than closed by it, so its own log keeps
+getting its lines, a file opened in mode `"w"` and a buffering handler
+included. Each sweep logs to its jobs' logs as it would outside an app.
 
 ## Hydra 1.4
 
