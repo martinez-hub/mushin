@@ -315,7 +315,8 @@ def test_a_dead_cells_record_says_what_the_run_reports(
     dir agrees with what the run reports afterwards: a record this run wrote
     for the job says 'completed' only when the run took its result, a cell
     the run fails loses its metrics file unless another job's record names
-    it, and a record of another run or another cell stays as it was.
+    it, a record another run left is replaced by this run's end, and this
+    run's record of another cell stays as it was.
 
     Regression: 0.20.0 (#408): a completed record the run could not take
     (a job of several tasks one of which died, a result submitit could not
@@ -364,13 +365,17 @@ def test_a_dead_cells_record_says_what_the_run_reports(
         assert isinstance(value, _SkippedRun) and _files(cell) == before
         return
     _assert_failed(status, value, dead, on_error)
-    if prior is None or prior["status"] == "running" or own:
+    this_run = prior is not None and prior["run_id"] == RUN
+    if prior is None or prior["status"] == "running" or own or not this_run:
         if own and prior["status"] in ("failed",):
             assert _files(cell) == before  # already says what the run says
             return
-        # The job's end, as the run reports it.
+        # The job's end, as the run reports it, over any record another run
+        # left: a resume submits a cell only when that one cannot stand.
         assert after["status"] == "failed"
         assert (after["run_id"], after["job_id"]) == (RUN, JOB)
+        if not own:
+            assert same_cell(after["combo"], THIS)
         another_jobs_file = (
             own
             and prior["status"] == "completed"
@@ -383,7 +388,8 @@ def test_a_dead_cells_record_says_what_the_run_reports(
             error = (cell / "mushin_error.txt").read_text(encoding="utf-8")
             assert dead.summary in error
     else:
-        # Another run's end, or another cell's: a resume may reuse it.
+        # This run's end of another cell, in a dir the cells of one job
+        # share: that cell's job wrote it.
         assert _files(cell) == before
 
 
@@ -399,7 +405,7 @@ def test_show_never_lists_an_earlier_runs_end_for_a_cell_this_run_failed(
 ):
     """A job that died before its cell started, in a dir an earlier run left
     its end in: `show` lists no end for the cell but the failure this run
-    reports (the earlier record stays for a resume to reuse).
+    reports (this run's record replaces the earlier one).
 
     Regression: 0.20.0 (#408): nothing in the dir named this run, so a
     reload and `show` returned the earlier run's result for the cell."""

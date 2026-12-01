@@ -607,6 +607,7 @@ if _plugin_launcher is not None:
                 _summary(job, exc, self.params),
                 keepable=_keepable(job, exc),
                 job=_entry_of(job),
+                unstarted_summary=_summary(job, exc, self.params, unstarted=True),
             )
             with self._composed(overrides, idx, str(job.job_id)) as ret:
                 # Inside: the cell's config-group choices come from the
@@ -1086,7 +1087,7 @@ if _plugin_launcher is not None:
             f"the job's logs are in {folder} ...]\n{message[-_TAIL_CHARS:]}"
         )
 
-    def _summary(job, exc, params) -> str:
+    def _summary(job, exc, params, *, unstarted=False) -> str:
         """One line, shaped like the `repr` of a task's exception, for the
         manifest, the failures list and the warning; submitit's own message,
         with the job's error stream (its start and end when long), goes to
@@ -1094,7 +1095,9 @@ if _plugin_launcher is not None:
         for a job that pickled an error instead of a result (it could not
         import the task, say, or save its result); the line says so and
         leaves the error to that file, since reading it from the traceback's
-        text named the wrong exception for some tracebacks."""
+        text named the wrong exception for some tracebacks. ``unstarted``:
+        the line for a job whose runner never started (it wrote no record of
+        its own), which the runner tells (`_DeadJob.unstarted`)."""
         from submitit.core.utils import FailedJobError
 
         try:
@@ -1103,6 +1106,8 @@ if _plugin_launcher is not None:
             state = "unknown"
         if isinstance(exc, FailedJobError):
             what = "raised an error instead of returning"
+        elif unstarted:
+            what = "ended before its runner started"
         else:
             what = "gave no result"
         message = (

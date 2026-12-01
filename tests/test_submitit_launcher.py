@@ -654,28 +654,32 @@ THIS, OTHER = {"lr": 0.2}, {"lr": 0.1}
             "dead",
             False,
         ),
-        # An earlier run's records.
+        # An earlier run's records, whatever they say, this cell's or
+        # another's: this run's attempt replaces them, and the file goes. A
+        # resume submits a cell only when such a record cannot stand for it.
+        # Before, all but a 'running' one stayed, and a reload took the
+        # earlier run's end for the cell this run failed.
         (
             dict(status="completed", run_id="earlier", metrics="OURS"),
             True,
             True,
             "dead",
-            False,
+            True,
         ),
         (
             dict(status="completed", run_id="earlier", combo=OTHER),
             True,
             True,
             "dead",
-            False,
+            True,
         ),
-        (dict(status="failed", run_id="earlier"), False, True, "dead", False),
+        (dict(status="failed", run_id="earlier"), False, True, "dead", True),
         (
             dict(status="failed", run_id="earlier", combo=OTHER),
             False,
             True,
             "dead",
-            False,
+            True,
         ),
         (
             dict(status="running", run_id="earlier", combo=OTHER),
@@ -732,7 +736,8 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
     """Which record a dead job keeps as its own end, and which it records its
     end over or leaves: a 'running' record or none as #350 did, a completed
     one of its own that cannot stand for its result as the run reports it
-    (#406), and another cell's records not at all (#355)."""
+    (#406), any record another run left, and this run's records of another
+    cell not at all (#355)."""
     from hydra.core.utils import JobStatus
 
     from mushin._resume import read_cell_status, write_cell_status
@@ -788,56 +793,49 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
 
 
 @pytest.mark.parametrize(
-    ("record_run", "combo", "status", "sampled", "interpolated", "snapshot"),
+    ("record_run", "combo", "status", "sampled", "interpolated"),
     [
-        pytest.param("earlier", THIS, "completed", None, False, "this", id="earlier"),
+        pytest.param("earlier", THIS, "completed", None, False, id="earlier"),
+        pytest.param("earlier", THIS, "skipped", None, False, id="earlier-skipped"),
+        pytest.param("earlier", THIS, "failed", None, False, id="earlier-failed"),
         pytest.param(
-            "earlier", THIS, "skipped", None, False, "this", id="earlier-skipped"
+            "earlier", OTHER, "completed", None, False, id="earlier-other-cell"
         ),
         pytest.param(
-            "earlier", OTHER, "completed", None, False, "this", id="earlier-other-cell"
+            "earlier", OTHER, "failed", None, False, id="earlier-other-failed"
         ),
+        pytest.param("earlier", THIS, "failed", None, True, id="earlier-interpolated"),
+        # A cell `sample=` leaves out, over an earlier run's skip.
+        pytest.param("earlier", THIS, "skipped", {1}, False, id="left-out-skipped"),
+        # Guard: this run's record of another cell, in a dir the cells of one
+        # job share, is that cell's: it stays, and so does its snapshot.
         pytest.param(
-            "earlier", OTHER, "failed", None, False, "this", id="earlier-other-failed"
-        ),
-        # A swept value each job resolves for itself: the run's coordinate may
-        # not be the one the earlier record stored, so even a record that says
-        # what the run says gets this run's snapshot (#386).
-        pytest.param(
-            "earlier", THIS, "failed", None, True, "this", id="earlier-interpolated"
-        ),
-        # Guards (they pass before #406 too): the dir already says what the
-        # run says, or its snapshot already names this run.
-        pytest.param(
-            "earlier", THIS, "failed", None, False, "kept", id="guard-earlier-failed"
-        ),
-        pytest.param(
-            "earlier", THIS, "skipped", {1}, False, "kept", id="guard-left-out-skipped"
-        ),
-        pytest.param(
-            "this", OTHER, "completed", None, False, "kept", id="guard-this-runs-other"
+            "this", OTHER, "completed", None, False, id="guard-this-runs-other"
         ),
     ],
 )
-def test_a_dead_job_leaves_this_runs_snapshot_beside_another_runs_end(
-    tmp_path, record_run, combo, status, sampled, interpolated, snapshot
+def test_a_dead_job_replaces_another_runs_end_with_this_runs(
+    tmp_path, record_run, combo, status, sampled, interpolated
 ):
-    """Another run's end in the cell's dir (or another cell's) stays as it is,
-    which a resume may reuse; this run's `.hydra/` snapshot goes beside it, so
-    a reload, which sets aside a record older than a snapshot of another run,
-    takes the cell's end from this run (#406). Not over an end of this cell
-    that already says what the run says (`show` lists that one), and never
-    over a snapshot of this run's."""
+    """Whatever end another run left in the cell's dir, a job of this run
+    that ended without a result replaces it with this run's: its verdict,
+    this run's id, the cell's combo, the attempt counted over that record as
+    the job's runner counts it, and this run's `.hydra/` snapshot; the
+    metrics file goes. A resume submits a cell only when that record cannot
+    stand for it, so a reload, `show` and a later resume must see this run's
+    end. Before, an earlier record that already said 'failed' or 'skipped'
+    stayed (any other kept this run's snapshot beside it), and a reload that
+    did not set it aside reported the cell as the earlier run left it."""
     from hydra.core.utils import JobStatus
 
-    from mushin._resume import snapshot_run_stamp, write_cell_status
+    from mushin._resume import read_cell_status, snapshot_run_stamp, write_cell_status
     from mushin.workflows import _DeadJob, _SkippedRun, _TaskRunner
 
     cell = tmp_path / "0"
     hydra_dir = cell / ".hydra"
     hydra_dir.mkdir(parents=True)
     write_cell_status(
-        cell, status=status, combo=combo, attempt=1, run_id=record_run, job_id="3"
+        cell, status=status, combo=combo, attempt=2, run_id=record_run, job_id="3"
     )
     (cell / "mushin_metrics.json").write_text('{"v": 1.0}')
     (cell / "mushin_error.txt").write_text("boom\n")
@@ -857,22 +855,36 @@ def test_a_dead_job_leaves_this_runs_snapshot_beside_another_runs_end(
     runner.swept_names, runner.sampled_indices = ["lr"], sampled
     runner.on_error, runner.run_id = "nan", "this"
     runner.code_hash = None  # a task without a code fingerprint
-    dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
+    dead = _DeadJob(
+        RuntimeError("x"),
+        "RuntimeError('died')",
+        unstarted_summary="RuntimeError('died before its runner')",
+    )
     returned, value = runner.record_dead_cell(ret, dead)
 
     assert returned is JobStatus.COMPLETED
+    stamp = snapshot_run_stamp(hydra_dir / "hydra.yaml")
+    if record_run == "this":
+        # Its job wrote nothing of its own either: it never started.
+        assert value.summary == "RuntimeError('died before its runner')"
+        assert {name: (cell / name).read_bytes() for name in ends} == before
+        assert stamp == "this"  # this run's, already
+        return
+    record = read_cell_status(cell)
+    assert (record["run_id"], record["job_id"], record["combo"]) == ("this", "7", THIS)
+    assert stamp == "this"
+    assert (hydra_dir / "config.yaml").read_text() == "lr: 0.2\n"
+    assert not (cell / "mushin_metrics.json").exists()
     if sampled:
         assert isinstance(value, _SkippedRun)
-    else:
-        assert value is dead
-    assert {name: (cell / name).read_bytes() for name in ends} == before
-    stamp = snapshot_run_stamp(hydra_dir / "hydra.yaml")
-    if snapshot == "this":
-        assert stamp == "this"
-        assert (hydra_dir / "config.yaml").read_text() == "lr: 0.2\n"
-    else:
-        assert stamp == record_run
-        assert (hydra_dir / "config.yaml").read_text() == config
+        assert (record["status"], record["attempt"]) == ("skipped", 1)
+        return
+    # No record of its own: the job's runner never started, and says so.
+    assert value.summary == "RuntimeError('died before its runner')"
+    assert record["status"] == "failed"
+    assert record["attempt"] == (3 if combo == THIS else 1)
+    error = (cell / "mushin_error.txt").read_text()
+    assert error.startswith("RuntimeError('died before its runner')")
 
 
 def test_a_snapshot_it_cannot_write_never_fails_the_run(tmp_path):

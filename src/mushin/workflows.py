@@ -872,7 +872,7 @@ class _DeadJob(_FailedRun):
     cannot stand for it is recorded failed, as the run reports the cell
     (#406)."""
 
-    __slots__ = ("job", "keepable", "summary")
+    __slots__ = ("job", "keepable", "summary", "unstarted_summary")
 
     def __init__(
         self,
@@ -880,12 +880,22 @@ class _DeadJob(_FailedRun):
         summary: str,
         keepable: bool = False,
         job: dict | None = None,
+        unstarted_summary: str | None = None,
     ) -> None:
         super().__init__(exception)
         self.summary = summary
         self.keepable = keepable
         # The job's id and log folder, as the launcher saw it (#345).
         self.job = job
+        # The summary for a job whose runner never started (it wrote no
+        # record of its own), which `record_dead_cell` alone can tell.
+        self.unstarted_summary = unstarted_summary
+
+    def unstarted(self) -> "_DeadJob":
+        """This dead job, summarized as one whose runner never started."""
+        if self.unstarted_summary is None:
+            return self
+        return _DeadJob(self.exception, self.unstarted_summary, self.keepable, self.job)
 
 
 #: What `_TaskRunner._settle` returns for a cell that must compute.
@@ -1816,6 +1826,49 @@ def _reads_environment(ret: JobReturn) -> bool:
         )
     except Exception:  # noqa: BLE001 - not examinable: as if it did
         return True
+
+
+def _task_rank() -> int:
+    """This process's rank among the tasks of an external multi-rank launch
+    (`_TaskRunner._multi_rank_world`): ``SLURM_PROCID`` (SLURM), submitit's
+    local ``SUBMITIT_LOCAL_GLOBALID``, or torchrun's ``RANK``; 0 when it is
+    not one of several. Raises ValueError for a rank variable of such a
+    launch that is not an integer >= 0, as `seed_everything_per_rank` does:
+    every task would take itself for the first, or none would."""
+    import os
+
+    def count(name: str) -> int:
+        try:
+            return int(os.environ.get(name, ""))
+        except ValueError:
+            return 0
+
+    if count("SLURM_NTASKS") > 1 and "SLURM_PROCID" in os.environ:
+        name = "SLURM_PROCID"
+    elif count("SUBMITIT_LOCAL_NTASKS") > 1 and "SUBMITIT_LOCAL_GLOBALID" in os.environ:
+        name = "SUBMITIT_LOCAL_GLOBALID"
+    elif count("WORLD_SIZE") > 1 and "RANK" in os.environ:
+        name = "RANK"
+    elif count("WORLD_SIZE") > 1 and "SLURM_PROCID" in os.environ:
+        name = "SLURM_PROCID"
+    else:
+        return 0
+    raw = os.environ[name]
+    try:
+        rank = int(raw)
+    except ValueError:
+        rank = -1
+    if rank < 0:
+        raise ValueError(
+            f"{name}={raw!r} is not an integer rank: in a job of several tasks, "
+            "mushin's runner reads it to know which task records the cell"
+        )
+    return rank
+
+
+def _no_record(*args: Any, **kwargs: Any) -> None:
+    """The status writer of a task other than its job's first: in a job of
+    several tasks only the first records the cell (`_TaskRunner.__call__`)."""
 
 
 def _config_hash_in_driver(ret: JobReturn) -> str | None:
@@ -2890,7 +2943,7 @@ class _TaskRunner:
             combos.append(combo)
         return combos
 
-    def _status_writer(self, chash, job_num, choices, job_id, submitit=None):
+    def _status_writer(self, chash, job_num, choices, job_id, submitit=None, restart=0):
         """`write_cell_status` with what every record of this cell carries."""
         from ._resume import write_cell_status
 
@@ -2903,6 +2956,7 @@ class _TaskRunner:
             run_id=self.run_id,
             job_id=job_id,
             submitit=submitit,
+            restart=restart,
         )
 
     def settle_in_driver(self, ret: JobReturn) -> tuple[Any, Any, list] | None:
@@ -3006,6 +3060,19 @@ class _TaskRunner:
                 run_id=self.run_id,
                 job_id=job_id,
                 submitit=prior.get("submitit"),
+                # Still this attempt's record: what names the attempt, and
+                # the context its first task decided, stay.
+                restart=attempt_of(prior.get("restart")),
+                is_resume=(
+                    prior["is_resume"]
+                    if isinstance(prior.get("is_resume"), bool)
+                    else None
+                ),
+                last_ckpt=(
+                    prior["last_ckpt"]
+                    if isinstance(prior.get("last_ckpt"), str)
+                    else None
+                ),
             )
             failure, stays = None, []
         except Exception as error:  # noqa: BLE001 - the run fails the cell; warned
@@ -3114,15 +3181,19 @@ class _TaskRunner:
         the run did (#406). Any other terminal record of the job's own is
         kept as it is, and the cell fails.
 
-        Otherwise, over a 'running' record or none, the job died before its
-        runner recorded an end, and `_record_dead_cell` records it, with the
-        attempt and fingerprints of the attempt the run launched
-        (`_launched_attempt`), whatever the job got to write first. Any
-        other terminal record (an earlier run's, which a resume may reuse,
-        or another cell's in a reused dir, #355) is left as it is, and the
-        cell fails for this run. This run's ``.hydra/`` snapshot goes beside
-        it, so a reload sets that record aside (#406), unless the record is
-        this cell's, already says what the run says, and none of the job's
+        Otherwise, over a 'running' record, none, or any record another
+        run left (an earlier end of this cell, or another cell's in a reused
+        dir: a resume submits a cell only when such a record cannot stand
+        for it), the job died before its runner recorded an end, and
+        `_record_dead_cell` records this run's attempt over it, with the
+        attempt and fingerprints the run launched (`_launched_attempt`),
+        whatever the job got to write first; a job that wrote no record of
+        its own is summarized as one whose runner never started
+        (`_DeadJob.unstarted`). This run's end of another cell, in a dir the
+        cells of one job share (#411), is left as it is, and the cell fails
+        for this run; this run's ``.hydra/`` snapshot goes beside it, so a
+        reload sets that record aside (#406), unless the record is this
+        cell's, already says what the run says, and none of the job's
         overrides sets an interpolation (`_sets_interpolation`).
 
         A cell ``sample=`` left out is skipped, as this runner skips it. A
@@ -3188,12 +3259,22 @@ class _TaskRunner:
         if own and status == "skipped":
             return JobStatus.COMPLETED, _SkippedRun("recorded by its job")
         verdict = "skipped" if skipped else "failed"
+        if not own:
+            # The job's runner wrote nothing of its own: it never started.
+            dead = dead.unstarted()
         # A completed record of the job's own that the branches above could
         # not take: the run fails the cell, so the record must say so too, or
         # a reload, a resume and a later run with the same cache_dir take the
         # value the run failed (#406).
         unkept = own and status == "completed"
-        if status in (None, "running") or unkept:
+        # A record another run left (a resume's dir, or a reused one): this
+        # run's attempt replaces it, whatever it says. A resume submits a cell
+        # only when that record cannot stand for it (another cell's, a
+        # failure, a result under another config, or one set aside before
+        # the launch), so a reload, `show` and a later resume must see this
+        # run's failure, not that record beside this run's snapshot.
+        this_run = self.run_id is not None and prior.get("run_id") == self.run_id
+        if status in (None, "running") or unkept or not this_run:
             _record_dead_cell(
                 ret,
                 dead,
@@ -3218,12 +3299,11 @@ class _TaskRunner:
                 if stays:
                     _warn_unrecorded_failure(cell_dir, stays, None)
         elif not own:
-            # Another run's end, or another cell's, stays: a resume may reuse
-            # it, and a stale read of it could have the driver write over a
-            # result the job had just recorded (#354). This run's snapshot
-            # goes beside it, so a reload, which sets aside a record older
-            # than a snapshot naming another run, takes the cell's end from
-            # this run (#406). Not beside an end of this cell that already
+            # This run's end of another cell, in a dir the cells of one job
+            # share (#411), stays: that cell's job wrote it. This run's
+            # snapshot goes beside it, so a reload, which sets aside a record
+            # older than a snapshot naming another run, takes the cell's end
+            # from this run (#406). Not beside an end of this cell that already
             # says what the run says, which `show` lists as it is; unless a
             # swept value each job resolves for itself (#386) may key this
             # run's cell apart from the value the earlier record stored.
@@ -3251,11 +3331,14 @@ class _TaskRunner:
         )
         from ._resume import (
             _CURRENT_RESUME,
+            attempt_identity,
             build_resume_context,
             discover_last_ckpt,
             read_cell_status,
+            recorded_checkpoint,
             resolved_config,
             resolved_config_hash,
+            restart_count,
         )
         from ._sweep_io import (
             METRICS_FILE,
@@ -3275,15 +3358,32 @@ class _TaskRunner:
         # project's file cap it is most of a sidecar's size.
         job_num, choices = _current_job_fields()
         job_id = _current_job_id()
-        write_status = self._status_writer(
-            chash, job_num, choices, job_id, _submitit_job_record(job_id)
+        # In a job of several tasks (a multi-node DDP job, `tasks_per_node >
+        # 1`) every task runs this cell, but only the first (global rank 0)
+        # writes its records, its result and its cache entry: a task that
+        # wrote too could replace the first's 'completed' record with its own
+        # 'running' or 'failed' one, or leave a result beside the first's
+        # 'failed' one, depending on which of them wrote last. The cell's
+        # result is the first task's. The others still write the traceback of
+        # a failure of their own (mushin_error.txt), and the job's verdict
+        # takes every task's end (`record_a_failed_task`).
+        several = self._multi_rank_world()
+        first = not several or _task_rank() == 0
+        restart = restart_count()
+        write_status = (
+            self._status_writer(
+                chash, job_num, choices, job_id, _submitit_job_record(job_id), restart
+            )
+            if first
+            else _no_record
         )
 
         settled, deps, record = self._settle(
             cfg, Path.cwd(), resolved, chash, job_num, write_status
         )
         if settled is not _COMPUTE:
-            record()
+            if first:
+                record()
             return settled
 
         # (1.5) wall-clock budget: once the deadline passes, skip the remaining
@@ -3359,22 +3459,34 @@ class _TaskRunner:
             cwd = Path.cwd()
             combo = self._combo(cfg, self.swept_names)
             # The prior sidecar (attempt, is_resume) is read before the write
-            # below replaces it.
-            rc = build_resume_context(cwd, combo)
+            # below replaces it. In a job of several tasks, the first decides
+            # the attempt's context and records it with 'running'; the others
+            # take it from that record, or compute the same from the prior
+            # one it replaces, when they read first.
+            rc = build_resume_context(
+                cwd,
+                combo,
+                adopt=None
+                if first
+                else attempt_identity(
+                    run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
+                ),
+            )
+            if several:
+                write_status = functools.partial(
+                    write_status,
+                    is_resume=rc.is_resume,
+                    last_ckpt=recorded_checkpoint(cwd, rc.last_ckpt),
+                )
             # A metrics file another run left here (an earlier sweep's cell in a
             # reused dir, #355) is not this cell's result: this attempt writes
-            # its own or none, so a reload must not take that one for it. Only
-            # the first of this run's tasks to start here removes it, before
-            # its 'running' write: in a job of several tasks each runs this
-            # cell, and a task that starts after another finished finds this
-            # run's record and keeps what it wrote. Two tasks that both read
-            # the earlier record remove it before either has run; only a task
-            # stalled between these two statements while another runs the
-            # whole cell could remove a fresh result. A runner pickled before
-            # `run_id` existed (an array queued before an upgrade) has none,
-            # and leaves the file, as before this rule.
+            # its own or none, so a reload must not take that one for it. The
+            # task that records the cell removes it, before its 'running'
+            # write. A runner pickled before `run_id` existed (an array queued
+            # before an upgrade) has none, and leaves the file, as before
+            # this rule.
             earlier = read_cell_status(cwd) or {}
-            if earlier.get("run_id") != self.run_id:
+            if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
@@ -3421,7 +3533,8 @@ class _TaskRunner:
                 # A metrics sidecar left by a prior successful attempt no longer
                 # describes this cell — remove it so offline tools (show/best/
                 # diff/load) cannot present stale metrics as current results.
-                remove_sidecar(cwd / METRICS_FILE)
+                if first:
+                    remove_sidecar(cwd / METRICS_FILE)
                 failed_recorded = True
                 raise
             finally:
@@ -3433,7 +3546,7 @@ class _TaskRunner:
                 # from before the task.
                 record_accelerator(cwd, written)
             written = None
-            if isinstance(result, Mapping):
+            if first and isinstance(result, Mapping):
                 # Any Mapping the run takes as metrics, written as a dict
                 # (#369): a UserDict or DictConfig wrote no file, and a reload
                 # raised for it.
@@ -3488,7 +3601,8 @@ class _TaskRunner:
                     pass
                 # Apart from the status write: a metrics file that cannot be
                 # removed must not keep the failure from being recorded.
-                remove_sidecar(cwd / METRICS_FILE)
+                if first:
+                    remove_sidecar(cwd / METRICS_FILE)
             if self.on_error == "nan":
                 # The sentinel keeps only repr(exc); persist the full stack in
                 # the cell dir so a fail-soft sweep stays debuggable. (Hydra's
@@ -6577,6 +6691,22 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                         combo[n] = recorded[n]
         return combo
 
+    def _snapshot_of_another_run(self, i: int, record: dict | None) -> bool:
+        """Whether job dir ``i``'s ``.hydra/`` snapshot names another run than
+        its status ``record``, found no older than the snapshot: a record a
+        job or the driver wrote after Hydra's snapshot names the snapshot's
+        run, so only a driver that recorded a dead job and could not replace
+        an earlier run's snapshot leaves such a pair. A snapshot that names
+        no run (from before the stamp) says nothing."""
+        from ._resume import snapshot_run_stamp
+
+        if not isinstance(record, dict) or not isinstance(record.get("combo"), dict):
+            return False
+        run = record.get("run_id")
+        snapshot = self.multirun_working_dirs[i] / f"{self.output_subdir}/hydra.yaml"
+        stamp = snapshot_run_stamp(snapshot)
+        return isinstance(run, str) and isinstance(stamp, str) and stamp != run
+
     def _cell_record(self, i: int) -> tuple[dict | None, bool]:
         """Job dir ``i``'s status record, read now, and whether it is another
         run's than the one its hydra.yaml names (`record_of_another_run`).
@@ -6828,16 +6958,25 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         for i, (dir_, cfg, metrics) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, strict=True)
         ):
+            sidecar, another_runs = self._cell_record(i)
+            stale = not another_runs and self._snapshot_of_another_run(i, sidecar)
             try:
-                choices = self._job_choices(i)
-                grid_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
-                key = combo_key(grid_combo)
-                job_key = combo_key(self._job_combo(grid_combo, i))
+                if stale:
+                    # This run's record beside an earlier run's snapshot, of
+                    # this cell or another: the driver recorded a job that
+                    # ended before its runner started, and could not write
+                    # this run's snapshot (`_record_dead_cell`). The cell is
+                    # the record's, as the driver composed it.
+                    key = job_key = combo_key(sidecar["combo"])
+                else:
+                    choices = self._job_choices(i)
+                    grid_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
+                    key = combo_key(grid_combo)
+                    job_key = combo_key(self._job_combo(grid_combo, i))
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
                 continue  # other axes; its grid cell then counts as without result
             # The manifest keys a cell as its job resolved it (#353).
             job_keys[key] = job_key
-            sidecar, another_runs = self._cell_record(i)
             if another_runs:
                 # Its job died before its first record. The manifest knows
                 # how it ended when this run wrote it, after Hydra's snapshot
