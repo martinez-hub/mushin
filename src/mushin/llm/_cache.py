@@ -34,6 +34,27 @@ def _key(value: Any) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+#: What `_key` gives: a SHA-256 digest in lowercase hex.
+_KEY = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_record(rec: Any) -> bool:
+    """Whether a parsed cache line is a record `put_many` could have written:
+    an object with an ``output`` and a ``key`` in `_key`'s form.
+
+    The key is checked, not only present: an edited line whose key is a list
+    or an object made ``out[key]`` raise TypeError for the whole (system,
+    seed) file, and one whose key is any other value (a number, other text)
+    can never equal an input's digest, so its output could never be replayed
+    though no notice counted it."""
+    return (
+        isinstance(rec, dict)
+        and "output" in rec
+        and isinstance(rec.get("key"), str)
+        and _KEY.fullmatch(rec["key"]) is not None
+    )
+
+
 def _safe_dir(name: str) -> str:
     """A filesystem-safe directory name for a system, so an odd name (with `/`,
     `..`, etc.) can't escape the cache root. A short hash keeps it unambiguous."""
@@ -74,7 +95,7 @@ class OutputCache:
                 rec = json.loads(line) if line.isascii() else None
             except json.JSONDecodeError:  # a crash, OOM or full disk mid-append
                 rec = None
-            if not (isinstance(rec, dict) and {"key", "output"} <= rec.keys()):
+            if not _is_record(rec):
                 damaged += 1
                 continue
             out[rec["key"]] = rec["output"]
