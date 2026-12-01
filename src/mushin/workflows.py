@@ -795,28 +795,37 @@ class _PriorCells:
 _MISSING_SWEPT = object()
 
 
-def _override_texts(overrides) -> list[str]:
+def _override_texts(overrides, root: Any = None) -> list[str]:
     """A sweep's override strings, read back from its YAML (#351).
 
-    Each is read as before, its interpolations resolved, except a fixed
-    value whose resolution fails, which is read unresolved, as the file
-    holds it. An override such as ``+out='${hydra:runtime.output_dir}'``
-    cannot be resolved once the jobs have run: there is no ``HydraConfig``
-    for the ``hydra`` resolver to read (in a new process, no such resolver).
-    It stopped ``run()`` after every cell had completed, and stopped a
-    reload. A sweep's own values (a ``choice`` in its ``multirun.yaml``) key
-    the grid's cells, which each job resolved for itself, so one that cannot
-    be resolved still raises here; a MultiRunMetricsWorkflow reads such a
-    value from its cells instead (`_overrides_from_cells`, #353)."""
+    Each is read as before, its interpolations resolved, but for two kinds,
+    read as written, unresolved, as the file holds them. One whose
+    resolution would call Hydra's ``hydra`` resolver
+    (``+out='${hydra:runtime.output_dir}'``, swept or fixed): that resolver
+    reads the HydraConfig of the process reading, not the sweep's (a
+    ``@hydra.main`` app's own, one an earlier launch left, or none, in a new
+    process), so a reading of it would depend on who reads, not on the
+    sweep dir (`_reaches_hydra_resolver`, which also follows the values of
+    ``root``, the loaded YAML ``overrides`` sits in, that its text reads).
+    And a fixed value whose resolution fails: it stopped ``run()`` after
+    every cell had completed, and stopped a reload. A sweep's own values (a
+    ``choice`` in its ``multirun.yaml``) key the grid's cells, which each
+    job resolved for itself, so one that cannot be resolved still raises
+    here; a MultiRunMetricsWorkflow reads such a value from its cells
+    instead (`_overrides_from_cells`, #353)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
+    raw = OmegaConf.to_container(overrides, resolve=False)
+    raw_root = None if root is None else OmegaConf.to_container(root, resolve=False)
     texts = []
-    for i in range(len(overrides)):
+    for i, text in enumerate(raw):  # type: ignore[arg-type]
+        if _reaches_hydra_resolver(str(text), raw_root):
+            texts.append(text)
+            continue
         try:
             texts.append(overrides[i])
         except InterpolationResolutionError:
-            text = OmegaConf.to_container(overrides, resolve=False)[i]  # type: ignore[index]
             try:
                 swept = _override_parser().parse_override(text).is_sweep_override()
             except Exception:  # noqa: BLE001 - one Hydra cannot parse fails as before
@@ -825,6 +834,78 @@ def _override_texts(overrides) -> list[str]:
                 raise
             texts.append(text)
     return texts
+
+
+def _reaches_hydra_resolver(
+    text: str, raw_root: Any = None, _seen: set | None = None
+) -> bool:
+    """Whether resolving ``text`` would call Hydra's ``hydra`` resolver
+    (``${hydra:...}``), which reads the HydraConfig of the process resolving
+    it: in ``text`` itself, inside another interpolation's arguments
+    (``${oc.select:${hydra:job.num},0}``), or, given ``raw_root`` (a loaded
+    YAML's container, unresolved), in a value of it that an interpolation
+    of ``text`` reads (``${out}`` where ``out: ${hydra:runtime.output_dir}``),
+    however deep. Asked of OmegaConf's own grammar, so an escaped one
+    (``\\${hydra:x}``) is text. A resolver or key named by an interpolation
+    (``${${x}:y}``), or a relative key (``${.x}``), may lead anywhere, so it
+    counts as one. Text the grammar cannot parse holds no interpolation
+    OmegaConf resolves."""
+    from omegaconf import grammar_parser
+
+    try:
+        tree = grammar_parser.parse(text)
+    except Exception:  # noqa: BLE001 - not an interpolation OmegaConf resolves
+        return False
+    seen = set() if _seen is None else _seen
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        kind = type(node).__name__
+        if kind == "InterpolationResolverContext":
+            name = node.resolverName()
+            if name.getText() == "hydra" or "${" in name.getText():
+                return True
+        elif kind == "InterpolationNodeContext" and raw_root is not None:
+            key = node.getText()[2:-1]
+            if "${" in key or key.startswith("."):
+                return True
+            if key not in seen:
+                seen.add(key)
+                if any(
+                    _reaches_hydra_resolver(value, raw_root, seen)
+                    for value in _strings_in(_raw_at(raw_root, key))
+                ):
+                    return True
+        stack.extend(getattr(node, "children", None) or [])
+    return False
+
+
+def _raw_at(raw_root: Any, key: str) -> Any:
+    """The value at an interpolation's key (``a.b``, ``a[0]``) in a loaded
+    YAML's container, as written; None where there is none."""
+    node = raw_root
+    for part in re.findall(r"[^.\[\]]+", key):
+        if isinstance(node, Mapping):
+            node = node.get(part)
+        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+            node = node[int(part)]
+        else:
+            return None
+    return node
+
+
+def _strings_in(value: Any) -> Iterable[str]:
+    """Every string in a container as written: its keys and its values."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, Mapping):
+            stack.extend(str(k) for k in node)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
 
 
 def _raw_override_texts(overrides) -> list[str]:
@@ -932,21 +1013,29 @@ def _interpolation_spans(text: str) -> list[str]:
     return spans
 
 
-def _read_override(loaded, i: int, text: str, parse, name: str):
+def _read_override(loaded, i: int, text: str, parse, name: str, raw_root: Any):
     """The driver's reading of override ``i`` of a sweep's YAML (as main
     reads it: resolved there, then parsed). Where it cannot be read whole,
     each interpolation that cannot be resolved there is read as written, so
     its siblings read as main would read them; an element that still holds
     an interpolation reads as None (a swept override: a list, an element
-    None where unread; a fixed one: its value or None)."""
+    None where unread; a fixed one: its value or None). An interpolation
+    that would call the ``hydra`` resolver is never resolved here
+    (`_reaches_hydra_resolver`, with ``raw_root``, ``loaded``'s container
+    unresolved): it reads the reader's HydraConfig, not the sweep's."""
     import copy
 
     task = loaded.hydra.overrides.task
     try:
+        if _reaches_hydra_resolver(text, raw_root):
+            raise _ReadBySpan
         value = parse([task[i]])[name]
     except Exception:  # noqa: BLE001 - read it span by span
         escaped = text
         for span in dict.fromkeys(_interpolation_spans(text)):
+            if _reaches_hydra_resolver(span, raw_root):
+                escaped = escaped.replace(span, "\\" + span)
+                continue
             probe = copy.deepcopy(loaded)
             probe.hydra.overrides.task[i] = span
             try:
@@ -962,6 +1051,10 @@ def _read_override(loaded, i: int, text: str, parse, name: str):
     if isinstance(value, multirun):
         return [None if _holds_interpolation(str(v)) else v for v in value]
     return None if _holds_interpolation(str(value)) else value
+
+
+class _ReadBySpan(Exception):
+    """`_read_override`'s signal to read an override span by span."""
 
 
 def _same_element(a: Any, b: Any) -> bool:
@@ -3264,7 +3357,7 @@ class BaseWorkflow:
             if not any(_holds_interpolation(t) for t in raw) or not hasattr(
                 self, "_cell_record"
             ):
-                output = self._parse_overrides(_override_texts(task))
+                output = self._parse_overrides(_override_texts(task, loaded))
             else:
                 output, cells_known = self._overrides_from_cells(loaded, raw)
                 if not cells_known:
@@ -3281,17 +3374,22 @@ class BaseWorkflow:
         #351); a swept one whose text holds an interpolation gets each
         element's coordinate from `_axis_coordinates`, since each job
         resolved it for itself."""
+        from omegaconf import OmegaConf
+
         from ._hydra_yaml import hydra_run_stamp
 
         output: dict = {}
         axes: dict[str, tuple[list, list | None]] = {}
         fixed: dict[str, Any] = {}
+        raw_root = OmegaConf.to_container(loaded, resolve=False)
         for i, text in enumerate(raw):
             ((name, written),) = self._parse_overrides([text]).items()
             if not _holds_interpolation(text):
                 output[name] = written
                 continue
-            read = _read_override(loaded, i, text, self._parse_overrides, name)
+            read = _read_override(
+                loaded, i, text, self._parse_overrides, name, raw_root
+            )
             if isinstance(written, multirun):
                 if read is not None and len(read) != len(written):
                     read = None  # it split or merged elements: not theirs
@@ -5370,19 +5468,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # partway must not leave a part of the dirs to be returned next time.
         found: defaultdict[str, list[Any]] = defaultdict(list)
 
-        self.overrides = load_from_yaml(multirun_cfg).hydra.overrides.task
+        loaded = load_from_yaml(multirun_cfg)
+        self.overrides = loaded.hydra.overrides.task
 
         # Use Hydra's override parser (rather than naive string splitting) so
         # that the job-dir sweep – e.g. `+job_dir=choice('a','b')` – and any
         # quoted values containing '=' / commas are parsed correctly.
-        parsed = self._parse_overrides(_override_texts(self.overrides))
+        parsed = self._parse_overrides(_override_texts(self.overrides, loaded))
         jobdir_value = parsed.get(self._JOBDIR_NAME, [])
         dirs = list(jobdir_value) if _non_str_sequence(jobdir_value) else []
 
         for d in dirs:
-            overrides = _override_texts(
-                load_from_yaml(Path(d) / f"{self.output_subdir}/overrides.yaml")
+            job_overrides = load_from_yaml(
+                Path(d) / f"{self.output_subdir}/overrides.yaml"
             )
+            overrides = _override_texts(job_overrides, job_overrides)
             output = self._parse_overrides(overrides)
 
             for ko, vo in output.items():
