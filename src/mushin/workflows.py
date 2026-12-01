@@ -3755,20 +3755,72 @@ class BaseWorkflow:
 
     def _cell_overrides(self, i: int) -> dict:
         """Job ``i``'s own overrides, parsed as the sweep's are, its
-        interpolations unresolved; empty when they cannot be read."""
+        interpolations unresolved: what place its cell on an axis whose
+        override holds an interpolation (#353). In a run, its JobReturn's;
+        on a reload, its snapshot's ``overrides.yaml``, else, when that file
+        cannot be read or holds no list of overrides Hydra parses, the same
+        list its ``hydra.yaml`` holds (``hydra.overrides.task``): a completed
+        cell is not lost to one damaged file. Empty when neither can be
+        read, with a warning naming them: the cell then keys by its record's
+        value, which an element each job resolved for itself (a clock, a
+        counter) does not match: such a cell reloads without a result
+        (listed as not run)."""
+        from hydra.errors import OverrideParseException
         from omegaconf import OmegaConf
 
-        try:
-            jobs = getattr(self, "jobs", None)
-            if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
-                texts = list(jobs[i].overrides)
-            else:
-                dir_ = self.multirun_working_dirs[i]
-                path = dir_ / str(self.output_subdir) / "overrides.yaml"
-                texts = OmegaConf.to_container(load_from_yaml(path), resolve=False)
-            return self._parse_overrides(texts)
-        except Exception:  # noqa: BLE001 - its cell keys by its record
-            return {}
+        from ._console import warn_best_effort
+        from ._hydra import YamlReadError
+        from ._hydra_yaml import load_hydra_record
+
+        jobs = getattr(self, "jobs", None)
+        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
+            return self._parse_overrides(list(jobs[i].overrides))
+        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
+
+        def from_overrides_yaml():
+            return OmegaConf.to_container(
+                load_from_yaml(snapshot / "overrides.yaml"), resolve=False
+            )
+
+        def from_hydra_yaml():
+            record = load_hydra_record(snapshot / "hydra.yaml")
+            if not isinstance(record, dict):
+                record = OmegaConf.to_container(record, resolve=False)
+            return record["hydra"]["overrides"]["task"]
+
+        failures = []
+        for read in (from_overrides_yaml, from_hydra_yaml):
+            try:
+                texts = read()
+                if not (
+                    isinstance(texts, list) and all(isinstance(t, str) for t in texts)
+                ):
+                    raise ValueError(f"not a list of overrides: {texts!r:.80}")
+                return self._parse_overrides(texts)
+            # What a damaged file gives: one that cannot be read, or what it
+            # holds is not a config (`load_yaml`'s contract), not this
+            # shape (a KeyError, TypeError or ValueError), or overrides
+            # Hydra does not parse.
+            except (
+                OSError,
+                YamlReadError,
+                KeyError,
+                TypeError,
+                ValueError,
+                OverrideParseException,
+            ) as error:
+                failures.append(error)
+        warn_best_effort(
+            f"reload: the overrides of cell {str(snapshot.parent)!r} could not be "
+            f"read from overrides.yaml ({_error_line(failures[0])}) nor from "
+            f"hydra.yaml ({_error_line(failures[1])}), so it is placed on an axis "
+            "whose override holds an interpolation by the value its record holds: "
+            "on an element each job resolved for itself, which that value does "
+            "not match, it reloads without its result.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return {}
 
     def _interpolated_names(self) -> dict[str, list]:
         """{swept name: the element of each of this run's cells} for the

@@ -503,6 +503,19 @@ NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 YAML_MAX_NESTING = 500
 
 
+class YamlReadError(ValueError):
+    """A YAML file of a sweep that no config can be built from: bytes that
+    are not UTF-8, text that does not parse, a value its tag cannot
+    construct, a document nested deeper than `YAML_MAX_NESTING`, or a
+    document whose top is a scalar rather than a mapping or a list. Raised
+    by `load_yaml` and the hydra.yaml readers (`mushin._hydra_yaml`) from
+    the error that refused the file (its ``__cause__``), so a caller that
+    reads a sweep dir catches exactly ``(OSError, YamlReadError)``: the
+    file could not be read, or what it holds is not a config. The parsers'
+    own errors are of any type (an ``IndexError`` for an empty ``!!int``
+    tag, an ``AttributeError`` for a malformed ``!!timestamp``)."""
+
+
 def load_yaml(path: Any) -> Any:
     """``OmegaConf.load(path)`` (as hydra-zen's ``load_from_yaml`` calls it),
     with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
