@@ -71,40 +71,46 @@ def run_training_sweep(
     # task as a config value so the per-cell config fingerprint — the resume
     # guard — covers the methods mapping, which the swept (method_index, seed)
     # combo alone cannot see.
-    import functools
     import hashlib
     import warnings
 
-    from mushin._resume import code_fingerprint
+    from mushin._resume import code_identity
 
-    def _method_identity(fn) -> str:
-        """A string that changes when the method's code (or bound arguments)
-        change. Falls back through source-less callables: a functools.partial
-        keys on its wrapped function plus bound args; a callable object keys
-        on its class source plus instance state. '?' means undetectable."""
-        fp = code_fingerprint(fn)
-        if fp is not None:
-            return fp
-        if isinstance(fn, functools.partial):
-            kw = sorted((fn.keywords or {}).items())
-            return f"partial:{_method_identity(fn.func)}:{fn.args!r}:{kw!r}"
-        cls_fp = code_fingerprint(type(fn))
-        if cls_fp is not None:
-            try:
-                state = repr(sorted(vars(fn).items()))
-            except Exception:  # noqa: BLE001 - unorderable/unreprable state
-                state = "?"
-            return f"obj:{cls_fp}:{state}"
-        return "?"
-
-    _identities = {n: _method_identity(methods[n]) for n in names}
-    _blind = sorted(n for n, ident in _identities.items() if "?" in ident)
+    # Each method's identity is the one the task's resume guard takes
+    # (`code_identity`): a function's source hash; a functools.partial's
+    # function and bound arguments, through any decorator around it; a
+    # callable object's class source and state. A plain function's, and a
+    # partial's or an object's over plain values, is what this fingerprint
+    # always recorded, so a sweep recorded before resumes without
+    # re-training.
+    _identities: dict[str, str] = {}
+    _blind: list[str] = []
+    _uncovered: dict[str, list[str]] = {}
+    for n in names:
+        identity, uncovered = code_identity(methods[n])
+        _identities[n] = "?" if identity is None else identity
+        if identity is None:
+            _blind.append(n)
+        elif uncovered:
+            _uncovered[n] = uncovered
     if _blind:
         warnings.warn(
             f"resume cannot detect code changes for method(s) "
-            f"{', '.join(map(repr, _blind))}: their source is unreadable and no "
-            "fallback identity applies. Re-run from a fresh working_dir after "
-            "editing them.",
+            f"{', '.join(map(repr, sorted(_blind)))}: their source is unreadable "
+            "and no fallback identity applies. Re-run from a fresh working_dir "
+            "after editing them.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if _uncovered:
+        parts = "; ".join(
+            f"{n!r}: {', '.join(what)}" for n, what in sorted(_uncovered.items())
+        )
+        warnings.warn(
+            f"resume cannot detect every change to method(s) {parts}, which "
+            "their fingerprint does not cover: a resume reuses their "
+            "checkpoints across such a change. Re-run from a fresh working_dir "
+            "after changing it.",
             UserWarning,
             stacklevel=2,
         )

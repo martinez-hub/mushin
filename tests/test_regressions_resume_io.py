@@ -411,28 +411,50 @@ def test_a_damaged_manifest_never_costs_a_resume_its_completed_cells(
             assert completed.completed[combo_key({"x": i})] == str(i)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: a manifest whose `params` or `tags` is valid JSON but not "
-    "a list (null, a number) makes Manifest.load_or_new raise TypeError, so "
-    "every resume of the sweep raises before it reads the cells' records",
-)
+# Not `cells`: its shapes are the property above's.
+_MANIFEST_FIELDS = ("params", "tags", "notes", "interpolated", "run_id")
+
+
 @_SETTINGS
 @given(
-    field=st.sampled_from(["params", "tags"]),
-    value=st.none() | st.integers() | st.floats(allow_nan=False),
+    fields=st.dictionaries(st.sampled_from(_MANIFEST_FIELDS), _json_values, min_size=1)
 )
-@example(field="params", value=None)
+@example(fields={"params": None})
+@example(fields={"tags": "ab"})
+@example(fields={"params": [["x"]]})
+@example(fields={"tags": 3, "notes": ["n"], "interpolated": [1]})
 def test_a_manifest_with_a_field_of_another_type_degrades_like_a_damaged_one(
-    tmp_path, field, value
+    tmp_path, fields
 ):
     """Any valid-JSON manifest reads without raising, as one of the wrong
-    shape does (#145), whatever type its fields hold, and the cells' own
-    records still give the resume its completed cells. Found while writing
-    the property above; not a fixed bug."""
+    shape does (#145), whatever type each of its fields holds: a field of
+    another type than mushin writes reads as absent, field by field (a
+    string `tags` is not read as its characters), and the cells' own records
+    still give the resume its completed cells.
+
+    Regression: unreleased (found by the property above): a `params` or
+    `tags` that is not a list made Manifest.load_or_new raise TypeError, so
+    every resume of the sweep raised before it read the cells' records."""
     root = _fresh(tmp_path)
     write_cell_status(root / "0", status="completed", combo={"x": 0}, attempt=1)
-    (root / MANIFEST_FILE).write_text(json.dumps({"schema": 1, field: value}))
+    (root / MANIFEST_FILE).write_text(json.dumps({"schema": 1, **fields}))
+
+    loaded = Manifest.load_or_new(root, ["x"])
+    strings = lambda v: isinstance(v, list) and all(isinstance(s, str) for s in v)  # noqa: E731
+    assert loaded.params == (
+        fields["params"] if strings(fields.get("params")) else ["x"]
+    )
+    assert loaded.tags == (fields["tags"] if strings(fields.get("tags")) else [])
+    notes = fields.get("notes")
+    assert loaded.notes == (notes if isinstance(notes, str) else None)
+    interpolated = fields.get("interpolated")
+    assert loaded.interpolated == (
+        interpolated if isinstance(interpolated, dict) else None
+    )
+    run_id = fields.get("run_id")
+    assert loaded.run_id == (run_id if isinstance(run_id, str) else None)
+    assert isinstance(loaded.cells, dict)
+
     completed = _PriorCells.from_manifest(Manifest.from_cell_status(root, ["x"]))
     assert completed.completed == {combo_key({"x": 0}): "0"}
 
@@ -499,18 +521,24 @@ def _is_this_cell(record) -> bool:
 
 
 def _expected_attempt(record) -> int:
+    """The next attempt: one past the record's when it is this cell's and
+    its attempt is a count as written (a non-negative int, not a bool), else
+    a fresh one."""
     if not _is_this_cell(record):
         return 1
-    try:
-        return int(record["attempt"]) + 1
-    except (KeyError, TypeError, ValueError):
-        return 1
+    attempt = record.get("attempt")
+    if type(attempt) is int and attempt >= 0:
+        return attempt + 1
+    return 1
 
 
 @_SETTINGS
 @given(record=_records)
 @example(record={"status": "failed", "combo": {"x": 1}, "attempt": None})
 @example(record={"status": "failed", "combo": {"x": 1}, "attempt": "3"})
+@example(record={"status": "failed", "combo": {"x": 1}, "attempt": True})
+@example(record={"status": "failed", "combo": {"x": 1}, "attempt": 2.0})
+@example(record={"status": "failed", "combo": {"x": 1}, "attempt": -4})
 @example(record={"status": "failed", "combo": {"x": 1}})
 @example(record=[1, 2])
 @example(record={"status": "completed", "combo": "x=1"})
@@ -519,7 +547,8 @@ def test_a_status_record_of_any_shape_degrades_instead_of_crashing_a_resume(
 ):
     """Any valid-JSON status record reads as a dict or as no record; the
     resume context built from it is a fresh attempt unless it is this cell's,
-    whose attempt then follows the record's when that is a number; and
+    whose attempt then follows the record's when that is a count as written
+    (a non-negative int: not a bool, a float or a string of digits); and
     rebuilding the manifest from the records skips one it cannot key.
 
     Regression: 0.10.0 (313bed0, #118): a non-dict record crashed on `.get`,
@@ -542,19 +571,15 @@ def test_a_status_record_of_any_shape_degrades_instead_of_crashing_a_resume(
     sidecar_job_fields(d)  # never raises either
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: a record whose attempt is a JSON number too large for a "
-    "float (1e400 reads as inf) makes build_resume_context raise "
-    "OverflowError, which fails the cell, where null or '3' degrade",
-)
 @_SETTINGS
 @given(exponent=st.integers(309, 5000), sign=st.sampled_from(["", "-"]))
 @example(exponent=400, sign="")
 def test_an_attempt_past_a_floats_range_degrades_too(tmp_path, exponent, sign):
     """A record's attempt that is a valid JSON number past a float's range
-    degrades to a fresh attempt, as any other unusable attempt does. Found
-    while writing the property above; not a fixed bug."""
+    degrades to a fresh attempt, as any other unusable attempt does.
+
+    Regression: unreleased (found by the property above): 1e400 reads as
+    inf, and `int(inf)` raised OverflowError, which failed the cell."""
     d = _fresh(tmp_path)
     attempt = f"{sign}1e{exponent}"
     (d / STATUS_FILE).write_text(

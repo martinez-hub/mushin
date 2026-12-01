@@ -415,25 +415,220 @@ def resolved_config_hash(data) -> str | None:
 
 
 def code_fingerprint(fn) -> str | None:
-    """Stable short hash of a task function's source, or None if the source
-    can't be read.
+    """Stable short hash of a task's code (`code_identity`), or None if no
+    source of it can be read.
 
     Complements ``config_fingerprint`` in the resume guard: a task whose
     *body* was edited between runs (same config, same combo key) would
     otherwise have its stale cached metrics silently returned. Only the task
-    function's own source is hashed; the project code it reaches (helpers,
-    module-level constants) is covered by ``project_fingerprints``, installed
-    packages and data files by neither, so a fresh ``working_dir`` is still
-    the safe choice after upgrading a dependency or changing the data."""
-    import inspect
+    function's own source, and the arguments a ``functools.partial`` binds
+    to it, are hashed; the project code it reaches (helpers, module-level
+    constants) is covered by ``project_fingerprints``, installed packages and
+    data files by neither, so a fresh ``working_dir`` is still the safe
+    choice after upgrading a dependency or changing the data. What the hash
+    could not cover (a bound value it cannot represent, a source file
+    changed since it was imported) is warned about here: a resume then does
+    not see an edit there.
 
-    try:
-        # unwrap functools.wraps / decorators to the underlying function
-        target = inspect.unwrap(fn) if callable(fn) else fn
-        src = inspect.getsource(target)
-    except (OSError, TypeError):
-        return None
-    return _short_hash(src.encode())
+    A plain function's hash is its source's, as it always was, so a sweep
+    recorded before partials were covered resumes without re-running; a
+    partial's covers its arguments too, so such a sweep re-runs once."""
+    identity, uncovered = code_identity(fn)
+    if uncovered:
+        warn_best_effort(
+            "resume/cache_dir: the task's fingerprint does not cover "
+            f"{'; '.join(uncovered)}, so a resume does not see a change there "
+            "and reuses the cells computed before it; use a fresh working_dir "
+            "after changing it.",
+            stacklevel=3,
+        )
+    if identity is None or _SOURCE_DIGEST.fullmatch(identity):
+        return identity
+    return _short_hash(identity.encode())
+
+
+#: A function's identity when it is its source's hash alone (`code_identity`).
+_SOURCE_DIGEST = re.compile(r"[0-9a-f]{16}")
+
+
+class _Unrepresented(Exception):
+    """A bound value `_value_text` cannot give a faithful text of."""
+
+
+#: How deep `code_identity` unwraps partials, decorators and the values they
+#: bind: far past any real task, short of a RecursionError.
+_VALUE_DEPTH = 64
+
+
+def code_identity(fn) -> tuple[str | None, list[str]]:
+    """The identity of a task's or a training function's code, shared by the
+    resume guard (`code_fingerprint`) and Study's methods fingerprint, and
+    what it could not cover, as phrases for a warning.
+
+    A function with source is its source's hash. Decorators
+    (``functools.wraps``) and ``functools.partial`` are unwrapped in any
+    order and depth: a partial is ``partial:<its function's>:<args>:
+    <sorted keywords>``, so two partials of one function over other
+    arguments differ, and a callable object, which has no source of its
+    own, ``obj:<its class's>:<its sorted attributes>``. Bound values are
+    written as their ``repr`` when that is faithful (plain scalars, strings
+    and containers of them, as Study's fingerprint always wrote them, so its
+    recorded sweeps resume without re-training), else as `_value_text`; one
+    neither can represent (an object of an arbitrary class) is written
+    ``?`` and named in what is not covered. None when no source of the code
+    can be read: there is none (a builtin, a function defined at the
+    prompt), or what is read is not the code that runs (its file changed
+    since it was imported, and tokenizing the lines found there failed),
+    which is named in what is not covered."""
+    import inspect
+    import tokenize
+
+    uncovered: list[str] = []
+
+    def bound(value: Any, what: str) -> str:
+        if _plain(value):
+            return repr(value)
+        try:
+            return _value_text(value)
+        except _Unrepresented as why:
+            uncovered.append(f"{what} ({why})")
+            return "?"
+
+    def identity(target: Any, depth: int) -> str | None:
+        if depth > _VALUE_DEPTH:
+            uncovered.append("its wrappers, nested too deep")
+            return None
+        if isinstance(target, functools.partial):
+            inner = identity(target.func, depth + 1)
+            if inner is None:
+                return None
+            args = bound(target.args, "the arguments a functools.partial binds")
+            kw = bound(
+                sorted((target.keywords or {}).items()),
+                "the arguments a functools.partial binds",
+            )
+            return f"partial:{inner}:{args}:{kw}"
+        if callable(target):
+            try:
+                unwrapped = inspect.unwrap(target)
+            except ValueError:  # a __wrapped__ cycle: identify what we have
+                unwrapped = target
+            if unwrapped is not target:
+                return identity(unwrapped, depth + 1)
+        try:
+            return _short_hash(inspect.getsource(target).encode())
+        except (OSError, TypeError):
+            pass  # no source of its own: a callable object, or none at all
+        except (tokenize.TokenError, SyntaxError) as error:
+            name = getattr(target, "__qualname__", None) or type(target).__qualname__
+            uncovered.append(
+                f"the code of {name} ({_error_kind(error)}: its file changed "
+                "since it was imported, so its source cannot be read)"
+            )
+            return None
+        if inspect.isroutine(target) or isinstance(target, type):
+            return None
+        if not callable(target):
+            return None
+        cls = identity(type(target), depth + 1)
+        if cls is None:
+            return None
+        try:
+            state = sorted(vars(target).items())
+        except TypeError:  # no __dict__ (slots): its state is not visible
+            uncovered.append(
+                f"the state of {type(target).__qualname__} (an object without "
+                "a __dict__)"
+            )
+            return f"obj:{cls}:?"
+        return f"obj:{cls}:{bound(state, f'the state of {type(target).__qualname__}')}"
+
+    return identity(fn, 0), uncovered
+
+
+def _plain(value: Any, depth: int = 0) -> bool:
+    """Whether ``repr(value)`` is a faithful text of it: None, a bool, int,
+    float, string or bytes, or a list, tuple or dict of such."""
+    if depth > _VALUE_DEPTH:
+        return False
+    kind = type(value)
+    if value is None or kind in (bool, int, float, str, bytes):
+        return True
+    if kind in (list, tuple):
+        return all(_plain(v, depth + 1) for v in value)
+    if kind is dict:
+        return all(
+            _plain(k, depth + 1) and _plain(v, depth + 1) for k, v in value.items()
+        )
+    return False
+
+
+def _value_text(value: Any, depth: int = 0) -> str:
+    """A faithful text of a bound value, the same in every process that
+    holds an equal value: the type and value of a scalar, string, bytes or
+    path, a container's items in order (a dict's and a set's sorted by their
+    texts), a numpy array's dtype, shape and a hash of its bytes, an enum
+    member by its class and name, and a function or class by its qualified
+    name and source. Raises `_Unrepresented` for anything else (an
+    instance of an arbitrary class, an array of objects): its ``repr`` is
+    not faithful (it is truncated for a large array, and holds a memory
+    address for an object), so two other values could read alike, or one
+    value differently in each process."""
+    import enum
+    import inspect
+    import tokenize
+    from pathlib import PurePath
+
+    if depth > _VALUE_DEPTH:
+        raise _Unrepresented("nested too deep")
+    kind = type(value)
+    if value is None or kind in (bool, int, float, complex, str, bytes):
+        return f"{kind.__name__}:{value!r}"
+    if kind in (list, tuple):
+        items = ",".join(_value_text(v, depth + 1) for v in value)
+        return f"{kind.__name__}[{items}]"
+    if kind is dict:
+        pairs = sorted(
+            f"{_value_text(k, depth + 1)}:{_value_text(v, depth + 1)}"
+            for k, v in value.items()
+        )
+        return "dict{" + ",".join(pairs) + "}"
+    if kind in (set, frozenset):
+        items = ",".join(sorted(_value_text(v, depth + 1) for v in value))
+        return f"{kind.__name__}{{{items}}}"
+    if isinstance(value, enum.Enum):
+        return f"enum:{kind.__module__}.{kind.__qualname__}.{value.name}"
+    if isinstance(value, PurePath):
+        return f"{kind.__name__}:{value!s}"
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
+        array = numpy.asarray(value)
+        if array.dtype.hasobject:
+            raise _Unrepresented("a numpy array of objects")
+        data = numpy.ascontiguousarray(array).tobytes()
+        # `descr`, not `str`: a structured dtype's fields are named there.
+        return f"numpy:{array.dtype.descr!r}:{array.shape}:{_short_hash(data)}"
+    if isinstance(value, functools.partial):
+        identity, uncovered = code_identity(value)
+        if identity is None or uncovered:
+            raise _Unrepresented(
+                uncovered[0] if uncovered else "a partial of code with no source"
+            )
+        return identity
+    if inspect.isfunction(value) or inspect.isclass(value) or inspect.isbuiltin(value):
+        name = f"{getattr(value, '__module__', None)}.{value.__qualname__}"
+        try:
+            return f"code:{name}:{_short_hash(inspect.getsource(value).encode())}"
+        except (OSError, TypeError):
+            # A builtin, or a class or function defined where no file
+            # holds it: its name, which is what a worker looks it up by.
+            return f"code:{name}"
+        except (tokenize.TokenError, SyntaxError) as error:
+            # Its file changed since it was imported (see code_identity).
+            raise _Unrepresented(
+                f"the source of {name} ({_error_kind(error)})"
+            ) from error
+    raise _Unrepresented(f"a value of type {kind.__qualname__}")
 
 
 def _short_hash(data: bytes) -> str:
@@ -608,9 +803,12 @@ def _is_foreign_module(name: str, file: str | None = None) -> bool:
 
 def partial_task_cacheable(task) -> bool:
     """Whether a task may use ``cache_dir``: any task but a partial, as on
-    main. A partial's bound arguments are data the key cannot see into (an
-    array, a closure, a credential), so two partials over different data
-    would share an entry; its bound functions' modules are still recorded."""
+    main. The code fingerprint covers a partial's bound arguments only where
+    it can represent them (`code_identity`): over one it cannot (an object,
+    a closure), two partials over different data would share an entry, and
+    an entry is shared across working_dirs and runs, which the warning the
+    run that wrote it gave does not reach. Its bound functions' modules are
+    still recorded."""
     return not isinstance(task, functools.partial)
 
 
@@ -936,9 +1134,14 @@ def _file_entries(
     (``_FILES_MAX``) cut the list short. ``seen``, shared with an earlier
     call, skips the names that call followed. Each file as it is now; one
     that changed since this process first recorded that load of it warns. A
-    name that cannot be resolved costs its own entry only."""
+    name that cannot be resolved costs its own entry only: the helpers below
+    catch what resolving and reading a file is expected to raise (a module
+    that is not there, a file that is not Python), so anything else is a
+    failure, and the names it cost are warned about (once per name in a
+    process, `_warn_unrecorded_modules`): an edit to them is not compared."""
 
     out: dict[str, str] = {}
+    failed: list[tuple[str, BaseException]] = []
     pending = list(reversed(list(names)))
     seen = set() if seen is None else seen
     files_max = _FILES_MAX if files_max is None else files_max
@@ -964,7 +1167,8 @@ def _file_entries(
             pending.append(parent)
         try:
             found = _file_entry(current)
-        except Exception:  # noqa: BLE001 - one unresolvable name, not the record
+        except Exception as error:  # noqa: BLE001 - one name's entry, not the record; warned below
+            failed.append((current, error))
             continue
         if found is None:
             continue
@@ -973,7 +1177,30 @@ def _file_entries(
         out[key] = _loaded_digest(current, digest)
         is_package = path.name == "__init__.py"
         pending.extend(reversed(_resolved(imports, current, is_package)))
+    if failed:
+        _warn_unrecorded_modules(failed)
     return out, any(p not in seen for p in pending)
+
+
+#: The module names `_file_entries` warned it could not record, in this
+#: process: each is warned once, however many records reach it.
+_MODULES_UNRECORDED_WARNED: list = []
+
+
+def _warn_unrecorded_modules(failed: list[tuple[str, BaseException]]) -> None:
+    """Warn that project modules could not be recorded (their names, and
+    the type of the first one's error), once per name in a process."""
+    new = [(n, e) for n, e in failed if n not in _MODULES_UNRECORDED_WARNED]
+    if not new:
+        return
+    _MODULES_UNRECORDED_WARNED.extend(n for n, _ in new)
+    names = ", ".join(n for n, _ in new)
+    warn_best_effort(
+        f"resume/cache_dir: project module(s) {names} could not be fingerprinted "
+        f"({_error_kind(new[0][1])}), so an edit to them does not invalidate a "
+        "resume or a cache_dir entry; use a fresh working_dir after editing them.",
+        stacklevel=4,
+    )
 
 
 #: Whether ``typing.get_type_hints`` resolves a definition's own type
@@ -5171,6 +5398,8 @@ def driver_script_entries(roots) -> dict:
     _CELL_SCAN_WARNED.clear()
     _HISTORY_WARNED.clear()
     _LATER_TRUNCATION_WARNED.clear()
+    _MODULES_UNRECORDED_WARNED.clear()
+    _TARGET_UNRECORDED_WARNED.clear()
     try:
         code: dict[str, str] = {}
         seeds: list[str] = []
@@ -5193,7 +5422,17 @@ def driver_script_entries(roots) -> dict:
                 out[NOTEBOOK_LATER_MODULES],
             ) = _notebook_record(notebooks)
         return out
-    except Exception:  # noqa: BLE001 - best effort: each cell takes its own
+    except Exception as error:  # noqa: BLE001 - each cell takes its own, as warned here
+        warn_best_effort(
+            "resume/cache_dir: the driver's record of the script or notebook "
+            f"code this task reaches could not be taken ({_error_kind(error)}), "
+            "so each cell records that code as its own process reads it: a "
+            "worker records the script as it is on disk when the worker starts "
+            "(an edit while the sweep runs is recorded as the code its cells "
+            "ran), and a notebook's code not at all; use a fresh working_dir "
+            "after editing it.",
+            stacklevel=3,
+        )
         return {}
 
 
@@ -5364,8 +5603,8 @@ def project_fingerprints(fn, *more, scripts=None) -> dict | None:
     the same way (``pre_task``; ``Study``'s training functions), and
     ``scripts`` the driver's script entries; the config's ``_target_``\\ s are
     added per cell (``cell_project_record``). A partial task's bound
-    arguments are not compared (as on main); the modules of the functions and
-    classes it binds are followed.
+    arguments are compared by its code fingerprint (`code_identity`), not
+    here; the modules of the functions and classes it binds are followed.
 
     A root defined where there is no file (a notebook) gives ``"<name>
     (notebook)"`` for each function or class defined in its cells that its
@@ -5453,13 +5692,36 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
                     # holds no second copy of the roots'.
                     if k not in base["code"]:
                         entries[k] = v
-            except Exception:  # noqa: BLE001 - best effort: the roots' record stands
+            except Exception as error:  # noqa: BLE001 - the roots' record stands; warned
                 entries = {}
+                _warn_target_unrecorded(target, error)
             while len(_TARGET_RECORDS) >= _TARGET_RECORDS_MAX:
                 _TARGET_RECORDS.pop(next(iter(_TARGET_RECORDS)))
             _TARGET_RECORDS[(token, target)] = entries
         code.update(entries)
     return {"python": base["python"], "code": code}
+
+
+#: The ``_target_`` strings `cell_project_record` warned it could not
+#: record, in this process: each is warned once (its empty entries are cached
+#: for the run, so its other cells do not try again).
+_TARGET_UNRECORDED_WARNED: list = []
+
+
+def _warn_target_unrecorded(target: str, error: BaseException) -> None:
+    """Warn, once per target in a process, that the code of a config's
+    ``_target_`` could not be recorded: an edit to it then neither re-runs a
+    resumed cell nor misses ``cache_dir``. The roots' entries still count."""
+    if target in _TARGET_UNRECORDED_WARNED:
+        return
+    _TARGET_UNRECORDED_WARNED.append(target)
+    warn_best_effort(
+        f"resume/cache_dir: the code of the config's _target_ {target!r} could "
+        f"not be fingerprinted ({_error_kind(error)}), so an edit to it does not "
+        "invalidate a resume or a cache_dir entry; use a fresh working_dir after "
+        "editing it.",
+        stacklevel=4,
+    )
 
 
 def merge_project_records(prior, current):
@@ -5473,21 +5735,6 @@ def merge_project_records(prior, current):
     if isinstance(prior, dict) and isinstance(prior.get("code"), dict):
         return prior
     return current if current is not None else prior
-
-
-def _unwrap_task(fn):
-    """The function behind ``fn``: through functools.partial and decorators."""
-    import inspect
-
-    target = fn
-    while isinstance(target, functools.partial):
-        target = target.func
-    if callable(target):
-        try:
-            target = inspect.unwrap(target)
-        except ValueError:  # a __wrapped__ cycle: hash what we have
-            pass
-    return target
 
 
 def changed_project_code(prior, current) -> list[str] | None:
@@ -5594,6 +5841,19 @@ def current_resume() -> ResumeContext | None:
     return _CURRENT_RESUME.get()
 
 
+def attempt_of(value: Any) -> int:
+    """A record's ``attempt`` as `write_cell_status` writes it, a
+    non-negative int (not a bool), else 0: no attempt counted. Every other
+    value a valid-JSON record can hold (missing, null, ``"3"``, ``2.5``, a
+    number past a float's range, which reads as inf) degrades to that,
+    rather than raising where the record is read (inside the task wrapper,
+    or the launcher's recording of a dead job), or being read as a count it
+    is not (``true`` as 1, ``"3"`` as 3)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
 def build_resume_context(cell_dir, combo: dict[str, Any]) -> ResumeContext:
     """Compute the ResumeContext for a cell about to (re-)execute in ``cell_dir``.
 
@@ -5608,13 +5868,7 @@ def build_resume_context(cell_dir, combo: dict[str, Any]) -> ResumeContext:
     prior = read_cell_status(cell_dir)
     matches = prior is not None and same_cell(prior.get("combo"), combo)
     last = discover_last_ckpt(cell_dir) if matches else None
-    # Coerce a malformed/older-schema `attempt` (missing, null, "3") to an int
-    # so it degrades to a fresh attempt instead of raising inside the wrapper.
-    try:
-        prior_attempt = int(prior["attempt"]) if matches else 0
-    except (KeyError, TypeError, ValueError):
-        prior_attempt = 0
-    attempt = prior_attempt + 1 if matches else 1
+    attempt = attempt_of(prior.get("attempt")) + 1 if matches else 1
     return ResumeContext(
         dir=cell_dir, is_resume=matches, last_ckpt=last, attempt=attempt
     )
@@ -5642,6 +5896,8 @@ def judging_quietly():
         _NOTEBOOK_FAILURE_WARNED,
         _CELL_SCAN_WARNED,
         _HISTORY_WARNED,
+        _MODULES_UNRECORDED_WARNED,
+        _TARGET_UNRECORDED_WARNED,
     )
     saved = [list(flag) for flag in flags]
     # By list, not by key: a load seen anew inside (a module reloaded since)

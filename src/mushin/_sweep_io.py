@@ -306,6 +306,14 @@ def _atomic_write_json(path: Path, payload: Any, as_text: list | None = None) ->
     return text
 
 
+def _strings(value: Any) -> list[str] | None:
+    """``value`` when it is a list of strings, as a manifest's ``params``
+    and ``tags`` are written; else None."""
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return None
+
+
 class Manifest:
     """Tracks each requested grid cell's status in <working_dir>/mushin_sweep_manifest.json."""
 
@@ -361,13 +369,23 @@ class Manifest:
                 isinstance(v, dict) for v in cells.values()
             ):
                 cells = {}
+            # Each field is checked on its own, as mushin writes it: a field
+            # of another type (a hand edit, another tool's file) reads as
+            # absent, as a damaged file does, rather than reaching a reader
+            # that would iterate, hash or `list()` it (a string `tags` read
+            # as its characters).
+            read_params = _strings(d.get("params"))
             return cls(
                 root,
-                d.get("params", params),
+                params if read_params is None else read_params,
                 cells,
-                notes=d.get("notes"),
-                tags=d.get("tags"),
-                interpolated=d.get("interpolated"),
+                notes=d["notes"] if isinstance(d.get("notes"), str) else None,
+                tags=_strings(d.get("tags")),
+                interpolated=(
+                    d["interpolated"]
+                    if isinstance(d.get("interpolated"), dict)
+                    else None
+                ),
                 run_id=d["run_id"] if isinstance(d.get("run_id"), str) else None,
             )
         return cls(root, params)

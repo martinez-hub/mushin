@@ -1305,20 +1305,32 @@ def _record_dead_cell(
     a failed cell under ``on_error="nan"`` gets mushin_error.txt: the
     one-line summary, which names the job's log, then submitit's message
     (under ``"raise"`` the raised error carries submitit's message alone).
-    Best-effort throughout: the run records the failure through the job's
-    return whatever happens here."""
+
+    The record is written first: it is what a reload, a resume and a later
+    run read, and over the job's own completed record (#406) it must say
+    failed even when what follows fails, or a kill stops it. The snapshot,
+    the metrics file's removal and the error file follow. A record older than
+    the snapshot still stands, since both name this run
+    (`record_of_another_run`). The run records the failure through the job's
+    return whatever happens here; what could not be written or removed is
+    warned about (`_warn_unrecorded_failure`), naming the files to delete
+    before resuming. Never raises."""
     from omegaconf import OmegaConf
 
-    from ._resume import write_cell_status
+    from ._resume import STATUS_FILE, attempt_of, write_cell_status
     from ._sweep_io import METRICS_FILE, remove_sidecar
 
     try:
         cell_dir = _job_dir(ret)
         hydra = ret.hydra_cfg.hydra
-        # Written before the status, which must be the newer of the two
-        # (`sidecar_job_fields`).
-        _write_run_snapshot(ret, cell_dir, run_id)
         job_id = _job_id_or_none(OmegaConf.select(hydra, "job.id"))
+        num = hydra.job.num
+    except Exception as error:  # noqa: BLE001 - no dir to record in; warned
+        _warn_unrecorded_failure(None, [], error)
+        return
+    stays: list[Path] = []
+    errors: list[BaseException] = []
+    try:
         # The job's id and log folder, from the launcher; its host and
         # partition only from the cell's own record of this job, written
         # once its runner started, whose entry is this job's: a cell the job
@@ -1333,35 +1345,98 @@ def _record_dead_cell(
             and carried.get("job_id") == job_id
         ):
             entry.update({k: carried[k] for k in ("host", "partition") if k in carried})
-        # Creates the cell's dir if nothing above did (no `output_subdir`).
+        # Creates the cell's dir if Hydra had not (no `output_subdir`, or
+        # the job died before Hydra made it).
         write_cell_status(
             cell_dir,
             status=status,
             # This sweep's combo (None: it could not be computed); a prior
             # record's may be an earlier sweep's.
             combo=prior.get("combo", {}) if combo is None else combo,
-            attempt=prior.get("attempt", 1),
+            attempt=max(attempt_of(prior.get("attempt")), 1),
             config_hash=prior.get("config_hash"),
             code_hash=prior.get("code_hash"),
-            job_num=hydra.job.num,
+            job_num=num,
             choices=_group_choices_of_job(ret),
             run_id=run_id,
             job_id=job_id,
             submitit=entry or None,
         )
-        # After the record: a metrics file that cannot be removed must not keep
-        # the cell's end from being recorded.
-        if not keep_metrics:
-            remove_sidecar(cell_dir / METRICS_FILE)
-        if status == "failed" and on_error == "nan":
+    except Exception as error:  # noqa: BLE001 - the job's return fails the cell; warned
+        errors.append(error)
+        # Whatever record is there (an earlier run's, a 'running' one, or
+        # the job's own completed one) stands.
+        stays.append(cell_dir / STATUS_FILE)
+    notes: list[str] = []
+    try:
+        _write_run_snapshot(ret, cell_dir, run_id)
+    except Exception as error:  # noqa: BLE001 - the record says the end; warned
+        errors.append(error)
+        notes.append(
+            "this run's .hydra snapshot was not written, so a reload may not "
+            "find the cell, or read it under an earlier run's config"
+        )
+    # Whatever happened above: a metrics file that stays beside a record
+    # that is not this job's success reads as one.
+    if not keep_metrics and not remove_sidecar(cell_dir / METRICS_FILE):
+        stays.append(cell_dir / METRICS_FILE)
+    if status == "failed" and on_error == "nan":
+        try:
             # UTF-8 whatever the locale: the error stream is the job's output.
             (cell_dir / "mushin_error.txt").write_text(
                 f"{dead.summary}\n\n{dead.exception}\n",
                 encoding="utf-8",
                 errors="backslashreplace",
             )
-    except Exception:  # noqa: BLE001 - see the docstring: never fails the run
-        pass
+        except Exception as error:  # noqa: BLE001 - the error's text only; warned
+            errors.append(error)
+            notes.append("its error file (mushin_error.txt) was not written")
+    if stays or notes:
+        _warn_unrecorded_failure(cell_dir, stays, errors[0] if errors else None, notes)
+
+
+def _warn_unrecorded_failure(
+    cell_dir: Path | None,
+    stays: list[Path],
+    error: BaseException | None,
+    notes: list[str] | tuple = (),
+) -> None:
+    """Warn that the end the run gave a cell whose job failed or died could
+    not all be recorded in its dir: ``stays`` are the files left that a
+    reload, a resume or a later run with the same ``cache_dir`` would read
+    as the cell's success (to delete), ``notes`` what else was not written,
+    and ``error`` the first failure. ``cell_dir`` None: the dir could not be
+    found, so nothing was written. The run fails the cell either way; a
+    filter that turns this into an error must not fail the launch that is
+    gathering its jobs' results, so `warn_best_effort` logs it then."""
+    from ._console import warn_best_effort
+
+    why = "" if error is None else f" ({type(error).__name__}: {error})"
+    if cell_dir is None:
+        warn_best_effort(
+            f"mushin could not find the dir of a cell whose job failed{why}, "
+            "so it recorded nothing there; the run fails the cell, but a "
+            "reload or a resume reads whatever record an earlier run left in "
+            "that dir.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return
+    parts = list(notes)
+    if stays:
+        listed = ", ".join(repr(str(p)) for p in stays)
+        parts.insert(
+            0,
+            f"its dir keeps {listed}, which a reload, a resume or a later run "
+            "with this cache_dir may take for the cell's result: delete them "
+            "before reloading or resuming",
+        )
+    warn_best_effort(
+        f"mushin could not record the failure of cell {str(cell_dir)!r}{why}; "
+        f"the run fails the cell, but {'; '.join(parts)}.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _covers(deps: Any, prior: Any) -> bool:
@@ -2439,27 +2514,43 @@ class _TaskRunner:
         one recorded its failure (#365). ``ret`` is a task's return. The
         cell's metrics file goes with the record, and the entry its completing
         task wrote to ``cache_dir``, which a later run would otherwise reuse;
-        the failing task's own error file stays. Best-effort: the run fails
-        the cell whatever happens here."""
-        from ._resume import read_cell_status, write_cell_status
+        the failing task's own error file stays.
+
+        The record is rewritten first, so a failure or a kill past it leaves
+        the cell failed; the files go after it. The run fails the cell
+        whatever happens here, but what stays on disk is what a reload, a
+        resume and a later run with this ``cache_dir`` read: whatever of
+        this could not be done is warned about (`_warn_unrecorded_failure`),
+        naming the files to delete before resuming. Never raises: the
+        launcher calls it while it gathers the jobs' results."""
+        from ._resume import (
+            STATUS_FILE,
+            attempt_of,
+            read_cell_status,
+            write_cell_status,
+        )
         from ._sweep_io import METRICS_FILE, remove_sidecar
 
         try:
             cell_dir = _job_dir(ret)
-            prior = read_cell_status(cell_dir) or {}
-            own = (
-                prior.get("status") == "completed"
-                and self.run_id is not None
-                and prior.get("run_id") == self.run_id
-                and prior.get("job_id") == job_id
-            )
-            if not own:
-                return
+        except Exception as error:  # noqa: BLE001 - no dir to rewrite; warned
+            _warn_unrecorded_failure(None, [], error)
+            return
+        prior = read_cell_status(cell_dir) or {}
+        own = (
+            prior.get("status") == "completed"
+            and self.run_id is not None
+            and prior.get("run_id") == self.run_id
+            and prior.get("job_id") == job_id
+        )
+        if not own:
+            return
+        try:
             write_cell_status(
                 cell_dir,
                 status="failed",
                 combo=prior.get("combo", {}),
-                attempt=prior.get("attempt", 1),
+                attempt=max(attempt_of(prior.get("attempt")), 1),
                 config_hash=prior.get("config_hash"),
                 code_hash=prior.get("code_hash"),
                 job_num=prior.get("job_num"),
@@ -2468,12 +2559,34 @@ class _TaskRunner:
                 job_id=job_id,
                 submitit=prior.get("submitit"),
             )
-            remove_sidecar(cell_dir / METRICS_FILE)
-            key = self._cache_key(prior.get("config_hash"), prior.get("code_deps"))
-            if key is not None:
-                remove_sidecar(Path(self.cache_dir) / key / METRICS_FILE)
-        except Exception:  # noqa: BLE001 - best-effort, see above
-            return
+            failure, stays = None, []
+        except Exception as error:  # noqa: BLE001 - the run fails the cell; warned
+            # The completed record stands: its metrics file and cache entry
+            # are what make it a result, so they still go below.
+            failure, stays = error, [cell_dir / STATUS_FILE]
+        if not remove_sidecar(cell_dir / METRICS_FILE):
+            stays.append(cell_dir / METRICS_FILE)
+        stays.extend(self._remove_cache_entry(prior))
+        if stays:
+            _warn_unrecorded_failure(cell_dir, stays, failure)
+
+    def _remove_cache_entry(self, record: dict) -> list[Path]:
+        """Remove the ``cache_dir`` entry a completed ``record`` of this run
+        wrote, keyed from the record (a failed record keeps no project-code
+        record); return what could not be removed (the entry's file, or the
+        cache dir when the key cannot be taken)."""
+        from ._sweep_io import METRICS_FILE, remove_sidecar
+
+        if not self.cache_dir:
+            return []
+        try:
+            key = self._cache_key(record.get("config_hash"), record.get("code_deps"))
+        except Exception:  # noqa: BLE001 - the whole cache dir is then named
+            return [Path(self.cache_dir)]
+        if key is None:
+            return []
+        entry = Path(self.cache_dir) / key / METRICS_FILE
+        return [] if remove_sidecar(entry) else [entry]
 
     def record_dead_cell(self, ret: JobReturn, dead: _DeadJob) -> tuple[Any, Any]:
         """Record a cell whose job ended without a result (#345), and return
@@ -2526,10 +2639,8 @@ class _TaskRunner:
 
         from ._resume import read_cell_status, same_cell, wrote_no_metrics
         from ._sweep_io import (
-            METRICS_FILE,
             metrics_sidecar_differs,
             read_metrics_sidecar_written,
-            remove_sidecar,
         )
 
         num = ret.hydra_cfg.hydra.job.num
@@ -2604,14 +2715,9 @@ class _TaskRunner:
             if unkept:
                 # Keyed from the record as read: the failed one that replaced
                 # it keeps no project-code record. As in `record_a_failed_task`.
-                try:
-                    key = self._cache_key(
-                        prior.get("config_hash"), prior.get("code_deps")
-                    )
-                    if key is not None:
-                        remove_sidecar(Path(self.cache_dir) / key / METRICS_FILE)
-                except Exception:  # noqa: BLE001 - best-effort, as recording is
-                    pass
+                stays = self._remove_cache_entry(prior)
+                if stays:
+                    _warn_unrecorded_failure(cell_dir, stays, None)
         elif not own:
             # Another run's end, or another cell's, stays: a resume may reuse
             # it, and a stale read of it could have the driver write over a
@@ -4504,7 +4610,6 @@ class BaseWorkflow:
                 )
 
         from ._resume import (
-            _unwrap_task,
             code_fingerprint,
             driver_script_entries,
             partial_task_cacheable,
@@ -4544,10 +4649,10 @@ class BaseWorkflow:
             on_error=on_error,
             inject_resume=_wants_resume,
             prior_manifest=_prior_manifest,
-            # A partial task has no source of its own; its function's body is
-            # what runs (main recorded None for it, so older sweeps still
-            # resume). Its bound arguments are not compared, as on main.
-            code_hash=code_fingerprint(_unwrap_task(self.task)),
+            # The task's source, through decorators and partials, and the
+            # arguments a partial binds (`code_identity`): a resume after
+            # changing them re-runs its cells.
+            code_hash=code_fingerprint(self.task),
             max_total_seconds=max_total_seconds,
             sampled_indices=sampled_indices,
             cache_dir=cache_dir,
