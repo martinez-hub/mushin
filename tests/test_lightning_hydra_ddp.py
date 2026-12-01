@@ -7,12 +7,10 @@ process (`python -m mushin.lightning._pl_main`), from the job's saved config.
 
 The two ranks run on two GPUs where the host has them, and otherwise on the
 CPU, where Lightning runs DDP over gloo; mushin's launcher has no CUDA code,
-so the CPU run checks the same launch, reattach and teardown. It is checked
-on Linux, where CI runs it.
+so the CPU run checks the same launch, reattach and teardown.
 """
 
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -35,14 +33,7 @@ from mushin.testing.lightning import (
 )
 from mushin.workflows import MultiRunMetricsWorkflow
 
-ON_GPUS = torch.cuda.device_count() >= 2
-if not ON_GPUS and sys.platform != "linux":
-    pytest.skip(
-        "HydraDDP's two ranks run on the CPU (gloo) here, which is checked on "
-        f"Linux, where CI runs it; this {sys.platform} host has fewer than 2 GPUs",
-        allow_module_level=True,
-    )
-ACCELERATOR = "gpu" if ON_GPUS else "cpu"
+ACCELERATOR = "gpu" if torch.cuda.device_count() >= 2 else "cpu"
 
 TESTS = Path(__file__).resolve().parent
 
