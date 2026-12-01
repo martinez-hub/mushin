@@ -118,9 +118,12 @@ local pass therefore does not cover them, and you should not claim it does.
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not
   yet); add one with any new floor. The `min-versions` job runs the suite with
-  the core, the `eval` extra and the dev group at their floors
-  (`make test-lowest` reproduces it in Docker). It does not install the
-  `detection`, `image` or `audio` extras, so those floors are not floor-tested.
+  the core, the `eval`, `detection`, `image` and `audio` extras and the dev
+  group at their floors, and installs nothing beyond that resolution
+  (`make test-lowest` reproduces it in Docker). The other extras' packages are
+  in the dev group or the core, so every floor is floor-tested
+  (`tests/test_dependency_floors.py`). No dependency carries a platform marker:
+  each installs, and is tested, on Linux, macOS and Windows.
   Avoid upper bounds: a ceiling on a library propagates into every downstream
   resolution. Three caps exist. `mcp >= 2, < 3` dates from the move to the 2.x
   SDK, which removed the 1.x module the server was built on (0.12.0 in
@@ -242,7 +245,7 @@ local pass therefore does not cover them, and you should not claim it does.
 1. `make check` passes.
 2. Docs or `src/mushin/agent_guide.md` touched (including `mkdocs.yml` or
    `docs/llms.txt`): `make docs-build` passes, and so does
-   `uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_llms_full.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_agents_md.py tests/test_docs_snippets.py`
+   `uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_llms_full.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_agents_md.py tests/test_docs_snippets.py tests/test_release_script.py tests/test_release_metadata.py`
    (the docs group gives the guide's render test its Markdown extensions).
 3. Notebooks or code they exercise touched: the nbmake command above passes.
 4. A fragment exists in `changes/`.

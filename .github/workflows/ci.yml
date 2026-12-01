@@ -24,7 +24,10 @@ concurrency:
 jobs:
   # Detect whether the change touches code, so docs-only PRs can skip the heavy
   # test matrix. The `ci-ok` summary job (bottom) is the single required status
-  # check, so jobs that are skipped here never block a merge.
+  # check, so jobs that are skipped here never block a merge. scripts/,
+  # README.md, CITATION.cff and the Makefile count as code: the suite tests
+  # scripts/release.py (which the release workflows run), the README's BibTeX,
+  # CITATION.cff, and the Makefile's floor and suite commands.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -47,6 +50,10 @@ jobs:
               - 'pyproject.toml'
               - 'uv.lock'
               - '.github/workflows/**'
+              - 'scripts/**'
+              - 'README.md'
+              - 'CITATION.cff'
+              - 'Makefile'
             notebooks:
               - 'docs/notebooks/**'
             # `notebook-prereqs` builds one venv per distinct install line (each
@@ -93,27 +100,21 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
-        experimental: [false]
         include:
           # macOS (Apple Silicon): researchers' most common dev platform, and its
           # arm64 wheels are exercised nowhere else. Legs on the oldest (3.11)
           # and a recent (3.13) Python, plus 3.14 and 3.15 below. Intel macOS is
           # not supported (no x86_64 macOS torch wheels after 2.2).
-          - { os: macos-latest, python-version: "3.11", experimental: false }
-          - { os: macos-latest, python-version: "3.13", experimental: false }
+          - { os: macos-latest, python-version: "3.11" }
+          - { os: macos-latest, python-version: "3.13" }
           # 3.14 and 3.15 are supported, advertised versions: these legs block
           # like any other.
-          - { os: ubuntu-latest, python-version: "3.14", experimental: false }
-          - { os: windows-latest, python-version: "3.14", experimental: false }
-          - { os: macos-latest, python-version: "3.14", experimental: false }
-          # PyYAML has no 3.15 wheel, so these legs build it from source: with
-          # libyaml on ubuntu (its image has the headers), without it on
-          # windows and macos, so they also cover mushin's hydra.yaml read
-          # without libyaml, which no wheel-installed leg reaches.
-          - { os: ubuntu-latest, python-version: "3.15", experimental: false }
-          - { os: windows-latest, python-version: "3.15", experimental: false }
-          - { os: macos-latest, python-version: "3.15", experimental: false }
-    continue-on-error: ${{ matrix.experimental }}
+          - { os: ubuntu-latest, python-version: "3.14" }
+          - { os: windows-latest, python-version: "3.14" }
+          - { os: macos-latest, python-version: "3.14" }
+          - { os: ubuntu-latest, python-version: "3.15" }
+          - { os: windows-latest, python-version: "3.15" }
+          - { os: macos-latest, python-version: "3.15" }
 
     steps:
       - uses: actions/checkout@v7
@@ -121,18 +122,18 @@ jobs:
         with:
           enable-cache: true
       - name: Sync environment (Python ${{ matrix.python-version }})
-        # --extra detection/image/audio exercise the optional batteries. Their
-        # C-extension deps (pycocotools, pystoi) are win32-gated, so on
-        # Windows those metrics are absent and the corresponding tests skip via
-        # importorskip; SSIM/PSNR/MS-SSIM/SI-SDR core paths still run.
+        # --extra detection/image/audio exercise the optional batteries, on
+        # every platform: their deps (torchvision, pycocotools, lpips, pystoi)
+        # all install from wheels on Linux, macOS and Windows.
         run: uv sync --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }}
       - name: Show resolved environment
         run: uv pip list
-      - name: Check that PyYAML has libyaml (ubuntu, 3.15)
-        # The only 3.15 leg that tests the libyaml hydra.yaml read: PyYAML has
-        # no 3.15 wheel, and this leg's source build finds the image's headers.
-        # Without them its libyaml tests would skip and the leg stay green.
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.15'
+      - name: Check that PyYAML has libyaml
+        # PyYAML's wheels bundle libyaml, and the locked release has one for
+        # every leg. A leg that built PyYAML from source without libyaml's
+        # headers would skip its libyaml tests and stay green, so it fails
+        # here instead. The read without libyaml is tested on every leg by
+        # tests/test_no_libyaml.py, which hides libyaml from a subprocess.
         run: uv run --no-sync python -c "import sys, yaml; sys.exit(0 if yaml.__with_libyaml__ else 'PyYAML was built without libyaml')"
       - name: Run tests
         run: uv run --extra eval --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider
@@ -171,7 +172,8 @@ jobs:
     # Install the BUILT wheel (not the editable repo) with the battery extras into
     # a fresh environment and run the battery examples against it — catches
     # packaging / optional-extra resolution issues the editable `test` job misses.
-    # Linux only (the C-extension extras pycocotools/pystoi are win32-gated).
+    # Linux only: the battery extras carry no platform markers, so they resolve
+    # alike everywhere, and the `test` job runs the batteries on every platform.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -287,18 +289,11 @@ jobs:
         with:
           enable-cache: true
       - name: Sync lowest-direct dependency versions (Python 3.11)
-        # Deliberately NO battery extras here: pycocotools' floor wheel is
-        # ABI-incompatible with the numpy floor at lowest-direct (see the note
-        # above [tool.setuptools.packages.find] in pyproject.toml). The battery
-        # extras are exercised at latest versions by the `test` and
-        # `batteries-clean-install` jobs instead.
-        run: uv sync --resolution lowest-direct --extra eval --python 3.11
-      # Some deps at their floor still `import pkg_resources` at import time; uv's
-      # minimal venv omits setuptools, which typical user environments include.
-      # Provide it so this job tests dependency-version compatibility, not
-      # setuptools presence. Pin < 81: setuptools 81 removed pkg_resources.
-      - name: Provide setuptools (pkg_resources) for old floors
-        run: uv pip install "setuptools<81"
+        # With the battery extras, so the torchvision, pycocotools, lpips and
+        # pystoi floors are tested too. No extra step installs anything: what
+        # this resolves is what a user at the floors gets (setuptools comes in
+        # only as torch's dependency, at a release without pkg_resources).
+        run: uv sync --resolution lowest-direct --extra eval --extra detection --extra image --extra audio --python 3.11
       - name: Show resolved environment
         run: uv pip list
       - name: Run tests
@@ -330,8 +325,12 @@ jobs:
       # in CI runs Claude Code, and plugins/ is not in the `code` filter, so
       # this is the one place tests/test_plugin.py runs on a plugin-only PR),
       # every public name must have a reference-page directive, llms-full.txt
-      # must hold every page with its includes resolved, and AGENTS.md must
-      # name only real paths, targets and docs tests (this list among them).
+      # must hold every page with its includes resolved, AGENTS.md must name
+      # only real paths, targets and docs tests (this list among them), the
+      # README's BibTeX, CITATION.cff and CHANGELOG.md must name the package
+      # version, and scripts/release.py must still read the changelog and
+      # every fragment in changes/ (which, like CHANGELOG.md, no filter counts
+      # as code).
       # The `test` job skips docs-only PRs, which are the ones most likely to
       # break these, so they run here on every PR as well, after the strict
       # build so a failure here does not hide a build error. --extra eval:
@@ -339,7 +338,7 @@ jobs:
       # guide's render test needs the Markdown extensions, and
       # test_llms_full needs mkdocs, pymdownx and griffe.
       - name: Docs-pinning tests
-        run: uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py -p no:cacheprovider
+        run: uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py tests/test_release_script.py tests/test_release_metadata.py -p no:cacheprovider
 
   core-only:
     # Guards the eval-extra split: a core install (NO extras) must import, run a
