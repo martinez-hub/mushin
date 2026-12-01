@@ -40,47 +40,82 @@ def _as_float(v) -> float:
 
     A number passes through. So does any container holding exactly one value,
     whatever its shape: a tensor or numpy array of size 1 (``(1,)``, ``(1, 1)``,
-    0-d), a numpy scalar, or a one-element list or tuple, nested to any depth.
+    0-d), a numpy scalar, or a one-element list or tuple, nested in one
+    another to any depth.
     Its value is read with ``.item()``: ``float()`` of a 1-d numpy array is
     deprecated (NumPy 1.25) and an error from NumPy 2.5, so a metric returning
     ``np.array([0.5])`` would otherwise warn or fail by NumPy release. A value
     holding any other number of elements, or one that is not a number, raises
     ``TypeError`` saying so.
 
+    A number is a real one: a bool, an int, a float, a numpy or torch number,
+    or any value whose type converts to float through ``__float__`` or
+    ``__index__`` (a ``Fraction``, a ``Decimal``). Text is not, even text
+    ``float()`` would read (``"0.5"``, ``b"0.5"``, ``np.str_("0.5")``): a
+    metric that returns text has not produced a number (a judge's reply
+    nobody parsed, a label), so it is refused rather than scored as whatever
+    the text spells. A complex value is refused, whatever its imaginary part.
+
     (The COCO ``-1.0`` 'not applicable' sentinel is normalized to ``NaN``
     upstream, inside the detection mAP battery (not here) so it is not applied
     to metrics like the IoU variants whose range legitimately includes ``-1``.)
     """
-    x, outer = v, ()  # outer: the one-element list/tuple dims unwrapped so far
-    while isinstance(x, (list, tuple)) and len(x) == 1:
-        x, outer = x[0], (*outer, 1)
-    # A torch tensor's size is numel(); a numpy array's or scalar's is an int
-    # `.size`; a list or tuple left here has another length than one.
-    shape = None
-    if isinstance(x, torch.Tensor):
-        shape, size = tuple(x.shape), x.numel()
-    elif isinstance(getattr(x, "size", None), int) and hasattr(x, "item"):
-        shape, size = tuple(getattr(x, "shape", ())), x.size
-    elif isinstance(x, (list, tuple)):
-        try:  # a regular nesting's full shape, for the message
-            shape = np.shape(x)
-        except (TypeError, ValueError):  # ragged, or elements numpy cannot read
-            shape = (len(x),)
-        size = len(x)
-    if shape is not None:
+    x, outer = v, ()  # outer: the dims of the one-element containers unwrapped
+    while True:
+        # A torch tensor's size is numel(); a numpy array's or scalar's is an
+        # int `.size`.
+        if isinstance(x, (list, tuple)):
+            if len(x) == 1:
+                x, outer = x[0], (*outer, 1)
+                continue
+            try:  # a regular nesting's full shape, for the message
+                shape = np.shape(x)
+            except (TypeError, ValueError):  # ragged, or elements numpy cannot read
+                shape = (len(x),)
+            size = len(x)
+        elif isinstance(x, torch.Tensor):
+            shape, size = tuple(x.shape), x.numel()
+        elif isinstance(getattr(x, "size", None), int) and hasattr(x, "item"):
+            shape, size = tuple(getattr(x, "shape", ())), x.size
+        else:
+            break
         if size != 1:
             raise TypeError(
                 f"metric produced a non-scalar value of shape {(*outer, *shape)}; "
                 "battery metrics must return scalar values per key"
             )
-        x = x.item()
+        # Read again what it held: an object array's .item() gives the value
+        # as it was put in, a numpy scalar (whose complex, date and text
+        # kinds define __float__) or a list among them.
+        item = x.item()
+        if item is x:  # a value whose .item() is itself
+            break
+        x, outer = item, (*outer, *shape)
+    # float() also parses text and the bytes of a buffer, so it is reached
+    # only through the numeric protocols. The isinstance check is for the
+    # hint (str, bytes and bytearray define neither) and for a subclass of
+    # them that defines __float__, as numpy's str_ and bytes_ do.
+    if isinstance(x, (str, bytes, bytearray)) or not (
+        hasattr(type(x), "__float__") or hasattr(type(x), "__index__")
+    ):
+        raise TypeError(_not_a_number(v, x))
     try:
         return float(x)
     except (TypeError, ValueError) as e:
-        raise TypeError(
-            f"metric produced {v!r}, which is not a number; battery metrics "
-            "must return scalar values per key"
-        ) from e
+        raise TypeError(_not_a_number(v, x)) from e
+
+
+def _not_a_number(v, x) -> str:
+    hint = (
+        " (text is not read as a number: convert it with float(), or parse a "
+        "judge's reply, as llm_judge's `parse` does)"
+        if isinstance(x, (str, bytes, bytearray))
+        else ""
+    )
+    return (
+        f"metric produced {v!r}, which is not a number{hint}; battery metrics "
+        "must return scalar values per key"
+    )
 
 
 def expand_metric_value(name: str, value) -> dict[str, float]:

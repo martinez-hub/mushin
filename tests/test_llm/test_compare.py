@@ -2,6 +2,9 @@ import warnings
 
 import numpy as np
 import pytest
+import torch
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from mushin.benchmark import BenchmarkResult
 from mushin.llm import compare_llms
@@ -112,6 +115,88 @@ def test_per_example_dict_metric_is_averaged():
     # averaged over the 4 examples: mean(linspace(0,1,4)) == 0.5, mean(0.5...) == 0.5
     assert np.isclose(float(result.data["bert_precision"].mean()), 0.5)
     assert np.isclose(float(result.data["bert_recall"].mean()), 0.5)
+
+
+# An element of a per-example sequence a torchmetrics metric computed:
+# (the float it is, or None when it is not a number; the element).
+_PER_EXAMPLE = st.one_of(
+    st.booleans().map(lambda b: (float(b), b)),
+    st.integers(-1000, 1000).map(lambda i: (float(i), i)),
+    st.floats(-1e6, 1e6).map(lambda f: (f, f)),
+    st.fractions(-1000, 1000, max_denominator=1000).map(lambda q: (float(q), q)),
+    st.floats(-1e3, 1e3, width=32).map(lambda f: (f, np.float32(f))),
+    st.builds(
+        torch.tensor,
+        st.floats(-1e3, 1e3, width=32),
+        dtype=st.sampled_from([torch.float32, torch.bfloat16]),
+    ).map(lambda t: (float(t.to(torch.float64)), t)),
+    # Not numbers, text float() would read among them.
+    st.sampled_from(["0.5", "1", "nan", "x"]).map(lambda t: (None, t)),
+    st.sampled_from([b"0.5", b"5"]).flatmap(
+        lambda b: st.sampled_from([bytes, bytearray, memoryview, np.bytes_]).map(
+            lambda kind: (None, kind(b))
+        )
+    ),
+    st.just((None, None)),
+    st.complex_numbers(max_magnitude=1e3).map(lambda c: (None, c)),
+    st.just((None, {"f1": 0.5})),
+)
+
+
+@pytest.mark.filterwarnings("error")
+@given(
+    elements=st.lists(_PER_EXAMPLE, min_size=1, max_size=4),
+    form=st.sampled_from([list, tuple, "object_array"]),
+)
+@example(elements=[(None, bytearray(b"5")), (1.0, 1.0)], form=list)
+# Alone, or beside others of its length, numpy reads into a bytes-like value.
+@example(elements=[(None, bytearray(b"5"))], form=list)
+@example(elements=[(None, memoryview(b"5")), (None, memoryview(b"0"))], form=tuple)
+@example(elements=[(None, None), (0.5, 0.5)], form=list)
+@example(elements=[(None, "0.5"), (0.5, 0.5)], form=tuple)
+def test_a_torchmetrics_value_averages_its_numbers_and_refuses_anything_else(
+    elements, form
+):
+    """A torchmetrics metric's per-example sequence scores as the mean of the
+    numbers it holds, each a number by the rule a plain callable's score
+    follows; one that holds anything else raises TypeError naming it.
+
+    Regression: R14. `np.asarray(value, dtype=float)` read text as the
+    number it spells, None as NaN and a bytearray as its byte codes, and
+    failed on a bfloat16 tensor."""
+    from mushin.llm._compare import _to_scalar
+
+    expected = [e for e, _ in elements]
+    if form == "object_array":
+        value = np.empty(len(elements), dtype=object)
+        for i, (_, x) in enumerate(elements):
+            value[i] = x
+    else:
+        value = form(x for _, x in elements)
+    if None in expected:
+        with pytest.raises(TypeError, match="not a number") as e:
+            _to_scalar(value, "bert_f1")
+        assert "'bert_f1'" in str(e.value)
+    else:
+        assert _to_scalar(value, "bert_f1") == float(np.mean(expected))
+
+
+def test_a_score_returned_as_text_is_refused_naming_the_example():
+    """A plain callable that returns the judge's reply text rather than a
+    number is refused, naming the metric and the example, where it was scored
+    as the number the text spells."""
+
+    def as_text(output, reference):
+        return "0.8" if output == reference else "0.2"
+
+    with pytest.raises(TypeError, match=r"'score' failed on example 0: .*not a number"):
+        compare_llms(
+            {"A": lambda inputs, seed: ["yes"] * len(inputs)},
+            _data(2),
+            metric=as_text,
+            seeds=[0, 1],
+            item_bootstrap=0,
+        )
 
 
 def test_cache_skips_recalls(tmp_path):

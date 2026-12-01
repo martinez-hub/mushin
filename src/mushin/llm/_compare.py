@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import torch
 from torchmetrics import Metric as TorchMetric
 
 from mushin.benchmark._aggregate import (
@@ -65,14 +66,61 @@ def _accepts_seed(m) -> bool:
         return False
 
 
-def _to_scalar(v) -> float:
-    """Reduce a metric value to one float. A scalar passes through; a per-example
+class _Whole:
+    """A bytearray or memoryview held as one element: numpy reads either,
+    nested in a list too, as an array of its byte codes, so
+    ``[bytearray(b"5")]`` would score 53, the code of the character."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+
+def _prepared(v):
+    """``v`` ready for ``np.asarray(..., dtype=object)``, through lists and
+    tuples: each real tensor a float64 numpy array, each bytearray or
+    memoryview a `_Whole`. numpy reads a tensor through ``.numpy()``, which
+    has no bfloat16, so a bf16 tensor anywhere in ``v`` made it raise;
+    float64 holds every real dtype's values exactly."""
+    if isinstance(v, torch.Tensor) and not v.is_complex():
+        return v.detach().to("cpu", torch.float64).numpy()
+    if isinstance(v, (list, tuple)):
+        return [_prepared(x) for x in v]
+    if isinstance(v, (bytearray, memoryview)):
+        return _Whole(v)
+    return v
+
+
+def _to_scalar(v, name: str) -> float:
+    """Reduce the value a torchmetrics metric computed for data variable
+    ``name`` to one float. A scalar passes through; a per-example
     sequence/tensor (e.g. `BERTScore` returns per-prediction precision/recall/f1)
     is averaged over examples (the same reduction applied to plain-callable
-    scores) instead of raising on `float()` of a multi-element tensor."""
-    if hasattr(v, "detach"):  # torch tensor -> CPU numpy
-        v = v.detach().cpu().numpy()
-    arr = np.asarray(v, dtype=float)
+    scores) instead of raising on `float()` of a multi-element tensor.
+
+    Each element must be a number by `_as_float`'s rule, as a plain
+    callable's score must, or this raises TypeError naming it:
+    ``np.asarray(v, dtype=float)`` scored text as the number it spells,
+    ``None`` as NaN and a bytearray as its byte codes."""
+    held = _prepared(v)
+    if isinstance(held, np.ndarray) and held.dtype.kind in "biuf":  # bool, int, float
+        arr = held.astype(np.float64)
+    else:  # anything else element by element
+        values = []
+        for x in np.asarray(held, dtype=object).reshape(-1):
+            try:
+                values.append(_as_float(x.value if isinstance(x, _Whole) else x))
+            except TypeError as e:
+                raise TypeError(
+                    f"metric {name!r} computed {v!r}, which holds {x!r}, not a "
+                    "number; a torchmetrics metric must compute a number, or a "
+                    "sequence of numbers to average"
+                ) from e
+        arr = np.asarray(values, dtype=np.float64)
     return float(arr.mean()) if arr.size else float("nan")
 
 
@@ -95,11 +143,9 @@ def _score_one(
             # Keys are written as text below: two that read alike would
             # overwrite one another.
             check_metric_names(value)
-            return {
-                (f"{base}_{k}" if name is not None else str(k)): _to_scalar(v)
-                for k, v in value.items()
-            }, {}
-        return {base: _to_scalar(value)}, {}
+            names = {k: f"{base}_{k}" if name is not None else str(k) for k in value}
+            return {names[k]: _to_scalar(v, names[k]) for k, v in value.items()}, {}
+        return {base: _to_scalar(value, base)}, {}
     # plain callable: mean of per-example scores. Pass the trial seed if the metric
     # accepts one (e.g. llm_judge), so a stochastic judge is tied to the run.
     base = name if name is not None else "score"

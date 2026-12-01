@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -434,7 +436,175 @@ def test_a_metric_value_holding_another_count_is_refused_with_its_shape(
     assert f"shape {full}" in str(e.value)
 
 
-@pytest.mark.parametrize("value", [None, "abc", 1 + 2j, np.array(["x"])])
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "abc",
+        1 + 2j,
+        np.array(["x"]),
+        # Text float() would read is still not a number (R14): it was scored
+        # as the number it spells.
+        "0.5",
+        b"0.5",
+        bytearray(b"0.5"),
+        memoryview(b"0.5"),
+        np.str_("0.5"),
+        np.bytes_(b"0.5"),
+        ["0.5"],
+        np.array(["0.5"]),
+        "nan",
+    ],
+)
 def test_a_metric_value_that_is_not_a_number_is_refused_by_name(value):
     with pytest.raises(TypeError, match="which is not a number"):
         _as_float(value)
+
+
+# Text, half of it text float() would read as a number.
+_TEXT = st.one_of(
+    st.sampled_from(["0.5", "1", "nan", "-inf", " 2e3 ", "1_0"]), st.text(max_size=4)
+)
+_NUMPY_REAL = [np.bool_, np.int8, np.uint8, np.int64, np.float16, np.float32]
+_TORCH_REAL = [torch.bool, torch.int64, torch.float16, torch.bfloat16, torch.float64]
+
+
+def _numpy_number(draw):
+    kind = draw(st.sampled_from(_NUMPY_REAL + [np.float64]))
+    if kind is np.bool_:
+        return kind(draw(st.booleans()))
+    if np.issubdtype(kind, np.integer):
+        info = np.iinfo(kind)
+        return kind(draw(st.integers(int(info.min), int(info.max))))
+    return kind(draw(st.floats(width=np.finfo(kind).bits)))
+
+
+def _torch_number(draw):
+    dtype = draw(st.sampled_from(_TORCH_REAL))
+    if dtype is torch.bool:
+        v = draw(st.booleans())
+    elif dtype is torch.int64:
+        v = draw(st.integers(-(2**53), 2**53))
+    else:  # every float16 value is a bfloat16 one's neighbour: no overflow
+        v = draw(st.floats(width=16))
+    return torch.full(draw(_ONES), v, dtype=dtype)
+
+
+@st.composite
+def _metric_value(draw):
+    """``(expected, value)``: a value of a type a metric could return, and the
+    float it scores as, or None when it is not a number. The value is then
+    wrapped in up to one one-element numpy array and two lists or tuples."""
+    kind = draw(
+        st.sampled_from(
+            ["bool", "int", "float", "fraction", "decimal", "numpy", "torch"]
+            + ["text", "np_text", "bytes", "bytearray", "memoryview", "np_bytes"]
+            + ["none", "complex", "np_complex", "torch_complex", "date", "dict"]
+        )
+    )
+    if kind == "bool":
+        value = draw(st.booleans())
+    elif kind == "int":
+        value = draw(st.integers(-(2**64), 2**64))
+    elif kind == "float":
+        value = draw(st.floats())  # NaN and the infinities are numbers too
+    elif kind == "fraction":
+        value = draw(st.fractions())
+    elif kind == "decimal":
+        value = draw(st.decimals(allow_nan=False))  # a signalling NaN aside
+    elif kind == "numpy":
+        value = _numpy_number(draw)
+    elif kind == "torch":
+        value = _torch_number(draw)
+    elif kind == "text":
+        value = draw(_TEXT)
+    elif kind == "np_text":
+        value = np.str_(draw(_TEXT))
+    elif kind in ("bytes", "bytearray", "memoryview", "np_bytes"):
+        raw = draw(_TEXT).encode()
+        wrap = {"bytes": bytes, "bytearray": bytearray, "memoryview": memoryview}
+        value = wrap.get(kind, np.bytes_)(raw)
+    elif kind == "none":
+        value = None
+    elif kind == "complex":  # an imaginary part of 0 included
+        value = draw(st.complex_numbers(allow_nan=False, allow_infinity=False))
+    elif kind == "np_complex":
+        value = np.complex128(draw(st.complex_numbers(allow_nan=False)))
+    elif kind == "torch_complex":
+        value = torch.full(draw(_ONES), draw(st.complex_numbers(max_magnitude=1e3)))
+    elif kind == "date":
+        n = draw(st.integers(0, 10**5))
+        value = draw(st.sampled_from([np.datetime64(n, "D"), np.timedelta64(n, "s")]))
+    else:
+        value = {"score": 0.5}
+    if kind in ("bool", "int", "float", "fraction", "decimal", "numpy"):
+        expected = float(value)
+    elif kind == "torch":
+        expected = float(value.to(torch.float64).reshape(-1)[0])
+    else:
+        expected = None
+    # One element in an array numpy builds itself, or in an object array,
+    # which holds any value as it is.
+    held = draw(st.sampled_from(["as_is", "array", "object_array"]))
+    if held == "array" and kind in ("float", "text", "np_text", "bytes", "complex"):
+        value = np.array([value])
+    elif held == "object_array":
+        boxed = np.empty(draw(_ONES), dtype=object)
+        boxed.reshape(-1)[0] = value
+        value = boxed
+    for wrap in draw(st.lists(st.sampled_from([list, tuple]), max_size=2)):
+        value = wrap([value])
+    return expected, value
+
+
+def _in_object_array(value):
+    """``value`` as the one element of a 0-d object array, which holds it as
+    it is (``np.array(value, dtype=object)`` would convert a numpy scalar)."""
+    boxed = np.empty((), dtype=object)
+    boxed[()] = value
+    return boxed
+
+
+def _same_float(got, expected):
+    return type(got) is float and (
+        got == expected or (math.isnan(got) and math.isnan(expected))
+    )
+
+
+@pytest.mark.filterwarnings("error")
+@given(case=_metric_value())
+@example(case=(None, "0.5"))
+@example(case=(None, b"0.5"))
+@example(case=(None, ["0.5"]))
+@example(case=(None, np.array(["0.5"])))
+@example(case=(None, np.str_("0.5")))
+@example(case=(None, [bytearray(b"5")]))
+@example(case=(None, np.complex128(1 + 0j)))
+# A numpy scalar an object array holds as it is: its complex and timedelta
+# kinds define __float__, which drops the imaginary part or the unit.
+@example(case=(None, _in_object_array(np.complex128(1 + 0j))))
+@example(case=(None, _in_object_array(np.timedelta64(5, "s"))))
+@example(case=(None, None))
+@example(case=(1.0, True))
+@example(case=(0.5, [torch.tensor([0.5], dtype=torch.bfloat16)]))
+def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
+    """One rule for what a metric value holding one value scores, in
+    `compare`'s battery and in `compare_llms` (a plain callable's score, and
+    a torchmetrics metric's value): a real number (a bool, an int, a float, a
+    numpy or torch number, a Fraction, a Decimal) scores as itself, under
+    -W error; anything else raises TypeError saying it is not a number.
+
+    Regression: R14. The docs and fragment said a value that is not a number
+    raises, but _as_float ended in float(), which reads text: "0.5", b"0.5",
+    ["0.5"] and np.array(["0.5"]) scored 0.5. compare_llms's torchmetrics
+    path read None as NaN and a bytearray as its byte codes, and failed on a
+    bfloat16 tensor."""
+    from mushin.llm._compare import _to_scalar
+
+    expected, value = case
+    for coerce in (_as_float, lambda v: _to_scalar(v, "m")):
+        if expected is None:
+            with pytest.raises(TypeError, match="not a number"):
+                coerce(value)
+        else:
+            assert _same_float(coerce(value), expected)
