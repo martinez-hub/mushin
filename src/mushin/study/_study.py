@@ -107,12 +107,28 @@ class Study:
         return study
 
     def run(self) -> BenchmarkResult:
-        # Before any training: names that would share a `method` label are
-        # refused by `compare` too, but only after every method has trained.
+        # Local imports: keep `import mushin` from pulling in the benchmark
+        # subsystem (see mushin/study/_load.py for the same pattern).
         from mushin.benchmark._aggregate import check_method_names
+        from mushin.benchmark.compare import _prepare
 
         if self._methods is not None:
+            # Before any training: `compare` refuses names that would share a
+            # `method` label, a typo'd test, correction or task, a missing
+            # num_classes or a one-shot `data` too, but only once every method
+            # has trained.
             check_method_names(self._methods)
+            _prepare(
+                self._data,
+                self._task,
+                num_classes=self._num_classes,
+                predict_fn=self._predict_fn,
+                metrics=self._metrics,
+                prob_metrics=self._prob_metrics,
+                test=self._test,
+                correction=self._correction,
+                ignore_index=self._ignore_index,
+            )
             base = Path(self.working_dir or ".").resolve()
             ckpt_dir = base / "study_checkpoints"
             # `run_training_sweep` raises `IncompleteSweepError` itself (see
