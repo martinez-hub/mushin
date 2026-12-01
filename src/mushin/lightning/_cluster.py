@@ -58,43 +58,84 @@ def submitit_slurm_config(
     return cfg
 
 
+#: Where a process's global rank comes from, in the order they are read.
+_RANK_VARIABLES = ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID")
+
+
 def _rank_from_env() -> int:
-    """Best-effort global rank: ``RANK`` (torchrun/external launchers), then
-    ``SLURM_PROCID``, then ``LOCAL_RANK`` (the only variable a plain
-    single-node HydraDDP child exports, equal to the global rank there), then
-    ``SUBMITIT_LOCAL_GLOBALID``, the only one a task of a ``submitit_local``
-    job of several sets (#371). That id comes last because any process a task
-    starts, such as HydraDDP's children, inherits it. A malformed value
-    degrades to the next source rather than crashing."""
-    for var in ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID"):
-        v = os.environ.get(var)
-        if v:
-            try:
-                return int(v)
-            except ValueError:
-                continue
+    """The global rank, from the first of these that is set, else 0:
+    ``RANK`` (torchrun/external launchers), ``SLURM_PROCID``, ``LOCAL_RANK``
+    (the only variable a plain single-node HydraDDP child exports, equal to
+    the global rank there), then ``SUBMITIT_LOCAL_GLOBALID``, the only one a
+    task of a ``submitit_local`` job of several sets (#371). That id comes
+    last because any process a task starts, such as HydraDDP's children,
+    inherits it.
+
+    Raises ValueError when the variable that decides is not an integer >= 0
+    (an empty one included): a launcher that exports a malformed rank is
+    misconfigured, and reading past it to the next variable would give ranks
+    on different nodes the same ``LOCAL_RANK``, so the same seed, with no
+    word. Lightning refuses such a value too (``import pytorch_lightning``
+    reads ``RANK``, ``LOCAL_RANK`` and ``SLURM_PROCID``)."""
+    for name in _RANK_VARIABLES:
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        try:
+            rank = int(raw)
+        except ValueError:
+            rank = -1
+        if rank < 0:
+            raise ValueError(
+                f"{name}={raw!r} is not an integer rank: seed_everything_per_rank "
+                f"takes the global rank from the first of {', '.join(_RANK_VARIABLES)} "
+                f"that is set. Set {name} to this process's rank (an integer >= 0), "
+                "or unset it."
+            )
+        return rank
     return 0
 
 
 def seed_everything_per_rank(base: int, workers: bool = True) -> int:
     """Seed each process with ``base + global_rank`` so a multi-GPU/-node run is as
     reproducible as a single-GPU run (each rank gets a distinct but deterministic
-    seed). Reads the global rank from ``RANK`` (preferred), ``SLURM_PROCID``,
-    ``LOCAL_RANK`` (single-node), or ``SUBMITIT_LOCAL_GLOBALID`` (a task of a
-    ``submitit_local`` job of several), defaulting to 0. Returns the seed
-    used."""
+    seed). Reads the global rank from the first of ``RANK``, ``SLURM_PROCID``,
+    ``LOCAL_RANK`` (single-node) and ``SUBMITIT_LOCAL_GLOBALID`` (a task of a
+    ``submitit_local`` job of several) that is set, defaulting to 0. Returns
+    the seed used, and records it in ``mushin_seed.json`` (rank 0) or
+    ``mushin_seed_rank<rank>.json`` in the working directory.
+
+    Raises
+    ------
+    ValueError
+        When the rank variable that decides is not an integer >= 0 (an empty
+        one included), before anything is seeded.
+
+    Warns
+    -----
+    UserWarning
+        When the seed cannot be recorded (a read-only working directory, say):
+        training goes on, but the run's artifacts then do not hold its seed.
+    """
     rank = _rank_from_env()
     seed = int(base) + rank
     seed_everything(seed, workers=workers)
     # Persist the effective seed: if it lives only in-process, the exact run
-    # can never be re-seeded identically from its artifacts. Best-effort (a
-    # read-only cwd must not break training); rank in the filename so DDP
-    # ranks sharing a dir don't clobber rank 0's record.
+    # can never be re-seeded identically from its artifacts. A write that
+    # fails warns and lets training go on: losing the record is worth a
+    # warning, not the run. Rank in the filename so DDP ranks sharing a dir
+    # don't clobber rank 0's record.
+    path = Path("mushin_seed.json" if rank == 0 else f"mushin_seed_rank{rank}.json")
     try:
-        name = "mushin_seed.json" if rank == 0 else f"mushin_seed_rank{rank}.json"
-        Path(name).write_text(
-            json.dumps({"seed": seed, "rank": rank}), encoding="utf-8"
+        path.write_text(json.dumps({"seed": seed, "rank": rank}), encoding="utf-8")
+    except OSError as exc:
+        from .._console import warn_best_effort
+
+        warn_best_effort(
+            f"seed_everything_per_rank: could not record seed {seed} (rank "
+            f"{rank}) in {path.absolute()} ({type(exc).__name__}: {exc}); "
+            "training goes on, but this run's artifacts do not hold its seed: "
+            "note it to re-seed the run.",
+            stacklevel=2,
         )
-    except OSError:
-        pass
     return seed
