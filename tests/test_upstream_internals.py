@@ -34,6 +34,7 @@ from mushin._hydra import (
     VERSION_BASE_DEFAULT,
     YAML_MAX_NESTING,
     NotSet,
+    YamlReadError,
     check_yaml_nesting,
     forget_config,
     hydra_at_least_14,
@@ -997,8 +998,9 @@ def _nested(depth: int) -> str:
 def test_a_file_nested_too_deep_is_refused(tmp_path):
     path = tmp_path / "deep.yaml"
     path.write_text(_nested(YAML_MAX_NESTING + 1))
-    with pytest.raises(RecursionError, match="nested more than"):
+    with pytest.raises(YamlReadError, match="nested more than") as refused:
         load_yaml(path)
+    assert isinstance(refused.value.__cause__, RecursionError)
     path.write_text(_nested(50))
     assert load_yaml(path).a is not None
 
@@ -1011,11 +1013,11 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
     path.write_text(_nested(60_000))
     code = (
         "import sys\n"
-        "from mushin._hydra import load_yaml\n"
+        "from mushin._hydra import YamlReadError, load_yaml\n"
         "try:\n"
         "    load_yaml(sys.argv[1])\n"
-        "except RecursionError:\n"
-        "    print('refused')\n"
+        "except YamlReadError as e:\n"
+        "    print(type(e.__cause__).__name__)\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code, str(path)],
@@ -1024,7 +1026,7 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "refused"
+    assert done.stdout.strip() == "RecursionError"
 
 
 def test_the_nesting_check_stops_at_a_second_document():

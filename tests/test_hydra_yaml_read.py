@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """`_hydra_yaml.read_hydra_job`, the fast read of a job's hydra.yaml that
 `load_from_dir` and the MCP server use: it must give what the full
-`OmegaConf.load` read gave, or fail with the same error type, for every file.
+`OmegaConf.load` read gave, or fail with `YamlReadError` from the same error
+type, for every file (one whose top is a scalar it refuses: see `_outcome`).
 Files Hydra wrote take the fast path; everything else goes to OmegaConf."""
 
 import subprocess
@@ -17,7 +18,7 @@ from hypothesis import given, settings
 from omegaconf import OmegaConf
 
 from mushin import _hydra_yaml
-from mushin._hydra import omegaconf_yaml_loader_factory
+from mushin._hydra import YamlReadError, omegaconf_yaml_loader_factory
 from mushin._hydra_yaml import read_hydra_job
 
 # The fast read models OmegaConf 2.2-2.3's loader. From 2.4.1, which moved and
@@ -66,28 +67,66 @@ def _types(x):
 
 
 def _outcome(read, path):
+    """What reading ``path`` gave: its result, or its error's type.
+
+    Two differences the read's contract made are folded in, so the old read
+    and mushin's compare. mushin's read raises nothing but
+    `YamlReadError`, from the error the old read raised, which counts as
+    that error. And it refuses a file whose top is a scalar, which the old
+    read built a config from (a string, read again as YAML text) or refused
+    with an OSError (a number): both reads count as refusing it."""
+    ours = read is read_hydra_job
+    if _top_is_a_scalar(path):
+        if ours:
+            with pytest.raises(YamlReadError, match="its top is"):
+                read(path)
+        return "refused", "a scalar at the top"
     # _types iterates any config returned, which resolves its interpolations
     # and can raise: inside the try, so that counts as the outcome too.
     try:
         result = read(path)
         return "returns", repr(result), _types(result)
     except Exception as e:  # noqa: BLE001 - the error type is the outcome
+        if ours:
+            assert isinstance(e, YamlReadError), repr(e)
+            assert e.__cause__ is not None, repr(e)
+            e = e.__cause__
         return "raises", type(e).__name__
+
+
+def _top_is_a_scalar(path) -> bool:
+    """Whether the file's first YAML node, as either of PyYAML's parsers
+    reads it, is a scalar (or an alias): what `load_yaml` refuses."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return False
+    loaders = [getattr(yaml, "CBaseLoader", None), yaml.BaseLoader]
+    for loader in filter(None, loaders):
+        try:
+            for event in yaml.parse(text, Loader=loader):
+                if isinstance(event, (yaml.ScalarEvent, yaml.AliasEvent)):
+                    return True
+                if isinstance(event, yaml.NodeEvent):
+                    break
+        except yaml.YAMLError:
+            continue
+    return False
 
 
 def _forbid_rereading(monkeypatch):
     """Make a full OmegaConf.load of the file fail: the read mushin falls
-    back to (`mushin._hydra.load_yaml`, which `_hydra_yaml` looks up when it
+    back to (`mushin._hydra.yaml_config`, which `_hydra_yaml` looks up when it
     falls back). Skips where PyYAML has no libyaml, which has no fast path."""
     from mushin import _hydra
 
     if _hydra_yaml.CParser is None:
         pytest.skip("PyYAML built without libyaml: reloads take OmegaConf's path")
 
-    def _slow(path):
-        raise AssertionError(f"read_hydra_job fell back to OmegaConf.load for {path}")
+    def _slow(data, where):
+        raise AssertionError(f"read_hydra_job fell back to OmegaConf.load for {where}")
 
-    monkeypatch.setattr(_hydra, "load_yaml", _slow)
+    monkeypatch.setattr(_hydra, "yaml_config", _slow)
 
 
 def _forbid_omegaconf(monkeypatch):
@@ -110,7 +149,7 @@ def _read_in_subprocess(path) -> subprocess.CompletedProcess:
         "try:\n"
         "    print(read_hydra_job(sys.argv[1]))\n"
         "except Exception as e:\n"
-        "    print(type(e).__name__)\n"
+        "    print(type(e).__name__, type(e.__cause__).__name__)\n"
     )
     return subprocess.run(
         [sys.executable, "-c", code, str(path)],
@@ -275,7 +314,7 @@ def test_a_helper_of_another_shape_steps_aside(tmp_path, monkeypatch):
     p.write_text(_hydra_text({"hydra": {"job": {"num": 3}}}), encoding="utf-8")
     monkeypatch.setattr(omegaconf._utils, "get_yaml_loader", lambda: object())
     assert _hydra_yaml._plain_codecs() is None
-    assert _hydra_yaml._parse_plain(p) is None
+    assert _hydra_yaml._parse_plain(p.read_bytes()) is None
 
 
 @needs_fast_read
@@ -320,8 +359,9 @@ def test_finishes_odd_fields_without_rereading(tmp_path, monkeypatch):
     assert expected["choice"][:2] == ("returns", "(0, {'db': 'mysql'})")
 
     _forbid_rereading(monkeypatch)
-    with pytest.raises(MissingMandatoryValue):
+    with pytest.raises(YamlReadError) as raised:
         read_hydra_job(paths["single"])
+    assert isinstance(raised.value.__cause__, MissingMandatoryValue)
     assert {name: _outcome(read_hydra_job, p) for name, p in paths.items()} == expected
 
 
@@ -339,8 +379,9 @@ def test_falls_back_to_omegaconf(tmp_path, monkeypatch):
 
     missing = tmp_path / "missing.yaml"
     missing.write_text("hydra:\n  job:\n    num: ???\n", encoding="utf-8")
-    with pytest.raises(MissingMandatoryValue):
+    with pytest.raises(YamlReadError) as raised:
         read_hydra_job(missing)
+    assert isinstance(raised.value.__cause__, MissingMandatoryValue)
 
     with pytest.raises(FileNotFoundError):
         read_hydra_job(tmp_path / "absent.yaml")
@@ -357,7 +398,7 @@ def test_falls_back_to_omegaconf(tmp_path, monkeypatch):
 def test_survives_deep_nesting(tmp_path):
     """libyaml's C composer recurses on the C stack with no limit, so a deeply
     nested file killed the process (SIGSEGV) past any `except`. It must raise
-    RecursionError, as OmegaConf.load does."""
+    YamlReadError from a RecursionError, as OmegaConf.load raises one."""
     p = tmp_path / "hydra.yaml"
     p.write_text(
         "hydra:\n  job:\n    num: 0\n  junk: " + "[" * 100_000 + "]" * 100_000 + "\n",
@@ -365,13 +406,14 @@ def test_survives_deep_nesting(tmp_path):
     )
     r = _read_in_subprocess(p)
     assert r.returncode == 0, (r.returncode, r.stderr[-2000:])
-    assert r.stdout.strip() == "RecursionError"
+    assert r.stdout.strip() == "YamlReadError RecursionError"
 
 
 def test_a_cyclic_alias_raises_as_before(tmp_path):
     """A YAML alias inside its own anchor builds a cyclic tree. OmegaConf.load
     raises on it (RecursionError, or from 2.4.1 a ConstructorError), and the
-    read raises the same; a tree walk without a seen-set never ends."""
+    read raises YamlReadError from the same; a tree walk without a seen-set
+    never ends."""
     files = {
         "list": "hydra:\n  job:\n    num: 5\n  junk: &a [*a, *a]\n",
         "mapping": "hydra:\n  job:\n    num: 5\n  junk: &h\n    me: *h\n",
@@ -385,7 +427,7 @@ def test_a_cyclic_alias_raises_as_before(tmp_path):
         # ConstructorError ("recursive aliases") from 2.4.1, which checks.
         outcome, error = _outcome(_read_as_before, p)
         assert outcome == "raises" and error in ("RecursionError", "ConstructorError")
-        assert r.stdout.strip() == error, name
+        assert r.stdout.strip() == f"YamlReadError {error}", name
 
 
 # --- Same as before, on every kind of file -----------------------------------
@@ -770,7 +812,7 @@ def test_an_aliased_string_is_not_written_back(tmp_path, monkeypatch):
         return real_dump(*args, **kwargs)
 
     monkeypatch.setattr(yaml, "dump", counting_dump)
-    assert _hydra_yaml._parse_plain(p) is None
+    assert _hydra_yaml._parse_plain(p.read_bytes()) is None
     assert dumps == []
     assert _outcome(read_hydra_job, p) == expected
 
@@ -814,7 +856,7 @@ def test_the_second_write_back_runs_only_where_the_emitters_differ(
     tree = {"hydra": {"job": {"num": 5}, "runtime": {"cwd": "C:\\Users\\me\\new"}}}
     edited.write_text("# edited\n" + _hydra_text(tree), encoding="utf-8")
     assert "\\" in edited.read_text()  # a Windows path, in a plain scalar
-    assert _hydra_yaml._parse_plain(edited) is None
+    assert _hydra_yaml._parse_plain(edited.read_bytes()) is None
     assert len(calls) == 1
 
     calls.clear()
@@ -823,7 +865,7 @@ def test_the_second_write_back_runs_only_where_the_emitters_differ(
         _hydra_text({"hydra": {"job": {"num": 5, "name": "rocket\U0001f680"}}}),
         encoding="utf-8",
     )
-    assert _hydra_yaml._parse_plain(emoji) is not None
+    assert _hydra_yaml._parse_plain(emoji.read_bytes()) is not None
     assert len(calls) == 2
 
 

@@ -503,27 +503,99 @@ NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 YAML_MAX_NESTING = 500
 
 
+class YamlReadError(ValueError):
+    """A YAML file of a sweep that no config can be built from: bytes that
+    are not UTF-8, text that does not parse, a value its tag cannot
+    construct, a document nested deeper than `YAML_MAX_NESTING`, or a
+    document whose top is a scalar rather than a mapping or a list. Raised
+    by `load_yaml` and the hydra.yaml readers (`mushin._hydra_yaml`) from
+    the error that refused the file (its ``__cause__``), so a caller that
+    reads a sweep dir catches exactly ``(OSError, YamlReadError)``: the
+    file could not be read, or what it holds is not a config. The parsers'
+    own errors are of any type (an ``IndexError`` for an empty ``!!int``
+    tag, an ``AttributeError`` for a malformed ``!!timestamp``)."""
+
+
 def load_yaml(path: Any) -> Any:
-    """``OmegaConf.load(path)`` (as hydra-zen's ``load_from_yaml`` calls it),
-    with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
-    user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides; a
-    file nested deeper than `YAML_MAX_NESTING` refused first; and a
-    ``pathlib`` path written on Python 3.13 read back
-    (`patch_yaml_loader_for_paths`)."""
+    """The config the YAML file at ``path`` holds, as ``OmegaConf.load``
+    reads it (as hydra-zen's ``load_from_yaml`` called it): a ``DictConfig``,
+    or a ``ListConfig`` for a top-level list. An empty file is an empty
+    ``DictConfig``.
+
+    The file is read once (an ``OSError`` there is raised as it is: the
+    only one this raises), then `yaml_config` builds the config from those
+    bytes, which raises `YamlReadError` for anything that is not one."""
     from pathlib import Path
+
+    return yaml_config(Path(path).read_bytes(), path)
+
+
+def yaml_config(data: bytes, where: Any) -> Any:
+    """The config the YAML text ``data`` holds, read from ``where`` (a path,
+    named in errors): `load_yaml` on bytes already read.
+
+    Read as ``OmegaConf.load`` reads a file (UTF-8, universal newlines),
+    with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless
+    the user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides;
+    a ``pathlib`` path written on Python 3.13 read back
+    (`patch_yaml_loader_for_paths`). A file nested deeper than
+    `YAML_MAX_NESTING` is refused before OmegaConf reads it, and so is one
+    whose top is a scalar: OmegaConf reads a top-level string as YAML text
+    again (``"just a string"`` becomes ``{'just a string': None}``), and
+    refuses a number with an ``OSError`` though nothing failed to read.
+    Every such failure, and any error from the parse, is raised as
+    `YamlReadError` from it; a ``MemoryError`` is raised as it is."""
+    import io
 
     from omegaconf import OmegaConf
 
     patch_yaml_loader_for_paths()
     try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError, TypeError):
-        text = None  # OmegaConf.load raises its own error, or reads it
-    if text is not None:
-        check_yaml_nesting(text, path)
-    if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
-        return OmegaConf.load(path, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
-    return OmegaConf.load(path)
+        # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
+        # a decoding error is the file's content, not its read.
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+        check_yaml_nesting(text, where)
+        top = _top_level_scalar(text)
+        if top is None:
+            stream = io.StringIO(text)
+            if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
+                return OmegaConf.load(
+                    stream, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT
+                )
+            return OmegaConf.load(stream)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise YamlReadError(f"{where}: not a config ({type(e).__name__}: {e})") from e
+    raise YamlReadError(
+        f"{where}: not a config: its top is {top}, not a mapping or a list"
+    )
+
+
+def _top_level_scalar(text: str) -> str | None:
+    """What ``text``'s first document's top node is when it is a scalar (or
+    an alias), else None: also for a file with no document,
+    which OmegaConf reads as an empty config. Asked of both of PyYAML's
+    parsers, libyaml's (which OmegaConf 2.4.1 reads with) and its own
+    (OmegaConf 2.3's), which differ on text such as a tab before a value;
+    each reads events only up to that first node. A parser that fails
+    before it says nothing here: the reader raises its own error, or reads
+    with the other parser, which answered."""
+    import yaml
+
+    loaders = [getattr(yaml, "CBaseLoader", None), yaml.BaseLoader]
+    for loader in filter(None, loaders):
+        try:
+            for event in yaml.parse(text, Loader=loader):
+                if isinstance(event, yaml.ScalarEvent):
+                    return f"the scalar {event.value!r}"
+                if isinstance(event, yaml.AliasEvent):
+                    return f"the alias *{event.anchor}"
+                if isinstance(event, yaml.NodeEvent):
+                    break
+        except yaml.YAMLError:
+            continue
+    return None
 
 
 def check_yaml_nesting(text: str, where: Any) -> None:

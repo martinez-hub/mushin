@@ -27,8 +27,13 @@ from hypothesis import HealthCheck, example, given, settings
 from omegaconf import OmegaConf
 
 from mushin import _hydra, _hydra_yaml
-from mushin._hydra import NODE_LIMIT_ENV, check_yaml_nesting, load_yaml
-from mushin._hydra_yaml import hydra_job_fields, read_hydra_job
+from mushin._hydra import (
+    NODE_LIMIT_ENV,
+    YamlReadError,
+    check_yaml_nesting,
+    load_yaml,
+)
+from mushin._hydra_yaml import hydra_job_fields, load_hydra_record, read_hydra_job
 
 # --- documents of a known depth ---------------------------------------------------
 
@@ -138,9 +143,9 @@ def test_the_nesting_check_refuses_exactly_a_first_document_past_the_limit(doc, 
 )
 def test_load_yaml_refuses_a_file_too_deep_before_any_reader_sees_it(tmp_path, doc):
     """For any one-document YAML file, `load_yaml` refuses one nested past
-    `YAML_MAX_NESTING` with its RecursionError before OmegaConf reads it,
-    and reads any other as OmegaConf does (the same config, or the same
-    error).
+    `YAML_MAX_NESTING` with YamlReadError, from its RecursionError, before
+    OmegaConf reads it, and reads any other as OmegaConf does (the same
+    config, or YamlReadError from the same error).
 
     Regression: unreleased (77312ef, #437): OmegaConf 2.4.1 composes YAML in
     C, which crashes the process (SIGSEGV) on a file nested some 30,000
@@ -165,25 +170,34 @@ def test_load_yaml_refuses_a_file_too_deep_before_any_reader_sees_it(tmp_path, d
         mp.setattr(OmegaConf, "load", staticmethod(spy))
         ours = _outcome(lambda: load_yaml(path))
     if depth > _hydra.YAML_MAX_NESTING:
-        assert ours[:2] == ("raises", "RecursionError"), ours
+        assert ours[:2] == ("raises", "YamlReadError from RecursionError"), ours
         assert "nested more than" in ours[2]
         assert reads == []
     else:
-        assert ours[:2] == _outcome(lambda: real_load(path))[:2]
+        theirs = _outcome(lambda: real_load(path))
+        if theirs[0] == "raises":
+            theirs = ("raises", f"YamlReadError from {theirs[1]}", theirs[2])
+        assert ours[:2] == theirs[:2]
 
 
 def _outcome(read) -> tuple:
     """What a read did: its result, or its error's type and message. Python's
     own RecursionError is kept by its type alone: its message depends on the
     frame it overflowed in, and the two reads compared reach OmegaConf from
-    different depths. mushin's guard names the limit, so it is kept whole."""
+    different depths. mushin's guard names the limit, so it is kept whole.
+    mushin's readers raise YamlReadError from the parser's error: it counts
+    as that error, named with the type it came from."""
     try:
         result = read()
     except Exception as error:  # noqa: BLE001 - the error is the outcome
+        name = type(error).__name__
+        if isinstance(error, YamlReadError) and error.__cause__ is not None:
+            error = error.__cause__
+            name = f"{name} from {type(error).__name__}"
         message = str(error)
         if isinstance(error, RecursionError) and "nested more than" not in message:
             message = ""
-        return ("raises", type(error).__name__, message)
+        return ("raises", name, message)
     if OmegaConf.is_config(result):
         result = OmegaConf.to_container(result)
     return ("returns", repr(result), "")
@@ -236,7 +250,13 @@ def _omegaconf_241_node_limit(mp: pytest.MonkeyPatch) -> None:
                 else int(env)
             )
         if limit is not None:
-            count = _node_count(Path(file_).read_text(encoding="utf-8"))
+            # mushin reads the file once and hands OmegaConf its text.
+            text = (
+                file_.getvalue()
+                if hasattr(file_, "getvalue")
+                else Path(file_).read_text(encoding="utf-8")
+            )
+            count = _node_count(text)
             if count > limit:
                 raise yaml.constructor.ConstructorError(
                     None,
@@ -370,3 +390,149 @@ def test_the_fast_read_gives_what_load_yaml_gives(tmp_path, text, fast):
         ours = _outcome(lambda: read_hydra_job(path))
         theirs = _outcome(lambda: hydra_job_fields(load_yaml(path)))
     assert ours == theirs
+
+
+# --- the read's error contract -----------------------------------------------------
+
+# Pieces of YAML that make its parsers and constructors fail in their own ways
+# (an empty `!!int` raised IndexError, a malformed `!!timestamp`
+# AttributeError), or that OmegaConf misreads (a top-level string read again
+# as YAML text), mixed with nesting, aliases, tabs and bytes that are not
+# UTF-8.
+_YAML_PIECES = [
+    "!!int",
+    "!!int x",
+    "!!timestamp",
+    "!!timestamp 2001-13-45",
+    "!!float x",
+    "!!bool maybe",
+    "!!binary x",
+    "!!binary aGk=",
+    "!!set {a}",
+    "!!omap [a: 1]",
+    "!!python/object:os.system x",
+    "!!str",
+    "!!null",
+    "!",
+    '"just a string"',
+    "'q'",
+    "5",
+    "null",
+    "~",
+    "a: ",
+    "a: 1",
+    "- ",
+    "? [a]",
+    ": 1",
+    "{",
+    "}",
+    "[",
+    "]",
+    ", ",
+    "&x ",
+    "*x",
+    "${",
+    "???",
+    "---",
+    "...",
+    "\t",
+    "\n",
+    "  ",
+    "#",
+    "%YAML 1.1",
+    "[" * 600 + "]" * 600,
+    "﻿",
+]
+
+
+@st.composite
+def _yaml_bytes(draw) -> bytes:
+    """Any bytes, or text built from `_YAML_PIECES`, possibly broken as
+    UTF-8."""
+    if draw(st.booleans()):
+        return draw(st.binary(max_size=40))
+    pieces = draw(st.lists(st.sampled_from(_YAML_PIECES), max_size=6))
+    data = "".join(pieces).encode("utf-8")
+    if draw(st.booleans()):
+        cut = draw(st.integers(0, len(data)))
+        data = (
+            data[:cut] + draw(st.sampled_from([b"\xff", b"\xc3", b"\x80"])) + data[cut:]
+        )
+    return data
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(data=_yaml_bytes())
+@example(data=b"!!int\n").via("a top-level `!!int` with no value raised IndexError")
+@example(data=b"a: !!int\n").via("`!!int` with no value raised IndexError")
+@example(data=b"a: !!timestamp x\n").via("a bad `!!timestamp` raised AttributeError")
+@example(data=b'"just a string"\n').via(
+    "a quoted top-level string read back as {'just a string': None}"
+)
+@example(data=b"5\n").via("a top-level number raised OSError, though read")
+@example(data=b"a: \xff\n").via("bytes that are not UTF-8 raised UnicodeDecodeError")
+@example(data=b"a: " + b"[" * 600 + b"]" * 600).via("past the nesting limit")
+@example(data=b"").via("an empty file is an empty config")
+def test_a_yaml_read_gives_a_config_or_a_yaml_read_error(tmp_path, data):
+    """For any bytes in a file, `load_yaml` returns a DictConfig or a
+    ListConfig, read from a mapping or a list at the file's top (or from no
+    document at all), or raises `YamlReadError` (from the parser's error,
+    when one raised), and nothing else; the hydra.yaml readers
+    (`load_hydra_record`, `read_hydra_job`) likewise. A caller that reads a
+    sweep dir catches exactly ``(OSError, YamlReadError)``.
+
+    Not a regression: found in review (unreleased): malformed YAML raised
+    the parsers' own errors, of any type (IndexError, AttributeError,
+    AssertionError on OmegaConf 2.4.1 for a quoted top-level string), so
+    each caller caught every exception to survive one.
+    """
+    from omegaconf import DictConfig, ListConfig
+
+    path = Path(tempfile.mkdtemp(dir=tmp_path)) / "x.yaml"
+    path.write_bytes(data)
+    for read, returns in [
+        (load_yaml, (DictConfig, ListConfig)),
+        (load_hydra_record, (dict, DictConfig, ListConfig)),
+        (read_hydra_job, (tuple,)),
+    ]:
+        try:
+            result = read(path)
+        except YamlReadError as error:
+            assert str(path) in str(error), read
+        else:
+            assert isinstance(result, returns), (read, result)
+            # A config is read from a mapping or a list, never from a scalar
+            # (OmegaConf 2.3 read a string there again, as YAML text).
+            assert not any(
+                isinstance(node, yaml.ScalarNode) for node in _top_nodes(data)
+            ), (read, result)
+            if read is load_yaml and not data.strip():
+                assert result == {}
+
+
+def _top_nodes(data: bytes) -> list:
+    """The top node of ``data``'s one YAML document, as each of PyYAML's
+    composers that can compose it gives it (None for no document)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    nodes = []
+    for loader in filter(None, [getattr(yaml, "CSafeLoader", None), yaml.SafeLoader]):
+        try:
+            nodes.append(yaml.compose(text, Loader=loader))
+        except (yaml.YAMLError, RecursionError):
+            continue
+    return nodes
+
+
+@pytest.mark.parametrize("read", [load_yaml, load_hydra_record, read_hydra_job])
+def test_a_file_that_cannot_be_read_raises_oserror(tmp_path, read):
+    """A file that is missing, or a directory, raises the OSError its read
+    raised, not `YamlReadError`: the two mean different things to a caller
+    (no file, or a file holding no config)."""
+    with pytest.raises(FileNotFoundError):
+        read(tmp_path / "absent.yaml")
+    with pytest.raises(OSError) as raised:
+        read(tmp_path)
+    assert not isinstance(raised.value, YamlReadError)
