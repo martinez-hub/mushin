@@ -122,8 +122,8 @@ local pass therefore does not cover them, and you should not claim it does.
   group at their floors, and installs nothing beyond that resolution
   (`make test-lowest` reproduces it in Docker). The other extras' packages are
   in the dev group or the core, so every floor is floor-tested
-  (`tests/test_dependency_floors.py`). No dependency carries a platform marker:
-  each installs, and is tested, on Linux, macOS and Windows.
+  (`tests/test_dependency_floors.py`). No dependency carries a platform
+  marker, so each installs alike on Linux, macOS and Windows.
   Avoid upper bounds: a ceiling on a library propagates into every downstream
   resolution. Three caps exist. `mcp >= 2, < 3` dates from the move to the 2.x
   SDK, which removed the 1.x module the server was built on (0.12.0 in
