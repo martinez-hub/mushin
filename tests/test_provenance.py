@@ -473,6 +473,104 @@ def test_env_snapshot_never_overwrites_prior_run(tmp_path):
     assert len(siblings) == 2  # the new snapshot landed beside, not over, it
 
 
+def test_env_snapshot_falls_back_past_uv_and_raises_past_its_fallback(
+    tmp_path, monkeypatch
+):
+    """`uv` missing or timing out (an OSError, a SubprocessError) sends the
+    snapshot to its importlib.metadata fallback; any other error, and a
+    fallback that fails, reach the caller, which warns
+    (`_capture_env_snapshot`), rather than leaving no file and no word."""
+    import importlib.metadata
+    import subprocess
+
+    from mushin.workflows import _capture_env_snapshot, _write_env_snapshot
+
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 60)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    _write_env_snapshot(tmp_path / "a")
+    assert "==" in (tmp_path / "a" / "mushin_env.txt").read_text()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("not uv's to say")
+
+    monkeypatch.setattr(subprocess, "run", broken)
+    with pytest.raises(RuntimeError, match="not uv's"):
+        _write_env_snapshot(tmp_path / "b")
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+
+    def unreadable():
+        raise OSError("no metadata")
+
+    monkeypatch.setattr(importlib.metadata, "distributions", unreadable)
+    with pytest.warns(UserWarning, match=r"no environment snapshot .*no metadata"):
+        _capture_env_snapshot(tmp_path / "c")
+    assert not list((tmp_path / "c").glob("mushin_env*.txt"))
+
+
+def test_a_sweep_whose_env_snapshot_fails_keeps_its_results_and_warns(
+    tmp_path, monkeypatch
+):
+    from mushin import multirun, workflows
+
+    def unwritable(working_dir):
+        raise PermissionError(f"{working_dir} is read-only")
+
+    monkeypatch.setattr(workflows, "_write_env_snapshot", unwritable)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(v=float(x))
+
+    wf = W()
+    with pytest.warns(UserWarning, match="no environment snapshot was written"):
+        wf.run(x=multirun([1, 2]), working_dir=str(tmp_path / "s"), capture_env=True)
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
+def test_a_cell_whose_provenance_fails_runs_and_says_so_once(tmp_path, monkeypatch):
+    """A record that cannot be written does not cost the cell its result;
+    the cells' process warns once for each distinct failure (not once per
+    cell), naming it, and under a filter that turns the warning into an
+    error the same text is logged instead (`warn_best_effort`)."""
+    import warnings
+
+    from mushin import _provenance, multirun, workflows
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("capture broke")
+
+    monkeypatch.setattr(_provenance, "write_provenance", broken)
+    monkeypatch.setattr(workflows, "_PROVENANCE_WARNED", set())
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(v=float(x))
+
+    wf = W()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        wf.run(x=multirun([1, 2, 3]), working_dir=str(tmp_path / "s"))
+    told = [w for w in seen if "provenance record" in str(w.message)]
+    assert len(told) == 1 and "RuntimeError: capture broke" in str(told[0].message)
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0, 3.0]
+    assert not list((tmp_path / "s").glob("*/mushin_provenance.json"))
+
+    # Hydra configures the job's logging, so the line lands in the job's log.
+    monkeypatch.setattr(workflows, "_PROVENANCE_WARNED", set())
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*provenance record")
+        again = W()
+        again.run(x=multirun([1]), working_dir=str(tmp_path / "t"))
+    assert again.is_complete
+    (log,) = (tmp_path / "t" / "0").glob("*.log")
+    assert "RuntimeError: capture broke" in log.read_text(encoding="utf-8")
+
+
 def test_env_interpolated_secret_not_resolved_into_provenance(monkeypatch):
     # A `${oc.env:...}` interpolation must NOT be resolved into the record —
     # otherwise a secret env var is baked into mushin_provenance.json.

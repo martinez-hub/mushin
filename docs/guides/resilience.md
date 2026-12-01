@@ -274,7 +274,9 @@ the wheel's build (`null` on a CPU-only build) and `device` is `null` until the
 task initializes CUDA; records from before 0.17 named a present GPU even for a
 task that stayed on the CPU, so `diff` against such a sweep reports a device
 change once. A cell killed during its task keeps the view its process had
-before the task:
+before the task. A record that cannot be written does not stop the cell: the
+cell runs without it, and its process warns once for each distinct failure,
+naming it, so a dataset missing its `provenance` attr says why:
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}
@@ -285,7 +287,8 @@ ds.attrs[
 
 For a fuller record, pass `capture_env=True` to write a complete dependency
 snapshot (`mushin_env.txt`, via `uv export`/`pip freeze`, falling back to an
-`importlib.metadata` dump) alongside the sweep:
+`importlib.metadata` dump) alongside the sweep. A snapshot that cannot be
+written is warned of, with the reason, and the sweep's results stand:
 
 ```python
 wf.run(..., working_dir="runs/experiment", capture_env=True)

@@ -3032,8 +3032,8 @@ class _TaskRunner:
             written = NOT_WRITTEN
             try:
                 written = write_provenance(cwd, authored, base=self.base_provenance)
-            except Exception:  # noqa: BLE001 - provenance is best-effort
-                pass
+            except Exception as error:  # noqa: BLE001 - the cell runs, and the warning says it has no record
+                _warn_no_provenance(error)
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -3288,11 +3288,53 @@ def _signed(fn, read=None):
     return _SignedTask(fn, sig) if as_text else fn
 
 
+#: The provenance failures this process has warned of (`_warn_no_provenance`).
+_PROVENANCE_WARNED: set[str] = set()
+
+
+def _warn_no_provenance(error: BaseException) -> None:
+    """Warn that a cell's provenance record could not be written, once per
+    process for each distinct failure. The cell runs without it: a record of
+    where a result came from is not worth the result. But the dataset's
+    ``provenance`` attr then lacks that cell, and a bug in the capture would
+    take every cell's record, so the reason is said, once, not every cell."""
+    reason = f"{type(error).__name__}: {error}"
+    if reason in _PROVENANCE_WARNED:
+        return
+    _PROVENANCE_WARNED.add(reason)
+    warn_best_effort(
+        "mushin: a cell's provenance record (mushin_provenance.json) could "
+        f"not be written ({reason}). The cell runs without it, so the "
+        "dataset's 'provenance' attr lacks it; this process says so once "
+        "for this failure.",
+        stacklevel=3,
+    )
+
+
+def _capture_env_snapshot(working_dir: Path) -> None:
+    """``run(capture_env=True)``'s snapshot (`_write_env_snapshot`), taken
+    once the sweep's cells have run: one that cannot be written is warned of
+    (`warn_best_effort`), naming why, not raised, since the sweep's results
+    stand without it."""
+    try:
+        _write_env_snapshot(working_dir)
+    except Exception as error:  # noqa: BLE001 - the results stand; the warning names the cause
+        warn_best_effort(
+            f"capture_env: no environment snapshot was written to "
+            f"{str(working_dir)!r} ({type(error).__name__}: {error}). The "
+            "sweep's results stand without it.",
+            stacklevel=3,
+        )
+
+
 def _write_env_snapshot(working_dir: Path) -> None:
-    """Best-effort environment snapshot written once to <working_dir>/mushin_env.txt.
+    """An environment snapshot written to <working_dir>/mushin_env.txt (beside
+    a prior run's, never over it).
 
     Tries `uv export`, then `uv pip freeze`; falls back to an
-    importlib.metadata dump so a record always lands even without `uv`."""
+    importlib.metadata dump so a record lands even without `uv`. Raises what
+    keeps any snapshot from being written (`_capture_env_snapshot` warns of
+    it)."""
     import subprocess
 
     working_dir = Path(working_dir)
@@ -3324,24 +3366,21 @@ def _write_env_snapshot(working_dir: Path) -> None:
                 errors="replace",
                 timeout=60,
             )
-        except Exception:  # noqa: BLE001 - uv may be absent
-            continue
+        except (OSError, subprocess.SubprocessError):
+            continue  # no uv here (FileNotFoundError), or it timed out
         if res.returncode == 0 and res.stdout.strip():
             out.write_text(res.stdout, encoding="utf-8")
             return
 
     # Fallback: dump installed distributions via importlib.metadata.
-    try:
-        from importlib.metadata import distributions
+    from importlib.metadata import distributions
 
-        lines = sorted(
-            f"{d.metadata['Name']}=={d.version}"
-            for d in distributions()
-            if d.metadata["Name"]
-        )
-        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    except Exception:  # noqa: BLE001 - env capture is best-effort
-        pass
+    lines = sorted(
+        f"{d.metadata['Name']}=={d.version}"
+        for d in distributions()
+        if d.metadata["Name"]
+    )
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 class BaseWorkflow:
@@ -5018,10 +5057,7 @@ class BaseWorkflow:
                     # mid-wait, which `show`, `cancel` and resume read.
                     if capture_env:
                         # The environment is this driver's either way.
-                        try:
-                            _write_env_snapshot(self.working_dir)
-                        except Exception:  # noqa: BLE001 - best-effort
-                            pass
+                        _capture_env_snapshot(self.working_dir)
                     return summary
             _job_nums = [j.hydra_cfg.hydra.job.num for j in jobs]
             # ensure jobs are always sorted by job-num
@@ -5042,10 +5078,7 @@ class BaseWorkflow:
         self.jobs_post_process()
 
         if getattr(self, "_capture_env", False):
-            try:
-                _write_env_snapshot(self.working_dir)
-            except Exception:  # noqa: BLE001 - env capture is best-effort
-                pass
+            _capture_env_snapshot(self.working_dir)
         if detach:
             # Nothing needed a job (a resume reusing every cell): the run
             # finished here, and returns the same shape either way.
@@ -5572,7 +5605,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             back to ``uv pip freeze`` then an ``importlib.metadata`` dump) to
             ``working_dir/mushin_env.txt``, or ``mushin_env.<n>.txt`` if a
             snapshot already exists there (a resume never overwrites the
-            original run's snapshot).
+            original run's snapshot). A snapshot that cannot be written
+            (the dir cannot be written to) is warned of, naming why; the
+            sweep's results stand.
         dry_run : bool (default: False)
             Preview the sweep instead of running it: print the cell count and
             each swept axis with its values (a range typo shows up as an
