@@ -157,11 +157,14 @@ def _outcome(call) -> tuple:
     """What a call did: its return, or its error's kind and message. The two
     libraries' validation errors are each their own class (mushin's is also
     hydra-zen's once hydra-zen's errors are imported), so they count as one.
-    Of an error's message, the first line, its reason: OmegaConf adds the
-    node's context (``full_key: a``) on the lines after it where a node is
-    read, as mushin's in-place resolve reads each one, and
-    ``OmegaConf.resolve``, which hydra-zen's ``zen`` calls, does not on
-    OmegaConf 2.3 (it does from 2.4.1)."""
+    Of an error's message, the first line, its reason, is compared: the rest
+    differs by design. mushin's in-place resolve reads each node as a task
+    would, and OmegaConf then adds the node's context on the lines after
+    the reason (``full_key: a``, ``object_type=dict``): a hint hydra-zen's
+    ``zen`` does not give, since ``OmegaConf.resolve``, which it calls,
+    leaves it out on OmegaConf 2.3 (2.4.1 adds it there too).
+    `test_zen_names_the_node_an_interpolation_fails_in` pins mushin's whole
+    message."""
     try:
         return ("returns", call())
     except Exception as error:  # noqa: BLE001 - the error is the outcome
@@ -344,6 +347,26 @@ def test_validate_recurses_into_a_zen_pre_call_of_either_library(
             )
         )
         assert ours == theirs, pre_wrapper
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "reason"),
+    [
+        ("${b}", "InterpolationResolutionError", "Recursive interpolation detected"),
+        ("${nope}", "InterpolationKeyError", "Interpolation key 'nope' not found"),
+    ],
+)
+def test_zen_names_the_node_an_interpolation_fails_in(value, error, reason):
+    """An interpolation that cannot resolve fails the call with OmegaConf's
+    error, which names the node it failed in (``full_key``) after its
+    reason: the lines the comparison with hydra-zen's ``zen`` leaves out."""
+    from omegaconf.errors import OmegaConfBaseException
+
+    cfg = OmegaConf.create({"b": value, "a": 1})
+    with pytest.raises(OmegaConfBaseException) as raised:
+        zen(lambda a, b: (a, b))(cfg)
+    assert type(raised.value).__name__ == error
+    assert str(raised.value) == f"{reason}\n    full_key: b\n    object_type=dict"
 
 
 # --- escaped interpolations -------------------------------------------------------
