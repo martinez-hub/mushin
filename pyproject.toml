@@ -234,11 +234,10 @@ mushin = ["py.typed", "agent_guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers (_docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler); tests/plugins: hydra_plugins test sweeper
-addopts = "-m 'not real_data and not cluster'"
+pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers (_docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks); tests/plugins: hydra_plugins test sweeper
+addopts = "-m 'not real_data'"
 markers = [
     "real_data: end-to-end checks that download a real dataset/model (deselected by default; run with -m real_data)",
-    "cluster: end-to-end multi-node DDP checks that need a real SLURM/Elastic cluster (deselected by default; run with -m cluster)",
     "config_group: names user-stored ConfigStore group(s) to remove after the test (see restore_config_group fixture)",
 ]
 filterwarnings = [

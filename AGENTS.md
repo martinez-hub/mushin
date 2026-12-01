@@ -51,9 +51,12 @@ uv run --extra eval --extra viz --extra netcdf \
     pytest --nbmake docs/notebooks/ -p no:cacheprovider
 ```
 
-Tests marked `real_data` or `cluster` are deselected by default (they download
-data or need a SLURM cluster). The `HydraDDP` tests skip without two GPUs. A
-local pass therefore does not cover them, and you should not claim it does.
+Tests marked `real_data` are deselected by default (they download data). The
+`HydraDDP` tests run two ranks, on two GPUs or else on the CPU, and skip on a
+host with fewer than two GPUs that is not Linux. No test runs multi-node DDP
+or `HydraFSDP` end to end (FSDP needs GPUs): `docs/guides/multinode.md` and
+`examples/sharding_fsdp_multirun.py` are their manual checks. A local pass
+therefore does not cover these, and you should not claim it does.
 
 ## Layout
 

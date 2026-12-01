@@ -14,11 +14,12 @@ path most exposed to an upstream Hydra change — instantiate authorization and
 logging configuration are both re-run there, in an interpreter that never saw
 the parent process.
 
-Nothing exercised it. `tests/test_lightning_hydra_ddp.py` skips the whole module
-below 2 GPUs, and `tests/test_lightning_launchers.py` monkeypatches
-`_subprocess_call` away, so on every CPU machine and in CI the child entry point
-was covered only by the fact that it imports. These tests close that gap: they
-build a real job directory, then run the real command line `_subprocess_call`
+Nothing exercised it when these tests were written: `tests/test_lightning_hydra_ddp.py`
+skipped the whole module below 2 GPUs (it now runs two CPU ranks on Linux), and
+`tests/test_lightning_launchers.py` monkeypatches `_subprocess_call` away, so on
+every CPU machine and in CI the child entry point was covered only by the fact
+that it imports. These tests close that gap on every platform: they build a
+real job directory, then run the real command line `_subprocess_call`
 constructs, as a real subprocess, on CPU.
 
 Surfaced by an adversarial review of the hydra-core 1.3.5 -> 1.3.6 bump (#202),

@@ -143,9 +143,13 @@ Two multi-rank cautions:
   cell's result is rank 0's, but the cell fails when the task raises on any
   rank, or a rank dies, under either `on_error`.
 
-## Runbook (the merge gate)
+## Runbook (manual check)
 
-To validate a real multi-node run on your cluster:
+No automated test runs multi-node DDP: CI has no cluster. On every Linux CI
+run, `HydraDDP` trains a two-cell sweep on two CPU ranks of one node (each cell
+completes, `MetricsCallback` writes once, from rank 0, and the sweep reloads),
+which covers the single-node launch. To check a real multi-node run on your
+cluster, by hand:
 
 1. `pip install "mushin-py[slurm]"` on the cluster.
 2. Build the launcher config with `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition=<P>, account=<A>)`.
@@ -155,4 +159,5 @@ To validate a real multi-node run on your cluster:
    `load_experiment` aggregates the results, and a mismatched `tasks_per_node`
    raises the fail-fast world-size error rather than hanging.
 
-This is the condition for merging the multi-node branch.
+`examples/multinode_ddp.py` is such a run, with the partition and account to
+fill in.

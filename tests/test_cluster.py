@@ -120,23 +120,6 @@ def test_seed_everything_per_rank_offsets_by_global_rank(
     assert seed_everything_per_rank(base) == expected  # base + global rank
 
 
-@pytest.mark.cluster
-def test_multinode_ddp_end_to_end(tmp_path):
-    """MERGE GATE: run on a real multi-node SLURM allocation. Launches a tiny DDP
-    job via submitit + SLURMEnvironment, then asserts it completed, metrics were
-    written exactly once (rank 0), and results load back. Run with:
-        pytest -m cluster tests/test_cluster.py
-    on a node with `hydra-submitit-launcher` installed and a SLURM allocation.
-    See docs/guides/multinode.md for the runbook and required env."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
-    # The concrete launch is documented in the runbook; this placeholder is the
-    # named merge gate. It skips cleanly until wired to a real allocation.
-    pytest.skip(
-        "Provide a SLURM allocation + partition/account, then implement the launch "
-        "per docs/guides/multinode.md (this is the merge gate)."
-    )
-
-
 def test_seed_everything_per_rank_persists_seed(monkeypatch, tmp_path):
     """The effective seed must be recoverable from the run's artifacts: if it
     only lives in-process, the exact cell can never be re-run identically."""
