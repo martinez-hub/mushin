@@ -402,7 +402,8 @@ _SEED_ENVS = st.fixed_dictionaries(
 def _seeded(base, env, where: Path):
     """``seed_everything_per_rank(base)`` in a process whose rank variables
     are ``env``, run in ``where``: the seed, and the record it wrote."""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     from mushin.lightning import seed_everything_per_rank
 
     # The environment is restored after: Lightning exports the seed too.

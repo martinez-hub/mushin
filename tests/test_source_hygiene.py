@@ -24,7 +24,9 @@ PGH004 a ``type: ignore`` or ``noqa`` with no code. What ruff cannot see:
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import re
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -304,3 +306,169 @@ def test_every_workflow_pipe_runs_under_pipefail():
         "a pipeline's status is its last command's without pipefail: give the "
         "step `shell: bash`, or avoid the pipe"
     )
+
+
+# --- what a test may skip, and where a docs check runs ----------------------
+
+
+def _declared() -> set[str]:
+    """The distributions every test environment installs: the core, the
+    `eval` extra and the dev group (CI's test legs and min-versions install
+    all three, at their locked or lowest versions)."""
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    reqs = [
+        *project["project"]["dependencies"],
+        *project["project"]["optional-dependencies"]["eval"],
+        *(r for r in project["dependency-groups"]["dev"] if isinstance(r, str)),
+    ]
+    own = canonicalize_name(project["project"]["name"])
+    return {canonicalize_name(Requirement(r).name) for r in reqs} - {own}
+
+
+def _modules_of(dist_name: str) -> set[str]:
+    """The importable names a distribution installs: its top-level modules and
+    regular packages (a directory with an `__init__.py`), so a namespace
+    package that several distributions share (`hydra_plugins`) is none's."""
+    files = importlib.metadata.distribution(dist_name).files or []
+    names = set()
+    for f in files:
+        parts = f.parts
+        if parts[0] == ".." or parts[0].endswith((".dist-info", ".data")):
+            continue
+        if f.name == "__init__.py":
+            names.add(".".join(parts[:-1]))
+        elif len(parts) == 1 and f.suffix in (".py", ".so", ".pyd"):
+            names.add(f.name.split(".", 1)[0])
+    return names
+
+
+def _owner(module: str, modules: dict[str, str]) -> str | None:
+    """The declared distribution that installs `module` (or a package it is
+    in), or None."""
+    parts = module.split(".")
+    for n in range(len(parts), 0, -1):
+        found = modules.get(".".join(parts[:n]))
+        if found:
+            return found
+    return None
+
+
+def _importorskips(path: Path) -> list[tuple[int, str]]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return [
+        (node.lineno, node.args[0].value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "importorskip"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+    ]
+
+
+def test_no_test_skips_on_a_package_every_environment_installs():
+    """`pytest.importorskip` is for a package a test environment may lack (an
+    extra such as `detection`, or inspect-ai). On one the core, `eval` or the
+    dev group declares, a failed import is a broken install or floor
+    (ipykernel 6.0.2 failed on an undeclared ipython_genutils), and the skip
+    hides it. Import it; a platform limit is an explicit skip before the
+    import."""
+    modules: dict[str, str] = {}
+    for dist in sorted(_declared()):
+        for name in _modules_of(dist):
+            modules.setdefault(name, dist)
+    assert {"yaml", "torch", "scipy", "sklearn", "IPython"} - set(modules) == {
+        "IPython"
+    }, "the map from distributions to modules is incomplete"
+    assert _owner("hydra_plugins.hydra_submitit_launcher.config", modules) == (
+        "hydra-submitit-launcher"
+    )
+    found = [
+        f"{path.relative_to(ROOT)}:{line}: importorskip({module!r}) ({dist})"
+        for path in _python_files([ROOT / "tests"])
+        for line, module in _importorskips(path)
+        if (dist := _owner(module, modules))
+    ]
+    assert found == []
+
+
+# A docs path in code: under docs/ (or `"docs"` joined with `/`), llms.txt,
+# llms-full.txt or mkdocs.yml.
+_DOCS_PATH = re.compile(r"^(?:docs/.*|.*\bllms(?:-full)?\.txt\b.*|mkdocs\.yml)$", re.S)
+
+
+def _reads_docs(path: Path) -> bool:
+    """Whether a test file names a docs path in code (`ROOT / "docs"`,
+    `"docs/llms.txt"`, `mkdocs.yml`; a docstring does not count) or imports
+    `_docs_site`, the helper that reads the site's pages."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        )
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+    }
+    joined = {
+        id(side)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+        for side in (node.left, node.right)
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "_docs_site":
+            return True
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        if id(node) in docstrings:
+            continue
+        if _DOCS_PATH.match(node.value) or (
+            node.value == "docs" and id(node) in joined
+        ):
+            return True
+    return False
+
+
+def _docs_job_tests() -> set[str]:
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
+    return {
+        test
+        for step in ci["jobs"]["docs"]["steps"]
+        if "pytest" in step.get("run", "")
+        for test in re.findall(r"tests/\S+\.py", step["run"])
+    }
+
+
+def test_a_test_that_reads_the_docs_runs_in_the_docs_job():
+    """CI's `test` job skips a docs-only PR, the one most likely to break a
+    check of what a page says, so such a check belongs in a file the docs job
+    runs on every PR (`tests/test_docs_claims.py` holds the general ones)."""
+    in_docs_job = _docs_job_tests()
+    assert "tests/test_docs_claims.py" in in_docs_job
+    found = [
+        path.relative_to(ROOT).as_posix()
+        for path in sorted((ROOT / "tests").rglob("test_*.py"))
+        if _reads_docs(path)
+    ]
+    assert "tests/test_llms_txt.py" in found  # the scan sees a docs read
+    assert sorted(set(found) - in_docs_job) == []
+
+
+def test_the_docs_scan_reads_code_not_docstrings(tmp_path):
+    path = tmp_path / "test_x.py"
+    path.write_text('"""See docs/guides/x.md."""\nX = 1\n', encoding="utf-8")
+    assert not _reads_docs(path)
+    path.write_text('JOB = ci["jobs"]["docs"]\n', encoding="utf-8")
+    assert not _reads_docs(path)  # a job named docs is not a page
+    path.write_text('P = ROOT / "docs" / "x.md"\n', encoding="utf-8")
+    assert _reads_docs(path)
+    # Spelled in pieces, so that this file reads no docs itself.
+    path.write_text('P = ROOT / "docs/llms' + '.txt"\n', encoding="utf-8")
+    assert _reads_docs(path)

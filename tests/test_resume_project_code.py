@@ -1201,7 +1201,8 @@ def test_a_script_task_under_joblib_records_the_code_its_workers_run(tmp_path, s
     task's functions carry their script's globals: the record names the
     script the same way there, so a joblib resume (or a sequential one after a
     joblib run) sees an edit."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     root = tmp_path / "jl"
     root.mkdir()
     calls = root / "calls"
@@ -1368,7 +1369,7 @@ class _Matrix:
 
 def _needs_joblib(*launchers):
     if "joblib" in launchers:
-        pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+        import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
 
 
 @pytest.mark.parametrize(

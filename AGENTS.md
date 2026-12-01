@@ -248,6 +248,13 @@ local pass therefore does not cover them, and you should not claim it does.
   directory unless told otherwise. Pass `working_dir=tmp_path` to `run(...)`,
   as the existing tests do, or request the `cleandir` fixture, which changes
   into a temporary directory. Requesting `tmp_path` alone isolates nothing.
+- `pytest.importorskip` is only for a package outside the core, the `eval`
+  extra and the dev group (a battery extra, inspect-ai): every test
+  environment installs those three, so import them plainly, and put a
+  platform limit in an explicit skip before the import. A check of what a
+  docs page says goes in a file the CI docs job runs, usually
+  `tests/test_docs_claims.py`, since the `test` job skips docs-only PRs.
+  `tests/test_source_hygiene.py` enforces both.
 - A test that stores a ConfigStore group must both mark itself
   `@pytest.mark.config_group("name")` and request the `restore_config_group`
   fixture; the fixture is not autouse, so the marker alone does nothing (see

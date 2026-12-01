@@ -2114,7 +2114,8 @@ def test_a_real_kernel_resume_under_joblib(tmp_path):
     """A loky worker gets the task by value and has no cell text: the cells it
     runs record the driver's entries, so an edit re-runs them there too (the
     re-run warning is the worker's, so the values and records show it)."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     from mushin._resume import STATUS_FILE
 
     run, close = _kernel_session()

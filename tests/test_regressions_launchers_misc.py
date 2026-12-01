@@ -245,7 +245,7 @@ def _pinned(tmp_path, content) -> Path:
 @pytest.fixture
 def no_search(monkeypatch):
     """Lightning's tuners, made to fail the test if a pin is not used."""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
     from pytorch_lightning.tuner.tuning import Tuner
 
     def searched(*args, **kwargs):

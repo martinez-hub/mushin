@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import subprocess
+import sys
 from functools import cache
+from pathlib import Path
 
 import pytest
 import yaml
 from hypothesis import settings
 
-from _docs_site import ROOT
-
+ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
 
 
@@ -132,6 +134,23 @@ def test_what_the_suite_tests_counts_as_code():
 
 
 def test_the_code_filter_is_read():
-    """Guards the check above: docs are not code."""
+    """Guards the check above: the changelog is not code."""
     assert _is_code("src/mushin/workflows.py")
-    assert not _is_code("docs/index.md")
+    assert not _is_code("CHANGELOG.md")
+
+
+def test_every_test_leg_fails_where_pyyaml_lacks_libyaml():
+    """Every leg installs PyYAML from a wheel, which bundles libyaml, so a leg
+    without it built PyYAML from source and would skip its libyaml tests while
+    staying green. The check runs on every leg (no `if:`), before the suite,
+    and fails without libyaml; tests/test_no_libyaml.py covers the read
+    without it instead."""
+    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
+    [check] = [s for s in steps if "__with_libyaml__" in s.get("run", "")]
+    assert "if" not in check and "continue-on-error" not in check
+    [suite] = [s for s in steps if _suite_runs(s.get("run", ""))]
+    assert steps.index(check) < steps.index(suite)
+    code = re.search(r'python -c "([^"]+)"', check["run"]).group(1)
+    hidden = "import sys\nsys.modules['yaml._yaml'] = None\n"
+    without = subprocess.run([sys.executable, "-c", hidden + code], check=False)
+    assert without.returncode != 0

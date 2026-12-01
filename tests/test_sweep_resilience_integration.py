@@ -259,7 +259,7 @@ class _OOPWorkflow(MultiRunMetricsWorkflow):
 def test_sweep_runs_out_of_process_with_joblib(tmp_path):
     # The picklable _TaskRunner must survive being shipped to a separate worker
     # process by the joblib (loky) launcher, and fail-soft must still work.
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
 
     wf = _OOPWorkflow()
     with pytest.warns(UserWarning, match="fail"):

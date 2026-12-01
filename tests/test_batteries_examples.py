@@ -15,7 +15,7 @@ import batteries
 import pytest
 
 # The metric batteries are part of the optional 'eval' extra.
-pytest.importorskip("torchmetrics")
+import torchmetrics  # noqa: F401 - declared: must import, not skip
 
 from mushin.benchmark import BenchmarkResult
 

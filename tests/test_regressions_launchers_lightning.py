@@ -22,10 +22,9 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 import pytest
+import pytorch_lightning  # noqa: F401 - declared: must import, not skip
 from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
-
-pytest.importorskip("pytorch_lightning")
 
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.

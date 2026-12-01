@@ -39,7 +39,7 @@ def test_without_the_plugin_the_module_imports_silently_and_defines_nothing():
 
 
 def test_hydra_finds_both_launchers_and_scans_without_a_warning(recwarn):
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from hydra.core.plugins import Plugins
     from hydra.plugins.launcher import Launcher
 
@@ -53,7 +53,8 @@ def test_mushins_config_has_the_plugins_fields_and_only_another_target():
     config is the plugin's, with another target, plus `cells_per_job`."""
     import dataclasses
 
-    stock = pytest.importorskip("hydra_plugins.hydra_submitit_launcher.config")
+    import hydra_plugins.hydra_submitit_launcher.config as stock
+
     from hydra_plugins.mushin_submitit import launcher as ours
 
     for mine, theirs in [
@@ -73,7 +74,7 @@ def test_the_submission_is_the_plugins_own():
     """mushin copies the plugin's `launch()` up to its submission. A plugin
     release that changes `launch()` fails the digest: compare the new body
     with `_submit`, update the copy, then the digest."""
-    stock = pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher as stock
     from hydra_plugins.hydra_submitit_launcher.submitit_launcher import (
         BaseSubmititLauncher,
     )
@@ -151,7 +152,7 @@ def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatc
     """hydra-submitit-launcher 1.4's `python` (the interpreter a SLURM job
     runs) is an argument of the executor's constructor, which
     `update_parameters` refuses: `_submit` sends it as 1.4's `launch()`."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     import submitit
     from omegaconf import OmegaConf
 
@@ -397,7 +398,8 @@ def test_a_dead_cell_gets_this_jobs_snapshot_over_an_earlier_runs(tmp_path, earl
     ],
 )
 def test_only_the_submitit_launcher_choices_are_routed(given, routed):
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     assert _route_to_mushin_launchers(given) == routed
 
 
@@ -421,7 +423,8 @@ class _Job:
 def launcher(monkeypatch):
     """mushin's local launcher for a mushin runner, with `_dead_return`
     reduced to a marker."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
     from mushin.workflows import _TaskRunner
 
@@ -514,7 +517,7 @@ def test_an_error_it_cannot_record_is_raised_after_every_job(launcher, monkeypat
 def test_a_long_submitit_message_keeps_its_start_and_end():
     """submitit puts a dead job's whole error stream in its error, which a
     long run can make megabytes long; mushin keeps a bounded copy."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import FailedJobError, UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _bounded
@@ -562,7 +565,7 @@ def _failed_job_error(trace):
 
 
 def test_the_summary_names_what_ended_the_job_and_its_log():
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _summary
@@ -1295,7 +1298,8 @@ def test_a_dead_cell_names_its_job_and_only_its_own_host(
 def test_cells_per_job_is_kept_out_of_the_executors_parameters():
     """submitit's `update_parameters` refuses a key it does not know, and
     `_submit` hands it the launcher's params."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
 
     launcher = MushinLocalLauncher(cells_per_job=3, timeout_min=1)
@@ -1329,7 +1333,7 @@ def test_cells_per_job_refusals(cells_per_job, params, task, match):
     """Refused in `setup`, which Hydra calls before it writes anything for
     the sweep, so a raw `hydra.launcher.cells_per_job=` override is judged
     as `launcher_config` is."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
@@ -1348,7 +1352,7 @@ def test_cells_per_job_refusals(cells_per_job, params, task, match):
 def test_one_cell_per_job_is_never_refused(params, task):
     """A guard: the default, one cell per job, keeps every launch the
     plugin's launcher takes."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
@@ -1402,11 +1406,11 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     cell whose Hydra job raises outside its task, or whose return would not
     load in the driver, is that cell's `_Unreturned`, and the job goes on to
     its next cell; its result stays one the driver can load."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import pickle
     import threading
 
     import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
     import _submitit_tasks as tasks
     from hydra_plugins.mushin_submitit.launcher import (
@@ -1442,7 +1446,8 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
 def test_a_cell_that_ends_its_process_ends_the_job(stop):
     """submitit's requeue exits with SystemExit, and the local controller
     stops a job with SIGINT: neither is a cell's error."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import _CellGroup
 
     fake = _Cells({2: stop})
@@ -1455,7 +1460,7 @@ def test_an_error_between_cells_marks_the_rest_not_run():
     """An error outside any cell's Hydra job (a time limit's signal landing
     while the job notes a cell done) stops the job: it returns the cells it
     finished, and the rest as not run."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _CellGroup, _Unreturned
@@ -1486,7 +1491,7 @@ def test_a_checkpoint_carries_the_finished_cells():
     """A requeued job (a preemption, or a time limit with retries left) runs
     again from `checkpoint()`'s submission: it skips the cells it finished
     and runs again the one it was in, as that cell's one-cell job would."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.helpers import DelayedSubmission
 
     from hydra_plugins.mushin_submitit.launcher import _CellGroup

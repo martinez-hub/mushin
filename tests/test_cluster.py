@@ -32,7 +32,8 @@ def test_submitit_slurm_config_keys_are_fields_of_the_installed_launcher():
     `account`, so this pins the `slurm` extra's floor (#344)."""
     import dataclasses
 
-    config = pytest.importorskip("hydra_plugins.hydra_submitit_launcher.config")
+    from hydra_plugins.hydra_submitit_launcher import config
+
     from mushin.lightning import submitit_slurm_config
 
     cfg = submitit_slurm_config(
@@ -128,7 +129,8 @@ def test_multinode_ddp_end_to_end(tmp_path):
         pytest -m cluster tests/test_cluster.py
     on a node with `hydra-submitit-launcher` installed and a SLURM allocation.
     See docs/guides/multinode.md for the runbook and required env."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     # The concrete launch is documented in the runbook; this placeholder is the
     # named merge gate. It skips cleanly until wired to a real allocation.
     pytest.skip(

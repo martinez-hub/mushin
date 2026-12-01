@@ -114,7 +114,7 @@ def test_decorated_sweep_receives_mushin_resume(tmp_path):
 
 
 def test_decorated_sklearn_sweep_no_torch(tmp_path):
-    pytest.importorskip("sklearn")
+    import sklearn  # noqa: F401 - declared: must import, not skip
     from sklearn.datasets import make_classification
     from sklearn.linear_model import LogisticRegression
 
@@ -131,7 +131,8 @@ def test_decorated_sklearn_sweep_no_torch(tmp_path):
 
 
 def test_decorated_sweep_out_of_process_joblib(tmp_path):
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     ds = _oop_experiment.run(
         seed=multirun([0, 1, 2]), working_dir=str(tmp_path / "s"), launcher="joblib"
     )

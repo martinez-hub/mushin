@@ -115,7 +115,7 @@ def test_parallel_sweep_runs_out_of_process(tmp_path):
     import subprocess
     import sys
 
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
 
     repo = Path(__file__).resolve().parent.parent
     result = subprocess.run(

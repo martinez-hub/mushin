@@ -20,14 +20,14 @@ from __future__ import annotations
 import re
 import tomllib
 from functools import cache
+from pathlib import Path
 
 import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 
-from _docs_site import ROOT
-
+ROOT = Path(__file__).resolve().parents[1]
 # Marker variables that pick a platform, as opposed to a Python version.
 PLATFORM_MARKERS = ("sys_platform", "platform_system", "os_name", "platform_machine")
 
