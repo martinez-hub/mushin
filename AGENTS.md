@@ -298,7 +298,8 @@ therefore does not cover these, and you should not claim it does.
 - **A test leaves process-global state as it found it.** The leak guard
   (`tests/_global_state.py`, a plugin `tests/conftest.py` registers) compares
   the working directory, `os.environ`, `HydraConfig`'s config, whether
-  `GlobalHydra` is initialized, the ConfigStore and OmegaConf's resolvers
+  `GlobalHydra` is initialized, the ConfigStore, OmegaConf's resolvers,
+  PyYAML's loader and dumper tables and torch's default process group
   after each test, once the test's own fixtures (`monkeypatch` included) are
   torn down, with what they were before, and fails the test that changed one,
   naming each change. Put back what a test changes (`monkeypatch`, a fixture's

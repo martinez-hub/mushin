@@ -12,7 +12,8 @@ from hypothesis import HealthCheck, Verbosity, settings
 
 # The leak guard (tests/_global_state.py): an autouse fixture that fails a
 # test which leaves the working directory, the environment, Hydra's global
-# state or OmegaConf's resolvers changed. A plugin rather than a fixture
+# state, OmegaConf's resolvers, PyYAML's tables or torch's process group
+# changed. A plugin rather than a fixture
 # here, so that it is torn down after every other fixture of the test.
 # pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
 # process of their own, to see the guard fail them.

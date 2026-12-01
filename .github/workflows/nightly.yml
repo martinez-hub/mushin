@@ -121,11 +121,14 @@ jobs:
       # core.py gives such a run no database key), and replaying a failing
       # example until it is fixed is what the database is kept for. Each
       # failure prints its own @reproduce_failure line instead (print_blob).
+      # The database's directory is made first, so that a first night with
+      # nothing to save still saves it, empty, rather than warning.
       - name: Run the suite under the nightly Hypothesis profile
         id: tests
         timeout-minutes: 225
         shell: bash
         run: |
+          mkdir -p .hypothesis/examples
           uv run --no-sync pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n auto 2>&1 | tee pytest.log
 
       - name: Save the Hypothesis example database
@@ -221,7 +224,7 @@ jobs:
             "The suite ran once in an order shuffled across modules (pytest-random-order, \`--random-order-bucket=global\`), with a fresh seed. A test that passes in the usual order and fails here depends on what ran before it: an earlier test left state behind, or this one relies on another's side effect." \
             "$(printf '%s\n' \
               "1. Rerun the reproduce command: the same seed gives the same order." \
-              "2. Find the test that ran before the failing one and changed what it reads (pytest-random-order prints the order with \`-v\`). The leak guard, tests/_global_state.py, already fails any test that leaves the working directory, the environment, Hydra's global state or OmegaConf's resolvers changed; extend it if the state is another process-global kind." \
+              "2. Find the test that ran before the failing one and changed what it reads (pytest-random-order prints the order with \`-v\`). The leak guard, tests/_global_state.py, already fails any test that leaves the working directory, the environment, Hydra's global state, OmegaConf's resolvers, PyYAML's tables or torch's process group changed; extend it if the state is another process-global kind." \
               "3. Fix the test that leaves the state (or the code, if mushin leaks it), not the order.")"
           file properties "$PROPERTIES" nightly-properties \
             "A property fails under the nightly Hypothesis profile" \

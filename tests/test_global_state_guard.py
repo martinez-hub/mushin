@@ -101,6 +101,38 @@ def test_global_hydra_leak_was_put_back():
     assert not GlobalHydra.instance().is_initialized()
 
 
+def test_yaml_table_leak():
+    import yaml
+
+    yaml.SafeLoader.add_constructor("!mushin_guard", lambda loader, node: 1)
+
+
+def test_yaml_table_leak_was_put_back():
+    import yaml
+
+    assert "!mushin_guard" not in yaml.SafeLoader.yaml_constructors
+
+
+def test_process_group_leak():
+    # A stand-in for torch.distributed with a group left initialized, as
+    # Lightning leaves one: the real one needs a second rank.
+    import sys
+    import types
+
+    group = {"initialized": True}
+    dist = types.ModuleType("torch.distributed")
+    dist.is_available = lambda: True
+    dist.is_initialized = lambda: group["initialized"]
+    dist.destroy_process_group = lambda: group.update(initialized=False)
+    sys.modules["torch.distributed"] = dist
+
+
+def test_process_group_leak_was_put_back():
+    import sys
+
+    assert not sys.modules["torch.distributed"].is_initialized()
+
+
 def test_monkeypatched_environ_passes(monkeypatch):
     monkeypatch.setenv("MUSHIN_GUARD_PROBE", "2")
     monkeypatch.chdir("/")
@@ -130,12 +162,12 @@ def leaky_run(pytester):
 
 
 def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
-    """Six leaks, one per kind of state, each an error at its teardown.
+    """Eight leaks, one per kind of state, each an error at its teardown.
     The tests whose change a fixture puts back (``monkeypatch``, a
     conftest's autouse fixture, a module's) pass, so the guard judges after
     every fixture's teardown; and the checks after each leak pass, so the
     guard put each leak back."""
-    leaky_run.assert_outcomes(passed=13, errors=6)
+    leaky_run.assert_outcomes(passed=17, errors=8)
     errors = {
         line.split("::")[1].split(" ")[0]
         for line in leaky_run.outlines
@@ -148,6 +180,8 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
         "test_resolver_leak",
         "test_hydra_config_leak",
         "test_global_hydra_leak",
+        "test_yaml_table_leak",
+        "test_process_group_leak",
     }
     leaky_run.stdout.fnmatch_lines_random(
         [
@@ -157,6 +191,8 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
             "*OmegaConf resolvers: mushin_guard_probe: absent -> function",
             "*HydraConfig: cfg: None -> DictConfig",
             "*GlobalHydra: initialized: False -> True",
+            "*PyYAML tables: yaml.loader.SafeLoader.yaml_constructors: absent -> dict",
+            "*torch.distributed: initialized: False -> True",
         ]
     )
 
@@ -185,6 +221,8 @@ def _snapshot(**facets):
         "GlobalHydra": {"initialized": False},
         "ConfigStore": {},
         "OmegaConf resolvers": {},
+        "PyYAML tables": {},
+        "torch.distributed": {"initialized": False},
     }
     return {**empty, **facets}
 

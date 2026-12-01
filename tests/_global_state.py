@@ -3,8 +3,9 @@
 """The leak guard: a test that leaves process-global state changed fails.
 
 A test that changes the working directory, an environment variable, Hydra's
-global state or OmegaConf's resolvers and does not put it back changes what
-every later test in that process runs against. The suite then passes only in
+global state, OmegaConf's resolvers, PyYAML's tables or torch's default
+process group and does not put it back changes what every later test in
+that process runs against. The suite then passes only in
 the order it happens to run in, and a shuffled run (pytest-random-order, in
 one CI leg and the nightly workflow) fails a test far from the cause. The
 autouse fixture here compares that state after each test with what it was
@@ -24,7 +25,9 @@ test can avoid, are allowed; each is listed below with the evidence for it.
 
 from __future__ import annotations
 
+import copy
 import os
+import sys
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -114,6 +117,53 @@ def _instance(cls: Any) -> Any:
     return Singleton._instances.get(cls)
 
 
+_YAML_TABLES = (
+    "yaml_implicit_resolvers",
+    "yaml_path_resolvers",
+    "yaml_constructors",
+    "yaml_multi_constructors",
+    "yaml_representers",
+    "yaml_multi_representers",
+)
+
+
+def _yaml_classes() -> dict[str, type]:
+    """PyYAML's loaders, dumpers, and the constructor, representer and
+    resolver classes they inherit their tables from. A table is changed on
+    the class it is added to (``yaml.add_constructor`` gives the loader a
+    copy of its own), so each class's own tables are compared."""
+    import yaml
+
+    modules = [yaml.loader, yaml.dumper, yaml.constructor, yaml.representer]
+    modules += [yaml.resolver, getattr(yaml, "cyaml", None)]
+    return {
+        f"{cls.__module__}.{cls.__qualname__}": cls
+        for module in filter(None, modules)
+        for cls in vars(module).values()
+        if isinstance(cls, type) and any(hasattr(cls, t) for t in _YAML_TABLES)
+    }
+
+
+def _yaml_tables() -> dict[str, Any]:
+    return {
+        f"{name}.{table}": copy.deepcopy(vars(cls)[table])
+        for name, cls in _yaml_classes().items()
+        for table in _YAML_TABLES
+        if table in vars(cls)
+    }
+
+
+def _torch_distributed() -> Any:
+    """``torch.distributed`` if something imported it: the guard does not
+    import torch for a test that never did."""
+    return sys.modules.get("torch.distributed")
+
+
+def _process_group_initialized() -> bool:
+    dist = _torch_distributed()
+    return bool(dist is not None and dist.is_available() and dist.is_initialized())
+
+
 def snapshot() -> dict[str, dict[Any, Any]]:
     """The process-global state the guard compares, facet by facet, each a
     mapping of key to value. Values are compared by identity except the
@@ -135,10 +185,18 @@ def snapshot() -> dict[str, dict[Any, Any]]:
         },
         "ConfigStore": {} if store is None else dict(_flatten(store.repo)),
         "OmegaConf resolvers": dict(BaseContainer._resolvers),
+        "PyYAML tables": _yaml_tables(),
+        "torch.distributed": {"initialized": _process_group_initialized()},
     }
 
 
-_BY_VALUE = {"working directory", "os.environ", "GlobalHydra"}
+_BY_VALUE = {
+    "working directory",
+    "os.environ",
+    "GlobalHydra",
+    "PyYAML tables",
+    "torch.distributed",
+}
 _MISSING = object()
 
 
@@ -231,6 +289,19 @@ def _restore(found: list[tuple[str, Any, Any, Any]]) -> None:
             else BaseContainer._resolvers.__setitem__(name, resolver)
         ),
     }
+
+    def yaml_table(key: str, table: Any) -> None:
+        name, attr = key.rsplit(".", 1)
+        cls = _yaml_classes()[name]
+        if table is _MISSING:
+            delattr(cls, attr)
+        else:
+            setattr(cls, attr, copy.deepcopy(table))
+
+    setters["PyYAML tables"] = yaml_table
+    setters["torch.distributed"] = lambda _, was: (
+        None if was else _torch_distributed().destroy_process_group()
+    )
     for facet, key, was, _ in found:
         setters[facet](key, was)
 

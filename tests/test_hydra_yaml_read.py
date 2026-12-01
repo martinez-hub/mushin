@@ -886,12 +886,18 @@ def test_a_path_resolver_on_safe_loader_sends_files_to_omegaconf(tmp_path, monke
     p.write_text(_hydra_text({"hydra": {"job": {"num": "5"}}}), encoding="utf-8")
     assert read_hydra_job(p) == ("5", None)  # builds the codecs
 
+    # `add_path_resolver` adds the resolver to `Dumper=` too (yaml.Dumper
+    # unless told otherwise), so both tables are put back after the test: a
+    # path resolver left on yaml.Dumper made every later fast read step
+    # aside to OmegaConf.load.
     monkeypatch.setattr(yaml.SafeLoader, "yaml_path_resolvers", {}, raising=False)
+    monkeypatch.setattr(yaml.Dumper, "yaml_path_resolvers", {}, raising=False)
     yaml.add_path_resolver(
         "tag:yaml.org,2002:int",
         [(dict, "hydra"), (dict, "job"), (dict, "num")],
         yaml.ScalarNode,
         Loader=yaml.SafeLoader,
+        Dumper=yaml.Dumper,
     )
     assert _outcome(read_hydra_job, p) == _outcome(_read_as_before, p)
     assert read_hydra_job(p) == (5, None)
