@@ -697,10 +697,17 @@ def _read_override(command: list[str], key: str):
 @given(
     # A backslash is a separator on Windows, where as_posix() rewrites it.
     dir_name=_DIR_TEXT.filter(lambda s: "\\" not in s),
+    # The job's log is `<job_name>.log`, so on Windows the name must be a valid
+    # file name too.
     job_name=st.text(
         st.sampled_from(string.ascii_letters + " =,'\"#:()[]{}\\"),
         min_size=1,
         max_size=8,
+    ).filter(
+        lambda s: (
+            sys.platform != "win32"
+            or (_a_windows_name(s) and not set(s) & set('"<>:|?*\\'))
+        )
     ),
 )
 # A quote cannot be in a Windows file name; elsewhere it is the reported case.
