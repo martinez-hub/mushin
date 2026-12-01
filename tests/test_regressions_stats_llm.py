@@ -23,8 +23,8 @@ from hypothesis import strategies as st
 # core install. (The adapter itself needs only numpy.)
 pytest.importorskip("torchmetrics")
 
-from mushin.llm import compare_llms  # noqa: E402
-from mushin.llm._judge import parse_score  # noqa: E402
+from mushin.llm import compare_llms
+from mushin.llm._judge import parse_score
 
 # --- parse_score --------------------------------------------------------------
 

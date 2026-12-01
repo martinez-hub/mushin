@@ -200,7 +200,7 @@ def test_ddp_with_hydra_runjob(num_jobs):
         task_fn,
         overrides,
         multirun=multirun,
-        **version_base_kwargs(VERSION_BASE_DEFAULT),  # type: ignore
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
     )
 
     if multirun:

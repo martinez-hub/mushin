@@ -186,13 +186,12 @@ def test_discover_last_ckpt_prefers_last_then_newest(tmp_path):
 
 
 def test_resume_context_is_frozen():
+    import dataclasses
+
     rc = ResumeContext(dir=None, is_resume=False, last_ckpt=None, attempt=1)
-    try:
+    with pytest.raises(dataclasses.FrozenInstanceError, match="is_resume"):
         rc.is_resume = True  # type: ignore[misc]
-    except Exception as e:
-        assert "cannot assign" in str(e).lower() or "frozen" in str(e).lower()
-    else:  # pragma: no cover
-        raise AssertionError("ResumeContext must be frozen")
+    assert rc.is_resume is False
 
 
 def test_build_resume_context_combo_match_guard(tmp_path):

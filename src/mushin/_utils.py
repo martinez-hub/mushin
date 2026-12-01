@@ -22,17 +22,17 @@ log = logging.getLogger(__name__)
 def _hydra_original_cwd() -> str | None:
     """Return Hydra's launch cwd if a run is active, else None.
 
-    Isolated for monkeypatching in tests. Hydra raises if no run is active, so we
-    swallow that and let the caller fall back to the process cwd.
+    Isolated for monkeypatching in tests. ``get_original_cwd`` raises only
+    when no run is active, which the check before it rules out; inside a run
+    any error it raises propagates, since falling back to the process cwd
+    there would give the job's own output dir, the wrong place
+    ``original_cwd`` exists to avoid.
     """
-    try:
-        from hydra.core.hydra_config import HydraConfig
-        from hydra.utils import get_original_cwd
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.utils import get_original_cwd
 
-        if HydraConfig.initialized():
-            return get_original_cwd()
-    except Exception:  # hydra not initialised / not installed in this context
-        return None
+    if HydraConfig.initialized():
+        return get_original_cwd()
     return None
 
 

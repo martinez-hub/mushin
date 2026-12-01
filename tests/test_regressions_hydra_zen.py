@@ -331,7 +331,9 @@ def test_validate_recurses_into_a_zen_pre_call_of_either_library(
     )
     for pre_wrapper in (zen, hydra_zen.zen):
         ours = _outcome(
-            lambda: zen(task, pre_call=pre_wrapper(pre)).validate(OmegaConf.create(cfg))
+            lambda wrap=pre_wrapper: zen(task, pre_call=wrap(pre)).validate(
+                OmegaConf.create(cfg)
+            )
         )
         assert ours == theirs, pre_wrapper
 

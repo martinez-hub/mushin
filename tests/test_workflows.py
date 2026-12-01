@@ -198,7 +198,7 @@ def test_robustnesscurve_extra_param(fake_param_string: bool):
         task.run(epsilon=[0, 1, 2, 3], fake_param="some_value")
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=BadVal)  # type: ignore
+            task.run(epsilon=[0, 1, 2, 3], fake_param=BadVal)
         return
 
     assert "fake_param" in task.multirun_task_overrides
@@ -219,7 +219,7 @@ def test_robustnesscurve_extra_param_multirun(fake_param_string: bool):
         task.plot("result")
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=[1, 2])  # type: ignore
+            task.run(epsilon=[0, 1, 2, 3], fake_param=[1, 2])
         return
 
     multirun_task_overrides = task.multirun_task_overrides
@@ -770,7 +770,7 @@ def test_g5_dict_override_rejected():
 
     wf = Blank()
     with pytest.raises(TypeError):
-        wf.run(x={"a": 1})  # type: ignore
+        wf.run(x={"a": 1})
 
 
 @pytest.mark.usefixtures("cleandir")
@@ -2759,7 +2759,7 @@ def test_a_run_that_raises_after_a_load_keeps_the_loads_judgment(tmp_path):
     wd = _a_job_died_before_its_first_record(tmp_path, first, second)
     wf = _ReusedDir()
     wf.load_from_dir(wd, "mushin_metrics.json")
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="boom"):  # the task's own error
         wf.run(x=multirun([13]), lr=1.0, working_dir=str(tmp_path / "fresh"))
     v = wf.to_xarray(metrics_filename="mushin_metrics.json")["v"].values.tolist()
     assert v[0] != v[0] and v[1] == 4.0

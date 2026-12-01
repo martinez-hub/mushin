@@ -254,14 +254,23 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-# E/W: pycodestyle, F: pyflakes, I: isort, UP: pyupgrade, B: bugbear
-select = ["E", "W", "F", "I", "UP", "B"]
+# E/W: pycodestyle, F: pyflakes, I: isort, UP: pyupgrade, B: bugbear,
+# BLE: blind `except Exception`, which must name the exceptions it expects or
+# say why it swallows all of them (`# noqa: BLE001 - <reason>`, a reason
+# tests/test_source_hygiene.py requires), RUF100: a `noqa` that suppresses
+# nothing, PGH003/PGH004: a blanket `type: ignore` or `noqa` with no code.
+select = ["E", "W", "F", "I", "UP", "B", "BLE", "RUF100", "PGH003", "PGH004"]
 ignore = [
     "E501",  # line length is handled by the formatter
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["B"]  # bugbear is noisy for test fixtures/assertions
+# In tests only: B905 (`zip()` without `strict=`) flags zips over lists the
+# test itself built to the same length, B028 (`warnings.warn` without
+# `stacklevel`) flags warnings tests raise to exercise a filter, and B007
+# (unused loop variable) flags loops run for their side effect. The rest of
+# bugbear applies, B017 (`pytest.raises(Exception)`) among it.
+"tests/*" = ["B905", "B028", "B007"]
 
 [tool.codespell]
 skip = "*.lock,*.ckpt,*.pt,.git,.venv,*.egg-info"

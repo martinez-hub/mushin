@@ -26,14 +26,14 @@ from hypothesis import strategies as st
 # tests/test_benchmark/ does, on a core install.
 pytest.importorskip("torchmetrics")
 
-import torch  # noqa: E402
-import torchmetrics  # noqa: E402
-from torch.utils.data import DataLoader, TensorDataset  # noqa: E402
+import torch
+import torchmetrics
+from torch.utils.data import DataLoader, TensorDataset
 
-from mushin.benchmark import Task, compare  # noqa: E402
-from mushin.benchmark._inference import _to_device  # noqa: E402
-from mushin.benchmark._stats import available_corrections, available_tests  # noqa: E402
-from mushin.llm import compare_llms  # noqa: E402
+from mushin.benchmark import Task, compare
+from mushin.benchmark._inference import _to_device
+from mushin.benchmark._stats import available_corrections, available_tests
+from mushin.llm import compare_llms
 
 TESTS = available_tests()
 CORRECTIONS = available_corrections()

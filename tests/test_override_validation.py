@@ -23,15 +23,18 @@ def test_typod_override_name_raises_with_suggestion(tmp_path):
             return dict(v=float(lr) + float(seed))
 
     wf = W()
-    with pytest.raises(Exception) as exc:  # noqa: PT011 - message is what matters
+    with pytest.raises(
+        ValueError,
+        match=r"override `lrate` does not match any task parameter; "
+        r"did you mean 'lr'\?",
+    ):
         wf.run(
             lrate=multirun([1.0, 2.0]),
             seed=multirun([0, 1]),
             working_dir=str(tmp_path / "s"),
         )
-    msg = str(exc.value)
-    assert "lrate" in msg
-    assert "lr" in msg  # suggests the intended parameter
+    # Refused before launch: no job ran, so nothing was written.
+    assert not (tmp_path / "s").exists()
 
 
 def test_typod_override_name_raises_for_decorator_sweep(tmp_path):
@@ -39,9 +42,13 @@ def test_typod_override_name_raises_for_decorator_sweep(tmp_path):
     def exp(lr=0.1, seed=0):
         return dict(v=float(lr) + float(seed))
 
-    with pytest.raises(Exception) as exc:  # noqa: PT011
+    with pytest.raises(
+        ValueError,
+        match=r"override `lrate` does not match any task parameter; "
+        r"did you mean 'lr'\?",
+    ):
         exp.run(lrate=multirun([1.0, 2.0]), working_dir=str(tmp_path / "s"))
-    assert "lrate" in str(exc.value)
+    assert not (tmp_path / "s").exists()
 
 
 def test_valid_override_names_still_run(tmp_path):

@@ -8,10 +8,10 @@ import torch
 pytest.importorskip("torchvision")
 pytest.importorskip("pycocotools")
 
-from mushin.benchmark import BenchmarkResult, compare  # noqa: E402
-from mushin.benchmark._inference import evaluate  # noqa: E402
-from mushin.benchmark._metrics import detection_battery  # noqa: E402
-from mushin.benchmark._predict import default_detection_predict_fn  # noqa: E402
+from mushin.benchmark import BenchmarkResult, compare
+from mushin.benchmark._inference import evaluate
+from mushin.benchmark._metrics import detection_battery
+from mushin.benchmark._predict import default_detection_predict_fn
 
 
 def _box(x0, y0, x1, y1):

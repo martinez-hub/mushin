@@ -685,7 +685,7 @@ if _plugin_launcher is not None:
             if not collects:
                 raise
             return None, exc, True
-        except Exception as exc:  # noqa: BLE001 - e.g. an unreadable result
+        except Exception as exc:  # e.g. an unreadable result
             if not collects:
                 raise
             return None, exc, _ended(job)

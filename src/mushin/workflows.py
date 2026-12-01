@@ -25,7 +25,12 @@ from typing import (
 
 import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
-from hydra.core.override_parser.types import Quote, QuotedString
+from hydra.core.override_parser.types import (
+    ChoiceSweep,
+    Quote,
+    QuotedString,
+    RangeSweep,
+)
 from hydra.core.utils import JobReturn, JobStatus
 
 from ._console import echo
@@ -945,7 +950,7 @@ def _read_override(loaded, i: int, text: str, parse, name: str):
             probe = copy.deepcopy(loaded)
             probe.hydra.overrides.task[i] = span
             try:
-                probe.hydra.overrides.task[i]  # noqa: B018 - resolves it
+                probe.hydra.overrides.task[i]  # resolves it
             except Exception:  # noqa: BLE001 - read as written
                 escaped = escaped.replace(span, "\\" + span)
         probe = copy.deepcopy(loaded)
@@ -2810,7 +2815,7 @@ class _TaskRunner:
             token = _CURRENT_RESUME.set(rc) if self.inject_resume else None
             try:
                 result = self.task(cfg)
-            except Exception:  # noqa: BLE001 - durable failed status, then re-raise
+            except Exception:  # durable failed status, then re-raise
                 try:
                     write_status(cwd, status="failed", combo=combo, attempt=rc.attempt)
                 except OSError:
@@ -2864,7 +2869,7 @@ class _TaskRunner:
                 no_metrics=result is None,
             )
             return result
-        except Exception as exc:  # noqa: BLE001 - fail-soft sentinel or re-raise
+        except Exception as exc:  # fail-soft sentinel or re-raise
             if not failed_recorded:
                 # A SETUP-phase failure (combo extraction, the 'running' status
                 # write, pre_task) never reached the task-body handler above, so
@@ -3207,10 +3212,10 @@ class BaseWorkflow:
             param_name = override.get_key_element().split("+")[-1]
             val = override.value()
             if override.is_sweep_override():
-                if hasattr(val, "list"):  # ChoiceSweep (a Glob has no .list)
-                    val = multirun(_unquote(val.list))  # type: ignore
-                elif hasattr(val, "range"):  # RangeSweep: discrete -> a grid axis
-                    val = multirun(list(val.range()))  # type: ignore
+                if isinstance(val, ChoiceSweep):
+                    val = multirun(_unquote(val.list))
+                elif isinstance(val, RangeSweep):  # discrete -> a grid axis
+                    val = multirun(list(val.range()))
                 else:
                     # An IntervalSweep (continuous, for Bayesian sweepers)
                     # cannot form the Cartesian grid to_xarray assembles, and
@@ -6130,7 +6135,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 _seq: Sequence[LoadedValue] = value
                 return [str(_v) if _non_str_sequence(_v) else _v for _v in _seq]
             return str(value)
-        return value  # type: ignore
+        return value
 
     def to_dataframe(self, **to_xarray_kwargs):
         """The sweep results as a tidy long-form ``pandas.DataFrame``.

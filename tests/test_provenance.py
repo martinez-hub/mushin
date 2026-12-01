@@ -557,6 +557,45 @@ def test_git_dirty_is_unknown_when_status_fails(monkeypatch):
     assert out["dirty"] is None  # ...but cleanliness could not be verified
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError(2, "No such file or directory: 'git'"),
+        PermissionError(13, "Permission denied: 'git'"),
+        "timeout",
+    ],
+)
+def test_git_that_cannot_answer_is_recorded_as_unknown(monkeypatch, error):
+    """No git on PATH, one that cannot run, or a call past its timeout: the
+    record says it does not know (every field None)."""
+    import subprocess
+
+    from mushin import _provenance
+
+    def fake_run(args, **kwargs):
+        if error == "timeout":
+            raise subprocess.TimeoutExpired(args, 5)
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert _provenance._git() == {"sha": None, "dirty": None, "branch": None}
+
+
+def test_a_bug_in_the_git_probe_is_not_recorded_as_no_git(monkeypatch):
+    """Only the errors a missing or slow git raises read as "no git"; any
+    other is a bug, and propagates instead of being recorded as no git."""
+    import subprocess
+
+    from mushin import _provenance
+
+    def fake_run(args, **kwargs):
+        raise TypeError("a bug in the call")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(TypeError, match="a bug in the call"):
+        _provenance._git()
+
+
 def test_accelerator_records_mps_when_available(monkeypatch):
     """On Apple Silicon (no CUDA), the accelerator record must not be all-None:
     an MPS-trained run's provenance should say what it ran on."""
@@ -779,3 +818,28 @@ def test_a_secret_shaped_value_json_cannot_write_is_redacted(tmp_path):
     text = (tmp_path / "mushin_provenance.json").read_text()
     assert "hf_123456789abcdef" not in text
     assert json.loads(text)["config"]["data"] == "***REDACTED***"
+
+
+def test_authored_config_of_what_is_not_a_config_is_none():
+    """`authored_config` gives None for an object OmegaConf cannot read as a
+    config (`to_container` raises ValueError); any other error is a bug, and
+    propagates instead of being recorded as a config that could not be read."""
+    from omegaconf import OmegaConf
+
+    from mushin._provenance import authored_config
+
+    assert authored_config(object()) is None
+    assert authored_config(OmegaConf.create({"a": "${b}"})) == {"a": "${b}"}
+
+
+def test_a_bug_reading_the_config_is_not_recorded_as_unreadable(monkeypatch):
+    from omegaconf import OmegaConf
+
+    from mushin._provenance import authored_config
+
+    def broken(*a, **k):
+        raise TypeError("a bug in the read")
+
+    monkeypatch.setattr(OmegaConf, "to_container", broken)
+    with pytest.raises(TypeError, match="a bug in the read"):
+        authored_config(OmegaConf.create({"a": 1}))

@@ -223,7 +223,7 @@ class _HydraReattachMixin:
         _teardown()
 
 
-class HydraDDP(_HydraReattachMixin, DDPStrategy):  # type: ignore
+class HydraDDP(_HydraReattachMixin, DDPStrategy):
     """DDP Strategy that supports Hydra run and multirun jobs.
 
     This strategy assumes a PyTorch Lightning `Trainer.fit` or `Trainer.test` has been configured
@@ -302,7 +302,7 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):  # type: ignore
     """
 
 
-class HydraFSDP(_HydraReattachMixin, FSDPStrategy):  # type: ignore
+class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     """Fully-Sharded Data Parallel strategy that works under Hydra ``--multirun``.
 
     Like ``HydraDDP``, but for sharded training: it replaces Lightning's

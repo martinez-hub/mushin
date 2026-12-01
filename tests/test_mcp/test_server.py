@@ -668,6 +668,57 @@ def test_job_sort_key_survives_an_unreadable_sidecar(tmp_path):
     assert _job_sort_key(run / ".hydra", None) == (0, 7, "")
 
 
+def test_job_sort_key_survives_a_sidecar_it_cannot_open(tmp_path, monkeypatch):
+    """Finding a sidecar can raise (`Path.exists` does for a permission
+    error); that run keeps its directory-name key. Anything else the read
+    raises is a bug, and propagates."""
+    from mushin.mcp import server
+
+    run = tmp_path / "exp" / "7"
+    (run / ".hydra").mkdir(parents=True)
+
+    def denied(*a, **k):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(server, "sidecar_job_fields", denied)
+    assert server._job_sort_key(run / ".hydra", None) == (0, 7, "")
+
+    def broken(*a, **k):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(server, "sidecar_job_fields", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        server._job_sort_key(run / ".hydra", None)
+
+
+# YAML the readers fail on outside their own error types: PyYAML's int and
+# timestamp constructors index into an empty scalar (IndexError,
+# AttributeError), and OmegaConf asserts a quoted top-level string is a
+# container (AssertionError).
+_YAML_BEYOND_ITS_ERRORS = ["!!int", "hydra: !!int", "!!timestamp", '"1.5"']
+
+
+@pytest.mark.parametrize("text", _YAML_BEYOND_ITS_ERRORS)
+def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(tmp_path, text):
+    """A config or hydra.yaml the server did not write can make the YAML
+    readers raise any type; the run is listed with no config, ordered by its
+    directory name, and the other runs are unaffected."""
+    from mushin.mcp.server import _job_sort_key, _load_runs
+
+    exp = tmp_path / "exp"
+    for name in ("7", "8"):
+        (exp / name / ".hydra").mkdir(parents=True)
+    OmegaConf.save(OmegaConf.create({"lr": 0.1}), exp / "8" / ".hydra" / "config.yaml")
+    (exp / "7" / ".hydra" / "config.yaml").write_text(text)
+    (exp / "7" / ".hydra" / "hydra.yaml").write_text(text)
+
+    assert _job_sort_key(exp / "7" / ".hydra", None) == (0, 7, "")
+    # In job order (7, then 8): the broken run with no config, the other
+    # with its own.
+    runs = _load_runs(exp)
+    assert [r.cfg for r in runs] == [None, {"lr": 0.1}]
+
+
 def test_job_sort_key_ignores_an_out_of_root_sidecar(tmp_path):
     """A symlinked status sidecar pointing outside --root must not be read."""
     from mushin._resume import STATUS_FILE, write_cell_status

@@ -91,6 +91,21 @@ def test_original_cwd_uses_hydra_when_available(monkeypatch):
     assert original_cwd() == Path("/tmp/launch-dir")
 
 
+def test_original_cwd_inside_a_run_raises_what_hydra_raises(monkeypatch):
+    """Inside a run whose launch dir Hydra cannot give, the error propagates:
+    the process cwd there is the job's output dir, the wrong place to anchor
+    a path, and falling back to it silently is what `original_cwd` exists to
+    prevent."""
+    from hydra.core.hydra_config import HydraConfig
+    from omegaconf.errors import MissingMandatoryValue
+
+    # A run is active, but its record of the launch dir is missing.
+    run = OmegaConf.create({"hydra": {"runtime": {"cwd": "???"}}})
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", run)
+    with pytest.raises(MissingMandatoryValue, match="cwd"):
+        original_cwd()
+
+
 def test_load_from_checkpoint_missing_weights_key_names_available(tmp_path):
     """A wrong weights_key must raise a real error listing the available keys,
     not a bare AssertionError (stripped entirely under python -O)."""

@@ -42,7 +42,9 @@ def _git() -> dict:
                 subprocess.run(a, capture_output=True, timeout=5, **utf8).stdout.strip()
                 or None
             )
-        except Exception:
+        # No git on PATH (FileNotFoundError) or one that cannot run (another
+        # OSError), or a call past its timeout (TimeoutExpired): no answer.
+        except (OSError, subprocess.SubprocessError):
             return None
 
     sha = run("git", "rev-parse", "HEAD")
@@ -335,11 +337,14 @@ def authored_config(cfg):
     The runner takes it before the task's wrapper runs: ``zen`` (mushin's
     by default, or hydra-zen's) resolves the job's config in place, so a
     config read after it holds every resolved value (#383)."""
-    try:
-        from omegaconf import OmegaConf
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
 
+    try:
         return OmegaConf.to_container(cfg, resolve=False, enum_to_str=True)
-    except Exception:
+    # What `to_container` raises: ValueError for an object that is not a
+    # config, OmegaConf's own errors for a node it cannot read.
+    except (ValueError, OmegaConfBaseException):
         return None
 
 
