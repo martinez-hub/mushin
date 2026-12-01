@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     # 3.14 and 3.15 are classified because their CI legs (linux/windows/
-    # macos-arm64) are required to pass rather than continue-on-error.
+    # macos-arm64) run and block a merge like every other leg.
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "License :: OSI Approved :: MIT License",
@@ -44,31 +44,34 @@ dependencies = [
     # was what made hydra-zen's `launch`, which mushin used to sweep, work on
     # hydra-core 1.3.7 (hydra-zen#885).
     "hydra-zen >= 0.17.1",
-    # hydra-core floor is 1.3.7, raised together with the hydra-zen floor. On
-    # hydra-core 1.3.6 exactly, hydra-zen 0.17.0's target-policy patch finds the
-    # policy module (added in 1.3.6) but calls a helper that only exists in
-    # 1.3.7, so instantiating any config that carries a callable raises
-    # `AttributeError: ... '_reject_protected_result'`. 1.3.7 is also the
-    # release that fixes GHSA-mwj6-rfh8-7qf4 (high; vulnerable
-    # `>= 1.3.4, < 1.3.7`), so this floor retires that range rather than
-    # permitting it. That advisory is repository-scoped and does not resolve
-    # through OSV or the global GitHub advisory DB; read it at
+    # hydra-core floor is 1.3.7, the release that fixes GHSA-mwj6-rfh8-7qf4
+    # (high; vulnerable `>= 1.3.4, < 1.3.7`), so this floor retires that range
+    # rather than permitting it. That advisory is repository-scoped and does
+    # not resolve through OSV or the global GitHub advisory DB; read it at
     # https://github.com/hydra-ecosystem/hydra/security/advisories/GHSA-mwj6-rfh8-7qf4
+    # (1.3.6 also broke hydra-zen 0.17.0, whose target-policy patch calls a
+    # helper only 1.3.7 has; that release is now below the hydra-zen floor.)
     # No ceiling: a hard upper bound on a library propagates into every
     # downstream resolution. Both floors are verified by the min-version CI job.
     "hydra-core >= 1.3.7",
-    # torch floor is 2.4: mushin requires NumPy 2 (below), which is
-    # ABI-incompatible with torch built against NumPy 1.x, and PyTorch first
-    # ships NumPy-2-compatible wheels in 2.4.0 ("Numpy is not available" below
-    # that). Intel macOS (x86_64) is not supported: PyTorch publishes no x86_64
-    # macOS wheels after 2.2. Do not encode that as `[tool.uv] environments`:
-    # uv applies the same per-fork wheel check to `environments` as to
-    # `required-environments`, so any fork with no torch wheel (Emscripten and
-    # Windows ARM64, for which PyPI has no torch wheels) makes the lock
-    # unresolvable. The min-version CI
-    # job verifies the numpy floor. It resolves torch 2.4.1, not 2.4.0, because
-    # the lock resolves every extra together and torchvision 0.19.0 caps numpy<2.
+    # torch floor is 2.4: mushin takes NumPy 2 only (see the numpy floor
+    # below), which is ABI-incompatible with torch built against NumPy 1.x, and
+    # PyTorch first ships NumPy-2-compatible wheels in 2.4.0 ("Numpy is not
+    # available" below that). Intel macOS (x86_64) is not supported: PyTorch
+    # publishes no x86_64 macOS wheels after 2.2. Do not encode that as
+    # `[tool.uv] environments`: uv applies the same per-fork wheel check to
+    # `environments` as to `required-environments`, so any fork with no torch
+    # wheel (Emscripten and Windows ARM64, for which PyPI has no torch wheels)
+    # makes the lock unresolvable. The min-version CI job verifies the numpy
+    # floor. It resolves torch 2.4.1, not 2.4.0, because the lock resolves
+    # every extra together and the torchvision floor (0.19.1, see the
+    # `detection` extra) pins torch 2.4.1.
     "torch >= 2.4.0",
+    # NumPy 2 only, by choice: mushin uses no NumPy-2-only API, but taking
+    # NumPy 1.x too would mean a second binary ABI for every compiled
+    # dependency (torch, scipy, pandas, matplotlib, pycocotools, ...) to pick
+    # floors for and test against. Every floor here that names NumPy 2 as its
+    # reason follows from this choice.
     "numpy >= 2",
     "omegaconf >= 2.2",
     # mushin reads each job's hydra.yaml with PyYAML itself (on libyaml's C
@@ -77,12 +80,12 @@ dependencies = [
     # with wheels (which bundle libyaml) for Python 3.11 to 3.14. Older
     # releases have no wheel for the newest: 6.0's source does not build with
     # Cython 3, and 6.0.1 and 6.0.2 build from source without libyaml, which
-    # silently turns the fast hydra.yaml read off. No release has a 3.15 wheel
-    # yet, so on 3.15 PyYAML builds from source. It keeps libyaml only where
-    # libyaml's headers are installed, as on CI's ubuntu image; elsewhere
-    # (CI's macOS and Windows) every hydra.yaml is read through OmegaConf,
-    # with the same result, more slowly. The min-version CI job installs the
-    # floor on Python 3.11.
+    # silently turns the fast hydra.yaml read off. 6.0.4 is the first release
+    # with 3.15 wheels; on 3.15 an older PyYAML builds from source and keeps
+    # libyaml only where libyaml's headers are installed. Without libyaml every
+    # hydra.yaml is read through OmegaConf, with the same result, more slowly;
+    # every CI leg installs a wheel, so tests/test_no_libyaml.py runs that path
+    # with libyaml hidden. The min-version CI job installs the floor on 3.11.
     "pyyaml >= 6.0.3",
     # xarray 2024.6.0 is the first NumPy-2-compatible release (older xarray uses
     # `np.unicode_`, removed in NumPy 2). Verified by the min-version CI job.
@@ -98,10 +101,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# matplotlib >= 3.9 works with NumPy 2. Releases up to 3.8.3 do not: 3.7.3-3.8.3
+# matplotlib 3.8.4 is the first release that works with NumPy 2: 3.7.3-3.8.3
 # cap numpy<2, and older wheels fail its ABI ("numpy.core.multiarray failed to
 # import"). Verified by the min-version CI job (matplotlib is in the dev group).
-viz = ["matplotlib >= 3.9"]
+viz = ["matplotlib >= 3.8.4"]
 netcdf = ["netCDF4 >= 1.7.0"]
 mcp = ["mcp >= 2, < 3"]
 # The Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell
@@ -128,35 +131,34 @@ eval = [
     "scipy >= 1.13",
 ]
 # Detection metrics (MeanAveragePrecision + IoU variants) need torchvision and
-# pycocotools; gated so the core install stays lean. The torchvision floor (0.19)
-# pairs with the torch >= 2.4 floor above; no CI job floor-tests it, because
-# min-versions installs only the eval extra. pycocotools floor is 2.0.7 — the
-# first release with wheels (2.0.0 has no Cython build-dep and fails to build).
+# pycocotools; gated so the core install stays lean. torchvision floor 0.19.1:
+# the first release all of whose wheels take NumPy 2 (0.19.0's Windows wheels,
+# the build-1 ones installers prefer, require numpy<2); it pins torch 2.4.1, so
+# it pairs with the torch floor above. pycocotools floor 2.0.8: the first
+# release built against NumPy 2 (2.0.7's wheels fail to import under
+# numpy >= 2); it has wheels for Linux, macOS and Windows. The min-version CI
+# job installs this extra, and the `image` and `audio` ones, at their floors.
 detection = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.19",
-    # pycocotools is a C extension that is painful to build on Windows; gate it so
-    # `pip install mushin-py[detection]` succeeds there (the battery raises a clear
-    # error if it is then used without pycocotools).
-    "pycocotools >= 2.0.7 ; sys_platform != 'win32'",
+    "torchvision >= 0.19.1",
+    "pycocotools >= 2.0.8",
 ]
 # Image-quality LPIPS needs torchvision (backbone) + the lpips package; SSIM/PSNR/
 # MS-SSIM are core torchmetrics but the battery is all-or-nothing, so it requires
-# this extra as a whole. The torchvision floor pairs with the torch floor above.
+# this extra as a whole. torchvision's floor is the `detection` one's.
 image = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.19",
+    "torchvision >= 0.19.1",
     "lpips >= 0.1.4",
 ]
 # Audio STOI needs the pystoi package; SI-SDR/SI-SNR are core but the battery is
-# all-or-nothing. Gated off win32 where the native build is painful (the battery
-# raises a clear error if used without it). PESQ is intentionally excluded:
-# every `pesq` release (the latest is 0.0.4, 2022) is source-only and needs a C
-# compiler to install. With one it builds and runs under NumPy 2; add it via a
-# custom Task.
+# all-or-nothing. pystoi is pure Python (on numpy and scipy), so it installs
+# everywhere. PESQ is intentionally excluded: every `pesq` release (the latest
+# is 0.0.4, 2022) is source-only and needs a C compiler to install. With one it
+# builds and runs under NumPy 2; add it via a custom Task.
 audio = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "pystoi >= 0.3.3 ; sys_platform != 'win32'",
+    "pystoi >= 0.3.3",
 ]
 
 [project.scripts]
@@ -190,7 +192,7 @@ dev = [
     "hypothesis>=6.161.6",
     "pytest-xdist >= 3.0",
     "towncrier >= 23.11",
-    "matplotlib >= 3.9",
+    "matplotlib >= 3.8.4",  # the `viz` extra's floor (explained there)
     "netCDF4 >= 1.7.0",
     "mcp >= 2, < 3",
     # dev-only: powers examples/sklearn_sweep.py (a non-Lightning sweep demo) and
@@ -201,14 +203,16 @@ dev = [
     "scikit-learn >= 1.4.2",
     # PyYAML, which tests/test_llms_txt.py uses to parse mkdocs.yml, is a core
     # dependency (see above), so it is not listed here.
-    # Example-notebook toolchain (docs/notebooks/). jupytext converts the
-    # percent-format .py sources into .ipynb and executes them; nbstripout keeps
-    # outputs but strips nondeterministic metadata; nbmake (a pytest plugin)
-    # re-executes every notebook in CI so they can't rot. nbconvert+ipykernel
-    # provide the execution kernel.
-    "jupytext>=1.19.5",
+    # Example-notebook toolchain (docs/notebooks/, committed as .ipynb with
+    # their outputs): nbstripout keeps outputs but strips nondeterministic
+    # metadata; nbmake (a pytest plugin) re-executes every notebook in CI so
+    # they can't rot. nbconvert+ipykernel provide the execution kernel.
     "nbconvert >= 7.0",
-    "ipykernel >= 6.0",
+    # 6.4.0: the first release that imports at the floors. 6.0 to 6.3 import
+    # ipython_genutils without declaring it, so where nothing else brings it
+    # (the min-version CI job's environment) `import ipykernel` fails; 6.4.0
+    # declares it.
+    "ipykernel >= 6.4.0",
     "nbstripout >= 0.7",
     "nbmake >= 1.5",
     # Exercises out-of-process dispatch (loky/processes backend) so the picklable
@@ -219,10 +223,9 @@ dev = [
     # SLURM path's submission and wait without a cluster (#344).
     "hydra-submitit-launcher >= 1.2.0",
 ]
-# Detection deps live in the `detection` extra, not here: pycocotools is a C
-# extension whose lowest-floor wheel is ABI-incompatible with the min-versions
-# job's numpy floor. The `test` CI job installs `--extra detection` to exercise
-# the battery; `min-versions` (core-floor validation) deliberately does not.
+# The battery deps (torchvision, pycocotools, lpips, pystoi) live in the
+# `detection`, `image` and `audio` extras, not here: the `test` CI job installs
+# those extras at their locked versions and `min-versions` at their floors.
 
 [tool.setuptools.packages.find]
 where = ["src"]

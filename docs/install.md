@@ -71,9 +71,11 @@ A few notes:
 - **Python 3.10** is not supported: it reached end-of-life on 2026-10-01,
   and `mushin` requires Python ≥ 3.11.
 - **Python 3.15** needs torch 2.15 or later, the first release with 3.15
-  wheels, and on a Mac those wheels need macOS 14 or later. PyYAML has no
-  3.15 wheel yet, so pip builds it from source. Without libyaml's headers
-  that build has no C parser, and mushin reads each run's `hydra.yaml`
-  through OmegaConf instead: the same results, more slowly when you reload
-  a large sweep.
+  wheels, and on a Mac those wheels need macOS 14 or later. Its PyYAML
+  should be 6.0.4 or later, the first release with 3.15 wheels: pip builds
+  an older one from source, and without libyaml's headers that build has no
+  C parser, so mushin reads each run's `hydra.yaml` through OmegaConf
+  instead (the same results, more slowly when you reload a large sweep).
+- The `detection`, `image` and `audio` extras install from wheels on every
+  platform above, Windows included.
 - These floors are enforced by the `min-versions` CI job on every pull request.
