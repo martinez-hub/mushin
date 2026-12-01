@@ -25,6 +25,7 @@ import math
 import pickle
 import re
 import string
+import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -618,11 +619,26 @@ def test_a_dict_key_reaches_the_task_as_itself_or_is_refused(tmp_path, keys):
 
 
 # Characters a directory name may hold that Hydra's grammar reads as its own.
-_DIR_TEXT = st.text(
-    st.sampled_from(string.ascii_letters + string.digits + " =,'\"#~+-_.()[]{}:\\"),
-    min_size=1,
-    max_size=8,
-).filter(lambda s: s not in {".", ".."})
+_DIR_CHARS = string.ascii_letters + string.digits + " =,'\"#~+-_.()[]{}:\\"
+# Device names Windows reserves whatever the extension (`nul.txt` too).
+_WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {
+    f"{d}{i}" for d in ("COM", "LPT") for i in range(1, 10)
+}
+
+
+def _a_windows_name(s: str) -> bool:
+    # Windows drops a trailing dot or space from a name, so the dir made would
+    # not be the one named, and it reserves the device names.
+    return s[-1] not in ". " and s.split(".")[0].upper() not in _WINDOWS_DEVICES
+
+
+if sys.platform == "win32":
+    # Windows forbids these in a file name (a backslash and a colon separate
+    # paths and drives there), so such a working_dir cannot hold a sweep.
+    _DIR_CHARS = "".join(c for c in _DIR_CHARS if c not in '"<>:|?*\\')
+_DIR_TEXT = st.text(st.sampled_from(_DIR_CHARS), min_size=1, max_size=8).filter(
+    lambda s: s not in {".", ".."} and (sys.platform != "win32" or _a_windows_name(s))
+)
 
 
 @_SHARED_TMP
@@ -687,7 +703,8 @@ def _read_override(command: list[str], key: str):
         max_size=8,
     ),
 )
-@example(dir_name='a"b', job_name="lr=0.1")
+# A quote cannot be in a Windows file name; elsewhere it is the reported case.
+@example(dir_name="a'b" if sys.platform == "win32" else 'a"b', job_name="lr=0.1")
 @example(dir_name="x", job_name="a,b")
 def test_a_relaunched_rank_gets_its_jobs_dir_and_name_as_written(
     tmp_path, dir_name, job_name
