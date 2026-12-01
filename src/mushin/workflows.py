@@ -2,6 +2,7 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
+import contextlib
 import copy
 import dataclasses
 import functools
@@ -12,7 +13,7 @@ import re
 import sys
 import uuid
 from collections import UserList, defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from inspect import getattr_static
 from pathlib import Path
 from typing import (
@@ -647,19 +648,108 @@ def _override_name_targets(task_fn) -> set[str] | None:
 _WAIT_DEFAULT: Any = object()
 
 
-def _takes_wait(fn) -> bool:
-    """Whether ``fn`` has a named parameter ``wait``."""
+def _takes_param(fn, name: str) -> bool:
+    """Whether ``fn`` has a named parameter ``name``."""
     import inspect
 
     try:
         params = _task_signature(fn)[0].parameters
     except (TypeError, ValueError):
         return False
-    param = params.get("wait")
+    param = params.get(name)
     return param is not None and param.kind not in (
         inspect.Parameter.VAR_POSITIONAL,
         inspect.Parameter.VAR_KEYWORD,
     )
+
+
+def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None]:
+    """How ``value``, given to run()'s own keyword ``name``, reaches a task
+    that takes a ``name`` of its own: ``(override, None)``, the override
+    run() writes for it (``++name=...``, a `multirun` as its ``choice(...)``
+    sweep, any other value as one element), which Hydra hands each job as
+    exactly ``value``, or each of its elements; or ``(None, why)`` where
+    none of run()'s overrides would.
+
+    Asked of Hydra's own parser and sweeper, as run() asks them of a swept
+    string (#319): ``choice()`` drops a swept string's quotes, so ``'INF'``
+    would reach its job as ``inf`` and ``'true'`` as True (run() refuses
+    such a sweep for any task parameter), and it takes no null. run()'s
+    other refusals of a sweep's values hold here too: a repeated value (two
+    cells would share one key) and ``'???'``, which OmegaConf reads as a
+    missing value."""
+    from hydra.errors import OverrideParseException
+
+    from ._sweep_io import combo_key
+
+    swept = isinstance(value, multirun)
+    intended = [_plain_value(v) for v in value] if swept else [_plain_value(value)]
+    if any(isinstance(v, str) and v == "???" for v in intended):
+        return None, "OmegaConf reads the string '???' as a missing value"
+    if swept and len({combo_key({name: v}) for v in intended}) < len(intended):
+        return None, "it repeats a value, which would collapse two cells into one"
+    if swept and any(v is None for v in intended):
+        return None, "Hydra's choice(), the sweep run() writes, takes no null"
+    try:
+        override = f"++{name}={_override_value(value)}"
+    except ValueError as error:  # a dict key Hydra cannot write
+        return None, str(error)
+    try:
+        parsed = _override_parser().parse_overrides([override])[0]
+    except OverrideParseException:
+        return None, f"Hydra cannot parse {override!r}"
+    if swept:
+        reads = [_job_read(job) for job in parsed.sweep_string_iterator()]
+    else:
+        reads = [parsed.value()]
+    for item, read in zip(intended, reads, strict=True):
+        if read is _UNPARSED:
+            return None, f"{item!r} would not parse in its job"
+        if not _same_element(read, item):
+            return None, (
+                "Hydra's choice() writes each job's value without its quotes, "
+                f"so {item!r} would reach the task as {read!r}"
+                if swept
+                else f"{item!r} would reach the task as {read!r}"
+            )
+    return override, None
+
+
+def _plain_value(item: Any) -> Any:
+    """``item`` as a job reads it back when run() writes it
+    (`_to_override_element`): a NumPy scalar as its Python scalar, an array,
+    tuple, range or ListConfig as a list, a mapping as a dict."""
+    if hasattr(item, "item") and getattr(item, "ndim", None) == 0:
+        return item.item()
+    if hasattr(item, "tolist") and getattr(item, "ndim", 0) >= 1:
+        return _plain_value(item.tolist())
+    if _is_list_config(item):
+        from omegaconf import OmegaConf
+
+        return OmegaConf.to_container(item, resolve=False)
+    if isinstance(item, _LIST_TYPES):
+        return [_plain_value(x) for x in item]
+    if isinstance(item, Mapping):
+        return {k: _plain_value(v) for k, v in item.items()}
+    return item
+
+
+def _is_count(value: Any, *, positive: bool) -> bool:
+    """Whether ``value`` is a number of cells or seconds as run() takes one:
+    above 0 with ``positive``, else at least 0. False for one that is not,
+    or that does not compare with a number (a string, a sweep)."""
+    try:
+        return bool(value > 0 if positive else value >= 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def _with_advice(error: Exception, advice: list[str]) -> Exception:
+    """``error``'s refusal of a run() keyword with ``advice`` after it, as a
+    TypeError or ValueError (an AttributeError a value of the wrong type
+    raised as a TypeError)."""
+    kind = type(error) if type(error) in (TypeError, ValueError) else TypeError
+    return kind(" ".join([str(error), *advice]))
 
 
 def _detach_refusal(launcher, sweeper, overrides, working_dir) -> str | None:
@@ -816,6 +906,9 @@ class _PriorCells:
 
 
 _MISSING_SWEPT = object()
+
+#: A run() keyword the caller did not pass (`BaseWorkflow._own_run_keywords`).
+_NOT_GIVEN = object()
 
 
 def _override_texts(overrides, root: Any = None) -> list[str]:
@@ -3789,6 +3882,88 @@ class BaseWorkflow:
             task = self.task
         zen(task).validate(self.eval_task_cfg)
 
+    def _takes_own_keyword(self, name: str) -> bool:
+        """Whether this sweep's task, pre_task or config takes a parameter
+        named ``name`` too, one of run()'s own keywords."""
+        return (
+            _takes_param(getattr(self, "task", None), name)
+            or _takes_param(getattr(self, "pre_task", None), name)
+            or name in _config_field_names(self.eval_task_cfg)
+        )
+
+    def _own_keyword_way(self, name: str, value: Any) -> str:
+        """How to pass ``value``, given to run()'s keyword ``name``, to the
+        task's ``name`` instead: the override, as a Python string literal so
+        that it pastes as written (JSON's is one, always double-quoted), or
+        why no override delivers it as written (`_own_keyword_override`).
+        hydra-zen's markers are taken as mushin's (a sweep, not a list)."""
+        if value is _NOT_GIVEN:
+            return f'Pass that one as an override: `overrides=["++{name}=..."]`.'
+        value = as_mushin_marker(name, value)
+        override, why = _own_keyword_override(name, value)
+        if override is None:
+            how = "swept" if isinstance(value, multirun) else "passed"
+            return (
+                f"{value!r} cannot be {how} to it as written: {why}. Pass "
+                "values an override hands the task as written (a value fixed "
+                "keeps a string's quotes)."
+            )
+        return (
+            "Pass that one as an override: "
+            f"`overrides=[{json.dumps(override, ensure_ascii=False)}]`."
+        )
+
+    def _own_keyword_advice(self, name: str, value: Any = None) -> str | None:
+        """For a refusal that concerns run()'s keyword ``name``: where this
+        sweep's task, pre_task or config takes a ``name`` too, the sentences
+        that say so and how to pass ``value`` to it (`_NOT_GIVEN` when the
+        caller passed none); else None."""
+        if not self._takes_own_keyword(name):
+            return None
+        return (
+            f"`{name}` is run()'s own parameter, and this sweep's task, "
+            f"pre_task or config also takes a `{name}`. "
+            + self._own_keyword_way(name, value)
+        )
+
+    @contextlib.contextmanager
+    def _checking_own(self, **given: Any) -> Iterator[None]:
+        """run()'s check of its own keywords ``given`` (name: value as
+        passed): a TypeError, ValueError or AttributeError it raises gains
+        `_own_keyword_advice` for each that this sweep's task also takes, so
+        a value meant for the task (``sample=multirun([1, 2])``) is told
+        how to reach it, in place of a refusal that names only run()'s."""
+        try:
+            yield
+        except (TypeError, ValueError, AttributeError) as error:
+            advice = [
+                a
+                for name, value in given.items()
+                if (a := self._own_keyword_advice(name, value)) is not None
+            ]
+            if not advice:
+                raise
+            raise _with_advice(error, advice) from error
+
+    def _own_run_keywords(self, given: Mapping[str, Any]) -> dict[str, Any]:
+        """run()'s own keywords, for this workflow's run(): each name with
+        the value the caller passed, or `_NOT_GIVEN` where it passed none
+        (its default stands)."""
+        import inspect
+
+        values = {}
+        for name, param in inspect.signature(type(self).run).parameters.items():
+            if param.kind is not inspect.Parameter.KEYWORD_ONLY:
+                continue
+            value = given.get(name, _NOT_GIVEN)
+            default = param.default
+            if value is default or (
+                type(value) is type(default) and _same_element(value, default)
+            ):
+                value = _NOT_GIVEN
+            values[name] = value
+        return values
+
     def run(
         self,
         *,
@@ -3907,6 +4082,10 @@ class BaseWorkflow:
             taken as mushin's, with a ``DeprecationWarning``.
 
             These values will be appended to the `overrides` for the Hydra job.
+            A task parameter named like one of run()'s own keywords cannot be
+            passed this way: pass it as ``overrides=["++name=..."]``, which
+            run()'s error gives when it refuses such a value, or finds the
+            task's parameter unprovided.
 
         dry_run : bool (default: False)
             Preview the grid (cell count + per-axis values) and return a summary
@@ -3955,42 +4134,44 @@ class BaseWorkflow:
             ``working_dir``, and Hydra's basic sweeper. See
             `MultiRunMetricsWorkflow.run`.
         """
+        # run()'s own keywords as the caller passed them (a subclass's run()
+        # hands on the ones it takes itself), for the advice on one the task
+        # takes too.
+        own_given = {
+            **self.__dict__.pop("_own_run_keywords_given", {}),
+            **{
+                k: v
+                for k, v in locals().items()
+                if k not in ("self", "workflow_overrides")
+            },
+        }
         # hydra-zen's `multirun` and `hydra_list`, which mushin's were until
         # mushin had its own, are taken as mushin's, with a warning; every
         # check below reads mushin's.
         workflow_overrides = {
             k: as_mushin_marker(k, v) for k, v in workflow_overrides.items()
         }
-        if on_error not in {"raise", "nan"}:
-            raise ValueError(
-                f"`on_error` must be one of {{'raise', 'nan'}}, got {on_error!r}"
-            )
+        # A value run() refuses for one of its own keywords, where the task
+        # (or pre_task, or config) takes a parameter of that name too, was
+        # most likely meant for the task: each such refusal says how to pass
+        # it there (`_checking_own`). `wait` is refused whatever its value
+        # (below).
+        with self._checking_own(on_error=on_error):
+            if on_error not in ("raise", "nan"):
+                raise ValueError(
+                    f"`on_error` must be one of {{'raise', 'nan'}}, got {on_error!r}."
+                )
         self._on_error = on_error
 
         # `wait` became run()'s own parameter (#345); before, `wait=` reached
         # the task. A value written for a task, pre_task or config `wait` is
         # refused, not taken for run()'s, whatever the value: the task would
         # silently stop receiving it.
-        if wait is not _WAIT_DEFAULT and (
-            _takes_wait(getattr(self, "task", None))
-            or _takes_wait(getattr(self, "pre_task", None))
-            or "wait" in _config_field_names(self.eval_task_cfg)
-        ):
-            # The value as run() would write it, not its text: "a,b" would
-            # split, None arrive as the string "None", and a multirun sweep
-            # nothing. Then as a Python string literal, so the line pastes as
-            # written whatever quotes or backslashes the value holds: JSON's
-            # is one, and always double-quoted.
-            # hydra-zen's markers as run()'s own (a choice() sweep, not a list).
-            override = json.dumps(
-                f"++wait={_override_value(as_mushin_marker('wait', wait))}",
-                ensure_ascii=False,
-            )
+        if wait is not _WAIT_DEFAULT and self._takes_own_keyword("wait"):
             raise ValueError(
                 "`wait` is run()'s own parameter (it leaves the jobs running for "
-                "`mushin.collect` when False), and this sweep's task, pre_task or "
-                "config also has a `wait`. Pass that one as an override: "
-                f"`overrides=[{override}]`."
+                "`mushin.collect` when False), and this sweep's task, pre_task "
+                f"or config also has a `wait`. {self._own_keyword_way('wait', wait)}"
             )
         detach = wait is False
         if wait is not _WAIT_DEFAULT and not isinstance(wait, bool):
@@ -4000,8 +4181,9 @@ class BaseWorkflow:
             if why is not None:
                 raise ValueError(why)
 
-        if resume and working_dir is None:
-            raise ValueError("`resume=True` requires `working_dir` to be provided.")
+        with self._checking_own(resume=resume):
+            if resume and working_dir is None:
+                raise ValueError("`resume=True` requires `working_dir` to be provided.")
         # run() reads the sweep dir before the launch: to resume from its
         # cells, and to refuse a second driver on a sweep whose submitit jobs
         # still run (#345). A `${hydra:...}` resolves only inside the launch,
@@ -4012,6 +4194,9 @@ class BaseWorkflow:
         # A `${hydra:...}` is refused by its text: resolved here it would read
         # whatever HydraConfig the process holds (a Hydra app's own, or one an
         # earlier launch left), not the sweep's.
+        if working_dir is not None and not isinstance(working_dir, (str, os.PathLike)):
+            with self._checking_own(working_dir=working_dir):
+                raise TypeError(f"`working_dir` must be a path, got {working_dir!r}.")
         if working_dir is not None and (
             "${hydra:" in str(working_dir) or "${" in _resolved_working_dir(working_dir)
         ):
@@ -4031,31 +4216,46 @@ class BaseWorkflow:
                 f"driver on a running sweep). Pass the dir itself: {advice}."
             )
 
-        if max_total_seconds is not None and max_total_seconds <= 0:
-            raise ValueError(
-                f"`max_total_seconds` must be a positive number of seconds, got "
-                f"{max_total_seconds!r}."
-            )
+        with self._checking_own(max_total_seconds=max_total_seconds):
+            if max_total_seconds is not None and not _is_count(
+                max_total_seconds, positive=True
+            ):
+                raise ValueError(
+                    f"`max_total_seconds` must be a positive number of seconds, "
+                    f"got {max_total_seconds!r}."
+                )
 
-        if sample is not None and sample <= 0:
-            raise ValueError(
-                f"`sample` must be a positive number of cells, got {sample!r}."
-            )
+        with self._checking_own(sample=sample):
+            if sample is not None and not _is_count(sample, positive=True):
+                raise ValueError(
+                    f"`sample` must be a positive number of cells, got {sample!r}."
+                )
 
-        if resume and sample is not None:
-            raise ValueError(
-                "`resume` and `sample` cannot be combined: sampling skips cells "
-                "by job index, which would overwrite already-completed cells on a "
-                "resume. Run WITHOUT `sample` and `resume=True` to fill in the "
-                "remaining cells."
-            )
+        with self._checking_own(confirm_above=confirm_above):
+            if confirm_above is not None and not _is_count(
+                confirm_above, positive=False
+            ):
+                raise ValueError(
+                    "`confirm_above` must be a number of cells (0 or more), got "
+                    f"{confirm_above!r}."
+                )
+
+        with self._checking_own(resume=resume, sample=sample):
+            if resume and sample is not None:
+                raise ValueError(
+                    "`resume` and `sample` cannot be combined: sampling skips "
+                    "cells by job index, which would overwrite already-completed "
+                    "cells on a resume. Run WITHOUT `sample` and `resume=True` to "
+                    "fill in the remaining cells."
+                )
 
         # Normalize cache_dir to an absolute path NOW (before Hydra chdirs each
         # job into its own numeric dir). A relative/`~` cache_dir would otherwise
         # be dereferenced inside every cell's job dir, so cross-cell reuse would
         # silently never hit.
         if cache_dir is not None:
-            cache_dir = str(Path(cache_dir).expanduser().resolve())
+            with self._checking_own(cache_dir=cache_dir):
+                cache_dir = str(Path(cache_dir).expanduser().resolve())
 
         launch_overrides = []
         # Each multirun axis: its name, its override key, its values, how each
@@ -4079,6 +4279,12 @@ class BaseWorkflow:
         if launcher is not None:
             launch_overrides.append(f"hydra/launcher={launcher}")
 
+        if launcher_config is not None and not isinstance(launcher_config, Mapping):
+            with self._checking_own(launcher_config=launcher_config):
+                raise TypeError(
+                    "`launcher_config` must be a mapping of the launcher's "
+                    f"fields, got {launcher_config!r}."
+                )
         if launcher_config is not None:
             if launcher is None:
                 raise ValueError(
@@ -4304,11 +4510,22 @@ class BaseWorkflow:
         missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
+            # One that is also run()'s own keyword went to run(), given or
+            # not: `sample=` cannot reach the task, so each says how to.
+            own = self._own_run_keywords(own_given)
+            plain = [m for m in missing if m not in own]
+            advice = [self._own_keyword_advice(m, own[m]) for m in missing if m in own]
+            how = (
+                f"Pass them to run() (e.g. `{plain[0]}=...` or "
+                f"`{plain[0]}=multirun([...])`), or set them in the workflow's "
+                "eval_task_cfg."
+                if plain
+                else ""
+            )
             raise ValueError(
                 f"the task requires parameter(s) {names} that are not provided "
-                "by the base config or any override. Pass them to run() (e.g. "
-                f"`{missing[0]}=...` or `{missing[0]}=multirun([...])`), or set "
-                "them in the workflow's eval_task_cfg."
+                f"by the base config or any override. {how}".rstrip()
+                + "".join(f" {a}" for a in advice if a)
             )
 
         # On 3.14+, a parallel launcher must be able to send what the runner
@@ -4557,8 +4774,6 @@ class BaseWorkflow:
         limit = confirm_above
         limit_src = "confirm_above"
         if limit is None:
-            import os
-
             env = os.environ.get("MUSHIN_MAX_CELLS")
             if env:
                 try:
@@ -5398,17 +5613,33 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             ``param=multirun([...])`` makes a grid dimension. Nested config
             paths (``**{"model.width": multirun([4, 8])}``) and config groups
             are supported; see the workflows guide's "Sweep-axis support"
-            section.
+            section. A task parameter named like one of run()'s own
+            keywords (``sample``, ``tags``, ``resume``, ...) is not reached
+            this way, since ``sample=`` is run()'s: pass it as an override
+            (``overrides=["++sample=..."]``). When run() refuses a value
+            given to such a keyword, or finds the task's parameter of that
+            name unprovided, its error gives the override to pass, or says
+            that none passes the value as written (a swept string Hydra's
+            sweeper would retype, such as ``'INF'``).
         """
-        if notes is not None and not isinstance(notes, str):
-            raise ValueError(
-                f"`notes` must be a string or None, got {type(notes).__name__}"
-            )
-        if tags is not None and (
-            not isinstance(tags, (list, tuple))
-            or not all(isinstance(t, str) for t in tags)
-        ):
-            raise ValueError(f"`tags` must be a list of strings, got {tags!r}")
+        with self._checking_own(notes=notes):
+            if notes is not None and not isinstance(notes, str):
+                raise ValueError(
+                    f"`notes` must be a string or None, got {type(notes).__name__}."
+                )
+        with self._checking_own(tags=tags):
+            if tags is not None and (
+                not isinstance(tags, (list, tuple))
+                or not all(isinstance(t, str) for t in tags)
+            ):
+                raise ValueError(f"`tags` must be a list of strings, got {tags!r}.")
+        # For BaseWorkflow.run's advice on a task parameter that shares the
+        # name of one of these (it reads them back, once).
+        self._own_run_keywords_given = {
+            "notes": notes,
+            "tags": tags,
+            "target_job_dirs": target_job_dirs,
+        }
         # Stashed for jobs_post_process to record on the sweep manifest (run() and
         # jobs_post_process are separate methods; the manifest is built there).
         # `None` means "not passed" — distinct from an explicit `tags=[]`, which
@@ -5419,11 +5650,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._lineage_from_prior = resume
 
         if target_job_dirs is not None:
-            if isinstance(target_job_dirs, str):
-                raise TypeError(
-                    f"`target_job_dirs` must be a sequence of pathlike objects, got: {target_job_dirs}"
-                )
-            value_check("target_job_dirs", target_job_dirs, type_=Sequence)
+            with self._checking_own(target_job_dirs=target_job_dirs):
+                if isinstance(target_job_dirs, str):
+                    raise TypeError(
+                        "`target_job_dirs` must be a sequence of pathlike "
+                        f"objects, got: {target_job_dirs}"
+                    )
+                value_check("target_job_dirs", target_job_dirs, type_=Sequence)
 
             target_job_dirs = [Path(s).resolve() for s in target_job_dirs]
             for d in target_job_dirs:

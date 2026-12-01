@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import difflib
 import inspect
+import json
 import keyword
 import math
 import pickle
@@ -368,6 +369,116 @@ def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
     else:
         with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
             run()
+
+
+# --- a task parameter named like one of run()'s own --------------------------------
+
+#: run()'s own keywords a task may well take too, and the values each takes,
+#: so a value run() takes, or one it refuses, can both be drawn.
+_OWN_KEYWORDS = [
+    "sample",
+    "tags",
+    "notes",
+    "on_error",
+    "max_total_seconds",
+    "confirm_above",
+    "resume",
+    "wait",
+]
+
+#: Values a caller may mean for the task: numbers, bools, None, and strings,
+#: some of which Hydra's sweeper would hand a job retyped ('1', 'true', 'INF').
+_MEANT = (
+    st.integers(-3, 3)
+    | st.booleans()
+    | st.none()
+    | st.sampled_from([0.5, float("inf"), float("nan")])
+    | st.sampled_from(["s", "a b", "1", "true", "INF", "null", "it's", "nan"])
+)
+
+
+def _keeping(name: str):
+    """A workflow whose task takes ``x`` and ``name`` (no default), keeping
+    the ``name`` it got in its cell's dir."""
+
+    def task(x, **kwargs):
+        Path("got.pkl").write_bytes(pickle.dumps(kwargs[name]))
+        return dict(v=0.0)
+
+    task.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter("x", inspect.Parameter.KEYWORD_ONLY),
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY),
+        ]
+    )
+    return type("Keeping", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+
+
+def _typed(value):
+    """``value`` compared by type as well (1 is not True, nor 1.0), NaN
+    equal to NaN."""
+    if isinstance(value, float) and math.isnan(value):
+        return ("float", "nan")
+    if isinstance(value, list):
+        return ("list", [_typed(v) for v in value])
+    return (type(value).__name__, value)
+
+
+@_SHARED_TMP
+@given(
+    name=st.sampled_from(_OWN_KEYWORDS),
+    values=st.lists(
+        _MEANT, min_size=1, max_size=3, unique_by=lambda v: repr(_typed(v))
+    ),
+    swept=st.booleans(),
+)
+@example(name="sample", values=[1, 2], swept=True).via(
+    "S03: `sample=multirun([1, 2])` failed with an opaque TypeError"
+)
+@example(name="wait", values=["INF"], swept=True).via(
+    "N01: the advice swept 'INF', which reached the task as inf"
+)
+@example(name="tags", values=["a"], swept=False)
+def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
+    tmp_path, name, values, swept
+):
+    """For any value given to one of run()'s own keywords that the task
+    takes too, which run() refuses or which leaves the task's parameter
+    unprovided, run() refuses before launch, says the keyword is its own,
+    and either advises an override that, pasted into ``overrides=``, hands
+    each cell exactly that value (each element of a sweep, in order, of its
+    type), or says it cannot be passed as written.
+
+    Regression: S03 (unreleased): only ``wait=`` was told the override to
+    use; ``sample=multirun([1, 2])`` failed with
+    ``TypeError: '<=' not supported between instances of 'multirun' and
+    'int'``. N01: the advice for ``wait=`` swept a string Hydra's sweeper
+    retypes.
+    """
+    value = multirun(values) if swept else values[0]
+    assume(swept or value is not None)  # None is run()'s default: nothing given
+    W = _keeping(name)
+    base = _fresh(tmp_path)
+    with pytest.raises((TypeError, ValueError)) as refused:
+        W().run(x=multirun([0]), **{name: value}, working_dir=str(base / "a"))
+    message = str(refused.value)
+    assert f"`{name}` is run()'s own parameter" in message, message
+    advised = re.search(r"`overrides=\[(.*?)\]`", message)
+    if advised is None:
+        assert "as written" in message, message
+        return
+    W().run(
+        x=multirun([0]),
+        overrides=[json.loads(advised.group(1))],
+        working_dir=str(base / "b"),
+    )
+    got = [
+        pickle.loads((base / "b" / str(n) / "got.pkl").read_bytes())
+        for n in range(len(values) if swept else 1)
+    ]
+    assert [_typed(v) for v in got] == [
+        _typed(v) for v in (values if swept else [value])
+    ]
 
 
 @_SHARED_TMP

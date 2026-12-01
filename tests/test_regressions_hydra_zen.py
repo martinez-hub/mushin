@@ -404,10 +404,13 @@ class _Waits(MultiRunMetricsWorkflow):
         return dict(v=float(x))
 
 
-def _advised_wait_override(values, marker: str, tmp_path: Path) -> tuple[str, list]:
+def _advised_wait_override(
+    values, marker: str, tmp_path: Path
+) -> tuple[str | None, list, str]:
     """The override run() advises when ``wait=`` sweeps ``values`` (in
-    mushin's or hydra-zen's marker) for a task that takes its own ``wait``,
-    and the warnings the refusal gave."""
+    mushin's or hydra-zen's marker) for a task that takes its own ``wait``
+    (None where it says no override passes them as written), the warnings
+    the refusal gave, and its message."""
     given_values = (
         hydra_zen.multirun(values) if marker == "hydra_zen" else multirun(values)
     )
@@ -417,8 +420,12 @@ def _advised_wait_override(values, marker: str, tmp_path: Path) -> tuple[str, li
     ):
         warnings.simplefilter("always")
         _Waits().run(x=multirun([0]), wait=given_values, working_dir=str(tmp_path))
-    advised = re.search(r"`overrides=\[(.*)\]`", str(e.value)).group(1)
-    return json.loads(advised), seen
+    advised = re.search(r"`overrides=\[(.*)\]`", str(e.value))
+    return (
+        (None if advised is None else json.loads(advised.group(1))),
+        seen,
+        str(e.value),
+    )
 
 
 def _waits_given(override: str, tmp_path: Path) -> list:
@@ -466,7 +473,8 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
     sweep.
     """
     base = Path(tempfile.mkdtemp(dir=tmp_path))
-    override, seen = _advised_wait_override(values, marker, base)
+    override, seen, _ = _advised_wait_override(values, marker, base)
+    assert override is not None
     assert sorted(map(repr, _waits_given(override, base))) == sorted(map(repr, values))
     deprecations = [
         w
@@ -477,13 +485,6 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
     assert len(deprecations) == (marker == "hydra_zen")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new finding: the wait= advice writes a swept string as run() "
-    "would, but run() refuses such a sweep for any other keyword because "
-    "Hydra's sweeper re-types it ('INF' reaches the task as inf); the "
-    "advised override does not, so pasting it sweeps the wrong values",
-)
 @settings(
     max_examples=10,
     deadline=None,
@@ -492,15 +493,19 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
 @given(value=st.sampled_from(["INF", "inf", "nan", "1e3", "true", "null"]))
 def test_the_wait_advice_keeps_a_string_a_sweep_would_retype(tmp_path, value):
     """For any string Hydra's sweeper would hand the task re-typed, the
-    advised override still delivers the string as passed to ``wait=`` (or
-    run() refuses it, as it refuses such a sweep for its own keywords).
+    refusal of ``wait=`` advises no override that would sweep it re-typed:
+    it says the value cannot be swept as written, as run() refuses such a
+    sweep for any other task parameter (or an override it advises delivers
+    the string as passed).
 
-    Not a regression: found while writing the property above (unreleased,
-    856d5c9, #445). Reproducer: a task taking ``wait``;
-    ``run(x=multirun([0]), wait=multirun(["INF"]))`` advises
-    ``overrides=["++wait=choice('INF')"]``, and that override gives the
-    task the float ``inf``.
+    Regression: unreleased (856d5c9, #445): ``run(x=multirun([0]),
+    wait=multirun(["INF"]))`` advised ``overrides=["++wait=choice('INF')"]``,
+    and that override gave the task the float ``inf``.
     """
     base = Path(tempfile.mkdtemp(dir=tmp_path))
-    override, _ = _advised_wait_override([value], "mushin", base)
-    assert _waits_given(override, base) == [value]
+    override, _, message = _advised_wait_override([value], "mushin", base)
+    if override is None:
+        assert "cannot be swept to it as written" in message
+        assert f"so {value!r} would reach the task as" in message
+    else:
+        assert _waits_given(override, base) == [value]
