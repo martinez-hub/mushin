@@ -51,6 +51,7 @@ from ._validate import value_check
 # are public, as `mushin.multirun` and `mushin.hydra_list` too.
 from ._zen import (
     ConfigValidationError,
+    Zen,
     as_mushin_marker,
     hydra_list,
     multirun,
@@ -576,6 +577,27 @@ def _required_params(fn) -> set[str]:
         for name, p in params.items()
         if p.kind not in skip and p.default is empty and name != "mushin_resume"
     }
+
+
+def _whole_config_parameter(wrapper, fn, prepare) -> str | None:
+    """The parameter of ``fn`` that ``wrapper`` fills with the whole job
+    config rather than one of its fields: `zen`'s ``zen_cfg``
+    (``Zen.CFG_NAME``), when ``wrapper`` makes a ``Zen`` of ``fn``, mushin's
+    or hydra-zen's. ``fn`` is wrapped as ``run()`` wraps it (``prepare``:
+    `_prepare_task` for the task, `_signed` for pre_task). None for no
+    wrapper, or for any other, which calls ``fn`` as it likes."""
+    if wrapper is None or fn is None:
+        return None
+    prepared = prepare(fn)
+    if isinstance(prepared, tuple):  # `_prepare_task` says whether it wants resume
+        prepared = prepared[0]
+    wrapped = wrapper(prepared)
+    theirs = getattr(sys.modules.get("hydra_zen.wrapper"), "Zen", None)
+    if isinstance(wrapped, Zen) or (
+        isinstance(theirs, type) and isinstance(wrapped, theirs)
+    ):
+        return getattr(wrapped, "CFG_NAME", None)
+    return None
 
 
 def _config_field_names(cfg) -> set[str]:
@@ -4257,8 +4279,6 @@ class BaseWorkflow:
         # per cell. Only the head of a dotted override counts (`model.width`
         # satisfies a `model` parameter). A parameter supplied via override is
         # valid even when the base config is empty (the common decorator case).
-        required = _required_params(getattr(self, "task", None))
-        required |= _required_params(getattr(self, "pre_task", None))
         provided = _config_field_names(self.eval_task_cfg) | {
             k.split(".", 1)[0] for k in workflow_overrides
         }
@@ -4268,7 +4288,20 @@ class BaseWorkflow:
             provided.add(o.split("=", 1)[0].lstrip("+~").split(".", 1)[0])
         if jobdir:
             provided.add(jobdir)
-        missing = sorted(required - provided)
+        unprovided: set[str] = set()
+        for fn, wrapper, prepare in (
+            (getattr(self, "task", None), task_fn_wrapper, _prepare_task),
+            (getattr(self, "pre_task", None), pre_task_fn_wrapper, _signed),
+        ):
+            needed = _required_params(fn) - provided
+            if needed:
+                # zen's `zen_cfg` receives the whole config, not a field of
+                # it. Asked of the wrapper only for a parameter otherwise
+                # unprovided: wrapping is the launch's, and a dry run's
+                # preview does not wrap.
+                needed.discard(_whole_config_parameter(wrapper, fn, prepare))
+            unprovided |= needed
+        missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
             raise ValueError(

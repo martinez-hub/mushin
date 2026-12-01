@@ -301,12 +301,6 @@ def _with_zen_cfg(names: list[str], defaults: list[bool], at: int):
     return type("W", (_Whole,), {"task": staticmethod(task)})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: run() counts zen's `zen_cfg` parameter, which receives "
-    "the whole config, as a required parameter no override provides, and "
-    "refuses the task before launch",
-)
 @_SHARED_TMP
 @given(
     names=st.lists(_NAMES, min_size=1, max_size=3, unique=True),
@@ -332,6 +326,48 @@ def test_a_task_taking_zen_cfg_runs_and_receives_the_config(
         kwargs, keys = pickle.loads((wd / str(job) / "seen.pkl").read_bytes())
         assert kwargs == {swept: value, **{n: 7 for n in fixed}}
         assert keys == sorted(names)
+
+
+def _wrappers():
+    """`run()`'s task wrappers by name: zen's that fill `zen_cfg` with the
+    whole config (mushin's and hydra-zen's, as functions and with options),
+    and two that do not (none, and one of the caller's own)."""
+    from mushin._zen import zen
+
+    hydra_zen = pytest.importorskip("hydra_zen")
+
+    def own(task):
+        return lambda cfg: task(**cfg)
+
+    return {
+        "zen": (zen, True),
+        "zen_options": (zen(resolve_pre_call=False), True),
+        "hydra_zen": (hydra_zen.zen, True),
+        "hydra_zen_options": (hydra_zen.zen(resolve_pre_call=False), True),
+        "none": (None, False),
+        "own": (own, False),
+    }
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["zen", "zen_options", "hydra_zen", "hydra_zen_options", "none", "own"],
+)
+def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
+    """`zen_cfg` is no config field only when the task's wrapper is a `zen`
+    (mushin's or hydra-zen's), which fills it with the whole config: then
+    the task runs; with any other wrapper, or none, run() refuses it before
+    launch as any parameter no override provides."""
+    wrap, fills = _wrappers()[wrapper]
+    W = _with_zen_cfg(["a"], [False], 1)
+    run = lambda: W().run(  # noqa: E731
+        a=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"), task_fn_wrapper=wrap
+    )
+    if fills:
+        run()
+    else:
+        with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
+            run()
 
 
 @_SHARED_TMP
