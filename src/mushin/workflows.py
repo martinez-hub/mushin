@@ -1818,6 +1818,49 @@ def _reads_environment(ret: JobReturn) -> bool:
         return True
 
 
+def _task_rank() -> int:
+    """This process's rank among the tasks of an external multi-rank launch
+    (`_TaskRunner._multi_rank_world`): ``SLURM_PROCID`` (SLURM), submitit's
+    local ``SUBMITIT_LOCAL_GLOBALID``, or torchrun's ``RANK``; 0 when it is
+    not one of several. Raises ValueError for a rank variable of such a
+    launch that is not an integer >= 0, as `seed_everything_per_rank` does:
+    every task would take itself for the first, or none would."""
+    import os
+
+    def count(name: str) -> int:
+        try:
+            return int(os.environ.get(name, ""))
+        except ValueError:
+            return 0
+
+    if count("SLURM_NTASKS") > 1 and "SLURM_PROCID" in os.environ:
+        name = "SLURM_PROCID"
+    elif count("SUBMITIT_LOCAL_NTASKS") > 1 and "SUBMITIT_LOCAL_GLOBALID" in os.environ:
+        name = "SUBMITIT_LOCAL_GLOBALID"
+    elif count("WORLD_SIZE") > 1 and "RANK" in os.environ:
+        name = "RANK"
+    elif count("WORLD_SIZE") > 1 and "SLURM_PROCID" in os.environ:
+        name = "SLURM_PROCID"
+    else:
+        return 0
+    raw = os.environ[name]
+    try:
+        rank = int(raw)
+    except ValueError:
+        rank = -1
+    if rank < 0:
+        raise ValueError(
+            f"{name}={raw!r} is not an integer rank: in a job of several tasks, "
+            "mushin's runner reads it to know which task records the cell"
+        )
+    return rank
+
+
+def _no_record(*args: Any, **kwargs: Any) -> None:
+    """The status writer of a task other than its job's first: in a job of
+    several tasks only the first records the cell (`_TaskRunner.__call__`)."""
+
+
 def _config_hash_in_driver(ret: JobReturn) -> str | None:
     """The fingerprint a job computes for its config, computed in the driver
     from the config mushin's launcher composed for it, under the variables
@@ -2890,7 +2933,7 @@ class _TaskRunner:
             combos.append(combo)
         return combos
 
-    def _status_writer(self, chash, job_num, choices, job_id, submitit=None):
+    def _status_writer(self, chash, job_num, choices, job_id, submitit=None, restart=0):
         """`write_cell_status` with what every record of this cell carries."""
         from ._resume import write_cell_status
 
@@ -2903,6 +2946,7 @@ class _TaskRunner:
             run_id=self.run_id,
             job_id=job_id,
             submitit=submitit,
+            restart=restart,
         )
 
     def settle_in_driver(self, ret: JobReturn) -> tuple[Any, Any, list] | None:
@@ -3006,6 +3050,19 @@ class _TaskRunner:
                 run_id=self.run_id,
                 job_id=job_id,
                 submitit=prior.get("submitit"),
+                # Still this attempt's record: what names the attempt, and
+                # the context its first task decided, stay.
+                restart=attempt_of(prior.get("restart")),
+                is_resume=(
+                    prior["is_resume"]
+                    if isinstance(prior.get("is_resume"), bool)
+                    else None
+                ),
+                last_ckpt=(
+                    prior["last_ckpt"]
+                    if isinstance(prior.get("last_ckpt"), str)
+                    else None
+                ),
             )
             failure, stays = None, []
         except Exception as error:  # noqa: BLE001 - the run fails the cell; warned
@@ -3251,11 +3308,14 @@ class _TaskRunner:
         )
         from ._resume import (
             _CURRENT_RESUME,
+            attempt_identity,
             build_resume_context,
             discover_last_ckpt,
             read_cell_status,
+            recorded_checkpoint,
             resolved_config,
             resolved_config_hash,
+            restart_count,
         )
         from ._sweep_io import (
             METRICS_FILE,
@@ -3275,15 +3335,32 @@ class _TaskRunner:
         # project's file cap it is most of a sidecar's size.
         job_num, choices = _current_job_fields()
         job_id = _current_job_id()
-        write_status = self._status_writer(
-            chash, job_num, choices, job_id, _submitit_job_record(job_id)
+        # In a job of several tasks (a multi-node DDP job, `tasks_per_node >
+        # 1`) every task runs this cell, but only the first (global rank 0)
+        # writes its records, its result and its cache entry: a task that
+        # wrote too could replace the first's 'completed' record with its own
+        # 'running' or 'failed' one, or leave a result beside the first's
+        # 'failed' one, depending on which of them wrote last. The cell's
+        # result is the first task's. The others still write the traceback of
+        # a failure of their own (mushin_error.txt), and the job's verdict
+        # takes every task's end (`record_a_failed_task`).
+        several = self._multi_rank_world()
+        first = not several or _task_rank() == 0
+        restart = restart_count()
+        write_status = (
+            self._status_writer(
+                chash, job_num, choices, job_id, _submitit_job_record(job_id), restart
+            )
+            if first
+            else _no_record
         )
 
         settled, deps, record = self._settle(
             cfg, Path.cwd(), resolved, chash, job_num, write_status
         )
         if settled is not _COMPUTE:
-            record()
+            if first:
+                record()
             return settled
 
         # (1.5) wall-clock budget: once the deadline passes, skip the remaining
@@ -3359,22 +3436,34 @@ class _TaskRunner:
             cwd = Path.cwd()
             combo = self._combo(cfg, self.swept_names)
             # The prior sidecar (attempt, is_resume) is read before the write
-            # below replaces it.
-            rc = build_resume_context(cwd, combo)
+            # below replaces it. In a job of several tasks, the first decides
+            # the attempt's context and records it with 'running'; the others
+            # take it from that record, or compute the same from the prior
+            # one it replaces, when they read first.
+            rc = build_resume_context(
+                cwd,
+                combo,
+                adopt=None
+                if first
+                else attempt_identity(
+                    run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
+                ),
+            )
+            if several:
+                write_status = functools.partial(
+                    write_status,
+                    is_resume=rc.is_resume,
+                    last_ckpt=recorded_checkpoint(cwd, rc.last_ckpt),
+                )
             # A metrics file another run left here (an earlier sweep's cell in a
             # reused dir, #355) is not this cell's result: this attempt writes
-            # its own or none, so a reload must not take that one for it. Only
-            # the first of this run's tasks to start here removes it, before
-            # its 'running' write: in a job of several tasks each runs this
-            # cell, and a task that starts after another finished finds this
-            # run's record and keeps what it wrote. Two tasks that both read
-            # the earlier record remove it before either has run; only a task
-            # stalled between these two statements while another runs the
-            # whole cell could remove a fresh result. A runner pickled before
-            # `run_id` existed (an array queued before an upgrade) has none,
-            # and leaves the file, as before this rule.
+            # its own or none, so a reload must not take that one for it. The
+            # task that records the cell removes it, before its 'running'
+            # write. A runner pickled before `run_id` existed (an array queued
+            # before an upgrade) has none, and leaves the file, as before
+            # this rule.
             earlier = read_cell_status(cwd) or {}
-            if earlier.get("run_id") != self.run_id:
+            if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
@@ -3421,7 +3510,8 @@ class _TaskRunner:
                 # A metrics sidecar left by a prior successful attempt no longer
                 # describes this cell — remove it so offline tools (show/best/
                 # diff/load) cannot present stale metrics as current results.
-                remove_sidecar(cwd / METRICS_FILE)
+                if first:
+                    remove_sidecar(cwd / METRICS_FILE)
                 failed_recorded = True
                 raise
             finally:
@@ -3433,7 +3523,7 @@ class _TaskRunner:
                 # from before the task.
                 record_accelerator(cwd, written)
             written = None
-            if isinstance(result, Mapping):
+            if first and isinstance(result, Mapping):
                 # Any Mapping the run takes as metrics, written as a dict
                 # (#369): a UserDict or DictConfig wrote no file, and a reload
                 # raised for it.
@@ -3488,7 +3578,8 @@ class _TaskRunner:
                     pass
                 # Apart from the status write: a metrics file that cannot be
                 # removed must not keep the failure from being recorded.
-                remove_sidecar(cwd / METRICS_FILE)
+                if first:
+                    remove_sidecar(cwd / METRICS_FILE)
             if self.on_error == "nan":
                 # The sentinel keeps only repr(exc); persist the full stack in
                 # the cell dir so a fail-soft sweep stays debuggable. (Hydra's

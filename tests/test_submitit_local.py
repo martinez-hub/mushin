@@ -1916,7 +1916,7 @@ def test_a_jobs_id_is_masked_whatever_its_length(tmp_path, job_id):
     )
 
 
-def _comparable(wd: Path, wf, ds, case: str) -> dict:
+def _comparable(wd: Path, wf, ds) -> dict:
     """What a run leaves on disk and reports, without what differs between
     two runs of one sweep: run and job ids, paths, times (the provenance
     attr is each run's own), and a dead local job's state, which is
@@ -1933,11 +1933,6 @@ def _comparable(wd: Path, wf, ds, case: str) -> dict:
             record = json.loads(status.read_text())
             for key in ("run_id", "job_id", "submitit", "budget_id"):
                 record.pop(key, None)
-            if case == "several-tasks":
-                # Each task of the job counts an attempt over the record the
-                # other may have written first: a race in the job, whose
-                # count a dead cell's record keeps, waited or collected.
-                record.pop("attempt", None)
             records[cell.name] = record
         if (cell / "mushin_error.txt").is_file():
             errors.append(cell.name)
@@ -2101,7 +2096,7 @@ def test_wait_false_then_collect_matches_a_waited_run(
                     sweep.run(working_dir=str(wd), **run)
                     wf = sweep.workflow
                 ds = wf.to_xarray()
-        seen[name] = _comparable(wd, wf, ds, case)
+        seen[name] = _comparable(wd, wf, ds)
     for key, waited in seen["waited"].items():
         assert seen["detached"][key] == waited, key
     assert _launches(tmp_path / "detached") == []
@@ -2414,10 +2409,10 @@ def test_a_result_collect_could_not_load_is_collected_where_it_loads(
     first = _attempt(lambda: mushin.collect(wd))
     monkeypatch.syspath_prepend(str(jobs_only))
     wf = MultiRunMetricsWorkflow().collect(wd)
-    collected = _comparable(wd, wf, wf.to_xarray(), "several-tasks")
+    collected = _comparable(wd, wf, wf.to_xarray())
     ds = tasks.returns_a_jobs_only_type.run(working_dir=str(waited), **sweep)
     wf = tasks.returns_a_jobs_only_type.workflow
-    assert collected == _comparable(waited, wf, ds, "several-tasks")
+    assert collected == _comparable(waited, wf, ds)
     assert ds["v"].values.tolist() == [0.0, 1.0]
     assert isinstance(first, RuntimeError), first
 
@@ -2597,7 +2592,7 @@ def test_a_sweep_dir_that_resolves_elsewhere_is_collected_where_it_ran(
     waited, wd = a / "waited", a / "s"
     with pytest.warns(UserWarning, match=r"failed: \['seed=2'\]"):
         ds = run(waited)
-    expected = _comparable(waited, tasks.die_on_two.workflow, ds, where)
+    expected = _comparable(waited, tasks.die_on_two.workflow, ds)
     summary = run(wd, wait=False)
     left.extend((wd, job_id) for job_id in summary["job_ids"])
     assert summary["working_dir"] == str(wd.resolve())
@@ -2610,7 +2605,7 @@ def test_a_sweep_dir_that_resolves_elsewhere_is_collected_where_it_ran(
         monkeypatch.setenv("MUSHIN_TEST_SWEEP", str(other))
     with pytest.warns(UserWarning, match=r"failed: \['seed=2'\]"):
         wf = MultiRunMetricsWorkflow().collect(wd)
-    assert _comparable(wd, wf, wf.to_xarray(), where) == expected
+    assert _comparable(wd, wf, wf.to_xarray()) == expected
     assert _status(wd / "2") == "failed" and _launches(wd) == []
     assert list(other.iterdir()) == []
 

@@ -137,11 +137,18 @@ Two multi-rank cautions:
   instead. Single-rank jobs, one per cell, share the sweep's deadline; one
   that SLURM preempts and requeues after the deadline still runs, since it
   started before it.
-- Every rank of a cell runs the task function, so per-cell files
-  (status/metrics/provenance sidecars) are written once per rank; the writes
-  are atomic; `MetricsCallback`'s `.pt` files are rank-0-only by design. The
-  cell's result is rank 0's, but the cell fails when the task raises on any
-  rank, or a rank dies, under either `on_error`.
+- Every rank of a cell runs the task function, but only global rank 0
+  writes the cell's status record, its metrics file and its `cache_dir`
+  entry: the cell's result is rank 0's, and what is on disk does not depend
+  on which rank finished last. Each rank still writes its own provenance
+  record and, under `on_error="nan"`, the traceback of a failure of its own;
+  `MetricsCallback`'s `.pt` files are rank-0-only by design. The cell fails
+  when the task raises on any rank, or a rank dies, under either `on_error`.
+- Every rank's `mushin_resume` holds the same `attempt`, `is_resume` and
+  `last_ckpt`: the ones rank 0 decided and recorded in the cell's 'running'
+  record, which the other ranks take. A rank that cannot find the checkpoint
+  rank 0 resumes from raises rather than start from another point. A SLURM
+  requeue, which keeps the job's id, is a new attempt (`SLURM_RESTART_COUNT`).
 
 ## Runbook (manual check)
 
