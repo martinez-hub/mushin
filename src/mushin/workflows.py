@@ -734,14 +734,23 @@ def _plain_value(item: Any) -> Any:
     return item
 
 
-def _is_count(value: Any, *, positive: bool) -> bool:
-    """Whether ``value`` is a number of cells or seconds as run() takes one:
-    above 0 with ``positive``, else at least 0. False for one that is not,
-    or that does not compare with a number (a string, a sweep)."""
+def _check_count(name: str, value: Any, unit: str, *, positive: bool) -> None:
+    """Refuse ``value`` for run()'s keyword ``name`` unless it is None or a
+    number of ``unit`` as run() takes one: above 0 with ``positive``, else 0
+    or more. A value that is no number (it does not compare with one: a
+    string, a sweep) raises a TypeError naming the keyword, in place of the
+    comparison's own; one out of range, a ValueError."""
+    if value is None:
+        return
     try:
-        return bool(value > 0 if positive else value >= 0)
-    except (TypeError, ValueError):
-        return False
+        in_range = bool(value > 0 if positive else value >= 0)
+    except (TypeError, ValueError) as error:  # an array's truth is ambiguous
+        raise TypeError(
+            f"`{name}` must be a number of {unit}, got {value!r}."
+        ) from error
+    if not in_range:
+        kind = "a positive number" if positive else "a number (0 or more)"
+        raise ValueError(f"`{name}` must be {kind} of {unit}, got {value!r}.")
 
 
 def _with_advice(error: Exception, advice: list[str]) -> Exception:
@@ -4307,28 +4316,13 @@ class BaseWorkflow:
             )
 
         with self._checking_own(max_total_seconds=max_total_seconds):
-            if max_total_seconds is not None and not _is_count(
-                max_total_seconds, positive=True
-            ):
-                raise ValueError(
-                    f"`max_total_seconds` must be a positive number of seconds, "
-                    f"got {max_total_seconds!r}."
-                )
-
+            _check_count(
+                "max_total_seconds", max_total_seconds, "seconds", positive=True
+            )
         with self._checking_own(sample=sample):
-            if sample is not None and not _is_count(sample, positive=True):
-                raise ValueError(
-                    f"`sample` must be a positive number of cells, got {sample!r}."
-                )
-
+            _check_count("sample", sample, "cells", positive=True)
         with self._checking_own(confirm_above=confirm_above):
-            if confirm_above is not None and not _is_count(
-                confirm_above, positive=False
-            ):
-                raise ValueError(
-                    "`confirm_above` must be a number of cells (0 or more), got "
-                    f"{confirm_above!r}."
-                )
+            _check_count("confirm_above", confirm_above, "cells", positive=False)
 
         with self._checking_own(resume=resume, sample=sample):
             if resume and sample is not None:

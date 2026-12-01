@@ -416,6 +416,38 @@ def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
             run()
 
 
+@pytest.mark.parametrize(
+    ("given", "error", "says"),
+    [
+        ({"sample": "3"}, TypeError, "`sample` must be a number of cells"),
+        ({"sample": multirun([1, 2])}, TypeError, "`sample` must be a number"),
+        ({"sample": 0}, ValueError, "`sample` must be a positive number"),
+        ({"max_total_seconds": "1h"}, TypeError, "must be a number of seconds"),
+        ({"max_total_seconds": -1}, ValueError, "must be a positive number"),
+        ({"confirm_above": "5"}, TypeError, "`confirm_above` must be a number"),
+        ({"confirm_above": -1}, ValueError, r"must be a number \(0 or more\)"),
+        ({"working_dir": 3}, TypeError, "`working_dir` must be a path"),
+        (
+            {"launcher": "joblib", "launcher_config": [1]},
+            TypeError,
+            "`launcher_config` must be a mapping",
+        ),
+    ],
+)
+def test_a_run_keyword_of_the_wrong_type_or_out_of_range_is_named(
+    tmp_path, given, error, says
+):
+    """run() refuses a keyword value of the wrong type with a TypeError, and
+    one out of range with a ValueError, each naming the keyword, before
+    anything is written, so before launch (a value that does not compare
+    with a number raised the comparison's own TypeError, which named
+    nothing)."""
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(error, match=says):
+        _Echo().run(**{"x": multirun([0]), "working_dir": str(wd), **given})
+    assert not wd.exists()
+
+
 # --- a task parameter named like one of Hydra's own nodes ---------------------------
 
 
