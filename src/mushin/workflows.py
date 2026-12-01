@@ -5106,6 +5106,60 @@ def _coerce_list_of_arraylikes(v: list[Any]):
     return v
 
 
+def _metric_coordinate(name: str, cells: list[tuple[dict, Any]]) -> Any:
+    """The coordinate ``to_xarray(coord_from_metrics=name)`` labels a
+    metric's leading dimension with: the ``name`` metric of the first cell,
+    in grid order, that completed and logged it (``cells`` holds each grid
+    cell's combo and metrics, None for one with no result). Every other such
+    cell must log the same values (NaN equal to NaN), or no single
+    coordinate labels them all: a sweep whose cells log different values of
+    equal length (``eval_every`` swept with a fixed number of evaluations)
+    would otherwise label every cell's data with the first's, and nothing
+    would say so. A cell without a result (failed, skipped) has nothing to
+    compare and is passed over."""
+    logged = [
+        (combo, _as_coordinate(metrics[name]))
+        for combo, metrics in cells
+        if isinstance(metrics, Mapping) and name in metrics
+    ]
+    if not logged:
+        raise ValueError(
+            f"`coord_from_metrics={name!r}`: no completed cell logged it, so "
+            "there is no coordinate to read."
+        )
+    (first_combo, first), *rest = logged
+    for combo, values in rest:
+        if not _same_values(first, values):
+            shown = functools.partial(np.array2string, threshold=8)
+            raise ValueError(
+                f"`coord_from_metrics={name!r}`: the cells log different values "
+                f"of it, so no one coordinate labels them all. Cell {combo} "
+                f"logged {shown(values)}, and cell {first_combo}, the first, "
+                f"{shown(first)}. Log the same values in every cell, or leave "
+                "`coord_from_metrics` unset (the dimension is then numbered)."
+            )
+    return first
+
+
+def _as_coordinate(value: Any) -> Any:
+    """One cell's logged coordinate as an array (a tensor's values, a
+    length-1 list's element as `to_xarray` unwraps it), at least 1-d."""
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    return np.atleast_1d(np.asarray(_coerce_list_of_arraylikes([value])[0]))
+
+
+def _same_values(a: Any, b: Any) -> bool:
+    """Whether two cells' coordinate arrays are the same: one shape, equal
+    values, a NaN equal to a NaN (where the values are numbers)."""
+    if a.shape != b.shape:
+        return False
+    try:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    except TypeError:  # values that are not numbers: no NaN to equate
+        return bool(np.array_equal(a, b))
+
+
 def _unwrap_scalar(item: Any) -> Any:
     """Unwrap a NumPy/torch 0-d scalar (e.g. from ``np.arange``) to its Python
     scalar. Mirrors the unwrapping in ``_to_override_element`` so that a swept
@@ -6557,7 +6611,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         coord_from_metrics : str | None (default: None)
             If not `None` defines the metric key to use as a coordinate
             in the `Dataset`.  This function assumes that this coordinate
-            represents the leading dimension for all data-variables.
+            represents the leading dimension for all data-variables. Its
+            values are those the first completed cell logged; every other
+            completed cell must log the same (a ``ValueError`` names the
+            first that does not), and a failed or skipped cell plays no part.
 
         non_multirun_params_as_singleton_dims : bool, optional (default=False)
             If `True` then non-multirun entries from `workflow_overrides` will be
@@ -6605,21 +6662,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if non_multirun_params_as_singleton_dims or _non_str_sequence(v)
         }
 
-        metric_coords = {}
-        if coord_from_metrics:
-            if coord_from_metrics not in self.metrics:
-                raise ValueError(
-                    f"key `{coord_from_metrics}` not in metrics (available: "
-                    f"{list(self.metrics.keys())})"
-                )
-
-            v = _coerce_list_of_arraylikes(self.metrics[coord_from_metrics])
-            v = np.asarray(v)
-
-            if v.ndim > 1:
-                # assume this coord was repeated across experiments, e.g., "epochs"
-                v = v[0]
-            metric_coords[coord_from_metrics] = v
+        if coord_from_metrics and coord_from_metrics not in self.metrics:
+            raise ValueError(
+                f"key `{coord_from_metrics}` not in metrics (available: "
+                f"{list(self.metrics.keys())})"
+            )
 
         attrs = {k: v for k, v in cast_overrides.items() if not _non_str_sequence(v)}
 
@@ -6677,6 +6724,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             dict(zip(grid_names, vals, strict=True))
             for vals in itertools.product(*[orig_coords[n] for n in grid_names])
         ]
+
+        metric_coords = {}
+        if coord_from_metrics:
+            metric_coords[coord_from_metrics] = _metric_coordinate(
+                coord_from_metrics,
+                [
+                    (combo, self._metrics_by_combo.get(_lookup_key(combo)))
+                    for combo in grid_combos
+                ],
+            )
 
         # Union of metric keys across all present cells, preserving first-seen order.
         metric_keys: list[str] = []
@@ -6961,7 +7018,10 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
         coord_from_metrics : str | None (default: None)
             If not `None` defines the metric key to use as a coordinate
             in the `Dataset`.  This function assumes that this coordinate
-            represents the leading dimension for all data-variables.
+            represents the leading dimension for all data-variables. Its
+            values are those the first completed cell logged; every other
+            completed cell must log the same (a ``ValueError`` names the
+            first that does not), and a failed or skipped cell plays no part.
 
         non_multirun_params_as_singleton_dims : bool, optional (default=False)
             If `True` then non-multirun entries from `workflow_overrides` will be
