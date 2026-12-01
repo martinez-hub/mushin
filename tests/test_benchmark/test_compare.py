@@ -398,3 +398,33 @@ def test_a_dict_metric_key_reading_as_another_metric_name_collides():
         accumulate_metric(out, "per_class", {1: torch.tensor(0.25)})
     with pytest.raises(ValueError, match="1 and '1' read '1'"):
         accumulate_metric({}, "per_class", {1: 0.25, "1": 0.75})
+
+
+@pytest.mark.parametrize(
+    ("counts", "message"),
+    [
+        ((2, 1), "ragged `methods`: method 'b' has 1 model"),
+        ((2, 0), "'b' has no models"),
+    ],
+)
+def test_a_ragged_or_empty_set_of_models_is_refused_before_any_model_runs(
+    counts, message
+):
+    _Spy.calls = 0
+    methods = {name: [_Spy() for _ in range(k)] for name, k in zip("ab", counts)}
+    with pytest.raises(ValueError, match=message):
+        compare(methods, _loader(0), num_classes=3)
+    assert _Spy.calls == 0
+
+
+def test_a_method_given_as_a_one_shot_iterable_is_still_evaluated():
+    """No len() to check up front: it is counted as it is evaluated."""
+    import warnings
+
+    loader = _loader(0)
+    models = {"a": [_Perfect(loader), _Perfect(loader)]}
+    models["b"] = (m for m in [_Perfect(loader), _Perfect(loader)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # both methods are constant across seeds
+        result = compare(models, loader, num_classes=3, test="welch")
+    assert result.data.sizes == {"method": 2, "seed": 2}

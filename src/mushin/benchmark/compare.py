@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence, Sized
 
 import torch
 
@@ -36,7 +36,9 @@ def compare(
     ----------
     methods : dict[str, Sequence[torch.nn.Module]]
         ``{method_name: [model_per_seed, ...]}``; every model is evaluated on
-        ``data``, giving one score per (method, seed). The names must stay
+        ``data``, giving one score per (method, seed), so every method needs
+        the same number of models (checked before any model is evaluated).
+        The names must stay
         distinct as the dataset's ``method`` labels: numpy drops a trailing NUL
         character and turns names of mixed types into strings, so ``"a"`` and
         ``"a\\x00"``, or ``1`` and ``"1"``, raise ``ValueError`` before any
@@ -118,6 +120,22 @@ def compare(
             f"{sorted(battery)}; prob_metrics must name entries of the battery "
             "being used."
         )
+
+    # to_dataset refuses an empty or ragged set of models too, but only after
+    # every model has been evaluated. A method given as a one-shot iterable
+    # (no len()) is counted as it is evaluated, so it is checked there.
+    sizes = {n: len(m) for n, m in methods.items() if isinstance(m, Sized)}
+    if sizes:
+        first, n_first = next(iter(sizes.items()))
+        for name, n_models in sizes.items():
+            if n_models == 0:
+                raise ValueError(f"method {name!r} has no models (empty sequence)")
+            if n_models != n_first:
+                raise ValueError(
+                    f"ragged `methods`: method {name!r} has {n_models} model(s), "
+                    f"but method {first!r} has {n_first}; give every method one "
+                    "model per seed"
+                )
 
     results: dict[str, list[dict[str, float]]] = {}
     for name, models in methods.items():
