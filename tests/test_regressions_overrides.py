@@ -1,0 +1,773 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for the fixed bugs in how ``run()``'s arguments become
+Hydra overrides: which arguments are refused before launch, and what a
+value is written as, so what reaches the task.
+
+Each test quantifies over the inputs its bug lived in and pins the reported
+input with ``@example``. Most read the sweep at the cheapest faithful seam,
+the ``dry_run=True`` summary: its axes and fixed values are Hydra's own
+parse of the overrides mushin writes, the same text each job parses. A test
+launches a sweep only where the bug lived in the jobs (what a task
+receives), always under a fresh ``tempfile.mkdtemp`` below ``tmp_path``.
+The companion files hold the properties of the grid
+(`test_regressions_overrides_grid.py`) and of interpolated and non-finite
+values (`test_regressions_overrides_interpolation.py`).
+"""
+
+from __future__ import annotations
+
+import ast
+import difflib
+import inspect
+import keyword
+import math
+import pickle
+import re
+import string
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import hypothesis.strategies as st
+import numpy as np
+import pytest
+from hypothesis import HealthCheck, assume, example, given, settings
+
+from mushin import hydra_list, multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+# `tmp_path` is shared by every example of a test, so each example makes its
+# own directory under it (`_fresh`): function-scoped, hence the suppression.
+_TMP = dict(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+_SHARED_TMP = settings(**_TMP)
+
+
+def _fresh(tmp_path) -> Path:
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+class _Echo(MultiRunMetricsWorkflow):
+    """Keeps the config its task was called with, resolved as the task sees
+    it, in its cell's dir (Hydra chdirs each job there). ``**_`` accepts any
+    override name (no typo check); ``zen_cfg`` is the whole config. Pickled,
+    not JSON: JSON would turn an int dict key or a tuple into something else
+    and hide exactly the changes these tests look for."""
+
+    @staticmethod
+    def task(zen_cfg=None, **_):
+        from omegaconf import OmegaConf
+
+        seen = OmegaConf.to_container(zen_cfg, resolve=True)
+        Path("seen.pkl").write_bytes(pickle.dumps(seen))
+        return dict(v=0.0)
+
+
+def _seen(working_dir: Path, job: int = 0) -> dict:
+    return pickle.loads((working_dir / str(job) / "seen.pkl").read_bytes())
+
+
+# Strings Hydra's grammar can hold in a quoted value, `$` aside: a string
+# holding `${` is an interpolation, read by OmegaConf with escapes of its own
+# (`_quoted`), and has properties of its own below.
+_TEXT = st.text(
+    st.sampled_from(string.ascii_letters + string.digits + " ,=:'\"\\#~()[]{}*?!.-_/"),
+    max_size=8,
+)
+# Strings a swept or fixed value is likely to collide with: Hydra's tokens
+# and the delimiters of its grammar.
+_TOKENS = st.sampled_from(
+    ["true", "false", "null", "None", "1", "1.5", "1e3", "nan", "inf", "a,b", "a=b", ""]
+)
+_STRINGS = _TOKENS | _TEXT
+# Distinct by text: values of one text key one cell (`combo_key`), and run()
+# refuses them as duplicates, which is its own property below.
+_SCALARS = st.one_of(st.integers(-5, 5), _STRINGS)
+
+
+def _axis(values, min_size=1, max_size=3):
+    return st.lists(values, min_size=min_size, max_size=max_size, unique_by=str)
+
+
+# --------------------------------------------------------------------------
+# Refused before launch, a dry run included
+# --------------------------------------------------------------------------
+
+
+@_SHARED_TMP
+@given(
+    others=_axis(_SCALARS.filter(lambda v: v != "???"), min_size=0),
+    at=st.integers(0, 3),
+    dry_run=st.booleans(),
+)
+@example(others=["x"], at=1, dry_run=True)
+@example(others=[], at=0, dry_run=False)
+def test_a_swept_missing_marker_is_refused_before_anything_is_written(
+    tmp_path, others, at, dry_run
+):
+    """Wherever '???' stands in an axis, beside any other values, run() and
+    its dry run refuse it with a ValueError naming the key, and write nothing.
+    Regression: 0.21.0 (f9da33e, #435): OmegaConf read a swept '???' as a
+    missing value, so its cell ran with the key unset and the run raised a
+    KeyError after launching; a dry run previewed it as if it would run."""
+    axis = [*others]
+    axis.insert(min(at, len(axis)), "???")
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"`a` sweeps the string '\?\?\?'"):
+        _Echo().run(a=multirun(axis), working_dir=str(wd), dry_run=dry_run)
+    assert not wd.exists()
+
+
+def _advised_overrides(message: str) -> list[str]:
+    """The ``overrides=[...]`` list a refusal advises, as Python reads it."""
+    found = re.search(r"`overrides=(\[.*\])`", message)
+    assert found, message
+    return ast.literal_eval(found.group(1))
+
+
+@_SHARED_TMP
+@given(
+    # A string reading as None's text would key None's cell: not this bug.
+    others=_axis(_SCALARS.filter(lambda v: str(v) != "None"), min_size=0),
+    at=st.integers(0, 3),
+    dry_run=st.booleans(),
+)
+@example(others=[1, "x"], at=0, dry_run=True)
+@example(others=[], at=0, dry_run=False)
+def test_a_swept_none_is_refused_naming_a_sweep_that_runs(
+    tmp_path, others, at, dry_run
+):
+    """An axis holding None, anywhere and beside any values, is refused
+    before anything is written, a dry run included, and the raw override the
+    error names previews the same axis (or, for None alone, fixes it).
+    Regression: unreleased (39ebbe3, #438): Hydra's choice() takes no null,
+    so the sweep failed with Hydra's parse error, in a dry run too."""
+    axis = [*others]
+    axis.insert(min(at, len(axis)), None)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"`a` sweeps None") as refused:
+        _Echo().run(a=multirun(axis), working_dir=str(wd), dry_run=dry_run)
+    assert not wd.exists()
+    advice = _advised_overrides(str(refused.value))
+    preview = _Echo().run(overrides=advice, dry_run=True)
+    if len(axis) > 1:
+        assert preview["axes"] == {"a": axis}
+    else:
+        assert preview["fixed"] == {"a": None} and preview["axes"] == {}
+
+
+@_SHARED_TMP
+@given(
+    values=st.lists(st.integers(-9, 9), min_size=1, max_size=4, unique=True),
+    as_tuple=st.booleans(),
+)
+@example(values=[0.1, 0.2], as_tuple=False)
+def test_a_bare_list_is_refused_with_advice_that_runs(tmp_path, values, as_tuple):
+    """A bare list or tuple passed as a value is refused with a TypeError
+    that spells out both fixes, and the `multirun(...)` it spells out previews
+    an axis of exactly those values. Regression: 0.7.0 (f694f4b, #93): the
+    common slip of forgetting `multirun` got only the generic type-list
+    error, naming neither."""
+    bare = tuple(values) if as_tuple else list(values)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(TypeError) as refused:
+        _Echo().run(lr=bare, working_dir=str(wd))
+    assert not wd.exists()
+    message = str(refused.value)
+    assert f"`lr=mushin.multirun({list(values)!r})`" in message
+    assert f"`mushin.hydra_list({list(values)!r})`" in message
+    advised = re.search(r"`lr=mushin\.multirun\((\[.*?\])\)`", message).group(1)
+    preview = _Echo().run(lr=multirun(ast.literal_eval(advised)), dry_run=True)
+    assert preview["axes"] == {"lr": list(values)}
+
+
+@_SHARED_TMP
+@given(
+    value=st.one_of(
+        st.dictionaries(st.sampled_from("abc"), st.integers(), max_size=2),
+        st.sets(st.integers(), max_size=2),
+        st.binary(max_size=2),
+        st.just(None),
+    )
+)
+@example(value={"a": 1})
+def test_a_value_of_another_type_is_refused_before_launch(tmp_path, value):
+    """A value run() does not take (a dict, a set, bytes, None) is refused
+    with a TypeError naming the key, before anything is written.
+    Regression: 0.4.0 (cf10162, #49): a dict was advertised and accepted,
+    then written as its Python repr, which Hydra cannot parse."""
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(TypeError, match=r"^`x` must be of type"):
+        _Echo().run(x=value, working_dir=str(wd))
+    assert not wd.exists()
+
+
+# run()'s own keywords (`sample`, `resume`, `tags`...) are run()'s, not the
+# task's: a task parameter so named is passed through `overrides=` (#345).
+_RUN_KEYWORDS = set(inspect.signature(MultiRunMetricsWorkflow.run).parameters)
+_NAMES = st.text(string.ascii_lowercase, min_size=3, max_size=8).filter(
+    lambda s: s not in _RUN_KEYWORDS and not keyword.iskeyword(s)
+)
+
+
+def _one_edit(name: str, data) -> str:
+    """``name`` with one character inserted, deleted, replaced, or two
+    swapped: the shape of a typo."""
+    i = data.draw(st.integers(0, len(name) - 1))
+    c = data.draw(st.sampled_from(string.ascii_lowercase))
+    kind = data.draw(st.sampled_from(["insert", "delete", "replace", "swap"]))
+    if kind == "insert":
+        return name[:i] + c + name[i:]
+    if kind == "delete":
+        return name[:i] + name[i + 1 :]
+    if kind == "replace":
+        return name[:i] + c + name[i + 1 :]
+    j = min(i + 1, len(name) - 1)
+    return name[:i] + name[j] + name[i + 1 : j] + name[i] + name[j + 1 :]
+
+
+def _workflow_of(names: list[str], var_keyword: bool = False):
+    """A workflow whose task takes exactly ``names`` (each with a default,
+    so no parameter is required), or ``**kwargs`` too."""
+
+    def task(**kwargs):
+        return dict(v=0.0)
+
+    params = [
+        inspect.Parameter(n, inspect.Parameter.KEYWORD_ONLY, default=0) for n in names
+    ]
+    if var_keyword:
+        params.append(inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD))
+    task.__signature__ = inspect.Signature(params)
+    return type("W", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+
+
+@_SHARED_TMP
+@given(names=st.lists(_NAMES, min_size=1, max_size=3, unique=True), data=st.data())
+@example(names=["lr"], data=None)  # the reported `lrate` for `lr`, below
+def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names, data):
+    """An override name one typo away from a task parameter is refused
+    before launch, naming a parameter; every real parameter name, and any
+    name at all for a task taking **kwargs, previews as an axis. Regression:
+    0.10.0 (d8fbe17, #126): `run(lrate=multirun(...))` for a parameter `lr`
+    ran to completion with a phantom constant `lrate` dimension."""
+    if data is None:
+        typo = "lrate"
+    else:
+        typo = _one_edit(data.draw(st.sampled_from(names)), data)
+    # `job_dir` is a real target of every MultiRunMetricsWorkflow too.
+    assume(typo not in names and typo != "job_dir" and typo not in _RUN_KEYWORDS)
+    W = _workflow_of(names)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=rf"override `{typo}` .*did you mean"):
+        W().run(**{typo: multirun([1, 2])}, working_dir=str(wd))
+    assert not wd.exists()
+    real = W().run(**{n: multirun([1, 2]) for n in names}, dry_run=True)
+    assert set(real["axes"]) == set(names)
+    loose = _workflow_of(names, var_keyword=True)().run(
+        **{typo: multirun([1, 2])}, dry_run=True
+    )
+    assert set(loose["axes"]) == {typo}
+    # The refusal is a near-miss of some target, by the rule it names.
+    near = difflib.get_close_matches(typo, [*names, "job_dir"], n=1, cutoff=0.5)
+    assert near
+
+
+class _Whole(MultiRunMetricsWorkflow):
+    """Its task is set per example (`_with_zen_cfg`)."""
+
+
+def _with_zen_cfg(names: list[str], defaults: list[bool], at: int):
+    """A task taking ``names`` (each with a default or not) and, at position
+    ``at``, `zen`'s ``zen_cfg`` with no default, which keeps the keyword
+    arguments it got and the config's keys in its cell's dir."""
+
+    def task(**kwargs):
+        cfg = kwargs.pop("zen_cfg")
+        Path("seen.pkl").write_bytes(pickle.dumps((kwargs, sorted(cfg))))
+        return dict(v=0.0)
+
+    params = [
+        inspect.Parameter(
+            n,
+            inspect.Parameter.KEYWORD_ONLY,
+            default=0 if has_default else inspect.Parameter.empty,
+        )
+        for n, has_default in zip(names, defaults, strict=False)
+    ]
+    params.insert(at, inspect.Parameter("zen_cfg", inspect.Parameter.KEYWORD_ONLY))
+    task.__signature__ = inspect.Signature(params)
+    return type("W", (_Whole,), {"task": staticmethod(task)})
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="new bug: run() counts zen's `zen_cfg` parameter, which receives "
+    "the whole config, as a required parameter no override provides, and "
+    "refuses the task before launch",
+)
+@_SHARED_TMP
+@given(
+    names=st.lists(_NAMES, min_size=1, max_size=3, unique=True),
+    defaults=st.lists(st.booleans(), min_size=3, max_size=3),
+    at=st.integers(0, 3),
+)
+@example(names=["xyz"], defaults=[False, False, False], at=1)
+def test_a_task_taking_zen_cfg_runs_and_receives_the_config(
+    tmp_path, names, defaults, at
+):
+    """A task whose signature mixes ordinary parameters (with defaults or
+    without) with `zen_cfg`, which mushin's `zen` documents as receiving the
+    whole config, runs: each cell's task gets every parameter's value, and
+    a config holding every override. Regression: none, a new bug (found by
+    the coordinator, unreleased): `_required_params` takes `zen_cfg` for a
+    parameter the config must provide, so run() refuses such a task before
+    launch, naming 'zen_cfg'."""
+    W = _with_zen_cfg(names, defaults, min(at, len(names)))
+    wd = _fresh(tmp_path) / "s"
+    swept, *fixed = names
+    W().run(**{swept: multirun([1, 2])}, **{n: 7 for n in fixed}, working_dir=str(wd))
+    for job, value in enumerate([1, 2]):
+        kwargs, keys = pickle.loads((wd / str(job) / "seen.pkl").read_bytes())
+        assert kwargs == {swept: value, **{n: 7 for n in fixed}}
+        assert keys == sorted(names)
+
+
+@_SHARED_TMP
+@given(axis=_axis(_SCALARS, min_size=1, max_size=3), data=st.data())
+@example(axis=[0.0], data=None)
+@example(axis=["1"], data=None)
+def test_values_that_would_share_a_cell_are_refused_however_they_are_passed(
+    tmp_path, axis, data
+):
+    """An axis holding two values of one text (one cell's key) is refused
+    before launch, a dry run included, whether passed as `multirun(...)` or
+    as a raw comma sweep in `overrides=`, and whichever spelling repeats it
+    (the value again, its text, the other quote). Regression: 0.10.0
+    (548fcc7, #114) for `multirun([0.0, 0.0])`, 0.10.1 (2aa2ff1, #147) for
+    `overrides=["+a=1,1"]`, and 0.18.1 (ec5014e, #318) for `'x',"x"` and
+    `multirun(["1", 1])`: each collapsed two cells into one, the last
+    result overwriting the first."""
+    from mushin.workflows import _to_override_element
+
+    pick = 0 if data is None else data.draw(st.integers(0, len(axis) - 1))
+    twin = axis[pick]
+    if isinstance(twin, int) and (data is None or data.draw(st.booleans())):
+        twin = str(twin)  # a string of the number's text
+    repeated = [*axis, twin]
+    written = [_to_override_element(v) for v in repeated]
+    if isinstance(twin, str) and data is not None and data.draw(st.booleans()):
+        # The same string in double quotes, as Hydra's writer quotes it.
+        from hydra.core.override_parser.types import Quote, QuotedString
+
+        written[-1] = QuotedString(text=twin, quote=Quote.double).with_quotes()
+    for dry_run in (True, False):
+        wd = _fresh(tmp_path) / "s"
+        with pytest.raises(ValueError, match=r"`a` has duplicate sweep values"):
+            _Echo().run(a=multirun(repeated), working_dir=str(wd), dry_run=dry_run)
+        with pytest.raises(ValueError, match=r"`a` has duplicate sweep values"):
+            _Echo().run(
+                overrides=["+a=" + ",".join(written)],
+                working_dir=str(wd),
+                dry_run=dry_run,
+            )
+        assert not wd.exists()
+
+
+@_SHARED_TMP
+@given(
+    sample=st.integers(1, 8),
+    sizes=st.lists(st.integers(1, 3), min_size=1, max_size=3),
+    dry_run=st.booleans(),
+)
+def test_resume_and_sample_together_are_refused_before_anything_is_written(
+    tmp_path, sample, sizes, dry_run
+):
+    """`resume=True` with any `sample=` is refused, whatever the grid,
+    before anything is written. Regression: 0.10.0 (39bfef2, #140): sampling
+    skips cells by job index, so a sampled resume overwrote completed cells
+    as skipped, losing their results."""
+    axes = {f"p{i}": multirun(list(range(n))) for i, n in enumerate(sizes)}
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"`resume` and `sample` cannot be combined"):
+        _Echo().run(
+            resume=True, sample=sample, working_dir=str(wd), dry_run=dry_run, **axes
+        )
+    assert not wd.exists()
+
+
+@given(
+    name=st.text(string.ascii_letters + "_", min_size=1, max_size=6),
+    optional=st.booleans(),
+    value=st.one_of(st.integers(), st.text(max_size=3), st.floats(allow_nan=False)),
+    types=st.lists(st.sampled_from([list, dict, set, bytes]), min_size=1, max_size=3),
+)
+def test_a_type_refusal_reads_as_a_sentence(name, optional, value, types):
+    """A value of none of the types is refused with a message that reads
+    "must be [None or ]of type(s)", and a value of one of them (or None, when
+    optional) passes. Regression: 0.10.0 (313bed0, #118): the optional form
+    ran two words together, "must be None orof type(s)"."""
+    from mushin._validate import value_check
+
+    type_ = tuple(types)
+    with pytest.raises(TypeError) as refused:
+        value_check(name, value, type_=type_, optional=optional)
+    lead = f"`{name}` must be {'None or ' if optional else ''}of type(s) `"
+    assert str(refused.value).startswith(lead)
+    assert "orof" not in str(refused.value)
+    assert value_check(name, type_[0](), type_=type_, optional=optional) == type_[0]()
+    if optional:
+        assert value_check(name, None, type_=type_, optional=True) is None
+
+
+# --------------------------------------------------------------------------
+# What a value is written as, and what reaches the task
+# --------------------------------------------------------------------------
+
+
+@given(value=_STRINGS)
+@example(value="a,b")
+@example(value="a=b")
+@example(value="true")
+@example(value="1")
+@example(value="null")
+@example(value="")
+def test_a_fixed_string_previews_as_one_string(value):
+    """Any string passed fixed previews as that one string: no axis, no
+    other type. Regression: 0.10.0 (548fcc7, #114): a fixed value was
+    written unquoted, so 'a,b' became a two-cell sweep and 'true' or '1'
+    reached the task as a bool or an int."""
+    summary = _Echo().run(b=value, dry_run=True)
+    assert summary["axes"] == {} and summary["num_cells"] == 1
+    assert summary["fixed"] == {"b": value}
+    assert type(summary["fixed"]["b"]) is str
+
+
+@_SHARED_TMP
+@given(
+    fixed=st.lists(_STRINGS.filter(lambda s: s != "???"), min_size=1, max_size=4),
+    swept=_axis(_STRINGS, min_size=1, max_size=2),
+)
+@example(fixed=["C:\\data", "a\\", "it\\'s", "\\\\server\\share"], swept=["a\\b", "c"])
+@example(fixed=["x"], swept=["C:\\dir\\", "e\\'"])
+def test_a_string_reaches_the_task_as_written(tmp_path, fixed, swept):
+    """A string with any backslashes and quotes reaches the task as the same
+    string: fixed, always; swept, unless run() refuses the axis before
+    writing anything. ('???' fixed is OmegaConf's missing value, and fails in
+    its job by design.) Regression: 0.18.1 (feb58af, #320): every backslash
+    was doubled, and Hydra undoes only those before a quote, so `C:\\data`
+    arrived as `C:\\\\data`; and 0.10.0 (548fcc7, #114), the reverse: no
+    backslash was escaped, so one ending a string escaped its closing
+    quote."""
+    fixed_kw = {f"b{i}": s for i, s in enumerate(fixed)}
+    wd = _fresh(tmp_path) / "s"
+    try:
+        _Echo().run(a=multirun(swept), working_dir=str(wd), **fixed_kw)
+    except ValueError as refused:
+        # Only the swept strings are refused (#319, #435), and first.
+        assert re.search(r"would not reach the task|sweeps the string", str(refused))
+        assert not wd.exists()
+        _Echo().run(working_dir=str(wd), **fixed_kw)
+        swept = []
+    for job in range(max(len(swept), 1)):
+        seen = _seen(wd, job)
+        assert {k: seen[k] for k in fixed_kw} == fixed_kw
+        if swept:
+            assert seen["a"] == swept[job]
+
+
+@given(
+    axis=_axis(
+        st.one_of(
+            st.integers(-(10**6), 10**6),
+            st.floats(allow_nan=False, allow_infinity=False),
+            _STRINGS,
+        ),
+        min_size=1,
+        max_size=4,
+    )
+)
+@example(axis=["a,b", "c=d", "e f"])
+@example(axis=[0.5])
+def test_a_multirun_previews_as_exactly_its_values(axis):
+    """A multirun of any distinct numbers and strings previews as one axis
+    holding exactly its values, a one-value multirun included, unless run()
+    refuses a string its job would read changed (#319, #435). Regression:
+    0.4.0 (cf10162, #49): the values were joined with commas, so 'a,b' split
+    in two, and a one-value multirun became a fixed value, not an axis."""
+    try:
+        summary = _Echo().run(a=multirun(axis), dry_run=True)
+    except ValueError as refused:
+        assert re.search(r"would not reach the task|sweeps the string", str(refused))
+        assert any(isinstance(v, str) for v in axis)
+        return
+    assert summary["axes"] == {"a": axis}
+    assert summary["num_cells"] == len(axis)
+    assert [type(v) for v in summary["axes"]["a"]] == [type(v) for v in axis]
+
+
+@given(
+    values=st.lists(st.integers(-50, 50), min_size=1, max_size=4, unique=True),
+    dtype=st.sampled_from([np.int64, np.int32, np.uint8, np.float32, np.float64]),
+)
+def test_numpy_scalars_sweep_as_the_numbers_they_hold(values, dtype):
+    """NumPy scalars swept (`multirun(np.arange(3))`, RobustnessCurve's
+    epsilon array) preview as the Python numbers they hold, of the matching
+    Python type. Regression: 0.4.0 (cf10162, #49): a NumPy integer is no
+    Python int, so it was quoted and swept as the string '1'."""
+    assume(dtype is not np.uint8 or min(values) >= 0)
+    arr = np.array(values, dtype=dtype)
+    summary = _Echo().run(a=multirun(arr), dry_run=True)
+    assert summary["axes"]["a"] == [x.item() for x in arr]
+    assert [type(v) for v in summary["axes"]["a"]] == [type(x.item()) for x in arr]
+
+
+def _tupled_to_lists(value):
+    if isinstance(value, (list, tuple)):
+        return [_tupled_to_lists(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _tupled_to_lists(v) for k, v in value.items()}
+    return value
+
+
+# Keys Hydra writes as themselves (the keys it does not are the next property's).
+_PLAIN_KEYS = st.text(string.ascii_lowercase + "_", min_size=1, max_size=4).filter(
+    lambda k: k not in {"true", "false", "null", "nan", "inf"}
+)
+_LEAVES = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-9, 9),
+    st.floats(allow_nan=False, allow_infinity=False, width=32),
+    _STRINGS.filter(lambda s: s != "???"),
+)
+_TREES = st.recursive(
+    _LEAVES,
+    lambda kids: (
+        st.lists(kids, max_size=3)
+        | st.tuples(kids, kids)
+        | st.dictionaries(_PLAIN_KEYS, kids, max_size=2)
+    ),
+    max_leaves=6,
+)
+
+
+@_SHARED_TMP
+@given(items=st.lists(_TREES, max_size=3), launch=st.booleans())
+@example(items=["a\\b"], launch=True)
+@example(items=[None, (1, 2), {"k": [None]}], launch=False)
+def test_a_hydra_list_reaches_the_task_as_written(tmp_path, items, launch):
+    """A `hydra_list` of any nesting of lists, tuples, dicts, None, bools,
+    numbers and strings previews, and reaches the task, as the same values,
+    a tuple as a list. Regression: 0.19.0 (2569c5c, #340): it was written as
+    its Python repr, so a backslash arrived doubled, None as the string
+    'None', and a tuple failed to parse."""
+    expected = _tupled_to_lists(items)
+    summary = _Echo().run(b=hydra_list(items), dry_run=True)
+    assert summary["fixed"] == {"b": expected}
+    if launch:
+        wd = _fresh(tmp_path) / "s"
+        _Echo().run(b=hydra_list(items), working_dir=str(wd))
+        assert _seen(wd)["b"] == expected
+
+
+def _key_id(key):
+    """A dict key by type and value: equal keys of two types (1, True, 1.0)
+    are different keys to the task. A NaN, which equals nothing, by its
+    name; -0.0 is 0.0, as it is to a dict."""
+    if isinstance(key, float) and math.isnan(key):
+        return (type(key).__name__, "nan")
+    return (type(key).__name__, key)
+
+
+@_SHARED_TMP
+@given(
+    keys=st.lists(
+        st.one_of(
+            st.text(string.ascii_letters + string.digits + " =:,_-.'", max_size=4),
+            st.integers(-3, 3),
+            st.booleans(),
+            st.none(),
+            st.floats(width=16),
+        ),
+        min_size=1,
+        max_size=3,
+    )
+)
+@example(keys=["1"])
+@example(keys=[" a"])
+@example(keys=[None])
+@example(keys=[float("nan"), "a b", True])
+def test_a_dict_key_reaches_the_task_as_itself_or_is_refused(tmp_path, keys):
+    """A dict in a `hydra_list` reaches the task with every key as itself,
+    of its own type, or run() refuses it before writing anything, naming the
+    key. Regression: 0.19.0 (2569c5c, #340): keys were written bare, so the
+    key '1' arrived as 1 and ' a' as 'a', and a None or '=' key failed in
+    the launch."""
+    value = {k: i for i, k in enumerate(keys)}  # 1 and True are one key here
+    wd = _fresh(tmp_path) / "s"
+    try:
+        _Echo().run(b=hydra_list([value]), working_dir=str(wd))
+    except ValueError as refused:
+        assert "cannot be written as a Hydra override" in str(refused)
+        assert any(f"the dict key {k!r} " in str(refused) for k in value)
+        assert not wd.exists()
+        return
+    (got,) = _seen(wd)["b"]
+    assert Counter(map(_key_id, got)) == Counter(map(_key_id, value))
+
+
+# Characters a directory name may hold that Hydra's grammar reads as its own.
+_DIR_TEXT = st.text(
+    st.sampled_from(string.ascii_letters + string.digits + " =,'\"#~+-_.()[]{}:\\"),
+    min_size=1,
+    max_size=8,
+).filter(lambda s: s not in {".", ".."})
+
+
+@_SHARED_TMP
+@given(name=_DIR_TEXT)
+@example(name="lr=0.1")
+@example(name="a,b")
+def test_a_working_dir_named_with_hydras_delimiters_holds_the_sweep(tmp_path, name):
+    """A working_dir whose name holds '=', ',', quotes, brackets or spaces
+    holds the sweep: its multirun.yaml and one dir per cell, and the
+    workflow reads it back. Regression: 0.10.1 (2aa2ff1, #147): the dir was
+    written into `hydra.sweep.dir=` bare, so `lr=0.1` or `a,b` was re-split
+    by Hydra's parser."""
+    wd = _fresh(tmp_path) / name
+    wf = _Echo()
+    wf.run(a=multirun([1, 2]), working_dir=str(wd))
+    assert (wd / "multirun.yaml").is_file()
+    assert sorted(p.name for p in wd.iterdir() if p.name.isdigit()) == ["0", "1"]
+    assert wf.working_dir == wd.resolve()
+    assert wf.to_xarray().sizes == {"a": 2}
+
+
+class _Relaunching(MultiRunMetricsWorkflow):
+    """Calls HydraDDP's relaunch of a child rank inside its job, with Popen
+    faked, and keeps the command it would run: the real call site, with the
+    job's own HydraConfig, and no GPU."""
+
+    @staticmethod
+    def task(trainer=None, module=None):
+        import subprocess
+        from unittest import mock
+
+        from mushin.lightning import launchers
+
+        got = {}
+
+        def popen(command, env=None, cwd=None):
+            got["command"] = list(command)
+
+        with mock.patch.object(subprocess, "Popen", popen):
+            launchers._subprocess_call(
+                local_rank=1, global_rank=5, testing=False, predicting=False
+            )
+        Path("command.pkl").write_bytes(pickle.dumps(got["command"]))
+        return dict(v=0.0)
+
+
+def _read_override(command: list[str], key: str):
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    (line,) = [c for c in command if c.startswith(f"{key}=")]
+    return OverridesParser.create().parse_overrides([line])[0].value()
+
+
+# Each example launches a sweep that imports Lightning's launcher module.
+@settings(**_TMP, max_examples=5)
+@given(
+    # A backslash is a separator on Windows, where as_posix() rewrites it.
+    dir_name=_DIR_TEXT.filter(lambda s: "\\" not in s),
+    job_name=st.text(
+        st.sampled_from(string.ascii_letters + " =,'\"#:()[]{}\\"),
+        min_size=1,
+        max_size=8,
+    ),
+)
+@example(dir_name='a"b', job_name="lr=0.1")
+@example(dir_name="x", job_name="a,b")
+def test_a_relaunched_rank_gets_its_jobs_dir_and_name_as_written(
+    tmp_path, dir_name, job_name
+):
+    """HydraDDP relaunches each child rank with overrides that Hydra reads
+    back as the job's own output dir and job name, whatever quotes, '=' or
+    ',' they hold. Regression: 0.19.0 (2569c5c, #340): the dir was wrapped
+    in double quotes unescaped and the name written bare, so a '"' in the
+    dir, or '=' or ',' in `job_name=`, broke every child rank."""
+    wd = _fresh(tmp_path) / dir_name
+    _Relaunching().run(trainer=1, module=2, job_name=job_name, working_dir=str(wd))
+    command = pickle.loads((wd / "0" / "command.pkl").read_bytes())
+    assert _read_override(command, "hydra.run.dir") == (wd / "0").as_posix()
+    assert _read_override(command, "hydra.job.name") == job_name
+
+
+def _digest(value) -> float:
+    """A number for a value, the same in the task as in the test."""
+    import zlib
+
+    return float(zlib.crc32(repr(value).encode()) % 9973)
+
+
+class _Keyed(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        from omegaconf import OmegaConf
+
+        plain = OmegaConf.to_container(a) if OmegaConf.is_config(a) else a
+        return dict(v=_digest(plain))
+
+
+_STRING_AXES = st.lists(
+    _STRINGS.filter(lambda s: s != "???"), min_size=2, max_size=3, unique=True
+)
+_LIST_AXES = st.lists(
+    st.lists(_STRINGS.filter(lambda s: s != "???"), min_size=1, max_size=2),
+    min_size=1,
+    max_size=3,
+    unique_by=str,
+)
+_DICT_AXES = st.lists(
+    st.dictionaries(
+        _PLAIN_KEYS, _STRINGS.filter(lambda s: s != "???"), min_size=1, max_size=2
+    ),
+    min_size=1,
+    max_size=3,
+    unique_by=str,
+)
+
+
+@_SHARED_TMP
+@given(
+    case=st.one_of(
+        _STRING_AXES.map(lambda v: ("raw", v)),
+        _LIST_AXES.map(lambda v: ("multirun", v)),
+        _DICT_AXES.map(lambda v: ("multirun", v)),
+    )
+)
+@example(case=("multirun", [["x"], ["yy"]]))
+@example(case=("multirun", [{"k": "x"}, {"k": "yy"}]))
+@example(case=("raw", ["x", "yy"]))
+def test_each_cell_keys_under_its_own_strings(tmp_path, case):
+    """A sweep over lists or dicts of strings, or a raw comma sweep of quoted
+    strings, puts each cell's result at its own coordinate, in the run and in
+    a reload: no cell is NaN. Regression: 0.18.1 (ec5014e, #318): Hydra kept
+    those strings quoted in the grid's values, so no cell matched its
+    coordinate and the dataset was all NaN."""
+    from mushin.workflows import _to_override_element
+
+    how, values = case
+    wd = _fresh(tmp_path) / "s"
+    wf = _Keyed()
+    if how == "raw":
+        # A raw comma sweep keeps each string's quotes, as Hydra reads them.
+        written = ",".join(map(_to_override_element, values))
+        wf.run(overrides=[f"+a={written}"], working_dir=str(wd))
+    else:
+        wf.run(a=multirun(values), working_dir=str(wd))
+    expected = [_digest(v) for v in values]
+    loaded = _Keyed().load_from_dir(wd, "mushin_metrics.json")
+    for w in (wf, loaded):
+        assert w.to_xarray()["v"].values.tolist() == expected
