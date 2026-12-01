@@ -1864,6 +1864,36 @@ def test_wait_false_returns_while_the_jobs_wait(tmp_path, monkeypatch, left):
         np.testing.assert_array_equal(again[name].values, ds[name].values)
 
 
+def _masked(value, wd: Path) -> str:
+    """``value``'s text without what differs between two runs of one sweep:
+    the sweep dir, a job's state, and a job's id where the messages put one,
+    whatever its length (a local job's is its PID, which can have 3 digits):
+    after "submitit job ", and as submitit's `%j` in the job's log folder and
+    file names (`.submitit/<id>/<id>_<task>_log.err`). Other numbers stay."""
+    value = str(value).replace(str(wd.resolve()), "<wd>").replace(str(wd), "<wd>")
+    value = re.sub(r"\(state: [^)]*\)", "(state: ...)", value)
+    value = re.sub(r"(submitit job )[^\s;,)']+", r"\1<id>", value)
+    value = re.sub(r"(\.submitit[\\/]+)[^\\/\s']+", r"\1<id>", value)
+    return re.sub(r"([\\/])[^\\/\s']+(_\d+_log\.(?:err|out))", r"\1<id>\2", value)
+
+
+@pytest.mark.parametrize("job_id", ["987", "12345", "4194304"])
+def test_a_jobs_id_is_masked_whatever_its_length(tmp_path, job_id):
+    """Two runs compare equal whatever ids their jobs got: a local job's id
+    is its PID, which can have 3 digits (masking 4 or more digits left it in,
+    so the comparison failed on such a PID). Numbers that are not ids stay."""
+    wd = tmp_path / "s"
+    log = wd / ".submitit" / job_id / f"{job_id}_0_log.err"
+    message = (
+        f"UncompletedJobError('submitit job {job_id} gave no result "
+        f"(state: FINISHED); its log: {log}') for cell #3 after 1200 s"
+    )
+    assert _masked(message, wd) == (
+        "UncompletedJobError('submitit job <id> gave no result (state: ...); "
+        "its log: <wd>/.submitit/<id>/<id>_0_log.err') for cell #3 after 1200 s"
+    )
+
+
 def _comparable(wd: Path, wf, ds, case: str) -> dict:
     """What a run leaves on disk and reports, without what differs between
     two runs of one sweep: run and job ids, paths, times (the provenance
@@ -1872,9 +1902,7 @@ def _comparable(wd: Path, wf, ds, case: str) -> dict:
     RESULT` to a collect. Values by their repr, as a NaN equals no NaN."""
 
     def text(value):
-        value = str(value).replace(str(wd.resolve()), "<wd>").replace(str(wd), "<wd>")
-        value = re.sub(r"\(state: [^)]*\)", "(state: ...)", value)
-        return re.sub(r"\d{4,}", "<id>", value)
+        return _masked(value, wd)
 
     records, errors = {}, []
     for cell in sorted(p for p in wd.iterdir() if p.is_dir()):
