@@ -103,3 +103,28 @@ def test_the_coordinate_is_every_completed_cells_or_refused(tmp_path, n, base, d
                 assert np.isnan(loss).all()
             else:
                 assert loss.tolist() == [float(c)] * len(base)
+
+
+def test_a_failed_first_cell_leaves_the_coordinate_to_a_completed_one(tmp_path):
+    """Cell 0 fails under on_error="nan": the coordinate comes from cell 1,
+    the first that completed, and cell 0's data is NaN at its own slot, in
+    the run and in a reload."""
+    wd = tmp_path / "s"
+    wf = _Logging()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the failed cell's warning
+        wf.run(
+            cell=multirun([0, 1, 2]),
+            base=hydra_list([3, 5, 7]),
+            shifted=hydra_list([]),
+            failing=hydra_list([0]),
+            on_error="nan",
+            working_dir=str(wd),
+        )
+    loaded = _Logging().load_from_dir(wd, "mushin_metrics.json")
+    for w in (wf, loaded):
+        ds = w.to_xarray(coord_from_metrics="step")
+        assert ds["step"].values.tolist() == [3, 5, 7]
+        assert np.isnan(ds["loss"].sel(cell=0).values).all()
+        assert ds["loss"].sel(cell=1).values.tolist() == [1.0, 1.0, 1.0]
+        assert ds["loss"].sel(cell=2).values.tolist() == [2.0, 2.0, 2.0]
