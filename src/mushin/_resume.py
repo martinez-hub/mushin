@@ -43,6 +43,13 @@ class ResumeContext:
         changed): ``is_resume`` can then be True while this is None.
     attempt : int
         1 on the first run; increments on each re-execution of this combo.
+
+    Notes
+    -----
+    In a job of several tasks (``tasks_per_node > 1``, a multi-node DDP
+    job), every task gets the context its first task (global rank 0)
+    decided, which that task records in the cell's 'running' record; the
+    other tasks write no record of the cell.
     """
 
     dir: Path | None
@@ -68,6 +75,9 @@ def write_cell_status(
     metrics: str | None = None,
     no_metrics: bool = False,
     submitit: dict | None = None,
+    restart: int = 0,
+    is_resume: bool | None = None,
+    last_ckpt: str | None = None,
 ) -> None:
     """Atomically write this cell's status sidecar into its own dir.
 
@@ -101,7 +111,15 @@ def write_cell_status(
     ``job_id``, its ``logs`` folder (each task's ``<id>_<task>_log.out``
     and ``.err``), and its ``host`` and SLURM ``partition`` when known. It
     is written only in that shape, each value a non-empty string, so a
-    malformed one carried from an older record is dropped."""
+    malformed one carried from an older record is dropped.
+
+    ``restart`` is how often the scheduler restarted the job
+    (``SLURM_RESTART_COUNT``), written when it did: with ``run_id``,
+    ``job_id`` and ``job_num`` it names the attempt (`attempt_identity`; a
+    requeue keeps the job's id). ``is_resume`` and ``last_ckpt`` (the
+    checkpoint's path, relative to the cell's dir) are the resume context the
+    attempt's first task decided, which the job's other tasks adopt
+    (`build_resume_context`)."""
 
     payload: dict[str, Any] = {
         "status": status,
@@ -130,6 +148,12 @@ def write_cell_status(
         payload["no_metrics"] = True
     if _is_job_entry(submitit):
         payload["submitit"] = dict(submitit)
+    if restart:
+        payload["restart"] = int(restart)
+    if is_resume is not None:
+        payload["is_resume"] = bool(is_resume)
+    if last_ckpt is not None:
+        payload["last_ckpt"] = last_ckpt
     # A record that replaces another cell's marks the checkpoints that cell
     # left in the dir; this cell is never handed one of them, and its later
     # records carry the mark (#355). So does one of this cell under another
@@ -5881,7 +5905,58 @@ def attempt_of(value: Any) -> int:
     return 0
 
 
-def build_resume_context(cell_dir, combo: dict[str, Any]) -> ResumeContext:
+def restart_count() -> int:
+    """How often the scheduler has restarted this job: ``SLURM_RESTART_COUNT``
+    (a requeue keeps the job's id), else 0. Raises ValueError when the
+    variable is set but is not an integer >= 0: the attempt it names would
+    be unknown."""
+    import os
+
+    raw = os.environ.get("SLURM_RESTART_COUNT")
+    if raw is None:
+        return 0
+    try:
+        count = int(raw)
+    except ValueError:
+        count = -1
+    if count < 0:
+        raise ValueError(
+            f"SLURM_RESTART_COUNT={raw!r} is not a restart count (an integer >= 0)"
+        )
+    return count
+
+
+def attempt_identity(
+    *, run_id: str | None, job_id: str | None, job_num: Any, choices: Any
+) -> dict[str, Any] | None:
+    """What names the attempt a task of a job runs, as its records hold it:
+    the run, the job (the scheduler's id), the cell's job number (recorded
+    only beside its choices, `_records_job_fields`, so None where the record
+    holds none) and the scheduler's restart count (`restart_count`). None
+    when the run or the job has no id: an attempt that cannot be named."""
+    if run_id is None or job_id is None:
+        return None
+    return {
+        "run_id": run_id,
+        "job_id": job_id,
+        "job_num": job_num if _records_job_fields(job_num, choices) else None,
+        "restart": restart_count(),
+    }
+
+
+def _of_attempt(record: dict, identity: dict) -> bool:
+    """Whether ``record`` is a record of the attempt ``identity`` names."""
+    return (
+        record.get("run_id") == identity["run_id"]
+        and record.get("job_id") == identity["job_id"]
+        and record.get("job_num") == identity["job_num"]
+        and attempt_of(record.get("restart")) == identity["restart"]
+    )
+
+
+def build_resume_context(
+    cell_dir, combo: dict[str, Any], *, adopt: dict[str, Any] | None = None
+) -> ResumeContext:
     """Compute the ResumeContext for a cell about to (re-)execute in ``cell_dir``.
 
     Combo-match guard: a prior status sidecar is honored ONLY if its recorded
@@ -5890,15 +5965,69 @@ def build_resume_context(cell_dir, combo: dict[str, Any]) -> ResumeContext:
     though, and once this cell's own record has replaced the other's, a later
     attempt of this cell can be handed them (#355). (Resume is only meaningful
     for a workflow that records a non-degenerate per-cell combo; an empty
-    combo cannot distinguish cells.)"""
+    combo cannot distinguish cells.)
+
+    ``adopt`` is, for a task of a job of several other than its first, the
+    attempt's identity (`attempt_identity`). A record of that attempt is the
+    first task's, which decided the attempt's context and recorded it: its
+    ``attempt``, ``is_resume`` and ``last_ckpt`` are taken as they are (a
+    'completed' one too: it is still this attempt's, never a prior one), so
+    every task of the job gets one context. Any other record is the prior
+    attempt's, the one the first task decided from (it replaces that single
+    record with its own), and the context is computed from it as the first
+    task computes it. Raises when a record of the attempt lacks the context
+    or names a checkpoint that is not there: the tasks would then resume
+    from different points."""
     cell_dir = Path(cell_dir)
     prior = read_cell_status(cell_dir)
+    if adopt is not None and prior is not None and _of_attempt(prior, adopt):
+        return _adopted_context(cell_dir, prior)
     matches = prior is not None and same_cell(prior.get("combo"), combo)
     last = discover_last_ckpt(cell_dir) if matches else None
     attempt = attempt_of(prior.get("attempt")) + 1 if matches else 1
     return ResumeContext(
         dir=cell_dir, is_resume=matches, last_ckpt=last, attempt=attempt
     )
+
+
+def _adopted_context(cell_dir: Path, record: dict) -> ResumeContext:
+    """The context the first task of this attempt recorded in ``record``."""
+    attempt = attempt_of(record.get("attempt"))
+    is_resume = record.get("is_resume")
+    last = record.get("last_ckpt")
+    if (
+        attempt < 1
+        or not isinstance(is_resume, bool)
+        or not (last is None or isinstance(last, str))
+    ):
+        raise ValueError(
+            f"{cell_dir / STATUS_FILE} is this attempt's record, written by "
+            "its first task, but does not hold the resume context that task "
+            "decided (attempt, is_resume, last_ckpt), so this task cannot "
+            "take the same one."
+        )
+    path = None if last is None else cell_dir / last
+    if path is not None and not path.exists():
+        raise FileNotFoundError(
+            f"{path}: the first task of this attempt resumes from this "
+            "checkpoint, which this task cannot find, so the two would resume "
+            "from different points."
+        )
+    return ResumeContext(
+        dir=cell_dir, is_resume=is_resume, last_ckpt=path, attempt=attempt
+    )
+
+
+def recorded_checkpoint(cell_dir, last_ckpt: Path | None) -> str | None:
+    """``last_ckpt`` as a record holds it: relative to the cell's dir, where
+    `discover_last_ckpt` finds it, so a task on another node, where the dir
+    may be mounted elsewhere, finds it too."""
+    if last_ckpt is None:
+        return None
+    try:
+        return Path(last_ckpt).relative_to(Path(cell_dir)).as_posix()
+    except ValueError:
+        return Path(last_ckpt).as_posix()
 
 
 # In a running IPython shell, watch its cells from this import on, so a class

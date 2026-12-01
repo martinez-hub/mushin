@@ -514,3 +514,176 @@ def test_a_malformed_rank_variable_is_refused_before_seeding(
         _cluster.seed_everything_per_rank(base)
     seeded.assert_not_called()
     assert list(where.iterdir()) == []  # no seed recorded
+
+
+# --- the attempt each task of a job of several takes --------------------------
+
+# The test's hook into the task each "rank" runs: the context it was handed,
+# and the ranks whose whole run happens while rank 0's task runs (after its
+# 'running' record, before its 'completed' one).
+_TASKS: dict = {}
+
+
+def _rank_task(seed):
+    from mushin._resume import _CURRENT_RESUME
+
+    rank = int(os.environ["SUBMITIT_LOCAL_GLOBALID"])
+    _TASKS["seen"].append((rank, _CURRENT_RESUME.get()))
+    if rank == 0:
+        for other in _TASKS["during"]:
+            _TASKS["run"](other)
+    return dict(rank=float(rank))
+
+
+@_PER_EXAMPLE_DIRS
+@given(
+    when=st.lists(
+        st.sampled_from(["before", "during", "after"]), min_size=1, max_size=3
+    ),
+    requeued=st.booleans(),
+    before=st.sampled_from(["nothing", "an earlier attempt", "and its checkpoint"]),
+)
+# The reported case: the second task read the first's 'running' record and
+# counted it as a prior attempt.
+@example(when=["during"], requeued=False, before="nothing")
+@example(when=["after", "before", "during"], requeued=True, before="and its checkpoint")
+def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided(
+    tmp_path, outside_hydra, monkeypatch, when, requeued, before
+):
+    """In a job of 2 to 4 tasks, whether each other task reads the cell's
+    record before the first task (global rank 0) writes 'running', while its
+    task runs, or after its 'completed', every task gets the same attempt,
+    ``is_resume`` and ``last_ckpt``; the attempt rises by exactly one per
+    attempt of the job (a SLURM requeue, which keeps the job's id, is
+    another); and only the first task writes the cell's records and result,
+    so the final record and metrics are its own.
+
+    Regression: none released; found by CI's comparison of a waited and a
+    collected run: each task counted its attempt, and decided whether it
+    resumed, over whatever record it found, its sibling's 'running' one
+    included."""
+    from omegaconf import OmegaConf
+
+    import mushin._resume as resume
+    from mushin import workflows
+    from mushin._resume import STATUS_FILE
+    from mushin._zen import zen
+    from mushin.workflows import _TaskRunner
+
+    ntasks = len(when) + 1
+    cell = _fresh(tmp_path) / "0"
+    cell.mkdir()
+    prior_attempt = 0
+    if before != "nothing":
+        resume.write_cell_status(
+            cell, status="running", combo={"seed": 0}, attempt=3, run_id="earlier"
+        )
+        prior_attempt = 3
+    if before == "and its checkpoint":
+        (cell / "last.ckpt").write_text("weights")
+    runner = _TaskRunner(
+        task=zen(_rank_task),
+        pre_task=zen(_no_pre_task),
+        swept_names=("seed",),
+        base_provenance={},
+        on_error="raise",
+        inject_resume=True,
+        prior_manifest=None,
+        max_total_seconds=None,
+    )
+    # Inside a submitit job: its id, and this cell's job number and choices.
+    monkeypatch.setattr(workflows, "_current_job_id", lambda: "7")
+    monkeypatch.setattr(workflows, "_current_job_fields", lambda: (0, {}))
+    writers = []
+    real_write = resume.write_cell_status
+
+    def write(*args, **kwargs):
+        writers.append(int(os.environ["SUBMITIT_LOCAL_GLOBALID"]))
+        real_write(*args, **kwargs)
+
+    # Per example (a monkeypatch would wrap the last example's wrapper).
+    recording = mock.patch.object(resume, "write_cell_status", write)
+
+    def run(rank, restart):
+        env = {
+            "SUBMITIT_LOCAL_NTASKS": str(ntasks),
+            "SUBMITIT_LOCAL_GLOBALID": str(rank),
+        }
+        with _environment(env), mock.patch.dict(os.environ), contextlib.chdir(cell):
+            os.environ.pop("SLURM_RESTART_COUNT", None)
+            if restart:
+                os.environ["SLURM_RESTART_COUNT"] = str(restart)
+            runner(OmegaConf.create({"seed": 0}))
+
+    attempts = []
+    recording.start()
+    try:
+        _attempts(run, ntasks, when, requeued, before, cell, writers, attempts)
+    finally:
+        recording.stop()
+    assert attempts == list(range(prior_attempt + 1, prior_attempt + 1 + len(attempts)))
+    assert (cell / STATUS_FILE).exists()
+
+
+def _attempts(run, ntasks, when, requeued, before, cell, writers, attempts):
+    """Run each attempt of the job (two, after a requeue), each other task
+    reading the cell's record where ``when`` puts it, and check what each
+    task took and what was written."""
+    from mushin._resume import read_cell_status
+    from mushin._sweep_io import read_metrics_sidecar
+
+    for restart in [0, 1] if requeued else [0]:
+        others = range(1, ntasks)
+        _TASKS.update(
+            seen=[],
+            during=[r for r, w in zip(others, when) if w == "during"],
+            run=lambda r, restart=restart: run(r, restart),
+        )
+        for r, w in zip(others, when):
+            if w == "before":
+                run(r, restart)
+        writers.clear()
+        run(0, restart)
+        for r, w in zip(others, when):
+            if w == "after":
+                run(r, restart)
+        contexts = {rank: rc for rank, rc in _TASKS["seen"]}
+        assert sorted(contexts) == list(range(ntasks))
+        first = contexts[0]
+        for rank, rc in contexts.items():
+            assert (rc.attempt, rc.is_resume, rc.last_ckpt) == (
+                first.attempt,
+                first.is_resume,
+                first.last_ckpt,
+            ), rank
+        attempts.append(first.attempt)
+        assert set(writers) == {0}  # only the first task wrote the cell's records
+        record = read_cell_status(cell)
+        assert record["status"] == "completed"
+        assert (record["attempt"], record.get("restart", 0)) == (first.attempt, restart)
+        assert read_metrics_sidecar(cell) == {"rank": 0.0}
+        if before == "and its checkpoint":
+            assert first.last_ckpt == cell / "last.ckpt"
+
+
+def test_a_task_that_adopts_a_checkpoint_it_cannot_find_raises(tmp_path):
+    """The first task recorded a checkpoint this task cannot find: the two
+    would resume from different points, so it raises, naming the file."""
+    from mushin._resume import build_resume_context, write_cell_status
+
+    identity = {"run_id": "r", "job_id": "7", "job_num": None, "restart": 0}
+    write_cell_status(
+        tmp_path,
+        status="running",
+        combo={"seed": 0},
+        attempt=2,
+        run_id="r",
+        job_id="7",
+        is_resume=True,
+        last_ckpt="last.ckpt",
+    )
+    with pytest.raises(FileNotFoundError, match="last.ckpt"):
+        build_resume_context(tmp_path, {"seed": 0}, adopt=identity)
+    (tmp_path / "last.ckpt").write_text("weights")
+    rc = build_resume_context(tmp_path, {"seed": 0}, adopt=identity)
+    assert (rc.attempt, rc.is_resume, rc.last_ckpt) == (2, True, tmp_path / "last.ckpt")
