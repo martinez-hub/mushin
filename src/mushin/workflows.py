@@ -6691,41 +6691,34 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                         combo[n] = recorded[n]
         return combo
 
-    def _snapshot_of_another_run(self, i: int, record: dict | None) -> bool:
-        """Whether job dir ``i``'s ``.hydra/`` snapshot names another run than
-        its status ``record``, found no older than the snapshot: a record a
-        job or the driver wrote after Hydra's snapshot names the snapshot's
-        run, so only a driver that recorded a dead job and could not replace
-        an earlier run's snapshot leaves such a pair. A snapshot that names
-        no run (from before the stamp) says nothing."""
-        from ._resume import snapshot_run_stamp
-
-        if not isinstance(record, dict) or not isinstance(record.get("combo"), dict):
-            return False
-        run = record.get("run_id")
-        snapshot = self.multirun_working_dirs[i] / f"{self.output_subdir}/hydra.yaml"
-        stamp = snapshot_run_stamp(snapshot)
-        return isinstance(run, str) and isinstance(stamp, str) and stamp != run
-
-    def _cell_record(self, i: int) -> tuple[dict | None, bool]:
-        """Job dir ``i``'s status record, read now, and whether it is another
-        run's than the one its hydra.yaml names (`record_of_another_run`).
-        Only a dir `load_from_dir` found with a record older than its
-        hydra.yaml is judged, and only while it still is: a record rewritten
-        since (a later run's job finished there) stands, as on any reload. The
-        ages are taken before the record is read, so a record replaced in
-        between is judged in its newer state. A workflow that ran in-process
-        judges none."""
-        from ._resume import STATUS_FILE, read_cell_status, record_of_another_run
+    def _judged(self, i: int):
+        """How job dir ``i``'s status record is taken, read now, by the one
+        judgement every reader of a sweep takes (`_sweep_io.judge_record`):
+        whether it stands for the dir's cell (not when it is older than the
+        dir's hydra.yaml and another run's: the job died before its first
+        record, #355), and whether the cell is keyed by the record's combo
+        (a record of a run beside another run's snapshot: the driver
+        recorded a job that ended before its runner started, and could not
+        write this run's snapshot). A workflow that ran in-process judges
+        none: its jobs wrote these records."""
+        from ._sweep_io import judge_record
 
         dirs = self.multirun_working_dirs or ()
         dir_ = dirs[i]
         stamps = self._run_stamps
-        stamp = stamps[i] if stamps and len(stamps) == len(dirs) else None
-        snapshot = dir_ / f"{self.output_subdir}/hydra.yaml"
-        older = stamp is not None and _mtime(dir_ / STATUS_FILE) < _mtime(snapshot)
-        record = read_cell_status(dir_)
-        return record, older and record_of_another_run(record, stamp)
+        loaded = bool(stamps) and len(stamps) == len(dirs)
+        snapshot = (
+            dir_ / f"{self.output_subdir}/hydra.yaml"
+            if loaded and self.output_subdir is not None
+            else None
+        )
+        return judge_record(dir_, snapshot)
+
+    def _cell_record(self, i: int) -> tuple[dict | None, bool]:
+        """Job dir ``i``'s status record, read now, and whether it is another
+        run's than the one its hydra.yaml names (`_judged`)."""
+        judged = self._judged(i)
+        return judged.record, not judged.stands
 
     def _job_choices(self, i: int) -> dict | None:
         """``runtime.choices`` for job ``i``, when jobs align with cfgs.
@@ -6958,8 +6951,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         for i, (dir_, cfg, metrics) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, strict=True)
         ):
-            sidecar, another_runs = self._cell_record(i)
-            stale = not another_runs and self._snapshot_of_another_run(i, sidecar)
+            judged = self._judged(i)
+            sidecar, another_runs = judged.record, not judged.stands
+            stale = judged.keyed_by_record
             try:
                 if stale:
                     # This run's record beside an earlier run's snapshot, of

@@ -323,3 +323,38 @@ def test_one_dir_per_cell_tells_a_copy_from_two_cells_of_one_value(tmp_path):
     (tmp_path / MANIFEST_FILE).write_text(json.dumps(manifest))
     with pytest.warns(UserWarning, match="'0' over '00'"):
         assert one_dir_per_cell(tmp_path, dirs) == two  # the manifest's
+
+
+def test_judge_record_is_the_one_judgement_of_a_record_beside_its_snapshot(
+    tmp_path,
+):
+    """A record older than its dir's snapshot, and another run's, does not
+    stand (its job died before its first record); a newer record of a run
+    beside another run's snapshot stands and keys the cell (a driver that
+    recorded a dead job could not write the snapshot); a snapshot that names
+    no run, or no snapshot, judges nothing."""
+    import os
+
+    from mushin._resume import write_cell_status
+    from mushin._sweep_io import judge_record
+
+    d = tmp_path / "0"
+    write_cell_status(d, status="failed", combo={"x": 0}, attempt=1, run_id="a" * 32)
+    snapshot = d / ".hydra" / "hydra.yaml"
+    snapshot.parent.mkdir()
+
+    def stamped(run, newer):
+        line = f"    mushin_run_id: {run}\n" if run else ""
+        snapshot.write_text(f"hydra:\n  job:\n    name: t\n{line}")
+        t = (d / STATUS_FILE).stat().st_mtime_ns + (10**9 if newer else -(10**9))
+        os.utime(snapshot, ns=(t, t))
+        judged = judge_record(d, snapshot)
+        return judged.stands, judged.keyed_by_record
+
+    assert stamped("b" * 32, newer=True) == (False, False)
+    assert stamped("b" * 32, newer=False) == (True, True)
+    assert stamped("a" * 32, newer=True) == (True, False)
+    assert stamped(None, newer=True) == (True, False)
+    judged = judge_record(d, None)
+    assert (judged.stands, judged.keyed_by_record) == (True, False)
+    assert judged.record["combo"] == {"x": 0}

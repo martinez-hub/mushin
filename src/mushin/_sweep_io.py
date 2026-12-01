@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -660,6 +661,64 @@ def clear_displaced(root) -> None:
 _READ_IT = object()
 
 
+@dataclass(frozen=True)
+class RecordJudgement:
+    """How every reader of a sweep takes a cell dir's status record
+    (`judge_record`): ``record`` (None when it has none, or none that
+    reads), ``stands`` and ``keyed_by_record``."""
+
+    record: dict | None
+    stands: bool
+    keyed_by_record: bool
+
+
+def judge_record(
+    cell_dir, snapshot: Path | None, record: Any = _READ_IT
+) -> RecordJudgement:
+    """The one judgement of a cell dir's status record beside its Hydra
+    snapshot (``<dir>/<output_subdir>/hydra.yaml``; None when the dir has
+    none to judge it by), which `_show._scan`, `load_from_dir` and
+    `one_dir_per_cell` all take, so they cannot diverge:
+
+    - ``stands`` is False when the record is older than the snapshot and
+      another run's (`record_of_another_run`): the job died after Hydra's
+      snapshot and before its first record, so the record is an earlier
+      run's, not the dir's cell, which has no record (#355);
+    - ``keyed_by_record`` is True when the record stands, names a run and
+      the snapshot names another: only a driver that recorded a job that
+      ended before its runner started, and could not replace an earlier
+      run's snapshot, leaves such a pair, so the cell is the one the record
+      names, not the snapshot's config's.
+
+    A snapshot that names no run (from before the stamp) says nothing. The
+    record's age is taken before its content (`record_predates`), so a
+    record replaced in between is judged in its newer state; ``record`` is
+    the record, for a caller that has read it."""
+    from ._resume import (
+        read_cell_status,
+        record_of_another_run,
+        record_predates,
+        snapshot_run_stamp,
+    )
+
+    older = snapshot is not None and record_predates(cell_dir, snapshot)
+    if record is _READ_IT:
+        record = read_cell_status(cell_dir)
+    if snapshot is None or not isinstance(record, dict):
+        return RecordJudgement(record, True, False)
+    stamp = snapshot_run_stamp(snapshot)
+    if older and record_of_another_run(record, stamp):
+        return RecordJudgement(record, False, False)
+    run = record.get("run_id")
+    keyed = (
+        isinstance(record.get("combo"), dict)
+        and isinstance(run, str)
+        and isinstance(stamp, str)
+        and stamp != run
+    )
+    return RecordJudgement(record, True, keyed)
+
+
 def latest_run_dirs(
     root,
     dirs,
@@ -815,33 +874,25 @@ def one_dir_per_cell(
     same dir for a cell.
 
     A dir with no record (a sweep from before records) holds no cell here
-    and is kept, and so is one whose record is not its own: older than its
-    Hydra snapshot (``<dir>/<output_subdir>/hydra.yaml``) and another
-    run's (`record_of_another_run`), which every reader sets aside.
+    and is kept, and so is one whose record does not stand for it
+    (`judge_record`, the judgement every reader takes).
     ``records`` maps each dir to its status record, for a caller that has
     read them."""
-    from ._resume import (
-        read_cell_status,
-        record_of_another_run,
-        record_predates,
-        snapshot_run_stamp,
-    )
-
     root = Path(root)
     dirs = list(dirs)
     if records is None:
         records = {}
     by_cell: dict[tuple, list[Path]] = {}
     for d in dirs:
-        record = records[d] if d in records else read_cell_status(d)
-        if not (isinstance(record, dict) and isinstance(record.get("combo"), dict)):
+        snapshot = (
+            None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
+        )
+        judged = judge_record(d, snapshot, records.get(d, _READ_IT))
+        record = judged.record
+        if not judged.stands or not (
+            isinstance(record, dict) and isinstance(record.get("combo"), dict)
+        ):
             continue
-        if output_subdir is not None:
-            snapshot = d / str(output_subdir) / "hydra.yaml"
-            if record_predates(d, snapshot) and record_of_another_run(
-                record, snapshot_run_stamp(snapshot)
-            ):
-                continue
         # The job number too: two elements of an interpolated axis can
         # resolve to one value (#386), two cells with one combo in their
         # records; a copy of a dir copies its record's job number.

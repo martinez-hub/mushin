@@ -194,16 +194,11 @@ def _scan(
     ``--root``, which a symlink must not lead out of): a dir it fails, or
     whose record, metrics file or Hydra snapshot it fails, is not read, and
     is left out as a dir that holds no cell."""
-    from ._resume import (
-        STATUS_FILE,
-        read_cell_status,
-        record_of_another_run,
-        record_predates,
-        snapshot_run_stamp,
-    )
+    from ._resume import STATUS_FILE
     from ._sweep_io import (
         DISPLACED_DIR,
         METRICS_FILE,
+        judge_record,
         latest_run_dirs,
         read_metrics_sidecar,
     )
@@ -247,10 +242,10 @@ def _scan(
     )
     cells: list[dict] = []
     for d in dirs:
-        snapshot = snapshot_of(d)
-        # Its age before its content (`record_predates`).
-        older = snapshot is not None and record_predates(d, snapshot)
-        s = read_cell_status(d)
+        # The judgement every reader takes (`judge_record`): a cell is the
+        # one its record names, even beside another run's snapshot.
+        judged = judge_record(d, snapshot_of(d))
+        s = judged.record
         if s is None or not isinstance(s.get("combo"), dict):
             continue
         fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
@@ -258,7 +253,7 @@ def _scan(
             records.append({**fields, "combo": s["combo"], "dir": d})
         if d not in ours:
             continue  # an earlier run's cell, or one of no run named
-        if older and record_of_another_run(s, snapshot_run_stamp(snapshot)):
+        if not judged.stands:
             continue  # its job died before its first record: an earlier run's
         status_mtime = 0.0
         if mtimes:
