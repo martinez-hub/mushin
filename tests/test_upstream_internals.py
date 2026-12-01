@@ -626,6 +626,52 @@ def test_a_dataclass_config_the_sweep_empties_is_warned_of(launch_in):
         launch_in(Config, empty, "x=1")
 
 
+@pytest.mark.parametrize("caller", [None, "app"], ids=["no_app", "hydra_app"])
+def test_launch_puts_back_the_hydra_state_a_job_replaces(launch_in, caller):
+    """A job run in the driver's process may install the driver's Singleton
+    state, a deep copy (joblib's in-process job, `execute_job`, does it with
+    `Singleton.set_state(Singleton.get_state())`): `launch` puts the caller's
+    singletons back, the objects themselves (`Singleton._instances`, the
+    table `set_state` replaces), and the caller's HydraConfig, and Hydra's
+    `initialize` still restores GlobalHydra on its way out, so the next
+    launch can initialize it."""
+    from hydra.conf import HydraConf
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.global_hydra import GlobalHydra
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.plugins import Plugins
+    from hydra.core.singleton import Singleton
+    from omegaconf import OmegaConf
+
+    def as_joblib_runs_a_job(cfg):
+        Singleton.set_state(Singleton.get_state())
+        return cfg.x
+
+    saved = HydraConfig.instance().cfg
+    try:
+        if caller is None:
+            HydraConfig.instance().cfg = None
+        else:
+            app = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+            app.hydra.job.name = caller
+            HydraConfig.instance().set_config(app)
+        callers_cfg = HydraConfig.instance().cfg
+        Plugins.instance()
+        before = {
+            cls: Singleton._instances[cls]
+            for cls in (HydraConfig, ConfigStore, Plugins)
+        }
+        for _ in range(2):  # the second finds GlobalHydra as it was
+            (batch,) = launch_in({"x": 0}, as_joblib_runs_a_job, "x=1,2")
+            assert [job.return_value for job in batch] == [1, 2]
+            for cls, instance in before.items():
+                assert Singleton._instances[cls] is instance, cls
+            assert HydraConfig.instance().cfg is callers_cfg
+            assert not GlobalHydra.instance().is_initialized()
+    finally:
+        HydraConfig.instance().cfg = saved
+
+
 def test_run_sweeps_through_hydras_own_multirun(tmp_path):
     """run() launches through Hydra's own multirun on every Hydra, so the
     checks that gate a merge (on the locked 1.3, where hydra-zen's launch

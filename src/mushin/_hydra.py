@@ -428,6 +428,24 @@ def launch(
     fields_before = (
         len(dataclasses.fields(config)) if dataclasses.is_dataclass(config) else 0
     )
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.singleton import Singleton
+
+    # The caller's Hydra state, which the launch must leave as it found it.
+    # A launcher whose jobs run in this process (joblib with `n_jobs=1`, or
+    # its threading backend) installs the driver's Singleton state in each
+    # job (`Singleton.set_state`): a deep copy, so the HydraConfig, the
+    # ConfigStore and the rest are new objects once the launch returns, the
+    # HydraConfig holding the sweep's config. A `@hydra.main` app calling
+    # run() lost its own HydraConfig, and a later read of a `${hydra:...}`
+    # override resolved against the sweep's. The objects themselves are put
+    # back, not copies, so a reference the caller holds stays live, and so
+    # is Hydra's plugin registry (`set_state` rescans for plugins, and on
+    # Hydra 1.4 the plugins registered twice warn). The HydraConfig object
+    # is the one Hydra's own jobs set and restore, but a launch that
+    # replaces it leaves the sweep's config in the original too.
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
     with initialized(
         config,
         to_dictconfig=to_dictconfig,
@@ -437,12 +455,22 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        jobs = hydra.multirun(
-            config_name=config_name,
-            task_function=task_function,
-            overrides=list(overrides),
-            with_log_configuration=with_log_configuration,
-        )
+        # Taken inside `initialized`, and put back before it exits, which
+        # then restores GlobalHydra from the backup it took, as it would
+        # have without the launch replacing it.
+        instances = dict(Singleton._instances)
+        try:
+            jobs = hydra.multirun(
+                config_name=config_name,
+                task_function=task_function,
+                overrides=list(overrides),
+                with_log_configuration=with_log_configuration,
+            )
+        finally:
+            # A singleton the launch created (Plugins, on a first launch) is
+            # kept: only the replaced ones go back.
+            Singleton._instances = {**Singleton._instances, **instances}
+            hydra_config.cfg = callers_cfg
     if fields_before and not dataclasses.fields(config):
         import warnings
 

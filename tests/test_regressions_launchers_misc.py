@@ -432,16 +432,14 @@ def _caller_hydra_config(job_name: str):
             dict(launcher="joblib", launcher_config={"n_jobs": 2}), id="joblib-2"
         ),
         pytest.param(
-            dict(launcher="joblib", launcher_config={"n_jobs": 1}),
-            id="joblib-1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="new bug: with n_jobs=1 joblib runs the jobs in the "
-                "caller's process, and run() leaves the sweep's HydraConfig "
-                "installed there, replacing a @hydra.main app's own or "
-                "installing one where there was none; a later read of a "
-                "`${hydra:...}` override then resolves against it",
+            dict(launcher="joblib", launcher_config={"n_jobs": 1}), id="joblib-1"
+        ),
+        pytest.param(
+            dict(
+                launcher="joblib",
+                launcher_config={"n_jobs": 2, "backend": "threading"},
             ),
+            id="joblib-threading",
         ),
     ],
 )
@@ -454,12 +452,18 @@ def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
 ):
     """Whatever HydraConfig the calling process has installed (none, or a
     `@hydra.main` app's own while its body runs), run() leaves it installed
-    as it was, under every launcher.
+    as it was, under every launcher, a launcher that runs its jobs in the
+    caller's process (joblib with ``n_jobs=1``, or with its threading
+    backend where the plugin honours it) included; and Hydra's other
+    singletons are the objects they were (the ConfigStore a caller holds
+    is still the one Hydra reads).
 
-    Regression: none yet; found when a property that reads `${hydra:...}`
-    overrides back passed alone and failed after
-    tests/test_launcher_config.py, whose joblib sweep with n_jobs=1 had left
-    its HydraConfig installed in the test process."""
+    Regression: unreleased (found with this property): joblib's in-process
+    job installs the driver's whole Singleton state, a deep copy, so
+    run(launcher="joblib", launcher_config={"n_jobs": 1}) left the sweep's
+    HydraConfig installed in the caller's process, and a later read of a
+    `${hydra:...}` override resolved against it."""
+    from hydra.core.config_store import ConfigStore
     from hydra.core.hydra_config import HydraConfig
 
     def installed():
@@ -477,11 +481,13 @@ def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
         else:
             HydraConfig.instance().set_config(_caller_hydra_config(caller))
         before = installed()
+        store = ConfigStore.instance()
         _Leaves().run(
             a=multirun([1, 2]),
             working_dir=str(_fresh(tmp_path) / "wd"),
             **launcher_kwargs,
         )
         assert installed() == before
+        assert ConfigStore.instance() is store
     finally:
         HydraConfig.instance().cfg = saved
