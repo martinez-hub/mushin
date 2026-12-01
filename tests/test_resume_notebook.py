@@ -2048,8 +2048,13 @@ def test_an_ipython_shell_resolves_its_cells(tmp_path):
 
 
 def _kernel_session():
-    pytest.importorskip("ipykernel")
-    manager = pytest.importorskip("jupyter_client.manager")
+    # Plain imports, not importorskip: the dev group installs ipykernel (and
+    # with it jupyter_client), so one that fails to import is a broken floor
+    # (ipykernel 6.0 to 6.3 needed an undeclared ipython_genutils), which a
+    # skip would hide.
+    import ipykernel  # noqa: F401 - the kernel the manager starts
+    from jupyter_client import manager
+
     km, kc = manager.start_new_kernel(kernel_name="python3")
 
     def run(code: str) -> str:
