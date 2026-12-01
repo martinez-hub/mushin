@@ -36,6 +36,11 @@ make test                 # full suite, fast hypothesis profile
 make docs-build           # mkdocs build --strict (CI fails on any warning)
 ```
 
+The test suite needs the `eval` extra: without it (no scipy), pytest stops at
+startup with exit code 4 and says so (`tests/conftest.py`). Running the suite
+without the extra is not a supported setup; what a core install needs is
+checked by the core-only CI job's script.
+
 Run one test file or test:
 
 ```bash

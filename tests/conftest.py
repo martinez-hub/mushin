@@ -20,6 +20,22 @@ settings.register_profile("fast", max_examples=10, deadline=None)
 settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
 
 
+def pytest_sessionstart(session):
+    """Stop, saying why, when the `eval` extra is missing: the suite imports
+    mushin's evaluation layer throughout (the registry fixture below, for
+    every test), so without it every test would fail on its own. The suite
+    is run with the extra (`uv sync --extra eval`); what a core install
+    needs is checked by the core-only CI job's script. scipy is the probe:
+    the extra's other module, torchmetrics, comes with pytorch-lightning, a
+    core dependency."""
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        pytest.exit(
+            "the test suite needs the eval extra: uv sync --extra eval", returncode=4
+        )
+
+
 @pytest.fixture()
 def cleandir(tmp_path):
     """Run function in a temporary directory."""
@@ -33,15 +49,7 @@ def cleandir(tmp_path):
 @pytest.fixture(autouse=True)
 def _restore_task_registry():
     """Snapshot and restore the global task registry around every test so that
-    tests which call register_task() don't leak entries into other tests.
-
-    Without the `eval` extra there is no registry to restore, and importing
-    `mushin.benchmark` would fail every test, the core ones too."""
-    from mushin._extras import eval_available
-
-    if not eval_available():
-        yield
-        return
+    tests which call register_task() don't leak entries into other tests."""
     from mushin.benchmark._tasks import _TASKS
 
     snapshot = dict(_TASKS)
