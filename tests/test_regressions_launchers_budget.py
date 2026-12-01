@@ -481,7 +481,8 @@ def test_the_seed_rank_is_the_first_launcher_variable_set(tmp_path, env, base):
     deciding=st.sampled_from(_SEED_RANK_VARS),
     value=_MALFORMED,
     others=st.fixed_dictionaries(
-        {}, optional=dict.fromkeys(_SEED_RANK_VARS, _WELL_FORMED)
+        {},
+        optional=dict.fromkeys(_SEED_RANK_VARS, st.one_of(_WELL_FORMED, _MALFORMED)),
     ),
     base=st.integers(min_value=0, max_value=2**31),
 )
