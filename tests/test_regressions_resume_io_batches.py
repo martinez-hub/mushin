@@ -71,8 +71,9 @@ def _curve(tmp_path_factory):
 
 @_SETTINGS
 @given(
+    # Neither of the curve's variables: `epsilon` plots, as a coordinate.
     metric=st.text(string.ascii_letters + "_", min_size=1, max_size=8).filter(
-        lambda m: m != "result"
+        lambda m: m not in ("result", "epsilon")
     ),
     group=st.none() | st.just("epsilon"),
 )
@@ -86,7 +87,7 @@ def test_a_plot_that_raises_leaves_no_figure_open(_curve, metric, group):
     import matplotlib.pyplot as plt
 
     before = plt.get_fignums()
-    with pytest.raises(Exception):  # any error: the plot raises its own
+    with pytest.raises(KeyError, match=f"No variable named {metric!r}"):
         _curve.plot(metric, group=group)
     assert plt.get_fignums() == before
 

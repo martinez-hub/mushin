@@ -1,0 +1,1 @@
+`mushin.original_cwd()` inside a Hydra run whose launch directory Hydra cannot give now raises Hydra's error, where it returned the process's working directory, which inside a job is the job's own output directory: the wrong place to anchor a path.

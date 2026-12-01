@@ -27,15 +27,15 @@ from hypothesis import strategies as st
 # tests/test_study/ does, on a core install.
 pytest.importorskip("torchmetrics")
 
-import torch  # noqa: E402
-import torchmetrics  # noqa: E402
-from torch.utils.data import DataLoader, TensorDataset  # noqa: E402
+import torch
+import torchmetrics
+from torch.utils.data import DataLoader, TensorDataset
 
-from mushin import Study  # noqa: E402
-from mushin.benchmark import Task  # noqa: E402
-from mushin.benchmark._stats import available_corrections, available_tests  # noqa: E402
-from mushin.study._load import evaluate_checkpoints  # noqa: E402
-from mushin.study._sweep import run_training_sweep  # noqa: E402
+from mushin import Study
+from mushin.benchmark import Task
+from mushin.benchmark._stats import available_corrections, available_tests
+from mushin.study._load import evaluate_checkpoints
+from mushin.study._sweep import run_training_sweep
 
 # Each example launches one or two real sweeps, each in a fresh directory made
 # under tmp_path, a function-scoped fixture the examples share on purpose. The

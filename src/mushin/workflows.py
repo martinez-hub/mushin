@@ -25,10 +25,15 @@ from typing import (
 
 import numpy as np
 from hydra.core.override_parser.overrides_parser import OverridesParser
-from hydra.core.override_parser.types import Quote, QuotedString
+from hydra.core.override_parser.types import (
+    ChoiceSweep,
+    Quote,
+    QuotedString,
+    RangeSweep,
+)
 from hydra.core.utils import JobReturn, JobStatus
 
-from ._console import echo
+from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
@@ -945,7 +950,7 @@ def _read_override(loaded, i: int, text: str, parse, name: str):
             probe = copy.deepcopy(loaded)
             probe.hydra.overrides.task[i] = span
             try:
-                probe.hydra.overrides.task[i]  # noqa: B018 - resolves it
+                probe.hydra.overrides.task[i]  # resolves it
             except Exception:  # noqa: BLE001 - read as written
                 escaped = escaped.replace(span, "\\" + span)
         probe = copy.deepcopy(loaded)
@@ -1845,10 +1850,9 @@ class _TaskRunner:
         call site, counted so the warning names the caller of `__call__`.
         """
         import time
-        import warnings
 
-        # The deadline first, so a warning that raises cannot leave the
-        # process without one.
+        # The deadline first, so the process has one before anything is
+        # reported about it.
         if self._known_deadline() is None:
             _remember_deadline(
                 self.budget_id, time.monotonic() + self.max_total_seconds
@@ -1858,18 +1862,15 @@ class _TaskRunner:
         # submitit), never the warning filters of the process that called
         # run(); the deadline above makes it once per process and run. A
         # filter that turns it into an error (PYTHONWARNINGS=error, which the
-        # workers inherit) must not fail the cell over a degraded budget, so
-        # the error is dropped.
-        try:
-            warnings.warn(
-                f"`max_total_seconds`: {reason}; this worker process times the "
-                "budget from its own first cell, so the budget may not hold "
-                "across worker processes.",
-                UserWarning,
-                stacklevel=stacklevel + 1,
-            )
-        except Warning:
-            pass
+        # workers inherit) must not fail the cell over a degraded budget:
+        # `warn_best_effort` logs it then instead.
+        warn_best_effort(
+            f"`max_total_seconds`: {reason}; this worker process times the "
+            "budget from its own first cell, so the budget may not hold "
+            "across worker processes.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
 
     def _shared_budget_start(self, root: Path) -> tuple[float, bool] | None:
         """``(start, created)``: the sweep's budget start as a ``time.time()``
@@ -2635,7 +2636,6 @@ class _TaskRunner:
         return JobStatus.COMPLETED, dead
 
     def __call__(self, cfg):
-        import warnings
         from pathlib import Path
 
         from ._provenance import (
@@ -2699,22 +2699,20 @@ class _TaskRunner:
             # the job.
             if not self._budget_rank_warned:
                 # A filter that turns this into an error must not fail the
-                # cell over a disabled budget, as in `_budget_fallback`.
-                try:
-                    warnings.warn(
-                        "`max_total_seconds` is disabled for this cell: it runs "
-                        "under a multi-rank launch, as one of several ranks or "
-                        "tasks (SLURM_NTASKS, SUBMITIT_LOCAL_NTASKS or "
-                        "WORLD_SIZE > 1), which check "
-                        "the deadline at different moments and could diverge: "
-                        "DDP could hang at rendezvous, or a late task record "
-                        "the cell skipped. Use the scheduler's time limit "
-                        "(e.g. submitit's `timeout_min`) to bound such jobs.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                except Warning:
-                    pass
+                # cell over a disabled budget, as in `_budget_fallback`:
+                # `warn_best_effort` logs it then instead.
+                warn_best_effort(
+                    "`max_total_seconds` is disabled for this cell: it runs "
+                    "under a multi-rank launch, as one of several ranks or "
+                    "tasks (SLURM_NTASKS, SUBMITIT_LOCAL_NTASKS or "
+                    "WORLD_SIZE > 1), which check "
+                    "the deadline at different moments and could diverge: "
+                    "DDP could hang at rendezvous, or a late task record "
+                    "the cell skipped. Use the scheduler's time limit "
+                    "(e.g. submitit's `timeout_min`) to bound such jobs.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 self._budget_rank_warned = True
         elif self.max_total_seconds is not None:
             # Start the clock first (a no-op once this process knows the
@@ -2810,7 +2808,7 @@ class _TaskRunner:
             token = _CURRENT_RESUME.set(rc) if self.inject_resume else None
             try:
                 result = self.task(cfg)
-            except Exception:  # noqa: BLE001 - durable failed status, then re-raise
+            except Exception:  # durable failed status, then re-raise
                 try:
                     write_status(cwd, status="failed", combo=combo, attempt=rc.attempt)
                 except OSError:
@@ -2864,7 +2862,7 @@ class _TaskRunner:
                 no_metrics=result is None,
             )
             return result
-        except Exception as exc:  # noqa: BLE001 - fail-soft sentinel or re-raise
+        except Exception as exc:  # fail-soft sentinel or re-raise
             if not failed_recorded:
                 # A SETUP-phase failure (combo extraction, the 'running' status
                 # write, pre_task) never reached the task-body handler above, so
@@ -3207,10 +3205,10 @@ class BaseWorkflow:
             param_name = override.get_key_element().split("+")[-1]
             val = override.value()
             if override.is_sweep_override():
-                if hasattr(val, "list"):  # ChoiceSweep (a Glob has no .list)
-                    val = multirun(_unquote(val.list))  # type: ignore
-                elif hasattr(val, "range"):  # RangeSweep: discrete -> a grid axis
-                    val = multirun(list(val.range()))  # type: ignore
+                if isinstance(val, ChoiceSweep):
+                    val = multirun(_unquote(val.list))
+                elif isinstance(val, RangeSweep):  # discrete -> a grid axis
+                    val = multirun(list(val.range()))
                 else:
                     # An IntervalSweep (continuous, for Bayesian sweepers)
                     # cannot form the Cartesian grid to_xarray assembles, and
@@ -4706,15 +4704,15 @@ class BaseWorkflow:
             "job_ids": list(dict.fromkeys(p.job_id.split("_")[0] for p in pending)),
         }
 
-    def jobs_post_process(self):  # pragma: no cover
+    def jobs_post_process(self):
         """Method to extract attributes and metrics relevant to the workflow."""
         raise NotImplementedError()
 
-    def plot(self, **kwargs) -> None:  # pragma: no cover
+    def plot(self, **kwargs) -> None:
         """Plot workflow metrics."""
         raise NotImplementedError()
 
-    def to_xarray(self):  # pragma: no cover
+    def to_xarray(self):
         """Convert workflow data to xArray Dataset or DataArray."""
         raise NotImplementedError()
 
@@ -4876,10 +4874,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         dirs = self.multirun_working_dirs or []
         return representative_record(Path(d) / "mushin_provenance.json" for d in dirs)
 
-    # TODO: add target_job_dirs example
-    #      Document .swap_dims({"job_dir": <...>}) and .set_index(job_dir=[...]).unstack("job_dir")
-    #      for re-indexing based on overrides values
-
     _JOBDIR_NAME: str = "job_dir"
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
     # Per-job `runtime.choices` recovered by `load_from_dir` (job-num order),
@@ -4899,7 +4893,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     multirun_working_dirs: list[Path] | None = None
 
     @staticmethod
-    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any]:  # pragma: no cover
+    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any]:
         """Abstract `staticmethod` for users to define the task that is configured and
         launched by the workflow"""
         raise NotImplementedError()
@@ -5398,7 +5392,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def jobs_post_process(self):
         assert len(self.jobs) > 0
-        # TODO: Make protocol type for JobReturn
         assert isinstance(self.jobs[0], JobReturn)
         self.jobs: list[JobReturn]
 
@@ -6130,7 +6123,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 _seq: Sequence[LoadedValue] = value
                 return [str(_v) if _non_str_sequence(_v) else _v for _v in _seq]
             return str(value)
-        return value  # type: ignore
+        return value
 
     def to_dataframe(self, **to_xarray_kwargs):
         """The sweep results as a tidy long-form ``pandas.DataFrame``.
@@ -6222,7 +6215,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             v = _coerce_list_of_arraylikes(self.metrics[coord_from_metrics])
             v = np.asarray(v)
 
-            if v.ndim > 1:  # pragma: no cover
+            if v.ndim > 1:
                 # assume this coord was repeated across experiments, e.g., "epochs"
                 v = v[0]
             metric_coords[coord_from_metrics] = v
@@ -6643,7 +6636,8 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             if group is None:
                 plots = xdata[metric].plot.line(x="epsilon", ax=ax, **kwargs)
             else:
-                # TODO: xarray.groupby doesn't support multidimensional grouping
+                # `group` takes one name: xarray at the 2024.6.0 floor
+                # cannot group by several.
                 dg = xdata.groupby(group)
                 plots = [
                     grp[metric].plot(x="epsilon", label=name, ax=ax, **kwargs)

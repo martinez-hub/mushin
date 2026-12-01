@@ -92,7 +92,7 @@ if TYPE_CHECKING:  # help static analysers/IDEs see the lazy names
         retrieval_battery,
         segmentation_battery,
     )
-    from .lightning import (  # noqa: F401
+    from .lightning import (
         HydraDDP,
         HydraFSDP,
         MetricsCallback,

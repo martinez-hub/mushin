@@ -621,6 +621,28 @@ def test_a_script_edited_while_it_runs_warns(tmp_path):
         _script_entry(str(path), ns, {"task"}, (ns["task"],))
 
 
+def test_a_stale_script_under_warnings_as_errors_is_logged(tmp_path, caplog):
+    """Under a filter that turns the notice into an error (PYTHONWARNINGS=error,
+    which workers inherit) the record is still taken, and the notice reaches
+    the `mushin` log: the user who asked for the strictest handling still
+    hears that an edit may go unnoticed."""
+    import logging
+
+    from mushin._resume import _script_entry
+
+    path = tmp_path / "mushin_t_live_strict.py"
+    src = "OFFSET = {v}\n\n\ndef task(a):\n    return a + OFFSET\n"
+    ns = _script_ns(path, src.format(v=0))
+    _script_entry(str(path), ns, {"task"}, (ns["task"],))
+    path.write_text(src.format(v=5))  # edited while the sweep runs
+    caplog.set_level(logging.WARNING, logger="mushin")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _script_entry(str(path), ns, {"task"}, (ns["task"],))
+    logged = [r.getMessage() for r in caplog.records if r.name == "mushin"]
+    assert any("changed on disk after this process" in m for m in logged)
+
+
 def test_a_comment_or_docstring_edited_after_import_is_not_stale(project):
     """Only an edit to code makes a loaded module stale: a comment line added
     above its functions, or a docstring reworded, leaves its digest as it was."""

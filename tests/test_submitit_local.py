@@ -1093,7 +1093,11 @@ def test_variables_read_from_the_drivers_environment_leave_cells_to_jobs(
     assert again["v"].values.tolist() == [0.0, 1.0]
 
 
-def test_settling_is_best_effort_under_warnings_as_errors(tmp_path, monkeypatch):
+def test_settling_is_best_effort_under_warnings_as_errors(tmp_path, monkeypatch, capfd):
+    """A filter that turns the driver's notice into an error must not fail
+    the launch (the cells are submitted, and their jobs decide); the notice
+    reaches the `mushin` log instead, which Hydra's logging config sends to
+    the console for the run (it replaces the root handlers, caplog's too)."""
     import warnings
 
     from mushin.workflows import _TaskRunner
@@ -1106,10 +1110,13 @@ def test_settling_is_best_effort_under_warnings_as_errors(tmp_path, monkeypatch)
         raise RuntimeError("cannot settle here")
 
     monkeypatch.setattr(_TaskRunner, "settle_in_driver", broken)
+    capfd.readouterr()  # only what the resume shows
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         again = tasks.record_pid.run(resume=True, **sweep)
     assert again["pid"].values.tolist() == first["pid"].values.tolist()
+    shown = capfd.readouterr()
+    assert re.search(r"2 of 2 cells could not be settled.*here", shown.out + shown.err)
 
 
 def test_the_drivers_judging_shows_no_warning(tmp_path, monkeypatch):

@@ -142,9 +142,12 @@ def test_budget_disabled_under_multi_rank_launch(tmp_path, monkeypatch):
     assert wf.is_complete
 
 
-def test_the_disabled_budget_warning_never_fails_a_cell(tmp_path, monkeypatch):
+def test_the_disabled_budget_warning_never_fails_a_cell(tmp_path, monkeypatch, capfd):
     """A filter that turns the warning into an error (PYTHONWARNINGS=error,
-    which a job inherits) must not fail a cell over a disabled budget."""
+    which a job inherits) must not fail a cell over a disabled budget, and
+    the notice reaches the `mushin` log instead: in a Hydra job, the job's
+    log handlers, which write it to the console (Hydra's logging config
+    replaces the root handlers, caplog's among them, for the run)."""
     import warnings
 
     monkeypatch.setenv("WORLD_SIZE", "2")
@@ -165,6 +168,8 @@ def test_the_disabled_budget_warning_never_fails_a_cell(tmp_path, monkeypatch):
             on_error="nan",
         )
     assert wf.failures == [] and wf.is_complete
+    shown = capfd.readouterr()
+    assert "[mushin][WARNING] - `max_total_seconds` is disabled" in shown.out
 
 
 def test_multi_rank_detection_branches(monkeypatch):

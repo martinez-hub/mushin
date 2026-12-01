@@ -153,12 +153,15 @@ jobs:
         with:
           enable-cache: true
       - name: Clean-env install (inspect-ai + eval extra) and run the adapter tests
+        # `shell: bash` runs the block with pipefail, so the pipeline below
+        # fails when pytest does, not only when tee does.
+        shell: bash
         run: |
           uv venv /tmp/inspect
           uv pip install --python /tmp/inspect/bin/python \
             inspect-ai pytest hypothesis matplotlib ".[eval]"
-          # -W error::pytest.PytestUnraisableExceptionWarning is not enough: the
-          # point is that these must RUN, so fail if any of them skipped.
+          # These must RUN: fail on any failure (pipefail keeps pytest's status
+          # through tee) and on any skip.
           /tmp/inspect/bin/python -m pytest tests/test_examples_inspect_ai.py \
             -p no:cacheprovider -rs -q | tee /tmp/inspect-out.txt
           if grep -q "skipped" /tmp/inspect-out.txt; then
@@ -269,7 +272,10 @@ jobs:
             echo "The PR has the changelog-exempt label, so CHANGELOG.md may be edited."
             exit 0
           fi
-          if git diff --name-only "origin/$BASE_REF...HEAD" -- CHANGELOG.md | grep -q .; then
+          # Taken first, not piped into the test: a failing diff (an unknown
+          # base ref) then fails the step instead of reading as no edit.
+          edited=$(git diff --name-only "origin/$BASE_REF...HEAD" -- CHANGELOG.md)
+          if [ -n "$edited" ]; then
             echo "::error::CHANGELOG.md is assembled from changes/ fragments at release time — don't edit it directly. Add a changes/<id>.<type>.md fragment instead (see changes/README.md). Release PRs (or the towncrier bootstrap): apply the 'changelog-exempt' label."
             exit 1
           fi
@@ -422,6 +428,7 @@ jobs:
       - name: Require every job to have succeeded or been skipped
         env:
           NEEDS: ${{ toJSON(needs) }}
+        shell: bash  # with pipefail: a jq that fails fails the step
         run: |
           bad=$(printf '%s' "$NEEDS" | jq -r '
             to_entries[]

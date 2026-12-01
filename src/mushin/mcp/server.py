@@ -140,7 +140,7 @@ def _safe_load_pt(path: Path):
     if _TORCH_WEIGHTS_ONLY_SAFE:
         try:
             return torch.load(path, map_location="cpu", weights_only=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - the data-only loader below reads it or raises
             pass
     return _data_only_load(path)
 
@@ -175,7 +175,9 @@ def _job_sort_key(hydra_dir: Path, root: Path | None = None):
     if _within_root(run_dir / STATUS_FILE, root):
         try:
             fields = sidecar_job_fields(run_dir, hydra_yaml if yaml_in_root else None)
-        except Exception:  # an unreadable sidecar: the run keeps its other keys
+        except OSError:  # an unreadable sidecar: the run keeps its other keys
+            # (the reader takes a corrupt one as no record; only finding the
+            # file, as `Path.exists` does, can raise, for a permission error)
             fields = None
         if fields is not None:
             return (0, fields[0], "")
@@ -183,7 +185,11 @@ def _job_sort_key(hydra_dir: Path, root: Path | None = None):
         try:
             num, _ = read_hydra_job(hydra_yaml)
             return (0, int(num), "")
-        except Exception:
+        # A file the server did not write: PyYAML and OmegaConf raise outside
+        # their own error types on some malformed YAML (`!!int` alone gives
+        # IndexError, `!!timestamp` AttributeError, a quoted top-level string
+        # AssertionError), and the run is then ordered by its name below.
+        except Exception:  # noqa: BLE001 - malformed YAML raises any type
             pass
     name = hydra_dir.parent.name
     if name.isdigit():
@@ -247,9 +253,11 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         if cfg_file.exists() and _within_root(cfg_file, rootp):
             try:
                 cfg = load_from_yaml(cfg_file)
-            except Exception:
-                # A half-written config (killed job) must not make the whole
-                # experiment unqueryable; the run just reports no config.
+            # A half-written config (killed job) must not make the whole
+            # experiment unqueryable; the run just reports no config. The
+            # catch is broad because the readers raise outside their own
+            # error types on some malformed YAML (see `_job_sort_key`).
+            except Exception:  # noqa: BLE001 - malformed YAML raises any type
                 cfg = None
         metrics: dict = {}
         # Only MetricsCallback-style metric files; never model weights (model.pt,
@@ -259,9 +267,11 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                 continue
             try:
                 metrics[f.stem] = _safe_load_pt(f)
-            except Exception:
-                # Fail closed: never fall back to unsafe (pickle-executing)
-                # loading; just skip metrics we cannot safely read.
+            # Fail closed: never fall back to unsafe (pickle-executing)
+            # loading; just skip metrics we cannot safely read. Unpickling
+            # bytes the server did not write can raise any exception (pickle's
+            # documentation says so), as can a damaged zip archive.
+            except Exception:  # noqa: BLE001 - unpickling raises any type
                 continue
         # Workflow sweeps store their metrics in a JSON sidecar, not .pt files;
         # read_metrics_sidecar is corrupt-guarded (returns None) and pure JSON,

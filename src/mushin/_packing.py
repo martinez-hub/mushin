@@ -78,19 +78,17 @@ def pin_gpu_round_robin(num_gpus: int, job_index: int | None = None) -> int:
             raise no_index
         job_index = int(job.num)
 
-    try:
-        import torch
+    # torch is a core dependency, imported here so `import mushin` stays light.
+    import torch
 
-        if torch.cuda.is_initialized():
-            raise RuntimeError(
-                "pin_gpu_round_robin: CUDA is already initialized in this process, "
-                "so setting CUDA_VISIBLE_DEVICES now has no effect. Call it at the "
-                "top of your task function, before any CUDA use. In a sweep, make "
-                "sure each job runs in a fresh worker process, as reused workers keep "
-                "the first job's GPU. See the GPU-packing guide."
-            )
-    except ImportError:  # pragma: no cover
-        pass
+    if torch.cuda.is_initialized():
+        raise RuntimeError(
+            "pin_gpu_round_robin: CUDA is already initialized in this process, "
+            "so setting CUDA_VISIBLE_DEVICES now has no effect. Call it at the "
+            "top of your task function, before any CUDA use. In a sweep, make "
+            "sure each job runs in a fresh worker process, as reused workers keep "
+            "the first job's GPU. See the GPU-packing guide."
+        )
 
     slot = job_index % num_gpus
 

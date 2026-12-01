@@ -71,10 +71,8 @@ _NONFINITE_VALUES = {"inf": float("inf"), "-inf": float("-inf")}
 
 
 def _is_list_config(v: Any) -> bool:
-    try:
-        from omegaconf import ListConfig
-    except ImportError:  # pragma: no cover - a core dependency
-        return False
+    from omegaconf import ListConfig
+
     return isinstance(v, ListConfig)
 
 

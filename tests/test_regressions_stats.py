@@ -31,15 +31,15 @@ from hypothesis import strategies as st
 # tests/test_benchmark/ does, on a core install.
 pytest.importorskip("torchmetrics")
 
-import xarray as xr  # noqa: E402
+import xarray as xr
 
-from mushin.benchmark import (  # noqa: E402
+from mushin.benchmark import (
     BenchmarkResult,
     IncompleteSweepError,
     compare_methods,
 )
-from mushin.benchmark._aggregate import to_dataset  # noqa: E402
-from mushin.benchmark._stats import (  # noqa: E402
+from mushin.benchmark._aggregate import to_dataset
+from mushin.benchmark._stats import (
     _CORRECTIONS,
     available_corrections,
     available_tests,

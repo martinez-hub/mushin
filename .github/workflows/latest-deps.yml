@@ -79,6 +79,7 @@ jobs:
       # this files is Hydra's or OmegaConf's.
       - name: Install Hydra's newest pre-releases
         if: matrix.prerelease
+        shell: bash  # with pipefail: a failing `uv pip list` fails the step
         run: |
           uv pip install --prerelease=explicit --upgrade \
             "hydra-core>=0.0.0.dev0" "omegaconf>=0.0.0.dev0" \
@@ -87,14 +88,25 @@ jobs:
 
       # What actually changed versus the committed lock. Printed before the tests
       # so a failure can be read against it without digging through the diff.
+      # The diff is taken into a variable first, so a failing `git diff`
+      # fails the step, and an empty result prints the fallback line (a pipe
+      # into head always succeeded, so its `||` never ran). grep exits 1 when
+      # nothing matched, an unchanged lock; only a status above 1 is an error.
       - name: Diff against the committed lock
+        shell: bash
         run: |
-          echo '### Versions differing from `uv.lock`' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          git diff --no-color -U0 uv.lock \
-            | grep -E '^[+-]version = |^[+-]name = ' \
-            | head -80 >> "$GITHUB_STEP_SUMMARY" || echo '(no version changes)' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          diff=$(git diff --no-color -U0 uv.lock)
+          changes=$(grep -E '^[+-]version = |^[+-]name = ' <<< "$diff" || [ $? -eq 1 ])
+          {
+            echo '### Versions differing from `uv.lock`'
+            echo '```'
+            if [ -n "$changes" ]; then
+              head -80 <<< "$changes"
+            else
+              echo '(no version changes)'
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run tests
         id: tests
