@@ -54,6 +54,12 @@ makes the stochastic range test skip on re-runs and reuse the exact found value.
 The suggestion is written to `<trainer.default_root_dir>/mushin_lr_pin.yaml` and set on
 `module.lr` (use `lr_attr=` for a different attribute).
 
+A pin file is read back only as a tuner wrote it: a mapping holding the found
+value (`found_max_device_batch`, an integer >= 1; `learning_rate`, a finite
+number > 0). Any other file at `pin_path` (one edited by hand into something
+else, or not YAML at all) is refused with an error that names it and says to
+delete it or pass `retune=True`, before any search runs.
+
 ## Caveats
 
 - **Opt-in and explicit.** Both run real training steps and mutate then reset

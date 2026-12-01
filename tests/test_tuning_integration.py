@@ -172,26 +172,29 @@ def test_real_fit_uses_applied_learning_rate(tmp_path):
     assert m.step_lrs and all(abs(x - 0.05) < 1e-9 for x in m.step_lrs)
 
 
-def test_real_lr_find_pins_a_finite_learning_rate(tmp_path):
-    """A REAL Tuner.lr_find run (no monkeypatch, no pre-written pin) pins a finite,
-    positive learning rate and applies it. Uses signal-bearing data so lr_find has a
-    well-behaved loss curve; if it still yields no suggestion, the real path must
-    surface the documented RuntimeError (never a silent/garbage value)."""
-    import math
+class _SignalDM(__import__("pytorch_lightning").LightningDataModule):
+    """A linear signal with a little noise, the same on every run: lr_find
+    then sees a well-behaved loss curve. ``batches`` batches of 16 per
+    epoch; lr_find stops at the end of the epoch whatever its
+    ``num_training``."""
 
+    def __init__(self, batches):
+        super().__init__()
+        self.batches = batches
+
+    def train_dataloader(self):
+        g = torch.Generator().manual_seed(0)
+        n = 16 * self.batches
+        x = torch.randn(n, 4, generator=g)
+        w = torch.tensor([[1.0], [-2.0], [0.5], [3.0]])
+        y = x @ w + 0.01 * torch.randn(n, 1, generator=g)
+        return DataLoader(TensorDataset(x, y), batch_size=16)
+
+
+def _cpu_trainer():
     import pytorch_lightning as pl
 
-    from mushin._tuning import _read_pin, tune_learning_rate
-
-    class _SignalDM(pl.LightningDataModule):
-        def train_dataloader(self):
-            x = torch.randn(256, 4)
-            w = torch.tensor([[1.0], [-2.0], [0.5], [3.0]])
-            y = x @ w + 0.01 * torch.randn(256, 1)
-            return DataLoader(TensorDataset(x, y), batch_size=16)
-
-    m = _BatchRecorder(lr=0.001)
-    trainer = pl.Trainer(
+    return pl.Trainer(
         max_epochs=1,
         accelerator="cpu",
         logger=False,
@@ -199,21 +202,54 @@ def test_real_lr_find_pins_a_finite_learning_rate(tmp_path):
         enable_progress_bar=False,
         enable_model_summary=False,
     )
-    try:
-        pin = tune_learning_rate(
-            trainer,
-            m,
-            _SignalDM(),
+
+
+def test_real_lr_find_pins_a_finite_learning_rate(tmp_path):
+    """A REAL Tuner.lr_find run (no monkeypatch, no pre-written pin) pins a
+    finite, positive learning rate, applies it, and a second call reuses the
+    pin. lr_find suggests from the losses past its first 10 steps and before
+    its last, so it runs 40 steps here, over seeded data and weights: a
+    suggestion every time, on every machine."""
+    import math
+
+    from mushin._tuning import _read_pin, tune_learning_rate
+
+    torch.manual_seed(0)
+    m = _BatchRecorder(lr=0.001)
+    pin = tune_learning_rate(
+        _cpu_trainer(),
+        m,
+        _SignalDM(batches=64),
+        pin_path=tmp_path / "lr.yaml",
+        num_training=40,
+        min_lr=1e-5,
+        max_lr=1.0,
+    )
+    assert pin.learning_rate > 0 and math.isfinite(pin.learning_rate)
+    assert m.lr == pin.learning_rate
+    assert _read_pin(tmp_path / "lr.yaml")["learning_rate"] == pin.learning_rate
+
+    again = _BatchRecorder(lr=0.001)
+    reused = tune_learning_rate(
+        _cpu_trainer(), again, _SignalDM(batches=64), pin_path=tmp_path / "lr.yaml"
+    )
+    assert reused == pin and again.lr == pin.learning_rate
+
+
+def test_real_lr_find_with_too_few_steps_says_so_and_pins_nothing(tmp_path):
+    """Too few lr_find steps for a suggestion (8: under the 10 it skips at
+    the start) raise the documented RuntimeError, and no pin is written."""
+    from mushin._tuning import tune_learning_rate
+
+    torch.manual_seed(0)
+    with pytest.raises(RuntimeError, match="no learning-rate suggestion"):
+        tune_learning_rate(
+            _cpu_trainer(),
+            _BatchRecorder(lr=0.001),
+            _SignalDM(batches=64),
             pin_path=tmp_path / "lr.yaml",
             num_training=8,
             min_lr=1e-5,
             max_lr=1.0,
         )
-    except RuntimeError as e:
-        assert "no learning-rate suggestion" in str(e)
-        # Visibly skip rather than silently green-pass, so a regression that
-        # stops lr_find from ever producing a suggestion is noticed.
-        pytest.skip(f"lr_find produced no suggestion in this environment: {e}")
-    assert pin.learning_rate > 0 and math.isfinite(pin.learning_rate)
-    assert m.lr == pin.learning_rate
-    assert _read_pin(tmp_path / "lr.yaml")["learning_rate"] == pin.learning_rate
+    assert not (tmp_path / "lr.yaml").exists()

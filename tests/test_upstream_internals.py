@@ -1,13 +1,15 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen
-and submitit, and the helpers in `mushin._hydra` that keep it working across
-their releases.
+"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen,
+submitit and Lightning, and the helpers in `mushin._hydra` that keep it
+working across their releases.
 
 `src/mushin/_hydra.py` holds those uses where it can. The few that stay
 elsewhere are listed in `ALLOWED`, each with the reason, and the scan below
 fails on any use not listed and on a listed one that is gone, so the next
-upstream release has one list to check.
+upstream release has one list to check. Lightning's stay in
+`mushin.lightning`: `_hydra.py` is imported by `import mushin`, which must not
+load Lightning.
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ UPSTREAM = (
     "hydra_zen",
     "submitit",
     "hydra_plugins.hydra_submitit_launcher",
+    "pytorch_lightning",
+    "lightning_fabric",
 )
 
 #: Each upstream internal used outside `mushin._hydra`, by file, and why it
@@ -91,6 +95,31 @@ ALLOWED: dict[str, dict[str, str]] = {
             "reads why one ended (tests/test_submitit_local.py runs them).",
         ),
     },
+    "src/mushin/lightning/launchers.py": {
+        "pytorch_lightning.strategies.launchers.subprocess_script."
+        "_SubprocessScriptLauncher": "HydraDDP and HydraFSDP start their child "
+        "ranks with a subclass of Lightning's own subprocess launcher, which "
+        "they install from `_configure_launcher` as Lightning's strategies "
+        "do: Lightning has no public hook for how a strategy starts its "
+        "ranks (tests/test_lightning_hydra_ddp.py runs it on two ranks).",
+        **dict.fromkeys(
+            (
+                "pytorch_lightning.strategies.launchers.subprocess_script."
+                "_launch_process_observer",
+                "lightning_fabric.utilities.distributed._set_num_threads_if_needed",
+            ),
+            "The base launcher's lifecycle, mirrored: reap the child ranks when "
+            "rank 0 dies, and cap each rank's threads. Imported under a guard, "
+            "so a Lightning that moves one still imports; the launcher then "
+            "warns at launch, and tests/test_lightning_launchers.py fails on "
+            "it.",
+        ),
+        "self._launcher": "The strategy's launcher, which Lightning's "
+        "strategies set in `_configure_launcher`, the hook a strategy "
+        "overrides to choose how its ranks start; the reattach mixin sets "
+        "its own there (tests/test_lightning_launchers.py fails when DDP's "
+        "or FSDP's strategy stops having either).",
+    },
     "src/mushin/_jobs.py": {
         "submitit.local._local": "The module a submitit_local job's controller "
         "runs, which `show` looks for in the process table to tell whether a "
@@ -126,10 +155,10 @@ def _names_private_module(text: str) -> bool:
     )
 
 
-def _defined_private_names(tree: ast.AST) -> set[str]:
+def _defined_private_names(tree: ast.AST, *, set_on_self: bool = True) -> set[str]:
     """The private attribute names a module's classes define: methods and
-    class attributes in a class body, and attributes set on ``self`` or
-    ``cls``."""
+    class attributes in a class body, and (unless ``set_on_self`` is False)
+    attributes set on ``self`` or ``cls``."""
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
@@ -146,7 +175,8 @@ def _defined_private_names(tree: ast.AST) -> set[str]:
                     targets = []
                 names.update(t for t in targets if _private(t))
         elif (
-            isinstance(node, ast.Attribute)
+            set_on_self
+            and isinstance(node, ast.Attribute)
             and isinstance(node.ctx, ast.Store)
             and isinstance(node.value, ast.Name)
             and node.value.id in ("self", "cls")
@@ -164,25 +194,64 @@ def _package_roots(name: str) -> list[Path]:
     return [Path(p) for p in getattr(module, "__path__", [])]
 
 
+def _defined_in(roots, *, set_on_self: bool = True) -> set[str]:
+    names: set[str] = set()
+    for root in roots:
+        for f in root.rglob("*.py"):
+            try:
+                tree = ast.parse(f.read_bytes())
+            except (SyntaxError, ValueError):
+                continue
+            names |= _defined_private_names(tree, set_on_self=set_on_self)
+    return names
+
+
+@functools.cache
+def _upstream_private_names() -> frozenset[str]:
+    return frozenset(_defined_in(r for name in UPSTREAM for r in _package_roots(name)))
+
+
 @functools.cache
 def _foreign_private_names() -> frozenset[str]:
     """Private attribute names that upstream classes define and mushin's do
     not, so ``obj._name`` with such a name, on an object of any type, reads
     an upstream internal (``job_return._return_value``)."""
+    return _upstream_private_names() - frozenset(_defined_in([SRC]))
 
-    def defined(roots):
-        names: set[str] = set()
-        for root in roots:
-            for f in root.rglob("*.py"):
-                try:
-                    names |= _defined_private_names(ast.parse(f.read_bytes()))
-                except (SyntaxError, ValueError):
-                    pass
-        return names
 
-    upstream = defined(r for name in UPSTREAM for r in _package_roots(name))
-    ours = defined([SRC])
-    return frozenset(upstream - ours)
+@functools.cache
+def _foreign_settable_names() -> frozenset[str]:
+    """Private attribute names that upstream classes define and mushin's
+    classes do not declare (as a method or class attribute), so a class tied
+    to an upstream one (`_upstream_bound`) that sets ``self._name`` sets an
+    upstream internal (``self._launcher`` on a Lightning strategy). Its own
+    writes are not counted as declaring the name, or the rule would excuse
+    itself."""
+    return _upstream_private_names() - frozenset(_defined_in([SRC], set_on_self=False))
+
+
+def _upstream_bound(tree: ast.AST, origins: dict[str, str]) -> list[ast.ClassDef]:
+    """A module's classes whose ``self`` is an upstream object: those with an
+    upstream base, those with such a class of the module as a base, and the
+    mixins listed beside an upstream base (``class HydraDDP(_Mixin,
+    DDPStrategy)``), to a fixed point."""
+    classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    bound: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, node in classes.items():
+            local = [
+                b.id for b in node.bases if isinstance(b, ast.Name) and b.id in classes
+            ]
+            upstream = any(_resolved(b, origins) is not None for b in node.bases)
+            if name not in bound and (upstream or bound.intersection(local)):
+                bound.add(name)
+                changed = True
+            if name in bound and not bound.issuperset(local):
+                bound.update(local)  # its mixins share its `self`
+                changed = True
+    return [classes[name] for name in sorted(bound)]
 
 
 def _origins(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
@@ -252,16 +321,32 @@ def _resolved(node: ast.AST, origins: dict[str, str]) -> str | None:
     return dotted
 
 
-def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]:
+def _private_uses(
+    path: Path,
+    foreign: frozenset[str] = frozenset(),
+    settable: frozenset[str] = frozenset(),
+) -> set[str]:
     """Upstream internals ``path`` reaches: a private module or name it
     imports from upstream; a private attribute of anything that resolves to
     an upstream name (`_resolved`: through attribute chains, calls and local
     aliases); a private attribute named in ``foreign`` (one only upstream
     classes define), read off any other object but ``self``/``cls`` or by
-    name (``getattr(job, "_name")``), reported as ``._name``; and a string
-    naming an upstream private module (a ``_target_``)."""
+    name (``getattr(job, "_name")``), reported as ``._name``; a private
+    attribute named in ``settable`` set on ``self``/``cls`` in a class tied
+    to an upstream one (`_upstream_bound`), reported as ``self._name``; and
+    a string naming an upstream private module (a ``_target_``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     origins, found = _origins(tree)
+    for cls in _upstream_bound(tree, origins):
+        for node in ast.walk(cls):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("self", "cls")
+                and node.attr in settable
+            ):
+                found.add(f"self.{node.attr}")
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and _private(node.attr):
             owner = _resolved(node.value, origins)
@@ -324,8 +409,9 @@ def _sources() -> list[Path]:
 def test_upstream_internals_are_used_only_where_listed():
     found = {}
     foreign = _foreign_private_names()
+    settable = _foreign_settable_names()
     for path in _sources():
-        uses = _private_uses(path, foreign)
+        uses = _private_uses(path, foreign, settable)
         if uses:
             found[path.relative_to(ROOT).as_posix()] = uses
     allowed = {f: set(uses) for f, uses in ALLOWED.items()}
@@ -419,12 +505,55 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
     }
 
 
+def test_the_scan_finds_an_upstream_attribute_set_on_self(tmp_path):
+    """A class tied to an upstream one (a subclass, a subclass of one, or a
+    mixin listed beside one) that sets an upstream-only private attribute on
+    ``self`` or ``cls`` sets an upstream internal; a class of mushin's own
+    may use the same name for its own attribute."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            from hydra.core.singleton import Singleton
+
+            class Mixin:
+                def set(self):
+                    self._instances = {}
+                    self._mine = 1
+
+            class Sub(Mixin, Singleton):
+                def go(self):
+                    self._state = None
+
+            class SubSub(Sub):
+                @classmethod
+                def go(cls):
+                    del cls._by_name
+
+            class Unrelated:
+                def go(self):
+                    self._instances = {}
+            """
+        )
+    )
+    settable = frozenset({"_instances", "_state", "_by_name"})
+    assert _private_uses(probe, frozenset(), settable) == {
+        "self._instances",
+        "self._state",
+        "self._by_name",
+    }
+
+
 def test_the_scan_knows_upstreams_private_attributes():
     """The names the scan looks for off any object come from upstream's own
     classes; if that read came back empty, every such use would pass."""
     foreign = _foreign_private_names()
     assert {"_return_value", "_sub_jobs", "_instances"} <= foreign
     assert "_task_resolves" not in foreign  # mushin's own
+    # One mushin sets on a Lightning strategy, and so does not read as
+    # foreign, but does not declare: setting it is still flagged.
+    assert "_launcher" not in foreign
+    assert "_launcher" in _foreign_settable_names()
 
 
 def test_the_boundary_imports_nothing_heavy_at_module_level():

@@ -2,6 +2,15 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
+"""HydraDDP end to end: each test launches a real second rank as a child
+process (`python -m mushin.lightning._pl_main`), from the job's saved config.
+
+The two ranks run on two GPUs where the host has them, and otherwise on the
+CPU, where Lightning runs DDP over gloo; mushin's launcher has no CUDA code,
+so the CPU run checks the same launch, reattach and teardown.
+"""
+
+import os
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +21,7 @@ from hydra_zen import builds, instantiate, launch, load_from_yaml, make_config
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Trainer
 
+from mushin import multirun
 from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.lightning import HydraDDP
 from mushin.lightning._pl_main import task as pl_main_task
@@ -21,15 +31,25 @@ from mushin.testing.lightning import (
     SimpleLightningModule,
     SimpleLightningModuleNoData,
 )
+from mushin.workflows import MultiRunMetricsWorkflow
 
-if torch.cuda.device_count() < 2:
-    pytest.skip("Need at least 2 GPUs to test", allow_module_level=True)
+ACCELERATOR = "gpu" if torch.cuda.device_count() >= 2 else "cpu"
+
+TESTS = Path(__file__).resolve().parent
+
+
+@pytest.fixture(autouse=True)
+def _ranks_can_import_the_test_callbacks(monkeypatch):
+    """A child rank imports `_ddp_tasks` by name. It inherits os.environ but
+    not pytest's `pythonpath`, so put tests/ on its PYTHONPATH."""
+    path = [str(TESTS), os.environ.get("PYTHONPATH", "")]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
 
 
 TrainerConfig = builds(
     Trainer,
     max_epochs=1,
-    accelerator="auto",
+    accelerator=ACCELERATOR,
     devices="${devices}",
     strategy=builds(HydraDDP),
     fast_dev_run=True,
@@ -229,3 +249,55 @@ def test_ddp_with_hydra_runjob(num_jobs):
 
     subrocess_yamls = list(Path.cwd().glob("**/.pl_hydra_rank_1/config.yaml"))
     assert len(subrocess_yamls) == num_jobs
+
+
+class _TrainsOnTwoRanks(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        torch.manual_seed(seed)
+        trainer.fit(module)
+        return dict(
+            val=float(trainer.callback_metrics["val_number_metric"]),
+            world_size=float(trainer.world_size),
+        )
+
+
+def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
+    """A mushin sweep whose task trains with HydraDDP on two ranks: each cell
+    completes with both ranks in its process group, rank 1 is started from
+    that cell's own saved config, the metrics file is written once, by rank
+    0, and the sweep reloads from its directory as it ran."""
+    from _ddp_tasks import RankNamedMetricsCallback
+
+    trainer = builds(
+        Trainer,
+        max_epochs=1,
+        accelerator=ACCELERATOR,
+        devices="${devices}",
+        strategy=builds(HydraDDP),
+        fast_dev_run=True,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[builds(RankNamedMetricsCallback)],
+    )
+    wd = tmp_path / "sweep"
+    # HydraDDP starts rank 1 from the job's saved config, so `trainer` and
+    # `module` are declarative config keys, not values given to run().
+    config = make_config(
+        trainer=trainer, module=builds(SimpleLightningModule), devices=2
+    )
+    wf = _TrainsOnTwoRanks(config)
+    wf.run(seed=multirun([0, 1]), working_dir=str(wd))
+    ran = wf.to_xarray()
+    assert ran["world_size"].values.tolist() == [2.0, 2.0]
+    assert ran["val"].values.tolist() == [1.0, 1.0]
+    for job in wf.multirun_working_dirs:
+        job = Path(job)
+        written = sorted(p.name for p in job.glob("fit_*metrics.pt"))
+        assert written == ["fit_rank0_metrics.pt"], job
+        rank_1 = load_from_yaml(job / ".pl_hydra_rank_1" / "config.yaml")
+        assert rank_1.seed == load_from_yaml(job / ".hydra" / "config.yaml").seed
+
+    reloaded = _TrainsOnTwoRanks().load_from_dir(wd, "mushin_metrics.json")
+    assert reloaded.to_xarray().equals(ran)

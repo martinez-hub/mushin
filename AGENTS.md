@@ -56,9 +56,12 @@ uv run --extra eval --extra viz --extra netcdf \
     pytest --nbmake docs/notebooks/ -p no:cacheprovider
 ```
 
-Tests marked `real_data` or `cluster` are deselected by default (they download
-data or need a SLURM cluster). The `HydraDDP` tests skip without two GPUs. A
-local pass therefore does not cover them, and you should not claim it does.
+Tests marked `real_data` are deselected by default (they download data). The
+`HydraDDP` tests run two ranks, on two GPUs where a host has them, else on the
+CPU over gloo (on Linux, macOS and Windows alike). No test runs multi-node DDP
+or `HydraFSDP` end to end (FSDP needs GPUs): `docs/guides/multinode.md` and
+`examples/sharding_fsdp_multirun.py` are their manual checks. A local pass
+therefore does not cover these, and you should not claim it does.
 
 ## Layout
 
@@ -112,7 +115,9 @@ local pass therefore does not cover them, and you should not claim it does.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen or submitit (`hydra._internal`,
   `omegaconf._utils`, `JobReturn._return_value`) is reached through a helper
-  there, or listed with its reason in `tests/test_upstream_internals.py`.
+  there, or listed with its reason in `tests/test_upstream_internals.py`;
+  one of Lightning's (`_SubprocessScriptLauncher`) is listed there, since
+  `_hydra.py` must not import Lightning.
   Its scan of `src/` fails on any other private import from upstream, string
   naming an upstream private module, or private attribute that only
   upstream's classes define, read off any object. Read YAML back through

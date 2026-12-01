@@ -206,6 +206,86 @@ def test_the_accelerator_record_names_the_device_the_run_had(
         assert device is None
 
 
+_QUERY_ERRORS = st.sampled_from(
+    [
+        # cuDNN loaded at another version than torch was built with.
+        RuntimeError("cuDNN version incompatibility"),
+        # A torch another thread of a threaded launcher is still importing.
+        AttributeError("partially initialized module 'torch'"),
+        AssertionError("Torch not compiled with CUDA enabled"),
+    ]
+)
+
+
+def _torch_whose_queries_fail(failing, error):
+    """A loaded torch with CUDA initialized and cuDNN present, each of whose
+    ``cuda``, ``cudnn`` and ``device`` queries raises ``error`` when named in
+    ``failing``."""
+
+    def answer(field, value):
+        def query(*args):
+            if field in failing:
+                raise error
+            return value
+
+        return query
+
+    class Version:
+        cuda = property(lambda self: answer("cuda", "12.1")())
+
+    return SimpleNamespace(
+        version=Version(),
+        backends=SimpleNamespace(
+            cudnn=SimpleNamespace(
+                is_available=lambda: True, version=answer("cudnn", 90100)
+            ),
+            mps=SimpleNamespace(is_available=lambda: False),
+        ),
+        cuda=SimpleNamespace(
+            is_initialized=lambda: True,
+            get_device_name=answer("device", "NVIDIA A100"),
+        ),
+    )
+
+
+@given(
+    failing=st.sets(st.sampled_from(["cuda", "cudnn", "device"])),
+    error=_QUERY_ERRORS,
+)
+@example(failing={"cudnn"}, error=RuntimeError("cuDNN version incompatibility"))
+def test_a_failed_accelerator_query_is_recorded_as_failed_and_not_kept(failing, error):
+    """Whichever of the accelerator's queries raise, the record holds every
+    other answer, None for each that failed, and an ``error`` naming exactly
+    those fields and why; and such a record is not kept for the worker's
+    later cells, which ask again.
+
+    Regression: none released; found in review. A failed query left its
+    field None with no reason, which the record's own docstring defines as a
+    CPU-only build or no device, and the answer was cached for every later
+    cell of the worker."""
+    from mushin import _provenance
+
+    torch = _torch_whose_queries_fail(failing, error)
+    answers = {"cuda": "12.1", "cudnn": 90100, "device": "NVIDIA A100"}
+    with (
+        mock.patch.object(_provenance, "_loaded_torch", lambda: torch),
+        mock.patch.object(_provenance, "_ACCELERATOR_SEEN", {}) as seen,
+    ):
+        record = _provenance._seen_accelerator()
+        kept = dict(seen)
+    for field, value in answers.items():
+        assert record[field] == (None if field in failing else value)
+    if failing:
+        reason = f"{type(error).__name__}: {error}"
+        assert record["error"] == "; ".join(
+            f"{field}: {reason}" for field in answers if field in failing
+        )
+        assert kept == {}
+    else:
+        assert "error" not in record
+        assert kept == {True: record}
+
+
 # --- tuning pins (#118) ---------------------------------------------------------
 
 _KEY = "found_max_device_batch"
@@ -218,7 +298,8 @@ _JUNK = st.one_of(
     ),
 )
 # A pin no tuner could have written: its top level a list, a mapping without
-# the key, or the key holding no usable batch size.
+# the key, or the key holding no usable batch size (a tuner writes an
+# integer >= 1: not a float to truncate, a bool, or a string to parse).
 _MALFORMED_BATCH_PINS = st.one_of(
     st.lists(st.integers(), max_size=3),
     st.dictionaries(
@@ -226,6 +307,14 @@ _MALFORMED_BATCH_PINS = st.one_of(
     ),
     _JUNK.map(lambda v: {_KEY: v}),
     st.integers(max_value=0).map(lambda v: {_KEY: v}),
+    st.sampled_from([64.5, 64.0, True, "64", float("inf")]).map(lambda v: {_KEY: v}),
+)
+# A learning rate no tuner could have written: not a number, or one that is
+# not finite and > 0.
+_MALFORMED_LEARNING_RATES = st.one_of(
+    _JUNK,
+    st.sampled_from([float("inf"), float("-inf"), float("nan"), True, "0.001"]),
+    st.floats(max_value=0.0) | st.integers(max_value=0),
 )
 
 
@@ -282,27 +371,21 @@ def test_a_malformed_batch_pin_is_refused_with_how_to_recover(
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "new bug: tune_learning_rate float()s a pinned value unguarded, so a "
-        "list, a mapping or null raises TypeError (a word, a bare ValueError) "
-        "instead of the 'delete it or pass retune=True' error #147 gave the "
-        "batch pin"
-    ),
-)
 @_PER_EXAMPLE_DIRS
-@given(value=_JUNK)
+@given(value=_MALFORMED_LEARNING_RATES)
 @example(value=[0.001])
+@example(value=float("nan"))
 def test_a_malformed_learning_rate_pin_is_refused_with_how_to_recover(
     tmp_path, no_search, value
 ):
-    """A learning-rate pin whose value is not a number is refused with an
-    error that says to delete it or pass ``retune=True``, as a batch pin's
-    is, before any search.
+    """A learning-rate pin whose value is not a finite number > 0 is refused
+    with an error that says to delete it or pass ``retune=True``, as a batch
+    pin's is, before any search.
 
-    Regression: none yet; found by this property (the batch pin got this
-    error in 0.10.1, #147, and the learning-rate pin did not)."""
+    Regression: none released; found by this property (the batch pin got
+    this error in 0.10.1, #147; the learning-rate pin float()ed its value
+    unguarded, so a list, a mapping or null raised TypeError, and a word a
+    bare ValueError)."""
     from mushin._tuning import tune_learning_rate
 
     with pytest.raises(ValueError, match="delete it or pass retune=True"):
@@ -314,45 +397,149 @@ def test_a_malformed_learning_rate_pin_is_refused_with_how_to_recover(
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "new bug: a pin file holding a bare scalar raises OSError('Invalid "
-        "loaded object type') from the YAML read instead of the 'delete it or "
-        "pass retune=True' error"
-    ),
+def _tune(tuner, pin_path):
+    """Run ``tuner`` ("batch" or "lr") against the pin at ``pin_path``."""
+    from mushin._tuning import tune_batch_size, tune_learning_rate
+
+    if tuner == "batch":
+        return tune_batch_size(
+            SimpleNamespace(callbacks=[]),
+            _Module(),
+            None,
+            effective_batch_size=4,
+            num_devices=1,
+            pin_path=pin_path,
+        )
+    return tune_learning_rate(
+        SimpleNamespace(callbacks=[]), _Module(), None, pin_path=pin_path
+    )
+
+
+@pytest.mark.parametrize(
+    ("tuner", "key", "value"),
+    [
+        ("batch", _KEY, True),
+        ("batch", _KEY, False),
+        ("batch", _KEY, 64.0),
+        ("batch", _KEY, 64.5),
+        ("lr", "learning_rate", True),
+    ],
 )
+def test_a_pin_of_a_type_no_tuner_writes_is_refused(
+    tmp_path, no_search, tuner, key, value
+):
+    """A pinned value must be of the type a tuner writes: a batch size an
+    int >= 1, a learning rate an int or float. A bool (YAML's ``true``,
+    which int() and float() read as 1) is neither, and a float batch size
+    is refused whole or not, rather than truncated."""
+    with pytest.raises(ValueError, match="delete it or pass retune=True"):
+        _tune(tuner, _pinned(tmp_path, {key: value}))
+
+
+@pytest.mark.parametrize(("pinned", "used"), [(1, 1.0), (0.003, 0.003)])
+def test_a_learning_rate_pin_holding_an_int_or_a_float_is_used(
+    tmp_path, no_search, pinned, used
+):
+    """A learning-rate pin holding an int is a number too, and is used as
+    its float."""
+    module = _Module()
+    from mushin._tuning import tune_learning_rate
+
+    pin = tune_learning_rate(
+        SimpleNamespace(callbacks=[]),
+        module,
+        None,
+        pin_path=_pinned(tmp_path, {"learning_rate": pinned}),
+    )
+    assert pin.learning_rate == used and type(pin.learning_rate) is float
+    assert module.lr == used
+
+
 @_PER_EXAMPLE_DIRS
 @given(
-    value=st.one_of(st.integers(), st.text(string.ascii_letters, min_size=1)),
+    value=st.one_of(
+        st.integers(),
+        st.floats(),
+        st.text(string.ascii_letters, min_size=1),
+        st.booleans(),
+    ),
     tuner=st.sampled_from(["batch", "lr"]),
 )
 @example(value=64, tuner="batch")
+@example(value="just a string", tuner="lr")
 def test_a_pin_holding_a_bare_value_is_refused_with_how_to_recover(
     tmp_path, no_search, value, tuner
 ):
     """A pin file whose top level is a bare value (``64``) is refused as
     any other malformed pin is.
 
-    Regression: none yet; found by this property (#118 covered a list at
-    the top level, not a scalar)."""
-    from mushin._tuning import tune_batch_size, tune_learning_rate
-
-    pin = _pinned(tmp_path, value)
+    Regression: none released; found by this property (#118 covered a list
+    at the top level, not a scalar, which the YAML read refused with an
+    OSError: "Invalid loaded object type")."""
     with pytest.raises(ValueError, match="delete it or pass retune=True"):
-        if tuner == "batch":
-            tune_batch_size(
-                SimpleNamespace(callbacks=[]),
-                _Module(),
-                None,
-                effective_batch_size=4,
-                num_devices=1,
-                pin_path=pin,
-            )
-        else:
-            tune_learning_rate(
-                SimpleNamespace(callbacks=[]), _Module(), None, pin_path=pin
-            )
+        _tune(tuner, _pinned(tmp_path, value))
+
+
+# Files that are not YAML a config can be built from: bytes that are not
+# UTF-8, YAML that does not parse, tags whose value cannot be constructed
+# (PyYAML raises IndexError and AttributeError for these), and a document
+# nested past what OmegaConf builds.
+_NOT_YAML = st.one_of(
+    st.sampled_from(
+        [
+            b"\xff\xfe\x00",
+            b"found_max_device_batch: [unclosed",
+            b"learning_rate: 0.1\n  bad: indent",
+            b"!!int",
+            b"a: !!timestamp x",
+            b"!!python/name:os.system",
+            b"[" * 600,
+            b"a: b: c",
+        ]
+    ),
+    st.binary(max_size=40),
+)
+
+
+@_PER_EXAMPLE_DIRS
+@given(content=_NOT_YAML, tuner=st.sampled_from(["batch", "lr"]))
+@example(content=b"!!int", tuner="batch")
+@example(content=b"\xff\xfe\x00", tuner="lr")
+def test_a_pin_that_is_not_yaml_is_refused_with_how_to_recover(
+    tmp_path, no_search, content, tuner
+):
+    """Whatever bytes a pin file holds, a tuner either uses the pin or
+    refuses it with the error that says to delete it or pass
+    ``retune=True``, chained from why the file could not be read; never
+    with a parser's own exception, whatever its type.
+
+    Regression: none released; found in review: the YAML read let PyYAML's
+    and OmegaConf's errors through, of any type (IndexError for an empty
+    ``!!int``, AttributeError for a malformed ``!!timestamp``)."""
+    from mushin._hydra import YamlReadError
+
+    path = _fresh(tmp_path) / "pin.yaml"
+    path.write_bytes(content)
+    try:
+        _tune(tuner, path)
+    except ValueError as exc:
+        assert "delete it or pass retune=True" in str(exc)
+        cause = exc.__cause__
+        assert cause is None or isinstance(cause, (OSError, YamlReadError))
+    # A pin these bytes hold by chance is used: nothing more to check.
+
+
+@pytest.mark.parametrize("tuner", ["batch", "lr"])
+def test_a_pin_path_that_cannot_be_read_is_refused_with_how_to_recover(
+    tmp_path, no_search, tuner
+):
+    """A pin path that exists but cannot be read as a file (a directory) is
+    refused, chained from the OSError, rather than searched over or raised
+    as the OSError alone."""
+    (tmp_path / "pin.yaml").mkdir()
+    with pytest.raises(ValueError, match="delete it or pass retune=True") as info:
+        _tune(tuner, tmp_path / "pin.yaml")
+    assert isinstance(info.value.__cause__, OSError)
 
 
 # --- each cell in its own working directory (#82) ------------------------------

@@ -20,7 +20,12 @@ from pytorch_lightning.strategies.launchers.subprocess_script import (
 )
 from torch import distributed
 
-from .._hydra import NODE_LIMIT_ENV, YAML_READ_NODE_LIMIT
+from .._hydra import (
+    NODE_LIMIT_ENV,
+    YAML_MAX_NESTING,
+    YAML_READ_NODE_LIMIT,
+    YamlReadError,
+)
 from .._hydra import load_yaml as load_from_yaml
 from ..workflows import _hydra_quoted
 
@@ -142,7 +147,22 @@ def _subprocess_call(
             f"{config} not found; HydraDDP re-launches each rank from the "
             "job's saved Hydra config and cannot proceed without it."
         )
-    cfg = load_from_yaml(config)
+    try:
+        cfg = load_from_yaml(config)
+    # `load_yaml`'s contract: OSError when the file cannot be read,
+    # YamlReadError when what it holds is no config. Either way no rank can
+    # start from it, so none is started: a rank that did would fail, and
+    # leave this one waiting at the rendezvous.
+    except (OSError, YamlReadError) as exc:
+        raise RuntimeError(
+            "HydraDDP starts each rank past the first from the job's saved "
+            f"config, {config}, which cannot be read back ({type(exc).__name__}: "
+            f"{exc}), so no other rank was started. Hydra wrote it at the "
+            "job's start: a file cut short (a full disk, say) is fixed by "
+            "running the job again; a config nested more than "
+            f"{YAML_MAX_NESTING} levels deep cannot be read back by any rank, "
+            "and must be flattened."
+        ) from exc
     if "trainer" not in cfg or "module" not in cfg:
         raise ConfigAttributeError(
             "Missing configurations `trainer` and `module` are required for use with HydraDDP.  See documentation for further details."
@@ -173,8 +193,11 @@ def _subprocess_call(
 # Private Lightning helpers mirrored from the base launcher's lifecycle:
 # the observer reaps child ranks if rank 0 dies (no orphaned GPU
 # processes), and the thread cap stops N ranks from each spawning
-# cpu_count() OMP/torch threads. Guarded so a future PL relocation
-# degrades to the old behavior instead of breaking imports.
+# cpu_count() OMP/torch threads. Imported under a guard so that a Lightning
+# release that moves one still imports mushin.lightning; the launcher then
+# warns at launch (`_missing_lifecycle_helper`), and
+# tests/test_lightning_launchers.py fails on that release, so the
+# latest-deps job sees the move.
 try:
     from pytorch_lightning.strategies.launchers.subprocess_script import (
         _launch_process_observer,
@@ -187,6 +210,24 @@ try:
     )
 except ImportError:
     _set_num_threads_if_needed = None
+
+# The lifecycle helpers this process has already warned are missing.
+_WARNED_MISSING: set[str] = set()
+
+
+def _missing_lifecycle_helper(name: str, consequence: str) -> None:
+    """Warn, once per process, that the installed Lightning has no ``name``
+    where mushin imports it from, so the launcher runs without it."""
+    if name in _WARNED_MISSING:
+        return
+    _WARNED_MISSING.add(name)
+    from .._console import warn_best_effort
+
+    warn_best_effort(
+        f"HydraDDP/HydraFSDP: the installed Lightning has no `{name}` where "
+        f"mushin imports it from, so {consequence}. Training goes on; please "
+        "report the Lightning version to mushin."
+    )
 
 
 class _HydraReattachMixin:
@@ -215,7 +256,6 @@ class _HydraReattachMixin:
             self._launcher = _HydraReattachLauncher(
                 self.cluster_environment, self.num_processes, self.num_nodes
             )
-            self._rank_0_will_call_children_scripts = True
 
     def teardown(self) -> None:
         """Additional teardown so consecutive Hydra multirun jobs start fresh."""
@@ -367,10 +407,22 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             # leaving them orphaned holding GPU memory.
             if _launch_process_observer is not None:
                 _launch_process_observer(self.procs)
+            else:
+                _missing_lifecycle_helper(
+                    "_launch_process_observer",
+                    "the child ranks are not stopped if this rank dies: they "
+                    "can keep running, holding their GPU memory",
+                )
         # Cap intra-op threads so N ranks don't each spawn cpu_count()
         # thread pools (mirrors the base launcher).
         if _set_num_threads_if_needed is not None:
             _set_num_threads_if_needed(num_processes=self.num_processes)
+        else:
+            _missing_lifecycle_helper(
+                "_set_num_threads_if_needed",
+                "each rank's thread pools are not capped: every rank can start "
+                "as many threads as the machine has CPUs",
+            )
 
         return function(*args, **kwargs)
 

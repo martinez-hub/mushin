@@ -544,7 +544,8 @@ def test_both_clocks_are_read_after_the_file_io(tmp_path, monkeypatch):
     root = tmp_path / "s"
     _cell(root, 0, monkeypatch)
     copy = _copy(_runner(max_total_seconds=2.0))
-    copy.budget_start_path(root).write_text(_record(time.time()))  # another cell
+    start = time.time()
+    copy.budget_start_path(root).write_text(_record(start))  # another cell
     real_read = wf_mod._read_budget_start
 
     def slow_read(path):
@@ -553,8 +554,13 @@ def test_both_clocks_are_read_after_the_file_io(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wf_mod, "_read_budget_start", slow_read)
     assert copy._start_budget() is False
-    remaining = copy._known_deadline() - time.monotonic()
-    assert 0.3 < remaining <= 0.8, remaining  # 2.0 s from the start, 1.2 s gone
+    # The deadline as a wall-clock time, from two clock reads made back to
+    # back: the record's start plus the budget, whenever the file was written
+    # or read. A clock read before the slow read would put it 1.2 s off,
+    # either way; 0.5 s leaves room for a stall between two back-to-back
+    # clock reads (here, or in mushin), not for the read's 1.2 s.
+    deadline = copy._known_deadline() - time.monotonic() + time.time()
+    assert abs(deadline - (start + 2.0)) < 0.5, deadline - start
 
 
 def _refuse_start_files(monkeypatch, error):

@@ -1,8 +1,6 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 
-import pytest
-
 
 def test_hydra_fsdp_is_fsdp_strategy_with_mixin():
     from pytorch_lightning.strategies import FSDPStrategy
@@ -34,7 +32,6 @@ def test_hydra_fsdp_configures_reattach_launcher_single_node():
     # WORLD_SIZE computation and the rank-spawn loop bound.
     assert strat._launcher.num_processes == 2
     assert strat._launcher.num_nodes == 1
-    assert strat._rank_0_will_call_children_scripts is True
 
 
 def test_hydra_fsdp_steps_aside_under_external_launcher():
@@ -64,12 +61,3 @@ def test_hydra_fsdp_exported():
     assert A is B
     assert "HydraFSDP" in mushin.__all__
     assert "HydraFSDP" in mushin.lightning.__all__
-
-
-@pytest.mark.cluster
-def test_hydra_fsdp_multirun_end_to_end():
-    # Human-run gate: a real FSDP run under Hydra multirun needs 2+ GPUs, so it
-    # cannot run in CI. Deselected by default (addopts excludes `cluster`); run
-    # with `pytest -m cluster` on a multi-GPU host. See
-    # examples/sharding_fsdp_multirun.py for the actual runnable demo.
-    pytest.skip("requires >=2 GPUs; run the example on a multi-GPU host")

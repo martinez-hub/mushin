@@ -14,6 +14,19 @@ from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
 
+@pytest.fixture(autouse=True)
+def _environment_restored():
+    """A launch exports the DDP variables into os.environ (`_set_env`), and
+    several tests here launch without tearing down: restore the environment
+    after each, so no LOCAL_RANK leaks into a later test (with it set,
+    Lightning's environment leaves the ranks to an external launcher)."""
+    from unittest import mock
+
+    with mock.patch.dict(os.environ):
+        yield
+    launchers._MUSHIN_SET_ENV.clear()
+
+
 def test_teardown_clears_only_mushin_set_vars(monkeypatch):
     # scheduler-owned vars present but NOT set by mushin -> must be preserved
     monkeypatch.setenv("MASTER_ADDR", "scheduler-host")
@@ -307,6 +320,34 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
     return captured
 
 
+@pytest.mark.parametrize("unreadable", ["not a config", "no permission"])
+def test_a_saved_config_that_cannot_be_read_back_starts_no_rank(
+    monkeypatch, tmp_path, unreadable
+):
+    """A job's saved config.yaml that `load_yaml` refuses (YamlReadError:
+    what it holds is no config; OSError: it cannot be read) is refused
+    before any child rank starts, naming the file, chained from the cause,
+    and saying how to recover; never as the bare reader error, and never
+    after a rank that would fail has started."""
+    from mushin._hydra import YamlReadError
+
+    cause = (
+        YamlReadError("config.yaml: not a config (IndexError: string index)")
+        if unreadable == "not a config"
+        else PermissionError(13, "Permission denied")
+    )
+
+    def refused(path):
+        raise cause
+
+    monkeypatch.setattr(launchers, "load_from_yaml", refused)
+    with pytest.raises(RuntimeError, match="cannot be read back") as info:
+        _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])
+    assert info.value.__cause__ is cause
+    message = str(info.value)
+    assert "config.yaml" in message and "no other rank was started" in message
+
+
 def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
     # Under version_base >= 1.2 semantics Hydra does NOT chdir into the job
     # dir. The rank re-launcher must locate the job's saved config.yaml and
@@ -386,3 +427,78 @@ def test_subprocess_call_unchanged_when_chdir_is_on(monkeypatch, tmp_path):
     job_dir = Path(captured["output_dir"]).resolve()
     assert Path(captured["task_cwd"]).resolve() == job_dir  # chdir happened
     assert Path(captured["cwd"]).resolve() == job_dir
+
+
+def test_the_lifecycle_helpers_import_on_the_installed_lightning():
+    """The launcher mirrors the base launcher's lifecycle through two private
+    Lightning helpers, imported under a guard so that a Lightning that moves
+    one still imports. This fails on such a release (the latest-deps job
+    runs it against the newest), rather than letting child ranks go
+    unreaped and threads uncapped unnoticed."""
+    import mushin.lightning.launchers as L
+
+    assert L._launch_process_observer is not None
+    assert L._set_num_threads_if_needed is not None
+
+
+def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
+    """When the installed Lightning has neither helper, a launch still runs,
+    and says, once per process for each, what goes without it."""
+    import warnings
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: object())
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L, "_launch_process_observer", None)
+    monkeypatch.setattr(L, "_set_num_threads_if_needed", None)
+    monkeypatch.setattr(L, "_WARNED_MISSING", set())
+    monkeypatch.setattr(L, "_MUSHIN_SET_ENV", set())
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            launcher = L._HydraReattachLauncher(
+                cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+            )
+            assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+            L._teardown()
+    said = sorted(
+        str(w.message) for w in seen if "installed Lightning" in str(w.message)
+    )
+    assert len(said) == 2
+    assert "`_launch_process_observer`" in said[0] and "not stopped" in said[0]
+    assert "`_set_num_threads_if_needed`" in said[1] and "not capped" in said[1]
+
+
+@pytest.mark.parametrize("strategy", ["DDPStrategy", "FSDPStrategy"])
+def test_lightnings_strategies_still_take_a_launcher_from_the_hook(
+    monkeypatch, strategy
+):
+    """HydraDDP and HydraFSDP install their launcher by overriding
+    `_configure_launcher` and setting `_launcher`, as Lightning's own
+    strategies do. This fails on a Lightning that renames either (the
+    latest-deps job runs it against the newest), instead of a reattach that
+    sets an attribute nothing reads, and child ranks started from the
+    sweep's argv."""
+    import pytorch_lightning.strategies as strategies
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    # LightningEnvironment leaves the ranks to an external launcher, and the
+    # hook sets no launcher, when LOCAL_RANK is set.
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    cls = getattr(strategies, strategy)
+    instance = cls(
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    assert instance._launcher is None
+    cls._configure_launcher(instance)  # Lightning's own hook, not mushin's
+    assert instance._launcher is not None
+    assert instance.launcher is instance._launcher
