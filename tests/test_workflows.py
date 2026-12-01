@@ -1671,10 +1671,12 @@ def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
 def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     """Every job's hydra.yaml is loaded before any field is read, as with the
     full OmegaConf load, so a sweep holding both a file that does not parse
-    and a `???` job number reports the parse error, in either order."""
+    and a `???` job number reports the parse error, in either order: a
+    YamlReadError, from the parser's own error."""
     from omegaconf import OmegaConf
 
     from mushin import multirun
+    from mushin._hydra import YamlReadError
     from mushin.workflows import MultiRunMetricsWorkflow
 
     class W(MultiRunMetricsWorkflow):
@@ -1688,11 +1690,12 @@ def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     for bad, missing in [(files[0], files[1]), (files[1], files[0])]:
         missing.write_text(unset)
         bad.write_text("hydra: [\n")
-        with pytest.raises(Exception) as err:
+        with pytest.raises(YamlReadError) as err:
             MultiRunMetricsWorkflow().load_from_dir(
                 tmp_path / "s", "mushin_metrics.json"
             )
-        assert type(err.value).__module__.startswith("yaml"), repr(err.value)
+        cause = err.value.__cause__
+        assert type(cause).__module__.startswith("yaml"), repr(err.value)
 
 
 def test_load_from_dir_with_a_mistyped_path_changes_nothing(tmp_path):
