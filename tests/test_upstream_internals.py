@@ -966,6 +966,57 @@ class _HoldsConfig:
     value: object = None
 
 
+def test_resolve_in_place_keeps_an_escaped_interpolation_as_text():
+    """`_hydra.resolve_in_place`, which `zen` resolves a job's config with,
+    leaves each value reading as it read before, an escaped interpolation
+    included, whichever node is resolved first; OmegaConf's own resolve
+    does not (below)."""
+    from omegaconf import OmegaConf
+
+    for cfg in (
+        {"base": 1, "b": "\\${base}", "a": "${b}"},
+        {"a": "${b}", "b": "\\${base}", "base": 1},
+    ):
+        expected = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+        resolved = OmegaConf.create(cfg)
+        _hydra.resolve_in_place(resolved)
+        assert OmegaConf.to_container(resolved, resolve=True) == expected
+        assert expected["a"] == expected["b"] == "${base}"
+
+
+#: Where the upstream bug below is described, for the maintainer to file.
+_RESOLVE_UNESCAPES = (
+    "OmegaConf.resolve writes an escaped interpolation back unescaped, as a "
+    "live one, so the config then reads a value where it read text; Hydra's "
+    "instantiate resolves with it (issue drafted, not filed). This flips "
+    "when upstream fixes it: then zen's own resolve "
+    "(`_hydra.resolve_in_place`) may give way to it."
+)
+
+
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_omegaconf_resolve_keeps_an_escaped_interpolation_as_text():
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"base": 1, "b": "\\${base}"})
+    OmegaConf.resolve(cfg)
+    assert cfg.b == "${base}"
+
+
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_hydras_instantiate_keeps_an_escaped_interpolation_as_text():
+    """What `zen` hands a task from a field that is a config goes through
+    Hydra's ``instantiate``: there an escaped interpolation still becomes
+    the value it names."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"base": 1, "obj": {"_target_": "builtins.str", "object": "\\${base}"}}
+    )
+    assert OmegaConf.to_container(cfg, resolve=True)["obj"]["object"] == "${base}"
+    assert _hydra.instantiate(cfg.obj) == "${base}"
+
+
 def test_instantiate_takes_a_dataclass_config_holding_an_object():
     """As hydra-zen's did: Hydra 1.4 refuses an object in a structured config
     unless it allows them (hydra-zen#911)."""

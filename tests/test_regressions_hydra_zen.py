@@ -8,7 +8,10 @@ on any signature and any config, the two call the task with the same values
 or fail with the same error, `validate()` says the same, and a pre_call is
 refused at construction exactly when hydra-zen refuses it. These are
 differential properties, run while hydra-zen is installed; tests/test_zen.py
-compares the two on hand-picked cases.
+compares the two on hand-picked cases. The one exception is an escaped
+interpolation (`\\${x}`), which mushin's `zen` hands the task as the text
+OmegaConf reads it as, and hydra-zen's as the value of `x`: its own property
+compares mushin's with OmegaConf's reading instead.
 
 Last, run() takes hydra-zen's markers as mushin's own, the advice it gives
 when it refuses ``wait=`` included.
@@ -153,14 +156,19 @@ def _configs(draw) -> dict:
 def _outcome(call) -> tuple:
     """What a call did: its return, or its error's kind and message. The two
     libraries' validation errors are each their own class (mushin's is also
-    hydra-zen's once hydra-zen's errors are imported), so they count as one."""
+    hydra-zen's once hydra-zen's errors are imported), so they count as one.
+    Of an error's message, the first line, its reason: OmegaConf adds the
+    node's context (``full_key: a``) on the lines after it where a node is
+    read, as mushin's in-place resolve reads each one, and
+    ``OmegaConf.resolve``, which hydra-zen's ``zen`` calls, does not on
+    OmegaConf 2.3 (it does from 2.4.1)."""
     try:
         return ("returns", call())
     except Exception as error:  # noqa: BLE001 - the error is the outcome
         kind = type(error).__name__
         if kind in ("ConfigValidationError", "HydraZenValidationError"):
             kind = "validation"
-        return ("raises", kind, str(error))
+        return ("raises", kind, str(error).split("\n", 1)[0])
 
 
 # --- the call and validate() ---------------------------------------------------
@@ -336,6 +344,51 @@ def test_validate_recurses_into_a_zen_pre_call_of_either_library(
             )
         )
         assert ours == theirs, pre_wrapper
+
+
+# --- escaped interpolations -------------------------------------------------------
+
+# Config text over the characters OmegaConf's grammar gives meaning to:
+# `${`, its escape `\\${`, backslashes, and interpolations of other fields.
+_ESCAPY = st.lists(
+    st.sampled_from(["\\${a}", "${a}", "\\", "\\\\${a}", "${", "x", "}", "$"]),
+    max_size=4,
+).map("".join)
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    b=_ESCAPY,
+    c=st.sampled_from(["${b}", "pre-${b}", "\\${b}"]),
+    a=st.sampled_from([1, "${", "\\${b}"]),
+)
+@example(b="\\${a}", c="${b}", a=1).via(
+    "S06: zen handed the task 1 for `\\${a}`, and `${b}` read it resolved again"
+)
+def test_zen_hands_the_task_what_a_read_of_the_config_gives(b, c, a):
+    """For any config whose values hold interpolations, escaped ones
+    (``\\${a}``) and backslashes among them, a task wrapped in `zen` is
+    called with what reading the config gives (OmegaConf's
+    ``to_container(resolve=True)``, as a plain Hydra task reads it): an
+    escaped interpolation is its text, wherever it is read from. The job's
+    config, resolved in place, reads the same afterwards.
+
+    Not a regression: found while writing these properties (unreleased,
+    856d5c9, #445): zen resolved the config with ``OmegaConf.resolve``,
+    which writes ``\\${a}`` back as ``${a}``, a live interpolation, so the
+    task got ``a``'s value; hydra-zen's zen does the same.
+    """
+    from omegaconf.errors import OmegaConfBaseException
+
+    cfg = {"a": a, "b": b, "c": c}
+    try:
+        expected = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+    except OmegaConfBaseException:
+        return  # text OmegaConf's grammar refuses: no reading to match
+    job_cfg = OmegaConf.create(cfg)
+    got = zen(lambda a, b, c: {"a": a, "b": b, "c": c})(job_cfg)
+    assert got == expected
+    assert OmegaConf.to_container(job_cfg, resolve=True) == expected
 
 
 # --- hydra-zen's markers in run(): the wait= refusal ----------------------------------

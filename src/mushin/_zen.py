@@ -29,7 +29,7 @@ from collections import UserList
 from collections.abc import Iterable, Sequence
 from typing import Any, TypeVar
 
-from ._hydra import instantiate
+from ._hydra import instantiate, resolve_in_place
 
 T = TypeVar("T")
 
@@ -143,11 +143,20 @@ class Zen:
     config, and a config's ``_args_`` are passed by position. ``run()``
     wraps ``task`` and ``pre_task`` in one by default (`zen`).
 
+    An escaped interpolation (``\\${x}``) reaches the task as the text
+    ``${x}``, as OmegaConf documents and as a plain Hydra task reads it
+    (`mushin._hydra.resolve_in_place`); hydra-zen's ``zen``, which resolves
+    with ``OmegaConf.resolve``, gave the value of ``x``. Inside a field
+    that is a config, Hydra's ``instantiate``, which resolves it with
+    ``OmegaConf.resolve``, still turns it into the value: an upstream bug
+    (``tests/test_upstream_internals.py`` pins it).
+
     hydra-zen's ``zen`` did this for mushin before (hydra-zen 0.17,
-    ``hydra_zen.wrapper.Zen``), and this one behaves the same. hydra-zen's
-    options that mushin never used (``exclude``, ``unpack_kwargs``,
-    ``run_in_context``, ``instantiation_wrapper``, ``hydra_main``) are not
-    here: pass hydra-zen's ``zen`` as ``task_fn_wrapper`` for those.
+    ``hydra_zen.wrapper.Zen``), and this one behaves the same, but for
+    escaped interpolations. hydra-zen's options that mushin never used
+    (``exclude``, ``unpack_kwargs``, ``run_in_context``,
+    ``instantiation_wrapper``, ``hydra_main``) are not here: pass
+    hydra-zen's ``zen`` as ``task_fn_wrapper`` for those.
 
     Attributes
     ----------
@@ -155,8 +164,9 @@ class Zen:
         The wrapped callable.
     resolve_pre_call : bool
         Whether a call resolves the config's interpolations in place before
-        anything reads it (the default), or leaves each to resolve where it
-        is read, after ``pre_call``. ``run()`` reads it
+        anything reads it (the default), each string written back as the
+        text it resolved to, or leaves each to resolve where it is read,
+        after ``pre_call``. ``run()`` reads it
         (``mushin._hydra.zen_resolves``): a wrapper that resolves the job's
         config in place leaves it holding the values the task ran with,
         which a reload then reads (#392).
@@ -229,11 +239,12 @@ class Zen:
     def __call__(self, cfg: Any, /) -> Any:
         import inspect
 
-        from omegaconf import OmegaConf
 
         cfg = _as_dictconfig(cfg)
         if self.resolve_pre_call:
-            OmegaConf.resolve(cfg)  # in place: the job's config is this one
+            # In place: the job's config is this one. Not OmegaConf.resolve,
+            # which turns an escaped `\${x}` into a live interpolation.
+            resolve_in_place(cfg)
         for pre_call in self._pre_calls:
             pre_call(cfg)
         args = list(getattr(cfg, "_args_", []))

@@ -107,6 +107,75 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
     return hydra.utils.instantiate(config, *args, **kwargs)
 
 
+def resolve_in_place(cfg: Any) -> None:
+    """Resolve every interpolation in ``cfg`` in place, as
+    ``OmegaConf.resolve(cfg)`` does (`mushin._zen.Zen` applies it to a job's
+    config before the task reads it), but writing each resolved string back
+    as text: escaped (`as_config_text`) where it holds ``${``, which
+    OmegaConf would otherwise read again as an interpolation.
+
+    ``OmegaConf.resolve`` writes ``\\${base}`` back as ``${base}``, a live
+    interpolation, so the task read ``base``'s value where OmegaConf
+    documents the literal text (and a plain Hydra task reads it), and one
+    node reading another resolved before it read it resolved twice. A
+    string a resolver returns holding ``${`` is text as well. Each node is
+    resolved once, in order, where it sits, as OmegaConf does: a node
+    interpolation (``${model}``) after the node it names, then copied in,
+    and a value that interpolates to a missing one is left missing
+    (``???``). Hydra's ``instantiate`` itself still unescapes
+    (`tests/test_upstream_internals.py` pins it as a strict xfail)."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationToMissingValueError
+
+    # Depth first, in key order, as OmegaConf resolves: a resolver that
+    # gives a new value on each call (`${now:...}`, a counter) gives each
+    # node the value OmegaConf.resolve would.
+    keys = list(cfg.keys()) if OmegaConf.is_dict(cfg) else range(len(cfg))
+    for key in keys:
+        if OmegaConf.is_interpolation(cfg, key):
+            try:
+                value = cfg[key]
+            except InterpolationToMissingValueError:
+                _set_resolved(cfg, key, "???")
+                continue
+            if OmegaConf.is_config(value):
+                # Resolved where it sits first, as OmegaConf does, then
+                # copied in (assigning a node copies it).
+                resolve_in_place(value)
+                _set_resolved(cfg, key, value)
+            else:
+                _set_resolved(cfg, key, as_config_text(value))
+        elif not OmegaConf.is_missing(cfg, key):
+            child = cfg[key]
+            if OmegaConf.is_config(child):
+                resolve_in_place(child)
+
+
+def _set_resolved(node: Any, key: Any, value: Any) -> None:
+    """``node[key] = value``; on OmegaConf 2.4's TupleConfig, which refuses
+    item assignment, the method its own ``OmegaConf.resolve`` calls."""
+    setter = getattr(node, "_set_item_for_resolution", None)
+    if setter is not None:
+        setter(key, value)
+    else:
+        node[key] = value
+
+
+def as_config_text(value: Any) -> Any:
+    """``value``, but a string holding ``${`` escaped so that OmegaConf
+    reads it back as this text, not as an interpolation: each ``${`` gets a
+    backslash, and the backslashes before it are doubled, as OmegaConf's
+    grammar reads them (``\\${`` is a literal ``${``, ``\\\\${x}`` a
+    backslash and an interpolation). Any other value as it is."""
+    import re
+
+    if not isinstance(value, str) or "${" not in value:
+        return value
+    return re.sub(
+        r"(\\*)\$\{", lambda m: "\\" * (2 * len(m.group(1)) + 1) + "${", value
+    )
+
+
 def _execution_whitelist_active() -> bool:
     """Whether a ``hydra.utils.execution_whitelist`` context is active here
     (Hydra 1.4). Hydra has no public way to ask; its own multirun reads the

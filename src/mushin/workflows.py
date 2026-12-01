@@ -3799,9 +3799,10 @@ class BaseWorkflow:
             (``mushin.workflows.zen``), which behaves as hydra-zen's
             ``zen`` did as this default: it resolves the job's config in
             place, then calls the task with the config fields its
-            signature names, each config among them instantiated.
-            hydra-zen's ``zen`` may still be passed. Specify `None` for no
-            wrapper to be applied.
+            signature names, each config among them instantiated. Unlike
+            hydra-zen's, it hands the task an escaped interpolation
+            (``\\${x}``) as the text ``${x}``. hydra-zen's ``zen`` may
+            still be passed. Specify `None` for no wrapper to be applied.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
@@ -6555,9 +6556,10 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             (``mushin.workflows.zen``), which behaves as hydra-zen's
             ``zen`` did as this default: it resolves the job's config in
             place, then calls the task with the config fields its
-            signature names, each config among them instantiated.
-            hydra-zen's ``zen`` may still be passed. Specify `None` for no
-            wrapper to be applied.
+            signature names, each config among them instantiated. Unlike
+            hydra-zen's, it hands the task an escaped interpolation
+            (``\\${x}``) as the text ``${x}``. hydra-zen's ``zen`` may
+            still be passed. Specify `None` for no wrapper to be applied.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for

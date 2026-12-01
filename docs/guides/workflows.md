@@ -429,6 +429,10 @@ Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
 behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 `pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
+One difference: an escaped interpolation in a config value (`\${x}`)
+reaches the task as the text `${x}`, as OmegaConf documents it, where
+hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
+config, Hydra's `instantiate` still gives the value: an upstream bug.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The
