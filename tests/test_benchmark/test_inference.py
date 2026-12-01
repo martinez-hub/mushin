@@ -580,10 +580,10 @@ def _same_float(got, expected):
 @example(case=(None, np.str_("0.5")))
 @example(case=(None, [bytearray(b"5")]))
 @example(case=(None, np.complex128(1 + 0j)))
-# A numpy scalar an object array holds as it is: its complex and timedelta
-# kinds define __float__, which drops the imaginary part or the unit.
-@example(case=(None, _in_object_array(np.complex128(1 + 0j))))
-@example(case=(None, _in_object_array(np.timedelta64(5, "s"))))
+# A numpy scalar an object array holds as it is: float() of a complex one
+# drops its imaginary part, and of a void one parses its bytes.
+@example(case=(None, _in_object_array(np.complex128(1 + 2j))))
+@example(case=(None, _in_object_array(np.void(b"1"))))
 @example(case=(None, None))
 @example(case=(1.0, True))
 @example(case=(0.5, [torch.tensor([0.5], dtype=torch.bfloat16)]))

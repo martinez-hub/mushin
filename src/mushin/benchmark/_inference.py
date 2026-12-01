@@ -85,16 +85,19 @@ def _as_float(v) -> float:
                 "battery metrics must return scalar values per key"
             )
         # Read again what it held: an object array's .item() gives the value
-        # as it was put in, a numpy scalar (whose complex, date and text
-        # kinds define __float__) or a list among them.
+        # as it was put in, a list or a numpy scalar among them, and float()
+        # of a numpy complex scalar drops its imaginary part (with only a
+        # ComplexWarning), as float() of a str_, bytes_ or void one parses
+        # its text.
         item = x.item()
         if item is x:  # a value whose .item() is itself
             break
         x, outer = item, (*outer, *shape)
     # float() also parses text and the bytes of a buffer, so it is reached
-    # only through the numeric protocols. The isinstance check is for the
-    # hint (str, bytes and bytearray define neither) and for a subclass of
-    # them that defines __float__, as numpy's str_ and bytes_ do.
+    # only through the numeric protocols, which str, bytes and bytearray do
+    # not define. The isinstance check refuses a subclass of them that does
+    # (numpy's str_ and bytes_ do, though .item() above has already made
+    # those plain str and bytes).
     if isinstance(x, (str, bytes, bytearray)) or not (
         hasattr(type(x), "__float__") or hasattr(type(x), "__index__")
     ):
