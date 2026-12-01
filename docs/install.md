@@ -49,7 +49,7 @@ Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
 
 | Platform | Python | torch | NumPy |
 |---|---|---|---|
-| Linux / Windows / macOS (Apple Silicon) | 3.11 – 3.15 | ≥ 2.4 (≥ 2.15 on 3.15) | ≥ 2 |
+| Linux / Windows / macOS (Apple Silicon) | 3.11 – 3.15 | ≥ 2.4.1 (≥ 2.15 on 3.15) | ≥ 2 |
 
 A few notes:
 
@@ -64,7 +64,7 @@ A few notes:
   simply not applicable on a single-chip Mac; `launcher="joblib"` still
   parallelizes sweep *cells* across CPU cores as usual.
 - **Intel macOS (x86_64)** is not supported: PyTorch publishes no x86_64 macOS
-  wheels after torch 2.2, and `mushin` requires torch ≥ 2.4 and NumPy 2. The
+  wheels after torch 2.2, and `mushin` requires torch ≥ 2.4.1 and NumPy 2. The
   last release series that supports Intel Macs is 0.14.x, which supports them
   on Python 3.10 and 3.11 (newer Pythons are unsupported there, and torch 2.2
   has no wheels for Python 3.13+): `python3.11 -m pip install "mushin-py<0.15"`.

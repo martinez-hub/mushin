@@ -54,19 +54,21 @@ dependencies = [
     # No ceiling: a hard upper bound on a library propagates into every
     # downstream resolution. Both floors are verified by the min-version CI job.
     "hydra-core >= 1.3.7",
-    # torch floor is 2.4: mushin takes NumPy 2 only (see the numpy floor
-    # below), which is ABI-incompatible with torch built against NumPy 1.x, and
+    # torch floor is 2.4.1. mushin takes NumPy 2 only (see the numpy floor
+    # below), which is ABI-incompatible with torch built against NumPy 1.x;
     # PyTorch first ships NumPy-2-compatible wheels in 2.4.0 ("Numpy is not
-    # available" below that). Intel macOS (x86_64) is not supported: PyTorch
-    # publishes no x86_64 macOS wheels after 2.2. Do not encode that as
-    # `[tool.uv] environments`: uv applies the same per-fork wheel check to
-    # `environments` as to `required-environments`, so any fork with no torch
-    # wheel (Emscripten and Windows ARM64, for which PyPI has no torch wheels)
-    # makes the lock unresolvable. The min-version CI job verifies the numpy
-    # floor. It resolves torch 2.4.1, not 2.4.0, because the lock resolves
-    # every extra together and the torchvision floor (0.19.1, see the
-    # `detection` extra) pins torch 2.4.1.
-    "torch >= 2.4.0",
+    # available" below that). The floor is 2.4.1, not 2.4.0, because it is the
+    # lowest torch CI installs: the lock resolves every extra together, and
+    # torchvision 0.19.1 (the first release with NumPy-2 Windows wheels; see
+    # the `detection` extra) pins torch 2.4.1, so the min-version CI job
+    # resolves 2.4.1 and verifies that, with the numpy floor. Intel macOS
+    # (x86_64) is not supported: PyTorch publishes no x86_64 macOS wheels
+    # after 2.2. Do not encode that as `[tool.uv] environments`: uv applies
+    # the same per-fork wheel check to `environments` as to
+    # `required-environments`, so any fork with no torch wheel (Emscripten
+    # and Windows ARM64, for which PyPI has no torch wheels) makes the lock
+    # unresolvable.
+    "torch >= 2.4.1",
     # NumPy 2 only, by choice: mushin uses no NumPy-2-only API, but taking
     # NumPy 1.x too would mean a second binary ABI for every compiled
     # dependency (torch, scipy, pandas, matplotlib, pycocotools, ...) to pick

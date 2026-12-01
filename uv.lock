@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.14' and platform_machine == 'ARM64' and sys_platform == 'win32'",
@@ -2495,7 +2495,7 @@ requires-dist = [
     { name = "pytorch-lightning", specifier = ">=2.4.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "scipy", marker = "extra == 'eval'", specifier = ">=1.13" },
-    { name = "torch", specifier = ">=2.4.0" },
+    { name = "torch", specifier = ">=2.4.1" },
     { name = "torchmetrics", marker = "extra == 'eval'", specifier = ">=1.0" },
     { name = "torchvision", marker = "extra == 'detection'", specifier = ">=0.19.1" },
     { name = "torchvision", marker = "extra == 'image'", specifier = ">=0.19.1" },
