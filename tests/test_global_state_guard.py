@@ -191,10 +191,15 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
             "*OmegaConf resolvers: mushin_guard_probe: absent -> function",
             "*HydraConfig: cfg: None -> DictConfig",
             "*GlobalHydra: initialized: False -> True",
-            "*PyYAML tables: yaml.loader.SafeLoader.yaml_constructors: absent -> dict",
             "*torch.distributed: initialized: False -> True",
         ]
     )
+    # Not a pattern: fnmatch reads its brackets as a character set.
+    yaml_leak = (
+        "  PyYAML tables: yaml.loader.SafeLoader.yaml_constructors"
+        "['!mushin_guard']: absent -> function"
+    )
+    assert yaml_leak in leaky_run.outlines
 
 
 def test_the_suite_runs_under_the_guard(request):
@@ -306,3 +311,31 @@ def test_the_snapshot_reads_the_live_state():
     assert state["working directory"] == {"cwd": os.getcwd()}
     assert state["os.environ"] == dict(os.environ)
     assert set(state) == set(_snapshot())
+
+
+def test_only_the_listed_yaml_entries_may_be_added():
+    """By entry: jupytext's import-time representer may be left added, on
+    any class that sees the table, not replaced or removed, and no other
+    entry may be."""
+    from nbformat.notebooknode import NotebookNode
+
+    def tables(entries):
+        return _snapshot(**{"PyYAML tables": entries})
+
+    def represent(dumper, data):
+        return None
+
+    def other(dumper, data):
+        return None
+
+    listed = ("yaml.dumper.SafeDumper", "yaml_representers", NotebookNode)
+    assert ("yaml_representers", repr(NotebookNode)) in (
+        _global_state.YAML_ADDED_ALLOWED
+    )
+    assert leaks(tables({}), tables({listed: represent})) == []
+    replaced = leaks(tables({listed: represent}), tables({listed: other}))
+    assert replaced == [("PyYAML tables", listed, represent, other)]
+    unlisted = (*listed[:2], dict)
+    assert leaks(tables({}), tables({unlisted: represent})) == [
+        ("PyYAML tables", unlisted, _MISSING, represent)
+    ]

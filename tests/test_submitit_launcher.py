@@ -15,6 +15,11 @@ import textwrap
 
 import pytest
 
+# At import, as test_submitit_local.py does, so that the OmegaConf resolvers
+# this helper registers at import (for the submitit jobs, which import it)
+# are registered before any test, on Windows too, where that module skips
+# before importing it: imported by a test, they were that test's leak.
+import _submitit_tasks as tasks
 from mushin.workflows import _route_to_mushin_launchers
 
 
@@ -1378,7 +1383,6 @@ def test_run_refuses_cells_per_job_on_another_launcher(tmp_path):
     """Hydra's own error for a key a launcher's config lacks says to append
     it with `+`, which would only fail later: `run()` names the launchers
     that have the field instead, before anything is written."""
-    import _submitit_tasks as tasks
     from mushin import multirun
 
     wd = tmp_path / "s"
@@ -1424,7 +1428,6 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     import cloudpickle
     import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
-    import _submitit_tasks as tasks
     from hydra_plugins.mushin_submitit.launcher import (
         _CellGroup,
         _GroupReturns,

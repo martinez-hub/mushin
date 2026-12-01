@@ -67,6 +67,11 @@ ENVIRON_SET_ALLOWED: dict[str, str] = {
         "Lightning sets it when imported, which mushin does lazily "
         "(lightning_fabric/__init__.py)"
     ),
+    "NO_MKDOCS_2_WARNING": (
+        "mkdocs-material sets it when its theme is first imported, so that "
+        "its notice prints once (material/templates/__init__.py); the docs "
+        "tests load the theme through mkdocs's config"
+    ),
     "OMP_NUM_THREADS": (
         "Lightning's DDP launchers set it, where it is unset, at the first "
         "launch in a process, with torch's thread count "
@@ -83,6 +88,17 @@ RESOLVERS_ALLOWED: dict[str, str] = {
         "replace=True, at every launch and every job"
     )
     for name in ("hydra", "now", "python_version")
+}
+
+#: PyYAML table entries, as ``(table, repr(key))``, that a test may leave
+#: added (and only that) on any class that sees the table, each with the
+#: reason.
+YAML_ADDED_ALLOWED: dict[tuple[str, str], str] = {
+    ("yaml_representers", "<class 'nbformat.notebooknode.NotebookNode'>"): (
+        "jupytext adds it to SafeRepresenter when imported "
+        "(jupytext/header.py, jupytext/myst.py), which mkdocs-jupyter does "
+        "when mkdocs loads the docs' config (tests/test_llms_full.py)"
+    ),
 }
 
 #: The ConfigStore groups under which a test may leave a config added, or
@@ -144,12 +160,17 @@ def _yaml_classes() -> dict[str, type]:
     }
 
 
-def _yaml_tables() -> dict[str, Any]:
+def _yaml_tables() -> dict[tuple[str, str, Any], Any]:
+    """Each entry of each class's tables as the class sees them, its own or
+    inherited, keyed ``(class, table, key)``: by entry, so that one a
+    library adds can be allowed alone, and as seen, so that a class taking
+    its own copy of a table (as PyYAML's ``add_*`` do first) changes
+    nothing. A resolver list is copied: PyYAML appends to it in place."""
     return {
-        f"{name}.{table}": copy.deepcopy(vars(cls)[table])
+        (name, table, key): tuple(value) if isinstance(value, list) else value
         for name, cls in _yaml_classes().items()
         for table in _YAML_TABLES
-        if table in vars(cls)
+        for key, value in getattr(cls, table, {}).items()
     }
 
 
@@ -208,6 +229,9 @@ def _allowed(facet: str, key: Any, before: Any, after: Any) -> str | None:
         return ENVIRON_ALLOWED.get(key)
     if facet == "OmegaConf resolvers":
         return RESOLVERS_ALLOWED.get(key)
+    if facet == "PyYAML tables" and before is _MISSING:
+        _, table, entry = key
+        return YAML_ADDED_ALLOWED.get((table, repr(entry)))
     if facet == "ConfigStore" and after is not _MISSING:
         if before is _MISSING or before == after:
             path = "/".join(key)
@@ -243,7 +267,10 @@ def _describe(facet: str, key: Any, was: Any, now: Any) -> str:
             return text[:117] + "..."
         return text
 
-    name = "/".join(key) if isinstance(key, tuple) else key
+    if facet == "PyYAML tables":
+        name = f"{key[0]}.{key[1]}[{key[2]!r}]"
+    else:
+        name = "/".join(key) if isinstance(key, tuple) else key
     return f"  {facet}: {name}: {show(was)} -> {show(now)}"
 
 
@@ -290,15 +317,21 @@ def _restore(found: list[tuple[str, Any, Any, Any]]) -> None:
         ),
     }
 
-    def yaml_table(key: str, table: Any) -> None:
-        name, attr = key.rsplit(".", 1)
+    def yaml_entry(key: tuple[str, str, Any], value: Any) -> None:
+        name, table, entry = key
         cls = _yaml_classes()[name]
-        if table is _MISSING:
-            delattr(cls, attr)
+        if table not in vars(cls):  # an own copy first, as PyYAML's add_* do
+            setattr(cls, table, copy.deepcopy(getattr(cls, table)))
+        if value is _MISSING:
+            vars(cls)[table].pop(entry, None)
         else:
-            setattr(cls, attr, copy.deepcopy(table))
+            vars(cls)[table][entry] = (
+                list(value)
+                if isinstance(value, tuple) and (table == "yaml_implicit_resolvers")
+                else value
+            )
 
-    setters["PyYAML tables"] = yaml_table
+    setters["PyYAML tables"] = yaml_entry
     setters["torch.distributed"] = lambda _, was: (
         None if was else _torch_distributed().destroy_process_group()
     )
