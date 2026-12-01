@@ -23,8 +23,9 @@ from hypothesis import HealthCheck, assume, example, given, settings
 from hypothesis import strategies as st
 
 # The evaluation layer is the optional `eval` extra; skip, as
-# tests/test_benchmark/ does, on a core install.
-pytest.importorskip("torchmetrics")
+# tests/test_benchmark/ does, without it. The probe is scipy: pytorch-lightning,
+# a core dependency, brings torchmetrics.
+pytest.importorskip("scipy", reason="needs the eval extra: pip install mushin-py[eval]")
 
 import torch
 import torchmetrics

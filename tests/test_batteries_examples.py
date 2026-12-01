@@ -14,8 +14,9 @@ with ``pytest.importorskip`` so they skip cleanly when the extra is absent.
 import batteries
 import pytest
 
-# The metric batteries are part of the optional 'eval' extra.
-pytest.importorskip("torchmetrics")
+# The metric batteries are part of the optional 'eval' extra. The probe is
+# scipy: pytorch-lightning, a core dependency, brings torchmetrics.
+pytest.importorskip("scipy", reason="needs the eval extra: pip install mushin-py[eval]")
 
 from mushin.benchmark import BenchmarkResult
 

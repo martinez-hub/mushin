@@ -28,8 +28,9 @@ from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 # The statistics are the optional `eval` extra (scipy, torchmetrics); skip, as
-# tests/test_benchmark/ does, on a core install.
-pytest.importorskip("torchmetrics")
+# tests/test_benchmark/ does, without it. The probe is scipy: pytorch-lightning,
+# a core dependency, brings torchmetrics.
+pytest.importorskip("scipy", reason="needs the eval extra: pip install mushin-py[eval]")
 
 import xarray as xr
 

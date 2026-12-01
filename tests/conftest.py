@@ -33,7 +33,15 @@ def cleandir(tmp_path):
 @pytest.fixture(autouse=True)
 def _restore_task_registry():
     """Snapshot and restore the global task registry around every test so that
-    tests which call register_task() don't leak entries into other tests."""
+    tests which call register_task() don't leak entries into other tests.
+
+    Without the `eval` extra there is no registry to restore, and importing
+    `mushin.benchmark` would fail every test, the core ones too."""
+    from mushin._extras import eval_available
+
+    if not eval_available():
+        yield
+        return
     from mushin.benchmark._tasks import _TASKS
 
     snapshot = dict(_TASKS)
