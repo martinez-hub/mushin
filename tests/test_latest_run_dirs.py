@@ -286,3 +286,40 @@ def test_a_bug_reading_a_snapshot_is_raised(tmp_path, monkeypatch):
     monkeypatch.setattr(_hydra_yaml, "read_hydra_job", broken)
     with pytest.raises(NameError, match="a bug in the reader"):
         latest_run_dirs(wd, _cell_dirs(wd))
+
+
+def test_one_dir_per_cell_tells_a_copy_from_two_cells_of_one_value(tmp_path):
+    """A copy of a cell dir copies its record's job number; two elements of
+    an interpolated axis that resolve to one value are two cells, of two job
+    numbers, and both are kept, with no warning (#386). Of a copy and its
+    original, the manifest's dir is read, else the newest record, ties by
+    dir name."""
+    import os
+
+    from mushin._resume import write_cell_status
+    from mushin._sweep_io import combo_key, one_dir_per_cell
+
+    def cell(name, num):
+        d = tmp_path / name
+        write_cell_status(
+            d, status="completed", combo={"x": 0}, attempt=1, job_num=num, choices={}
+        )
+        return d
+
+    two = [cell("0", 0), cell("1", 1)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert one_dir_per_cell(tmp_path, two) == two
+    copy = cell("00", 0)
+    t = (two[0] / STATUS_FILE).stat().st_mtime_ns
+    os.utime(copy / STATUS_FILE, ns=(t, t))
+    dirs = [*two, copy]
+    with pytest.warns(UserWarning, match="held by more than one dir"):
+        assert one_dir_per_cell(tmp_path, dirs) == two  # a tie: "0" first
+    os.utime(copy / STATUS_FILE, ns=(t + 10**9, t + 10**9))
+    with pytest.warns(UserWarning, match="'00' over '0'"):
+        assert one_dir_per_cell(tmp_path, dirs) == [two[1], copy]  # newest
+    manifest = {"schema": 1, "cells": {combo_key({"x": 0}): {"dir": "0"}}}
+    (tmp_path / MANIFEST_FILE).write_text(json.dumps(manifest))
+    with pytest.warns(UserWarning, match="'0' over '00'"):
+        assert one_dir_per_cell(tmp_path, dirs) == two  # the manifest's

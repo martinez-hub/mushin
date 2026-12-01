@@ -802,7 +802,9 @@ def one_dir_per_cell(
 ) -> list[Path]:
     """``dirs`` (cell dirs under sweep root ``root``, in the caller's
     order, which is kept) with one dir per cell. Where two or more hold a
-    record of the same cell (its combo: a hand copy of a cell dir, say),
+    record of the same cell (its combo and job number, which a hand copy of
+    a cell dir copies; two cells of an interpolated axis can share a combo,
+    never a job number),
     the one read for it is the dir the sweep manifest lists for that cell
     when it is one of them, else the one whose record is newest (its
     file's mtime_ns), ties by dir name, numeric names first in number order
@@ -829,7 +831,7 @@ def one_dir_per_cell(
     dirs = list(dirs)
     if records is None:
         records = {}
-    by_cell: dict[str, list[Path]] = {}
+    by_cell: dict[tuple, list[Path]] = {}
     for d in dirs:
         record = records[d] if d in records else read_cell_status(d)
         if not (isinstance(record, dict) and isinstance(record.get("combo"), dict)):
@@ -840,14 +842,19 @@ def one_dir_per_cell(
                 record, snapshot_run_stamp(snapshot)
             ):
                 continue
-        by_cell.setdefault(combo_key(record["combo"]), []).append(d)
+        # The job number too: two elements of an interpolated axis can
+        # resolve to one value (#386), two cells with one combo in their
+        # records; a copy of a dir copies its record's job number.
+        num = record.get("job_num")
+        num = num if isinstance(num, int) and not isinstance(num, bool) else None
+        by_cell.setdefault((combo_key(record["combo"]), num), []).append(d)
     held = {key: ds for key, ds in by_cell.items() if len(ds) > 1}
     if not held:
         return dirs
     manifest = Manifest.load_or_new(root, []).cells
     left_out: set[Path] = set()
     notes = []
-    for key, ds in held.items():
+    for (key, _), ds in held.items():
         listed = manifest.get(key, {}).get("dir")
         chosen = next((d for d in ds if d.name == listed), None)
         if chosen is None:
