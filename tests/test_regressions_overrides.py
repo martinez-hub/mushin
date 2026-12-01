@@ -207,8 +207,48 @@ def test_a_value_of_another_type_is_refused_before_launch(tmp_path, value):
 # run()'s own keywords (`sample`, `resume`, `tags`...) are run()'s, not the
 # task's: a task parameter so named is passed through `overrides=` (#345).
 _RUN_KEYWORDS = set(inspect.signature(MultiRunMetricsWorkflow.run).parameters)
+
+
+def _hydra_top_level_keys() -> frozenset[str]:
+    """The keys at the top of a config Hydra composes from an empty one,
+    asked of Hydra (as `launch` composes): its own nodes, which no override
+    can set for a task."""
+    from hydra.types import RunMode
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, forget_config, initialized
+
+    name = "mushin_test_top_level"
+    try:
+        with initialized(
+            {},
+            to_dictconfig=False,
+            config_name=name,
+            job_name=name,
+            version_base=VERSION_BASE_DEFAULT,
+        ) as global_hydra:
+            composed = global_hydra.hydra.compose_config(
+                config_name=name,
+                overrides=[],
+                run_mode=RunMode.MULTIRUN,
+                from_shell=False,
+                with_log_configuration=False,
+            )
+    finally:
+        forget_config(name)
+    return frozenset(composed)
+
+
+#: Hydra's own top-level keys, each refused as a task parameter (below).
+_HYDRA_TOP_LEVEL = _hydra_top_level_keys()
+
+# A task parameter named neither like one of run()'s keywords nor like
+# Hydra's own nodes, which each have their own property.
 _NAMES = st.text(string.ascii_lowercase, min_size=3, max_size=8).filter(
-    lambda s: s not in _RUN_KEYWORDS and not keyword.iskeyword(s)
+    lambda s: (
+        s not in _RUN_KEYWORDS
+        and s not in _HYDRA_TOP_LEVEL
+        and not keyword.iskeyword(s)
+    )
 )
 
 
@@ -258,7 +298,12 @@ def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names,
     else:
         typo = _one_edit(data.draw(st.sampled_from(names)), data)
     # `job_dir` is a real target of every MultiRunMetricsWorkflow too.
-    assume(typo not in names and typo != "job_dir" and typo not in _RUN_KEYWORDS)
+    assume(
+        typo not in names
+        and typo != "job_dir"
+        and typo not in _RUN_KEYWORDS
+        and typo not in _HYDRA_TOP_LEVEL
+    )
     W = _workflow_of(names)
     wd = _fresh(tmp_path) / "s"
     with pytest.raises(ValueError, match=rf"override `{typo}` .*did you mean"):
@@ -369,6 +414,52 @@ def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
     else:
         with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
             run()
+
+
+# --- a task parameter named like one of Hydra's own nodes ---------------------------
+
+
+def test_mushin_knows_hydras_top_level_keys():
+    """The names run() refuses as task parameters are exactly the keys Hydra
+    puts at the top of a config it composes: a key a later Hydra adds fails
+    here, not in a user's sweep."""
+    from mushin.workflows import _HYDRA_TOP_LEVEL as ours
+
+    assert ours == _HYDRA_TOP_LEVEL
+
+
+@_SHARED_TMP
+@given(
+    name=st.sampled_from(sorted(_HYDRA_TOP_LEVEL)),
+    how=st.sampled_from(["fixed", "swept", "unpassed"]),
+    value=st.integers(-2, 2) | st.text(string.ascii_lowercase, min_size=1, max_size=3),
+    dry_run=st.booleans(),
+)
+@example(name="hydra", how="swept", value=1, dry_run=True).via(
+    "a dry run of `hydra=multirun([1, 2])` showed no axis, and the run failed "
+    "on it as a config-group override"
+)
+def test_a_task_parameter_named_like_hydras_own_node_is_refused_before_launch(
+    tmp_path, name, how, value, dry_run
+):
+    """For a task parameter named like one of Hydra's top-level nodes
+    (``hydra``), given a value fixed or swept or not given at all, run()
+    refuses before launch, a dry run included, saying the name is Hydra's
+    and the parameter must be renamed: no override reaches it. Not a
+    regression: found by stream 5's run of the property above, which drew
+    the name ``hydra`` (unreleased): a dry run dropped the axis without a
+    word, and the run failed inside Hydra ("Config group override must be a
+    string or a list")."""
+    W = _keeping(name)
+    given = (
+        {}
+        if how == "unpassed"
+        else {name: multirun([value, f"{value}_2"]) if how == "swept" else value}
+    )
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=rf"`{name}` is Hydra's own config node"):
+        W().run(x=multirun([0]), working_dir=str(wd), dry_run=dry_run, **given)
+    assert not wd.exists()
 
 
 # --- a task parameter named like one of run()'s own --------------------------------

@@ -933,6 +933,24 @@ _MISSING_SWEPT = object()
 #: A run() keyword the caller did not pass (`BaseWorkflow._own_run_keywords`).
 _NOT_GIVEN = object()
 
+#: The keys Hydra puts at the top of every config it composes: its own
+#: `hydra` node. An override `hydra=...` selects that node's options (Hydra
+#: reads `hydra` as its config group), so no override sets a task parameter
+#: of that name (tests/test_regressions_overrides.py derives this set from a
+#: config Hydra composes, so a key a later Hydra adds fails it).
+_HYDRA_TOP_LEVEL = frozenset({"hydra"})
+
+
+def _hydra_top_level_refusal(name: str) -> str:
+    """Why a task parameter named ``name``, one of `_HYDRA_TOP_LEVEL`, can
+    be given no value."""
+    return (
+        f"`{name}` is Hydra's own config node, at the top of every config "
+        f"Hydra composes: an override `{name}=...` selects its options, so no "
+        f"value reaches a task parameter named `{name}`. Rename the task's "
+        "parameter."
+    )
+
 
 def _override_texts(overrides, root: Any = None) -> list[str]:
     """A sweep's override strings, read back from its YAML (#351).
@@ -4216,6 +4234,13 @@ class BaseWorkflow:
         workflow_overrides = {
             k: as_mushin_marker(k, v) for k, v in workflow_overrides.items()
         }
+        # `hydra=` (not a dotted `hydra.job.chdir=`, which sets Hydra's own
+        # config) names Hydra's node, never a task parameter: the grid below
+        # leaves Hydra's keys out, so it was dropped from a dry run's axes,
+        # and the launch failed on it as a config-group override.
+        for k in workflow_overrides:
+            if k in _HYDRA_TOP_LEVEL:
+                raise ValueError(_hydra_top_level_refusal(k))
         # A value run() refuses for one of its own keywords, where the task
         # (or pre_task, or config) takes a parameter of that name too, was
         # most likely meant for the task: each such refusal says how to pass
@@ -4578,8 +4603,11 @@ class BaseWorkflow:
             # One that is also run()'s own keyword went to run(), given or
             # not: `sample=` cannot reach the task, so each says how to.
             own = self._own_run_keywords(own_given)
-            plain = [m for m in missing if m not in own]
+            plain = [m for m in missing if m not in own and m not in _HYDRA_TOP_LEVEL]
             advice = [self._own_keyword_advice(m, own[m]) for m in missing if m in own]
+            advice += [
+                _hydra_top_level_refusal(m) for m in missing if m in _HYDRA_TOP_LEVEL
+            ]
             how = (
                 f"Pass them to run() (e.g. `{plain[0]}=...` or "
                 f"`{plain[0]}=multirun([...])`), or set them in the workflow's "
@@ -5732,7 +5760,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             given to such a keyword, or finds the task's parameter of that
             name unprovided, its error gives the override to pass, or says
             that none passes the value as written (a swept string Hydra's
-            sweeper would retype, such as ``'INF'``).
+            sweeper would retype, such as ``'INF'``). A task parameter named
+            ``hydra``, Hydra's own config node, can be given no value at all:
+            run() refuses it before launch (rename the parameter).
         """
         with self._checking_own(notes=notes):
             if notes is not None and not isinstance(notes, str):
