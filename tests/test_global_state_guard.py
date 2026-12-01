@@ -1,0 +1,270 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""The leak guard (tests/_global_state.py) fails a test that leaves
+process-global state changed, and only such a test.
+
+A guard that never fires passes every suite, so each kind of leak is made
+on purpose in a separate pytest process (pytester), and that run must fail
+the leaking test, name the change, and put it back for the next test. So
+must it pass a test whose fixtures restore what it changed, whichever
+fixture it was: the guard judges after every other fixture is torn down.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+import _global_state
+from _global_state import _MISSING, leaks
+
+TESTS = Path(__file__).resolve().parent
+
+_CONFTEST = f"""
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, {str(TESTS)!r})
+pytest_plugins = ["_global_state"]
+
+
+# Puts back, at its teardown, what a test sets. Its name sorts before the
+# guard's, and the guard must still judge after it is torn down.
+@pytest.fixture(autouse=True)
+def _aaa_restores_what_the_test_sets():
+    yield
+    os.environ.pop("MUSHIN_GUARD_CONFTEST", None)
+"""
+
+_LEAKY = """
+import os
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def module_fixture_that_restores():
+    yield
+    os.environ.pop("MUSHIN_GUARD_MODULE", None)
+
+
+def test_environ_leak():
+    os.environ["MUSHIN_GUARD_PROBE"] = "1"
+
+
+def test_environ_leak_was_put_back():
+    assert "MUSHIN_GUARD_PROBE" not in os.environ
+
+
+def test_cwd_leak(tmp_path):
+    os.chdir(tmp_path)
+
+
+def test_config_store_leak():
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(group="mushin_guard", name="probe", node={"a": 1})
+
+
+def test_config_store_leak_was_put_back():
+    from hydra.core.config_store import ConfigStore
+
+    assert "mushin_guard" not in ConfigStore.instance().repo
+
+
+def test_resolver_leak():
+    from omegaconf import OmegaConf
+
+    OmegaConf.register_new_resolver("mushin_guard_probe", lambda: 1)
+
+
+def test_hydra_config_leak():
+    from hydra.core.hydra_config import HydraConfig
+    from omegaconf import OmegaConf
+
+    HydraConfig.instance().cfg = OmegaConf.create({"hydra": {"job": {}}})
+
+
+def test_global_hydra_leak():
+    from hydra import initialize
+
+    initialize(config_path=None, version_base=None)  # never exited
+
+
+def test_global_hydra_leak_was_put_back():
+    from hydra.core.global_hydra import GlobalHydra
+
+    assert not GlobalHydra.instance().is_initialized()
+
+
+def test_monkeypatched_environ_passes(monkeypatch):
+    monkeypatch.setenv("MUSHIN_GUARD_PROBE", "2")
+    monkeypatch.chdir("/")
+
+
+def test_state_a_conftest_fixture_restores_passes():
+    os.environ["MUSHIN_GUARD_CONFTEST"] = "1"
+
+
+def test_state_a_module_fixture_restores_passes():
+    os.environ["MUSHIN_GUARD_MODULE"] = "1"
+
+
+def test_restored_state_passes():
+    from omegaconf import OmegaConf
+
+    OmegaConf.register_new_resolver("mushin_guard_probe", lambda: 1)
+    OmegaConf.clear_resolver("mushin_guard_probe")
+"""
+
+
+@pytest.fixture
+def leaky_run(pytester):
+    pytester.makeconftest(_CONFTEST)
+    pytester.makepyfile(test_leaky=_LEAKY)
+    return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rE")
+
+
+def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
+    """Six leaks, one per kind of state, each an error at its teardown.
+    The tests whose change a fixture puts back (``monkeypatch``, a
+    conftest's autouse fixture, a module's) pass, so the guard judges after
+    every fixture's teardown; and the checks after each leak pass, so the
+    guard put each leak back."""
+    leaky_run.assert_outcomes(passed=13, errors=6)
+    errors = {
+        line.split("::")[1].split(" ")[0]
+        for line in leaky_run.outlines
+        if line.startswith("ERROR test_leaky.py::")
+    }
+    assert errors == {
+        "test_environ_leak",
+        "test_cwd_leak",
+        "test_config_store_leak",
+        "test_resolver_leak",
+        "test_hydra_config_leak",
+        "test_global_hydra_leak",
+    }
+    leaky_run.stdout.fnmatch_lines_random(
+        [
+            "*os.environ: MUSHIN_GUARD_PROBE: absent -> '1'",
+            "*working directory: cwd: '*' -> '*test_cwd_leak*'",
+            "*ConfigStore: mushin_guard/probe.yaml: absent -> ConfigNode",
+            "*OmegaConf resolvers: mushin_guard_probe: absent -> function",
+            "*HydraConfig: cfg: None -> DictConfig",
+            "*GlobalHydra: initialized: False -> True",
+        ]
+    )
+
+
+def test_the_suite_runs_under_the_guard(request):
+    """Registered for the whole suite (conftest.py's ``pytest_plugins``), and
+    the first function-scoped fixture of every test, so the last torn down."""
+    assert request.config.pluginmanager.has_plugin("_global_state")
+    defs = request.node._fixtureinfo.name2fixturedefs
+    function_scoped = [
+        name
+        for name in request.fixturenames
+        if name in defs and defs[name][-1].scope == "function"
+    ]
+    assert function_scoped[0] == "_no_global_state_leaks", request.fixturenames
+
+
+# --- what the guard allows -------------------------------------------------------
+
+
+def _snapshot(**facets):
+    empty = {
+        "working directory": {"cwd": "/"},
+        "os.environ": {},
+        "HydraConfig": {"cfg": None},
+        "GlobalHydra": {"initialized": False},
+        "ConfigStore": {},
+        "OmegaConf resolvers": {},
+    }
+    return {**empty, **facets}
+
+
+def test_a_lazy_first_set_variable_is_allowed_only_when_first_set():
+    name = "TORCHINDUCTOR_CACHE_DIR"
+    assert name in _global_state.ENVIRON_SET_ALLOWED
+    before = _snapshot()
+    assert leaks(before, _snapshot(**{"os.environ": {name: "/a"}})) == []
+    changed = leaks(
+        _snapshot(**{"os.environ": {name: "/a"}}),
+        _snapshot(**{"os.environ": {name: "/b"}}),
+    )
+    assert changed == [("os.environ", name, "/a", "/b")]
+    removed = leaks(_snapshot(**{"os.environ": {name: "/a"}}), before)
+    assert removed == [("os.environ", name, "/a", _MISSING)]
+
+
+def test_hydras_own_resolvers_may_be_registered_and_replaced():
+    def resolver():
+        return 1
+
+    for name in ("hydra", "now", "python_version"):
+        new = _snapshot(**{"OmegaConf resolvers": {name: resolver}})
+        assert leaks(_snapshot(), new) == []
+        replaced = _snapshot(**{"OmegaConf resolvers": {name: lambda: 2}})
+        assert leaks(new, replaced) == []
+    other = _snapshot(**{"OmegaConf resolvers": {"other": resolver}})
+    assert leaks(_snapshot(), other) == [
+        ("OmegaConf resolvers", "other", _MISSING, resolver)
+    ]
+
+
+def test_configs_may_be_added_or_stored_again_under_hydra_only():
+    from hydra.core.config_store import ConfigNode
+    from omegaconf import OmegaConf
+
+    def node(**values):
+        return ConfigNode(
+            name="probe.yaml",
+            node=OmegaConf.create(values),
+            group="hydra/launcher",
+            package=None,
+            provider=None,
+        )
+
+    plugin = ("hydra", "launcher", "probe.yaml")
+    first, again, other = node(a=1), node(a=1), node(a=2)
+    assert leaks(_snapshot(), _snapshot(ConfigStore={plugin: first})) == []
+    stored_again = leaks(
+        _snapshot(ConfigStore={plugin: first}),
+        _snapshot(ConfigStore={plugin: again}),
+    )
+    assert stored_again == []
+    # Replaced by another config, or removed, under hydra/ is a leak; so is
+    # one added elsewhere.
+    replaced = leaks(
+        _snapshot(ConfigStore={plugin: first}),
+        _snapshot(ConfigStore={plugin: other}),
+    )
+    assert replaced == [("ConfigStore", plugin, first, other)]
+    assert leaks(_snapshot(ConfigStore={plugin: first}), _snapshot()) == [
+        ("ConfigStore", plugin, first, _MISSING)
+    ]
+    elsewhere = ("mushin_workflow.yaml",)
+    assert leaks(_snapshot(), _snapshot(ConfigStore={elsewhere: first})) == [
+        ("ConfigStore", elsewhere, _MISSING, first)
+    ]
+
+
+def test_pytests_own_variable_is_allowed():
+    before = _snapshot(**{"os.environ": {"PYTEST_CURRENT_TEST": "t (setup)"}})
+    after = _snapshot(**{"os.environ": {"PYTEST_CURRENT_TEST": "t (teardown)"}})
+    assert leaks(before, after) == []
+
+
+def test_the_snapshot_reads_the_live_state():
+    """Guards the checks above: they judge snapshots, so a snapshot that
+    missed the live state would make the guard pass everything."""
+    state = _global_state.snapshot()
+    assert state["working directory"] == {"cwd": os.getcwd()}
+    assert state["os.environ"] == dict(os.environ)
+    assert set(state) == set(_snapshot())

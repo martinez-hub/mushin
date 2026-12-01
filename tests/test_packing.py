@@ -5,11 +5,21 @@ import os
 import pytest
 
 
+def _unset_visible_devices(monkeypatch):
+    """Unset CUDA_VISIBLE_DEVICES for the test, and again after it.
+    ``monkeypatch.delenv`` of a variable that is not set records nothing to
+    undo, so the value ``pin_gpu_round_robin`` then sets outlived the test
+    (and pinned the GPU of every later test in the process); set first, the
+    variable is put back as it was, unset included."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+
+
 def test_round_robin_mapping(monkeypatch):
     from mushin._packing import pin_gpu_round_robin
 
     for job_index, expected in [(0, "0"), (1, "1"), (4, "0"), (5, "1")]:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        _unset_visible_devices(monkeypatch)
         gpu = pin_gpu_round_robin(num_gpus=4, job_index=job_index)
         assert gpu == int(expected)
         assert os.environ["CUDA_VISIBLE_DEVICES"] == expected
@@ -52,7 +62,7 @@ def test_job_index_defaults_to_hydra_job_num(monkeypatch):
     # HydraConfig.get() returns the HydraConf node itself, so the job is at the
     # top level (`.job.num`), not under a `.hydra` wrapper.
     _fake_hydra(monkeypatch, OmegaConf.create({"job": {"num": 3}}))
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _unset_visible_devices(monkeypatch)
 
     gpu = pin_gpu_round_robin(num_gpus=2)  # 3 % 2 == 1
     assert gpu == 1
@@ -86,7 +96,7 @@ def test_raises_when_cuda_already_initialized(monkeypatch):
     from mushin._packing import pin_gpu_round_robin
 
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    _unset_visible_devices(monkeypatch)
 
     with pytest.raises(RuntimeError, match="already initialized"):
         pin_gpu_round_robin(num_gpus=2, job_index=1)

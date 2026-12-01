@@ -10,6 +10,14 @@ matplotlib.use("Agg")  # headless backend for all tests; set before pyplot impor
 import pytest
 from hypothesis import Verbosity, settings
 
+# The leak guard (tests/_global_state.py): an autouse fixture that fails a
+# test which leaves the working directory, the environment, Hydra's global
+# state or OmegaConf's resolvers changed. A plugin rather than a fixture
+# here, so that it is torn down after every other fixture of the test.
+# pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
+# process of their own, to see the guard fail them.
+pytest_plugins = ["_global_state", "pytester"]
+
 # usage:
 #   pytest tests --hypothesis-profile <profile-name>
 settings.register_profile("ci", deadline=None)
@@ -61,14 +69,15 @@ def _restore_task_registry():
 @pytest.fixture(autouse=True)
 def _forget_zen_launch_config():
     """Tests that call hydra-zen's `launch` directly store their config under
-    its default name, `zen_launch`, without `replace=`, which Hydra 1.4 warns
-    of on the next such test in the process (and raises under
-    HYDRA_DEPRECATION_WARNINGS_AS_ERRORS). `run()` itself replaces its own
-    entry (`mushin._hydra.store_config`)."""
+    its default name, `zen_launch`, without `replace=`, and leave it stored.
+    Removed after each test, as the leak guard requires: left there, the
+    next such test in the process would store it again without `replace=`,
+    which Hydra 1.4 warns of (and raises under
+    HYDRA_DEPRECATION_WARNINGS_AS_ERRORS)."""
     from mushin._hydra import forget_config
 
-    forget_config("zen_launch")
     yield
+    forget_config("zen_launch")
 
 
 @pytest.fixture
