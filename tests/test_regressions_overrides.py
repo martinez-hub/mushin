@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import difflib
 import inspect
+import json
 import keyword
 import math
 import pickle
@@ -206,8 +207,48 @@ def test_a_value_of_another_type_is_refused_before_launch(tmp_path, value):
 # run()'s own keywords (`sample`, `resume`, `tags`...) are run()'s, not the
 # task's: a task parameter so named is passed through `overrides=` (#345).
 _RUN_KEYWORDS = set(inspect.signature(MultiRunMetricsWorkflow.run).parameters)
+
+
+def _hydra_top_level_keys() -> frozenset[str]:
+    """The keys at the top of a config Hydra composes from an empty one,
+    asked of Hydra (as `launch` composes): its own nodes, which no override
+    can set for a task."""
+    from hydra.types import RunMode
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, forget_config, initialized
+
+    name = "mushin_test_top_level"
+    try:
+        with initialized(
+            {},
+            to_dictconfig=False,
+            config_name=name,
+            job_name=name,
+            version_base=VERSION_BASE_DEFAULT,
+        ) as global_hydra:
+            composed = global_hydra.hydra.compose_config(
+                config_name=name,
+                overrides=[],
+                run_mode=RunMode.MULTIRUN,
+                from_shell=False,
+                with_log_configuration=False,
+            )
+    finally:
+        forget_config(name)
+    return frozenset(composed)
+
+
+#: Hydra's own top-level keys, each refused as a task parameter (below).
+_HYDRA_TOP_LEVEL = _hydra_top_level_keys()
+
+# A task parameter named neither like one of run()'s keywords nor like
+# Hydra's own nodes, which each have their own property.
 _NAMES = st.text(string.ascii_lowercase, min_size=3, max_size=8).filter(
-    lambda s: s not in _RUN_KEYWORDS and not keyword.iskeyword(s)
+    lambda s: (
+        s not in _RUN_KEYWORDS
+        and s not in _HYDRA_TOP_LEVEL
+        and not keyword.iskeyword(s)
+    )
 )
 
 
@@ -257,7 +298,12 @@ def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names,
     else:
         typo = _one_edit(data.draw(st.sampled_from(names)), data)
     # `job_dir` is a real target of every MultiRunMetricsWorkflow too.
-    assume(typo not in names and typo != "job_dir" and typo not in _RUN_KEYWORDS)
+    assume(
+        typo not in names
+        and typo != "job_dir"
+        and typo not in _RUN_KEYWORDS
+        and typo not in _HYDRA_TOP_LEVEL
+    )
     W = _workflow_of(names)
     wd = _fresh(tmp_path) / "s"
     with pytest.raises(ValueError, match=rf"override `{typo}` .*did you mean"):
@@ -301,12 +347,6 @@ def _with_zen_cfg(names: list[str], defaults: list[bool], at: int):
     return type("W", (_Whole,), {"task": staticmethod(task)})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: run() counts zen's `zen_cfg` parameter, which receives "
-    "the whole config, as a required parameter no override provides, and "
-    "refuses the task before launch",
-)
 @_SHARED_TMP
 @given(
     names=st.lists(_NAMES, min_size=1, max_size=3, unique=True),
@@ -332,6 +372,236 @@ def test_a_task_taking_zen_cfg_runs_and_receives_the_config(
         kwargs, keys = pickle.loads((wd / str(job) / "seen.pkl").read_bytes())
         assert kwargs == {swept: value, **{n: 7 for n in fixed}}
         assert keys == sorted(names)
+
+
+def _wrappers():
+    """`run()`'s task wrappers by name: zen's that fill `zen_cfg` with the
+    whole config (mushin's and hydra-zen's, as functions and with options),
+    and two that do not (none, and one of the caller's own)."""
+    import hydra_zen
+
+    from mushin._zen import zen
+
+    def own(task):
+        return lambda cfg: task(**cfg)
+
+    return {
+        "zen": (zen, True),
+        "zen_options": (zen(resolve_pre_call=False), True),
+        "hydra_zen": (hydra_zen.zen, True),
+        "hydra_zen_options": (hydra_zen.zen(resolve_pre_call=False), True),
+        "none": (None, False),
+        "own": (own, False),
+    }
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    ["zen", "zen_options", "hydra_zen", "hydra_zen_options", "none", "own"],
+)
+def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
+    """`zen_cfg` is no config field only when the task's wrapper is a `zen`
+    (mushin's or hydra-zen's), which fills it with the whole config: then
+    the task runs; with any other wrapper, or none, run() refuses it before
+    launch as any parameter no override provides."""
+    wrap, fills = _wrappers()[wrapper]
+    W = _with_zen_cfg(["a"], [False], 1)
+    run = lambda: W().run(  # noqa: E731
+        a=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"), task_fn_wrapper=wrap
+    )
+    if fills:
+        run()
+    else:
+        with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
+            run()
+
+
+@pytest.mark.parametrize(
+    ("given", "error", "says"),
+    [
+        ({"sample": "3"}, TypeError, "`sample` must be a number of cells"),
+        ({"sample": multirun([1, 2])}, TypeError, "`sample` must be a number"),
+        ({"sample": 0}, ValueError, "`sample` must be a positive number"),
+        ({"max_total_seconds": "1h"}, TypeError, "must be a number of seconds"),
+        ({"max_total_seconds": -1}, ValueError, "must be a positive number"),
+        ({"confirm_above": "5"}, TypeError, "`confirm_above` must be a number"),
+        ({"confirm_above": -1}, ValueError, r"must be a number \(0 or more\)"),
+        ({"working_dir": 3}, TypeError, "`working_dir` must be a path"),
+        (
+            {"launcher": "joblib", "launcher_config": [1]},
+            TypeError,
+            "`launcher_config` must be a mapping",
+        ),
+    ],
+)
+def test_a_run_keyword_of_the_wrong_type_or_out_of_range_is_named(
+    tmp_path, given, error, says
+):
+    """run() refuses a keyword value of the wrong type with a TypeError, and
+    one out of range with a ValueError, each naming the keyword, before
+    anything is written, so before launch (a value that does not compare
+    with a number raised the comparison's own TypeError, which named
+    nothing)."""
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(error, match=says):
+        _Echo().run(**{"x": multirun([0]), "working_dir": str(wd), **given})
+    assert not wd.exists()
+
+
+# --- a task parameter named like one of Hydra's own nodes ---------------------------
+
+
+def test_mushin_knows_hydras_top_level_keys():
+    """The names run() refuses as task parameters are exactly the keys Hydra
+    puts at the top of a config it composes: a key a later Hydra adds fails
+    here, not in a user's sweep."""
+    from mushin.workflows import _HYDRA_TOP_LEVEL as ours
+
+    assert ours == _HYDRA_TOP_LEVEL
+
+
+@_SHARED_TMP
+@given(
+    name=st.sampled_from(sorted(_HYDRA_TOP_LEVEL)),
+    how=st.sampled_from(["fixed", "swept", "unpassed"]),
+    value=st.integers(-2, 2) | st.text(string.ascii_lowercase, min_size=1, max_size=3),
+    dry_run=st.booleans(),
+)
+@example(name="hydra", how="swept", value=1, dry_run=True).via(
+    "a dry run of `hydra=multirun([1, 2])` showed no axis, and the run failed "
+    "on it as a config-group override"
+)
+def test_a_task_parameter_named_like_hydras_own_node_is_refused_before_launch(
+    tmp_path, name, how, value, dry_run
+):
+    """For a task parameter named like one of Hydra's top-level nodes
+    (``hydra``), given a value fixed or swept or not given at all, run()
+    refuses before launch, a dry run included, saying the name is Hydra's
+    and the parameter must be renamed: no override reaches it. Not a
+    regression: found by stream 5's run of the property above, which drew
+    the name ``hydra`` (unreleased): a dry run dropped the axis without a
+    word, and the run failed inside Hydra ("Config group override must be a
+    string or a list")."""
+    W = _keeping(name)
+    given = (
+        {}
+        if how == "unpassed"
+        else {name: multirun([value, f"{value}_2"]) if how == "swept" else value}
+    )
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=rf"`{name}` is Hydra's own config node"):
+        W().run(x=multirun([0]), working_dir=str(wd), dry_run=dry_run, **given)
+    assert not wd.exists()
+
+
+# --- a task parameter named like one of run()'s own --------------------------------
+
+#: run()'s own keywords a task may well take too, and the values each takes,
+#: so a value run() takes, or one it refuses, can both be drawn.
+_OWN_KEYWORDS = [
+    "sample",
+    "tags",
+    "notes",
+    "on_error",
+    "max_total_seconds",
+    "confirm_above",
+    "resume",
+    "wait",
+]
+
+#: Values a caller may mean for the task: numbers, bools, None, and strings,
+#: some of which Hydra's sweeper would hand a job retyped ('1', 'true', 'INF').
+_MEANT = (
+    st.integers(-3, 3)
+    | st.booleans()
+    | st.none()
+    | st.sampled_from([0.5, float("inf"), float("nan")])
+    | st.sampled_from(["s", "a b", "1", "true", "INF", "null", "it's", "nan"])
+)
+
+
+def _keeping(name: str):
+    """A workflow whose task takes ``x`` and ``name`` (no default), keeping
+    the ``name`` it got in its cell's dir."""
+
+    def task(x, **kwargs):
+        Path("got.pkl").write_bytes(pickle.dumps(kwargs[name]))
+        return dict(v=0.0)
+
+    task.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter("x", inspect.Parameter.KEYWORD_ONLY),
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY),
+        ]
+    )
+    return type("Keeping", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+
+
+def _typed(value):
+    """``value`` compared by type as well (1 is not True, nor 1.0), NaN
+    equal to NaN."""
+    if isinstance(value, float) and math.isnan(value):
+        return ("float", "nan")
+    if isinstance(value, list):
+        return ("list", [_typed(v) for v in value])
+    return (type(value).__name__, value)
+
+
+@_SHARED_TMP
+@given(
+    name=st.sampled_from(_OWN_KEYWORDS),
+    values=st.lists(
+        _MEANT, min_size=1, max_size=3, unique_by=lambda v: repr(_typed(v))
+    ),
+    swept=st.booleans(),
+)
+@example(name="sample", values=[1, 2], swept=True).via(
+    "S03: `sample=multirun([1, 2])` failed with an opaque TypeError"
+)
+@example(name="wait", values=["INF"], swept=True).via(
+    "N01: the advice swept 'INF', which reached the task as inf"
+)
+@example(name="tags", values=["a"], swept=False)
+def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
+    tmp_path, name, values, swept
+):
+    """For any value given to one of run()'s own keywords that the task
+    takes too, which run() refuses or which leaves the task's parameter
+    unprovided, run() refuses before launch, says the keyword is its own,
+    and either advises an override that, pasted into ``overrides=``, hands
+    each cell exactly that value (each element of a sweep, in order, of its
+    type), or says it cannot be passed as written.
+
+    Regression: S03 (unreleased): only ``wait=`` was told the override to
+    use; ``sample=multirun([1, 2])`` failed with
+    ``TypeError: '<=' not supported between instances of 'multirun' and
+    'int'``. N01: the advice for ``wait=`` swept a string Hydra's sweeper
+    retypes.
+    """
+    value = multirun(values) if swept else values[0]
+    assume(swept or value is not None)  # None is run()'s default: nothing given
+    W = _keeping(name)
+    base = _fresh(tmp_path)
+    with pytest.raises((TypeError, ValueError)) as refused:
+        W().run(x=multirun([0]), **{name: value}, working_dir=str(base / "a"))
+    message = str(refused.value)
+    assert f"`{name}` is run()'s own parameter" in message, message
+    advised = re.search(r"`overrides=\[(.*?)\]`", message)
+    if advised is None:
+        assert "as written" in message, message
+        return
+    W().run(
+        x=multirun([0]),
+        overrides=[json.loads(advised.group(1))],
+        working_dir=str(base / "b"),
+    )
+    got = [
+        pickle.loads((base / "b" / str(n) / "got.pkl").read_bytes())
+        for n in range(len(values) if swept else 1)
+    ]
+    assert [_typed(v) for v in got] == [
+        _typed(v) for v in (values if swept else [value])
+    ]
 
 
 @_SHARED_TMP
@@ -697,10 +967,17 @@ def _read_override(command: list[str], key: str):
 @given(
     # A backslash is a separator on Windows, where as_posix() rewrites it.
     dir_name=_DIR_TEXT.filter(lambda s: "\\" not in s),
+    # The job's log is `<job_name>.log`, so on Windows the name must be a valid
+    # file name too.
     job_name=st.text(
         st.sampled_from(string.ascii_letters + " =,'\"#:()[]{}\\"),
         min_size=1,
         max_size=8,
+    ).filter(
+        lambda s: (
+            sys.platform != "win32"
+            or (_a_windows_name(s) and not set(s) & set('"<>:|?*\\'))
+        )
     ),
 )
 # A quote cannot be in a Windows file name; elsewhere it is the reported case.

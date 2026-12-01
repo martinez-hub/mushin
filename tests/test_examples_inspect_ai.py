@@ -119,7 +119,8 @@ def test_header_only_log_gives_an_actionable_error():
 
 def test_end_to_end_into_compare_scores():
     """The adapter's output must be exactly what compare_scores accepts."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     from mushin.llm import compare_scores
 
     rng = np.random.default_rng(0)
@@ -142,7 +143,8 @@ def test_demo_runs_and_reaches_the_right_verdicts(capsys):
     It is the example's own regression test: two identical models must not be
     called different, and a genuinely better model must be.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     assert adapter.main(["--demo"]) == 0
     out = capsys.readouterr().out
     scenarios = out.split("SCENARIO")
@@ -154,7 +156,8 @@ def test_demo_runs_and_reaches_the_right_verdicts(capsys):
 
 def test_report_handles_a_single_run(capsys):
     """One epoch cannot answer the re-run question; say so instead of guessing."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     rng = np.random.default_rng(0)
     scores = {
         "a": (rng.random((1, 40)) < 0.8).astype(float),
@@ -185,7 +188,8 @@ def test_ci_is_oriented_to_the_announced_lead(capsys):
     means about half of real invocations show a positive lead above a wholly
     negative interval.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     scores, _ = adapter.scores_from_logs(
         [_rows("weak", bonus=-0.25, seed=1), _rows("strong", bonus=0.25, seed=2)]
     )
@@ -207,7 +211,8 @@ def test_three_models_print_the_corrected_p_values_on_BOTH_axes(capsys):
     only checks the banner passes with either p-value column wired up, which is
     how a raw item p sat under a "corrected" banner in the first place.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     from mushin.llm import compare_scores
 
     scores, _ = adapter.scores_from_logs(
@@ -240,7 +245,8 @@ def test_three_models_print_the_corrected_p_values_on_BOTH_axes(capsys):
 
 def test_item_p_is_corrected_over_the_same_family_as_the_seed_p():
     """The library, not the example, owns the correction — check it directly."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     from mushin.benchmark._stats import holm_correction
     from mushin.llm import compare_scores
 
@@ -258,7 +264,8 @@ def test_item_p_is_corrected_over_the_same_family_as_the_seed_p():
 
 def test_two_models_leave_the_p_values_uncorrected_and_say_nothing(capsys):
     """One comparison is not a family: no banner, and no inflated p-value."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     from mushin.llm import compare_scores
 
     scores, _ = adapter.scores_from_logs([_rows("m1", seed=1), _rows("m2", seed=2)])
@@ -287,7 +294,8 @@ def test_logs_from_different_tasks_are_refused():
 
 def test_non_fractional_scores_are_not_printed_as_percentages(capsys):
     """A 1-10 rubric scorer must not render 7.4 as 744.2%."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     rng = np.random.default_rng(0)
     scores = {
         "a": 7.0 + rng.normal(scale=0.4, size=(4, 30)),
@@ -303,7 +311,8 @@ def test_non_fractional_scores_are_not_printed_as_percentages(capsys):
 
 def test_an_unmeasurable_check_is_reported_as_unproven_not_as_a_refutation(capsys):
     """A temperature-0 model has no re-run distribution. That is not a failure."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     rng = np.random.default_rng(1)
     items = rng.random(40)
     scores = {
@@ -321,7 +330,8 @@ def test_an_unmeasurable_check_is_reported_as_unproven_not_as_a_refutation(capsy
 
 def test_a_degenerate_item_bootstrap_is_not_blamed_on_missing_scores(capsys):
     """Per-question scores are always present on this path; say the real cause."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     rng = np.random.default_rng(2)
     base = rng.random((4, 30))
     # an identical gap on every item
@@ -332,7 +342,8 @@ def test_a_degenerate_item_bootstrap_is_not_blamed_on_missing_scores(capsys):
 
 def test_masked_seed_test_is_not_blamed_on_a_single_epoch(capsys):
     """A deterministic model masks the seed test even with many epochs."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     const = _log("const", [(f"q{i}", ep, 1.0) for ep in (1, 2, 3) for i in range(30)])
     scores, _ = adapter.scores_from_logs([const, _rows("varies", seed=4)])
     out = _report_out(capsys, scores)
@@ -411,7 +422,8 @@ def test_adapter_works_against_real_inspect_ai_objects():
     dev dependency.
     """
     pytest.importorskip("inspect_ai")
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     rng = np.random.default_rng(0)
     rows_a = [
         (i, ep, "C" if rng.random() < 0.75 else "I")

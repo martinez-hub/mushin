@@ -289,10 +289,18 @@ the accelerator as the cell's process saw it (CUDA and cuDNN build, and the devi
 once the task initialized CUDA or when MPS is available). It is `null` when
 that process never imported torch. With torch loaded, `cuda` and `cudnn` are
 the wheel's build (`null` on a CPU-only build) and `device` is `null` until the
-task initializes CUDA; records from before 0.17 named a present GPU even for a
+task initializes CUDA; a query that fails (a cuDNN that does not match the one
+torch was built with, say) leaves its field `null` and adds an `error` naming
+the field and why, so it does not read as a CPU-only build. Records from before
+0.17 named a present GPU even for a
 task that stayed on the CPU, so `diff` against such a sweep reports a device
 change once. A cell killed during its task keeps the view its process had
-before the task:
+before the task, and one whose record cannot be rewritten after its task keeps
+it too, with a warning naming the file. A config that cannot be read as one
+is recorded as `null`, and the record's own `error` says why. A record that
+cannot be written at all does not stop the cell: the cell runs without it,
+and its process warns once for each distinct failure, naming it, so a dataset
+missing its `provenance` attr says why:
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}
@@ -303,7 +311,8 @@ ds.attrs[
 
 For a fuller record, pass `capture_env=True` to write a complete dependency
 snapshot (`mushin_env.txt`, via `uv export`/`pip freeze`, falling back to an
-`importlib.metadata` dump) alongside the sweep:
+`importlib.metadata` dump) alongside the sweep. A snapshot that cannot be
+written is warned of, with the reason, and the sweep's results stand:
 
 ```python
 wf.run(..., working_dir="runs/experiment", capture_env=True)

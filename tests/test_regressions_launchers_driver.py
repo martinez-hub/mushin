@@ -133,8 +133,9 @@ def test_the_driver_settles_every_reusable_cell_and_shows_what_judging_them_said
     submitting such cells, which the cells set aside before the launch now
     make needless. Regression: unreleased (S07): what judging a settled cell
     warned of was never shown, since no job of its own judged it again."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import warnings
+
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
     _, grid, reusable_seeds = scenario
     cells = range(len(grid))
@@ -282,9 +283,9 @@ def test_the_launchers_python_reaches_submitits_executor(
     Regression: unreleased (#440, d6eebbf): mushin's copy of the plugin's
     submission sent ``python`` to `update_parameters`, where submitit raises
     a NameError, so every launch with it failed."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import inspect
 
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     import submitit
     from omegaconf import OmegaConf
     from submitit.local.local import LocalExecutor
@@ -338,7 +339,7 @@ def test_a_settled_cells_env_set_is_resolved_all_or_nothing(values, extra):
     Regression: unreleased (#440, d6eebbf): a settled cell's `.hydra/
     hydra.yaml` held the values as written where its job's held them
     resolved."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import _resolve_env_set
@@ -382,8 +383,8 @@ def test_only_a_hydra_that_resolves_env_set_has_the_driver_resolve_it(
     Regression: unreleased (#440, d6eebbf, its review): the version check
     counted 1.4.0.dev1 to dev5 as resolving, so a cell settled there wrote
     resolved values where its job wrote text."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import hydra
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
     from hydra_plugins.mushin_submitit.launcher import _run_job_resolves_env_set
 

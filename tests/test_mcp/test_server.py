@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: MIT
-import re
 from pathlib import Path
 
 import numpy as np
@@ -186,7 +185,8 @@ def test_describe_outside_root_raises(tmp_path):
 
 
 def test_create_server_registers_tools():
-    pytest.importorskip("mcp")  # the optional `mcp` extra
+    import mcp  # noqa: F401 - the optional `mcp` extra
+
     from mushin.mcp.server import create_server
 
     server = create_server(root=None)
@@ -195,10 +195,10 @@ def test_create_server_registers_tools():
 
 def test_server_end_to_end_in_memory(tmp_path):
     """Exercise the server over the real MCP protocol via an in-memory client."""
-    pytest.importorskip("mcp")
     import json
 
     import anyio  # a dependency of mcp
+    import mcp  # noqa: F401 - declared: must import, not skip
     from mcp import Client
 
     from mushin.mcp.server import create_server
@@ -236,8 +236,8 @@ def test_server_serves_the_guide_as_prompt_and_resource(tmp_path):
     """An MCP client gets the agent guide, matching the installed mushin,
     without leaving the client: as the `guide` prompt (a slash command in
     Claude Code) and as the `mushin://guide` resource."""
-    pytest.importorskip("mcp")
     import anyio
+    import mcp  # noqa: F401 - declared: must import, not skip
     from mcp import Client
 
     from mushin.__main__ import guide_text
@@ -262,37 +262,12 @@ def test_server_serves_the_guide_as_prompt_and_resource(tmp_path):
         ("mushin://guide", "text/markdown")
     ]
     assert [c.text for c in resource.contents] == [guide_text()]
-    # The docs name the prompt and the resource as the server registers them,
-    # in the forms each page uses (the MCP guide and llms.txt name them, the
-    # For AI agents page shows Claude Code's slash command and @-mention).
-    # Claude Code builds those from the name given to `claude mcp add`, which
-    # the MCP guide's setup line fixes, not from the server's own name.
-    [prompt_name] = [p.name for p in prompts.prompts]
-    [resource_uri] = [str(r.uri) for r in resources.resources]
-    repo = Path(__file__).resolve().parents[2]
-    mcp_guide = (repo / "docs/guides/mcp.md").read_text(encoding="utf-8")
-    [client_name] = re.findall(r"^claude mcp add (\S+) ", mcp_guide, re.M)
-    assert client_name == server.name  # one name everywhere
-    expected = {
-        "docs/guides/mcp.md": (
-            f"`{prompt_name}`",
-            f"`{resource_uri}`",
-            f"/{client_name}:{prompt_name} (MCP)",
-        ),
-        "docs/llms.txt": (f"`{prompt_name}`", f"`{resource_uri}`"),
-        "docs/for-agents.md": (
-            f"/{client_name}:{prompt_name} (MCP)",
-            f"@{client_name}:{resource_uri}",
-        ),
-    }
-    for page, names in expected.items():
-        text = (repo / page).read_text(encoding="utf-8")
-        for name in names:
-            assert name in text, (page, name)
+    # tests/test_docs_claims.py checks that the docs name them so.
 
 
 def test_main_builds_server_without_running(monkeypatch):
-    pytest.importorskip("mcp")
+    import mcp  # noqa: F401 - declared: must import, not skip
+
     import mushin.mcp.__main__ as cli
 
     captured = {}

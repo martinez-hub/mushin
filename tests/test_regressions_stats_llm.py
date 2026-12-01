@@ -19,10 +19,6 @@ import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
-# mushin.llm is the optional `eval` extra; skip, as tests/test_llm/ does, on a
-# core install. (The adapter itself needs only numpy.)
-pytest.importorskip("torchmetrics")
-
 from mushin.llm import compare_llms
 from mushin.llm._judge import parse_score
 

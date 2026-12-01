@@ -32,7 +32,8 @@ def test_submitit_slurm_config_keys_are_fields_of_the_installed_launcher():
     `account`, so this pins the `slurm` extra's floor (#344)."""
     import dataclasses
 
-    config = pytest.importorskip("hydra_plugins.hydra_submitit_launcher.config")
+    from hydra_plugins.hydra_submitit_launcher import config
+
     from mushin.lightning import submitit_slurm_config
 
     cfg = submitit_slurm_config(
@@ -120,23 +121,6 @@ def test_seed_everything_per_rank_offsets_by_global_rank(
     assert seed_everything_per_rank(base) == expected  # base + global rank
 
 
-@pytest.mark.cluster
-def test_multinode_ddp_end_to_end(tmp_path):
-    """MERGE GATE: run on a real multi-node SLURM allocation. Launches a tiny DDP
-    job via submitit + SLURMEnvironment, then asserts it completed, metrics were
-    written exactly once (rank 0), and results load back. Run with:
-        pytest -m cluster tests/test_cluster.py
-    on a node with `hydra-submitit-launcher` installed and a SLURM allocation.
-    See docs/guides/multinode.md for the runbook and required env."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
-    # The concrete launch is documented in the runbook; this placeholder is the
-    # named merge gate. It skips cleanly until wired to a real allocation.
-    pytest.skip(
-        "Provide a SLURM allocation + partition/account, then implement the launch "
-        "per docs/guides/multinode.md (this is the merge gate)."
-    )
-
-
 def test_seed_everything_per_rank_persists_seed(monkeypatch, tmp_path):
     """The effective seed must be recoverable from the run's artifacts: if it
     only lives in-process, the exact cell can never be re-run identically."""
@@ -157,16 +141,52 @@ def test_seed_everything_per_rank_persists_seed(monkeypatch, tmp_path):
     assert json.loads((tmp_path / "mushin_seed.json").read_text())["seed"] == 1000
 
 
-def test_rank_from_env_survives_malformed_rank(monkeypatch):
-    """A malformed rank env var must degrade to the next source (or rank 0) in
-    mushin's own parsing, not raise an uncaught ValueError. (Lightning's
-    seed_everything performs its own int(RANK) — that part is theirs.)"""
+@pytest.mark.parametrize("value", ["not-a-number", "", " ", "1.5", "-1"])
+def test_rank_from_env_refuses_a_malformed_rank(monkeypatch, value):
+    """A malformed or empty rank variable is a misconfigured launcher: it
+    raises, naming the variable and its value, rather than reading past it to
+    the next variable (which would give ranks on different nodes the same
+    ``LOCAL_RANK``, and so the same seed)."""
+    import re
+
     from mushin.lightning._cluster import _rank_from_env
 
-    monkeypatch.setenv("RANK", "not-a-number")
+    monkeypatch.setenv("RANK", value)
     monkeypatch.setenv("SLURM_PROCID", "2")
-    monkeypatch.delenv("LOCAL_RANK", raising=False)
-    assert _rank_from_env() == 2
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    with pytest.raises(ValueError, match=re.escape(f"RANK={value!r}")):
+        _rank_from_env()
 
-    monkeypatch.delenv("SLURM_PROCID")
-    assert _rank_from_env() == 0
+    monkeypatch.delenv("RANK")
+    assert _rank_from_env() == 2  # the first variable set decides
+
+
+def test_seed_everything_per_rank_warns_when_the_seed_cannot_be_recorded(
+    monkeypatch, tmp_path, caplog
+):
+    """A seed record that cannot be written (a read-only working directory)
+    does not stop training, but says so, naming the seed and the path: the
+    run's artifacts then cannot re-seed it. Under ``-W error`` the same text
+    is logged instead of raised."""
+    import warnings
+    from pathlib import Path
+
+    from mushin.lightning import seed_everything_per_rank
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("PL_GLOBAL_SEED", "0")
+    monkeypatch.setenv("PL_SEED_WORKERS", "0")
+
+    def read_only(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "write_text", read_only)
+    with pytest.warns(
+        UserWarning, match=r"could not record seed 7 .*mushin_seed\.json"
+    ):
+        assert seed_everything_per_rank(7) == 7
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert seed_everything_per_rank(7) == 7
+    assert "could not record seed 7" in caplog.text

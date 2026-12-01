@@ -193,7 +193,8 @@ def test_mcp_get_provenance_tolerates_wrong_type_record(tmp_path):
 def test_plot_with_ax_saves_that_axes_figure(tmp_path, monkeypatch):
     """plot(ax=..., save_filename=...) must save the figure `ax` belongs to,
     not whatever figure happens to be matplotlib's current one."""
-    matplotlib = pytest.importorskip("matplotlib")
+    import matplotlib
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.figure import Figure

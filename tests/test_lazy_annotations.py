@@ -116,7 +116,8 @@ def test_a_resumable_task_naming_one_runs(tmp_path):
 
 @lazy
 def test_a_parallel_run_of_a_task_naming_one_runs(tmp_path):
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     import _lazy_annotation_tasks as tasks
 
     wf = tasks.LazyWF()
@@ -186,7 +187,8 @@ def test_the_pre_launch_guards_still_read_a_lazy_task(tmp_path):
 
 @lazy
 def test_a_parallel_run_of_a_decorated_lazy_task_runs(tmp_path):
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     import _lazy_annotation_tasks as tasks
 
     ds = tasks.swept.run(
@@ -292,7 +294,8 @@ def test_a_script_task_a_parallel_launcher_cannot_send_stops_before_launch(tmp_p
     annotations: mushin says so before anything launches, with the fixes."""
     import subprocess
 
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     script = tmp_path / "parallel_script.py"
     script.write_text(_SCRIPT)
     wd = tmp_path / "sweep"

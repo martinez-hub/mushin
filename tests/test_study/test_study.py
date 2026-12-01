@@ -332,3 +332,60 @@ def test_study_threads_custom_metrics_and_correction(tmp_path):
     assert all(dt.is_floating_point for dt in spy.dtypes)  # probs routed
     df = result.comparisons
     assert (df["p_corrected"].fillna(-1) == df["p_value"].fillna(-1)).all()
+
+
+def test_method_names_that_share_a_label_are_refused_before_any_training(tmp_path):
+    import pytest
+
+    trained = []
+
+    def train(seed):
+        trained.append(seed)
+        raise AssertionError("trained before the names were checked")
+
+    study = Study(
+        {"m": train, "m\x00": train},
+        load_fn=lambda p: p,
+        seeds=[0, 1],
+        data=_loader(),
+        num_classes=3,
+        working_dir=str(tmp_path / "run"),
+    )
+    with pytest.raises(ValueError, match=r"'m' and 'm\\x00' become 'm'"):
+        study.run()
+    assert trained == []
+    assert not (tmp_path / "run").exists()
+
+
+def test_a_misconfigured_comparison_is_refused_before_any_training(tmp_path):
+    """compare refuses these before evaluating any model; Study used to reach
+    it only after training every method on every seed."""
+    import pytest
+
+    trained = []
+
+    def train(seed):
+        trained.append(seed)
+        raise AssertionError("trained before the comparison was checked")
+
+    cases = [
+        ({"test": "wilcoxn"}, ValueError, "unknown test"),
+        ({"correction": "holmes"}, ValueError, "unknown correction"),
+        ({"task": "no_such_task"}, ValueError, "not a registered task"),
+        ({"num_classes": None}, ValueError, "num_classes"),
+        ({"prob_metrics": frozenset({"nope"})}, ValueError, "prob_metrics"),
+        ({"data": iter(_loader())}, TypeError, "re-iterable"),
+    ]
+    for override, error, message in cases:
+        kwargs = {"num_classes": 3, "data": _loader()} | override
+        study = Study(
+            {"m1": train, "m2": train},
+            load_fn=lambda p: p,
+            seeds=[0, 1],
+            working_dir=str(tmp_path / "run"),
+            **kwargs,
+        )
+        with pytest.raises(error, match=message):
+            study.run()
+    assert trained == []
+    assert not (tmp_path / "run").exists()

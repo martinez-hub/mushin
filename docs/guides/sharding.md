@@ -41,9 +41,11 @@ Config = make_config(trainer=TrainerConf, module=...)  # your LightningModule co
 ```
 
 `HydraFSDP` requires Hydra to save a `config.yaml` with `trainer` and `module`
-keys in the job dir (the same contract as `HydraDDP`). See
-`examples/sharding_fsdp_multirun.py` for a runnable 2-GPU sweep (needs real GPUs,
-not run in CI).
+keys in the job dir (the same contract as `HydraDDP`). Its launcher is
+`HydraDDP`'s, which CI runs on two CPU ranks; no automated test runs FSDP
+itself, which needs GPUs (torch's FSDP refuses a process with no accelerator).
+`examples/sharding_fsdp_multirun.py` is the manual check: a 2-GPU sweep to run
+by hand on a host with two GPUs.
 
 ## Rank-launch stagger
 

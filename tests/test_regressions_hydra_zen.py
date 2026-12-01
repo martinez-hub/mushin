@@ -8,7 +8,10 @@ on any signature and any config, the two call the task with the same values
 or fail with the same error, `validate()` says the same, and a pre_call is
 refused at construction exactly when hydra-zen refuses it. These are
 differential properties, run while hydra-zen is installed; tests/test_zen.py
-compares the two on hand-picked cases.
+compares the two on hand-picked cases. The one exception is an escaped
+interpolation (`\\${x}`), which mushin's `zen` hands the task as the text
+OmegaConf reads it as, and hydra-zen's as the value of `x`: its own property
+compares mushin's with OmegaConf's reading instead.
 
 Last, run() takes hydra-zen's markers as mushin's own, the advice it gives
 when it refuses ``wait=`` included.
@@ -25,6 +28,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import hydra_zen
 import hypothesis.strategies as st
 import pytest
 from hypothesis import HealthCheck, example, given, settings
@@ -32,8 +36,6 @@ from omegaconf import OmegaConf
 
 from mushin import MultiRunMetricsWorkflow, multirun
 from mushin._zen import zen
-
-hydra_zen = pytest.importorskip("hydra_zen")
 
 P = inspect.Parameter
 
@@ -153,14 +155,22 @@ def _configs(draw) -> dict:
 def _outcome(call) -> tuple:
     """What a call did: its return, or its error's kind and message. The two
     libraries' validation errors are each their own class (mushin's is also
-    hydra-zen's once hydra-zen's errors are imported), so they count as one."""
+    hydra-zen's once hydra-zen's errors are imported), so they count as one.
+    Of an error's message, the first line, its reason, is compared: the rest
+    differs by design. mushin's in-place resolve reads each node as a task
+    would, and OmegaConf then adds the node's context on the lines after
+    the reason (``full_key: a``, ``object_type=dict``): a hint hydra-zen's
+    ``zen`` does not give, since ``OmegaConf.resolve``, which it calls,
+    leaves it out on OmegaConf 2.3 (2.4.1 adds it there too).
+    `test_zen_names_the_node_an_interpolation_fails_in` pins mushin's whole
+    message."""
     try:
         return ("returns", call())
     except Exception as error:  # noqa: BLE001 - the error is the outcome
         kind = type(error).__name__
         if kind in ("ConfigValidationError", "HydraZenValidationError"):
             kind = "validation"
-        return ("raises", kind, str(error))
+        return ("raises", kind, str(error).split("\n", 1)[0])
 
 
 # --- the call and validate() ---------------------------------------------------
@@ -338,6 +348,71 @@ def test_validate_recurses_into_a_zen_pre_call_of_either_library(
         assert ours == theirs, pre_wrapper
 
 
+@pytest.mark.parametrize(
+    ("value", "error", "reason"),
+    [
+        ("${b}", "InterpolationResolutionError", "Recursive interpolation detected"),
+        ("${nope}", "InterpolationKeyError", "Interpolation key 'nope' not found"),
+    ],
+)
+def test_zen_names_the_node_an_interpolation_fails_in(value, error, reason):
+    """An interpolation that cannot resolve fails the call with OmegaConf's
+    error, which names the node it failed in (``full_key``) after its
+    reason: the lines the comparison with hydra-zen's ``zen`` leaves out."""
+    from omegaconf.errors import OmegaConfBaseException
+
+    cfg = OmegaConf.create({"b": value, "a": 1})
+    with pytest.raises(OmegaConfBaseException) as raised:
+        zen(lambda a, b: (a, b))(cfg)
+    assert type(raised.value).__name__ == error
+    assert str(raised.value) == f"{reason}\n    full_key: b\n    object_type=dict"
+
+
+# --- escaped interpolations -------------------------------------------------------
+
+# Config text over the characters OmegaConf's grammar gives meaning to:
+# `${`, its escape `\\${`, backslashes, and interpolations of other fields.
+_ESCAPY = st.lists(
+    st.sampled_from(["\\${a}", "${a}", "\\", "\\\\${a}", "${", "x", "}", "$"]),
+    max_size=4,
+).map("".join)
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    b=_ESCAPY,
+    c=st.sampled_from(["${b}", "pre-${b}", "\\${b}"]),
+    a=st.sampled_from([1, "${", "\\${b}"]),
+)
+@example(b="\\${a}", c="${b}", a=1).via(
+    "S06: zen handed the task 1 for `\\${a}`, and `${b}` read it resolved again"
+)
+def test_zen_hands_the_task_what_a_read_of_the_config_gives(b, c, a):
+    """For any config whose values hold interpolations, escaped ones
+    (``\\${a}``) and backslashes among them, a task wrapped in `zen` is
+    called with what reading the config gives (OmegaConf's
+    ``to_container(resolve=True)``, as a plain Hydra task reads it): an
+    escaped interpolation is its text, wherever it is read from. The job's
+    config, resolved in place, reads the same afterwards.
+
+    Not a regression: found while writing these properties (unreleased,
+    856d5c9, #445): zen resolved the config with ``OmegaConf.resolve``,
+    which writes ``\\${a}`` back as ``${a}``, a live interpolation, so the
+    task got ``a``'s value; hydra-zen's zen does the same.
+    """
+    from omegaconf.errors import OmegaConfBaseException
+
+    cfg = {"a": a, "b": b, "c": c}
+    try:
+        expected = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+    except OmegaConfBaseException:
+        return  # text OmegaConf's grammar refuses: no reading to match
+    job_cfg = OmegaConf.create(cfg)
+    got = zen(lambda a, b, c: {"a": a, "b": b, "c": c})(job_cfg)
+    assert got == expected
+    assert OmegaConf.to_container(job_cfg, resolve=True) == expected
+
+
 # --- hydra-zen's markers in run(): the wait= refusal ----------------------------------
 
 #: The `wait` values `_Waits` saw.
@@ -351,10 +426,13 @@ class _Waits(MultiRunMetricsWorkflow):
         return dict(v=float(x))
 
 
-def _advised_wait_override(values, marker: str, tmp_path: Path) -> tuple[str, list]:
+def _advised_wait_override(
+    values, marker: str, tmp_path: Path
+) -> tuple[str | None, list, str]:
     """The override run() advises when ``wait=`` sweeps ``values`` (in
-    mushin's or hydra-zen's marker) for a task that takes its own ``wait``,
-    and the warnings the refusal gave."""
+    mushin's or hydra-zen's marker) for a task that takes its own ``wait``
+    (None where it says no override passes them as written), the warnings
+    the refusal gave, and its message."""
     given_values = (
         hydra_zen.multirun(values) if marker == "hydra_zen" else multirun(values)
     )
@@ -364,8 +442,12 @@ def _advised_wait_override(values, marker: str, tmp_path: Path) -> tuple[str, li
     ):
         warnings.simplefilter("always")
         _Waits().run(x=multirun([0]), wait=given_values, working_dir=str(tmp_path))
-    advised = re.search(r"`overrides=\[(.*)\]`", str(e.value)).group(1)
-    return json.loads(advised), seen
+    advised = re.search(r"`overrides=\[(.*)\]`", str(e.value))
+    return (
+        (None if advised is None else json.loads(advised.group(1))),
+        seen,
+        str(e.value),
+    )
 
 
 def _waits_given(override: str, tmp_path: Path) -> list:
@@ -413,7 +495,8 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
     sweep.
     """
     base = Path(tempfile.mkdtemp(dir=tmp_path))
-    override, seen = _advised_wait_override(values, marker, base)
+    override, seen, _ = _advised_wait_override(values, marker, base)
+    assert override is not None
     assert sorted(map(repr, _waits_given(override, base))) == sorted(map(repr, values))
     deprecations = [
         w
@@ -424,13 +507,6 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
     assert len(deprecations) == (marker == "hydra_zen")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new finding: the wait= advice writes a swept string as run() "
-    "would, but run() refuses such a sweep for any other keyword because "
-    "Hydra's sweeper re-types it ('INF' reaches the task as inf); the "
-    "advised override does not, so pasting it sweeps the wrong values",
-)
 @settings(
     max_examples=10,
     deadline=None,
@@ -439,15 +515,19 @@ def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
 @given(value=st.sampled_from(["INF", "inf", "nan", "1e3", "true", "null"]))
 def test_the_wait_advice_keeps_a_string_a_sweep_would_retype(tmp_path, value):
     """For any string Hydra's sweeper would hand the task re-typed, the
-    advised override still delivers the string as passed to ``wait=`` (or
-    run() refuses it, as it refuses such a sweep for its own keywords).
+    refusal of ``wait=`` advises no override that would sweep it re-typed:
+    it says the value cannot be swept as written, as run() refuses such a
+    sweep for any other task parameter (or an override it advises delivers
+    the string as passed).
 
-    Not a regression: found while writing the property above (unreleased,
-    856d5c9, #445). Reproducer: a task taking ``wait``;
-    ``run(x=multirun([0]), wait=multirun(["INF"]))`` advises
-    ``overrides=["++wait=choice('INF')"]``, and that override gives the
-    task the float ``inf``.
+    Regression: unreleased (856d5c9, #445): ``run(x=multirun([0]),
+    wait=multirun(["INF"]))`` advised ``overrides=["++wait=choice('INF')"]``,
+    and that override gave the task the float ``inf``.
     """
     base = Path(tempfile.mkdtemp(dir=tmp_path))
-    override, _ = _advised_wait_override([value], "mushin", base)
-    assert _waits_given(override, base) == [value]
+    override, _, message = _advised_wait_override([value], "mushin", base)
+    if override is None:
+        assert "cannot be swept to it as written" in message
+        assert f"so {value!r} would reach the task as" in message
+    else:
+        assert _waits_given(override, base) == [value]

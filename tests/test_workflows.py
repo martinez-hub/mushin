@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: MIT
 import inspect
 import json
-import string
 import sys
 import warnings
 from collections.abc import Sequence
@@ -17,7 +16,7 @@ import pytest
 import torch as tr
 import xarray as xr
 from hydra_zen import builds, load_from_yaml, make_config
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis.extra.numpy import array_shapes, arrays
 from numpy.testing import assert_allclose
 from xarray.testing import assert_duckarray_equal, assert_identical
@@ -595,13 +594,18 @@ def test_raises_on_non_static_method():
 @given(
     int_=st.integers(),
     bool_=st.booleans(),
-    float_=st.floats(-10, 10),
+    # Any float but NaN, which equals nothing (infinities included: run()
+    # writes them as Hydra's `inf`).
+    float_=st.floats(allow_nan=False),
     list_=st.lists(st.integers()),
-    # Exclude tokens that Hydra's override parser reinterprets as non-strings
-    # (e.g. "null" -> None, "inf"/"nan" -> float), which can't round-trip as str.
-    str_=st.text(alphabet=string.ascii_lowercase).filter(
-        lambda x: x not in {"true", "false", "null", "none", "nan", "inf"}
-    ),
+    # Any printable ASCII text, words Hydra's parser reads as other types
+    # ("null", "true", "inf", "1") included: a fixed string is written quoted,
+    # so it reaches the job as written. But '$', which starts an
+    # interpolation the job resolves, and '???', OmegaConf's missing value.
+    str_=st.text(
+        st.characters(codec="ascii", min_codepoint=32, max_codepoint=126)
+    ).filter(lambda x: "$" not in x and x != "???")
+    | st.sampled_from(["null", "none", "nan", "inf", "true", "false", "1", "1e3"]),
     mrun=st.lists(
         st.booleans() | st.lists(st.integers()),
         min_size=2,
@@ -610,6 +614,14 @@ def test_raises_on_non_static_method():
         unique_by=repr,
     ).map(multirun),
 )
+@example(
+    int_=0,
+    bool_=True,
+    float_=float("inf"),
+    str_="null",
+    list_=[],
+    mrun=multirun([True, False]),
+).via("S08: a fixed 'null' and inf were left out of the property since #114")
 def test_overrides_roundtrip(
     int_,
     bool_,
@@ -1659,10 +1671,12 @@ def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
 def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     """Every job's hydra.yaml is loaded before any field is read, as with the
     full OmegaConf load, so a sweep holding both a file that does not parse
-    and a `???` job number reports the parse error, in either order."""
+    and a `???` job number reports the parse error, in either order: a
+    YamlReadError, from the parser's own error."""
     from omegaconf import OmegaConf
 
     from mushin import multirun
+    from mushin._hydra import YamlReadError
     from mushin.workflows import MultiRunMetricsWorkflow
 
     class W(MultiRunMetricsWorkflow):
@@ -1676,11 +1690,12 @@ def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     for bad, missing in [(files[0], files[1]), (files[1], files[0])]:
         missing.write_text(unset)
         bad.write_text("hydra: [\n")
-        with pytest.raises(Exception) as err:
+        with pytest.raises(YamlReadError) as err:
             MultiRunMetricsWorkflow().load_from_dir(
                 tmp_path / "s", "mushin_metrics.json"
             )
-        assert type(err.value).__module__.startswith("yaml"), repr(err.value)
+        cause = err.value.__cause__
+        assert type(cause).__module__.startswith("yaml"), repr(err.value)
 
 
 def test_load_from_dir_with_a_mistyped_path_changes_nothing(tmp_path):

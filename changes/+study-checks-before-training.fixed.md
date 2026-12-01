@@ -1,0 +1,1 @@
+`Study.run` refuses a typo'd `test`, `correction` or `task`, a missing `num_classes`, `prob_metrics` outside the battery, or a one-shot `data` iterator before it trains anything; it trained every method on every seed and only then hit the refusal in `compare`.

@@ -19,15 +19,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from hypothesis import HealthCheck, assume, example, given, settings
-from hypothesis import strategies as st
-
-# The evaluation layer is the optional `eval` extra; skip, as
-# tests/test_benchmark/ does, on a core install.
-pytest.importorskip("torchmetrics")
-
 import torch
 import torchmetrics
+from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import strategies as st
 from torch.utils.data import DataLoader, TensorDataset
 
 from mushin.benchmark import Task, compare

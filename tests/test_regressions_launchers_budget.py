@@ -17,6 +17,7 @@ import contextlib
 import json
 import os
 import pickle
+import re
 import tempfile
 import time
 import uuid
@@ -384,10 +385,13 @@ def test_a_cell_run_as_one_of_several_ranks_is_never_cut_by_the_budget(
 # --- the rank `seed_everything_per_rank` reads ---------------------------------
 
 _WELL_FORMED = st.integers(min_value=0, max_value=64).map(str)
-_MALFORMED = st.sampled_from(["", "x", "1.5", " "])
-# Lightning's own `seed_everything` reads RANK, LOCAL_RANK and SLURM_PROCID
-# too, and raises on a malformed one (see the xfail below), so only
-# submitit's id may be malformed here.
+_MALFORMED = st.sampled_from(["", "x", "1.5", " ", "-1"])
+# The variables `seed_everything_per_rank` reads, in its order.
+_SEED_RANK_VARS = ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID")
+# Lightning reads RANK, LOCAL_RANK and SLURM_PROCID itself (at import, and in
+# `seed_everything`'s log line) and raises on a malformed one, so a process
+# with one cannot import Lightning: only submitit's id, which Lightning does
+# not read, may be malformed beside a variable that decides.
 _SEED_ENVS = st.fixed_dictionaries(
     {},
     optional={
@@ -402,7 +406,8 @@ _SEED_ENVS = st.fixed_dictionaries(
 def _seeded(base, env, where: Path):
     """``seed_everything_per_rank(base)`` in a process whose rank variables
     are ``env``, run in ``where``: the seed, and the record it wrote."""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     from mushin.lightning import seed_everything_per_rank
 
     # The environment is restored after: Lightning exports the seed too.
@@ -446,53 +451,66 @@ def test_each_task_of_a_local_job_of_several_gets_its_own_seed(tmp_path, tasks, 
 # A HydraDDP child of a local task: it inherits the task's id, and its rank
 # is its LOCAL_RANK.
 @example(env={"LOCAL_RANK": "1", "SUBMITIT_LOCAL_GLOBALID": "0"}, base=7)
+# A malformed id after the variable that decides is not read; alone, it
+# decides, and is refused.
+@example(env={"RANK": "2", "SUBMITIT_LOCAL_GLOBALID": "x"}, base=7)
 @example(env={"SUBMITIT_LOCAL_GLOBALID": "x"}, base=7)
-def test_the_seed_rank_is_the_first_well_formed_launcher_variable(tmp_path, env, base):
-    """The rank a process seeds by is the first well-formed of ``RANK``,
-    ``SLURM_PROCID``, ``LOCAL_RANK`` and ``SUBMITIT_LOCAL_GLOBALID``, else 0:
-    an id a child process inherits from its task comes last, after the
-    child's own ``LOCAL_RANK``.
+def test_the_seed_rank_is_the_first_launcher_variable_set(tmp_path, env, base):
+    """The rank a process seeds by is the first of ``RANK``,
+    ``SLURM_PROCID``, ``LOCAL_RANK`` and ``SUBMITIT_LOCAL_GLOBALID`` that is
+    set, else 0: an id a child process inherits from its task comes last,
+    after the child's own ``LOCAL_RANK``. The variables after it are not
+    read.
 
     Regression: 0.20.0 (#376, its review): read before ``LOCAL_RANK``, the
     inherited task id gave every child rank of a task the task's own id."""
-    expected = 0
-    for name in ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID"):
-        value = env.get(name, "")
-        if value.strip().isdigit():
-            expected = int(value)
-            break
+    deciding = next((name for name in _SEED_RANK_VARS if name in env), None)
+    if deciding is not None and not env[deciding].strip().isdigit():
+        # The one malformed value this strategy draws for the variable that
+        # decides is submitit's id, set alone: the next test's case.
+        with pytest.raises(ValueError, match=deciding):
+            _seeded(base, env, _fresh(tmp_path))
+        return
+    expected = int(env[deciding]) if deciding is not None else 0
     seed, records = _seeded(base, env, _fresh(tmp_path))
     assert seed == base + expected
     assert [r["rank"] for r in records.values()] == [expected]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason=(
-        "new bug: seed_everything_per_rank skips a malformed RANK (#147 says "
-        "it degrades to the next source), but then calls Lightning's "
-        "seed_everything, whose log line int()s RANK itself and raises"
-    ),
-)
 @_PER_EXAMPLE_DIRS
 @given(
-    rank=_MALFORMED,
-    rest=st.fixed_dictionaries(
-        {}, optional={"SLURM_PROCID": _WELL_FORMED, "LOCAL_RANK": _WELL_FORMED}
+    deciding=st.sampled_from(_SEED_RANK_VARS),
+    value=_MALFORMED,
+    others=st.fixed_dictionaries(
+        {},
+        optional=dict.fromkeys(_SEED_RANK_VARS, st.one_of(_WELL_FORMED, _MALFORMED)),
     ),
     base=st.integers(min_value=0, max_value=2**31),
 )
-@example(rank="", rest={}, base=0)  # `export RANK=` in a job script
-def test_a_malformed_rank_variable_degrades_instead_of_failing(
-    tmp_path, rank, rest, base
+@example(deciding="RANK", value="", others={}, base=0)  # `export RANK=`
+@example(deciding="RANK", value="x", others={"SLURM_PROCID": "1"}, base=0)
+def test_a_malformed_rank_variable_is_refused_before_seeding(
+    tmp_path, deciding, value, others, base
 ):
-    """A malformed or empty ``RANK`` degrades to the next source (or rank
-    0), as `seed_everything_per_rank` documents, rather than failing.
+    """A malformed or empty rank variable that decides the rank (the first
+    of them set) raises a ValueError naming it and its value, before
+    anything is seeded or recorded, whatever the variables after it hold.
 
-    Regression: none yet; found by this property (the degrade arrived in
-    0.10.1, #147, and is checked only on `_rank_from_env`)."""
-    env = {"RANK": rank, **rest}
-    expected = int(rest.get("SLURM_PROCID", rest.get("LOCAL_RANK", 0)))
-    seed, _ = _seeded(base, env, _fresh(tmp_path))
-    assert seed == base + expected
+    Regression: none released; found by a property. 0.10.1 (#147) read past
+    such a value to the next variable, which gives ranks on different nodes
+    the same ``LOCAL_RANK``, so the same seed, with no word; then Lightning's
+    own `seed_everything` raised on ``RANK`` anyway."""
+    from mushin.lightning import _cluster
+
+    later = _SEED_RANK_VARS[_SEED_RANK_VARS.index(deciding) + 1 :]
+    env = {deciding: value, **{k: v for k, v in others.items() if k in later}}
+    where = _fresh(tmp_path)
+    with (
+        _environment(env),
+        contextlib.chdir(where),
+        mock.patch.object(_cluster, "seed_everything") as seeded,
+        pytest.raises(ValueError, match=re.escape(f"{deciding}={value!r}")),
+    ):
+        _cluster.seed_everything_per_rank(base)
+    seeded.assert_not_called()
+    assert list(where.iterdir()) == []  # no seed recorded

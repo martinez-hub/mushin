@@ -140,8 +140,10 @@ rules:
   `mushin.original_cwd() / "data" / "train.csv"`.
 - **Check the size first.** Run with `dry_run=True` before anything expensive.
   `confirm_above=N`, or the `MUSHIN_MAX_CELLS` environment variable, refuses a
-  grid of more than `N` cells. `max_total_seconds=T` stops starting cells `T`
-  seconds after the first cell that computes, and records the rest as skipped.
+  grid of more than `N` cells. A `MUSHIN_MAX_CELLS` that is not a whole number
+  (`1e4`, `10,000`) raises a `ValueError`; empty means unset.
+  `max_total_seconds=T` stops starting cells `T` seconds after the first cell
+  that computes, and records the rest as skipped.
   A later `resume=True` runs them, with no time limit unless it passes
   `max_total_seconds` again, which starts a new clock. Under
   `launcher="joblib"` every worker honors the same deadline, so `T` bounds the
@@ -212,8 +214,9 @@ rules:
   saved metrics without running, wherever the new grid puts them. A resume
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
   it cannot check: each runs again, and fails, with a warning.
-- **`compare_methods` needs exactly two dims, `method` and `seed`,** and string
-  `method` values. Select or average away other dims on the Dataset first:
+- **`compare_methods` needs exactly two dims, `method` and `seed`,** and
+  `method` labels that stay distinct as text (it names them by `str()`, so an
+  integer id is fine). Select or average away other dims on the Dataset first:
   `ds.sel(lr=0.01)`, or `ds.mean("lr", keep_attrs=True)` (older xarray drops
   attrs in a reduction unless asked). The record of failed cells lives in
   `ds.attrs`, and `compare_methods` checks it there: `ds["score"]`, and

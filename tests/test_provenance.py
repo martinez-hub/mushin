@@ -252,7 +252,9 @@ def test_record_accelerator_rewrites_only_that_field(tmp_path, monkeypatch):
     _provenance.record_accelerator(tmp_path, _provenance.NOT_WRITTEN)
     assert (tmp_path / "mushin_provenance.json").read_text() == stale
 
-    _provenance.record_accelerator(tmp_path / "no-such-cell", None)
+    # A record gone after its first write is left gone, and said so.
+    with pytest.warns(UserWarning, match="could not record the accelerator"):
+        _provenance.record_accelerator(tmp_path / "no-such-cell", None)
     assert not (tmp_path / "no-such-cell").exists()
 
 
@@ -403,12 +405,19 @@ def test_failed_device_query_is_not_cached(tmp_path, monkeypatch):
     path = tmp_path / "mushin_provenance.json"
     path.write_text(json.dumps({"accelerator": None}))
     _provenance.record_accelerator(tmp_path, None)
-    assert json.loads(path.read_text())["accelerator"]["device"] is None
+    recorded = json.loads(path.read_text())["accelerator"]
+    assert recorded["device"] is None
+    # Recorded as a failed query, not as a box with no device.
+    assert recorded["error"] == (
+        "device: RuntimeError: CUDA error: device-side assert triggered"
+    )
     assert _provenance._ACCELERATOR_SEEN == {}
 
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda i: "NVIDIA H100")
     _provenance.record_accelerator(tmp_path, None)
-    assert json.loads(path.read_text())["accelerator"]["device"] == "NVIDIA H100"
+    recorded = json.loads(path.read_text())["accelerator"]
+    assert recorded["device"] == "NVIDIA H100"
+    assert "error" not in recorded
     assert _provenance._ACCELERATOR_SEEN[True]["device"] == "NVIDIA H100"
 
 
@@ -474,6 +483,104 @@ def test_env_snapshot_never_overwrites_prior_run(tmp_path):
     assert first.read_text() == "SENTINEL-ORIGINAL-ENV"
     siblings = sorted(p.name for p in tmp_path.glob("mushin_env*.txt"))
     assert len(siblings) == 2  # the new snapshot landed beside, not over, it
+
+
+def test_env_snapshot_falls_back_past_uv_and_raises_past_its_fallback(
+    tmp_path, monkeypatch
+):
+    """`uv` missing or timing out (an OSError, a SubprocessError) sends the
+    snapshot to its importlib.metadata fallback; any other error, and a
+    fallback that fails, reach the caller, which warns
+    (`_capture_env_snapshot`), rather than leaving no file and no word."""
+    import importlib.metadata
+    import subprocess
+
+    from mushin.workflows import _capture_env_snapshot, _write_env_snapshot
+
+    def timed_out(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 60)
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+    _write_env_snapshot(tmp_path / "a")
+    assert "==" in (tmp_path / "a" / "mushin_env.txt").read_text()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("not uv's to say")
+
+    monkeypatch.setattr(subprocess, "run", broken)
+    with pytest.raises(RuntimeError, match="not uv's"):
+        _write_env_snapshot(tmp_path / "b")
+
+    monkeypatch.setattr(subprocess, "run", timed_out)
+
+    def unreadable():
+        raise OSError("no metadata")
+
+    monkeypatch.setattr(importlib.metadata, "distributions", unreadable)
+    with pytest.warns(UserWarning, match=r"no environment snapshot .*no metadata"):
+        _capture_env_snapshot(tmp_path / "c")
+    assert not list((tmp_path / "c").glob("mushin_env*.txt"))
+
+
+def test_a_sweep_whose_env_snapshot_fails_keeps_its_results_and_warns(
+    tmp_path, monkeypatch
+):
+    from mushin import multirun, workflows
+
+    def unwritable(working_dir):
+        raise PermissionError(f"{working_dir} is read-only")
+
+    monkeypatch.setattr(workflows, "_write_env_snapshot", unwritable)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(v=float(x))
+
+    wf = W()
+    with pytest.warns(UserWarning, match="no environment snapshot was written"):
+        wf.run(x=multirun([1, 2]), working_dir=str(tmp_path / "s"), capture_env=True)
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
+def test_a_cell_whose_provenance_fails_runs_and_says_so_once(tmp_path, monkeypatch):
+    """A record that cannot be written does not cost the cell its result;
+    the cells' process warns once for each distinct failure (not once per
+    cell), naming it, and under a filter that turns the warning into an
+    error the same text is logged instead (`warn_best_effort`)."""
+    import warnings
+
+    from mushin import _provenance, multirun, workflows
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("capture broke")
+
+    monkeypatch.setattr(_provenance, "write_provenance", broken)
+    monkeypatch.setattr(workflows, "_PROVENANCE_WARNED", set())
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(v=float(x))
+
+    wf = W()
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        wf.run(x=multirun([1, 2, 3]), working_dir=str(tmp_path / "s"))
+    told = [w for w in seen if "provenance record" in str(w.message)]
+    assert len(told) == 1 and "RuntimeError: capture broke" in str(told[0].message)
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0, 3.0]
+    assert not list((tmp_path / "s").glob("*/mushin_provenance.json"))
+
+    # Hydra configures the job's logging, so the line lands in the job's log.
+    monkeypatch.setattr(workflows, "_PROVENANCE_WARNED", set())
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*provenance record")
+        again = W()
+        again.run(x=multirun([1]), working_dir=str(tmp_path / "t"))
+    assert again.is_complete
+    (log,) = (tmp_path / "t" / "0").glob("*.log")
+    assert "RuntimeError: capture broke" in log.read_text(encoding="utf-8")
 
 
 def test_env_interpolated_secret_not_resolved_into_provenance(monkeypatch):
@@ -823,16 +930,37 @@ def test_a_secret_shaped_value_json_cannot_write_is_redacted(tmp_path):
     assert json.loads(text)["config"]["data"] == "***REDACTED***"
 
 
-def test_authored_config_of_what_is_not_a_config_is_none():
-    """`authored_config` gives None for an object OmegaConf cannot read as a
-    config (`to_container` raises ValueError); any other error is a bug, and
-    propagates instead of being recorded as a config that could not be read."""
+def test_a_config_that_cannot_be_read_is_recorded_as_none_with_why(tmp_path):
+    """An object OmegaConf cannot read as a config (`to_container` raises
+    ValueError) is recorded as no config, and the record's ``error`` says
+    why; it is never written as a made-up config. Any other error is a bug,
+    and propagates (the next test)."""
+    import json
+
     from omegaconf import OmegaConf
 
-    from mushin._provenance import authored_config
+    from mushin._provenance import (
+        UnreadableConfig,
+        authored_config,
+        capture,
+        write_provenance,
+    )
 
-    assert authored_config(object()) is None
+    unreadable = authored_config(object())
+    assert isinstance(unreadable, UnreadableConfig)
+    assert unreadable.reason.startswith("ValueError: ")
     assert authored_config(OmegaConf.create({"a": "${b}"})) == {"a": "${b}"}
+
+    record = capture(unreadable, base={})
+    assert record["config"] is None
+    assert record["error"] == f"config: {unreadable.reason}"
+    # The same through `capture`'s own read, and on disk.
+    assert capture(object(), base={})["error"] == record["error"]
+    write_provenance(tmp_path, unreadable, base={})
+    written = json.loads((tmp_path / "mushin_provenance.json").read_text())
+    assert written["config"] is None and written["error"] == record["error"]
+    # A config that reads has no `error`.
+    assert "error" not in capture(OmegaConf.create({"a": 1}), base={})
 
 
 def test_a_bug_reading_the_config_is_not_recorded_as_unreadable(monkeypatch):
@@ -846,3 +974,91 @@ def test_a_bug_reading_the_config_is_not_recorded_as_unreadable(monkeypatch):
     monkeypatch.setattr(OmegaConf, "to_container", broken)
     with pytest.raises(TypeError, match="a bug in the read"):
         authored_config(OmegaConf.create({"a": 1}))
+
+
+def test_a_torch_still_being_imported_is_recorded_as_unanswered(monkeypatch):
+    """A torch another thread is still importing (a threaded launcher's other
+    cell) has no ``cuda`` yet: the record says the query failed, and nothing
+    is cached for a CUDA state no one could read."""
+    import types
+
+    from mushin import _provenance
+
+    partial = types.ModuleType("torch")  # no `version`, no `cuda` yet
+    monkeypatch.setattr(_provenance, "_loaded_torch", lambda: partial)
+    monkeypatch.setattr(_provenance, "_ACCELERATOR_SEEN", {})
+    record = _provenance._seen_accelerator()
+    assert record["device"] is None
+    assert record["error"].startswith("device: AttributeError: ")
+    assert _provenance._ACCELERATOR_SEEN == {}
+
+
+@pytest.mark.parametrize(
+    "content", [b"{not json", b"\xff\xfe", b"[1, 2]"], ids=["text", "bytes", "list"]
+)
+def test_a_record_that_cannot_be_rewritten_is_left_and_named(
+    tmp_path, monkeypatch, caplog, content
+):
+    """A cell's record that is not a JSON record when the accelerator is
+    rewritten after the task is left as it is, with a warning naming it;
+    under ``-W error`` the warning is logged, never raised, since the runner
+    calls this in a ``finally``, where a raise would replace the task's own
+    outcome."""
+    import warnings
+
+    from mushin import _provenance
+
+    monkeypatch.setattr(
+        _provenance, "_seen_accelerator", lambda: {"cuda": None, "device": "x"}
+    )
+    path = tmp_path / "mushin_provenance.json"
+    path.write_bytes(content)
+    with pytest.warns(UserWarning, match="could not record the accelerator") as said:
+        _provenance.record_accelerator(tmp_path, None)
+    assert str(path) in str(said[0].message)
+    assert path.read_bytes() == content
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _provenance.record_accelerator(tmp_path, None)
+    assert "could not record the accelerator" in caplog.text
+
+
+def test_a_failed_rewrite_of_the_record_is_named(tmp_path, monkeypatch):
+    """A disk that refuses the rewrite: the record keeps the view from before
+    the task, and the warning says so."""
+    import json
+
+    from mushin import _provenance
+
+    monkeypatch.setattr(
+        _provenance, "_seen_accelerator", lambda: {"cuda": None, "device": "x"}
+    )
+
+    def refused(path, text, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_provenance, "_atomic_write_text", refused)
+    path = tmp_path / "mushin_provenance.json"
+    path.write_text(json.dumps({"accelerator": None}))
+    with pytest.warns(UserWarning, match="No space left on device"):
+        _provenance.record_accelerator(tmp_path, None)
+    assert json.loads(path.read_text()) == {"accelerator": None}
+
+
+def test_a_bug_in_the_git_status_probe_is_not_recorded_as_unknown(monkeypatch):
+    """The status probe reads a git that cannot run, or a status past its
+    timeout, as "could not verify"; any other error is a bug, and propagates
+    instead of being recorded as an unknown dirty state."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from mushin import _provenance
+
+    def fake_run(args, **kwargs):
+        if "status" in args:
+            raise TypeError("a bug in the status call")
+        return SimpleNamespace(stdout="abc123\n", returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(TypeError, match="a bug in the status call"):
+        _provenance._git()

@@ -1,0 +1,1 @@
+A task taking `zen_cfg`, which `zen` (mushin's or hydra-zen's) fills with the whole config, runs again: `run()` took it for a parameter no config field or override provides and refused the task before launch. With another task wrapper, or `task_fn_wrapper=None`, `zen_cfg` is an ordinary parameter, as before.

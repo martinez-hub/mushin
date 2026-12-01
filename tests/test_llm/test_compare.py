@@ -620,7 +620,7 @@ def test_item_bootstrap_contradicts_seed_significance():
 
 def test_item_bootstrap_absent_for_torchmetrics_metrics():
     """torchmetrics metrics expose no per-item scores, so item columns are NaN."""
-    pytest.importorskip("torchmetrics.text")
+    import torchmetrics.text  # noqa: F401 - declared: must import, not skip
     from torchmetrics.text import BLEUScore
 
     data = [{"input": i, "reference": ["the cat sat"]} for i in range(6)]
@@ -927,3 +927,62 @@ def test_item_p_is_corrected_within_each_metric_not_across_metrics():
     # The two families differ from one family of six, so the check discriminates.
     one_family = holm_correction(comps["item_p"].to_numpy())
     assert not np.allclose(comps["item_p_corrected"].to_numpy(), one_family)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("wrap", [np.array, lambda v: [v]], ids=["ndarray", "list"])
+def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
+    """A plain-callable metric returning its score as a one-element array or
+    list scores that number, under -W error too (float() of a 1-d numpy array
+    is deprecated in NumPy 1.25 and an error from NumPy 2.5)."""
+
+    def wrapped(output, reference):
+        return wrap([exact(output, reference)])
+
+    def system(inputs, seed):
+        return ["yes" if (i + seed) % 3 else "no" for i in inputs]
+
+    data = _data()
+    plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
+    boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
+    assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
+
+
+def test_system_and_metric_names_that_collide_are_refused_before_any_call(tmp_path):
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return ["yes" for _ in inputs]
+
+    with pytest.raises(ValueError, match=r"'s' and 's\\x00' become 's'"):
+        compare_llms(
+            {"s": system, "s\x00": system},
+            _data(),
+            metric=exact,
+            seeds=range(3),
+            cache=tmp_path / "cache",
+        )
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"s": system}, _data(), metric={1: exact, "1": exact})
+    assert calls == []
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("name", [None, "split"])
+def test_a_dict_metric_whose_keys_read_alike_is_refused_not_overwritten(name):
+    """Its keys are written as text (`str(k)`, or `<name>_<k>`), so 1 and "1"
+    would overwrite one another."""
+    from torchmetrics.text import WordErrorRate
+
+    class AlikeKeys(WordErrorRate):
+        def compute(self):
+            return {1: 0.25, "1": 0.75}
+
+    def system(inputs, seed):
+        return ["the cat"] * len(inputs)
+
+    data = [{"input": i, "reference": "the cat"} for i in range(4)]
+    metric = AlikeKeys() if name is None else {name: AlikeKeys()}
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"A": system}, data, metric=metric, seeds=range(2))

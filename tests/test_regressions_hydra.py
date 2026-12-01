@@ -706,7 +706,8 @@ def test_a_child_rank_reads_config_yaml_under_the_limit_rank_0_read_it_with(
     default, so a config holding a long list killed every other rank and
     left rank 0 waiting at the rendezvous.
     """
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     with pytest.MonkeyPatch.context() as mp:
         if user is None:
             mp.delenv(_hydra.NODE_LIMIT_ENV, raising=False)

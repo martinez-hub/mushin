@@ -151,7 +151,9 @@ sweep. Some details:
   submitted it, so collect such a run on that host.
 - `wait` is `run()`'s own parameter. A task, `pre_task` or config field of
   that name takes its value as an override, `overrides=["++wait=..."]`;
-  `run(wait=...)` for such a sweep raises a `ValueError` saying so.
+  `run(wait=...)` for such a sweep raises a `ValueError` giving that
+  override, or saying none passes the value as written (a swept string
+  Hydra's sweeper would retype, such as `'INF'`).
 
 ## Or keep the driver running
 

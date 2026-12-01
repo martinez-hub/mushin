@@ -1,3 +1,12 @@
+import numpy as np
+import pytest
+import torch
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from mushin.benchmark._inference import _as_float
+
+
 def test_evaluate_with_dict_output_model_and_custom_predict_fn():
     # Real models (e.g. torchvision segmentation) return a dict {"out": logits},
     # not a tensor, so the default predict_fn can't be used. A custom predict_fn
@@ -352,3 +361,80 @@ def test_evaluate_default_update_fn_unchanged():
 
     out = evaluate(model, data, battery, predict_fn, frozenset())  # update_fn omitted
     assert out["acc"] == 1.0
+
+
+# A value holding one number: the number itself, a numpy scalar, or a tensor or
+# numpy array of size 1 in any shape (0-d, (1,), (1, 1), ...), wrapped in up to
+# three one-element lists or tuples.
+_ONES = st.lists(st.just(1), max_size=3).map(tuple)
+
+
+@st.composite
+def _one_number(draw):
+    v = draw(st.floats(allow_nan=False))
+    kind = draw(st.sampled_from(["float", "np_scalar", "numpy", "torch"]))
+    if kind == "float":
+        value = v
+    elif kind == "np_scalar":
+        value = np.float64(v)
+    elif kind == "numpy":
+        value = np.full(draw(_ONES), v)
+    else:
+        value = torch.full(draw(_ONES), v, dtype=torch.float64)
+    for wrap in draw(st.lists(st.sampled_from([list, tuple]), max_size=3)):
+        value = wrap([value])
+    return v, value
+
+
+# -W error: float() of a 1-d numpy array warns (DeprecationWarning, NumPy 1.25
+# to 2.4) or fails (NumPy 2.5); the coercion must do neither on any release.
+@pytest.mark.filterwarnings("error")
+@given(case=_one_number())
+@example(case=(0.5, [0.5]))
+@example(case=(0.5, (0.5,)))
+@example(case=(0.5, np.array([0.5])))
+@example(case=(0.5, [[np.array([[0.5]])]]))
+@example(case=(0.5, [torch.tensor([0.5])]))
+def test_a_metric_value_holding_one_number_is_that_number(case):
+    """Every value holding exactly one number coerces to it, whatever wraps it.
+
+    Regression: S02. `_as_float([0.5])` raised float()'s own TypeError (a
+    one-element list passed the size guard), and a 1-d numpy array of size 1
+    reached float(), deprecated in NumPy 1.25 and an error from NumPy 2.5."""
+    expected, value = case
+    assert _as_float(value) == expected
+
+
+@given(
+    shape=st.lists(st.integers(0, 3), min_size=1, max_size=3)
+    .map(tuple)
+    .filter(lambda s: int(np.prod(s)) != 1),
+    kind=st.sampled_from(["numpy", "torch", "list"]),
+    wraps=st.integers(0, 2),
+)
+@example(shape=(2,), kind="list", wraps=1)
+def test_a_metric_value_holding_another_count_is_refused_with_its_shape(
+    shape, kind, wraps
+):
+    """A value of any other size is refused with the "must return scalar"
+    message and its shape, the one-element wrappers around it included."""
+    if kind == "numpy":
+        value = np.zeros(shape)
+    elif kind == "torch":
+        value = torch.zeros(shape)
+    else:
+        value = np.zeros(shape).tolist()
+        # A list cannot hold the dims after a 0 (np.zeros((0, 2)).tolist() is []).
+        shape = np.shape(value)
+    for _ in range(wraps):
+        value = [value]
+    full = (1,) * wraps + shape
+    with pytest.raises(TypeError, match="battery metrics must return scalar") as e:
+        _as_float(value)
+    assert f"shape {full}" in str(e.value)
+
+
+@pytest.mark.parametrize("value", [None, "abc", 1 + 2j, np.array(["x"])])
+def test_a_metric_value_that_is_not_a_number_is_refused_by_name(value):
+    with pytest.raises(TypeError, match="which is not a number"):
+        _as_float(value)

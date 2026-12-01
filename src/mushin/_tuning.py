@@ -57,19 +57,69 @@ def _default_pin_path(trainer, filename: str) -> Path:
     return Path(base) / filename
 
 
-def _read_pin(path) -> dict | None:
-    """Return the sidecar's contents as a plain dict, or None if it is absent."""
+# What `_pinned` gives when there is no pin file: a first run, which
+# searches. Not None, which a pin can hold (`learning_rate: null`).
+_NO_PIN = object()
+
+
+def _unusable_pin(path, what: str) -> ValueError:
+    """The error for a pin file no tuner wrote: what is wrong, and how to
+    recover."""
+    return ValueError(
+        f"pin file {path} {what}; delete it or pass retune=True to re-tune."
+    )
+
+
+def _read_pin(path) -> dict | list | None:
+    """The pin file's document as plain containers, or None when there is no
+    file (a first run, which searches). A file that cannot be read, or holds
+    no YAML mapping or list, raises `_unusable_pin`'s ValueError, chained
+    from the cause."""
     from omegaconf import OmegaConf
 
-    from ._hydra import load_yaml
+    from ._hydra import YamlReadError, load_yaml
 
-    p = Path(path)
-    if not p.exists():
+    try:
+        config = load_yaml(path)
+    except FileNotFoundError:
         return None
-    # Return the container as-is (may be a list/scalar for a malformed pin);
-    # callers' `isinstance(pin, dict)` guard then surfaces the friendly
-    # "delete it or pass retune=True" error instead of an opaque TypeError.
-    return OmegaConf.to_container(load_yaml(p), resolve=True)
+    # `load_yaml` raises OSError for a read that fails (a directory, no
+    # permission) and YamlReadError for content that is no config: bytes
+    # that are not UTF-8, YAML that does not parse, a bare value.
+    except (OSError, YamlReadError) as exc:
+        raise _unusable_pin(
+            path, f"cannot be read as a pin ({type(exc).__name__}: {exc})"
+        ) from exc
+    # Unresolved: a tuner writes plain values, so an interpolation in a pin is
+    # none of its own, and is refused by the caller as a value of the wrong
+    # type rather than evaluated.
+    return OmegaConf.to_container(config, resolve=False)
+
+
+def _pinned(path, key: str):
+    """The value the pin file at ``path`` records under ``key``, or `_NO_PIN`
+    when there is no file. A file that is not a mapping holding ``key``
+    raises `_unusable_pin`'s ValueError, as an unreadable one does
+    (`_read_pin`); the caller checks the value itself."""
+    pin = _read_pin(path)
+    if pin is None:
+        return _NO_PIN
+    if not isinstance(pin, dict) or key not in pin:
+        raise _unusable_pin(path, f"is missing {key!r}")
+    return pin[key]
+
+
+def _positive_finite(value) -> float | None:
+    """``value`` as a float when it is a number (not a bool, which YAML's
+    ``true`` gives) that is finite and > 0, else None. A string is not a
+    number here, though float() would read one: a tuner writes numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int too large for a float
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 def _write_pin(path, mapping: dict) -> None:
@@ -173,6 +223,14 @@ def tune_batch_size(
     Returns
     -------
     BatchPin
+
+    Raises
+    ------
+    ValueError
+        When the file at ``pin_path`` is not a pin a tuner wrote (unreadable,
+        not YAML, or not a mapping whose ``found_max_device_batch`` is an
+        integer >= 1): the error names it and says to delete it or pass
+        ``retune=True``.
     """
     from pytorch_lightning.callbacks import (
         BatchSizeFinder,
@@ -229,26 +287,17 @@ def tune_batch_size(
     if pin_path is None:
         pin_path = _default_pin_path(trainer, "mushin_batch_pin.yaml")
 
-    pin = None if retune else _read_pin(pin_path)
-    if pin is not None:
-        if not isinstance(pin, dict) or "found_max_device_batch" not in pin:
-            raise ValueError(
-                f"pin file {pin_path} is missing 'found_max_device_batch'; "
-                "delete it or pass retune=True to re-tune."
+    pinned = _NO_PIN if retune else _pinned(pin_path, "found_max_device_batch")
+    if pinned is not _NO_PIN:
+        # An integer, as the tuner writes it: int() of a float or a string
+        # would truncate 64.5 or accept "64", neither of which a tuner wrote.
+        if isinstance(pinned, bool) or not isinstance(pinned, int) or pinned < 1:
+            raise _unusable_pin(
+                pin_path,
+                f"has found_max_device_batch={pinned!r}, not a batch size "
+                "(an integer >= 1)",
             )
-        try:
-            found_max = int(pin["found_max_device_batch"])
-        except (TypeError, ValueError):
-            raise ValueError(
-                f"pin file {pin_path} has a non-numeric found_max_device_batch="
-                f"{pin['found_max_device_batch']!r}; delete it or pass "
-                "retune=True to re-tune."
-            ) from None
-        if found_max < 1:
-            raise ValueError(
-                f"pin file {pin_path} has an invalid found_max_device_batch="
-                f"{found_max} (must be >= 1); delete it or pass retune=True."
-            )
+        found_max = pinned
     else:
         found_max = Tuner(trainer).scale_batch_size(
             module, datamodule=datamodule, batch_arg_name=batch_arg, **scale_kwargs
@@ -322,6 +371,21 @@ def tune_learning_rate(
         Ignore any existing pin and search again.
     **lr_find_kwargs
         Forwarded to ``Tuner.lr_find`` (e.g. ``min_lr``, ``max_lr``, ``num_training``).
+
+    Returns
+    -------
+    LRPin
+
+    Raises
+    ------
+    ValueError
+        When the file at ``pin_path`` is not a pin a tuner wrote (unreadable,
+        not YAML, or not a mapping whose ``learning_rate`` is a finite number
+        > 0): the error names it and says to delete it or pass
+        ``retune=True``.
+    RuntimeError
+        When ``Tuner.lr_find`` gives no suggestion (too few steps for its
+        curve, for one).
     """
     from pytorch_lightning.callbacks import LearningRateFinder
     from pytorch_lightning.tuner.tuning import Tuner
@@ -351,18 +415,14 @@ def tune_learning_rate(
     if pin_path is None:
         pin_path = _default_pin_path(trainer, "mushin_lr_pin.yaml")
 
-    pin = None if retune else _read_pin(pin_path)
-    if pin is not None:
-        if not isinstance(pin, dict) or "learning_rate" not in pin:
-            raise ValueError(
-                f"pin file {pin_path} is missing 'learning_rate'; "
-                "delete it or pass retune=True to re-tune."
-            )
-        lr = float(pin["learning_rate"])
-        if not (lr > 0 and math.isfinite(lr)):
-            raise ValueError(
-                f"pin file {pin_path} has an invalid learning_rate={lr} "
-                "(must be > 0); delete it or pass retune=True to re-tune."
+    pinned = _NO_PIN if retune else _pinned(pin_path, "learning_rate")
+    if pinned is not _NO_PIN:
+        lr = _positive_finite(pinned)
+        if lr is None:
+            raise _unusable_pin(
+                pin_path,
+                f"has learning_rate={pinned!r}, not a learning rate (a finite "
+                "number > 0)",
             )
     else:
         # update_attr=False: we set the attribute ourselves, uniformly, whether

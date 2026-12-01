@@ -15,6 +15,8 @@ import pandas as pd
 import xarray as xr
 from scipy import stats
 
+from ._aggregate import check_dataset_labels
+
 # name -> (callable returning (statistic, pvalue), is_paired)
 _TESTS = {
     "wilcoxon": (lambda a, b: stats.wilcoxon(a, b), True),
@@ -368,6 +370,11 @@ def compare_methods(
         purely on the completeness signals, never on raw NaN values in the data,
         so a metric that is legitimately NaN for other reasons does not trigger
         it.
+    ValueError
+        If two ``method`` labels, or two data variable names, read the same as
+        text: the rows name both by ``str()``, so they could not be told apart.
+        Labels of any type are compared otherwise (an integer method id from a
+        sweep names its rows ``"0"``, ``"1"``, ...).
     """
     # Refuse an incomplete sweep — failed cells (on_error="nan") AND cells that
     # were never run (skipped by a `sample=` subset or an exhausted
@@ -404,9 +411,12 @@ def compare_methods(
         )
     _check_test(test)
     _check_correction(correction)
+    check_dataset_labels(ds)
     correct = _CORRECTIONS[correction]
     n_seeds = int(ds.sizes["seed"])
     func, is_paired = _TESTS[test]
+    # Rows name methods by str(); values are selected by position, so a label
+    # of any type (an integer method id from a sweep) selects its own row.
     methods = [str(m) for m in ds["method"].values]
 
     rows = []
@@ -417,7 +427,7 @@ def compare_methods(
     # must clear alpha / m for the m pairs, not alpha.
     families: dict[Hashable, int] = {}  # keyed by the data variable itself
     for metric in ds.data_vars:
-        vals = {m: ds[metric].sel({"method": m}).values for m in methods}
+        vals = {m: ds[metric].isel({"method": i}).values for i, m in enumerate(methods)}
         # A method with no within-group variance has no sampling distribution.
         # Constancy is judged over the COMPLETED (non-NaN) seeds, so the mask
         # holds on the allow_incomplete path too — NaN would defeat allclose

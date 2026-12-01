@@ -170,7 +170,8 @@ def test_a_hydra_zen_multirun_for_wait_is_refused_with_mushins_override(tmp_path
     """hydra-zen's `multirun` given as `wait` is advised as the `choice()`
     sweep run() writes for its own, not as a list, with the deprecation
     the other keywords give."""
-    hydra_zen = pytest.importorskip("hydra_zen")
+    import hydra_zen
+
     wd = tmp_path / "s"
     with (
         pytest.warns(DeprecationWarning, match="mushin.multirun"),

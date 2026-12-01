@@ -105,7 +105,9 @@ def _outcome(wrapper, task, make_cfg):
 
 
 def _hydra_zen():
-    return pytest.importorskip("hydra_zen")
+    import hydra_zen
+
+    return hydra_zen
 
 
 @pytest.mark.parametrize("case", sorted(CASES))

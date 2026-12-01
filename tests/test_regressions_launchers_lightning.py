@@ -22,10 +22,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 import pytest
-from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
-
-pytest.importorskip("pytorch_lightning")
 
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.
@@ -321,19 +319,9 @@ def test_every_metric_series_stays_aligned_to_the_rounds(rounds, tensors, with_e
     Regression: 0.4.0 (cf10162, #49): a metric absent from a round was not
     padded, so the series fell out of step with the epoch axis and
     `list index == epoch` no longer held."""
-    # A first round that logs nothing, off the epoch axis, is the xfail below.
-    assume(with_epoch or rounds[0])
     _assert_aligned(rounds, tensors, with_epoch)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "new bug: off the epoch axis (on_test_end), rounds that log nothing "
-        "before the first metric leave no trace, so the series are shorter "
-        "than the rounds recorded and index != round"
-    ),
-)
 @given(
     empty=st.integers(min_value=1, max_value=3),
     rounds=_ROUNDS.filter(lambda rs: rs[0]),
@@ -343,8 +331,10 @@ def test_a_test_round_that_logs_nothing_still_counts(empty, rounds):
     """Off the epoch axis too (test rounds), a round that logs no metric is
     a round: the series that start later are backfilled with NaN for it.
 
-    Regression: none yet; found by this property (cf10162, #49, aligns the
-    series to the rounds, but counts the rounds from the series kept)."""
+    Regression: none released; found by this property (cf10162, #49,
+    aligned the series to the rounds, but counted the rounds from the series
+    kept, so a round that logged nothing before the first metric left no
+    trace)."""
     _assert_aligned([{}] * empty + rounds, False, False)
 
 
@@ -354,12 +344,13 @@ def _assert_aligned(rounds, tensors, with_epoch):
     from mushin.lightning import MetricsCallback
 
     callback = MetricsCallback()
-    stored = callback.val_metrics
+    # The fit's series carry the epoch axis, the test's do not.
+    stage = "fit" if with_epoch else "test"
     for epoch, metrics in enumerate(rounds):
         logged = {
             k: torch.tensor(float(v)) if tensors else v for k, v in metrics.items()
         }
-        callback._record(stored, logged, epoch if with_epoch else None)
+        stored = callback._record(stage, logged, epoch if with_epoch else None)
     names = {k for r in rounds for k in r if not (with_epoch and k == "epoch")}
     assert set(stored) == names | ({"epoch"} if with_epoch else set())
     for name, series in stored.items():
