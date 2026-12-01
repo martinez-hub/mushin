@@ -134,54 +134,53 @@ def test_offline_tools_scope_to_latest_sweep_grid(tmp_path):
     assert len(csv_text.strip().splitlines()) == 1 + 2  # header + 2 cells
 
 
-def test_offline_tools_ignore_duplicate_dirs_not_in_manifest(tmp_path):
-    """When two dirs claim the same combo, the manifest's assignment wins —
-    the winner must not depend on filesystem iteration order."""
-    import shutil
+def test_offline_tools_list_the_latest_runs_dir_for_a_combo_two_dirs_hold(tmp_path):
+    """When an earlier run left a cell of the latest grid in a dir of its
+    own, the latest run's dir is listed and the earlier one is not,
+    whatever the filesystem's order: the run multirun.yaml names decides,
+    as for `load_from_dir`."""
+    from mushin import export
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
-        def task(lr):
-            return dict(acc=float(lr))
+        def task(lr, k):
+            return dict(acc=float(lr) + 100.0 * k)
 
     wd = tmp_path / "s"
-    W().run(lr=multirun([0.001, 0.01]), working_dir=str(wd))
-    shutil.copytree(wd / "0", wd / "9")  # duplicate claimant for dir 0's combo
-    # give the impostor DIFFERENT metrics, so the assertion below proves the
-    # manifest's dir won (not merely that a duplicate was dropped)
-    (wd / "9" / "mushin_metrics.json").write_text('{"acc": 999.0}')
+    # lr=0.001 is in dir 1 from the first run, in dir 0 from the second.
+    W().run(lr=multirun([0.01, 0.001]), k=9, working_dir=str(wd))
+    W().run(lr=multirun([0.001]), k=0, working_dir=str(wd))
+    assert (wd / "1" / "mushin_metrics.json").is_file()
 
     res = mushin.show(wd)
-    assert len(res.rows) == 2  # the copy is not double-counted
-    assert all(r["acc"] != 999.0 for r in res.rows)  # manifest's dir wins
+    assert [(r["lr"], r["acc"]) for r in res.rows] == [(0.001, 0.001)]
+    assert mushin.best(wd, "acc", mode="min").dir == wd / "0"
+    assert len(export.table(wd).strip().splitlines()) == 1 + 1
+    ds = W().load_from_dir(wd, "mushin_metrics.json").to_xarray()
+    assert ds["acc"].values.tolist() == [0.001]
 
 
-def test_show_keeps_cells_of_a_newer_inflight_sweep(tmp_path):
-    """Mid-sweep view of a NEW grid in a reused dir: a cell whose sidecar is
-    newer than the (previous sweep's) manifest belongs to the in-flight sweep
-    and must be shown even though the stale manifest doesn't list it."""
-    from mushin._resume import write_cell_status
+def test_show_lists_the_cells_of_a_newer_inflight_sweep(tmp_path):
+    """Mid-sweep view of a NEW grid in a reused dir: the cells the new run
+    has recorded, the one in flight included, are its rows; the earlier
+    sweep's are not, though its manifest is still the last one written."""
+    seen = []
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(lr):
+            if lr == 0.5:
+                seen.append(mushin.show(wd).rows)
             return dict(acc=float(lr))
 
     wd = tmp_path / "s"
-    W().run(lr=multirun([0.001, 0.01]), working_dir=str(wd))
-
-    d = wd / "7"
-    d.mkdir()
-    write_cell_status(d, status="running", combo={"lr": 0.5}, attempt=1)
-    # Force the sidecar mtime past the manifest's, so the test doesn't depend
-    # on sub-second filesystem mtime resolution.
-    import os
-
-    manifest_mtime = (wd / "mushin_sweep_manifest.json").stat().st_mtime
-    os.utime(d / "mushin_cell_status.json", (manifest_mtime + 5, manifest_mtime + 5))
-
-    rows = mushin.show(wd).rows
-    assert any(r["lr"] == 0.5 and r["status"] == "running" for r in rows)
+    W().run(lr=multirun([0.001, 0.01, 0.1]), working_dir=str(wd))
+    W().run(lr=multirun([0.2, 0.5, 0.7]), working_dir=str(wd))
+    (rows,) = seen
+    assert [(r["lr"], r["status"]) for r in rows] == [
+        (0.2, "completed"),
+        (0.5, "running"),
+    ]
 
 
 def test_offline_tools_survive_wrong_shape_manifest(tmp_path):

@@ -222,8 +222,9 @@ cell sent to a job again is `queued` in place of the earlier run's status
 until that job starts. After the rows, a line gives the latest run's
 progress, such as `run 3f2a9c1e, started 2026-11-29 10:02 UTC: 12 of 24
 cells done (12 completed), 2 running, 10 queued; not finished`, also
-returned as `.progress`. It counts only that run's cells (rows an earlier
-run left are counted apart), and says `finished` once the run has written
+returned as `.progress`. The rows and the line are that run's cells only
+(a dir an earlier run left has no row until this run records a cell
+there), and the line says `finished` once the run has written
 its manifest, which on `wait=False` is when `collect` gathers it. Until a new
 `run()` has submitted its jobs, the line is still the previous run's: check
 that `started` is when you launched.

@@ -4,10 +4,12 @@
 
 Reads each cell's status sidecar (its swept-param ``combo`` and ``status``) and
 metrics sidecar directly: pure JSON, so it works mid-sweep and needs neither
-a Hydra composition nor xarray. ``show`` also reads the sweep's
-``multirun.yaml``, as written, for the latest run's progress. Handy for
-watching a live sweep or eyeballing a finished one before committing to the
-full ``to_xarray`` load."""
+a Hydra composition nor xarray. The sweep's ``multirun.yaml``, read as
+written, names its latest run, whose cells are the ones every view lists
+(`mushin._sweep_io.latest_run_dirs`, the rule `load_from_dir` reloads by),
+and gives ``show`` that run's progress. Handy for watching a live sweep or
+eyeballing a finished one before committing to the full ``to_xarray``
+load."""
 
 from __future__ import annotations
 
@@ -52,22 +54,87 @@ def _numeric_dir_key(name: str):
         return (1, name)
 
 
-def _manifest_cells(root: Path) -> tuple[dict, float]:
-    """The latest sweep's manifest cells and the manifest's mtime, or
-    ``({}, 0.0)`` when none is usable (missing, corrupt, wrong shape): the scan
-    is then unscoped, and ``best(over=)`` cannot take the sweep as finished."""
+@dataclass(frozen=True)
+class _Latest:
+    """What a sweep dir's ``multirun.yaml`` says of the latest run in it,
+    read once per view (`_latest_run`): ``cfg``, the file as `load_yaml`
+    reads it (None without a readable one); ``run_id``, the run it names (None
+    when it names none: a sweep from before runs were named, or no file);
+    ``hydra``, its ``hydra`` node as written (None without one);
+    ``output_subdir``, the folder of each job's Hydra snapshot, as
+    `load_from_dir` reads it (None for ``hydra.output_subdir=null``); and
+    ``started``, the file's mtime (None without a file)."""
+
+    cfg: Any = None
+    run_id: str | None = None
+    hydra: dict | None = None
+    output_subdir: str | None = ".hydra"
+    started: float | None = None
+
+
+def _latest_run(root: Path, stacklevel: int) -> _Latest:
+    """``root/multirun.yaml``'s `_Latest`. No file names no run (a dir of
+    hand-written cells, or a run killed before its sweeper wrote the file).
+    One that cannot be read names none either, with a warning, placed
+    ``stacklevel`` frames up from here (at the view's caller): the views
+    then scope the dir as a sweep from before runs were named, and ``show``
+    prints no progress line."""
+    from omegaconf import OmegaConf
+
+    from ._console import warn_best_effort
+    from ._hydra import YamlReadError
+    from ._hydra import load_yaml as load_from_yaml
+    from ._hydra_yaml import hydra_run_stamp
+
+    path = root / "multirun.yaml"
+    try:
+        started = path.stat().st_mtime
+        cfg = load_from_yaml(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return _Latest()
+    # A file that is there and cannot be read (no permission, cut short
+    # while the sweeper wrote it, damaged): what it would scope is unknown.
+    except (OSError, YamlReadError) as error:
+        warn_best_effort(
+            f"{str(path)!r} could not be read ({type(error).__name__}: {error}), "
+            "so the latest run in this sweep dir is unknown: the views list the "
+            "cells its manifest lists (every cell, without one), as for a sweep "
+            "from before runs were named, and `show` prints no progress line.",
+            stacklevel=stacklevel,
+        )
+        return _Latest()
+    node = cfg.get("hydra") if OmegaConf.is_dict(cfg) else None
+    hydra = (
+        OmegaConf.to_container(node, resolve=False) if OmegaConf.is_dict(node) else None
+    )
+    output_subdir: Any = ".hydra"  # Hydra's default, for a file without it
+    if isinstance(hydra, dict) and "output_subdir" in hydra:
+        # As `load_from_dir` reads it, so the two look for the same snapshots.
+        output_subdir = cfg.hydra.output_subdir
+    return _Latest(
+        cfg=cfg,
+        run_id=hydra_run_stamp(cfg),
+        hydra=hydra,
+        output_subdir=None if output_subdir is None else str(output_subdir),
+        started=started,
+    )
+
+
+def _manifest_mtime(root: Path) -> float:
+    """The mtime of the sweep's manifest, or 0.0 when none is usable
+    (missing, corrupt, wrong shape, no cells): ``best(over=)`` then cannot
+    take the sweep as finished."""
     from ._sweep_io import MANIFEST_FILE, Manifest
 
+    if not Manifest.load_or_new(root, []).cells:
+        return 0.0
     try:
-        cells = Manifest.load_or_new(root, []).cells
-        if not isinstance(cells, dict) or not cells:
-            return {}, 0.0
-        return cells, (root / MANIFEST_FILE).stat().st_mtime
-    except Exception:  # noqa: BLE001 - unreadable manifest -> unscoped scan
-        return {}, 0.0
+        return (root / MANIFEST_FILE).stat().st_mtime
+    except FileNotFoundError:  # removed since it was read: none to go by
+        return 0.0
 
 
-def _read_cells(root) -> list[dict]:
+def _read_cells(root, *, stacklevel: int = 3) -> list[dict]:
     """Scan a sweep ``root`` and return one dict per cell:
     ``{"combo", "status", "metrics", "dir", "status_mtime"}`` (``dir`` is the
     job dir Path, ``status_mtime`` its status sidecar's mtime, 0.0 if unknown).
@@ -75,37 +142,56 @@ def _read_cells(root) -> list[dict]:
     text when its record is older than it: no Hydra/xarray. Raises
     ``FileNotFoundError`` if ``root`` is not a directory.
 
-    When a sweep manifest exists it scopes the result to the LATEST sweep's
-    grid: a dir whose combo the manifest does not list (or lists under another
-    dir) is stale residue of an earlier/wider sweep in a reused ``working_dir``
-    and is excluded, unless its status sidecar is newer than the manifest,
-    which marks a cell of a newer sweep currently in flight (the mid-sweep
-    view). Without a manifest (fresh dir mid-sweep, pre-manifest sweeps) every
-    cell dir is kept. A dir whose record is older than its ``.hydra/hydra.yaml``
-    (the default snapshot folder) and another run's (`record_of_another_run`:
-    its job died before its first record) is excluded too, as a cell that
-    wrote nothing."""
-    return _scan(root)[0]
+    Only the latest run's cells are listed: the dirs
+    `mushin._sweep_io.latest_run_dirs` gives, by the run ``multirun.yaml``
+    names (its records and Hydra snapshots name it), the rule `load_from_dir`
+    reloads by, so a view and a reload list the same cells. An earlier run's
+    dir left in a reused ``working_dir`` is not listed, whatever cell it
+    holds, until the latest run records a cell there. A sweep from before
+    runs were named is scoped by its manifest, else by its grid's size; a
+    dir of hand-written cells with neither is not scoped: every cell in it
+    is listed. A dir of the latest
+    run whose record is older than its Hydra snapshot and another run's
+    (`record_of_another_run`: its job died before its first record) is left
+    out too, as a cell that wrote nothing.
+
+    ``stacklevel`` is a warning's from here (about an unreadable
+    ``multirun.yaml``), placing it at the view's caller: `diff` and
+    `export.table` call this."""
+    return _scan(root, stacklevel=stacklevel + 1)[0]
 
 
 def _scan(
-    root, *, mtimes: bool = False, records: list | None = None
+    root,
+    *,
+    mtimes: bool = False,
+    records: list | None = None,
+    latest: _Latest | None = None,
+    stacklevel: int = 3,
+    within=None,
 ) -> tuple[list[dict], float]:
-    """``_read_cells`` plus the mtime of the manifest that scoped the scan
-    (0.0 when none did), read once so the two never disagree. Each cell's
-    record and ``.hydra/hydra.yaml`` are stat'ed (their ages), and the
-    hydra.yaml is read only when it is the newer. ``mtimes`` records every
-    cell's ``status_mtime``; otherwise only the cells the manifest does not
-    list get one, as the stale-dir rule needs, and the field is 0.0 (``show``
-    and ``export`` never read it). Each cell also carries its record's
-    ``run_id``, ``job_num``, ``job_id`` and ``job`` (the ``submitit`` entry
-    naming its job, or None).
+    """``_read_cells`` plus the mtime of the sweep's manifest (0.0 when none
+    is usable, `_manifest_mtime`), read once so the two never disagree. Each
+    cell's record and Hydra snapshot are stat'ed (their ages), and the
+    snapshot is read only when it is the newer. ``mtimes`` records every
+    cell's ``status_mtime`` (``best(over=)`` reads it); otherwise the field
+    is 0.0. Each cell also carries its record's ``run_id``, ``job_num``,
+    ``job_id`` and ``job`` (the ``submitit`` entry naming its job, or None).
+
+    ``latest`` is the root's `_Latest`, for a caller that has read it;
+    else it is read here, with a warning's ``stacklevel`` from here (`best`
+    calls this).
 
     ``records``, when given, collects ``{"run_id", "job_num", "job_id",
     "combo", "dir"}`` of every record read, the ones the scan then leaves
     out included: whether a launch's job ran is told by its record, which
-    may be one that the manifest of a later run on a narrower grid scopes
-    out (`_queued`)."""
+    may be one of an earlier run, or of a dir another run took since
+    (`_queued`).
+
+    ``within``, when given, is a test of a path (the MCP server's
+    ``--root``, which a symlink must not lead out of): a dir it fails, or
+    whose record, metrics file or Hydra snapshot it fails, is not read, and
+    is left out as a dir that holds no cell."""
     from ._resume import (
         STATUS_FILE,
         read_cell_status,
@@ -113,40 +199,67 @@ def _scan(
         record_predates,
         snapshot_run_stamp,
     )
-    from ._sweep_io import combo_key, read_metrics_sidecar
+    from ._sweep_io import (
+        DISPLACED_DIR,
+        METRICS_FILE,
+        latest_run_dirs,
+        read_metrics_sidecar,
+    )
 
     root = Path(root)
     if not root.is_dir():
         raise FileNotFoundError(f"sweep directory not found: {root}")
+    if latest is None:
+        latest = _latest_run(root, stacklevel + 1)
+    manifest_mtime = _manifest_mtime(root)
 
-    manifest_cells, manifest_mtime = _manifest_cells(root)
+    def snapshot_of(d: Path) -> Path | None:
+        sub = latest.output_subdir
+        return None if sub is None else d / sub / "hydra.yaml"
 
-    cells: list[dict] = []
-    for d in sorted(
-        (p for p in root.iterdir() if p.is_dir()),
+    def readable(d: Path) -> bool:
+        if within is None:
+            return True
+        files = [d, d / STATUS_FILE, d / METRICS_FILE, snapshot_of(d)]
+        return all(within(f) for f in files if f is not None)
+
+    # Not the store where a resume sets cells aside (`.mushin/`): no cell.
+    dirs = sorted(
+        (
+            p
+            for p in root.iterdir()
+            if p.is_dir() and p.name != DISPLACED_DIR[0] and readable(p)
+        ),
         key=lambda p: _numeric_dir_key(p.name),
-    ):
-        snapshot = d / ".hydra" / "hydra.yaml"
-        older = record_predates(d, snapshot)  # its age before its content
+    )
+    # The one rule `load_from_dir` reloads by: a view lists no dir a reload
+    # would not read, and none it would read is missing.
+    ours = set(
+        latest_run_dirs(
+            root, dirs, output_subdir=latest.output_subdir, run_id=latest.run_id
+        )
+    )
+    cells: list[dict] = []
+    for d in dirs:
+        snapshot = snapshot_of(d)
+        # Its age before its content (`record_predates`).
+        older = snapshot is not None and record_predates(d, snapshot)
         s = read_cell_status(d)
         if s is None or not isinstance(s.get("combo"), dict):
             continue
         fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
         if records is not None:
             records.append({**fields, "combo": s["combo"], "dir": d})
+        if d not in ours:
+            continue  # an earlier run's cell, or one of no run named
         if older and record_of_another_run(s, snapshot_run_stamp(snapshot)):
             continue  # its job died before its first record: an earlier run's
         status_mtime = 0.0
-        if manifest_cells:
-            entry = manifest_cells.get(combo_key(s["combo"]))
-            in_grid = isinstance(entry, dict) and entry.get("dir") == d.name
-            if mtimes or not in_grid:
-                try:
-                    status_mtime = (d / STATUS_FILE).stat().st_mtime
-                except OSError:
-                    status_mtime = 0.0
-            if not in_grid and status_mtime <= manifest_mtime:
-                continue  # stale cell from a previous sweep of this dir
+        if mtimes:
+            try:
+                status_mtime = (d / STATUS_FILE).stat().st_mtime
+            except FileNotFoundError:  # removed since it was read
+                status_mtime = 0.0
         m = read_metrics_sidecar(d) or {}
         if not isinstance(m, dict):
             m = {}
@@ -369,10 +482,12 @@ class SweepProgress:
 
     The latest run is the one the directory's ``multirun.yaml`` names: each
     ``run()`` (a resume included) rewrites that file when it launches, and
-    every cell record it writes carries its id. Only that run's rows are
-    counted. Rows another run left in a reused ``working_dir`` stay in the
-    table but count as ``earlier``, so an earlier run's ``completed`` cells
-    never make the latest run look further along than it is. Until a new
+    every cell record it writes carries its id. The table lists that run's
+    cells (as ``load_from_dir`` reloads them), and only they are counted:
+    the dirs another run left in a reused ``working_dir`` are not listed
+    until this run records a cell in them, so an earlier run's
+    ``completed`` cells never make the latest run look further along than
+    it is. Until a new
     ``run()`` launches (while its script imports and its arguments are
     checked), and for good if it raises before launching, the latest run is
     still the one before it: compare ``started`` with when the new run was
@@ -396,7 +511,10 @@ class SweepProgress:
         its grid, which include a cell whose job died before it recorded
         anything.
     earlier : int
-        Rows in the table that another run wrote, not counted above.
+        Rows in the table that another run wrote, not counted above: a
+        ``queued`` row of an earlier run's launch whose job has not started,
+        or a dir of this run whose record a late job of an earlier run wrote
+        after this run's job started there.
     finished : bool
         Whether the run ended and wrote its ``mushin_sweep_manifest.json``.
         A run that raised (under the default ``on_error="raise"``, a failed
@@ -487,28 +605,20 @@ def _nests(hydra: dict) -> bool:
     return isinstance(task, list) and any(_has_path(text) for text in task)
 
 
-def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
+def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress | None:
     """The latest run's progress over ``cells`` (``show``'s rows before
     rendering, each with its record's ``run_id``), or None when the
-    directory names no run: no readable ``multirun.yaml``, one from before
-    runs were named, or cells in dirs that may nest below ``root``, which
-    ``show`` does not read, so none of them would be counted."""
-    from omegaconf import OmegaConf
-
+    directory names no run (``latest``, its `_Latest`): no readable
+    ``multirun.yaml``, one from before runs were named, or cells in dirs
+    that may nest below ``root``, which ``show`` does not read, so none of
+    them would be counted."""
     from ._collect import grid_size
-    from ._hydra import load_yaml as load_from_yaml
-    from ._hydra_yaml import hydra_run_stamp
     from ._sweep_io import Manifest
 
-    path = root / "multirun.yaml"
-    try:
-        started = datetime.fromtimestamp(path.stat().st_mtime, UTC)
-        cfg = load_from_yaml(path)
-        hydra = OmegaConf.to_container(cfg.hydra, resolve=False)
-    except Exception:  # noqa: BLE001 - no readable multirun.yaml: no run
+    hydra, run_id = latest.hydra, latest.run_id
+    if run_id is None or latest.started is None or not isinstance(hydra, dict):
         return None
-    run_id = hydra_run_stamp(cfg)
-    if run_id is None or not isinstance(hydra, dict) or _nests(hydra):
+    if _nests(hydra):
         return None
     counts = dict.fromkeys(_STATUSES, 0)
     earlier = 0
@@ -518,11 +628,8 @@ def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
             earlier += 1
         elif isinstance(status, str) and status in counts:
             counts[status] += 1
-    try:
-        manifest = Manifest.load_or_new(root, [])
-    except Exception:  # noqa: BLE001 - an unreadable manifest finishes nothing
-        manifest = None
-    finished = manifest is not None and manifest.run_id == run_id
+    manifest = Manifest.load_or_new(root, [])
+    finished = manifest.run_id == run_id
     if finished:
         # The run's verdict on every cell of its grid. A cell whose job died
         # before its first record has no record of this run (the dir keeps
@@ -534,10 +641,10 @@ def _progress(root: Path, cells: list[dict]) -> SweepProgress | None:
     else:
         sweeper = hydra.get("sweeper")
         target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
-        size = grid_size(cfg) if target == _BASIC_SWEEPER else None
+        size = grid_size(latest.cfg) if target == _BASIC_SWEEPER else None
     return SweepProgress(
         run_id=run_id,
-        started=started,
+        started=datetime.fromtimestamp(latest.started, UTC),
         cells=size,
         earlier=earlier,
         finished=finished,
@@ -639,16 +746,20 @@ def show(
     `SweepProgress`, also returned as ``.progress``), for example::
 
         run 3f2a9c1e, started 2026-11-29 10:02 UTC: 12 of 24 cells done
-        (11 completed, 1 failed), 2 running, 10 not started; 4 rows are
-        from earlier runs; not finished
+        (11 completed, 1 failed), 2 running, 10 not started; not finished
 
     (one line). The latest run is the one ``root/multirun.yaml`` names,
     which each ``run()``, a resume included, rewrites when it launches.
-    Only its own cells are counted: rows an earlier run left in a reused
-    ``working_dir`` stay in the table, as ``earlier``. ``finished`` says
-    whether the run ended and wrote its manifest. A directory whose
-    ``multirun.yaml`` names no run (missing, or from before runs were
-    named) prints no progress line.
+    The table lists its cells, the ones ``load_from_dir`` reloads, and
+    ``best``, ``diff`` and ``mushin.export.table`` read the same cells: a
+    dir an earlier run left in a reused ``working_dir`` has no row until
+    the latest run records a cell in it (a resume records each cell it
+    reuses when it reaches it). ``finished`` says whether the run ended and
+    wrote its manifest. A directory whose ``multirun.yaml`` names no run
+    (missing, or from before runs were named) prints no progress line; a
+    sweep from before runs were named lists the cells its manifest lists.
+    A ``multirun.yaml`` that cannot be read is warned about, and names no
+    run.
 
     Parameters
     ----------
@@ -684,10 +795,13 @@ def show(
         wrote), ``finished``, and ``done`` and ``not_started``.
     """
     records: list[dict] = []
-    cells, _ = _scan(root, records=records)
+    root = Path(root)
+    # Read once, for the rows and the progress line alike.
+    latest = _latest_run(root, stacklevel=3) if root.is_dir() else _Latest()
+    cells, _ = _scan(root, records=records, latest=latest)
     queued, replaced = _queued(root, cells, records)
     cells = [c for i, c in enumerate(cells) if i not in replaced] + queued
-    progress = _progress(Path(root), cells)
+    progress = _progress(root, cells, latest)
     param_cols, columns, rows = _cell_rows(cells, metrics, jobs=jobs)
     if sort is not None:
         if sort not in columns:
@@ -1115,17 +1229,15 @@ def _render(columns: list[str], rows: list[dict], cell=str) -> str:
     return "\n".join([join(header), sep, *(join(row) for row in body)])
 
 
-def _read_provenance(root) -> dict | None:
-    """A representative provenance record for a sweep (the first cell's
-    ``mushin_provenance.json`` that has an accelerator, else the first), or
-    None if none is readable."""
+def _read_provenance(cells: list[dict]) -> dict | None:
+    """A representative provenance record for a sweep, from the cells a
+    view lists (`_read_cells`, in their dirs' order), so an earlier run's
+    dir left in a reused ``working_dir`` does not stand for it: the first
+    cell's ``mushin_provenance.json`` that has an accelerator, else the
+    first, or None if none is readable."""
     from ._provenance import representative_record
 
-    dirs = sorted(
-        (p for p in Path(root).iterdir() if p.is_dir()),
-        key=lambda p: _numeric_dir_key(p.name),
-    )
-    return representative_record(d / "mushin_provenance.json" for d in dirs)
+    return representative_record(c["dir"] / "mushin_provenance.json" for c in cells)
 
 
 # Fields that vary per cell / per run rather than describing the environment;
@@ -1218,8 +1330,9 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     """
     from ._sweep_io import combo_key
 
-    cells_a = {combo_key(c["combo"]): c for c in _read_cells(a)}
-    cells_b = {combo_key(c["combo"]): c for c in _read_cells(b)}
+    read_a, read_b = _read_cells(a), _read_cells(b)
+    cells_a = {combo_key(c["combo"]): c for c in read_a}
+    cells_b = {combo_key(c["combo"]): c for c in read_b}
 
     keys_a, keys_b = set(cells_a), set(cells_b)
     only_in_a = [dict(cells_a[k]["combo"]) for k in sorted(keys_a - keys_b)]
@@ -1247,7 +1360,7 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
         row["deltas"] = deltas
         rows.append(row)
 
-    provenance = _diff_provenance(_read_provenance(a), _read_provenance(b))
+    provenance = _diff_provenance(_read_provenance(read_a), _read_provenance(read_b))
     table = _render_diff(rows, only_in_a, only_in_b, provenance)
     # User data, laid out for the console as in show().
     echo(

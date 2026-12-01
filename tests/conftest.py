@@ -69,3 +69,37 @@ def restore_config_group(request):
     repo = ConfigStore.instance().repo
     for g in groups:
         repo.pop(g, None)
+
+
+@pytest.fixture
+def load_yaml_contract(monkeypatch):
+    """`mushin._hydra.load_yaml` held to its contract: a file that cannot be
+    read raises ``OSError``, and anything else that keeps it from being a
+    config raises `YamlReadError` from the parser's own error, whatever type
+    the parser raised. A reader of a sweep dir catches exactly those two, so
+    a test of what it does with a damaged file holds whatever the installed
+    PyYAML and OmegaConf raise. Patched where the readers look it up: the
+    `_hydra` attribute (read at call time) and the modules that bind it at
+    import."""
+    import mushin._utils
+    import mushin.mcp.server
+    import mushin.workflows
+    from mushin import _hydra
+    from mushin._hydra import YamlReadError
+
+    real = _hydra.load_yaml
+
+    def load_yaml(path):
+        try:
+            return real(path)
+        except (OSError, YamlReadError, MemoryError):
+            raise
+        except Exception as error:
+            raise YamlReadError(
+                f"{path}: not a config ({type(error).__name__}: {error})"
+            ) from error
+
+    monkeypatch.setattr(_hydra, "load_yaml", load_yaml)
+    for module in (mushin._utils, mushin.mcp.server, mushin.workflows):
+        monkeypatch.setattr(module, "load_from_yaml", load_yaml)
+    return load_yaml

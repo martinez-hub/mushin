@@ -522,36 +522,170 @@ def _two_sweeps(base: Path, earlier: list, later: list) -> tuple[Path, dict]:
 
 
 @_SETTINGS
-@given(earlier=_GRIDS, later=_GRIDS, in_flight=st.booleans())
+@given(earlier=_GRIDS, later=_GRIDS)
 # The reported input: a narrowed re-run in the same working_dir (#145).
-@example(earlier=[1, 2, 3], later=[1, 2], in_flight=False)
+@example(earlier=[1, 2, 3], later=[1, 2])
 # Two dirs claim one combo: the earlier run left x=1 in dir 1, the later one
-# put it in dir 0; the manifest's assignment wins, whatever the dirs' order.
-@example(earlier=[3, 1], later=[1], in_flight=False)
-# A cell of a newer sweep in flight is listed: the mid-sweep view (#145).
-@example(earlier=[1, 2], later=[1], in_flight=True)
-def test_views_list_only_the_latest_sweep_of_a_reused_dir(
-    tmp_path, earlier, later, in_flight
-):
+# put it in dir 0; the later run's dir is listed, whatever the dirs' order.
+@example(earlier=[3, 1], later=[1])
+def test_views_list_only_the_latest_sweep_of_a_reused_dir(tmp_path, earlier, later):
     """Whatever grid an earlier sweep ran in a working_dir, after a later
     sweep there `show`, `best`, `diff` and the CSV export list exactly the
-    later sweep's cells with the values that run returned; a cell of a newer
-    sweep still in flight (its record newer than the manifest) is listed too.
+    later sweep's cells with the values that run returned.
 
     Regression: 0.10.1 (#145): the views listed every cell dir, so an
     earlier, wider sweep's cells (and a dir the manifest does not assign its
     combo to) came back with the earlier run's values."""
     wd, live = _two_sweeps(_fresh(tmp_path), earlier, later)
-    other = {}
-    if in_flight:
-        # A newer sweep's first cell, recorded after the manifest.
-        d = wd / "99"
-        d.mkdir()
-        write_cell_status(d, status="running", combo={"x": 9}, attempt=1)
-        t = (wd / MANIFEST_FILE).stat().st_mtime_ns + 10**9
-        os.utime(d / STATUS_FILE, ns=(t, t))
-        other = {9: "running"}
-    _assert_views_list(wd, live, later, other)
+    _assert_views_list(wd, live, later)
+
+
+class _Killed(BaseException):
+    """A kill: nothing in mushin or Hydra catches it, so the run stops."""
+
+
+#: What the sweep running now does at a cell, by ``(k, x)``: `_Steps.task`
+#: reads these, set for one run at a time.
+_KILL: set = set()
+_FAIL: set = set()
+_WATCH: dict = {}  # (k, x) -> the working_dir, whose views it records
+_SEEN: list = []
+
+
+class _Steps(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, k):
+        if (k, x) in _WATCH:
+            # What a reader sees while this cell runs: the views, and a
+            # reload, of the run in flight.
+            _SEEN.append(_snapshot(_WATCH[(k, x)]))
+        if (k, x) in _KILL:
+            raise _Killed
+        if (k, x) in _FAIL:
+            raise RuntimeError("boom")
+        return dict(v=float(x) + 100.0 * k)
+
+
+def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
+    """``(views, reloaded, failed, not_run)``: `_views` of ``root``, and
+    what `load_from_dir` reads of it: its value per grid cell (NaN for one
+    without), and the cells it records as failed and as not run."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a reload of failed cells warns
+        views = _views(root)
+        wf = _Grid().load_from_dir(root, "mushin_metrics.json")
+        reloaded = _values(wf.to_xarray())
+    failed = sorted(f["combo"] for f in wf.failures)
+    not_run = sorted(s["combo"] for s in wf.skipped)
+    return views, reloaded, failed, not_run
+
+
+def _assert_agree(snapshot) -> None:
+    """The views list the cells a reload reads, each as the reload has it:
+    the completed ones with its values, the failed ones as it records them
+    failed, and the running ones (a killed cell, or the cell running now)
+    as cells it records as not run; and no other row."""
+    views, reloaded, failed, not_run = snapshot
+    done = {x: v for x, v in reloaded.items() if v == v}
+    assert views["show"] == views["export"] == done
+    assert views["show_other"] == views["export_other"]
+    other = views["show_other"]
+    assert sorted(f"x={x}" for x, s in other.items() if s == "failed") == failed
+    running = [f"x={x}" for x, s in other.items() if s == "running"]
+    assert set(running) <= set(not_run), (running, not_run)
+    assert set(other.values()) <= {"failed", "running"}
+    assert views["max"] == (max(done.values()) if done else None)
+    assert views["min"] == (min(done.values()) if done else None)
+    assert views["diff"] == sorted([*done, *other])
+
+
+_STEPS = st.lists(
+    st.fixed_dictionaries(
+        {
+            "grid": st.lists(st.integers(0, 4), min_size=1, max_size=3, unique=True),
+            "k": st.integers(0, 1),
+            "resume": st.booleans(),
+            "end": st.sampled_from(["finish", "kill", "fail"]),
+            "at": st.integers(0, 2),
+            "watch": st.none() | st.integers(0, 2),
+        }
+    ),
+    min_size=1,
+    max_size=3,
+)
+
+
+def _nan_as_none(values: dict) -> dict:
+    """``values`` comparable with ``==``: NaN (a cell without a value) as None."""
+    return {x: None if v != v else v for x, v in values.items()}
+
+
+def _step(grid, k, *, resume=False, end="finish", at=0, watch=None):
+    return dict(grid=grid, k=k, resume=resume, end=end, at=at, watch=watch)
+
+
+@_SETTINGS
+@given(steps=_STEPS)
+# A narrowed re-run (#145), and an earlier run's cell of the latest grid in
+# a dir of its own (N12).
+@example(steps=[_step([1, 2, 3], 0), _step([1, 2], 1)])
+@example(steps=[_step([3, 1], 0), _step([1], 1)])
+# A newer sweep in flight, seen from its second cell: the views list the
+# cells it has recorded, and none of the earlier sweep's (#145).
+@example(steps=[_step([1, 2], 0), _step([2, 3, 4], 1, watch=1)])
+# Killed mid-run in a reused dir, then resumed with a failure.
+@example(
+    steps=[
+        _step([0, 1, 2], 0),
+        _step([1, 3, 4], 1, end="kill", at=1, watch=1),
+        _step([0, 1, 3], 1, resume=True, end="fail", at=2, watch=0),
+    ]
+)
+def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
+    """Run any sequence of sweeps into one working_dir: fresh, then reused
+    with another grid or fixed value, killed at a cell, with a failed cell
+    (`on_error="nan"`), resumed. After each one, and from inside any cell
+    while it runs, `show`, the CSV export, `best` and `diff` list exactly
+    the cells `load_from_dir` reads, with its values; and after a run that
+    finished, both give the values that run returned in-process.
+
+    Regression: unreleased: the views scoped a reused dir by its manifest,
+    which a run writes last, so mid-run (and after a run that was killed or
+    raised) they listed an earlier run's cells beside the latest run's, or
+    in place of them, where a reload read the latest run's only."""
+    wd = _fresh(tmp_path) / "s"
+    for i, step in enumerate(steps):
+        grid, k = step["grid"], step["k"]
+        hit = grid[step["at"] % len(grid)]
+        _KILL.clear(), _FAIL.clear(), _WATCH.clear(), _SEEN.clear()
+        {"kill": _KILL, "fail": _FAIL}.get(step["end"], set()).add((k, hit))
+        if step["watch"] is not None:
+            _WATCH[(k, grid[step["watch"] % len(grid)])] = wd
+        wf = _Steps()
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                wf.run(
+                    x=multirun(grid),
+                    k=k,
+                    working_dir=str(wd),
+                    resume=step["resume"] and i > 0,
+                    on_error="nan",
+                )
+            finished = True
+        except _Killed:
+            finished = False
+        finally:
+            _KILL.clear(), _FAIL.clear(), _WATCH.clear()
+        for seen in _SEEN:
+            _assert_agree(seen)
+        snapshot = _snapshot(wd)
+        _assert_agree(snapshot)
+        if finished:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                own = _values(wf.to_xarray())
+            assert _nan_as_none(snapshot[1]) == _nan_as_none(own)
 
 
 @_SETTINGS

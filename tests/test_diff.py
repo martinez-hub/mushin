@@ -130,6 +130,28 @@ def test_diff_provenance_compares_the_accelerator_only_when_both_recorded_one():
     ) == {"python": ("3.11", "3.12")}
 
 
+def test_diff_compares_the_provenance_of_the_cells_it_lists(tmp_path):
+    """A dir an earlier run left in a reused working_dir is not one of the
+    sweep's cells, so its provenance record does not stand for the sweep,
+    even one that recorded an accelerator where the sweep's cells did not."""
+    import json
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    _run(a, seeds=(0, 1, 2))
+    _run(a, seeds=(0,))  # the latest run: dirs 1 and 2 are the earlier one's
+    _run(b, seeds=(0,))
+    # The sweep's cell recorded no accelerator; the earlier run's dirs did.
+    own = json.loads((a / "0" / "mushin_provenance.json").read_text())
+    own["accelerator"] = None
+    (a / "0" / "mushin_provenance.json").write_text(json.dumps(own))
+    for name in ("1", "2"):
+        stale = json.loads((a / name / "mushin_provenance.json").read_text())
+        stale.update(accelerator={"device": "stale-gpu"}, git={"sha": "stale"})
+        (a / name / "mushin_provenance.json").write_text(json.dumps(stale))
+    d = mushin.diff(a, b)
+    assert not any("stale" in str(v) for v in d.provenance.values())
+
+
 def test_diff_missing_dir_raises(tmp_path):
     _run(tmp_path / "a")
     with pytest.raises(FileNotFoundError):

@@ -674,7 +674,7 @@ def latest_run_dirs(
     A reused working_dir holds earlier runs' dirs too (a narrower grid, or
     one whose cells came out in other dirs), and they are not the latest
     run's cells, whatever combo they hold. `load_from_dir` scopes a sweep by
-    this rule, and the views of a sweep dir (`_show._scan`) are to as well,
+    this rule, and so do the views of a sweep dir (`_show._scan`),
     so the two cannot disagree on which dirs are the sweep.
 
     - multirun.yaml names a run: a dir is that run's when its status record
