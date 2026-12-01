@@ -14,6 +14,19 @@ from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
 
+@pytest.fixture(autouse=True)
+def _environment_restored():
+    """A launch exports the DDP variables into os.environ (`_set_env`), and
+    several tests here launch without tearing down: restore the environment
+    after each, so no LOCAL_RANK leaks into a later test (with it set,
+    Lightning's environment leaves the ranks to an external launcher)."""
+    from unittest import mock
+
+    with mock.patch.dict(os.environ):
+        yield
+    launchers._MUSHIN_SET_ENV.clear()
+
+
 def test_teardown_clears_only_mushin_set_vars(monkeypatch):
     # scheduler-owned vars present but NOT set by mushin -> must be preserved
     monkeypatch.setenv("MASTER_ADDR", "scheduler-host")
@@ -432,3 +445,32 @@ def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
     assert len(said) == 2
     assert "`_launch_process_observer`" in said[0] and "not stopped" in said[0]
     assert "`_set_num_threads_if_needed`" in said[1] and "not capped" in said[1]
+
+
+@pytest.mark.parametrize("strategy", ["DDPStrategy", "FSDPStrategy"])
+def test_lightnings_strategies_still_take_a_launcher_from_the_hook(
+    monkeypatch, strategy
+):
+    """HydraDDP and HydraFSDP install their launcher by overriding
+    `_configure_launcher` and setting `_launcher`, as Lightning's own
+    strategies do. This fails on a Lightning that renames either (the
+    latest-deps job runs it against the newest), instead of a reattach that
+    sets an attribute nothing reads, and child ranks started from the
+    sweep's argv."""
+    import pytorch_lightning.strategies as strategies
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    # LightningEnvironment leaves the ranks to an external launcher, and the
+    # hook sets no launcher, when LOCAL_RANK is set.
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    cls = getattr(strategies, strategy)
+    instance = cls(
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    assert instance._launcher is None
+    cls._configure_launcher(instance)  # Lightning's own hook, not mushin's
+    assert instance._launcher is not None
+    assert instance.launcher is instance._launcher

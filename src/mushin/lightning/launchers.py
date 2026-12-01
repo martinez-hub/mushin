@@ -236,7 +236,6 @@ class _HydraReattachMixin:
             self._launcher = _HydraReattachLauncher(
                 self.cluster_environment, self.num_processes, self.num_nodes
             )
-            self._rank_0_will_call_children_scripts = True
 
     def teardown(self) -> None:
         """Additional teardown so consecutive Hydra multirun jobs start fresh."""

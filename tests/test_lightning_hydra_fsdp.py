@@ -32,7 +32,6 @@ def test_hydra_fsdp_configures_reattach_launcher_single_node():
     # WORLD_SIZE computation and the rank-spawn loop bound.
     assert strat._launcher.num_processes == 2
     assert strat._launcher.num_nodes == 1
-    assert strat._rank_0_will_call_children_scripts is True
 
 
 def test_hydra_fsdp_steps_aside_under_external_launcher():
