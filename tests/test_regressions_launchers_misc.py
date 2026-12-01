@@ -415,6 +415,46 @@ def _tune(tuner, pin_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("tuner", "key", "value"),
+    [
+        ("batch", _KEY, True),
+        ("batch", _KEY, False),
+        ("batch", _KEY, 64.0),
+        ("batch", _KEY, 64.5),
+        ("lr", "learning_rate", True),
+    ],
+)
+def test_a_pin_of_a_type_no_tuner_writes_is_refused(
+    tmp_path, no_search, tuner, key, value
+):
+    """A pinned value must be of the type a tuner writes: a batch size an
+    int >= 1, a learning rate an int or float. A bool (YAML's ``true``,
+    which int() and float() read as 1) is neither, and a float batch size
+    is refused whole or not, rather than truncated."""
+    with pytest.raises(ValueError, match="delete it or pass retune=True"):
+        _tune(tuner, _pinned(tmp_path, {key: value}))
+
+
+@pytest.mark.parametrize(("pinned", "used"), [(1, 1.0), (0.003, 0.003)])
+def test_a_learning_rate_pin_holding_an_int_or_a_float_is_used(
+    tmp_path, no_search, pinned, used
+):
+    """A learning-rate pin holding an int is a number too, and is used as
+    its float."""
+    module = _Module()
+    from mushin._tuning import tune_learning_rate
+
+    pin = tune_learning_rate(
+        SimpleNamespace(callbacks=[]),
+        module,
+        None,
+        pin_path=_pinned(tmp_path, {"learning_rate": pinned}),
+    )
+    assert pin.learning_rate == used and type(pin.learning_rate) is float
+    assert module.lr == used
+
+
 @_PER_EXAMPLE_DIRS
 @given(
     value=st.one_of(
