@@ -403,8 +403,8 @@ the metric and re-run without re-calling the systems.
 A line of the cache that cannot be read (a write cut off by a crash, or an
 edit) is skipped, with one warning per file naming it and how many lines it
 skipped, and an input whose output was only on such a line is sent to the
-system again. Under `-W
-error` the warning is logged on the `mushin` logger instead of raised.
+system again. Under `-W error` the warning is logged on the `mushin` logger
+instead of raised.
 
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the
