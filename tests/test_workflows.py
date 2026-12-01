@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: MIT
 import inspect
 import json
-import string
 import sys
 import warnings
 from collections.abc import Sequence
@@ -17,7 +16,7 @@ import pytest
 import torch as tr
 import xarray as xr
 from hydra_zen import builds, load_from_yaml, make_config
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis.extra.numpy import array_shapes, arrays
 from numpy.testing import assert_allclose
 from xarray.testing import assert_duckarray_equal, assert_identical
@@ -595,13 +594,18 @@ def test_raises_on_non_static_method():
 @given(
     int_=st.integers(),
     bool_=st.booleans(),
-    float_=st.floats(-10, 10),
+    # Any float but NaN, which equals nothing (infinities included: run()
+    # writes them as Hydra's `inf`).
+    float_=st.floats(allow_nan=False),
     list_=st.lists(st.integers()),
-    # Exclude tokens that Hydra's override parser reinterprets as non-strings
-    # (e.g. "null" -> None, "inf"/"nan" -> float), which can't round-trip as str.
-    str_=st.text(alphabet=string.ascii_lowercase).filter(
-        lambda x: x not in {"true", "false", "null", "none", "nan", "inf"}
-    ),
+    # Any printable ASCII text, words Hydra's parser reads as other types
+    # ("null", "true", "inf", "1") included: a fixed string is written quoted,
+    # so it reaches the job as written. But '$', which starts an
+    # interpolation the job resolves, and '???', OmegaConf's missing value.
+    str_=st.text(
+        st.characters(codec="ascii", min_codepoint=32, max_codepoint=126)
+    ).filter(lambda x: "$" not in x and x != "???")
+    | st.sampled_from(["null", "none", "nan", "inf", "true", "false", "1", "1e3"]),
     mrun=st.lists(
         st.booleans() | st.lists(st.integers()),
         min_size=2,
@@ -610,6 +614,14 @@ def test_raises_on_non_static_method():
         unique_by=repr,
     ).map(multirun),
 )
+@example(
+    int_=0,
+    bool_=True,
+    float_=float("inf"),
+    str_="null",
+    list_=[],
+    mrun=multirun([True, False]),
+).via("S08: a fixed 'null' and inf were left out of the property since #114")
 def test_overrides_roundtrip(
     int_,
     bool_,
