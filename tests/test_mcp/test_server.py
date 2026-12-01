@@ -703,9 +703,7 @@ _YAML_BEYOND_ITS_ERRORS = ["!!int", "hydra: !!int", "!!timestamp", '"1.5"']
 
 
 @pytest.mark.parametrize("text", _YAML_BEYOND_ITS_ERRORS)
-def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(
-    tmp_path, text, load_yaml_contract
-):
+def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(tmp_path, text):
     """A config or hydra.yaml the server did not write may hold no config;
     the run is listed with no config, saying why, ordered by its directory
     name, and the other runs are unaffected."""
@@ -901,7 +899,7 @@ def test_get_metrics_reads_workflow_json_sidecar(tmp_path):
     assert out["reduced"]["mushin_metrics.acc"] == pytest.approx(0.85)
 
 
-def test_one_corrupt_config_does_not_kill_experiment(tmp_path, load_yaml_contract):
+def test_one_corrupt_config_does_not_kill_experiment(tmp_path):
     # A single half-written config.yaml (e.g. from a killed job) must not make
     # every query for the whole experiment raise; the run says why it has no
     # config.

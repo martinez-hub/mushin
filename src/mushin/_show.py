@@ -153,7 +153,9 @@ def _read_cells(root, *, stacklevel: int = 3) -> list[dict]:
     is listed. A dir of the latest
     run whose record is older than its Hydra snapshot and another run's
     (`record_of_another_run`: its job died before its first record) is left
-    out too, as a cell that wrote nothing.
+    out too, as a cell that wrote nothing; and a cell two dirs hold (a copy
+    of a cell dir) is listed once, from the dir every reader reads for it
+    (`mushin._sweep_io.one_dir_per_cell`), with a warning.
 
     ``stacklevel`` is a warning's from here (about an unreadable
     ``multirun.yaml``), placing it at the view's caller: `diff` and
@@ -236,7 +238,11 @@ def _scan(
     # would not read, and none it would read is missing.
     ours = set(
         latest_run_dirs(
-            root, dirs, output_subdir=latest.output_subdir, run_id=latest.run_id
+            root,
+            dirs,
+            output_subdir=latest.output_subdir,
+            run_id=latest.run_id,
+            multirun_cfg=latest.cfg,  # read once: not again, nor warned twice
         )
     )
     cells: list[dict] = []
@@ -754,8 +760,10 @@ def show(
     ``best``, ``diff`` and ``mushin.export.table`` read the same cells: a
     dir an earlier run left in a reused ``working_dir`` has no row until
     the latest run records a cell in it (a resume records each cell it
-    reuses when it reaches it). ``finished`` says whether the run ended and
-    wrote its manifest. A directory whose ``multirun.yaml`` names no run
+    reuses when it reaches it). A cell two dirs hold (a copy of a cell
+    dir) has one row, from the dir its manifest lists, else the one with
+    the newest record, and a warning names the others. ``finished`` says
+    whether the run ended and wrote its manifest. A directory whose ``multirun.yaml`` names no run
     (missing, or from before runs were named) prints no progress line; a
     sweep from before runs were named lists the cells its manifest lists.
     A ``multirun.yaml`` that cannot be read is warned about, and names no

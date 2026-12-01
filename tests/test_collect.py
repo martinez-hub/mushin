@@ -491,7 +491,7 @@ def test_collect_refuses_a_basic_sweep_whose_grid_cannot_be_counted(
     assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
 
 
-def test_collect_refuses_a_multirun_yaml_it_cannot_read(tmp_path, load_yaml_contract):
+def test_collect_refuses_a_multirun_yaml_it_cannot_read(tmp_path):
     """The multirun.yaml names the run to collect: one that cannot be read
     is refused, naming it, with nothing written."""
     wd = tmp_path / "s"

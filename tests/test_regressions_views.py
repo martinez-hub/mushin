@@ -550,6 +550,7 @@ _KILL: set = set()
 _FAIL: set = set()
 _WATCH: dict = {}  # (k, x) -> the working_dir, whose views it records
 _SEEN: list = []
+_WARNED: list = []  # what the readers warned, as `_snapshot` records it
 
 
 class _Steps(MultiRunMetricsWorkflow):
@@ -573,14 +574,16 @@ def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
     failed and as not run."""
     from mushin.mcp.server import _get_failures
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # a reload of failed cells warns
+    # A reload of failed cells warns: kept in `_WARNED`, not shown.
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
         views = _views(root)
         views["mcp_failures"] = sorted(
             f["combo"] for f in _get_failures(root)["failures"]
         )
         wf = _Grid().load_from_dir(root, "mushin_metrics.json")
         reloaded = _values(wf.to_xarray())
+    _WARNED.extend(str(w.message) for w in warned)
     failed = sorted(f["combo"] for f in wf.failures)
     not_run = sorted(s["combo"] for s in wf.skipped)
     return views, reloaded, failed, not_run
@@ -866,3 +869,100 @@ def test_views_leave_out_a_cell_whose_job_died_before_its_record(
         assert sorted(f["combo"] for f in loaded.failures) == sorted(
             f"x={x}" for x in died
         )
+
+
+def _readers(root: Path) -> dict:
+    """What every reader of ``root`` gives, as values (never a dir's name):
+    the views, a reload (values, failures, cells not run) and the MCP
+    server's tools."""
+    import json
+
+    from mushin.mcp.server import _describe_experiment, _get_failures, _get_metrics
+
+    views, reloaded, failed, not_run = _snapshot(root)
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
+        per_run = _get_metrics(root)["per_run"]
+        described = _describe_experiment(root)
+        failures = _get_failures(root)["failures"]
+    _WARNED.extend(str(w.message) for w in warned)
+    return {
+        "views": views,
+        "reloaded": _nan_as_none(reloaded),
+        "failed": failed,
+        "not_run": not_run,
+        "mcp_metrics": sorted(json.dumps(m, sort_keys=True) for m in per_run),
+        "mcp_runs": described["num_runs"],
+        "mcp_failures": sorted((f["combo"], f.get("traceback")) for f in failures),
+    }
+
+
+@_SETTINGS
+@given(
+    steps=_STEPS,
+    pick=st.integers(0, 9),
+    name=st.sampled_from(["00", "7", "99", "copy"]),
+    keep_times=st.booleans(),
+)
+# A copy named before the original (which a tie on the record's time then
+# prefers), of a finished run's cell, and of a killed run's.
+@example(steps=[_step([1, 2], 0)], pick=1, name="00", keep_times=True)
+@example(
+    steps=[_step([0, 1, 2], 0), _step([1, 3], 1, end="kill", at=1)],
+    pick=0,
+    name="99",
+    keep_times=False,
+)
+def test_a_hand_copy_of_a_cell_dir_changes_no_readers_result(
+    tmp_path, steps, pick, name, keep_times
+):
+    """Copy any cell dir of a sweep's latest run (keeping its files' times,
+    or not) under another name: every reader still shows one cell per
+    combo, with the values it showed before, by the one rule they share
+    (`one_dir_per_cell`: the manifest's dir, else the newest record, ties by
+    dir name), and the copy is warned about.
+
+    Regression: unreleased: the views listed the cell twice and a reload
+    took one of the two by the filesystem's listing order."""
+    import shutil
+
+    from mushin._resume import read_cell_status
+
+    wd = _fresh(tmp_path) / "s"
+    for i, step in enumerate(steps):
+        grid, k = step["grid"], step["k"]
+        hit = grid[step["at"] % len(grid)]
+        _KILL.clear(), _FAIL.clear()
+        {"kill": _KILL, "fail": _FAIL}.get(step["end"], set()).add((k, hit))
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                _Steps().run(
+                    x=multirun(grid),
+                    k=k,
+                    working_dir=str(wd),
+                    resume=step["resume"] and i > 0,
+                    on_error="nan",
+                )
+        except _Killed:
+            pass
+        finally:
+            _KILL.clear(), _FAIL.clear()
+    from mushin._hydra import load_yaml
+    from mushin._hydra_yaml import hydra_run_stamp
+
+    latest = hydra_run_stamp(load_yaml(wd / "multirun.yaml"))
+    cells = [
+        d
+        for d in sorted(wd.iterdir(), key=lambda d: d.name)
+        if (d / ".hydra").is_dir()
+        and (read_cell_status(d) or {}).get("run_id") == latest
+    ]
+    assume(cells and not (wd / name).exists())
+    before = _readers(wd)
+    copy = shutil.copy2 if keep_times else shutil.copy
+    shutil.copytree(cells[pick % len(cells)], wd / name, copy_function=copy)
+    _WARNED.clear()
+    after = _readers(wd)
+    assert after == before
+    assert any("held by more than one dir" in w for w in _WARNED)

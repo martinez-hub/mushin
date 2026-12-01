@@ -276,18 +276,18 @@ def test_no_progress_without_a_named_run(tmp_path, capsys):
     ],
     ids=["unnamed", "corrupt"],
 )
-def test_no_progress_from_a_multirun_yaml_that_names_no_run(
-    tmp_path, edit, load_yaml_contract
-):
+def test_no_progress_from_a_multirun_yaml_that_names_no_run(tmp_path, edit):
     wd = tmp_path / "s"
     _sweep(wd, [0, 1])
     path = wd / "multirun.yaml"
     path.write_text(edit(path.read_text()))
     if "valid yaml" in path.read_text():
-        # One that cannot be read is said to be, naming it, not taken quietly
-        # for a sweep from before runs were named.
-        with pytest.warns(UserWarning, match="multirun.yaml' could not be read"):
+        # One that cannot be read is said to be, naming it, once (it is read
+        # once), not taken quietly for a sweep from before runs were named.
+        (wd / MANIFEST_FILE).unlink()  # so the scoping would read it again
+        with pytest.warns(UserWarning, match="multirun.yaml' could not be read") as w:
             assert mushin.show(wd).progress is None
+        assert sum("multirun.yaml" in str(x.message) for x in w) == 1
     else:
         assert mushin.show(wd).progress is None
 

@@ -332,7 +332,15 @@ def grid_size(multirun_cfg) -> int | None:
     `load_from_yaml` reads it) launches, or None when it cannot be counted
     (`_grid` says why): Hydra's basic sweeper runs one cell per element of
     the Cartesian product of its swept overrides, so the count is the
-    product of their lengths. Another sweeper decides its own cells: None."""
+    product of their lengths.
+
+    Another sweeper decides its own cells, so its sweep has no grid to
+    count: `collect` then checks only for gaps among the cells its launch
+    files name, and `latest_run_dirs` skips the job-number step. A file
+    that names no sweeper, or holds no grid that parses, is damaged, and
+    each caller treats it as it treats a multirun.yaml it cannot read:
+    `collect` refuses the run, and `latest_run_dirs` warns before taking
+    every dir, never in silence."""
     return _grid(multirun_cfg).cells
 
 

@@ -359,9 +359,7 @@ def _unreadable(path: Path) -> bool:
 )
 # The reported input: one half-written config (78e8386, #109).
 @example(n=2, broken=[(1, b":\n- [broken")])
-def test_a_corrupt_config_leaves_every_other_run_queryable(
-    tmp_path, n, broken, load_yaml_contract
-):
+def test_a_corrupt_config_leaves_every_other_run_queryable(tmp_path, n, broken):
     """Whichever runs' configs cannot be parsed, every MCP tool still answers
     for the whole experiment: those runs report no config, saying why, and
     every run keeps its metrics, the others their configs.

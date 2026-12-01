@@ -302,19 +302,27 @@ def test_best_over_on_an_empty_sweep_dir_blames_the_metric_not_over(tmp_path):
         mushin.best(tmp_path / "s", "score", over="seed")
 
 
-def test_best_over_rejects_a_group_with_two_cells_at_one_seed(tmp_path):
-    """A reused working_dir can hold a stale cell and a newer one at the same
-    combo; averaging both would double-weight that seed."""
+def test_best_over_counts_a_copied_cell_once(tmp_path):
+    """A copy of a cell dir holds the same cell as the original; averaging
+    both would double-weight that seed. Every reader reads the cell from
+    one dir (`one_dir_per_cell`), so the copy is warned about and changes
+    nothing."""
     import shutil
 
     wd = tmp_path / "s"
     _run_seeded(wd)
+    alone = mushin.best(wd, "score", over="seed")
     extra = wd / "99"
     shutil.copytree(_cell_dir(wd, lr=0.2, seed=0), extra)
     _touch_newer_than_manifest(wd, extra)
-    with pytest.warns(UserWarning, match="two cells at one value"):
+    with pytest.warns(UserWarning, match="held by more than one dir"):
         r = mushin.best(wd, "score", over="seed")
-    assert r.combo == {"lr": 0.1}
+    assert (r.combo, r.value, r.n, r.dirs) == (
+        alone.combo,
+        alone.value,
+        alone.n,
+        alone.dirs,
+    )
 
 
 def test_best_over_leaves_out_cells_without_the_param(tmp_path):

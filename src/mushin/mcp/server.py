@@ -262,12 +262,13 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 
     A file of a run that cannot be read does not make the experiment
     unqueryable: the run is served without it, and its ``errors`` say which
-    file and why (`_unreadable` serves them)."""
+    file and why (`_unreadable` serves them). A cell two run dirs of a
+    sweep hold is served once (`_one_per_cell`)."""
     if not p.exists():
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
     runs: list[Experiment] = []
-    for hydra_dir in sorted(p.glob("**/.hydra"), key=lambda h: _job_sort_key(h, rootp)):
+    for hydra_dir in _one_per_cell(sorted(p.glob("**/.hydra")), rootp):
         run_dir = hydra_dir.parent
         errors: dict[str, str] = {}
         cfg_file = hydra_dir / "config.yaml"
@@ -323,6 +324,40 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 
 #: A run's config, as its ``errors`` name it (`_load_runs` reads it there).
 _CONFIG_FILE = ".hydra/config.yaml"
+
+
+def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
+    """``hydra_dirs`` (the runs' ``.hydra`` dirs), in job order
+    (`_job_sort_key`), with one dir per cell of each run of a sweep: where
+    two dirs of one sweep dir hold the same cell of the same run (a copy of
+    a cell dir), the one every reader of the sweep reads
+    (`one_dir_per_cell`) is served. The server serves every run in a
+    reused dir, so the cells of different runs are each served, as before.
+    Only a dir whose record and snapshot lie within --root is judged so;
+    any other is served as it is."""
+    from collections import defaultdict
+
+    from mushin._sweep_io import one_dir_per_cell
+
+    groups: dict[tuple, list[Path]] = defaultdict(list)
+    records: dict[Path, dict | None] = {}
+    for h in hydra_dirs:
+        run_dir = h.parent
+        if _within_root(run_dir / STATUS_FILE, rootp) and _within_root(
+            h / "hydra.yaml", rootp
+        ):
+            record = read_cell_status(run_dir)
+            records[run_dir] = record
+            run = (record or {}).get("run_id")
+            groups[(run_dir.parent, run if isinstance(run, str) else None)].append(
+                run_dir
+            )
+    left_out = set()
+    for (sweep_dir, _), run_dirs in groups.items():
+        kept = one_dir_per_cell(sweep_dir, run_dirs, records=records)
+        left_out.update(set(run_dirs) - set(kept))
+    served = [h for h in hydra_dirs if h.parent not in left_out]
+    return sorted(served, key=lambda h: _job_sort_key(h, rootp))
 
 
 def _name(path: Path, run_dir: Path) -> str:

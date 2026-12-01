@@ -86,7 +86,9 @@ run's dirs, even ones holding a cell of the latest grid, are not its cells. A
 sweep from before runs were named (mushin 0.20.0 and earlier) is scoped by its
 manifest instead, and where an earlier sweep's job dirs can then stand in for
 cells the new sweep has not run yet; give each sweep its own `working_dir`
-(resuming it is fine).
+(resuming it is fine). A cell two dirs hold (a copy of a cell dir) is read
+once, by every reader alike: from the dir the sweep's manifest lists for it,
+else the one with the newest record, with a warning naming the others.
 
 ## Resume: fill only the failed cells
 

@@ -133,9 +133,7 @@ def test_load_from_checkpoint_missing_model_attr_raises(tmp_path):
         load_from_checkpoint(model, ckpt=ckpt, model_attr="no_such_submodule")
 
 
-def test_load_experiment_raises_for_a_config_it_cannot_read(
-    tmp_path, load_yaml_contract
-):
+def test_load_experiment_raises_for_a_config_it_cannot_read(tmp_path):
     """A run whose config.yaml holds no config (cut short, damaged) is not
     loaded as a run without one: the error names the file."""
     from mushin._hydra import YamlReadError

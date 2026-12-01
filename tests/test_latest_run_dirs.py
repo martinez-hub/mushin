@@ -18,6 +18,7 @@ import tempfile
 import warnings
 from pathlib import Path
 
+import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
@@ -186,3 +187,102 @@ def test_with_no_run_named_the_manifest_decides_before_the_grid(tmp_path):
     assert latest_run_dirs(tmp_path, dirs) == [dirs[1]]
     (tmp_path / MANIFEST_FILE).unlink()
     assert latest_run_dirs(tmp_path, dirs) == dirs
+
+
+# --- A damaged file is said to be, never taken in silence --------------------
+
+
+def _legacy(tmp_path, grid=(1, 2), later=(1,)) -> Path:
+    """A reused dir of two sweeps from before runs were named, with no
+    manifest: its dirs are scoped by its grid's size."""
+    wd = tmp_path / "s"
+    _run(wd, list(grid), k=0)
+    _run(wd, list(later), k=1)
+    _strip_run_ids(wd)
+    (wd / MANIFEST_FILE).unlink()
+    return wd
+
+
+def test_an_unreadable_multirun_yaml_names_no_run_and_says_so(tmp_path):
+    """One that is there and cannot be read (here, cut short) is warned
+    about, naming it, and the sweep is scoped as one from before runs were
+    named; one that is not there is no sweep's, in silence."""
+    wd = _legacy(tmp_path)
+    dirs = _cell_dirs(wd)
+    (wd / "multirun.yaml").write_text("hydra: {sweeper: [", encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"multirun\.yaml' could not be read") as w:
+        assert latest_run_dirs(wd, dirs) == dirs
+    assert "YamlReadError" in str(w[0].message)
+    (wd / "multirun.yaml").unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert latest_run_dirs(wd, dirs) == dirs
+
+
+def test_a_bug_reading_multirun_yaml_is_raised(tmp_path, monkeypatch):
+    """Only what `load_yaml`'s contract raises (OSError, YamlReadError) is
+    a file that cannot be read; any other error is a bug, and propagates."""
+    from mushin import _hydra
+
+    wd = _legacy(tmp_path)
+
+    def broken(path):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(_hydra, "load_yaml", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        latest_run_dirs(wd, _cell_dirs(wd))
+
+
+def test_a_damaged_grid_is_warned_about_and_another_sweeper_skips_the_step(
+    tmp_path,
+):
+    """A multirun.yaml that names no sweeper holds no grid that can be
+    counted: every dir is taken, with a warning saying why, as collect
+    refuses it. Another sweeper decides its own cells, so the job-number
+    step is skipped for it, in silence."""
+    wd = _legacy(tmp_path)
+    dirs = _cell_dirs(wd)
+    text = (wd / "multirun.yaml").read_text()
+    basic = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
+    assert basic in text
+    assert latest_run_dirs(wd, dirs) == dirs[:1]
+    (wd / "multirun.yaml").write_text(text.replace(basic, "my_pkg.MySweeper"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert latest_run_dirs(wd, dirs) == dirs
+    (wd / "multirun.yaml").write_text(text.replace("_target_: " + basic, "x: 1"))
+    with pytest.warns(UserWarning, match="names no sweeper"):
+        assert latest_run_dirs(wd, dirs) == dirs
+
+
+def test_a_snapshot_with_no_job_number_keeps_its_dir_and_says_so(tmp_path):
+    """With no record of the job number, a dir's snapshot gives it; one that
+    cannot be read, or holds no int there, leaves the dir's number unknown
+    (kept), named in one warning with why. A bug in the reader propagates."""
+    wd = _legacy(tmp_path, grid=(1, 2, 3), later=(1,))
+    dirs = _cell_dirs(wd)
+    for path in wd.glob(f"*/{STATUS_FILE}"):
+        path.unlink()  # a sweep from before records
+    assert latest_run_dirs(wd, dirs) == dirs[:1]
+    (dirs[1] / ".hydra" / "hydra.yaml").write_text("hydra: [", encoding="utf-8")
+    (dirs[2] / ".hydra" / "hydra.yaml").write_text("hydra:\n  job:\n    num: two\n")
+    with pytest.warns(UserWarning, match="job number of 2 cell dir") as w:
+        assert latest_run_dirs(wd, dirs) == dirs
+    message = str(w[0].message)
+    assert "YamlReadError" in message and "'two', not an int" in message
+
+
+def test_a_bug_reading_a_snapshot_is_raised(tmp_path, monkeypatch):
+    from mushin import _hydra_yaml
+
+    wd = _legacy(tmp_path)
+    for path in wd.glob(f"*/{STATUS_FILE}"):
+        path.unlink()
+
+    def broken(path):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(_hydra_yaml, "read_hydra_job", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        latest_run_dirs(wd, _cell_dirs(wd))
