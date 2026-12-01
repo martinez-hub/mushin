@@ -1,0 +1,738 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for the bugs fixed in the offline views of a sweep directory
+(`mushin.show`, `best`, `diff` and `mushin.export.table`).
+
+Each test quantifies over the inputs its bug lived in and asserts the
+invariant its fix restored: every view lists the same cells, with the same
+values, as every other view, as the run itself returned and as
+`load_from_dir` reads them back; the views are scoped to the latest sweep
+whatever earlier sweeps left in the directory; and no column is ever
+overwritten, whatever the swept params and metrics are called. Most build a
+sweep directory from mushin's own record writers (pure JSON, so an example
+costs milliseconds); the ones that compare with a run or a reload run real
+sweeps, under ``tmp_path``.
+
+One property fails on main and is marked ``xfail(strict=True)``: a reload of
+a reused working_dir can take an earlier run's cell for one of the latest
+grid's (`test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views`)."""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+import warnings
+from pathlib import Path
+
+import hypothesis.strategies as st
+import pytest
+from hypothesis import HealthCheck, assume, example, given, settings
+
+import mushin
+from mushin import export, multirun
+from mushin._resume import STATUS_FILE, write_cell_status
+from mushin._sweep_io import MANIFEST_FILE, combo_key, write_metrics_sidecar
+from mushin.workflows import MultiRunMetricsWorkflow
+
+# Each example builds its own directory under the test's tmp_path, so the
+# function-scoped fixture is shared on purpose.
+_SETTINGS = settings(
+    deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+_STATUSES = ("completed", "failed", "running", "skipped")
+# The columns the views add beside the swept params and metrics (`status`;
+# with ``show(jobs=True)`` `job`, `host` and `logs`; `deltas` in `diff`): the
+# names a param or metric may share with them.
+_ADDED = ("status", "deltas", "job", "host", "logs")
+# A Hydra key: no space or parenthesis, which the renamed columns rely on.
+_IDENT = st.from_regex(r"[a-z_][a-z0-9_]{0,5}", fullmatch=True)
+_PARAM_NAMES = st.one_of(st.sampled_from([*_ADDED, "lr", "seed"]), _IDENT)
+# Printable text: a CSV reader refuses a NUL, and a lone surrogate has no
+# UTF-8 form to write.
+_TEXT = st.text(st.characters(exclude_categories=("Cs", "Cc")), max_size=6)
+# Values a cell's combo and metrics hold. Not NaN (it equals nothing, and
+# the column properties compare values); ints within a float's exact range,
+# so a numeric order is the one `show` sorts by.
+_VALUES = st.one_of(
+    st.integers(-(2**53), 2**53), st.floats(allow_nan=False), _TEXT, st.booleans()
+)
+
+
+def _fresh(tmp_path) -> Path:
+    """A new directory per Hypothesis example: ``tmp_path`` is shared by
+    every example of one test."""
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+def _write_cell(
+    root: Path, name: str, combo: dict, status="completed", metrics=None
+) -> Path:
+    """One cell as a sweep leaves it: its record, and its metrics file when
+    it has metrics, written by mushin's own writers."""
+    d = root / name
+    d.mkdir(parents=True, exist_ok=True)
+    write_cell_status(d, status=status, combo=combo, attempt=1)
+    if metrics:
+        write_metrics_sidecar(d, metrics)
+    return d
+
+
+def _canon(value):
+    """A value as its type and text, so 1, 1.0 and True stay apart and a
+    multiset of rows can be sorted whatever it holds."""
+    if isinstance(value, tuple | list):
+        return tuple(_canon(v) for v in value)
+    return (type(value).__name__, repr(value))
+
+
+def _union(dicts) -> list:
+    return list(dict.fromkeys(k for d in dicts for k in d))
+
+
+def _csv_rows(text: str) -> list[list[str]]:
+    return list(csv.reader(io.StringIO(text, newline="")))
+
+
+def _csv_text(value) -> str:
+    # What `export.table` writes for a scalar: the csv module's str(), and
+    # an empty field for a value the cell does not have.
+    return "" if value is None else str(value)
+
+
+# --- No column is ever overwritten -------------------------------------------
+
+
+@st.composite
+def _metric_names(draw, params: list[str]) -> list[str]:
+    """Metric names that collide with the params, with the added columns and
+    with each other's renamed forms (``lr`` beside ``lr (metric)``), which
+    random text would almost never do."""
+    base = st.one_of(st.sampled_from([*params, *_ADDED]), _IDENT, _TEXT.filter(bool))
+    suffix = st.sampled_from(["", " (metric)", " (param)", " (metric) (metric)"])
+    named = st.tuples(base, suffix).map("".join)
+    return draw(st.lists(named, max_size=5, unique=True))
+
+
+@st.composite
+def _sweeps(draw):
+    """``(cells, jobs)``: cells as ``(combo, status, metrics)``, each in its
+    own numbered dir, all over the same swept params; ``jobs`` is `show`'s."""
+    params = draw(st.lists(_PARAM_NAMES, min_size=1, max_size=4, unique=True))
+    metrics = draw(_metric_names(params))
+    cells = []
+    for _ in range(draw(st.integers(1, 4))):
+        combo = {p: draw(_VALUES) for p in params}
+        names = draw(st.lists(st.sampled_from(metrics), unique=True)) if metrics else []
+        cells.append(
+            (combo, draw(st.sampled_from(_STATUSES)), {m: draw(_VALUES) for m in names})
+        )
+    return cells, draw(st.booleans())
+
+
+def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
+    """Every row holds one column per swept param, then ``status`` (and the
+    job columns with ``jobs``), then one per metric, each named after what it
+    holds (its own name, or that name with a suffix), so no value was
+    written over another; and the rows hold the cells' values, as a
+    multiset. Returns the column names."""
+    params = _union(c[0] for c in cells)
+    metrics = _union(c[2] for c in cells)
+    added = ["status", *(("job", "host", "logs") if jobs else ())]
+    width = len(params) + len(added) + len(metrics)
+    got = []
+    for row in rows:
+        keys = list(row)
+        assert len(keys) == width, f"a column was overwritten: {keys}"
+        assert keys[len(params) : len(params) + len(added)] == added
+        metric_keys = keys[len(params) + len(added) :]
+        assert all(k.startswith(p) for k, p in zip(keys, params, strict=False))
+        assert all(k.startswith(m) for k, m in zip(metric_keys, metrics, strict=True))
+        got.append(
+            _canon(
+                (
+                    tuple(row[k] for k in keys[: len(params)]),
+                    row["status"],
+                    tuple(row[k] for k in metric_keys),
+                )
+            )
+        )
+    expected = [
+        _canon(
+            (
+                tuple(combo.get(p) for p in params),
+                status,
+                tuple(ms.get(m) for m in metrics),
+            )
+        )
+        for combo, status, ms in cells
+    ]
+    assert sorted(got) == sorted(expected)
+    return list(rows[0]) if rows else []
+
+
+@_SETTINGS
+@given(sweep=_sweeps())
+# The reported inputs: a swept param named `status` (#317), a metric named
+# like a swept param (#147), and a metric already named as the renamed one
+# (`lr` beside `lr (metric)`, the review of #317).
+@example(
+    sweep=(
+        [
+            ({"status": "bb"}, "completed", {"status": -2.0}),
+            ({"status": "a"}, "running", {"status": -1.0}),
+        ],
+        False,
+    )
+)
+@example(
+    sweep=(
+        [
+            ({"lr": 0.001}, "completed", {"lr": 0.002, "loss": 1.0}),
+            ({"lr": 0.01}, "completed", {"lr": 0.02, "loss": 1.0}),
+        ],
+        False,
+    )
+)
+@example(
+    sweep=(
+        [({"lr": 0.1}, "completed", {"lr": 4.0, "lr (metric)": 3.0})],
+        True,
+    )
+)
+def test_show_and_export_never_overwrite_a_column(tmp_path, sweep):
+    """`show` (with or without its job columns) and the CSV export give each
+    swept param, the cell status and each metric a column of its own,
+    whatever they are called, so every value of every cell survives; and the
+    export's header and rows are `show`'s.
+
+    Regression: 0.18.1 (#317): a swept param named `status` was overwritten
+    by the cell status, and a metric already named `<name> (metric)` by the
+    renamed metric; 0.10.1 (#147): a metric named like a swept param
+    overwrote the param."""
+    cells, jobs = sweep
+    root = _fresh(tmp_path)
+    for i, (combo, status, ms) in enumerate(cells):
+        _write_cell(root, str(i), combo, status, ms)
+
+    _assert_rows_keep_every_value(mushin.show(root, jobs=jobs).rows, cells, jobs)
+    shown = mushin.show(root).rows
+    columns = _assert_rows_keep_every_value(shown, cells, jobs=False)
+    header, *body = _csv_rows(export.table(root))
+    assert header == columns
+    assert body == [[_csv_text(row[c]) for c in columns] for row in shown]
+
+
+@st.composite
+def _diff_sweeps(draw):
+    """Two sweeps of the same distinct combos, completed, each with a metric
+    `acc`, plus one combo only the first one ran."""
+    params = draw(st.lists(_PARAM_NAMES, min_size=1, max_size=3, unique=True))
+    # Built in the params' order (a record keeps its combo's order, and so
+    # does a row), distinct as `diff` aligns them.
+    combos = draw(
+        st.lists(
+            st.tuples(*(_VALUES for _ in params)).map(
+                lambda values: dict(zip(params, values, strict=True))
+            ),
+            min_size=2,
+            max_size=4,
+            unique_by=combo_key,
+        )
+    )
+    finite = st.floats(-1e6, 1e6)
+    accs = [(draw(finite), draw(finite)) for _ in combos[1:]]
+    return combos[1:], accs, combos[0]
+
+
+@_SETTINGS
+@given(sweeps=_diff_sweeps())
+# The reported input: a swept param named `deltas` (#317).
+@example(
+    sweeps=(
+        [{"deltas": "a", "lr": 0.1}, {"deltas": "b", "lr": 0.1}],
+        [(1.0, 2.0), (3.0, 3.5)],
+        {"deltas": "c", "lr": 0.1},
+    )
+)
+def test_diff_keeps_every_param_beside_its_deltas(tmp_path, sweeps):
+    """Each `diff` row holds every swept param of its cell, in a column named
+    after it, and the cell's `deltas`, whatever the params are called; and
+    the combos only one sweep has keep the params' own names.
+
+    Regression: 0.18.1 (#317): a swept param named `deltas` was overwritten
+    by the row's deltas."""
+    shared, accs, only_a = sweeps
+    a, b = _fresh(tmp_path), _fresh(tmp_path)
+    for i, (combo, (va, vb)) in enumerate(zip(shared, accs, strict=True)):
+        _write_cell(a, str(i), combo, metrics={"acc": va})
+        _write_cell(b, str(i), combo, metrics={"acc": vb})
+    _write_cell(a, str(len(shared)), only_a, metrics={"acc": 0.0})
+
+    result = mushin.diff(a, b)
+    params = list(only_a)
+    assert result.only_in_a == [only_a] and result.only_in_b == []
+    got = []
+    for row in result.rows:
+        keys = list(row)
+        assert len(keys) == len(params) + 1, f"a column was overwritten: {keys}"
+        assert all(k.startswith(p) for k, p in zip(keys, params, strict=False))
+        assert keys[-1] == "deltas"
+        got.append((_canon(tuple(row[k] for k in keys[:-1])), row["deltas"]))
+    expected = [
+        (_canon(tuple(combo.values())), {"acc": (va, vb, vb - va)})
+        for combo, (va, vb) in zip(shared, accs, strict=True)
+    ]
+    assert sorted(got, key=repr) == sorted(expected, key=repr)
+
+
+@st.composite
+def _metric_requests(draw):
+    """``(found, requested)``: a sweep's metric names, and a `metrics=`
+    argument naming some of them, in any order, with repeats, and perhaps a
+    name the sweep does not have (a typo)."""
+    names = st.one_of(_IDENT, _TEXT.filter(bool), st.sampled_from(["x", "status"]))
+    found = draw(st.lists(names, min_size=1, max_size=4, unique=True))
+    typos = st.sampled_from(found).map(lambda m: m[:-1] or m + "_")
+    requested = draw(
+        st.lists(st.one_of(st.sampled_from(found), typos, names), max_size=5)
+    )
+    return found, requested
+
+
+@_SETTINGS
+@given(request=_metric_requests())
+# The reported inputs: a typo'd name, and a request out of discovery order
+# with a repeat (#147).
+@example(request=(["acc", "loss"], ["acc", "los"]))
+@example(request=(["acc", "loss"], ["loss", "acc", "loss"]))
+def test_a_metrics_request_is_honoured_or_refused(tmp_path, request):
+    """`show(metrics=)` and `export.table(metrics=)` list exactly the
+    requested metrics, once each, in the requested order, with their values;
+    a name the sweep has no metric of is refused, by both, naming it, rather
+    than leaving its column out.
+
+    Regression: 0.10.1 (#147): an unknown name was silently dropped, and the
+    columns kept the discovery order."""
+    found, requested = request
+    root = _fresh(tmp_path)
+    for i in range(2):
+        _write_cell(
+            root, str(i), {"x": i}, metrics={m: j + i for j, m in enumerate(found)}
+        )
+
+    unknown = [m for m in requested if m not in found]
+    if unknown:
+        for view in (mushin.show, export.table):
+            with pytest.raises(ValueError, match=re.escape(repr(unknown[0]))):
+                view(root, metrics=requested)
+        return
+    wanted = list(dict.fromkeys(requested))
+    rows = mushin.show(root, metrics=requested).rows
+    header, *body = _csv_rows(export.table(root, metrics=requested))
+    for row in rows:
+        metric_keys = list(row)[2:]  # after `x` and `status`
+        assert len(metric_keys) == len(wanted)
+        assert all(k.startswith(m) for k, m in zip(metric_keys, wanted, strict=True))
+        assert [row[k] for k in metric_keys] == [
+            found.index(m) + row["x"] for m in wanted
+        ]
+    assert header == list(rows[0])
+    assert len(body) == 2
+
+
+# --- Sorting -------------------------------------------------------------------
+
+
+def _bucket(value) -> int:
+    """The documented sort order: numbers (in numeric order), then other
+    values (by their text), then NaN, then a value the cell does not have."""
+    if value is None:
+        return 3
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return 1
+    return 2 if value != value else 0
+
+
+def _assert_sorted(values: list) -> None:
+    for a, b in zip(values, values[1:], strict=False):
+        assert _bucket(a) <= _bucket(b), f"out of order: {values}"
+        if _bucket(a) == _bucket(b) == 0:
+            assert a <= b, f"out of order: {values}"
+        elif _bucket(a) == _bucket(b) == 1:
+            assert str(a) <= str(b), f"out of order: {values}"
+
+
+@_SETTINGS
+@given(
+    values=st.lists(
+        st.one_of(
+            st.none(),
+            st.floats(),
+            st.integers(-(2**53), 2**53),
+            _TEXT,
+            st.booleans(),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+    by=st.sampled_from(["m", "p"]),
+)
+# The reported input: NaN beside numbers (#140).
+@example(values=[math.nan, 1.0, 0.5], by="m")
+def test_show_sorts_any_values_into_the_documented_order(tmp_path, values, by):
+    """`show(sort=)` orders the rows by a metric or a swept param, whatever
+    values it holds and whatever order the cells' dirs are in: numbers in
+    numeric order, then other values by their text, then NaN, then cells
+    without the value.
+
+    Regression: 0.10.0 (#140): a NaN sorted as a number, which no
+    comparison orders, so the rows came out in an order that depended on the
+    dirs' and was not sorted."""
+    # A metric no cell has is no column to sort by (the next test).
+    assume(by == "p" or any(v is not None for v in values))
+    root = _fresh(tmp_path)
+    for i, v in enumerate(values):
+        if by == "m":  # None: the cell has no such metric
+            _write_cell(root, str(i), {"i": i}, metrics={} if v is None else {"m": v})
+        else:
+            _write_cell(root, str(i), {"p": v, "i": i}, metrics={"acc": 0.0})
+    rows = mushin.show(root, sort=by).rows
+    assert len(rows) == len(values)
+    _assert_sorted([row.get(by) for row in rows])
+
+
+@_SETTINGS
+@given(
+    name=st.one_of(
+        st.sampled_from(["lr", "seed", "status", "acc", "loss"]).map(lambda c: c + " "),
+        _TEXT,
+        _IDENT,
+    )
+)
+# The reported input (#140).
+@example(name="does_not_exist")
+def test_show_sorts_by_its_own_columns_and_refuses_any_other(tmp_path, name):
+    """`show(sort=)` sorts by any column of its table, and refuses any other
+    name, naming it, rather than leaving the rows unsorted.
+
+    Regression: 0.10.0 (#140): an unknown sort column was silently ignored."""
+    root = _fresh(tmp_path)
+    for i, (lr, seed) in enumerate([(0.2, 1), (0.1, 0), (0.2, 0), (0.1, 1)]):
+        _write_cell(
+            root,
+            str(i),
+            {"lr": lr, "seed": seed},
+            metrics={"acc": lr + seed, "loss": -i},
+        )
+    columns = list(mushin.show(root).rows[0])
+    for column in columns:
+        _assert_sorted([row[column] for row in mushin.show(root, sort=column).rows])
+    if name in columns:
+        return
+    with pytest.raises(ValueError, match=re.escape(repr(name))):
+        mushin.show(root, sort=name)
+
+
+# --- Scoped to the latest sweep ----------------------------------------------
+
+
+class _Grid(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, k):
+        # `k` is fixed per run, so a value tells which run wrote it.
+        return dict(v=float(x) + 100.0 * k)
+
+
+def _views(root: Path) -> dict:
+    """What each view lists of ``root``: show's and the export's completed
+    cells as ``{x: v}`` (and every other row as ``{x: status}``), best's max
+    and min, and the cells diff aligns."""
+    rows = mushin.show(root).rows
+    header, *body = _csv_rows(export.table(root))
+    exported = [dict(zip(header, line, strict=True)) for line in body]
+    out = {
+        "show": {r["x"]: r["v"] for r in rows if r["status"] == "completed"},
+        "show_other": {r["x"]: r["status"] for r in rows if r["status"] != "completed"},
+        "export": {
+            int(r["x"]): float(r["v"]) for r in exported if r["status"] == "completed"
+        },
+        "export_other": {
+            int(r["x"]): r["status"] for r in exported if r["status"] != "completed"
+        },
+        "diff": sorted(r["x"] for r in mushin.diff(root, root).rows),
+    }
+    for mode in ("max", "min"):
+        try:
+            out[mode] = mushin.best(root, "v", mode=mode).value
+        except ValueError:  # no completed cell
+            out[mode] = None
+    return out
+
+
+def _values(ds) -> dict:
+    """A dataset's value per cell of its grid ({x: v}, NaN for one without)."""
+    v = ds["v"].values.tolist() if "v" in ds else [math.nan] * ds.sizes["x"]
+    return dict(zip(ds["x"].values.tolist(), v, strict=True))
+
+
+def _reloaded(root: Path) -> dict:
+    """`load_from_dir`'s value per cell of the grid (NaN for one without)."""
+    return _values(_Grid().load_from_dir(root, "mushin_metrics.json").to_xarray())
+
+
+def _assert_views_list(
+    root: Path, live: dict, grid: list, other=None, *, reload=True
+) -> None:
+    """Every view lists the completed cells ``live`` ({x: v}) and nothing
+    else completed, ``other`` ({x: status}) as its other rows, and, with
+    ``reload``, agrees with `load_from_dir`, whose grid is ``grid`` (NaN
+    where ``live`` has none)."""
+    other = other or {}
+    views = _views(root)
+    assert views["show"] == live and views["export"] == live
+    assert views["show_other"] == other and views["export_other"] == other
+    assert views["max"] == (max(live.values()) if live else None)
+    assert views["min"] == (min(live.values()) if live else None)
+    assert views["diff"] == sorted([*live, *other])
+    if reload:
+        reloaded = _reloaded(root)
+        assert sorted(reloaded) == sorted(grid)
+        assert {x: v for x, v in reloaded.items() if v == v} == live
+
+
+_GRIDS = st.lists(st.integers(0, 5), min_size=1, max_size=4, unique=True)
+
+
+def _two_sweeps(base: Path, earlier: list, later: list) -> tuple[Path, dict]:
+    """A working_dir that a sweep over ``earlier`` and then one over
+    ``later`` (with another fixed value) ran in, and the later run's own
+    result, as it holds it in-process ({x: v})."""
+    wd = base / "s"
+    _Grid().run(x=multirun(earlier), k=0, working_dir=str(wd))
+    wf = _Grid()
+    wf.run(x=multirun(later), k=1, working_dir=str(wd))
+    own = _values(wf.to_xarray())
+    assert own == {x: x + 100.0 for x in later}
+    return wd, own
+
+
+@_SETTINGS
+@given(earlier=_GRIDS, later=_GRIDS, in_flight=st.booleans())
+# The reported input: a narrowed re-run in the same working_dir (#145).
+@example(earlier=[1, 2, 3], later=[1, 2], in_flight=False)
+# Two dirs claim one combo: the earlier run left x=1 in dir 1, the later one
+# put it in dir 0; the manifest's assignment wins, whatever the dirs' order.
+@example(earlier=[3, 1], later=[1], in_flight=False)
+# A cell of a newer sweep in flight is listed: the mid-sweep view (#145).
+@example(earlier=[1, 2], later=[1], in_flight=True)
+def test_views_list_only_the_latest_sweep_of_a_reused_dir(
+    tmp_path, earlier, later, in_flight
+):
+    """Whatever grid an earlier sweep ran in a working_dir, after a later
+    sweep there `show`, `best`, `diff` and the CSV export list exactly the
+    later sweep's cells with the values that run returned; a cell of a newer
+    sweep still in flight (its record newer than the manifest) is listed too.
+
+    Regression: 0.10.1 (#145): the views listed every cell dir, so an
+    earlier, wider sweep's cells (and a dir the manifest does not assign its
+    combo to) came back with the earlier run's values."""
+    wd, live = _two_sweeps(_fresh(tmp_path), earlier, later)
+    other = {}
+    if in_flight:
+        # A newer sweep's first cell, recorded after the manifest.
+        d = wd / "99"
+        d.mkdir()
+        write_cell_status(d, status="running", combo={"x": 9}, attempt=1)
+        t = (wd / MANIFEST_FILE).stat().st_mtime_ns + 10**9
+        os.utime(d / STATUS_FILE, ns=(t, t))
+        other = {9: "running"}
+    # The reload is left out: it disagrees on some of these dirs (below).
+    _assert_views_list(wd, live, later, other, reload=False)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "new bug: in a reused working_dir, load_from_dir takes an earlier "
+        "run's completed cell for a cell of the latest grid when the earlier "
+        "run left that combo in a later-numbered dir (it keys cells by combo "
+        "in job order, last wins), where the run itself, show, best, diff "
+        "and the export give the latest run's value"
+    ),
+)
+@_SETTINGS
+@given(earlier=_GRIDS, later=_GRIDS)
+# Minimal reproducer: x=1 is in dir 1 from the earlier run, dir 0 from the
+# later one; the reload gives the earlier run's 1.0, not the later's 101.0.
+@example(earlier=[3, 1], later=[1])
+def test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views(
+    tmp_path, earlier, later
+):
+    """After two sweeps in one working_dir, `load_from_dir` gives the later
+    sweep's cells the values that run returned in-process, as the views list
+    them.
+
+    Regression: unreleased (no fix yet; found by this property): a reload
+    pairs each grid cell with the last job dir whose config has its combo,
+    an earlier run's included."""
+    wd, own = _two_sweeps(_fresh(tmp_path), earlier, later)
+    assert _views(wd)["show"] == own
+    assert _reloaded(wd) == own
+
+
+@pytest.fixture(scope="module")
+def _templates(tmp_path_factory):
+    """Sweeps to copy from: ``earlier`` (x in 1, 2, 3, run 0), and two later
+    runs: ``other`` over other cells, ``same`` over the same cells with
+    another fixed value. Run once: each example copies them."""
+    base = tmp_path_factory.mktemp("views_templates")
+    runs = {
+        "earlier": dict(x=multirun([1, 2, 3]), k=0),
+        "other": dict(x=multirun([4, 5, 6]), k=1),
+        "same": dict(x=multirun([1, 2, 3]), k=1),
+    }
+    for name, kwargs in runs.items():
+        _Grid().run(working_dir=str(base / name), **kwargs)
+    return base
+
+
+@_SETTINGS
+@given(
+    payload=st.one_of(
+        # Valid JSON of the wrong shape: not an object, cells not an object,
+        # or a cell entry that is not an object beside ones that are.
+        st.recursive(
+            st.none() | st.booleans() | st.integers() | _TEXT,
+            lambda inner: (
+                st.lists(inner, max_size=3) | st.dictionaries(_TEXT, inner, max_size=3)
+            ),
+            max_leaves=6,
+        ).filter(lambda v: not isinstance(v, dict)),
+        st.builds(
+            lambda cells: {"cells": cells},
+            st.one_of(st.lists(st.integers(), max_size=2), _TEXT, st.integers()),
+        ),
+        st.builds(
+            lambda bad: {"cells": {"x=1": {"dir": "0", "status": "completed"}, **bad}},
+            st.dictionaries(
+                _TEXT.filter(lambda k: k != "x=1"),
+                st.one_of(st.integers(), _TEXT, st.lists(st.integers(), max_size=2)),
+                min_size=1,
+                max_size=2,
+            ),
+        ),
+    )
+)
+# The reported inputs (#145).
+@example(payload=[])
+@example(payload={"cells": []})
+@example(payload={"cells": {"k": 5}})
+def test_a_wrong_shape_manifest_reads_as_none(tmp_path, _templates, payload):
+    """A manifest that is valid JSON of the wrong shape scopes nothing: every
+    view lists what it lists of the same directory without a manifest, and
+    none of them raises.
+
+    Regression: 0.10.1 (#145): such a manifest crashed `show`, `best`,
+    `diff` and the export, or scoped the views to the entries it did hold."""
+    base = _fresh(tmp_path)
+    with_it, without = base / "with", base / "without"
+    shutil.copytree(_templates / "same", with_it)
+    shutil.copytree(_templates / "same", without)
+    (with_it / MANIFEST_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    (without / MANIFEST_FILE).unlink()
+    views = _views(with_it)
+    assert views == _views(without)
+    assert views["show"] == {1: 101.0, 2: 102.0, 3: 103.0}
+
+
+def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manifest):
+    """The earlier sweep's directory as the ``later`` sweep leaves it when
+    the jobs of the cells in ``dead`` die after Hydra wrote their ``.hydra/``
+    snapshot and before they recorded anything: the later sweep's
+    multirun.yaml and other cells, and in each dead dir its snapshot over the
+    earlier run's record and metrics. ``run_id=False`` drops the earlier
+    record's run id, as a release before it wrote; ``manifest`` brings the
+    later sweep's manifest, which says those cells failed."""
+    wd = base / "s"
+    shutil.copytree(templates / "earlier", wd)
+    source = templates / later
+    shutil.copy(source / "multirun.yaml", wd / "multirun.yaml")
+    for cell in source.glob("[0-9]*"):
+        if cell.name in dead:
+            shutil.rmtree(wd / cell.name / ".hydra")
+            shutil.copytree(cell / ".hydra", wd / cell.name / ".hydra")
+        else:
+            shutil.rmtree(wd / cell.name)
+            shutil.copytree(cell, wd / cell.name)
+    snapshots_at = 0
+    for name in dead:
+        record = wd / name / STATUS_FILE
+        if not run_id:
+            payload = json.loads(record.read_text())
+            del payload["run_id"]
+            record.write_text(json.dumps(payload))
+        # Hydra wrote the snapshot after the earlier run ended (its record,
+        # then its manifest), whatever times the copy kept.
+        t = max(record.stat().st_mtime_ns, (wd / MANIFEST_FILE).stat().st_mtime_ns)
+        t += 10**9
+        for f in (wd / name / ".hydra").iterdir():
+            os.utime(f, ns=(t, t))
+        snapshots_at = max(snapshots_at, t)
+    if manifest:
+        payload = json.loads((source / MANIFEST_FILE).read_text())
+        for key, entry in payload["cells"].items():
+            if entry["dir"] in dead:
+                payload["cells"][key] = dict(entry, status="failed", error="died")
+        (wd / MANIFEST_FILE).write_text(json.dumps(payload))
+        t = snapshots_at + 10**9  # written after the snapshots
+        os.utime(wd / MANIFEST_FILE, ns=(t, t))
+    return wd
+
+
+@_SETTINGS
+@given(
+    later=st.sampled_from(["other", "same"]),
+    dead=st.lists(st.sampled_from(["0", "1", "2"]), min_size=1, unique=True),
+    run_id=st.booleans(),
+    manifest=st.booleans(),
+)
+# The reported input (#363): the first cell's job died, in a dir an earlier
+# sweep of other cells left.
+@example(later="other", dead=["0"], run_id=True, manifest=False)
+def test_views_leave_out_a_cell_whose_job_died_before_its_record(
+    tmp_path, _templates, later, dead, run_id, manifest
+):
+    """In a directory a later sweep reused, a cell whose job died after
+    Hydra's snapshot and before it recorded anything is left out of `show`,
+    `best`, `diff` and the CSV export, which list the later sweep's other
+    cells with its values, as `load_from_dir` does (it counts the dead cell
+    as not run, or failed where its run's manifest says so), whatever the
+    earlier sweep's cells and whichever jobs died.
+
+    Regression: 0.20.0 (#363): the views listed the earlier sweep's record
+    and metrics for such a cell, as if this run's."""
+    wd = _a_job_died(
+        _fresh(tmp_path), _templates, later, dead, run_id=run_id, manifest=manifest
+    )
+    grid = [4, 5, 6] if later == "other" else [1, 2, 3]
+    died = {grid[int(name)] for name in dead}
+    live = {x: x + 100.0 for x in grid if x not in died}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a reload of failed cells warns
+        _assert_views_list(wd, live, grid)
+        # Beside the later sweep, the dead cells are the only difference.
+        compared = mushin.diff(wd, _templates / later)
+    assert compared.only_in_a == []
+    assert compared.only_in_b == [{"x": x} for x in sorted(died)]
+    assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
+    if manifest:
+        loaded = _Grid().load_from_dir(wd, "mushin_metrics.json")
+        assert sorted(f["combo"] for f in loaded.failures) == sorted(
+            f"x={x}" for x in died
+        )

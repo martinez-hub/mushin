@@ -1,0 +1,551 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for the bugs fixed in the readers of a directory of runs
+other than `show` and its siblings: the read-only MCP server's tools (their
+transport-agnostic functions, so the `mcp` extra is not needed),
+`load_experiment` and `load_from_checkpoint`, and the refusal every reader
+gives a directory that is not there.
+
+Each test quantifies over the directories its bug lived in (any layout of
+job dirs, any record beside a metrics file, any JSON in a manifest or a
+provenance record, any unparsable config) and asserts what the fix
+restored: the MCP server serves what `show` shows, every run of an
+experiment stays queryable, and a reader refuses rather than reporting an
+empty but valid result."""
+
+from __future__ import annotations
+
+import json
+import os
+import string
+import tempfile
+from pathlib import Path
+
+import hypothesis.strategies as st
+import pytest
+import torch
+from hypothesis import HealthCheck, assume, example, given, settings
+from omegaconf import OmegaConf
+
+import mushin
+from mushin import export
+from mushin._hydra import load_yaml
+from mushin._resume import STATUS_FILE, write_cell_status
+from mushin._sweep_io import MANIFEST_FILE, write_metrics_sidecar
+from mushin._utils import load_experiment, load_from_checkpoint
+from mushin.mcp.server import (
+    _describe_experiment,
+    _get_config,
+    _get_failures,
+    _get_metrics,
+    _get_provenance,
+    _list_experiments,
+    _read_dataset,
+)
+from mushin.workflows import MultiRunMetricsWorkflow
+
+# Each example builds its own directory under the test's tmp_path, so the
+# function-scoped fixture is shared on purpose.
+_SETTINGS = settings(
+    deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+_STATUSES = ("completed", "failed", "running", "skipped", "pending")
+_JSON = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | st.text(max_size=5),
+    lambda inner: (
+        st.lists(inner, max_size=3)
+        | st.dictionaries(st.text(max_size=5), inner, max_size=3)
+    ),
+    max_leaves=8,
+)
+
+
+def _fresh(tmp_path) -> Path:
+    """A new directory per Hypothesis example: ``tmp_path`` is shared by
+    every example of one test."""
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+def _job(root: Path, name: str, cfg) -> Path:
+    """A Hydra job dir holding ``.hydra/config.yaml``."""
+    d = root / name
+    (d / ".hydra").mkdir(parents=True)
+    OmegaConf.save(OmegaConf.create(cfg), d / ".hydra" / "config.yaml")
+    return d
+
+
+def _snapshot(path: Path, stamp: str | None) -> Path:
+    """A job's ``.hydra/hydra.yaml`` at ``path``, as Hydra writes it, naming
+    its run (``stamp``) as mushin's runs do, or no run, as a sweep from
+    before them."""
+    line = f"    mushin_run_id: {stamp}\n" if stamp is not None else ""
+    path.write_text(f"hydra:\n  job:\n    name: task\n{line}", encoding="utf-8")
+    return path
+
+
+def _age(path: Path, ns: int) -> None:
+    os.utime(path, ns=(ns, ns))
+
+
+# --- Every reader refuses a missing directory ----------------------------------
+
+
+class _Task(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(v=float(x))
+
+
+def _readers(base: Path) -> dict:
+    """Every reader of a sweep or experiment directory, called on a path;
+    the MCP tools as the server calls them, confined to ``base``."""
+    return {
+        "load_experiment": load_experiment,
+        "load_from_dir": lambda p: _Task().load_from_dir(p, "mushin_metrics.json"),
+        "show": mushin.show,
+        "best": lambda p: mushin.best(p, "v"),
+        "diff a": lambda p: mushin.diff(p, base),
+        "diff b": lambda p: mushin.diff(base, p),
+        "export.table": export.table,
+        "mcp list_experiments": lambda p: _list_experiments(p, base),
+        "mcp describe_experiment": lambda p: _describe_experiment(p, base),
+        "mcp get_metrics": lambda p: _get_metrics(p, root=base),
+        "mcp get_config": lambda p: _get_config(p, root=base),
+        "mcp get_failures": lambda p: _get_failures(p, base),
+        "mcp get_provenance": lambda p: _get_provenance(p, base),
+        "mcp read_dataset": lambda p: _read_dataset(p, base),
+    }
+
+
+_NAMES = st.text(
+    st.sampled_from(string.ascii_letters + string.digits + "_-. "),
+    min_size=1,
+    max_size=8,
+).filter(lambda s: s not in (".", ".."))
+
+
+@_SETTINGS
+@given(parts=st.lists(_NAMES, min_size=1, max_size=3))
+# The reported input: a mistyped sweep directory (#147, #109).
+@example(parts=["no_such_sweep"])
+def test_every_reader_refuses_a_missing_directory(tmp_path, parts):
+    """Whatever path is mistyped, every reader of a sweep directory (`show`,
+    `best`, `diff`, the export, `load_from_dir`, `load_experiment` and each
+    MCP tool) raises `FileNotFoundError` for one that is not there, rather
+    than an empty but valid answer, or an `AssertionError` that `python -O`
+    strips.
+
+    Regression: 0.10.1 (#147): MCP `get_failures` and `get_provenance`
+    reported zero failures and no runs for a missing path; 0.9.0 (78e8386,
+    #109): `load_experiment` checked the path with an `assert`."""
+    base = _fresh(tmp_path)
+    missing = base.joinpath(*parts)
+    assert not missing.exists()
+    for name, read in _readers(base).items():
+        with pytest.raises(FileNotFoundError):
+            read(missing)
+            pytest.fail(f"{name} read a missing directory")
+
+
+# --- The MCP server serves what show shows -------------------------------------
+
+# A dir's record, as ``(status, run_id)``, or None for a dir with no record
+# (a plain Hydra run). Runs "R1" and "R2", or a record from before run ids.
+_RECORDS = st.one_of(
+    st.none(),
+    st.tuples(st.sampled_from(_STATUSES), st.sampled_from([None, "R1", "R2"])),
+)
+_DIRS = st.tuples(
+    _RECORDS,
+    st.sampled_from([None, "R1", "R2"]),  # the run the snapshot names
+    st.booleans(),  # whether the record is older than the snapshot
+)
+
+
+def _run_dir(exp: Path, i: int, record, stamp, older) -> Path:
+    """Run dir ``i`` of an experiment: its config, its snapshot naming run
+    ``stamp``, a metrics file holding ``acc=10+i``, and ``record`` (written
+    a second before or after the snapshot)."""
+    d = _job(exp, str(i), {"x": i})
+    snapshot = _snapshot(d / ".hydra" / "hydra.yaml", stamp)
+    write_metrics_sidecar(d, {"acc": 10.0 + i})
+    if record is not None:
+        status, run_id = record
+        write_cell_status(d, status=status, combo={"x": i}, attempt=1, run_id=run_id)
+        t = snapshot.stat().st_mtime_ns
+        _age(d / STATUS_FILE, t - 10**9 if older else t + 10**9)
+    return d
+
+
+def _served(exp: Path, root: Path | None = None) -> set:
+    """The ``acc`` of each run whose metrics file `get_metrics` serves."""
+    out = _get_metrics(exp, root=root)
+    return {
+        run["mushin_metrics"]["acc"]
+        for run in out["per_run"]
+        if "mushin_metrics" in run
+    }
+
+
+@_SETTINGS
+@given(dirs=st.lists(_DIRS, min_size=1, max_size=3))
+# The reported inputs (#407): a dir whose job died before its first record
+# under an earlier run's completed record, and a failed and a running cell
+# whose dir still holds a metrics file.
+@example(dirs=[(("completed", "R1"), "R2", True)])
+@example(dirs=[(("failed", "R2"), "R2", False), (("running", "R2"), "R2", False)])
+def test_mcp_serves_a_runs_metrics_as_show_lists_the_cell(tmp_path, dirs):
+    """The MCP server's `get_metrics` serves a run dir's metrics file exactly
+    when `show` lists that cell as completed (its record is completed, and is
+    the run its snapshot names), or the dir has no record at all (a plain
+    Hydra run), whatever records, runs and ages the dirs hold.
+
+    Regression: 0.20.0 (#409): `get_metrics` paired each dir's config with
+    whatever metrics file was there, so a failed, running, or dead cell of a
+    reused dir was served an earlier run's metrics as its own (#407)."""
+    exp = _fresh(tmp_path) / "exp"
+    for i, (record, stamp, older) in enumerate(dirs):
+        _run_dir(exp, i, record, stamp, older)
+    shown = {row["x"]: row["status"] for row in mushin.show(exp).rows}
+    expected = {
+        10.0 + i
+        for i, (record, _, _) in enumerate(dirs)
+        if record is None or shown.get(i) == "completed"
+    }
+    assert _served(exp) == expected
+    assert _served(exp, root=exp.parent) == expected
+
+
+@_SETTINGS
+@given(
+    escaping=st.sampled_from(["record", "hydra-yaml", "both"]),
+    record=st.tuples(st.sampled_from(_STATUSES), st.sampled_from([None, "R1", "R2"])),
+    stamp=st.sampled_from([None, "R1", "R2"]),
+    older=st.booleans(),
+)
+# The reported inputs (the review of #409): a record, and a snapshot older
+# than the record, that read would vouch for the metrics, each a symlink out
+# of --root.
+@example(escaping="record", record=("completed", "R"), stamp="R", older=False)
+@example(escaping="hydra-yaml", record=("completed", None), stamp="R", older=False)
+def test_mcp_never_judges_a_runs_metrics_by_files_outside_its_root(
+    tmp_path, escaping, record, stamp, older
+):
+    """A run dir whose record or snapshot is a symlink out of the server's
+    `--root` has no metrics file served, whatever those files say: the files
+    that decide whose the metrics are are read only within the root.
+
+    Regression: 0.20.0 (#409): the check read the record and hydra.yaml
+    through a symlink out of the root, so a file outside could decide what
+    was served."""
+    base = _fresh(tmp_path)
+    root, outside = base / "allowed", base / "outside"
+    outside.mkdir()
+    run = _job(root / "exp", "0", {"x": 0})
+    write_metrics_sidecar(run, {"acc": 10.0})
+    status, run_id = record
+    # Each file is written where it lives: outside the root when it escapes
+    # (the run dir then holds a symlink to it), else in the run dir.
+    snapshot_out = escaping in ("hydra-yaml", "both")
+    record_out = escaping in ("record", "both")
+    snapshot = _snapshot(
+        (outside if snapshot_out else run / ".hydra") / "hydra.yaml", stamp
+    )
+    record_home = outside if record_out else run
+    write_cell_status(
+        record_home, status=status, combo={"x": 0}, attempt=1, run_id=run_id
+    )
+    t = snapshot.stat().st_mtime_ns
+    _age(record_home / STATUS_FILE, t - 10**9 if older else t + 10**9)
+    if record_out:
+        (run / STATUS_FILE).symlink_to(outside / STATUS_FILE)
+    if snapshot_out:
+        (run / ".hydra" / "hydra.yaml").symlink_to(snapshot)
+    assert _served(root / "exp", root=root) == set()
+
+
+# --- Every run of an experiment stays queryable --------------------------------
+
+_LEAVES = st.one_of(
+    st.integers(-(2**53), 2**53),
+    st.floats(allow_nan=False, allow_infinity=False),
+    st.text(max_size=5),
+    st.booleans(),
+)
+_METRICS = st.dictionaries(
+    st.text(min_size=1, max_size=5),
+    st.recursive(
+        _LEAVES,
+        lambda inner: (
+            st.lists(inner, max_size=3)
+            | st.dictionaries(st.text(min_size=1, max_size=4), inner, max_size=3)
+        ),
+        max_leaves=5,
+    ),
+    min_size=1,
+    max_size=4,
+)
+
+
+def _leaves(value, prefix=""):
+    """The dotted paths of a metrics payload's leaves, as the server lists
+    them in ``metric_keys``."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _leaves(v, f"{prefix}{k}.")
+    else:
+        yield prefix.rstrip(".")
+
+
+@_SETTINGS
+@given(runs=st.lists(st.tuples(_METRICS, st.booleans()), min_size=1, max_size=3))
+# The reported input: a workflow sweep's cells, metrics in its JSON file
+# (78e8386, #109).
+@example(runs=[({"acc": 0.8}, True), ({"acc": 0.9}, True)])
+def test_mcp_serves_a_workflow_sweeps_metrics_file(tmp_path, runs):
+    """Whatever metrics a workflow sweep's cells wrote to their JSON metrics
+    file, `get_metrics` serves each run's as written, `describe_experiment`
+    lists every one of their keys, and `show` reads the same values.
+
+    Regression: 0.9.0 (78e8386, #109): the server read only MetricsCallback
+    ``*.pt`` files, so a workflow sweep's runs reported no metrics."""
+    exp = _fresh(tmp_path) / "exp"
+    for i, (metrics, recorded) in enumerate(runs):
+        d = _job(exp, str(i), {"x": i})
+        _snapshot(d / ".hydra" / "hydra.yaml", "R")
+        write_metrics_sidecar(d, metrics)
+        if recorded:  # its own run's completed record; else a plain dir
+            write_cell_status(
+                d, status="completed", combo={"x": i}, attempt=1, run_id="R"
+            )
+    out = _get_metrics(exp)
+    assert [run["mushin_metrics"] for run in out["per_run"]] == [m for m, _ in runs]
+    keys = {f"mushin_metrics.{k}" for m, _ in runs for k in _leaves(m)}
+    assert set(_describe_experiment(exp)["metric_keys"]) == keys
+    for row in mushin.show(exp).rows:
+        # A metric named like a column `show` has (`x`, `status`) is renamed
+        # there (the column tests pin that); the others keep their names.
+        metrics = {
+            k: v for k, v in runs[row["x"]][0].items() if k not in ("x", "status")
+        }
+        assert {k: row[k] for k in metrics} == metrics
+
+
+# Bytes no YAML reader parses: not UTF-8, or an unclosed flow collection, as a
+# job killed mid-write leaves its config.
+_BROKEN = st.one_of(
+    st.binary(max_size=6).map(lambda b: b"\x80" + b),
+    st.text(max_size=6).map(lambda t: (":\n- [" + t).encode()),
+    st.text(max_size=6).map(lambda t: ("lr: 0.1\nseed: {" + t).encode()),
+)
+
+
+def _unreadable(path: Path) -> bool:
+    try:
+        load_yaml(path)
+    except Exception:  # noqa: BLE001 - whatever the reader raises, it is broken
+        return True
+    return False
+
+
+@_SETTINGS
+@given(
+    n=st.integers(2, 4),
+    broken=st.lists(st.tuples(st.integers(0, 3), _BROKEN), min_size=1, max_size=3),
+)
+# The reported input: one half-written config (78e8386, #109).
+@example(n=2, broken=[(1, b":\n- [broken")])
+def test_a_corrupt_config_leaves_every_other_run_queryable(tmp_path, n, broken):
+    """Whichever runs' configs cannot be parsed, every MCP tool still answers
+    for the whole experiment: those runs report no config, and every run
+    keeps its metrics, the others their configs.
+
+    Regression: 0.9.0 (78e8386, #109): one unparsable config made every
+    tool raise for the whole experiment."""
+    exp = _fresh(tmp_path) / "exp"
+    for i in range(n):
+        d = _job(exp, str(i), {"x": i})
+        write_metrics_sidecar(d, {"acc": float(i)})
+    corrupt = set()
+    for i, data in broken:
+        if i < n:
+            path = exp / str(i) / ".hydra" / "config.yaml"
+            path.write_bytes(data)
+            assume(_unreadable(path))
+            corrupt.add(i)
+    assume(corrupt)
+    configs = [None if i in corrupt else {"x": i} for i in range(n)]
+    assert _get_config(exp)["configs"] == configs
+    for i in range(n):
+        assert _get_config(exp, job=i)["config"] == configs[i]
+    described = _describe_experiment(exp)
+    assert described["num_runs"] == n
+    out = _get_metrics(exp, reduce="mean")
+    assert [run["mushin_metrics"] for run in out["per_run"]] == [
+        {"acc": float(i)} for i in range(n)
+    ]
+
+
+# --- Any JSON in a manifest or a provenance record -----------------------------
+
+_FAILED_ENTRY = st.fixed_dictionaries(
+    {"status": st.sampled_from(["failed", "completed", "running"])},
+    optional={"dir": st.sampled_from(["0", "1", "nope"]), "error": st.text(max_size=5)},
+)
+_MANIFESTS = st.one_of(
+    _JSON,
+    st.builds(lambda cells: {"cells": cells}, _JSON),
+    st.builds(
+        lambda cells: {"schema": 1, "cells": cells},
+        st.dictionaries(st.text(max_size=6), _FAILED_ENTRY | _JSON, max_size=4),
+    ),
+)
+
+
+@_SETTINGS
+@given(payload=_MANIFESTS)
+# The reported inputs (313bed0, #118): a manifest that is a list, and one
+# whose cells hold a value that is not an object.
+@example(payload=[1, 2])
+@example(payload={"cells": {"a=1": 5, "a=2": {"dir": "0", "status": "failed"}}})
+def test_mcp_lists_a_manifests_failed_cells_whatever_else_it_holds(tmp_path, payload):
+    """`get_failures` lists exactly the manifest's cell entries that are
+    objects recorded failed, in order, each with its cell's traceback when
+    its dir holds one, and lists none for a manifest that is not an object of
+    cells, rather than raising.
+
+    Regression: 0.10.0 (313bed0, #118): valid JSON of the wrong shape (a
+    list, cells that are not objects) raised out of the tool."""
+    exp = _fresh(tmp_path) / "exp"
+    _job(exp, "0", {"x": 0})
+    (exp / "0" / "mushin_error.txt").write_text("boom", encoding="utf-8")
+    (exp / MANIFEST_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    cells = payload.get("cells") if isinstance(payload, dict) else None
+    failed = [
+        (key, entry)
+        for key, entry in (cells.items() if isinstance(cells, dict) else ())
+        if isinstance(entry, dict) and entry.get("status") == "failed"
+    ]
+    out = _get_failures(exp)
+    assert out["count"] == len(failed)
+    assert [f["combo"] for f in out["failures"]] == [key for key, _ in failed]
+    for f, (_, entry) in zip(out["failures"], failed, strict=True):
+        assert f.get("traceback") == ("boom" if entry.get("dir") == "0" else None)
+
+
+@_SETTINGS
+@given(
+    records=st.lists(st.one_of(_JSON, st.just("{not json")), min_size=1, max_size=3),
+    include_config=st.booleans(),
+)
+# The reported input (313bed0, #118): a record that is a list.
+@example(
+    records=[[1, 2], {"git": {"sha": "a"}, "config": {"lr": 1}}], include_config=False
+)
+def test_mcp_lists_every_provenance_record_that_is_an_object(
+    tmp_path, records, include_config
+):
+    """`get_provenance` lists every run's provenance record that is a JSON
+    object (its config left out unless asked for), and skips the others,
+    whatever they hold, rather than raising.
+
+    Regression: 0.10.0 (313bed0, #118): a record of the wrong shape raised
+    out of the tool."""
+    exp = _fresh(tmp_path) / "exp"
+    expected = {}
+    for i, rec in enumerate(records):
+        d = _job(exp, str(i), {"x": i})
+        text = rec if rec == "{not json" else json.dumps(rec)
+        (d / "mushin_provenance.json").write_text(text, encoding="utf-8")
+        if isinstance(rec, dict):
+            expected[str(i)] = {
+                k: v for k, v in rec.items() if include_config or k != "config"
+            }
+    out = _get_provenance(exp, include_config=include_config)
+    assert out["runs"] == expected and out["num_runs"] == len(expected)
+
+
+# --- load_experiment ------------------------------------------------------------
+
+_SEGMENTS = st.sampled_from(["0", "1", "2", "10", "run", "a b", "ü"])
+_EXTRAS = st.sampled_from([".pl_hydra_rank_1", ".pl_hydra_rank_2", "sub", "x/deeper"])
+
+
+@_SETTINGS
+@given(
+    jobs=st.lists(
+        st.lists(_SEGMENTS, min_size=1, max_size=3).map(tuple),
+        min_size=1,
+        max_size=4,
+        unique=True,
+    ),
+    extras=st.lists(st.tuples(st.integers(0, 3), _EXTRAS), max_size=4),
+)
+# The reported inputs (#49): a DDP job, whose rank config sits beside its
+# `.hydra`, and a multirun of two jobs.
+@example(jobs=[("0",)], extras=[(0, ".pl_hydra_rank_1")])
+@example(jobs=[("0",), ("1",)], extras=[])
+def test_load_experiment_loads_each_jobs_own_config_and_dir(tmp_path, jobs, extras):
+    """Whatever the layout of job dirs (nested in each other or not) and
+    whatever other `config.yaml` files sit below them (a DDP rank's, say),
+    `load_experiment` returns one experiment per job, labelled with that
+    job's own dir and holding the config of its own `.hydra/`.
+
+    Regression: 0.4.0 (cf10162, #49): a job with another config.yaml below
+    it (a DDP rank config, or a nested job's) loaded no config, and every job
+    was labelled with its parent dir, which in a multirun is the shared
+    root."""
+    exp = _fresh(tmp_path) / "exp"
+    expected = {}
+    for i, parts in enumerate(jobs):
+        d = _job(exp, os.path.join(*parts), {"job": i})
+        expected[str(d.absolute())] = {"job": i}
+    for i, sub in extras:
+        if i < len(jobs):
+            d = exp.joinpath(*jobs[i], sub)
+            d.mkdir(parents=True, exist_ok=True)
+            OmegaConf.save(OmegaConf.create({"rank": sub}), d / "config.yaml")
+    loaded = load_experiment(exp)
+    loaded = loaded if isinstance(loaded, list) else [loaded]
+    got = {
+        e.working_dir: (None if e.cfg is None else OmegaConf.to_container(e.cfg))
+        for e in loaded
+    }
+    assert len(loaded) == len(jobs)
+    assert got == expected
+
+
+# --- load_from_checkpoint -------------------------------------------------------
+
+
+@_SETTINGS
+@given(
+    keys=st.lists(st.text(min_size=1, max_size=6), max_size=3, unique=True),
+    wanted=st.text(min_size=1, max_size=6),
+    attr=st.from_regex(r"[a-z_][a-z0-9_]{0,8}", fullmatch=True),
+)
+# The reported inputs (78e8386, #109).
+@example(keys=["state_dict"], wanted="model", attr="backbone")
+def test_load_from_checkpoint_names_what_it_cannot_find(tmp_path, keys, wanted, attr):
+    """A `weights_key` the checkpoint does not hold raises `KeyError`, and a
+    `model_attr` the model does not have raises `AttributeError`, each
+    naming it, whatever they are: not an `AssertionError` that `python -O`
+    strips (the load then fails somewhere else, or not at all).
+
+    Regression: 0.9.0 (78e8386, #109): both were bare asserts."""
+    assume(wanted not in keys)
+    model = torch.nn.Linear(2, 1)
+    assume(not hasattr(model, attr))
+    ckpt = _fresh(tmp_path) / "model.ckpt"
+    torch.save({k: model.state_dict() for k in keys}, ckpt)
+    with pytest.raises(KeyError) as raised:
+        load_from_checkpoint(model, ckpt=ckpt, weights_key=wanted)
+    assert repr(wanted) in raised.value.args[0]  # str() would repr it again
+    torch.save(model.state_dict(), ckpt)
+    with pytest.raises(AttributeError) as raised:
+        load_from_checkpoint(model, ckpt=ckpt, model_attr=attr)
+    assert repr(attr) in raised.value.args[0]
