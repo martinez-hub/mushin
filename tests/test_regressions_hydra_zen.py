@@ -1,0 +1,451 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for fixed bugs in mushin's own `zen` (`mushin._zen`), the
+wrapper every task and pre_task runs through by default.
+
+mushin's `zen` stands in for hydra-zen's, so its contract is hydra-zen's:
+on any signature and any config, the two call the task with the same values
+or fail with the same error, `validate()` says the same, and a pre_call is
+refused at construction exactly when hydra-zen refuses it. These are
+differential properties, run while hydra-zen is installed; tests/test_zen.py
+compares the two on hand-picked cases.
+
+Last, run() takes hydra-zen's markers as mushin's own, the advice it gives
+when it refuses ``wait=`` included.
+"""
+
+from __future__ import annotations
+
+import inspect
+import json
+import re
+import string
+import tempfile
+import warnings
+from pathlib import Path
+from typing import Any
+
+import hypothesis.strategies as st
+import pytest
+from hypothesis import HealthCheck, example, given, settings
+from omegaconf import OmegaConf
+
+from mushin import MultiRunMetricsWorkflow, multirun
+from mushin._zen import zen
+
+hydra_zen = pytest.importorskip("hydra_zen")
+
+P = inspect.Parameter
+
+# --- signatures -----------------------------------------------------------------
+
+
+class _Task:
+    """A callable with any signature: it binds its arguments as a function
+    with that signature would (so a call the signature refuses raises the
+    same TypeError for both wrappers), and returns what it was given."""
+
+    def __init__(self, signature: inspect.Signature) -> None:
+        self.__signature__ = signature
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        bound = self.__signature__.bind(*args, **kwargs)
+        return {
+            name: (
+                OmegaConf.to_container(value) if OmegaConf.is_config(value) else value
+            )
+            for name, value in bound.arguments.items()
+        }
+
+    def __repr__(self) -> str:
+        # Both wrappers put the task in some messages: one repr for both.
+        return f"task{self.__signature__}"
+
+
+_NAMES = ("a", "b", "c", "d")
+
+
+@st.composite
+def _signatures(draw) -> inspect.Signature:
+    """Any signature over a few names: positional-only, positional or
+    keyword, ``*args``, keyword-only and ``**kwargs`` parameters, each with
+    or without a default, and ``zen_cfg``, which receives the whole config."""
+    names = draw(st.permutations(_NAMES))
+    kinds = draw(
+        st.lists(
+            st.sampled_from(
+                [P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY]
+            ),
+            min_size=len(names),
+            max_size=len(names),
+        )
+    )
+    taken = draw(st.integers(0, len(names)))
+    # In the order Python requires: by kind (an IntEnum), stable within one.
+    params = sorted(zip(kinds[:taken], names[:taken]), key=lambda kn: kn[0])
+    out: list[P] = []
+    seen_default = False
+    for kind, name in params:
+        positional = kind in (P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD)
+        # A positional parameter with no default cannot follow one with a
+        # default; keyword-only ones can.
+        defaulted = draw(st.booleans()) or (positional and seen_default)
+        seen_default |= positional and defaulted
+        default = 10 + _NAMES.index(name) if defaulted else P.empty
+        out.append(P(name, kind, default=default))
+    if draw(st.booleans()):
+        at = sum(p.kind is not P.KEYWORD_ONLY for p in out)
+        out.insert(at, P("args", P.VAR_POSITIONAL))
+    if draw(st.booleans()):
+        # zen_cfg, which receives the whole config, as a keyword-only
+        # parameter, which may stand anywhere among those.
+        out.append(P("zen_cfg", P.KEYWORD_ONLY))
+    if draw(st.booleans()):
+        out.append(P("kwargs", P.VAR_KEYWORD))
+    return inspect.Signature(out)
+
+
+# --- configs --------------------------------------------------------------------
+
+# Values a field can hold, including each kind both wrappers treat specially:
+# a missing value, an interpolation that resolves and one that cannot, a
+# node with a target (instantiated), one without (converted), and a list.
+# Sampled with equal weight, so each special kind turns up in a fast run.
+_values = st.sampled_from(
+    [
+        1,
+        "s",
+        "???",
+        "${a}",
+        "${b}",
+        "${nope}",
+        "x${c}y",
+        {"_target_": "builtins.dict", "k": 1},
+        {"k": "${a}"},
+        [1, {"k": 2}],
+        {"_target_": "builtins.list"},
+    ]
+)
+
+
+@st.composite
+def _configs(draw) -> dict:
+    """A dict config holding a field for some of the names, other fields,
+    and sometimes ``_args_`` (a list, or a value that is not a sequence)."""
+    cfg = draw(
+        st.dictionaries(
+            st.sampled_from([*_NAMES, "args", "kwargs", "e"]), _values, max_size=5
+        )
+    )
+    args = draw(
+        st.one_of(
+            st.none(),
+            st.lists(st.integers(0, 3), max_size=3),
+            st.just(7),
+            st.just([{"_target_": "builtins.dict", "k": 3}]),
+        )
+    )
+    if args is not None:
+        cfg["_args_"] = args
+    return cfg
+
+
+def _outcome(call) -> tuple:
+    """What a call did: its return, or its error's kind and message. The two
+    libraries' validation errors are each their own class (mushin's is also
+    hydra-zen's once hydra-zen's errors are imported), so they count as one."""
+    try:
+        return ("returns", call())
+    except Exception as error:  # noqa: BLE001 - the error is the outcome
+        kind = type(error).__name__
+        if kind in ("ConfigValidationError", "HydraZenValidationError"):
+            kind = "validation"
+        return ("raises", kind, str(error))
+
+
+# --- the call and validate() ---------------------------------------------------
+
+
+@settings(deadline=None)
+@given(
+    signature=_signatures(),
+    cfg=_configs(),
+    resolve=st.booleans(),
+)
+@example(
+    signature=inspect.Signature(
+        [P("a", P.POSITIONAL_OR_KEYWORD), P("b", P.POSITIONAL_OR_KEYWORD, default=2)]
+    ),
+    cfg={"a": 1, "b": "???"},
+    resolve=True,
+).via("#445 review: validate() passed a defaulted parameter's `???` field")
+@example(
+    signature=inspect.Signature(
+        [P("a", P.POSITIONAL_OR_KEYWORD), P("b", P.POSITIONAL_OR_KEYWORD, default=2)]
+    ),
+    cfg={"a": 1, "b": "${nope}"},
+    resolve=False,
+).via("#445 review: and one whose interpolation cannot resolve")
+def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
+    """For any signature and any config, mushin's `zen` returns what
+    hydra-zen's returns, or raises the same error with the same message,
+    both when called and from `validate()`.
+
+    Regression: unreleased (856d5c9, #445): `validate()` checked a
+    parameter's default before reading its field, so a `???` or an
+    interpolation that cannot resolve, in a field a defaulted parameter
+    reads, passed validation and failed in every job.
+    """
+    task = _Task(signature)
+
+    def call(wrapper):
+        # A fresh config per call: a call resolves it in place.
+        return _outcome(
+            lambda: wrapper(task, resolve_pre_call=resolve)(OmegaConf.create(cfg))
+        )
+
+    def validate(wrapper):
+        return _outcome(
+            lambda: wrapper(task, resolve_pre_call=resolve).validate(
+                OmegaConf.create(cfg)
+            )
+        )
+
+    assert call(zen) == call(hydra_zen.zen)
+    assert validate(zen) == validate(hydra_zen.zen)
+
+
+# --- pre_call ---------------------------------------------------------------------
+
+
+@st.composite
+def _pre_call_signatures(draw) -> inspect.Signature:
+    """Any signature a pre_call might have: none to three parameters of any
+    kind, each with or without a default."""
+    count = draw(st.integers(0, 3))
+    kinds = sorted(
+        draw(
+            st.lists(
+                st.sampled_from(
+                    [P.POSITIONAL_ONLY, P.POSITIONAL_OR_KEYWORD, P.KEYWORD_ONLY]
+                ),
+                min_size=count,
+                max_size=count,
+            )
+        )
+    )
+    out, seen_default = [], False
+    for i, kind in enumerate(kinds):
+        positional = kind is not P.KEYWORD_ONLY
+        defaulted = draw(st.booleans()) or (positional and seen_default)
+        seen_default |= positional and defaulted
+        out.append(P(f"p{i}", kind, default=0 if defaulted else P.empty))
+    if draw(st.booleans()):
+        at = sum(p.kind is not P.KEYWORD_ONLY for p in out)
+        out.insert(at, P("rest", P.VAR_POSITIONAL))
+    return inspect.Signature(out)
+
+
+class _PreCall:
+    def __init__(self, signature: inspect.Signature) -> None:
+        self.__signature__ = signature
+
+    def __call__(self, *args: Any, **kwargs: Any) -> None:
+        self.__signature__.bind(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"pre_call{self.__signature__}"
+
+
+@settings(deadline=None)
+@given(
+    signatures=st.lists(_pre_call_signatures(), min_size=1, max_size=3),
+    with_none=st.booleans(),
+)
+@example(signatures=[inspect.Signature([])], with_none=False).via(
+    "#445 review: a pre_call taking no argument was accepted at construction"
+)
+@example(
+    signatures=[
+        inspect.Signature(
+            [P("a", P.POSITIONAL_OR_KEYWORD), P("b", P.POSITIONAL_OR_KEYWORD)]
+        )
+    ],
+    with_none=False,
+).via("#445 review: and one needing two")
+def test_a_pre_call_is_refused_at_construction_as_hydra_zen_refuses_it(
+    signatures, with_none
+):
+    """For any pre_calls (one, or several with a None among them), wrapping a
+    task with them succeeds or fails exactly as hydra-zen's `zen` does, with
+    the same message, before any config is seen: a pre_call that cannot take
+    the config alone fails in the driver, not in each job.
+
+    Regression: unreleased (856d5c9, #445): mushin's `zen` checked no
+    pre_call when built, so one that could not take the config was refused
+    only when each job called it.
+    """
+    pre_calls: list[Any] = [_PreCall(s) for s in signatures]
+    if with_none:
+        pre_calls.insert(1, None)
+    given_pre_call = pre_calls[0] if len(pre_calls) == 1 else pre_calls
+
+    def build(wrapper):
+        return _outcome(
+            lambda: (
+                wrapper(_Task(inspect.Signature([])), pre_call=given_pre_call) and None
+            )
+        )
+
+    assert build(zen) == build(hydra_zen.zen)
+
+
+@settings(deadline=None)
+@given(
+    task_signature=_signatures(),
+    pre_signature=_signatures(),
+    cfg=_configs(),
+)
+@example(
+    task_signature=inspect.Signature([P("x", P.POSITIONAL_OR_KEYWORD)]),
+    pre_signature=inspect.Signature([P("s", P.POSITIONAL_OR_KEYWORD)]),
+    cfg={"x": 1},
+).via("#445 review: hydra-zen's zen as a pre_call went unvalidated")
+def test_validate_recurses_into_a_zen_pre_call_of_either_library(
+    task_signature, pre_signature, cfg
+):
+    """For any task, any pre_call that is itself a `zen` wrapper (mushin's
+    or hydra-zen's), and any config, mushin's `validate()` says what
+    hydra-zen's says with hydra-zen's wrapper as the pre_call: the pre_call's
+    fields are validated too.
+
+    Regression: unreleased (856d5c9, #445): `validate()` recursed only into
+    mushin's own `Zen`, so a pre_call made with hydra-zen's `zen`, which
+    run() still takes, was not validated.
+    """
+    task, pre = _Task(task_signature), _Task(pre_signature)
+    theirs = _outcome(
+        lambda: hydra_zen.zen(task, pre_call=hydra_zen.zen(pre)).validate(
+            OmegaConf.create(cfg)
+        )
+    )
+    for pre_wrapper in (zen, hydra_zen.zen):
+        ours = _outcome(
+            lambda: zen(task, pre_call=pre_wrapper(pre)).validate(OmegaConf.create(cfg))
+        )
+        assert ours == theirs, pre_wrapper
+
+
+# --- hydra-zen's markers in run(): the wait= refusal ----------------------------------
+
+#: The `wait` values `_Waits` saw.
+_WAITS: list = []
+
+
+class _Waits(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, wait):
+        _WAITS.append(wait)
+        return dict(v=float(x))
+
+
+def _advised_wait_override(values, marker: str, tmp_path: Path) -> tuple[str, list]:
+    """The override run() advises when ``wait=`` sweeps ``values`` (in
+    mushin's or hydra-zen's marker) for a task that takes its own ``wait``,
+    and the warnings the refusal gave."""
+    given_values = (
+        hydra_zen.multirun(values) if marker == "hydra_zen" else multirun(values)
+    )
+    with (
+        warnings.catch_warnings(record=True) as seen,
+        pytest.raises(ValueError, match="run\\(\\)'s own parameter") as e,
+    ):
+        warnings.simplefilter("always")
+        _Waits().run(x=multirun([0]), wait=given_values, working_dir=str(tmp_path))
+    advised = re.search(r"`overrides=\[(.*)\]`", str(e.value)).group(1)
+    return json.loads(advised), seen
+
+
+def _waits_given(override: str, tmp_path: Path) -> list:
+    _WAITS.clear()
+    _Waits().run(
+        x=multirun([0]),
+        overrides=[override],
+        working_dir=str(Path(tempfile.mkdtemp(dir=tmp_path))),
+    )
+    return list(_WAITS)
+
+
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    values=st.lists(
+        # Text that a sweep hands its task as written: Hydra's sweeper
+        # re-types some strings ("INF", "true"), which run() refuses for
+        # its own keywords; see the test below.
+        st.integers(-5, 5)
+        | st.text(string.ascii_letters, max_size=4).map(lambda t: f"w{t}"),
+        min_size=1,
+        max_size=3,
+        unique_by=repr,
+    ),
+    marker=st.sampled_from(["mushin", "hydra_zen"]),
+)
+@example(values=[1, 2], marker="hydra_zen").via(
+    "#445 review: the advice for hydra-zen's multirun was a list, not a sweep"
+)
+def test_the_wait_refusal_advises_an_override_that_sweeps_the_task_as_asked(
+    tmp_path, values, marker
+):
+    """For any sweep given as ``wait=`` to a task that takes its own
+    ``wait``, in mushin's marker or hydra-zen's, run() refuses it and
+    advises an override which, passed back, sweeps the task's ``wait`` over
+    exactly those values; hydra-zen's marker also gives the deprecation
+    every other keyword gives.
+
+    Regression: unreleased (856d5c9, #445): the advice wrote hydra-zen's
+    `multirun` as a list, so the task would get one list in place of a
+    sweep.
+    """
+    base = Path(tempfile.mkdtemp(dir=tmp_path))
+    override, seen = _advised_wait_override(values, marker, base)
+    assert sorted(map(repr, _waits_given(override, base))) == sorted(map(repr, values))
+    deprecations = [
+        w
+        for w in seen
+        if issubclass(w.category, DeprecationWarning)
+        and "hydra-zen's `multirun`" in str(w.message)
+    ]
+    assert len(deprecations) == (marker == "hydra_zen")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="new finding: the wait= advice writes a swept string as run() "
+    "would, but run() refuses such a sweep for any other keyword because "
+    "Hydra's sweeper re-types it ('INF' reaches the task as inf); the "
+    "advised override does not, so pasting it sweeps the wrong values",
+)
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(value=st.sampled_from(["INF", "inf", "nan", "1e3", "true", "null"]))
+def test_the_wait_advice_keeps_a_string_a_sweep_would_retype(tmp_path, value):
+    """For any string Hydra's sweeper would hand the task re-typed, the
+    advised override still delivers the string as passed to ``wait=`` (or
+    run() refuses it, as it refuses such a sweep for its own keywords).
+
+    Not a regression: found while writing the property above (unreleased,
+    856d5c9, #445). Reproducer: a task taking ``wait``;
+    ``run(x=multirun([0]), wait=multirun(["INF"]))`` advises
+    ``overrides=["++wait=choice('INF')"]``, and that override gives the
+    task the float ``inf``.
+    """
+    base = Path(tempfile.mkdtemp(dir=tmp_path))
+    override, _ = _advised_wait_override([value], "mushin", base)
+    assert _waits_given(override, base) == [value]

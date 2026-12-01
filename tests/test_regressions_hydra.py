@@ -1,0 +1,787 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for fixed bugs at mushin's boundary with Hydra: the
+``version_base`` it passes, the configs it stores, the launch, the sweep dir
+``run()`` reads before it, the checks made before anything is written, and
+the files a run reads back with ``torch.load``.
+
+The suite runs on hydra-core 1.3. Where a bug showed only on Hydra 1.4, a
+test either switches on the 1.4 rule mushin applies (as
+``tests/test_upstream_internals.py`` does), or models what 1.4 does at the
+seam (a ConfigStore that warns on a name stored twice), or skips on 1.3.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import itertools
+import pickle
+import string
+import tempfile
+import warnings
+from pathlib import Path
+
+import hypothesis.strategies as st
+import numpy as np
+import pytest
+from hydra.experimental.callback import Callback
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis.extra import numpy as hnp
+
+from mushin import MultiRunMetricsWorkflow, _hydra, multirun
+from mushin._hydra import (
+    VERSION_BASE_DEFAULT,
+    NotSet,
+    forget_config,
+    hydra_at_least_14,
+    resolve_version_base,
+    version_base_kwargs,
+)
+
+# Sweeps write into a fresh dir per example, under the test's tmp_path.
+_SWEEP = settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+
+
+def _fresh(tmp_path: Path) -> Path:
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+def _shown(seen) -> list[str]:
+    """The warnings a user sees by default: all but the deprecations, which
+    Python hides outside ``__main__``."""
+    return [
+        f"{w.category.__name__}: {w.message}"
+        for w in seen
+        if not issubclass(w.category, (DeprecationWarning, PendingDeprecationWarning))
+    ]
+
+
+# --- version_base ---------------------------------------------------------------
+
+
+def _copied(value, steps):
+    for step in steps:
+        if step == "copy":
+            value = copy.copy(value)
+        elif step == "deepcopy":
+            value = copy.deepcopy(value)
+        else:
+            value = pickle.loads(pickle.dumps(value))
+    return value
+
+
+@settings(deadline=None)
+@given(
+    given_=st.one_of(
+        st.tuples(
+            st.just("default"),
+            st.lists(st.sampled_from(["copy", "deepcopy", "pickle"]), max_size=3),
+        ),
+        st.tuples(st.just("none"), st.just(None)),
+        st.tuples(st.just("marker"), st.sampled_from(["mushin", "hydra_zen"])),
+        st.tuples(
+            st.just("explicit"),
+            st.sampled_from(["1.1", "1.2", "1.3", "1.4"])
+            | st.from_regex(r"\A[0-9]\.[0-9]{1,2}\Z"),
+        ),
+    ),
+    hydra14=st.booleans(),
+)
+@example(given_=("default", []), hydra14=True).via(
+    "#437: Hydra 1.4 warned at every run() over the default version_base"
+)
+@example(given_=("default", ["pickle"]), hydra14=True).via(
+    "#437 review: an unpickled default was passed to Hydra 1.4 as an explicit 1.3"
+)
+def test_version_base_reaches_hydra_only_where_it_means_something(given_, hydra14):
+    """For anything a caller passes as ``version_base`` (the default, however
+    copied or unpickled; None; mushin's or hydra-zen's "leave it out"
+    marker; an explicit version), on Hydra 1.3's rules or 1.4's: the default
+    and None are left out on 1.4, which deprecates the parameter and warns
+    whenever it is given; the default is a plain "1.3" on 1.3; a marker is
+    always left out; an explicit version is always passed as given.
+
+    Regression: unreleased (77312ef, #437): run() passed its default to
+    Hydra 1.4, which warned at every call; and the default was recognised by
+    identity, so a copied or unpickled one was passed as an explicit "1.3".
+    """
+    kind, detail = given_
+    if kind == "default":
+        value = _copied(VERSION_BASE_DEFAULT, detail)
+    elif kind == "marker":
+        if detail == "hydra_zen":
+            from hydra_zen._launch import _NotSet as value
+        else:
+            value = NotSet
+    else:
+        value = detail
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_hydra, "hydra_at_least_14", lambda: hydra14)
+        resolved = resolve_version_base(value)
+        kwargs = version_base_kwargs(value)
+    if kind == "marker" or (hydra14 and kind in ("default", "none")):
+        assert resolved is NotSet
+        assert kwargs == {}
+        return
+    expected = {"default": "1.3", "none": None}.get(kind, value)
+    assert resolved == expected
+    # What Hydra's own initialize and main receive: a plain str or None.
+    assert type(resolved) is type(expected)
+    assert kwargs == {"version_base": expected}
+
+
+# --- the ConfigStore --------------------------------------------------------------
+
+
+def _hydra_14_store(mp: pytest.MonkeyPatch, takes_replace: bool) -> None:
+    """Hydra 1.4's ConfigStore policy on the installed Hydra: a top-level
+    name stored again without ``replace=True`` warns (Hydra 1.5 raises).
+    ``takes_replace`` says whether this store takes ``replace=`` (1.4) or
+    not (1.3); mushin's check of that is answered for it, so its cached
+    answer about the real store is not changed. A real store that takes
+    ``replace=`` (Hydra 1.4) applies its own policy."""
+    import inspect
+
+    from hydra.core.config_store import ConfigStore
+
+    real = ConfigStore.store
+    real_takes_replace = "replace" in inspect.signature(real).parameters
+
+    def store(self, name, node, group=None, package=None, provider=None, **kw):
+        replace = kw.pop("replace", None)
+        assert not kw
+        if replace is not None and not takes_replace:
+            raise TypeError("store() got an unexpected keyword argument 'replace'")
+        stored = dict(name=name, node=node, group=group, package=package)
+        if real_takes_replace:
+            return real(self, **stored, provider=provider, replace=replace)
+        key = name if name.endswith(".yaml") else f"{name}.yaml"
+        if group is None and key in self.repo and replace is not True:
+            warnings.warn(
+                f"ConfigStore config '{key}' is already registered. Use "
+                "replace=True to replace it.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return real(self, **stored, provider=provider)
+
+    mp.setattr(ConfigStore, "store", store)
+    mp.setattr(_hydra, "_store_takes_replace", lambda: takes_replace)
+
+
+class _Seed(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed):
+        return dict(val=float(seed))
+
+
+@_SWEEP
+@given(
+    names=st.lists(
+        st.sampled_from(["mushin_workflow", "mushin_regress_a", "mushin_regress_b"]),
+        min_size=1,
+        max_size=3,
+    ),
+    takes_replace=st.booleans(),
+)
+@example(names=["mushin_workflow", "mushin_workflow"], takes_replace=False).via(
+    "#437: a second run() in one process re-stored its config"
+)
+def test_any_number_of_runs_in_one_process_store_their_configs_without_a_warning(
+    tmp_path, names, takes_replace
+):
+    """For any sequence of run() calls in one process, under any config
+    names, on a store that takes ``replace=`` or not, with Hydra 1.4's
+    warning for a name stored twice in place: no run shows a warning, and
+    the store ends holding each name.
+
+    Regression: unreleased (77312ef, #437): each run() stored its config
+    under its name again, which Hydra 1.4 warns of (and 1.5 will refuse);
+    and Hydra 1.4 warned over the default version_base at every call.
+    """
+    from hydra.core.config_store import ConfigStore
+
+    base = _fresh(tmp_path)
+    try:
+        with (
+            pytest.MonkeyPatch.context() as mp,
+            warnings.catch_warnings(record=True) as seen,
+        ):
+            _hydra_14_store(mp, takes_replace)
+            warnings.simplefilter("always")
+            for i, name in enumerate(names):
+                _Seed().run(
+                    seed=multirun([0, 1]),
+                    working_dir=str(base / str(i)),
+                    config_name=name,
+                )
+        assert _shown(seen) == []
+        for name in names:
+            assert f"{name}.yaml" in ConfigStore.instance().repo
+    finally:
+        for name in set(names) - {"mushin_workflow"}:
+            forget_config(name)
+
+
+# --- the launch -----------------------------------------------------------------
+
+#: The cells `_Grid` ran, as (a, b).
+_GRID_CALLS: list[tuple] = []
+
+
+class _Grid(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a, b=None):
+        _GRID_CALLS.append((a, b))
+        return dict(v=float(a))
+
+
+@_SWEEP
+@given(
+    a=st.lists(st.integers(0, 9), min_size=1, max_size=3, unique=True),
+    b=st.one_of(
+        st.none(), st.lists(st.sampled_from("xyz"), min_size=1, max_size=2, unique=True)
+    ),
+)
+@example(a=[1, 2], b=None).via("#211: every multirun raised on hydra-core 1.3.7")
+def test_any_grid_launches_on_the_installed_hydra_and_runs_each_cell_once(
+    tmp_path, a, b
+):
+    """For any grid, run() launches it through Hydra's own multirun on the
+    installed hydra-core, which builds the sweeper through its plugin
+    registry, and every cell runs exactly once.
+
+    Regression: 0.14.2 (c107e37, #211): hydra-core 1.3.7 refuses to
+    instantiate the `hydra._internal` sweeper target that hydra-zen's
+    `launch` named directly, so every sweep raised InstantiationException on
+    a fresh install. (Since #441 mushin launches through `Hydra.multirun`,
+    which takes the plugin route.)
+    """
+    from hydra._internal.hydra import Hydra
+
+    routes = []
+    real = Hydra.multirun
+
+    def spy(self, *args, **kwargs):
+        routes.append(kwargs.get("config_name"))
+        return real(self, *args, **kwargs)
+
+    _GRID_CALLS.clear()
+    sweep = {"a": multirun(a), **({"b": multirun(b)} if b else {})}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Hydra, "multirun", spy)
+        wf = _Grid()
+        wf.run(**sweep, working_dir=str(_fresh(tmp_path)))
+    assert routes == ["mushin_workflow"]
+    expected = sorted(itertools.product(a, b or [None]))
+    assert sorted(_GRID_CALLS) == expected
+    assert dict(wf.to_xarray().sizes) == {
+        "a": len(a),
+        **({"b": len(b)} if b else {}),
+    }
+
+
+# --- the sweep dir run() reads before the launch ----------------------------------
+
+
+@contextlib.contextmanager
+def _stale_hydra_config():
+    """A HydraConfig left in the process, as a Hydra app holds its own, or
+    as an earlier launch could leave one: ``${hydra:...}`` then resolves in
+    the driver, to a dir that is not the sweep's."""
+    from hydra import compose, initialize
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.hydra_config import HydraConfig
+
+    outer = HydraConfig.instance().cfg
+    ConfigStore.instance().store(name="mushin_regress_stale", node={"a": 1})
+    try:
+        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+            HydraConfig.instance().set_config(
+                compose("mushin_regress_stale", return_hydra_config=True)
+            )
+        yield
+    finally:
+        HydraConfig.instance().cfg = outer
+        forget_config("mushin_regress_stale")
+
+
+@_SWEEP
+@given(
+    prefix=st.sampled_from(["", "out/", "sweeps_"]),
+    key=st.sampled_from(
+        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
+    ),
+    suffix=st.sampled_from(["", "/s", "_x/y"]),
+    stale=st.booleans(),
+    resume=st.booleans(),
+    dry_run=st.booleans(),
+)
+@example(
+    prefix="", key="runtime.cwd", suffix="/s", stale=True, resume=False, dry_run=False
+).via("#441: refused by resolving it, a stale HydraConfig let it launch")
+def test_a_working_dir_only_the_launch_resolves_is_refused_before_anything_is_written(
+    tmp_path, prefix, key, suffix, stale, resume, dry_run
+):
+    """For any working_dir that reads ``${hydra:...}`` anywhere in it, with
+    or without a HydraConfig left in the process, resumed or not, a dry run
+    or not: run() refuses it with its advice before writing anything.
+
+    Regression: unreleased (29c13b7, #441): run() reads the sweep dir before
+    the launch (to resume, and to refuse a second driver), so such a dir was
+    read as its text and a resume re-ran every cell; and the first refusal
+    resolved it first, so a HydraConfig left in the process made it resolve
+    to a dir that is not the sweep's, and it launched there.
+    """
+    cwd = _fresh(tmp_path)
+    working_dir = f"{prefix}${{hydra:{key}}}{suffix}"
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        _stale_hydra_config() if stale else contextlib.nullcontext(),
+    ):
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="resolves only inside the launch") as e:
+            _Seed().run(
+                seed=multirun([0, 1]),
+                working_dir=working_dir,
+                resume=resume,
+                dry_run=dry_run,
+            )
+    assert "os.getcwd()" in str(e.value)
+    assert list(cwd.iterdir()) == []
+
+
+@_SWEEP
+@given(
+    name=st.text(string.ascii_uppercase, min_size=1, max_size=6),
+    suffix=st.sampled_from(["", "/d", "/a/b"]),
+    resume=st.booleans(),
+)
+def test_a_working_dir_that_cannot_resolve_is_refused_naming_why(
+    tmp_path, name, suffix, resume
+):
+    """For any working_dir reading an environment variable that is not set,
+    run() refuses it before writing anything, and names the variable.
+
+    Regression: unreleased (29c13b7, #441): such a dir was refused as one
+    that "resolves only inside the launch", which names `${hydra:...}` only.
+    """
+    variable = f"MUSHIN_REGRESS_UNSET_{name}"
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        mp.delenv(variable, raising=False)
+        with pytest.raises(ValueError, match=f"cannot be resolved .*{variable}"):
+            _Seed().run(
+                seed=multirun([0]),
+                working_dir=f"${{oc.env:{variable}}}{suffix}",
+                resume=resume,
+            )
+    assert list(cwd.iterdir()) == []
+
+
+#: The cells `_Counted` ran, by seed.
+_COUNTED: list[int] = []
+
+
+class _Counted(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed):
+        _COUNTED.append(seed)
+        return dict(val=float(seed) * 2)
+
+
+@_SWEEP
+@given(
+    seeds=st.lists(st.integers(0, 9), min_size=1, max_size=3, unique=True),
+    first=st.sampled_from(["literal", "interpolated"]),
+    second=st.sampled_from(["interpolated", "nested"]),
+)
+@example(seeds=[0, 1, 2], first="interpolated", second="interpolated").via(
+    "#441: a resume through ${oc.env:SWEEP_ROOT} re-ran every cell"
+)
+def test_a_resume_reuses_the_cells_of_the_dir_its_working_dir_names(
+    tmp_path, seeds, first, second
+):
+    """For any grid, a resume whose working_dir names the earlier sweep's dir
+    through an interpolation (one variable, or two) reuses every cell, as a
+    resume of the dir's literal path does, and gives the same dataset.
+
+    Regression: unreleased (29c13b7, #441): a resume read the earlier cells
+    from the working_dir's text, so one holding `${oc.env:...}` found none
+    and re-ran every cell.
+    """
+    root = _fresh(tmp_path)
+    spelled = {
+        "literal": str(root / "d"),
+        "interpolated": "${oc.env:MUSHIN_REGRESS_ROOT}/d",
+        "nested": "${oc.env:MUSHIN_REGRESS_PARENT}/${oc.env:MUSHIN_REGRESS_LEAF}/d",
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MUSHIN_REGRESS_ROOT", str(root))
+        mp.setenv("MUSHIN_REGRESS_PARENT", str(root.parent))
+        mp.setenv("MUSHIN_REGRESS_LEAF", root.name)
+        _COUNTED.clear()
+        fresh = _Counted()
+        fresh.run(seed=multirun(seeds), working_dir=spelled[first], resume=True)
+        assert sorted(_COUNTED) == sorted(seeds)
+        _COUNTED.clear()
+        resumed = _Counted()
+        resumed.run(seed=multirun(seeds), working_dir=spelled[second], resume=True)
+    assert _COUNTED == []
+    assert resumed.to_xarray().equals(fresh.to_xarray())
+
+
+#: The `on_multirun_end` calls `_EndOfSweep` saw.
+_ENDS: list[str] = []
+
+
+class _EndOfSweep(Callback):
+    """A Hydra callback that notes each sweep's end."""
+
+    def on_multirun_end(self, config, **kwargs):
+        _ENDS.append(config.hydra.job.name)
+
+
+class _Fails(MultiRunMetricsWorkflow):
+    FAILING: frozenset = frozenset()
+
+    @staticmethod
+    def task(seed):
+        if seed in _Fails.FAILING:
+            raise RuntimeError(f"cell {seed} fails")
+        return dict(val=float(seed))
+
+
+@pytest.mark.skipif(
+    not hydra_at_least_14(),
+    reason="Hydra 1.3's own multirun calls on_multirun_end only when the "
+    "sweep returns; mushin launches through it on every Hydra",
+)
+@_SWEEP
+@given(
+    seeds=st.lists(st.integers(0, 9), min_size=1, max_size=4, unique=True),
+    data=st.data(),
+)
+def test_on_multirun_end_runs_once_whichever_cells_raise(tmp_path, seeds, data):
+    """For any grid and any of its cells raising (none, some, all), a Hydra
+    callback's ``on_multirun_end`` runs exactly once per run(), as it does
+    under ``--multirun`` on the command line (Hydra 1.4).
+
+    Regression: unreleased (29c13b7, #441): run() launched through
+    hydra-zen's copy of Hydra's multirun, which skipped ``on_multirun_end``
+    when a cell raised, so a callback holding what ``on_multirun_start``
+    took never released it.
+    """
+    failing = data.draw(st.sets(st.sampled_from(seeds)), label="failing")
+    _Fails.FAILING = frozenset(failing)
+    _ENDS.clear()
+    target = f"{__name__}._EndOfSweep"
+    with (
+        _hydra.execution_whitelist(target),
+        pytest.raises(RuntimeError) if failing else contextlib.nullcontext(),
+    ):
+        _Fails().run(
+            seed=multirun(seeds),
+            working_dir=str(_fresh(tmp_path)),
+            overrides=[f"+hydra.callbacks.end._target_={target}"],
+        )
+    assert _ENDS == ["mushin_workflow"]
+
+
+# --- the config-group refusal ------------------------------------------------------
+
+_GROUP = "mushin_regress_db"
+
+
+class _Grouped(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed, mushin_regress_db=None):
+        return dict(w=float(mushin_regress_db["width"]))
+
+
+# Resolver interpolations a choice may hold, alone or inside other text.
+_RESOLVERS = st.builds(
+    lambda pre, body, post: f"{pre}${{{body}}}{post}",
+    st.sampled_from(["", "s", "x_"]),
+    st.sampled_from(
+        [
+            "oc.env:MUSHIN_REGRESS_DB",
+            "oc.env:MUSHIN_REGRESS_DB,small",
+            "oc.decode:small",
+            "oc.select:nowhere,small",
+        ]
+    ),
+    st.sampled_from(["", "mall"]),
+)
+
+
+@pytest.mark.config_group(_GROUP)
+@_SWEEP
+@given(
+    choice=_RESOLVERS,
+    others=st.lists(st.sampled_from(["small", "big"]), max_size=2, unique=True),
+    swept=st.booleans(),
+    dry_run=st.booleans(),
+)
+@example(
+    choice="${oc.env:MUSHIN_REGRESS_DB}", others=["big"], swept=True, dry_run=False
+).via("#437: swept, it failed the launch after multirun.yaml was written")
+def test_a_group_choice_through_a_resolver_is_refused_before_anything_is_written(
+    tmp_path, restore_config_group, choice, others, swept, dry_run
+):
+    """For any config-group choice that holds a resolver (``${name:...}``),
+    fixed or as any element of a sweep beside plain option names, a dry run
+    or not, run() refuses it under Hydra 1.4's rule, naming the group,
+    before it writes anything.
+
+    Regression: unreleased (77312ef, #437): Hydra 1.4 resolves no resolver
+    in a config-group choice; swept, the choice failed the launch after
+    multirun.yaml was written (and after earlier batches ran), even under
+    on_error="nan".
+    """
+    from hydra.core.config_store import ConfigStore
+    from hydra_zen import make_config
+
+    cs = ConfigStore.instance()
+    cs.store(group=_GROUP, name="small", node={"width": 4})
+    cs.store(group=_GROUP, name="big", node={"width": 8})
+    value = multirun([*others, choice]) if swept else choice
+    working_dir = _fresh(tmp_path) / "s"
+    with pytest.MonkeyPatch.context() as mp:
+        # The refusal is Hydra 1.4's rule; on 1.3 it is switched on.
+        mp.setattr("mushin.workflows.hydra_at_least_14", lambda: True)
+        mp.setenv("MUSHIN_REGRESS_DB", "small")
+        with pytest.raises(ValueError, match=f"`{_GROUP}` is a config group"):
+            _Grouped(make_config(**{_GROUP: None})).run(
+                **{_GROUP: value},
+                seed=multirun([0, 1]),
+                working_dir=str(working_dir),
+                dry_run=dry_run,
+            )
+    assert not working_dir.exists()
+
+
+# --- hydra.job.chdir ----------------------------------------------------------------
+
+
+#: Each cell's working directory, by seed.
+_CWDS: dict[int, str] = {}
+
+
+class _Where(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed):
+        import os
+
+        _CWDS[seed] = os.getcwd()
+        return dict(val=float(seed))
+
+
+@_SWEEP
+@given(
+    # Each version_base the installed Hydra takes: 1.4 refuses 1.1 and 1.2.
+    version_base=st.sampled_from(
+        ["1.3", None, VERSION_BASE_DEFAULT]
+        + ([] if hydra_at_least_14() else ["1.1", "1.2"])
+    ),
+    seeds=st.lists(st.integers(0, 9), min_size=1, max_size=3, unique=True),
+    callers=st.sampled_from([None, "hydra.job.chdir=True", "hydra.job.chdir=true"]),
+)
+@example(
+    version_base="1.3" if hydra_at_least_14() else "1.1", seeds=[0, 1], callers=None
+).via("#82: Hydra's job-chdir deprecation warning fired in every sweep")
+def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
+    tmp_path, version_base, seeds, callers
+):
+    """For any version_base Hydra 1.3 takes and any grid, each cell runs in
+    its own job dir and writes its metrics there, no warning about the job's
+    working directory is shown, and a caller's own ``hydra.job.chdir`` is
+    the one Hydra receives.
+
+    Regression: 0.4.0 (66fb7dd, #82): run() left ``hydra.job.chdir`` unset,
+    which under version_base "1.1" made Hydra warn in every sweep that it
+    would stop changing the job's directory (and, from 1.2, stopped it).
+    """
+    cwd = _fresh(tmp_path)
+    launched = []
+    real_launch = _hydra.launch
+
+    def spy(*args, **kwargs):
+        launched.append(list(kwargs["overrides"]))
+        return real_launch(*args, **kwargs)
+
+    _CWDS.clear()
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        warnings.catch_warnings(record=True) as seen,
+    ):
+        warnings.simplefilter("always")
+        mp.chdir(cwd)
+        mp.setattr("mushin.workflows.launch", spy)
+        wf = _Where()
+        wf.run(
+            seed=multirun(seeds),
+            working_dir="s",
+            version_base=version_base,
+            overrides=[callers] if callers else None,
+        )
+    assert not [w for w in seen if "working directory" in str(w.message)]
+    jobs = {Path(d).resolve() for d in _CWDS.values()}
+    assert len(jobs) == len(seeds)
+    for d in jobs:
+        assert d.parent == (cwd / "s").resolve()
+        assert (d / "mushin_metrics.json").exists()
+    (overrides,) = launched
+    chdir = [o for o in overrides if o.split("=", 1)[0] == "hydra.job.chdir"]
+    assert chdir == [callers or "hydra.job.chdir=True"]
+
+
+# --- the HydraDDP child's node limit ----------------------------------------------------
+
+
+def _child_rank_env(tmp_path: Path) -> dict:
+    """The environment `HydraDDP` gives a child rank: the real
+    ``_subprocess_call`` run inside a Hydra job (whose config.yaml holds the
+    ``trainer`` and ``module`` it checks for), with ``Popen`` captured."""
+    import subprocess
+
+    from hydra_zen import launch, make_config
+
+    from mushin.lightning import launchers
+
+    captured = {}
+
+    def popen(command, env=None, cwd=None):
+        captured["env"] = dict(env or {})
+        return object()
+
+    def task(cfg):
+        launchers._subprocess_call(
+            local_rank=1, global_rank=1, testing=False, predicting=False
+        )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(tmp_path)
+        mp.setattr(subprocess, "Popen", popen)
+        forget_config("zen_launch")  # hydra-zen stores it without replace=
+        job = launch(
+            make_config(trainer=1, module=2),
+            task,
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
+        )
+        forget_config("zen_launch")
+    assert job.return_value is None  # raises the task's error, if any
+    return captured["env"]
+
+
+@_SWEEP
+@given(
+    user=st.one_of(
+        st.none(),
+        # From 1,000: on OmegaConf 2.4.1 the variable also limits the reads
+        # of Hydra's own config files in this process, the launch's.
+        st.integers(1_000, 10**9).map(str),
+        st.sampled_from(["none", "None", " 50000 "]),
+    )
+)
+@example(user=None).via(
+    "#437 review: rank 0 read config.yaml past 10,000 nodes, the other ranks died"
+)
+def test_a_child_rank_reads_config_yaml_under_the_limit_rank_0_read_it_with(
+    tmp_path, user
+):
+    """For any setting of ``OMEGACONF_MAX_YAML_EXPANDED_NODES`` (unset, any
+    number, ``none``), a HydraDDP child rank, which reads the job's
+    config.yaml through Hydra's own loader, gets the limit rank 0 read it
+    with: the user's, as written, or else mushin's.
+
+    Regression: unreleased (77312ef, #437 review): rank 0 read config.yaml
+    with mushin's node limit and the child ranks with OmegaConf 2.4.1's
+    default, so a config holding a long list killed every other rank and
+    left rank 0 waiting at the rendezvous.
+    """
+    pytest.importorskip("pytorch_lightning")
+    with pytest.MonkeyPatch.context() as mp:
+        if user is None:
+            mp.delenv(_hydra.NODE_LIMIT_ENV, raising=False)
+        else:
+            mp.setenv(_hydra.NODE_LIMIT_ENV, user)
+        env = _child_rank_env(_fresh(tmp_path))
+    expected = str(_hydra.YAML_READ_NODE_LIMIT) if user is None else user
+    assert env[_hydra.NODE_LIMIT_ENV] == expected
+
+
+# --- torch.load ----------------------------------------------------------------------
+
+_metric_values = st.one_of(
+    hnp.arrays(
+        dtype=st.sampled_from([np.float32, np.float64, np.int64, np.int32, np.bool_]),
+        shape=hnp.array_shapes(min_dims=0, max_dims=2, max_side=3),
+        elements={"allow_nan": False},
+    ),
+    st.floats(allow_nan=False, allow_infinity=False).map(np.float64),
+    st.integers(-5, 5).map(np.int64),
+    st.lists(st.floats(allow_nan=False, allow_infinity=False), max_size=3),
+)
+
+
+def _same(a, b) -> bool:
+    return repr(type(a)) == repr(type(b)) and np.array_equal(
+        np.asarray(a), np.asarray(b)
+    )
+
+
+@settings(
+    max_examples=10,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    metrics=st.dictionaries(
+        st.text(string.ascii_lowercase, min_size=1, max_size=5),
+        _metric_values,
+        min_size=1,
+        max_size=3,
+    )
+)
+@example(metrics={"acc": np.arange(3)}).via(
+    "0.1.0: torch 2.6's weights_only default refused a numpy array"
+)
+def test_a_metrics_file_of_numpy_values_loads_back_as_saved(tmp_path, metrics):
+    """For any metrics a task saves with ``torch.save`` (numpy arrays of any
+    dtype and shape, numpy scalars, lists), the default metric loader and
+    `load_experiment` read back exactly what was saved, and a checkpoint
+    holding them beside the weights loads.
+
+    Regression: 0.1.0 (474f797): torch 2.6 made ``weights_only=True`` the
+    default of ``torch.load``, which refuses numpy values, so mushin's own
+    metric and checkpoint files no longer loaded.
+    """
+    import torch
+
+    from mushin import load_experiment, load_from_checkpoint
+
+    job = _fresh(tmp_path) / "0"
+    (job / ".hydra").mkdir(parents=True)
+    (job / ".hydra" / "config.yaml").write_text("a: 1\n", encoding="utf-8")
+    for name, value in metrics.items():
+        torch.save({name: value}, job / f"{name}.pt")
+    for name, value in metrics.items():
+        loaded = MultiRunMetricsWorkflow.metric_load_fn(job / f"{name}.pt")
+        assert _same(loaded[name], value), name
+    experiment = load_experiment(job.parent)
+    for name, value in metrics.items():
+        assert _same(experiment.metrics[name][name], value), name
+
+    model = torch.nn.Linear(2, 2)
+    weights = {k: torch.randn_like(v) for k, v in model.state_dict().items()}
+    torch.save({"state_dict": weights, **metrics}, job / "last.ckpt")
+    load_from_checkpoint(model, ckpt=job / "last.ckpt", weights_key="state_dict")
+    for k, v in model.state_dict().items():
+        assert torch.equal(v, weights[k]), k
