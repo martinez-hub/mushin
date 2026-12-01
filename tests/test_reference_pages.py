@@ -14,8 +14,6 @@ import inspect
 import re
 from pathlib import Path
 
-import pytest
-
 from _docs_site import ROOT, _mkdocs, _nav_pages
 
 # Documented in prose on the workflows page rather than through a directive:
@@ -59,7 +57,8 @@ def _resolve(dotted: str):
 
 
 def test_every_public_name_has_a_reference_entry():
-    pytest.importorskip("scipy")  # the eval extra: mushin.benchmark and mushin.llm
+    import scipy  # noqa: F401 - the eval extra: mushin.benchmark and mushin.llm
+
     import mushin
     import mushin.benchmark
     import mushin.lightning

@@ -511,7 +511,8 @@ def _job_of(n, outcome):
 def launcher():
     """mushin's local launcher for a mushin runner, with the dead-job return
     reduced to a marker and the record of a failed task to a log."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
     from mushin.workflows import _TaskRunner
 
@@ -615,7 +616,7 @@ def test_a_dead_jobs_summary_is_one_line_naming_the_job_and_its_log(
     tasks, and read the error from the traceback's text."""
     import ast
 
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import FailedJobError, UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _summary
@@ -649,7 +650,7 @@ def test_a_dead_jobs_message_is_bounded_to_its_start_and_end(size, char, raised)
 
     Regression: 0.20.0 (#350, its review): a job killed after a long run
     wrote megabytes into `mushin_error.txt` and kept them in the driver."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import FailedJobError, UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import (

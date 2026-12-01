@@ -119,8 +119,12 @@ jobs:
         env:
           HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: ${{ matrix.prerelease && '1' || '' }}
         # --no-sync so this cannot quietly re-resolve back to the committed lock,
-        # the same guard `min-versions` uses in the opposite direction.
-        run: uv run --no-sync pytest tests/ -p no:cacheprovider
+        # the same guard `min-versions` uses in the opposite direction. The
+        # `ci` profile (tests/conftest.py) turns Hypothesis's per-example
+        # deadline off, as every other suite run does: a deadline turns a slow
+        # runner into a DeadlineExceeded failure, which would file an issue
+        # blaming an upstream release.
+        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider
 
       # The tests marked `real_data`, which addopts deselects everywhere else:
       # they download a pretrained detector's weights. Run here, where a failed

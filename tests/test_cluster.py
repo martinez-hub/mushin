@@ -32,7 +32,8 @@ def test_submitit_slurm_config_keys_are_fields_of_the_installed_launcher():
     `account`, so this pins the `slurm` extra's floor (#344)."""
     import dataclasses
 
-    config = pytest.importorskip("hydra_plugins.hydra_submitit_launcher.config")
+    from hydra_plugins.hydra_submitit_launcher import config
+
     from mushin.lightning import submitit_slurm_config
 
     cfg = submitit_slurm_config(

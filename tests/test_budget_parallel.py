@@ -81,7 +81,8 @@ def _completed_cells(root):
 
 
 def test_budget_holds_across_joblib_workers(tmp_path):
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     seeds = list(range(8))
     root = tmp_path / "s"
 
@@ -135,7 +136,8 @@ def test_budget_holds_under_a_nested_sweep_subdir(tmp_path):
     group, not the sweep root: every cell must still share the one start in
     the root, and the cleanup must find it there. No `working_dir`, so the
     cleanup has only the job dirs to search from."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     root = tmp_path / "s"
 
     try:
@@ -206,7 +208,8 @@ def test_a_run_without_working_dir_removes_its_start(tmp_path):
     """Without `working_dir` the cleanup has only the launched jobs to find the
     sweep root from, and Hydra's default sweep dir holds a `${now:...}` that
     names a later second when read again after the launch."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     # Hydra's default sweep dir, made absolute: joblib's workers may have been
     # started from another cwd, against which a relative dir would resolve.
     sweep_dir = f"{tmp_path.as_posix()}/multirun/${{now:%Y-%m-%d}}/${{now:%H-%M-%S}}"
@@ -230,7 +233,8 @@ def test_a_failed_run_leaves_its_start_and_a_resume_starts_afresh(tmp_path):
     scheduler still holds can start after the driver is gone and must find the
     same deadline. A resume names its own start, so the stale one cannot spend
     its budget."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     root = tmp_path / "s"
     kwargs = dict(
         seed=multirun(list(range(8))),

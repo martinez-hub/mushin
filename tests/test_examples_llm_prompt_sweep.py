@@ -17,7 +17,6 @@ from pathlib import Path
 
 import llm_prompt_sweep as sweep_ex
 import numpy as np
-import pytest
 
 
 def test_score_config_returns_a_metric_dict():
@@ -84,7 +83,8 @@ def test_resume_fills_the_holes_after_the_cause_is_fixed():
 
 
 def test_demo_runs_and_reports_a_winner(capsys):
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     sweep_ex._OUTAGE = True
     assert sweep_ex.main(["--demo"]) == 0
     out = capsys.readouterr().out
@@ -166,7 +166,8 @@ def test_demo_compares_against_the_runner_up_not_a_fixed_baseline(capsys):
     really is the second-best prompt at the winning temperature — and that it is
     NOT 'terse', the by-design worst.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     assert sweep_ex.main(["--demo"]) == 0
     out = capsys.readouterr().out
     line = [ln for ln in out.splitlines() if " vs " in ln][0]
@@ -204,7 +205,8 @@ def test_runner_up_selection_survives_a_tie_at_the_top(monkeypatch, capsys):
     winner whenever one other prompt tied it — and comparing a system against
     itself collapses compare_scores to a single system and raises.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     # Exactly two prompts tied at the top, which is the case that triggers it.
     monkeypatch.setattr(
         sweep_ex,

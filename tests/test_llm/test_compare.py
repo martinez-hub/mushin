@@ -620,7 +620,7 @@ def test_item_bootstrap_contradicts_seed_significance():
 
 def test_item_bootstrap_absent_for_torchmetrics_metrics():
     """torchmetrics metrics expose no per-item scores, so item columns are NaN."""
-    pytest.importorskip("torchmetrics.text")
+    import torchmetrics.text  # noqa: F401 - declared: must import, not skip
     from torchmetrics.text import BLEUScore
 
     data = [{"input": i, "reference": ["the cat sat"]} for i in range(6)]

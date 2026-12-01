@@ -406,7 +406,8 @@ _SEED_ENVS = st.fixed_dictionaries(
 def _seeded(base, env, where: Path):
     """``seed_everything_per_rank(base)`` in a process whose rank variables
     are ``env``, run in ``where``: the seed, and the record it wrote."""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     from mushin.lightning import seed_everything_per_rank
 
     # The environment is restored after: Lightning exports the seed too.
@@ -499,7 +500,6 @@ def test_a_malformed_rank_variable_is_refused_before_seeding(
     such a value to the next variable, which gives ranks on different nodes
     the same ``LOCAL_RANK``, so the same seed, with no word; then Lightning's
     own `seed_everything` raised on ``RANK`` anyway."""
-    pytest.importorskip("pytorch_lightning")
     from mushin.lightning import _cluster
 
     later = _SEED_RANK_VARS[_SEED_RANK_VARS.index(deciding) + 1 :]

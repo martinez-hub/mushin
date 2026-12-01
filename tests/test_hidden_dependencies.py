@@ -21,8 +21,6 @@ from __future__ import annotations
 import subprocess
 import sys
 
-import pytest
-
 
 def _run(args: list[str], cwd) -> None:
     done = subprocess.run(
@@ -82,7 +80,8 @@ def test_the_ddp_child_entry_point_builds_its_parser(tmp_path):
     help string``) unless patched; hydra-core 1.4's passes it. ``--help``
     builds the parser and composes the config, and trains nothing. (Without
     a config to compose, ``--help`` fails on every Python.)"""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     (tmp_path / "config.yaml").write_text("{}\n")
     _run(
         [
@@ -96,7 +95,8 @@ def test_the_ddp_child_entry_point_builds_its_parser(tmp_path):
 def test_the_ddp_child_entry_point_imports_no_hydra_zen(tmp_path):
     """What the child imports before Hydra runs: mushin's own ``zen`` and
     patches, not hydra-zen's."""
-    pytest.importorskip("pytorch_lightning")
+    import pytorch_lightning  # noqa: F401 - declared: must import, not skip
+
     _run(
         [
             "-c",

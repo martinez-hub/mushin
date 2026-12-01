@@ -28,6 +28,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import hydra_zen
 import hypothesis.strategies as st
 import pytest
 from hypothesis import HealthCheck, example, given, settings
@@ -35,8 +36,6 @@ from omegaconf import OmegaConf
 
 from mushin import MultiRunMetricsWorkflow, multirun
 from mushin._zen import zen
-
-hydra_zen = pytest.importorskip("hydra_zen")
 
 P = inspect.Parameter
 

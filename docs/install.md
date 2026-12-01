@@ -49,7 +49,7 @@ Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
 
 | Platform | Python | torch | NumPy |
 |---|---|---|---|
-| Linux / Windows / macOS (Apple Silicon) | 3.11 – 3.15 | ≥ 2.4 (≥ 2.15 on 3.15) | ≥ 2 |
+| Linux / Windows / macOS (Apple Silicon) | 3.11 – 3.15 | ≥ 2.4.1 (≥ 2.15 on 3.15) | ≥ 2 |
 
 A few notes:
 
@@ -64,16 +64,18 @@ A few notes:
   simply not applicable on a single-chip Mac; `launcher="joblib"` still
   parallelizes sweep *cells* across CPU cores as usual.
 - **Intel macOS (x86_64)** is not supported: PyTorch publishes no x86_64 macOS
-  wheels after torch 2.2, and `mushin` requires torch ≥ 2.4 and NumPy 2. The
+  wheels after torch 2.2, and `mushin` requires torch ≥ 2.4.1 and NumPy 2. The
   last release series that supports Intel Macs is 0.14.x, which supports them
   on Python 3.10 and 3.11 (newer Pythons are unsupported there, and torch 2.2
   has no wheels for Python 3.13+): `python3.11 -m pip install "mushin-py<0.15"`.
 - **Python 3.10** is not supported: it reached end-of-life on 2026-10-01,
   and `mushin` requires Python ≥ 3.11.
 - **Python 3.15** needs torch 2.15 or later, the first release with 3.15
-  wheels, and on a Mac those wheels need macOS 14 or later. PyYAML has no
-  3.15 wheel yet, so pip builds it from source. Without libyaml's headers
-  that build has no C parser, and mushin reads each run's `hydra.yaml`
-  through OmegaConf instead: the same results, more slowly when you reload
-  a large sweep.
+  wheels, and on a Mac those wheels need macOS 14 or later. Its PyYAML
+  should be 6.0.4 or later, the first release with 3.15 wheels: pip builds
+  an older one from source, and without libyaml's headers that build has no
+  C parser, so mushin reads each run's `hydra.yaml` through OmegaConf
+  instead (the same results, more slowly when you reload a large sweep).
+- The `detection`, `image` and `audio` extras install from wheels on every
+  platform above, Windows included.
 - These floors are enforced by the `min-versions` CI job on every pull request.

@@ -58,8 +58,4 @@ jobs:
           gh release create "v$version" --verify-tag --title "v$version" \
             --notes-file "$RUNNER_TEMP/notes.md"
           gh workflow run publish.yml --ref "v$version"
-          # Only once notebooks-refresh.yml is on main; until then a release
-          # still publishes, and its notebooks are refreshed by hand.
-          if gh workflow view notebooks-refresh.yml > /dev/null 2>&1; then
-            gh workflow run notebooks-refresh.yml -f tag="v$version"
-          fi
+          gh workflow run notebooks-refresh.yml -f tag="v$version"

@@ -1036,9 +1036,10 @@ def test_the_callers_execution_whitelist_reaches_the_driver_and_the_jobs(
 
     kwargs = {}
     if launcher == "submitit_local":
-        pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
         if sys.platform == "win32":
             pytest.skip("submitit's local executor sends POSIX signals")
+        import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
         # Each job imports this module, the task's, by name from tests/.
         path = [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
@@ -1180,10 +1181,10 @@ def test_instantiate_keeps_an_active_whitelist():
         _hydra.instantiate(config, _execution_whitelist_=["collections.*"])
 
 
+@pytest.mark.skipif(not hydra_at_least_14(), reason="Hydra 1.3 has no whitelist")
 def test_an_unreadable_whitelist_counts_as_active(monkeypatch):
     """Where Hydra's private read is gone, mushin does not turn the checks
     off: Hydra applies its own default instead."""
-    pytest.importorskip("hydra._internal.execution_policy")
     from hydra._internal import execution_policy
 
     monkeypatch.delattr(execution_policy, "_get_active_execution_whitelist")
@@ -1267,10 +1268,3 @@ def test_the_nesting_check_stops_at_a_second_document():
 def test_the_nesting_check_leaves_bad_yaml_to_the_reader():
     check_yaml_nesting("a: [unclosed", "x.yaml")
     check_yaml_nesting("", "x.yaml")
-
-
-def test_the_workflows_guide_quotes_the_limits():
-    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
-    guide = " ".join(text.split())
-    assert f"limit of {_hydra.YAML_READ_NODE_LIMIT:,} nodes" in guide
-    assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide

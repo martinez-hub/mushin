@@ -21,24 +21,27 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
-submitit = pytest.importorskip("submitit")
+# The platform limit first: the dev group installs the plugin and submitit
+# everywhere, so past it they must import.
+if sys.platform == "win32":
+    pytest.skip(
+        "submitit's local executor sends POSIX signals (SIGKILL) Windows lacks",
+        allow_module_level=True,
+    )
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="submitit's local executor sends POSIX signals (SIGKILL) Windows lacks",
-)
+import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+import submitit
 
-import _submitit_tasks as tasks  # noqa: E402
-import mushin  # noqa: E402
-from mushin import multirun  # noqa: E402
-from mushin._hydra import (  # noqa: E402
+import _submitit_tasks as tasks
+import mushin
+from mushin import multirun
+from mushin._hydra import (
     VERSION_BASE_DEFAULT,
     execution_whitelist,
     version_base_kwargs,
 )
-from mushin._resume import snapshot_run_stamp  # noqa: E402
-from mushin.workflows import MultiRunMetricsWorkflow  # noqa: E402
+from mushin._resume import snapshot_run_stamp
+from mushin.workflows import MultiRunMetricsWorkflow
 
 TESTS = Path(__file__).resolve().parent
 # A short time limit, so a job orphaned by an aborted test ends soon.

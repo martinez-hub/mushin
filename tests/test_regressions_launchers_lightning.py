@@ -25,8 +25,6 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-pytest.importorskip("pytorch_lightning")
-
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.
 _PER_EXAMPLE_DIRS = settings(
