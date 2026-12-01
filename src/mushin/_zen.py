@@ -239,7 +239,6 @@ class Zen:
     def __call__(self, cfg: Any, /) -> Any:
         import inspect
 
-
         cfg = _as_dictconfig(cfg)
         if self.resolve_pre_call:
             # In place: the job's config is this one. Not OmegaConf.resolve,
