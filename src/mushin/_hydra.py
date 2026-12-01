@@ -107,6 +107,75 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
     return hydra.utils.instantiate(config, *args, **kwargs)
 
 
+def resolve_in_place(cfg: Any) -> None:
+    """Resolve every interpolation in ``cfg`` in place, as
+    ``OmegaConf.resolve(cfg)`` does (`mushin._zen.Zen` applies it to a job's
+    config before the task reads it), but writing each resolved string back
+    as text: escaped (`as_config_text`) where it holds ``${``, which
+    OmegaConf would otherwise read again as an interpolation.
+
+    ``OmegaConf.resolve`` writes ``\\${base}`` back as ``${base}``, a live
+    interpolation, so the task read ``base``'s value where OmegaConf
+    documents the literal text (and a plain Hydra task reads it), and one
+    node reading another resolved before it read it resolved twice. A
+    string a resolver returns holding ``${`` is text as well. Each node is
+    resolved once, in order, where it sits, as OmegaConf does: a node
+    interpolation (``${model}``) after the node it names, then copied in,
+    and a value that interpolates to a missing one is left missing
+    (``???``). Hydra's ``instantiate`` itself still unescapes
+    (`tests/test_upstream_internals.py` pins it as a strict xfail)."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationToMissingValueError
+
+    # Depth first, in key order, as OmegaConf resolves: a resolver that
+    # gives a new value on each call (`${now:...}`, a counter) gives each
+    # node the value OmegaConf.resolve would.
+    keys = list(cfg.keys()) if OmegaConf.is_dict(cfg) else range(len(cfg))
+    for key in keys:
+        if OmegaConf.is_interpolation(cfg, key):
+            try:
+                value = cfg[key]
+            except InterpolationToMissingValueError:
+                _set_resolved(cfg, key, "???")
+                continue
+            if OmegaConf.is_config(value):
+                # Resolved where it sits first, as OmegaConf does, then
+                # copied in (assigning a node copies it).
+                resolve_in_place(value)
+                _set_resolved(cfg, key, value)
+            else:
+                _set_resolved(cfg, key, as_config_text(value))
+        elif not OmegaConf.is_missing(cfg, key):
+            child = cfg[key]
+            if OmegaConf.is_config(child):
+                resolve_in_place(child)
+
+
+def _set_resolved(node: Any, key: Any, value: Any) -> None:
+    """``node[key] = value``; on OmegaConf 2.4's TupleConfig, which refuses
+    item assignment, the method its own ``OmegaConf.resolve`` calls."""
+    setter = getattr(node, "_set_item_for_resolution", None)
+    if setter is not None:
+        setter(key, value)
+    else:
+        node[key] = value
+
+
+def as_config_text(value: Any) -> Any:
+    """``value``, but a string holding ``${`` escaped so that OmegaConf
+    reads it back as this text, not as an interpolation: each ``${`` gets a
+    backslash, and the backslashes before it are doubled, as OmegaConf's
+    grammar reads them (``\\${`` is a literal ``${``, ``\\\\${x}`` a
+    backslash and an interpolation). Any other value as it is."""
+    import re
+
+    if not isinstance(value, str) or "${" not in value:
+        return value
+    return re.sub(
+        r"(\\*)\$\{", lambda m: "\\" * (2 * len(m.group(1)) + 1) + "${", value
+    )
+
+
 def _execution_whitelist_active() -> bool:
     """Whether a ``hydra.utils.execution_whitelist`` context is active here
     (Hydra 1.4). Hydra has no public way to ask; its own multirun reads the
@@ -374,16 +443,108 @@ def initialized(
     (`_task_config`, `store_config`) under ``config_name``, and Hydra
     initialized with no config dir, ``job_name`` and ``version_base`` (what a
     caller passed to ``run()``; `version_base_kwargs`). Yields
-    ``GlobalHydra.instance()``; ``initialize`` clears Hydra's global state on
-    the way out. The config stays stored, for the next store to replace."""
+    ``GlobalHydra.instance()``. The caller's Hydra state is left as it was
+    found, on an error too (`callers_hydra_state`), so this runs inside a
+    ``@hydra.main`` app as well. The config stays stored, for the next store
+    to replace."""
     from hydra import initialize
     from hydra.core.global_hydra import GlobalHydra
 
-    store_config(config_name, _task_config(config, to_dictconfig))
-    with initialize(
-        config_path=None, job_name=job_name, **version_base_kwargs(version_base)
-    ):
-        yield GlobalHydra.instance()
+    with callers_hydra_state():
+        store_config(config_name, _task_config(config, to_dictconfig))
+        with initialize(
+            config_path=None, job_name=job_name, **version_base_kwargs(version_base)
+        ):
+            yield GlobalHydra.instance()
+
+
+@contextlib.contextmanager
+def callers_hydra_state() -> Iterator[None]:
+    """Hydra's process-wide state as the caller had it, put back on the way
+    out, the objects themselves, whatever happened inside.
+
+    Inside a ``@hydra.main`` app, Hydra is initialized (GlobalHydra holds the
+    app's Hydra, and its config search path) and its HydraConfig holds the
+    app's config, while the body runs. Hydra's ``initialize``, which
+    `initialized` needs, refuses an initialized GlobalHydra ("GlobalHydra is
+    already initialized"), so a run() in an app failed; mushin has launched
+    through it since before it had a launch of its own (hydra-zen's launch
+    did the same). Here the caller's GlobalHydra is cleared for the launch,
+    and given its Hydra back after.
+
+    A launcher whose jobs run in this process (joblib with ``n_jobs=1``, or
+    its threading backend) installs the driver's Singleton state in each job
+    (``Singleton.set_state``): a deep copy, so the HydraConfig, the
+    ConfigStore and the rest were new objects once the launch returned, the
+    HydraConfig holding the sweep's config. Hydra's singleton table
+    (``Singleton._instances``) gets the caller's objects back, so a reference
+    the caller holds stays live, and so does Hydra's plugin registry
+    (``set_state`` rescans for plugins, and on Hydra 1.4 the plugins
+    registered twice warn); one the launch created (Plugins, on a first
+    launch) is kept. The HydraConfig gets its config back: Hydra's own jobs
+    restore it only on the object current at their end.
+
+    In an app, the logging the app configured is put back too: the launch
+    configures logging Hydra's way for itself and each job (with
+    ``with_log_configuration``, run()'s default), which replaced the app's
+    handlers with the last job's, so the app's own log stopped receiving its
+    lines. Outside an app, logging is left as the launch configured it, as
+    before."""
+    from hydra.core.global_hydra import GlobalHydra
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.singleton import Singleton
+
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    instances = dict(Singleton._instances)
+    global_hydra = instances.get(GlobalHydra)
+    callers_hydra = None if global_hydra is None else global_hydra.hydra
+    logging_state = None if callers_hydra is None else _logging_state()
+    if global_hydra is not None:
+        global_hydra.clear()
+    try:
+        yield
+    finally:
+        Singleton._instances = {**Singleton._instances, **instances}
+        if global_hydra is None:
+            # As Hydra's `initialize` leaves it: no GlobalHydra.
+            Singleton._instances.pop(GlobalHydra, None)
+        else:
+            global_hydra.hydra = callers_hydra
+        hydra_config.cfg = callers_cfg
+        if logging_state is not None:
+            _restore_logging(logging_state)
+
+
+def _logging_state() -> list[tuple[Any, list, int, bool, bool]]:
+    """Each logger's handlers, level, ``propagate`` and ``disabled``, the
+    root logger's included, for `_restore_logging`."""
+    import logging
+
+    loggers = [
+        logging.getLogger(),
+        *(
+            logger
+            for logger in list(logging.Logger.manager.loggerDict.values())
+            if isinstance(logger, logging.Logger)
+        ),
+    ]
+    return [
+        (logger, list(logger.handlers), logger.level, logger.propagate, logger.disabled)
+        for logger in loggers
+    ]
+
+
+def _restore_logging(state: list[tuple[Any, list, int, bool, bool]]) -> None:
+    """Put back what `_logging_state` took. ``logging.config.dictConfig``,
+    which Hydra configures logging with, closed the handlers it replaced; a
+    file handler reopens its file (to append) at its next record, and a
+    stream handler never closed its stream."""
+    for logger, handlers, level, propagate, disabled in state:
+        logger.handlers = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.disabled = disabled
 
 
 def launch(
@@ -428,6 +589,8 @@ def launch(
     fields_before = (
         len(dataclasses.fields(config)) if dataclasses.is_dataclass(config) else 0
     )
+    # `initialized` leaves the caller's Hydra state as it found it, the
+    # jobs' replacement of it included (`callers_hydra_state`).
     with initialized(
         config,
         to_dictconfig=to_dictconfig,
@@ -517,26 +680,88 @@ class YamlReadError(ValueError):
 
 
 def load_yaml(path: Any) -> Any:
-    """``OmegaConf.load(path)`` (as hydra-zen's ``load_from_yaml`` calls it),
-    with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
-    user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides; a
-    file nested deeper than `YAML_MAX_NESTING` refused first; and a
-    ``pathlib`` path written on Python 3.13 read back
-    (`patch_yaml_loader_for_paths`)."""
+    """The config the YAML file at ``path`` holds, as ``OmegaConf.load``
+    reads it (as hydra-zen's ``load_from_yaml`` called it): a ``DictConfig``,
+    or a ``ListConfig`` for a top-level list.
+
+    The file is read once (an ``OSError`` there is raised as it is: the
+    only one this raises), then `yaml_config` builds the config from those
+    bytes, which raises `YamlReadError` for anything that is not one."""
     from pathlib import Path
+
+    return yaml_config(Path(path).read_bytes(), path)
+
+
+def yaml_config(data: bytes, where: Any) -> Any:
+    """The config the YAML text ``data`` holds, read from ``where`` (a path,
+    named in errors): `load_yaml` on bytes already read.
+
+    Read as ``OmegaConf.load`` reads a file (UTF-8, universal newlines),
+    with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless
+    the user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides;
+    a ``pathlib`` path written on Python 3.13 read back
+    (`patch_yaml_loader_for_paths`). A file nested deeper than
+    `YAML_MAX_NESTING` is refused before OmegaConf reads it, and so is one
+    whose top is no mapping or list (`_not_a_container`): a scalar, which
+    OmegaConf reads as YAML text again when it is a string (``"just a
+    string"`` becomes ``{'just a string': None}``) and refuses with an
+    ``OSError`` when it is a number, though nothing failed to read; or no
+    document at all (an empty file, a null), which OmegaConf reads as an
+    empty config, though no file of a sweep is written empty: one cut short
+    while it was written reads as nothing, not as a config. Every such
+    failure, and any error from the parse, is raised as `YamlReadError`
+    from it; a ``MemoryError`` is raised as it is."""
+    import io
 
     from omegaconf import OmegaConf
 
     patch_yaml_loader_for_paths()
     try:
-        text = Path(path).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError, TypeError):
-        text = None  # OmegaConf.load raises its own error, or reads it
-    if text is not None:
-        check_yaml_nesting(text, path)
-    if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
-        return OmegaConf.load(path, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
-    return OmegaConf.load(path)
+        # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
+        # a decoding error is the file's content, not its read.
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+        check_yaml_nesting(text, where)
+        top = _not_a_container(text)
+        if top is None:
+            stream = io.StringIO(text)
+            if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
+                return OmegaConf.load(
+                    stream, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT
+                )
+            return OmegaConf.load(stream)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise YamlReadError(f"{where}: not a config ({type(e).__name__}: {e})") from e
+    raise YamlReadError(f"{where}: not a config: {top}, not a mapping or a list")
+
+
+def _not_a_container(text: str) -> str | None:
+    """What ``text`` holds when its first document's top is not a mapping
+    or a list: a scalar (or an alias), or no document at all; else None.
+    Asked of both of PyYAML's parsers, libyaml's (which OmegaConf 2.4.1
+    reads with) and its own (OmegaConf 2.3's), which differ on text such as
+    a tab before a value; each reads events only up to that first node. A
+    parser that fails before it says nothing here: the reader raises its
+    own error, or reads with the other parser, which answered."""
+    import yaml
+
+    empty = False
+    loaders = [getattr(yaml, "CBaseLoader", None), yaml.BaseLoader]
+    for loader in filter(None, loaders):
+        try:
+            for event in yaml.parse(text, Loader=loader):
+                if isinstance(event, yaml.ScalarEvent):
+                    return f"its top is the scalar {event.value!r}"
+                if isinstance(event, yaml.AliasEvent):
+                    return f"its top is the alias *{event.anchor}"
+                if isinstance(event, yaml.NodeEvent):
+                    break
+            else:  # the stream ended before any node
+                empty = True
+        except yaml.YAMLError:
+            continue
+    return "it holds no YAML document" if empty else None
 
 
 def check_yaml_nesting(text: str, where: Any) -> None:

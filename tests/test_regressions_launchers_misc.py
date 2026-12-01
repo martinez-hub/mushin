@@ -619,34 +619,47 @@ def _caller_hydra_config(job_name: str):
             dict(launcher="joblib", launcher_config={"n_jobs": 2}), id="joblib-2"
         ),
         pytest.param(
-            dict(launcher="joblib", launcher_config={"n_jobs": 1}),
-            id="joblib-1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="new bug: with n_jobs=1 joblib runs the jobs in the "
-                "caller's process, and run() leaves the sweep's HydraConfig "
-                "installed there, replacing a @hydra.main app's own or "
-                "installing one where there was none; a later read of a "
-                "`${hydra:...}` override then resolves against it",
+            dict(launcher="joblib", launcher_config={"n_jobs": 1}), id="joblib-1"
+        ),
+        pytest.param(
+            dict(
+                launcher="joblib",
+                launcher_config={"n_jobs": 2, "backend": "threading"},
             ),
+            id="joblib-threading",
         ),
     ],
 )
-@settings(_PER_EXAMPLE_DIRS, max_examples=4)  # each example runs a sweep
-@given(caller=st.none() | st.text(string.ascii_letters, min_size=1, max_size=8))
-@example(caller=None)
-@example(caller="app")
+@settings(_PER_EXAMPLE_DIRS, max_examples=4)  # each example runs two sweeps
+@given(
+    caller=st.none() | st.text(string.ascii_letters, min_size=1, max_size=8),
+    in_app=st.booleans(),
+)
+@example(caller=None, in_app=False)
+@example(caller="app", in_app=True)
 def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
-    tmp_path, launcher_kwargs, caller
+    tmp_path, launcher_kwargs, caller, in_app
 ):
-    """Whatever HydraConfig the calling process has installed (none, or a
-    `@hydra.main` app's own while its body runs), run() leaves it installed
-    as it was, under every launcher.
+    """Whatever Hydra state the calling process holds (no HydraConfig, or
+    an app's own, and Hydra initialized or not, as inside a `@hydra.main`
+    app's body), two run()s in a row leave it as it was, under every
+    launcher, one that runs its jobs in the caller's process (joblib with
+    ``n_jobs=1``, or with its threading backend where the plugin honours
+    it) included: the same HydraConfig config, the same ConfigStore, and the
+    same GlobalHydra holding the same Hydra (or none). The second run() is
+    the proof that the first left Hydra fit to launch again.
 
-    Regression: none yet; found when a property that reads `${hydra:...}`
-    overrides back passed alone and failed after
-    tests/test_launcher_config.py, whose joblib sweep with n_jobs=1 had left
-    its HydraConfig installed in the test process."""
+    Regression: unreleased (found with this property): joblib's in-process
+    job installs the driver's whole Singleton state, a deep copy, so
+    run(launcher="joblib", launcher_config={"n_jobs": 1}) left the sweep's
+    HydraConfig installed in the caller's process, and a later read of a
+    `${hydra:...}` override resolved against it. Regression: 0.2.0 or
+    earlier (on main, 856d5c9, and before #441 under hydra-zen's launch): a
+    run() with Hydra initialized, as in an app, raised "GlobalHydra is
+    already initialized"."""
+    from hydra import initialize
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.global_hydra import GlobalHydra
     from hydra.core.hydra_config import HydraConfig
 
     def installed():
@@ -658,17 +671,127 @@ def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
         return None if cfg is None else cfg.hydra.job.name
 
     saved = HydraConfig.instance().cfg
+    app = (
+        initialize(version_base=None, config_path=None, job_name="an_app")
+        if in_app
+        else contextlib.nullcontext()
+    )
     try:
-        if caller is None:
-            HydraConfig.instance().cfg = None
-        else:
-            HydraConfig.instance().set_config(_caller_hydra_config(caller))
-        before = installed()
-        _Leaves().run(
-            a=multirun([1, 2]),
-            working_dir=str(_fresh(tmp_path) / "wd"),
-            **launcher_kwargs,
-        )
-        assert installed() == before
+        with app:
+            if caller is None:
+                HydraConfig.instance().cfg = None
+            else:
+                HydraConfig.instance().set_config(_caller_hydra_config(caller))
+            before = installed()
+            store = ConfigStore.instance()
+            global_hydra = GlobalHydra.instance()
+            hydra = global_hydra.hydra
+            assert (hydra is not None) == in_app
+            for _ in range(2):
+                _Leaves().run(
+                    a=multirun([1, 2]),
+                    working_dir=str(_fresh(tmp_path) / "wd"),
+                    **launcher_kwargs,
+                )
+                assert installed() == before
+                assert ConfigStore.instance() is store
+                assert GlobalHydra.instance() is global_hydra
+                assert GlobalHydra.instance().hydra is hydra
     finally:
         HydraConfig.instance().cfg = saved
+
+
+#: A `@hydra.main` app whose body runs a sweep twice and reports its own
+#: Hydra state before and after, and whether its own log still gets its lines.
+_APP = """
+import json, logging, os
+
+import hydra
+from hydra.core.config_store import ConfigStore
+from hydra.core.global_hydra import GlobalHydra
+from hydra.core.hydra_config import HydraConfig
+
+from mushin import multirun
+from mushin._hydra import patch_hydra_main_parser
+from mushin.workflows import MultiRunMetricsWorkflow
+
+
+class W(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(v=float(x))
+
+
+def state():
+    global_hydra = GlobalHydra.instance()
+    return {
+        "hydra_config": [HydraConfig.get().job.name, HydraConfig.get().runtime.output_dir],
+        "global_hydra": [id(global_hydra), id(global_hydra.hydra)],
+        "search_path": [
+            [s.provider, s.path] for s in global_hydra.config_loader().get_sources()
+        ],
+        "config_store": id(ConfigStore.instance()),
+        "root_handlers": [id(h) for h in logging.getLogger().handlers],
+    }
+
+
+@hydra.main(version_base=None)
+def main(cfg):
+    before = state()
+    launcher = json.loads(os.environ["LAUNCHER"])
+    results = []
+    for i in range(2):
+        w = W()
+        w.run(x=multirun([1, 2]), working_dir=f"sweep{i}", **launcher)
+        results.append(w.to_xarray()["v"].values.tolist())
+    logging.getLogger("app").info("the app's line, after its sweeps")
+    print("REPORT:" + json.dumps({"before": before, "after": state(), "results": results}))
+
+
+patch_hydra_main_parser()
+main()
+"""
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        pytest.param({}, id="basic"),
+        pytest.param(
+            {"launcher": "joblib", "launcher_config": {"n_jobs": 1}}, id="joblib-1"
+        ),
+        pytest.param(
+            {"launcher": "joblib", "launcher_config": {"n_jobs": 2}}, id="joblib-2"
+        ),
+    ],
+)
+def test_a_hydra_app_runs_sweeps_and_keeps_its_own_hydra_state(tmp_path, launcher):
+    """A real `@hydra.main` app whose body calls run() twice: both sweeps
+    run, and afterwards the app's HydraConfig, its GlobalHydra (the same
+    object, holding the same Hydra, with the same config search path), its
+    ConfigStore and its logging handlers are as before, and a line it logs
+    lands in its own log. Regression: on main (856d5c9), and before #441
+    under hydra-zen's launch, the first run() raised "GlobalHydra is already
+    initialized"."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "an_app.py"
+    script.write_text(_APP, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(script), f"hydra.run.dir={tmp_path / 'app_out'}"],
+        cwd=tmp_path,
+        env={**os.environ, "LAUNCHER": json.dumps(launcher)},
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (line,) = [x for x in done.stdout.splitlines() if x.startswith("REPORT:")]
+    report = json.loads(line[len("REPORT:") :])
+    assert report["results"] == [[1.0, 2.0], [1.0, 2.0]]
+    assert report["after"] == report["before"]
+    assert report["before"]["hydra_config"] == ["an_app", str(tmp_path / "app_out")]
+    log = (tmp_path / "app_out" / "an_app.log").read_text(encoding="utf-8")
+    assert "the app's line, after its sweeps" in log

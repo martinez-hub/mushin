@@ -10,13 +10,14 @@ parses the file with PyYAML's pure-Python loader and then builds a config from
 it, which was about 90% of a 1000-cell reload. Here libyaml parses the file,
 the tree is checked as ``OmegaConf.create`` would check it, and the parse is
 used only for text that a YAML emitter wrote (see ``_parse_plain``). Any other
-file goes to ``OmegaConf.load``, which gives the same result or raises the same
-error as before.
+file goes to `mushin._hydra.yaml_config` (``OmegaConf.load``), which gives the
+same result, or raises `mushin._hydra.YamlReadError` from OmegaConf's error.
 """
 
 from __future__ import annotations
 
 import functools
+import io
 from pathlib import Path
 from typing import Any
 
@@ -117,23 +118,39 @@ _codecs_cache: tuple[tuple, tuple[type, type, type] | None] | None = None
 
 def read_hydra_job(hydra_yaml: Path | str) -> tuple[Any, dict | None]:
     """The job number and the config-group choices in a job's ``hydra.yaml``,
-    as ``OmegaConf.load`` reads them, or the error it raises."""
-    return hydra_job_fields(load_hydra_record(hydra_yaml))
+    as ``OmegaConf.load`` reads them. Raises as `load_hydra_record` does: an
+    ``OSError`` when the file cannot be read, and `mushin._hydra.YamlReadError`
+    (from the error, its ``__cause__``) for anything else, a job number that
+    is missing or does not resolve included."""
+    from ._hydra import YamlReadError
+
+    record = load_hydra_record(hydra_yaml)
+    try:
+        return hydra_job_fields(record)
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise YamlReadError(
+            f"{hydra_yaml}: no job number ({type(e).__name__}: {e})"
+        ) from e
 
 
 def load_hydra_record(hydra_yaml: Path | str) -> Any:
     """A job's hydra.yaml, loaded: the parsed tree (a dict) when the fast read
-    can take the file, else ``OmegaConf.load``'s config. Raises what
-    ``OmegaConf.load`` raises. ``load_from_dir`` loads every job's record
-    before reading any field, as it did with ``OmegaConf.load``, so a sweep
-    with several broken files reports the same error."""
+    can take the file, else the config `mushin._hydra.load_yaml` gives. Read
+    once: an ``OSError`` there is raised as it is, and anything the file
+    holds that is not a config raises `mushin._hydra.YamlReadError`, as
+    `load_yaml` does. ``load_from_dir`` loads every job's record before
+    reading any field, so a sweep with several broken files reports the
+    first."""
+    from ._hydra import yaml_config
+
     hydra_yaml = Path(hydra_yaml)
-    doc = _parse_plain(hydra_yaml)
+    data = hydra_yaml.read_bytes()
+    doc = _parse_plain(data)
     if doc is not None:
         return doc
-    from ._hydra import load_yaml
-
-    return load_yaml(hydra_yaml)
+    return yaml_config(data, hydra_yaml)
 
 
 def hydra_job_fields(record: Any) -> tuple[Any, dict | None]:
@@ -185,10 +202,11 @@ def hydra_choices(hydra: Any) -> dict | None:
         return None
 
 
-def _parse_plain(hydra_yaml: Path) -> dict | None:
-    """The file parsed as ``OmegaConf.load`` would parse it, without building
-    a config, or None to leave the file to ``OmegaConf.load``: on any error, so
-    it raises its own, and on anything the two could treat differently.
+def _parse_plain(data: bytes) -> dict | None:
+    """A file's bytes parsed as ``OmegaConf.load`` would parse them, without
+    building a config, or None to leave the file to `mushin._hydra.yaml_config`:
+    on any error, so it raises its own, and on anything the two could treat
+    differently.
 
     libyaml is more lenient than PyYAML's pure-Python scanner, which
     ``OmegaConf.load`` uses: it accepts tabs as separators, a byte-order mark
@@ -207,7 +225,9 @@ def _parse_plain(hydra_yaml: Path) -> dict | None:
         if codecs is None:
             return None
         loader, *dumpers = codecs
-        text = hydra_yaml.read_text(encoding="utf-8")
+        # Decoded as `yaml_config` decodes it (universal newlines), so the
+        # round trip below compares the text OmegaConf would read.
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
         doc = yaml.load(text, Loader=loader)
         if not isinstance(doc, dict) or not _omegaconf_would_create(doc):
             return None

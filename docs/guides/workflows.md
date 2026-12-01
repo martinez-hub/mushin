@@ -429,6 +429,10 @@ Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
 behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 `pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
+One difference: an escaped interpolation in a config value (`\${x}`)
+reaches the task as the text `${x}`, as OmegaConf documents it, where
+hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
+config, Hydra's `instantiate` still gives the value: an upstream bug.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The
@@ -448,6 +452,15 @@ Code written against hydra-zen's pieces keeps working in this release:
 - While hydra-zen is imported, the error `validate()` raises is also
   hydra-zen's `HydraZenValidationError`, so an `except` for that one still
   catches it. Catch `ConfigValidationError`, a `ValueError`.
+
+## Inside a Hydra app
+
+`run()` can be called from the body of a `@hydra.main` app, as often as you
+like. Each sweep is launched with Hydra's global state set aside, and the
+app's is put back afterwards, an error included: its `HydraConfig`, its
+initialized Hydra (with its config search path), its `ConfigStore` and the
+logging it configured, so its own log keeps getting its lines. Each sweep
+logs to its jobs' logs as it would outside an app.
 
 ## Hydra 1.4
 
@@ -474,9 +487,13 @@ things differ:
   holding one long fixed list passes. mushin reads its own sweep files with a
   limit of 10,000,000 nodes instead, unless you set
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
-  than 500 levels deep is refused with a `RecursionError`: OmegaConf raises
-  one past about 80 levels of mappings anyway, but 2.4.1 crashes the process
-  on a file nested some 30,000 levels deep.
+  than 500 levels deep is refused: OmegaConf raises a `RecursionError` past
+  about 80 levels of mappings anyway, but 2.4.1 crashes the process on a
+  file nested some 30,000 levels deep. Any file mushin cannot build a config
+  from (this one, YAML that does not parse, a value its tag cannot
+  construct, a bare scalar at the top, an empty file) raises a `ValueError`
+  naming the file, chained from the parser's own error; a file that cannot
+  be read raises its `OSError`.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
   instantiates a `_target_` that no execution whitelist allows (Hydra 1.5
   refuses it), and it instantiates each `hydra.callbacks` entry that way.

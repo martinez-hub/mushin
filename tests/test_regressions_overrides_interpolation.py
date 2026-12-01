@@ -151,14 +151,6 @@ def test_a_fixed_hydra_interpolation_reads_back_without_stopping_anything(
     assert later.target_dir_multirun_overrides["out"] == [out] * n
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="new bug: `_override_texts` keeps a `${hydra:...}` override as "
-    "written only when resolving it fails, so with a HydraConfig installed "
-    "(inside a @hydra.main app, or left by earlier code) a later sweep's "
-    "`target_dir_multirun_overrides` reports the caller's value instead of "
-    "the text its target dirs hold",
-)
 @settings(**_TMP, max_examples=5)  # each example runs two sweeps
 @given(
     key=st.sampled_from(["runtime.output_dir", "job.name"]),
@@ -193,6 +185,127 @@ def test_a_later_sweep_reads_a_hydra_interpolation_as_written_inside_a_hydra_app
         assert later.target_dir_multirun_overrides["out"] == [out, out]
     finally:
         HydraConfig.instance().cfg = None
+
+
+#: Reads a sweep dir back (``A``) and a later sweep over its job dirs (``B``),
+#: printing what each reads, in a new process; with ``APP`` set, inside the
+#: body of a ``@hydra.main`` app, whose own HydraConfig is then installed.
+_READ_BACK = """
+import os, sys
+from mushin.workflows import MultiRunMetricsWorkflow
+
+def read():
+    first = MultiRunMetricsWorkflow().load_from_dir(
+        os.environ["A"], "mushin_metrics.json"
+    )
+    later = MultiRunMetricsWorkflow().load_from_dir(
+        os.environ["B"], "mushin_metrics.json"
+    )
+    print("READ:" + repr(
+        (first.multirun_task_overrides, later.target_dir_multirun_overrides)
+    ))
+
+if os.environ.get("APP"):
+    import hydra
+    from mushin._hydra import patch_hydra_main_parser
+
+    patch_hydra_main_parser()
+    hydra.main(version_base=None)(lambda cfg: read())()
+else:
+    read()
+"""
+
+
+def _read_back(a: Path, b: Path) -> str:
+    first = MultiRunMetricsWorkflow().load_from_dir(a, "mushin_metrics.json")
+    later = MultiRunMetricsWorkflow().load_from_dir(b, "mushin_metrics.json")
+    return repr((first.multirun_task_overrides, later.target_dir_multirun_overrides))
+
+
+def _read_back_elsewhere(a: Path, b: Path, cwd: Path, app: bool) -> str:
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "A": str(a), "B": str(b), "APP": "1" if app else ""}
+    args = [sys.executable, "-c", _READ_BACK]
+    if app:
+        args += [f"hydra.run.dir={cwd / 'app'}", "hydra.job.name=an_app"]
+    done = subprocess.run(
+        args, cwd=cwd, env=env, capture_output=True, text=True, timeout=300
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (line,) = [x for x in done.stdout.splitlines() if x.startswith("READ:")]
+    return line[len("READ:") :]
+
+
+class _Referring(MultiRunMetricsWorkflow):
+    """Its config holds a `${hydra:...}` value, which an override can read
+    (``${ref}``)."""
+
+    @staticmethod
+    def task(x, out, ref):
+        return dict(v=float(x))
+
+
+#: How an override reaches the `hydra` resolver: directly, nested in another
+#: resolver's arguments, or through a config value it reads.
+_REACHES = st.sampled_from(["direct", "nested", "through_config"])
+
+
+@settings(**_TMP, max_examples=3)  # each example runs two sweeps, three reads
+@given(
+    key=st.sampled_from(["runtime.output_dir", "job.name", "job.num"]),
+    reach=_REACHES,
+    swept=st.booleans(),
+    stale=st.text(string.ascii_letters + "/_", min_size=1, max_size=8),
+)
+@example(key="runtime.output_dir", reach="direct", swept=False, stale="/app")
+@example(key="job.num", reach="through_config", swept=True, stale="x")
+def test_a_hydra_interpolation_reads_back_from_the_sweep_dir_alone(
+    tmp_path, no_caller_hydra_config, key, reach, swept, stale
+):
+    """For any override that reaches Hydra's `hydra` resolver (in its text,
+    nested in another resolver, or through a config value it reads), fixed
+    or swept, what a reload of the sweep and of a later sweep over its job
+    dirs read back is a function of the sweep dirs alone: the same in this
+    process with no HydraConfig installed, with a stale one installed, in a
+    new process, and inside a `@hydra.main` app's body.
+
+    Not a regression: found while fixing N07 (unreleased): the read-back
+    resolved `${hydra:...}` against the HydraConfig of whatever process
+    read it."""
+    from hydra.core.hydra_config import HydraConfig
+
+    inner = f"${{hydra:{key}}}"
+    out = {
+        "direct": inner,
+        # The default of a key no config holds: the `hydra` value itself.
+        "nested": f"${{oc.select:no_such_key,{inner}}}",
+        "through_config": "${ref}",
+    }[reach]
+    base = _fresh(tmp_path)
+    first = _Referring(eval_task_cfg={"ref": inner})
+    first.run(
+        x=multirun([0, 1]),
+        out=multirun([out, "plain"]) if swept else out,
+        working_dir=str(base / "a"),
+    )
+    later = _OnDirs()
+    later.run(
+        target_job_dirs=first.multirun_working_dirs,
+        out="o",
+        working_dir=str(base / "b"),
+    )
+    reads = {"here": _read_back(base / "a", base / "b")}
+    HydraConfig.instance().set_config(_caller_hydra_config(stale))
+    try:
+        reads["stale"] = _read_back(base / "a", base / "b")
+    finally:
+        HydraConfig.instance().cfg = None
+    reads["new_process"] = _read_back_elsewhere(base / "a", base / "b", base, False)
+    reads["hydra_app"] = _read_back_elsewhere(base / "a", base / "b", base, True)
+    assert len(set(reads.values())) == 1, reads
 
 
 # --------------------------------------------------------------------------

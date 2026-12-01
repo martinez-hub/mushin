@@ -36,6 +36,7 @@ from mushin._hydra import (
     VERSION_BASE_DEFAULT,
     YAML_MAX_NESTING,
     NotSet,
+    YamlReadError,
     check_yaml_nesting,
     forget_config,
     hydra_at_least_14,
@@ -754,6 +755,52 @@ def test_a_dataclass_config_the_sweep_empties_is_warned_of(launch_in):
         launch_in(Config, empty, "x=1")
 
 
+@pytest.mark.parametrize("caller", [None, "app"], ids=["no_app", "hydra_app"])
+def test_launch_puts_back_the_hydra_state_a_job_replaces(launch_in, caller):
+    """A job run in the driver's process may install the driver's Singleton
+    state, a deep copy (joblib's in-process job, `execute_job`, does it with
+    `Singleton.set_state(Singleton.get_state())`): `launch` puts the caller's
+    singletons back, the objects themselves (`Singleton._instances`, the
+    table `set_state` replaces), and the caller's HydraConfig, and Hydra's
+    `initialize` still restores GlobalHydra on its way out, so the next
+    launch can initialize it."""
+    from hydra.conf import HydraConf
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.global_hydra import GlobalHydra
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.plugins import Plugins
+    from hydra.core.singleton import Singleton
+    from omegaconf import OmegaConf
+
+    def as_joblib_runs_a_job(cfg):
+        Singleton.set_state(Singleton.get_state())
+        return cfg.x
+
+    saved = HydraConfig.instance().cfg
+    try:
+        if caller is None:
+            HydraConfig.instance().cfg = None
+        else:
+            app = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+            app.hydra.job.name = caller
+            HydraConfig.instance().set_config(app)
+        callers_cfg = HydraConfig.instance().cfg
+        Plugins.instance()
+        before = {
+            cls: Singleton._instances[cls]
+            for cls in (HydraConfig, ConfigStore, Plugins)
+        }
+        for _ in range(2):  # the second finds GlobalHydra as it was
+            (batch,) = launch_in({"x": 0}, as_joblib_runs_a_job, "x=1,2")
+            assert [job.return_value for job in batch] == [1, 2]
+            for cls, instance in before.items():
+                assert Singleton._instances[cls] is instance, cls
+            assert HydraConfig.instance().cfg is callers_cfg
+            assert not GlobalHydra.instance().is_initialized()
+    finally:
+        HydraConfig.instance().cfg = saved
+
+
 def test_run_sweeps_through_hydras_own_multirun(tmp_path):
     """run() launches through Hydra's own multirun on every Hydra, so the
     checks that gate a merge (on the locked 1.3, where hydra-zen's launch
@@ -1048,6 +1095,57 @@ class _HoldsConfig:
     value: object = None
 
 
+def test_resolve_in_place_keeps_an_escaped_interpolation_as_text():
+    """`_hydra.resolve_in_place`, which `zen` resolves a job's config with,
+    leaves each value reading as it read before, an escaped interpolation
+    included, whichever node is resolved first; OmegaConf's own resolve
+    does not (below)."""
+    from omegaconf import OmegaConf
+
+    for cfg in (
+        {"base": 1, "b": "\\${base}", "a": "${b}"},
+        {"a": "${b}", "b": "\\${base}", "base": 1},
+    ):
+        expected = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+        resolved = OmegaConf.create(cfg)
+        _hydra.resolve_in_place(resolved)
+        assert OmegaConf.to_container(resolved, resolve=True) == expected
+        assert expected["a"] == expected["b"] == "${base}"
+
+
+#: Where the upstream bug below is described, for the maintainer to file.
+_RESOLVE_UNESCAPES = (
+    "OmegaConf.resolve writes an escaped interpolation back unescaped, as a "
+    "live one, so the config then reads a value where it read text; Hydra's "
+    "instantiate resolves with it (issue drafted, not filed). This flips "
+    "when upstream fixes it: then zen's own resolve "
+    "(`_hydra.resolve_in_place`) may give way to it."
+)
+
+
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_omegaconf_resolve_keeps_an_escaped_interpolation_as_text():
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"base": 1, "b": "\\${base}"})
+    OmegaConf.resolve(cfg)
+    assert cfg.b == "${base}"
+
+
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_hydras_instantiate_keeps_an_escaped_interpolation_as_text():
+    """What `zen` hands a task from a field that is a config goes through
+    Hydra's ``instantiate``: there an escaped interpolation still becomes
+    the value it names."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"base": 1, "obj": {"_target_": "builtins.str", "object": "\\${base}"}}
+    )
+    assert OmegaConf.to_container(cfg, resolve=True)["obj"]["object"] == "${base}"
+    assert _hydra.instantiate(cfg.obj) == "${base}"
+
+
 def test_instantiate_takes_a_dataclass_config_holding_an_object():
     """As hydra-zen's did: Hydra 1.4 refuses an object in a structured config
     unless it allows them (hydra-zen#911)."""
@@ -1126,8 +1224,9 @@ def _nested(depth: int) -> str:
 def test_a_file_nested_too_deep_is_refused(tmp_path):
     path = tmp_path / "deep.yaml"
     path.write_text(_nested(YAML_MAX_NESTING + 1))
-    with pytest.raises(RecursionError, match="nested more than"):
+    with pytest.raises(YamlReadError, match="nested more than") as refused:
         load_yaml(path)
+    assert isinstance(refused.value.__cause__, RecursionError)
     path.write_text(_nested(50))
     assert load_yaml(path).a is not None
 
@@ -1140,11 +1239,11 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
     path.write_text(_nested(60_000))
     code = (
         "import sys\n"
-        "from mushin._hydra import load_yaml\n"
+        "from mushin._hydra import YamlReadError, load_yaml\n"
         "try:\n"
         "    load_yaml(sys.argv[1])\n"
-        "except RecursionError:\n"
-        "    print('refused')\n"
+        "except YamlReadError as e:\n"
+        "    print(type(e.__cause__).__name__)\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code, str(path)],
@@ -1153,7 +1252,7 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "refused"
+    assert done.stdout.strip() == "RecursionError"
 
 
 def test_the_nesting_check_stops_at_a_second_document():
