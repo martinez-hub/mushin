@@ -35,6 +35,13 @@ make test               # pytest (fast hypothesis profile)
 make test-py PYTHON=3.12 # run the suite on a specific Python version
 ```
 
+One leg of CI's test matrix runs the tests in a shuffled order, seeded by the
+commit, and a test that leaves global state changed (the working directory,
+an environment variable, Hydra's or OmegaConf's global state) fails wherever
+it runs; [AGENTS.md](AGENTS.md#commands) says how to replay a shuffled order
+from its seed. A nightly workflow runs a shuffled order and many more
+Hypothesis examples, and files an issue when either fails.
+
 We also provide [pre-commit](https://pre-commit.com/) hooks that run ruff and
 codespell on changed files automatically. They run from the dev environment
 (`uv run`), so they use the same versions CI does; `uv sync` first:

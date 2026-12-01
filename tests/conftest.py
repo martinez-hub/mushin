@@ -8,7 +8,7 @@ import matplotlib
 matplotlib.use("Agg")  # headless backend for all tests; set before pyplot import
 
 import pytest
-from hypothesis import Verbosity, settings
+from hypothesis import HealthCheck, Verbosity, settings
 
 # The leak guard (tests/_global_state.py): an autouse fixture that fails a
 # test which leaves the working directory, the environment, Hydra's global
@@ -26,6 +26,26 @@ settings.register_profile("ci", deadline=None)
 # failures for any @given test that forgets a per-test override.
 settings.register_profile("fast", max_examples=10, deadline=None)
 settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
+# The nightly property run (.github/workflows/nightly.yml): many more
+# examples than a PR's `fast` run, a fresh random draw each night, and a
+# failure saved to the example database, which the workflow keeps between
+# nights so that the failing example is replayed first until it is fixed.
+# Its parent is Hypothesis's "default" profile, not the current default:
+# under CI (the CI variable set, as on GitHub's runners) Hypothesis loads
+# its built-in "ci" profile, which derandomizes and turns the database off,
+# and a profile registered without a parent inherits from whichever is
+# loaded. derandomize is named anyway, as the point of the run. too_slow
+# is suppressed as the "ci" profile suppresses it, and for the reason the
+# deadline is off: it times the runner as much as the test.
+settings.register_profile(
+    "nightly",
+    parent=settings.get_profile("default"),
+    max_examples=500,
+    deadline=None,
+    derandomize=False,
+    print_blob=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
 
 
 def pytest_sessionstart(session):
