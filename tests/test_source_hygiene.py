@@ -472,3 +472,58 @@ def test_the_docs_scan_reads_code_not_docstrings(tmp_path):
     # Spelled in pieces, so that this file reads no docs itself.
     path.write_text('P = ROOT / "docs/llms' + '.txt"\n', encoding="utf-8")
     assert _reads_docs(path)
+
+
+# --- OmegaConf resolvers in test modules ----------------------------------------
+#
+# pytest imports every test module to collect it, so a resolver a test module
+# registers at import time is in OmegaConf's resolver table for the whole
+# session. Hydra's joblib launcher pickles that table to its workers, and a
+# resolver closing over something that cannot be pickled (an itertools.count)
+# then fails every joblib sweep later in the run, far from its cause. A test
+# registers its resolver in a fixture and clears it afterwards. The helper
+# module the submitit jobs import registers named, importable functions with
+# replace=True, which a worker unpickles by reference: it is the one exception.
+_RESOLVER_MODULES = {"tests/_submitit_tasks.py"}
+
+
+def _module_level_resolvers(path: Path) -> list[int]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    lines = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "register_new_resolver"
+            ):
+                lines.append(sub.lineno)
+    return lines
+
+
+def test_no_test_module_registers_a_resolver_at_import():
+    found = [
+        f"{path.relative_to(ROOT).as_posix()}:{line}"
+        for path in _python_files([ROOT / "tests"])
+        if path.relative_to(ROOT).as_posix() not in _RESOLVER_MODULES
+        for line in _module_level_resolvers(path)
+    ]
+    assert found == [], (
+        "register the resolver in a fixture and clear it afterwards: " + str(found)
+    )
+
+
+def test_the_resolver_scan_sees_module_level_calls_only(tmp_path):
+    path = tmp_path / "t.py"
+    path.write_text(
+        "from omegaconf import OmegaConf\n"
+        "OmegaConf.register_new_resolver('a', lambda: 1)\n"
+        "def f():\n"
+        "    OmegaConf.register_new_resolver('b', lambda: 2)\n"
+        "if True:\n"
+        "    OmegaConf.register_new_resolver('c', lambda: 3)\n",
+        encoding="utf-8",
+    )
+    assert _module_level_resolvers(path) == [2, 6]
