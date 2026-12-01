@@ -1,4 +1,14 @@
+import json
+import re
+import tempfile
+import warnings
+from pathlib import Path
+
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from mushin.llm._cache import OutputCache, _key
 
 
 def test_partition_and_put(tmp_path):
@@ -59,9 +69,7 @@ def test_truncated_trailing_line_is_skipped_not_fatal(tmp_path):
     with path.open("a") as f:
         f.write('{"key": "deadbeef", "output": "partial')  # truncated, no newline
 
-    with pytest.warns(
-        UserWarning, match=r"skipped 1 unreadable line\(s\) .* \(line 3\)"
-    ):
+    with pytest.warns(UserWarning, match=r"skipped 1 unreadable line\(s\) of "):
         cached, missing = c.partition("sys", 0, ["a", "b", "c"])
     assert cached == {0: "A", 1: "B"}  # the two good records still load
     assert [m[1] for m in missing] == ["c"]  # corrupt/absent -> recompute
@@ -82,9 +90,7 @@ def test_a_stray_byte_spoils_only_its_own_line(tmp_path):
         f.write(b"\xff\n")  # a line that is only a stray byte
         f.write(record.replace(b'"C"', b'"C\xff"') + b"\n")  # one inside a record
 
-    with pytest.warns(
-        UserWarning, match=r"skipped 2 unreadable line\(s\) .* \(lines 3, 4\)"
-    ):
+    with pytest.warns(UserWarning, match=r"skipped 2 unreadable line\(s\) of "):
         cached, missing = c.partition("sys", 0, ["a", "b", "c"])
     assert cached == {0: "A", 1: "B"}
     assert [m[1] for m in missing] == ["c"]
@@ -103,9 +109,7 @@ def test_a_record_appended_after_a_cut_off_line_is_kept(tmp_path):
         f.write('{"key": "deadbeef", "outp')  # cut off, no newline
     c.put_many("sys", 0, [("b", "B"), ("c", "C")])
 
-    with pytest.warns(
-        UserWarning, match=r"skipped 1 unreadable line\(s\) .* \(line 2\)"
-    ):
+    with pytest.warns(UserWarning, match=r"skipped 1 unreadable line\(s\) of "):
         cached, missing = c.partition("sys", 0, ["a", "b", "c"])
     assert cached == {0: "A", 1: "B", 2: "C"}
     assert missing == []
@@ -121,7 +125,7 @@ def test_a_line_that_is_json_but_not_a_record_spoils_only_itself(tmp_path, line)
         f.write(line + "\n")
     c.put_many("sys", 0, [("b", "B")])
 
-    with pytest.warns(UserWarning, match="line 2\\)"):
+    with pytest.warns(UserWarning, match=r"skipped 1 unreadable line\(s\) of "):
         cached, _ = c.partition("sys", 0, ["a", "b"])
     assert cached == {0: "A", 1: "B"}
 
@@ -143,3 +147,75 @@ def test_the_skipped_lines_notice_is_logged_under_warnings_as_errors(tmp_path, c
         cached, _ = c.partition("sys", 0, ["a"])
     assert cached == {0: "A"}
     assert "skipped 1 unreadable line(s)" in caplog.text
+
+
+# A JSON line that is not a cache record: no object, or one missing a field.
+_NOT_A_RECORD = st.one_of(
+    st.none(),
+    st.integers(),
+    st.text(max_size=5),
+    st.lists(st.integers(), max_size=3),
+    st.dictionaries(st.sampled_from(["key", "x"]), st.integers(), max_size=2),
+)
+_OUTPUT = st.one_of(st.text(max_size=8), st.integers(), st.lists(st.integers()))
+_STEP = st.one_of(
+    st.tuples(st.just("records"), st.lists(_OUTPUT, min_size=1, max_size=3)),
+    # How far into its record a crashing put_many got before it died.
+    st.tuples(st.just("cut"), st.floats(0.0, 1.0, exclude_max=True)),
+    st.tuples(st.just("other"), _NOT_A_RECORD),
+)
+
+
+@given(steps=st.lists(_STEP, max_size=8))
+@example(steps=[("cut", 0.5), ("records", ["B"])])
+@example(steps=[("records", ["A"]), ("cut", 0.0), ("cut", 0.9), ("other", None)])
+@example(steps=[("other", {"key": 1}), ("records", ["A", "B"]), ("cut", 0.3)])
+def test_every_whole_record_reads_back_and_the_notice_counts_the_bad_lines(steps):
+    """For any interleaving of records written by put_many, lines a crash cut
+    off and JSON lines that are not records, every whole record reads back,
+    and one notice per read counts exactly the bad lines (none, no notice).
+
+    A cut line is what a put_many that died mid-record leaves: it ended any
+    cut line before it, then wrote part of its record and no newline. A line
+    that is not a record is written whole, as an edit would leave it."""
+    with tempfile.TemporaryDirectory() as root:
+        c = OutputCache(root)
+        path = c._path("sys", 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+        def append(text):
+            ends = path.read_bytes()
+            newline = "\n" if ends and not ends.endswith(b"\n") else ""
+            with path.open("a", encoding="utf-8") as f:
+                f.write(newline + text)
+
+        written, bad = {}, 0
+        for kind, arg in steps:
+            if kind == "records":
+                pairs = [(f"in{len(written) + i}", out) for i, out in enumerate(arg)]
+                c.put_many("sys", 0, pairs)
+                written.update(pairs)
+            elif kind == "cut":
+                line = json.dumps({"key": _key("lost"), "output": "never whole"})
+                append(line[: 1 + int(arg * (len(line) - 1))])
+                bad += 1
+            else:
+                append(json.dumps(arg) + "\n")
+                bad += 1
+
+        inputs = list(written)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cached, missing = c.partition("sys", 0, inputs)
+        assert cached == {i: written[inp] for i, inp in enumerate(inputs)}
+        assert missing == []
+        notices = [
+            str(w.message) for w in caught if "LLM output cache" in str(w.message)
+        ]
+        if bad:
+            assert len(notices) == 1, notices
+            assert re.search(rf"skipped {bad} unreadable line\(s\) of ", notices[0])
+            assert str(Path(path)) in notices[0]
+        else:
+            assert notices == []
