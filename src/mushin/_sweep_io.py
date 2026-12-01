@@ -404,8 +404,17 @@ class Manifest:
         seed, and a seeded entry whose dir now holds another cell's record
         is dropped: a later run took that dir (a run that raised, or was
         killed, saves no manifest of its own), so the seed no longer
-        describes it. A cell no dir records as completed takes its set-aside
-        record, when there is one."""
+        describes it.
+
+        A cell can be recorded completed more than once: a reused
+        working_dir holds earlier runs' dirs, and a resume's set-aside
+        entries. Its entry names every such record, newest first (by the
+        record file's time, ties by dir name, numeric names first, so the
+        order never depends on how the filesystem lists the dirs): ``dir``
+        the newest, ``others`` the rest. A resume's job reuses the first
+        whose fingerprints match its own (`_TaskRunner._settle`): only the
+        job can take them. A cell with no completed record takes its newest
+        record's status."""
         from ._resume import read_cell_status
 
         root = Path(root)
@@ -414,8 +423,8 @@ class Manifest:
         m = cls.load_or_new(root, params)
         if not root.exists():
             return m
-        scanned: dict[str, dict] = {}
-        others: dict[str, str] = {}  # dir name -> the key of the record in it
+        found: dict[str, list[tuple[tuple, str, str]]] = {}
+        held: dict[str, str] = {}  # dir name -> the key of the record in it
         for d in root.iterdir():
             if not d.is_dir():
                 continue
@@ -425,15 +434,29 @@ class Manifest:
             if s is None or not isinstance(s.get("combo"), dict):
                 continue
             key = combo_key(s["combo"])
-            others[d.name] = key
-            scanned[key] = {"dir": d.name, "status": s.get("status", "pending")}
+            held[d.name] = key
+            status = s.get("status", "pending")
+            found.setdefault(key, []).append((_newest_first(d), d.name, status))
         for key, entry in list(m.cells.items()):
-            if others.get(str(entry.get("dir")), key) != key:
+            if held.get(str(entry.get("dir")), key) != key:
                 del m.cells[key]
-        m.cells.update(scanned)
-        for key, where in displaced_records(root).items():
-            if m.cells.get(key, {}).get("status") != "completed":
-                m.cells[key] = {"dir": where, "status": "completed"}
+        store = _displaced_root(root)
+        for key, wheres in displaced_records(root).items():
+            for where in wheres:
+                entry = store / Path(where).name
+                found.setdefault(key, []).append(
+                    (_newest_first(entry), where, "completed")
+                )
+        for key, records in found.items():
+            records.sort()
+            completed = [where for _, where, status in records if status == "completed"]
+            if completed:
+                m.cells[key] = {"dir": completed[0], "status": "completed"}
+                if len(completed) > 1:
+                    m.cells[key]["others"] = completed[1:]
+            else:
+                _, where, status = records[0]
+                m.cells[key] = {"dir": where, "status": status}
         return m
 
     def mark(
@@ -470,6 +493,23 @@ class Manifest:
 DISPLACED_DIR = (".mushin", "displaced")
 
 
+def _newest_first(cell_dir: Path) -> tuple:
+    """A sort key that puts a cell's newest record first: its record file's
+    time (ns), then its dir's name, numeric names first and in number order,
+    so records of the same tick (a coarse clock) sort the same way however
+    the filesystem lists them. A record whose time cannot be read sorts
+    last."""
+    from ._resume import STATUS_FILE
+
+    try:
+        written = (cell_dir / STATUS_FILE).stat().st_mtime_ns
+    except OSError:
+        written = -1
+    name = cell_dir.name
+    by_name = (0, int(name), "") if name.isdigit() else (1, 0, name)
+    return (-written, by_name)
+
+
 def _displaced_root(root) -> Path:
     return Path(root).joinpath(*DISPLACED_DIR)
 
@@ -498,7 +538,7 @@ def set_aside(root, key: str, where: str) -> str:
     another cell's (#355). The entry also holds the cell's key, for a cell
     from a sweep from before records, which has none to read it from. It is
     made under a temporary name and renamed into place, replacing the one
-    there under the same key, so an entry a kill cut short is never read
+    there for the same record, so an entry a kill cut short is never read
     (`displaced_records`). Raises ``OSError`` when it cannot be made."""
     import hashlib
     import shutil
@@ -507,7 +547,9 @@ def set_aside(root, key: str, where: str) -> str:
 
     source = Path(root) / where
     store = _displaced_root(root)
-    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    # One entry per record set aside: a cell recorded completed in more than
+    # one dir has an entry for each (`Manifest.from_cell_status`).
+    name = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
     tmp = store / f"{name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp.mkdir(parents=True)
     try:
@@ -533,9 +575,10 @@ def set_aside(root, key: str, where: str) -> str:
 _DISPLACED_KEY = "mushin_displaced_key.txt"
 
 
-def displaced_records(root) -> dict[str, str]:
-    """``{combo_key: entry}`` of the completed cells set aside in ``root``
-    (`set_aside`), each entry relative to ``root``: an entry whose record
+def displaced_records(root) -> dict[str, list[str]]:
+    """``{combo_key: [entry, ...]}`` of the completed cells set aside in
+    ``root`` (`set_aside`), each entry relative to ``root``, in name order
+    (`Manifest.from_cell_status` orders them by time): an entry whose record
     reads and says completed, keyed by the combo it holds; or, with no
     record (a cell from a sweep from before records, set aside as its
     manifest said it completed), by the key the entry names. Empty when
@@ -543,7 +586,7 @@ def displaced_records(root) -> dict[str, str]:
     from ._resume import STATUS_FILE, read_cell_status
 
     store = _displaced_root(root)
-    found: dict[str, str] = {}
+    found: dict[str, list[str]] = {}
     try:
         entries = sorted(store.iterdir())
     except OSError:  # none set aside (or unreadable: as none)
@@ -557,14 +600,15 @@ def displaced_records(root) -> dict[str, str]:
             if (entry / STATUS_FILE).exists():
                 continue  # a record that cannot be read: no cell's
             try:
-                found[(entry / _DISPLACED_KEY).read_text(encoding="utf-8")] = where
+                key = (entry / _DISPLACED_KEY).read_text(encoding="utf-8")
             except (OSError, ValueError):
-                pass  # not an entry `set_aside` made
+                continue  # not an entry `set_aside` made
+            found.setdefault(key, []).append(where)
             continue
         if record.get("status") == "completed" and isinstance(
             record.get("combo"), dict
         ):
-            found[combo_key(record["combo"])] = where
+            found.setdefault(combo_key(record["combo"]), []).append(where)
     return found
 
 

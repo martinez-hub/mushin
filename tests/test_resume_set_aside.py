@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import warnings
 from pathlib import Path
@@ -25,8 +26,8 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 import mushin
-from mushin import _sweep_io, export, multirun
-from mushin._resume import STATUS_FILE, write_cell_status
+from mushin import _jobs, _sweep_io, export, multirun
+from mushin._resume import STATUS_FILE, read_cell_status, write_cell_status
 from mushin._sweep_io import (
     MANIFEST_FILE,
     METRICS_FILE,
@@ -130,7 +131,7 @@ def test_an_entry_keeps_the_cell_as_it_was_set_aside(tmp_path, monkeypatch, link
     entry = root / where
     assert json.loads((entry / METRICS_FILE).read_text()) == {"v": 1.5}
     assert json.loads((entry / STATUS_FILE).read_text())["combo"] == {"x": 1}
-    assert displaced_records(root) == {key: where}
+    assert displaced_records(root) == {key: [where]}
     # Set aside again (a later resume): the entry is replaced, not doubled.
     _cell(root, "0", 1, value=2.5)
     assert set_aside(root, key, "0") == where
@@ -148,7 +149,7 @@ def test_only_complete_entries_of_completed_cells_are_read(tmp_path):
     store.joinpath("empty").mkdir()
     _cell(store, "done", 3)
     assert displaced_records(root) == {
-        combo_key({"x": 3}): Path(*_sweep_io.DISPLACED_DIR, "done").as_posix()
+        combo_key({"x": 3}): [Path(*_sweep_io.DISPLACED_DIR, "done").as_posix()]
     }
 
 
@@ -198,13 +199,41 @@ def _views(root: Path) -> dict:
             .to_xarray()["v"]
             .values.tolist(),
             "experiments": sorted(e.working_dir for e in mushin.load_experiment(root)),
+            "progress": str(mushin.show(root).progress),
+            "ends": sorted(map(repr, _jobs._recorded_ends(root))),
+            "collect": _raised(mushin.collect, root),
+            "mcp": _mcp_views(root),
         }
 
 
+def _raised(fn, *args):
+    """What ``fn`` raises (its type and text), or None."""
+    try:
+        fn(*args)
+    except Exception as error:  # noqa: BLE001 - what is raised is compared
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
+def _mcp_views(root: Path):
+    """What the MCP server's tools read of ``root`` (its `mcp` extra)."""
+    try:
+        from mushin.mcp import server
+    except ImportError:  # no `mcp` extra: nothing to compare
+        return None
+    return {
+        "describe": server._describe_experiment(root),
+        "metrics": server._get_metrics(root),
+        "failures": server._get_failures(root),
+    }
+
+
 def test_no_reader_of_a_sweep_takes_a_set_aside_entry_for_a_cell(tmp_path):
-    """Every view of a sweep dir, a reload of it, and the experiments it
-    holds read the same whether or not a resume left entries set aside in
-    it (one that raised, or was killed): an entry is not a cell."""
+    """Every reader of a sweep dir's cells (`show` and its progress, `best`,
+    `diff`, the export, a reload, the experiments, the records of job ends,
+    `collect`, the MCP server's tools) reads the same whether or not a
+    resume left entries set aside in it (one that raised, or was killed):
+    an entry, two levels down with no `.hydra`, is not a cell."""
     root = tmp_path / "s"
     _W().run(x=multirun([1, 2]), working_dir=str(root))
     before = _views(root)
@@ -287,4 +316,265 @@ def test_a_cell_from_before_records_set_aside_is_found_again(tmp_path):
     write_metrics_sidecar(d, {"v": 1.5})
     key = combo_key({"x": 1})
     where = set_aside(root, key, "0")
-    assert displaced_records(root) == {key: where}
+    assert displaced_records(root) == {key: [where]}
+
+
+# --------------------------------------------------------------------------
+# An entry stays as it was set aside: every writer of a cell's record and
+# metrics file replaces it (a new file renamed over it) or unlinks it, and
+# none writes into it, so the hard link an entry holds keeps the old bytes.
+
+
+def test_rewriting_a_cell_dir_leaves_its_entry_as_it_was(tmp_path):
+    """Whatever writes a cell's dir after its cell was set aside (its record
+    and metrics written again, removed, the whole cell run again by another
+    sweep), the entry's bytes do not change."""
+    root = tmp_path / "s"
+    _W().run(x=multirun([1, 2]), working_dir=str(root))
+    key = combo_key({"x": 1})
+    entry = root / set_aside(root, key, "0")
+    before = {f.name: f.read_bytes() for f in entry.iterdir()}
+    d = root / "0"
+    write_cell_status(d, status="running", combo={"x": 5}, attempt=1)
+    write_metrics_sidecar(d, {"v": -1.0})
+    _sweep_io.remove_sidecar(d / METRICS_FILE)
+    write_metrics_sidecar(d, {"v": -2.0})
+    # A later sweep runs another cell in dir 0, and raises before it saves
+    # its manifest (which would remove the entries).
+    with warnings.catch_warnings(), pytest.raises(RuntimeError):
+        warnings.simplefilter("ignore")
+        _Raises().run(x=multirun([5, 6]), working_dir=str(root))
+    assert read_cell_status(d)["combo"] == {"x": 5}
+    assert {f.name: f.read_bytes() for f in entry.iterdir()} == before
+
+
+class _Raises(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        if x == 6:
+            raise RuntimeError("stops the sweep before its manifest")
+        return dict(v=x + 0.5)
+
+
+_IN_PLACE = re.compile(
+    r"(STATUS_FILE|METRICS_FILE|mushin_cell_status\.json|mushin_metrics\.json)"
+    r".*\.(write_text|write_bytes|open)\(|open\([^)]*(STATUS_FILE|METRICS_FILE)"
+)
+
+
+def test_no_writer_in_src_writes_a_record_or_metrics_file_in_place():
+    """The rule the entries rely on, read off the source: no line of
+    `src/` opens or writes a cell's record or metrics file in place (they
+    are written by `_sweep_io._atomic_write_json`, which renames a new file
+    over the old)."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    found = [
+        f"{path.relative_to(src)}:{n}: {line.strip()}"
+        for path in sorted(src.rglob("*.py"))
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _IN_PLACE.search(line)
+    ]
+    assert found == []
+
+
+# --------------------------------------------------------------------------
+# A cell recorded completed more than once: every record is a candidate,
+# newest first, whatever order the filesystem lists the dirs in.
+
+
+def _listing(monkeypatch, root: Path, order):
+    """List ``root``'s children in ``order`` (a permutation of indices)."""
+    real = Path.iterdir
+
+    def iterdir(self):
+        children = list(real(self))
+        if self == root:
+            children = sorted(children)
+            return iter([children[i] for i in order(len(children))])
+        return iter(children)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+
+
+_RECORDS = st.lists(
+    st.tuples(
+        st.integers(0, 2),  # the cell (x)
+        st.sampled_from(["completed", "completed", "failed"]),
+        st.integers(0, 2),  # its time, in seconds: ties included
+    ),
+    min_size=1,
+    max_size=6,
+)
+
+
+@_SETTINGS
+@given(records=_RECORDS, shuffle=st.randoms(use_true_random=False))
+@example(
+    records=[(2, "completed", 0), (2, "completed", 0), (2, "completed", 1)],
+    shuffle=__import__("random").Random(1),
+)
+def test_a_cells_records_are_ordered_whatever_the_listing_order(
+    tmp_path, monkeypatch, records, shuffle
+):
+    """Whatever records the dirs hold (one cell's in several, failed ones
+    among them, written in one clock tick or not), the prior cells a resume
+    builds are the same however the filesystem lists the dirs: each cell's
+    completed records, newest first, ties by dir number."""
+    import os
+
+    root = _fresh(tmp_path)
+    for i, (x, status, t) in enumerate(records):
+        d = _cell(root, str(i), x, status, value=float(i))
+        stamp = 1_700_000_000_000_000_000 + t * 10**9
+        os.utime(d / STATUS_FILE, ns=(stamp, stamp))
+
+    def build(order):
+        with monkeypatch.context() as patch:
+            _listing(patch, root, order)
+            prior = _PriorCells.from_manifest(Manifest.from_cell_status(root, ["x"]))
+        return {k: prior.candidates(k) for k in prior.completed}
+
+    listed = build(lambda n: list(range(n)))
+    assert build(lambda n: list(reversed(range(n)))) == listed
+    assert build(lambda n: shuffle.sample(range(n), n)) == listed
+    for x in {x for x, _, _ in records}:
+        own = [
+            (-t, i)
+            for i, (x_, status, t) in enumerate(records)
+            if x_ == x and status == "completed"
+        ]
+        want = tuple(str(i) for _, i in sorted(own))
+        assert listed.get(combo_key({"x": x}), ()) == want
+
+
+_CALLS: list = []
+
+
+class _ByLr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, lr):
+        _CALLS.append((x, lr))
+        return dict(v=float(lr) + x / 100)
+
+
+@_SETTINGS
+@given(
+    first=st.sampled_from([0.1, 0.2]),
+    second=st.sampled_from([0.1, 0.2, 0.3]),
+    resumed=st.sampled_from([0.1, 0.2, 0.3]),
+    reverse=st.booleans(),
+)
+@example(first=0.1, second=0.2, resumed=0.1, reverse=False)  # the older matches
+@example(first=0.1, second=0.2, resumed=0.2, reverse=True)  # the newer matches
+def test_a_resume_reuses_the_record_that_matches_whatever_the_listing_order(
+    tmp_path, monkeypatch, first, second, resumed, reverse
+):
+    """A cell a working_dir holds completed twice (an earlier sweep left it
+    in dir 1; a later fresh sweep put it in dir 0 under another lr) is
+    reused, on a resume, from the record computed under the resume's lr,
+    the older one too when the newer does not match, and is run again only
+    when neither does; and that outcome is the same whichever order the
+    filesystem lists the dirs in.
+
+    Regression: unreleased (found by the stream's review): the resume took
+    whichever record the listing gave last, so it re-ran the cell with a
+    false "completed under a different config" warning, or reused it,
+    depending on the order of the dirs."""
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ByLr().run(x=multirun([1, 2]), lr=first, working_dir=str(wd))
+        _ByLr().run(x=multirun([2]), lr=second, working_dir=str(wd))
+    _CALLS.clear()
+    wf = _ByLr()
+    with monkeypatch.context() as patch:
+        _listing(
+            patch, wd, lambda n: list(reversed(range(n))) if reverse else list(range(n))
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            wf.run(x=multirun([2]), lr=resumed, working_dir=str(wd), resume=True)
+    matched = resumed in (first, second)
+    assert _CALLS == ([] if matched else [(2, resumed)])
+    assert wf.to_xarray()["v"].values.tolist() == [resumed + 0.02]
+    warned = [w for w in caught if "different config" in str(w.message)]
+    assert bool(warned) == (not matched)
+
+
+# --------------------------------------------------------------------------
+# At the seam: which candidate `_settle` reuses (N11, and #359's dir that
+# cannot be resolved).
+
+
+_KINDS = st.sampled_from(
+    ["own", "own-legacy", "other-cell", "unreadable", "no-record", "unresolvable"]
+)
+
+
+@_SETTINGS
+@given(
+    candidates=st.lists(
+        st.tuples(_KINDS, st.sampled_from(["c", "d"])), min_size=1, max_size=4
+    )
+)
+@example(candidates=[("other-cell", "c")])  # the reported N11 case
+@example(candidates=[("own", "d"), ("own", "c")])  # the older one matches
+@example(candidates=[("own-legacy", "c"), ("own", "c")])  # matching beats legacy
+@example(candidates=[("unresolvable", "c"), ("own", "c")])
+def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, candidates):
+    """Whatever records a cell's candidates (newest first) hold, another
+    cell's, an unreadable one, none (a sweep from before records), a dir
+    that cannot be resolved (a symlink loop), or the cell's own with a
+    matching, other or no config fingerprint: the cell reuses the first of
+    its own whose fingerprint matches, else the first of its own with none
+    to compare (or a dir with no record, which only its manifest names),
+    and otherwise computes; no candidate makes it raise, and none of
+    another cell's result is ever returned for it."""
+    import sys
+
+    from omegaconf import OmegaConf
+
+    from mushin.workflows import _COMPUTE
+
+    if sys.platform == "win32" and any(k == "unresolvable" for k, _ in candidates):
+        return  # a symlink needs privileges there
+    root = _fresh(tmp_path)
+    wheres = []
+    for i, (kind, chash) in enumerate(candidates):
+        d = root / str(i)
+        wheres.append(str(i))
+        if kind == "unresolvable":
+            (root / f"loop{i}").symlink_to(d)
+            d.symlink_to(root / f"loop{i}")
+            continue
+        d.mkdir()
+        write_metrics_sidecar(d, {"v": float(i)})
+        if kind == "unreadable":
+            (d / STATUS_FILE).write_text("{ cut short")
+        elif kind in ("own", "own-legacy", "other-cell"):
+            write_cell_status(
+                d,
+                status="completed",
+                combo={"x": 9 if kind == "other-cell" else 1},
+                attempt=1,
+                config_hash=None if kind == "own-legacy" else chash,
+            )
+    key = combo_key({"x": 1})
+    prior = _PriorCells(str(root), ("x",), {key: wheres[0]}, {key: tuple(wheres[1:])})
+    runner = _runner(prior)
+    cwd = root / "new"
+    cwd.mkdir()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        value, _, record = runner._settle(
+            OmegaConf.create({"x": 1}), cwd, {"x": 1}, "c", 0, write_cell_status
+        )
+    matching = [i for i, (k, h) in enumerate(candidates) if k == "own" and h == "c"]
+    unchecked = [
+        i for i, (k, _) in enumerate(candidates) if k in ("own-legacy", "no-record")
+    ]
+    chosen = (matching or unchecked or [None])[0]
+    if chosen is None:
+        assert value is _COMPUTE and record is None
+    else:
+        assert value == {"v": float(chosen)} and record is not None

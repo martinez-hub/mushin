@@ -486,7 +486,10 @@ def test_a_resume_ships_its_workers_only_the_completed_cells(cells):
     assert prior.completed == {
         k: v["dir"] for k, v in cells.items() if v["status"] == "completed"
     }
-    assert set(prior.__slots__) == {"root", "params", "completed"}
+    # `others`: a cell's older completed records, when it has more than one
+    # (none in a manifest, one record per cell); completed cells only.
+    assert set(prior.__slots__) == {"root", "params", "completed", "others"}
+    assert prior.others == {}
 
 
 # --------------------------------------------------------------------------

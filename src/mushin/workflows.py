@@ -771,25 +771,42 @@ class _Pending:
 
 class _PriorCells:
     """What a resuming `_TaskRunner` needs from the prior sweep, and nothing
-    more: the sweep root, the swept param names, and the completed
-    {combo_key: dir} map. It is picklable and small: failed/pending cells and their
-    error strings never ship to workers."""
+    more: the sweep root, the swept param names, the completed
+    {combo_key: dir} map (each cell's newest completed record), and, for a
+    cell recorded completed more than once, its older records
+    ({combo_key: (dir, ...)}, newest first; see
+    `Manifest.from_cell_status`). It is picklable and small: failed/pending
+    cells and their error strings never ship to workers."""
 
-    __slots__ = ("root", "params", "completed")
+    __slots__ = ("root", "params", "completed", "others")
 
-    def __init__(self, root: str, params: tuple, completed: dict):
+    def __init__(
+        self, root: str, params: tuple, completed: dict, others: dict | None = None
+    ):
         self.root = root
         self.params = params
         self.completed = completed
+        self.others = others or {}
 
     @classmethod
     def from_manifest(cls, m) -> "_PriorCells":
-        completed = {
-            k: v["dir"]
-            for k, v in m.cells.items()
-            if v.get("status") == "completed" and v.get("dir")
-        }
-        return cls(str(m.root), tuple(m.params), completed)
+        completed, others = {}, {}
+        for k, v in m.cells.items():
+            if v.get("status") != "completed" or not v.get("dir"):
+                continue
+            completed[k] = v["dir"]
+            more = v.get("others")
+            if isinstance(more, list) and more:
+                others[k] = tuple(str(d) for d in more)
+        return cls(str(m.root), tuple(m.params), completed, others)
+
+    def candidates(self, key: str) -> tuple[str, ...]:
+        """The dirs cell ``key`` was recorded completed in, newest first."""
+        first = self.completed.get(key)
+        if first is None:
+            return ()
+        # A runner pickled before `others` existed has none.
+        return (first, *getattr(self, "others", {}).get(key, ()))
 
     @classmethod
     def for_resume(cls, root: Path, params: list[str]) -> "_PriorCells":
@@ -805,21 +822,30 @@ class _PriorCells:
 
         prior = cls.from_manifest(Manifest.from_cell_status(root, params))
         failed: list[tuple[str, OSError]] = []
-        for key, where in list(prior.completed.items()):
-            if is_displaced(where):
-                continue
-            try:
-                prior.completed[key] = set_aside(root, key, where)
-            except OSError as error:
-                failed.append((key, error))
+        for key in list(prior.completed):
+            kept = []
+            for where in prior.candidates(key):
+                if is_displaced(where):
+                    kept.append(where)
+                    continue
+                try:
+                    kept.append(set_aside(root, key, where))
+                except OSError as error:
+                    failed.append((key, error))
+            prior.others.pop(key, None)
+            if not kept:
                 del prior.completed[key]
+                continue
+            prior.completed[key] = kept[0]
+            if len(kept) > 1:
+                prior.others[key] = tuple(kept[1:])
         if failed:
             key, error = failed[0]
             warn_best_effort(
-                f"resume: {len(failed)} completed cell(s) could not be set aside "
-                f"before the launch (cell {key!r}: {error}), so they run again: "
-                "a job that takes their dir could rewrite it before theirs reads "
-                "it.",
+                f"resume: {len(failed)} completed cell record(s) could not be set "
+                f"aside before the launch (cell {key!r}: {error}), so they are not "
+                "reused, and a cell left with none runs again: a job that takes "
+                "their dir could rewrite it before theirs reads it.",
                 UserWarning,
                 stacklevel=4,
             )
@@ -2165,11 +2191,12 @@ class _TaskRunner:
         the cell and for the driver that decides, before submitting it,
         whether it needs a job (#345).
 
-        A resume reuses a completed cell from the record its prior sweep's
-        map names only when that record is the cell's own (`_prior_record`),
-        and not when the cell's config has no fingerprint while the prior
-        record has one (the job runs it, with a warning: a result cannot be
-        checked against a config that cannot be resolved).
+        A resume reuses a completed cell from one of the records its prior
+        sweep holds of it (`_reuse_prior`): the newest of its own records
+        (`_prior_record`) whose fingerprints match, else the newest with none
+        to compare; never when the cell's config has no fingerprint while
+        the record has one (the job runs it, with a warning: a result cannot
+        be checked against a config that cannot be resolved).
 
         ``strict`` is the driver's. A resume does not reuse a cell whose
         prior record has a fingerprint this process cannot take (a config it
@@ -2182,15 +2209,9 @@ class _TaskRunner:
         another code's. A reused cell whose prior record has no project-code
         record takes the driver's, as it takes the job's: it guards every file
         the driver sees, though not one only the jobs import."""
-        import warnings
         from pathlib import Path
 
-        from ._resume import (
-            cell_project_record,
-            changed_project_code,
-            merge_project_records,
-            wrote_no_metrics,
-        )
+        from ._resume import cell_project_record
         from ._sweep_io import (
             METRICS_FILE,
             combo_key,
@@ -2247,151 +2268,13 @@ class _TaskRunner:
             # of projecting onto the old params and reusing the wrong cell.
             sc = self._combo(cfg, self.swept_names)
             key = combo_key(sc)
-            dir_ = self.prior_manifest.completed.get(key)
-            prior = None
-            if dir_ is not None:
-                cell_dir = Path(self.prior_manifest.root) / dir_
-                prior = self._prior_record(cell_dir, sc)
-            if prior is not None:
-                prior_config = prior.get("config_hash")
-                prior_code = prior.get("code_hash")
-                prior_deps = prior.get("code_deps")
-                # A completed cell is reused only if the resolved config, the
-                # task source AND the project code the task reaches all still
-                # match. A missing prior hash (a pre-fingerprint sweep) can't be
-                # checked, so it isn't a reason to re-run — legacy sweeps still
-                # resume.
-                config_changed = (
-                    prior_config is not None
-                    and chash is not None
-                    and prior_config != chash
-                )
-                code_changed = (
-                    prior_code is not None
-                    and self.code_hash is not None
-                    and prior_code != self.code_hash
-                )
-                # Judged on the files both records have, on any Python version
-                # (for one exception, see its docstring);
-                # None when they cannot be compared (a sidecar from before the
-                # field, an unknown record).
-                changed_deps = changed_project_code(prior_deps, deps)
-                deps_changed = bool(changed_deps)
-                if strict and prior_deps is not None and not _covers(deps, prior_deps):
-                    return _COMPUTE, deps, None
-                # A prior result computed under a config fingerprint cannot be
-                # shown to be this config's when this one has none (it cannot
-                # be resolved, or serialized): the cell runs, as the job
-                # defines it, rather than return a result its config cannot be
-                # checked against. A prior with no fingerprint (a sweep from
-                # before them) has nothing to check, and is reused as before.
-                unchecked = prior_config is not None and chash is None
-                if strict and (
-                    unchecked
-                    or (prior_code is not None and self.code_hash is None)
-                    or (prior_deps is not None and changed_deps is None)
-                    or config_changed
-                    or code_changed
-                    or deps_changed
-                ):
-                    pass  # not reused here; the cache below may still hold it
-                elif unchecked:
-                    warnings.warn(
-                        f"resume: cell {key!r}: its config could not be "
-                        f"{_config_failure(resolved)}; its prior result cannot be "
-                        "checked against it, so it runs instead of being reused.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                elif config_changed or code_changed or deps_changed:
-                    parts = []
-                    if config_changed:
-                        parts.append("config")
-                    if code_changed:
-                        parts.append("task code")
-                    if deps_changed:
-                        # Name where the change is, so the user sees which
-                        # helper or constant the edit was in.
-                        parts.append(
-                            f"code the task reaches ({', '.join(changed_deps)})"
-                        )
-                    what = " and ".join(parts)
-                    warnings.warn(
-                        f"resume: cell {key!r} was completed under a different "
-                        f"{what} (fingerprint mismatch); re-running it instead "
-                        "of reusing the cached result.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                else:
-                    # A reused cell's result was computed under the prior
-                    # record's fingerprint: keep it where this run has none (a
-                    # task whose source cannot be read), or a later resume
-                    # under other code would have nothing to compare and would
-                    # reuse it (#396). A config without one is never reused
-                    # over a prior with one (above), so `chash` is the prior's
-                    # (or, for a record from before fingerprints, its first).
-                    kept = {
-                        "config_hash": chash,
-                        "code_hash": (
-                            self.code_hash if self.code_hash is not None else prior_code
-                        ),
-                    }
-                    root, where = self.prior_manifest.root, dir_
-                    cached = read_metrics_sidecar(cell_dir)
-                    if cached is not None:
-                        # Refresh THIS job dir so its metrics/status match the
-                        # config Hydra just wrote here. Otherwise, when a resume
-                        # reuses a numeric dir that a prior sweep filled with a
-                        # DIFFERENT cell, the dir keeps stale metrics -> the
-                        # manifest and an offline load_from_dir mis-key the cell.
-                        # A no-op when the cached cell is already this dir.
-                        merged = merge_project_records(prior_deps, deps)
-
-                        def reused(cached=cached, merged=merged, kept=kept):
-                            written = write_metrics_sidecar(cwd, cached)
-                            # Keep the reused cell's prior record (see
-                            # merge_project_records): writing this run's keys
-                            # would declare it checked against code it was not
-                            # compared with, and dropping the record would let
-                            # a later resume reuse the cell unchecked.
-                            write_status(
-                                cwd,
-                                status="completed",
-                                combo=sc,
-                                attempt=1,
-                                code_deps=merged,
-                                metrics=written,
-                                **kept,
-                                # The job that computed it, whose log holds
-                                # that computation (#345).
-                                submitit=prior.get("submitit"),
-                            )
-                            _done_with_prior(root, where)
-
-                        return cached, deps, reused
-                    if wrote_no_metrics(prior):
-                        # Its task returned None, so it wrote no metrics file,
-                        # and its record says so (#364): reused as completed
-                        # with no metrics, rather than run again (#373). A
-                        # metrics file in this dir is not its result.
-                        merged = merge_project_records(prior_deps, deps)
-
-                        def reused_none(merged=merged, kept=kept):
-                            remove_sidecar(cwd / METRICS_FILE)
-                            write_status(
-                                cwd,
-                                status="completed",
-                                combo=sc,
-                                attempt=1,
-                                code_deps=merged,
-                                no_metrics=True,
-                                **kept,
-                                submitit=prior.get("submitit"),
-                            )
-                            _done_with_prior(root, where)
-
-                        return None, deps, reused_none
+            reused = self._reuse_prior(
+                sc, key, chash, deps, resolved, strict, cwd, write_status
+            )
+            if reused is _COMPUTE:
+                return _COMPUTE, deps, None
+            if reused is not None:
+                return reused[0], deps, reused[1]
 
         # (1.4) content-addressed cache: reuse a cell computed under the same
         # resolved config, task source AND project code in ANY working_dir. Keyed on the
@@ -2421,6 +2304,198 @@ class _TaskRunner:
                 return cached, deps, cache_hit
 
         return _COMPUTE, deps, None
+
+    def _reuse_prior(self, sc, key, chash, deps, resolved, strict, cwd, write_status):
+        """The resume step of `_settle` for cell ``sc`` (key ``key``): its
+        completed prior records (`_PriorCells.candidates`, newest first) are
+        tried in turn, and the first that is the cell's own
+        (`_prior_record`) and passes the guard below is reused: its value
+        and the function that records the reuse in this cell's dir. A
+        record whose fingerprints all match comes before one with none to
+        compare (a sweep from before them), which is reused only when no
+        record matches; of each kind, the newest. None when none is reused
+        (the first refusal is warned about, in the job); `_COMPUTE` for a
+        cell the driver must not judge (strict, a project-code record that
+        lacks a file the prior names).
+
+        A record is reused only if the resolved config, the task source AND
+        the project code the task reaches all match its own. A hash the
+        record lacks (a pre-fingerprint sweep) cannot be checked, so it is
+        no reason to re-run: legacy sweeps still resume. One this run lacks
+        while the record has it cannot be shown to match: a config that
+        cannot be resolved runs the cell, with a warning (the job defines
+        the config); the driver (``strict``) leaves it to the job."""
+        import warnings
+
+        from ._resume import changed_project_code
+
+        root = Path(self.prior_manifest.root)
+        refusal = None  # what kept the newest record from reuse, if none is
+        unchecked_ones = []  # records with no config fingerprint: legacy
+        for where in self.prior_manifest.candidates(key):
+            cell_dir = root / where
+            prior = self._prior_record(cell_dir, sc)
+            if prior is None:
+                continue
+            prior_config = prior.get("config_hash")
+            prior_code = prior.get("code_hash")
+            prior_deps = prior.get("code_deps")
+            config_changed = (
+                prior_config is not None and chash is not None and prior_config != chash
+            )
+            code_changed = (
+                prior_code is not None
+                and self.code_hash is not None
+                and prior_code != self.code_hash
+            )
+            # Judged on the files both records have, on any Python version
+            # (for one exception, see its docstring); None when they cannot
+            # be compared (a sidecar from before the field, an unknown
+            # record).
+            changed_deps = changed_project_code(prior_deps, deps)
+            deps_changed = bool(changed_deps)
+            if strict and prior_deps is not None and not _covers(deps, prior_deps):
+                return _COMPUTE
+            # A prior result computed under a config fingerprint cannot be
+            # shown to be this config's when this one has none (it cannot be
+            # resolved, or serialized): the cell runs, as the job defines
+            # it, rather than return a result its config cannot be checked
+            # against.
+            unchecked = prior_config is not None and chash is None
+            if strict and (
+                unchecked
+                or (prior_code is not None and self.code_hash is None)
+                or (prior_deps is not None and changed_deps is None)
+                or config_changed
+                or code_changed
+                or deps_changed
+            ):
+                continue  # not reused here; the job, or the cache, may
+            if unchecked:
+                refusal = refusal or (
+                    f"resume: cell {key!r}: its config could not be "
+                    f"{_config_failure(resolved)}; its prior result cannot be "
+                    "checked against it, so it runs instead of being reused."
+                )
+                continue
+            if config_changed or code_changed or deps_changed:
+                parts = []
+                if config_changed:
+                    parts.append("config")
+                if code_changed:
+                    parts.append("task code")
+                if deps_changed:
+                    # Name where the change is, so the user sees which
+                    # helper or constant the edit was in.
+                    parts.append(f"code the task reaches ({', '.join(changed_deps)})")
+                refusal = refusal or (
+                    f"resume: cell {key!r} was completed under a different "
+                    f"{' and '.join(parts)} (fingerprint mismatch); re-running it "
+                    "instead of reusing the cached result."
+                )
+                continue
+            if prior_config is None:
+                # No config fingerprint to compare: a record from before
+                # them, reused only if no record of this cell matches.
+                unchecked_ones.append((cell_dir, where, prior))
+                continue
+            reuse = self._reuse(
+                cell_dir, where, prior, sc, chash, deps, cwd, write_status
+            )
+            if reuse is not None:
+                return reuse
+        for cell_dir, where, prior in unchecked_ones:
+            reuse = self._reuse(
+                cell_dir, where, prior, sc, chash, deps, cwd, write_status
+            )
+            if reuse is not None:
+                return reuse
+        if refusal is not None:
+            # warn <- here <- _settle <- __call__ <- its caller
+            warnings.warn(refusal, UserWarning, stacklevel=4)
+        return None
+
+    def _reuse(self, cell_dir, where, prior, sc, chash, deps, cwd, write_status):
+        """``(value, record)`` reusing the completed ``prior`` record in
+        ``cell_dir`` (``where`` under the sweep root) for cell ``sc``, or
+        None when it holds no result: no metrics file, and no record that
+        its task returned None. ``cwd`` is the cell's dir and
+        ``write_status`` its record's writer, as `_settle` has them."""
+        from ._resume import merge_project_records, wrote_no_metrics
+        from ._sweep_io import (
+            METRICS_FILE,
+            read_metrics_sidecar,
+            remove_sidecar,
+            write_metrics_sidecar,
+        )
+
+        # A reused cell's result was computed under the prior record's
+        # fingerprint: keep it where this run has none (a task whose source
+        # cannot be read), or a later resume under other code would have
+        # nothing to compare and would reuse it (#396). A config without one
+        # is never reused over a prior with one (`_reuse_prior`), so `chash`
+        # is the prior's (or, for a record from before fingerprints, its
+        # first).
+        kept = {
+            "config_hash": chash,
+            "code_hash": (
+                self.code_hash if self.code_hash is not None else prior.get("code_hash")
+            ),
+        }
+        root = self.prior_manifest.root
+        merged = merge_project_records(prior.get("code_deps"), deps)
+        cached = read_metrics_sidecar(cell_dir)
+        if cached is not None:
+            # Refresh THIS job dir so its metrics/status match the config
+            # Hydra just wrote here: a reused cell's dir is another (or an
+            # entry set aside), and a dir a prior sweep filled with a
+            # DIFFERENT cell keeps stale metrics otherwise, which the
+            # manifest and an offline load_from_dir would mis-key.
+
+            def reused():
+                written = write_metrics_sidecar(cwd, cached)
+                # Keep the reused cell's prior record (see
+                # merge_project_records): writing this run's keys would
+                # declare it checked against code it was not compared with,
+                # and dropping the record would let a later resume reuse the
+                # cell unchecked.
+                write_status(
+                    cwd,
+                    status="completed",
+                    combo=sc,
+                    attempt=1,
+                    code_deps=merged,
+                    metrics=written,
+                    **kept,
+                    # The job that computed it, whose log holds that
+                    # computation (#345).
+                    submitit=prior.get("submitit"),
+                )
+                _done_with_prior(root, where)
+
+            return cached, reused
+        if wrote_no_metrics(prior):
+            # Its task returned None, so it wrote no metrics file, and its
+            # record says so (#364): reused as completed with no metrics,
+            # rather than run again (#373). A metrics file in this dir is
+            # not its result.
+
+            def reused_none():
+                remove_sidecar(cwd / METRICS_FILE)
+                write_status(
+                    cwd,
+                    status="completed",
+                    combo=sc,
+                    attempt=1,
+                    code_deps=merged,
+                    no_metrics=True,
+                    **kept,
+                    submitit=prior.get("submitit"),
+                )
+                _done_with_prior(root, where)
+
+            return None, reused_none
+        return None
 
     @staticmethod
     def _prior_record(cell_dir: Path, combo: dict) -> dict | None:

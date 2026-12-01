@@ -96,21 +96,37 @@ def _driver_launcher(monkeypatch, driver):
 _TEXTS = st.sampled_from(["module a changed", "past the file cap", "other"])
 
 
+@st.composite
+def _resumes(draw):
+    """A resume over a reordered grid (#359): the prior run's grid (a subset
+    of the seeds, in some order), this run's grid (every seed, in some
+    order), and the seeds whose prior result is reusable (each had a prior
+    cell). In the prior run seed ``s`` was in dir ``prior.index(s)``; in
+    this one, ``grid.index(s)``: a reusable cell may take the dir another
+    cell's prior result is in."""
+    n = draw(st.integers(min_value=1, max_value=6))
+    seeds = list(range(n))
+    prior = draw(st.permutations(seeds))
+    prior = prior[: draw(st.integers(min_value=0, max_value=n))]
+    grid = draw(st.permutations(seeds))
+    reusable = draw(st.sets(st.sampled_from(prior))) if prior else set()
+    return prior, grid, reusable
+
+
 @settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@given(
-    n=st.integers(1, 6),
-    data=st.data(),
-)
+@given(scenario=_resumes(), data=st.data())
+# The reported case: [3,1,2] resumed after [1,2,3], seed 1 left to its job.
+@example(scenario=([1, 2, 3], [3, 1, 2], {2, 3}), data=None)
 def test_the_driver_settles_every_reusable_cell_and_shows_what_judging_them_said(
-    monkeypatch, n, data
+    monkeypatch, scenario, data
 ):
-    """Over any cells, those that need no job are all settled (a resume
-    reads each completed cell from where it set it aside before the launch,
-    so no settled cell can rewrite a dir a job still reads, #359), but one
-    whose writes fail, which is submitted; every cell is judged before any
-    is written; and the warnings judging the settled cells gave are shown,
-    once per text, where those of a submitted cell are not (its job gives
-    them).
+    """Over any resume of a reordered grid, every cell that needs no job is
+    settled, whatever dir it takes (a resume reads each completed cell from
+    where it set it aside before the launch, so no settled cell can rewrite
+    a dir a job still reads its prior result from, #359), but one whose
+    writes fail, which is submitted; every cell is judged before any is
+    written; and the warnings judging the settled cells gave are shown, once
+    per text, where those of a submitted cell are not (its job gives them).
 
     Regression: 0.20.0 (#359, f020fe7): settled cells took dirs that a cell
     left to its job read its prior result from; that was guarded by
@@ -120,15 +136,19 @@ def test_the_driver_settles_every_reusable_cell_and_shows_what_judging_them_said
     pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import warnings
 
-    cells = range(n)
-    reusable = data.draw(st.sets(st.sampled_from(cells)))
-    broken = data.draw(st.sets(st.sampled_from(cells)))
-    said = {i: data.draw(st.lists(_TEXTS, max_size=2)) for i in cells}
+    _, grid, reusable_seeds = scenario
+    cells = range(len(grid))
+    reusable = {n for n, seed in enumerate(grid) if seed in reusable_seeds}
+    if data is None:  # the reported case: nothing else goes wrong
+        broken, said = set(), {}
+    else:
+        broken = data.draw(st.sets(st.sampled_from(cells)))
+        said = {i: data.draw(st.lists(_TEXTS, max_size=2)) for i in cells}
     driver = _Driver(reusable, said, broken)
     launcher = _driver_launcher(monkeypatch, driver)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        settled = set(launcher._settled_in_driver([[f"seed={s}"] for s in cells], 0))
+        settled = set(launcher._settled_in_driver([[f"seed={s}"] for s in grid], 0))
     assert settled == reusable - broken
     judged = [i for what, i in driver.log if what == "judge"]
     written = [i for what, i in driver.log if what == "write"]
@@ -139,7 +159,7 @@ def test_the_driver_settles_every_reusable_cell_and_shows_what_judging_them_said
     shown = [
         str(w.message) for w in caught if "could not be settled" not in str(w.message)
     ]
-    expected = {t for i in settled for t in said[i]}
+    expected = {t for i in settled for t in said.get(i, ())}
     assert sorted(shown) == sorted(expected)
 
 
