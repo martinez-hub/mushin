@@ -44,9 +44,22 @@ from mushin.workflows import MultiRunMetricsWorkflow
 _SETTINGS = settings(
     deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
-_COUNT = itertools.count()
 _RESOLVER = f"mushin_test_count_{uuid.uuid4().hex[:8]}"
-OmegaConf.register_new_resolver(_RESOLVER, lambda: f"c{next(_COUNT)}")
+
+
+@pytest.fixture(autouse=True)
+def _counting_resolver():
+    """Register the counting resolver only while this module's tests run.
+
+    Registered at import, it stayed in OmegaConf's resolver table for the
+    whole session (pytest imports every module to collect it), and Hydra's
+    joblib launcher pickles that table to its workers: the closure's
+    itertools.count cannot be pickled, so every joblib sweep later in the
+    run failed before any job started."""
+    count = itertools.count()
+    OmegaConf.register_new_resolver(_RESOLVER, lambda: f"c{next(count)}")
+    yield
+    OmegaConf.clear_resolver(_RESOLVER)
 
 
 class _Seeded(MultiRunMetricsWorkflow):
