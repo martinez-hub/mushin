@@ -137,7 +137,7 @@ jobs:
         if: ${{ !cancelled() && !matrix.prerelease && steps.sync.outcome == 'success' }}
         run: |
           uv run --no-sync python -c "import torchvision, pycocotools"
-          uv run --no-sync pytest tests/ -m real_data -p no:cacheprovider
+          uv run --no-sync pytest tests/ -m real_data --hypothesis-profile ci -p no:cacheprovider
 
       # A scheduled job whose failure only appears in the Actions tab is a job
       # nobody reads. File an issue — and reuse the open one rather than posting a

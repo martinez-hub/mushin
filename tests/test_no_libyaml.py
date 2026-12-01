@@ -47,7 +47,10 @@ def outcome(path):
     try:
         return ["returns", repr(read_hydra_job(path))]
     except Exception as e:
-        return ["raises", type(e).__name__]
+        # The cause too: load_yaml's contract wraps a parse failure in
+        # YamlReadError, so the cause says which check refused the file.
+        cause = type(e.__cause__).__name__ if e.__cause__ is not None else None
+        return ["raises", type(e).__name__, cause]
 
 
 ds = MultiRunMetricsWorkflow().load_from_dir(sys.argv[3], "mushin_metrics.json")
@@ -141,7 +144,9 @@ def test_a_sweep_reads_back_alike_without_libyaml(tmp_path, restore_config_group
     reads = hidden["reads"]
     assert [r[0] for r in reads[:4]] == ["returns"] * 4
     assert reads[4] == ["returns", "(3, None)"]  # the interpolation resolved
-    assert reads[-2:] == [["raises", "RecursionError"]] * 2
+    # Too deeply nested: refused by the nesting guard (its RecursionError,
+    # wrapped as load_yaml's contract says), not by a parser crash.
+    assert reads[-2:] == [["raises", "YamlReadError", "RecursionError"]] * 2
     model = hidden["dataset"]["coords"]["model"]["data"]
     assert model == ["small", "big"]  # keyed by the choices read from hydra.yaml
     assert hidden["dataset"]["data_vars"]["w"]["data"] == [[4.0, 8.0], [8.0, 16.0]]
