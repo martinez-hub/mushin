@@ -453,6 +453,15 @@ Code written against hydra-zen's pieces keeps working in this release:
   hydra-zen's `HydraZenValidationError`, so an `except` for that one still
   catches it. Catch `ConfigValidationError`, a `ValueError`.
 
+## Inside a Hydra app
+
+`run()` can be called from the body of a `@hydra.main` app, as often as you
+like. Each sweep is launched with Hydra's global state set aside, and the
+app's is put back afterwards, an error included: its `HydraConfig`, its
+initialized Hydra (with its config search path), its `ConfigStore` and the
+logging it configured, so its own log keeps getting its lines. Each sweep
+logs to its jobs' logs as it would outside an app.
+
 ## Hydra 1.4
 
 mushin runs on hydra-core 1.3 and 1.4. `run()` launches each sweep through

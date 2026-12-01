@@ -443,16 +443,108 @@ def initialized(
     (`_task_config`, `store_config`) under ``config_name``, and Hydra
     initialized with no config dir, ``job_name`` and ``version_base`` (what a
     caller passed to ``run()``; `version_base_kwargs`). Yields
-    ``GlobalHydra.instance()``; ``initialize`` clears Hydra's global state on
-    the way out. The config stays stored, for the next store to replace."""
+    ``GlobalHydra.instance()``. The caller's Hydra state is left as it was
+    found, on an error too (`callers_hydra_state`), so this runs inside a
+    ``@hydra.main`` app as well. The config stays stored, for the next store
+    to replace."""
     from hydra import initialize
     from hydra.core.global_hydra import GlobalHydra
 
-    store_config(config_name, _task_config(config, to_dictconfig))
-    with initialize(
-        config_path=None, job_name=job_name, **version_base_kwargs(version_base)
-    ):
-        yield GlobalHydra.instance()
+    with callers_hydra_state():
+        store_config(config_name, _task_config(config, to_dictconfig))
+        with initialize(
+            config_path=None, job_name=job_name, **version_base_kwargs(version_base)
+        ):
+            yield GlobalHydra.instance()
+
+
+@contextlib.contextmanager
+def callers_hydra_state() -> Iterator[None]:
+    """Hydra's process-wide state as the caller had it, put back on the way
+    out, the objects themselves, whatever happened inside.
+
+    Inside a ``@hydra.main`` app, Hydra is initialized (GlobalHydra holds the
+    app's Hydra, and its config search path) and its HydraConfig holds the
+    app's config, while the body runs. Hydra's ``initialize``, which
+    `initialized` needs, refuses an initialized GlobalHydra ("GlobalHydra is
+    already initialized"), so a run() in an app failed; mushin has launched
+    through it since before it had a launch of its own (hydra-zen's launch
+    did the same). Here the caller's GlobalHydra is cleared for the launch,
+    and given its Hydra back after.
+
+    A launcher whose jobs run in this process (joblib with ``n_jobs=1``, or
+    its threading backend) installs the driver's Singleton state in each job
+    (``Singleton.set_state``): a deep copy, so the HydraConfig, the
+    ConfigStore and the rest were new objects once the launch returned, the
+    HydraConfig holding the sweep's config. Hydra's singleton table
+    (``Singleton._instances``) gets the caller's objects back, so a reference
+    the caller holds stays live, and so does Hydra's plugin registry
+    (``set_state`` rescans for plugins, and on Hydra 1.4 the plugins
+    registered twice warn); one the launch created (Plugins, on a first
+    launch) is kept. The HydraConfig gets its config back: Hydra's own jobs
+    restore it only on the object current at their end.
+
+    In an app, the logging the app configured is put back too: the launch
+    configures logging Hydra's way for itself and each job (with
+    ``with_log_configuration``, run()'s default), which replaced the app's
+    handlers with the last job's, so the app's own log stopped receiving its
+    lines. Outside an app, logging is left as the launch configured it, as
+    before."""
+    from hydra.core.global_hydra import GlobalHydra
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.singleton import Singleton
+
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    instances = dict(Singleton._instances)
+    global_hydra = instances.get(GlobalHydra)
+    callers_hydra = None if global_hydra is None else global_hydra.hydra
+    logging_state = None if callers_hydra is None else _logging_state()
+    if global_hydra is not None:
+        global_hydra.clear()
+    try:
+        yield
+    finally:
+        Singleton._instances = {**Singleton._instances, **instances}
+        if global_hydra is None:
+            # As Hydra's `initialize` leaves it: no GlobalHydra.
+            Singleton._instances.pop(GlobalHydra, None)
+        else:
+            global_hydra.hydra = callers_hydra
+        hydra_config.cfg = callers_cfg
+        if logging_state is not None:
+            _restore_logging(logging_state)
+
+
+def _logging_state() -> list[tuple[Any, list, int, bool, bool]]:
+    """Each logger's handlers, level, ``propagate`` and ``disabled``, the
+    root logger's included, for `_restore_logging`."""
+    import logging
+
+    loggers = [
+        logging.getLogger(),
+        *(
+            logger
+            for logger in list(logging.Logger.manager.loggerDict.values())
+            if isinstance(logger, logging.Logger)
+        ),
+    ]
+    return [
+        (logger, list(logger.handlers), logger.level, logger.propagate, logger.disabled)
+        for logger in loggers
+    ]
+
+
+def _restore_logging(state: list[tuple[Any, list, int, bool, bool]]) -> None:
+    """Put back what `_logging_state` took. ``logging.config.dictConfig``,
+    which Hydra configures logging with, closed the handlers it replaced; a
+    file handler reopens its file (to append) at its next record, and a
+    stream handler never closed its stream."""
+    for logger, handlers, level, propagate, disabled in state:
+        logger.handlers = handlers
+        logger.setLevel(level)
+        logger.propagate = propagate
+        logger.disabled = disabled
 
 
 def launch(
@@ -497,24 +589,8 @@ def launch(
     fields_before = (
         len(dataclasses.fields(config)) if dataclasses.is_dataclass(config) else 0
     )
-    from hydra.core.hydra_config import HydraConfig
-    from hydra.core.singleton import Singleton
-
-    # The caller's Hydra state, which the launch must leave as it found it.
-    # A launcher whose jobs run in this process (joblib with `n_jobs=1`, or
-    # its threading backend) installs the driver's Singleton state in each
-    # job (`Singleton.set_state`): a deep copy, so the HydraConfig, the
-    # ConfigStore and the rest are new objects once the launch returns, the
-    # HydraConfig holding the sweep's config. A `@hydra.main` app calling
-    # run() lost its own HydraConfig, and a later read of a `${hydra:...}`
-    # override resolved against the sweep's. The objects themselves are put
-    # back, not copies, so a reference the caller holds stays live, and so
-    # is Hydra's plugin registry (`set_state` rescans for plugins, and on
-    # Hydra 1.4 the plugins registered twice warn). The HydraConfig object
-    # is the one Hydra's own jobs set and restore, but a launch that
-    # replaces it leaves the sweep's config in the original too.
-    hydra_config = HydraConfig.instance()
-    callers_cfg = hydra_config.cfg
+    # `initialized` leaves the caller's Hydra state as it found it, the
+    # jobs' replacement of it included (`callers_hydra_state`).
     with initialized(
         config,
         to_dictconfig=to_dictconfig,
@@ -524,22 +600,12 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        # Taken inside `initialized`, and put back before it exits, which
-        # then restores GlobalHydra from the backup it took, as it would
-        # have without the launch replacing it.
-        instances = dict(Singleton._instances)
-        try:
-            jobs = hydra.multirun(
-                config_name=config_name,
-                task_function=task_function,
-                overrides=list(overrides),
-                with_log_configuration=with_log_configuration,
-            )
-        finally:
-            # A singleton the launch created (Plugins, on a first launch) is
-            # kept: only the replaced ones go back.
-            Singleton._instances = {**Singleton._instances, **instances}
-            hydra_config.cfg = callers_cfg
+        jobs = hydra.multirun(
+            config_name=config_name,
+            task_function=task_function,
+            overrides=list(overrides),
+            with_log_configuration=with_log_configuration,
+        )
     if fields_before and not dataclasses.fields(config):
         import warnings
 
