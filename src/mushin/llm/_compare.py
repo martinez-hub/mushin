@@ -13,6 +13,7 @@ import numpy as np
 from torchmetrics import Metric as TorchMetric
 
 from mushin.benchmark._aggregate import to_dataset
+from mushin.benchmark._inference import _as_float
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _CORRECTIONS,
@@ -99,7 +100,9 @@ def _score_one(
     scores = []
     for i, (o, r) in enumerate(zip(outputs, refs, strict=True)):
         try:
-            scores.append(float(m(o, r, seed=seed) if pass_seed else m(o, r)))
+            # _as_float, as for a battery metric: a score returned as a
+            # one-element array or list is that one number.
+            scores.append(_as_float(m(o, r, seed=seed) if pass_seed else m(o, r)))
         except Exception as e:
             msg = f"metric {base!r} failed on example {i}: {e}"
             try:

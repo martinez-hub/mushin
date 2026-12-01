@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable
 
+import numpy as np
 import torch
 from torchmetrics import Metric
 
@@ -33,26 +34,51 @@ def _to_device(obj, device: torch.device):
 
 
 def _as_float(v) -> float:
-    """Coerce one scalar metric value to a float. (The COCO ``-1.0`` 'not
-    applicable' sentinel is normalized to ``NaN`` upstream, inside the detection
-    mAP battery (not here) so it is not applied to metrics like the IoU variants
-    whose range legitimately includes ``-1``.)"""
-    # torch tensors expose numel(); numpy arrays expose an int .size — guard both
-    # (and any list) so a non-scalar gives the crafted message, not a raw cast error.
-    n = None
-    if isinstance(v, torch.Tensor):
-        n = v.numel()
-    elif isinstance(getattr(v, "size", None), int):  # numpy array/scalar
-        n = v.size
-    elif isinstance(v, (list, tuple)):
-        n = len(v)
-    if n is not None and n != 1:
+    """Coerce one metric value to a float.
+
+    A number passes through. So does any container holding exactly one value,
+    whatever its shape: a tensor or numpy array of size 1 (``(1,)``, ``(1, 1)``,
+    0-d), a numpy scalar, or a one-element list or tuple, nested to any depth.
+    Its value is read with ``.item()``: ``float()`` of a 1-d numpy array is
+    deprecated (NumPy 1.25) and an error from NumPy 2.5, so a metric returning
+    ``np.array([0.5])`` would otherwise warn or fail by NumPy release. A value
+    holding any other number of elements, or one that is not a number, raises
+    ``TypeError`` saying so.
+
+    (The COCO ``-1.0`` 'not applicable' sentinel is normalized to ``NaN``
+    upstream, inside the detection mAP battery (not here) so it is not applied
+    to metrics like the IoU variants whose range legitimately includes ``-1``.)
+    """
+    x, outer = v, ()  # outer: the one-element list/tuple dims unwrapped so far
+    while isinstance(x, (list, tuple)) and len(x) == 1:
+        x, outer = x[0], (*outer, 1)
+    # A torch tensor's size is numel(); a numpy array's or scalar's is an int
+    # `.size`; a list or tuple left here has another length than one.
+    shape = None
+    if isinstance(x, torch.Tensor):
+        shape, size = tuple(x.shape), x.numel()
+    elif isinstance(getattr(x, "size", None), int) and hasattr(x, "item"):
+        shape, size = tuple(getattr(x, "shape", ())), x.size
+    elif isinstance(x, (list, tuple)):
+        try:  # a regular nesting's full shape, for the message
+            shape = np.shape(x)
+        except (TypeError, ValueError):  # ragged, or elements numpy cannot read
+            shape = (len(x),)
+        size = len(x)
+    if shape is not None:
+        if size != 1:
+            raise TypeError(
+                f"metric produced a non-scalar value of shape {(*outer, *shape)}; "
+                "battery metrics must return scalar values per key"
+            )
+        x = x.item()
+    try:
+        return float(x)
+    except (TypeError, ValueError) as e:
         raise TypeError(
-            f"metric produced a non-scalar value of shape "
-            f"{tuple(getattr(v, 'shape', (n,)))}; "
-            "battery metrics must return scalar values per key"
-        )
-    return float(v)
+            f"metric produced {v!r}, which is not a number; battery metrics "
+            "must return scalar values per key"
+        ) from e
 
 
 def expand_metric_value(name: str, value) -> dict[str, float]:

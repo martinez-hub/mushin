@@ -927,3 +927,22 @@ def test_item_p_is_corrected_within_each_metric_not_across_metrics():
     # The two families differ from one family of six, so the check discriminates.
     one_family = holm_correction(comps["item_p"].to_numpy())
     assert not np.allclose(comps["item_p_corrected"].to_numpy(), one_family)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("wrap", [np.array, lambda v: [v]], ids=["ndarray", "list"])
+def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
+    """A plain-callable metric returning its score as a one-element array or
+    list scores that number, under -W error too (float() of a 1-d numpy array
+    is deprecated in NumPy 1.25 and an error from NumPy 2.5)."""
+
+    def wrapped(output, reference):
+        return wrap([exact(output, reference)])
+
+    def system(inputs, seed):
+        return ["yes" if (i + seed) % 3 else "no" for i in inputs]
+
+    data = _data()
+    plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
+    boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
+    assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
