@@ -507,26 +507,39 @@ def test_a_result_submitit_could_not_save_fails_its_cell(tmp_path, on_error):
     assert not (wd / "0" / "mushin_metrics.json").exists()
 
 
-def test_a_dead_job_leaves_another_cells_record_in_a_reused_dir(tmp_path, monkeypatch):
+def test_a_dead_job_replaces_another_cells_record_in_a_reused_dir(
+    tmp_path, monkeypatch
+):
     """A second sweep over other values reuses the first one's numbered dirs.
-    Its job 1 dies before its cell starts. The dir's record, metrics and any
-    checkpoint are the first sweep's cell: recording this cell over them would
-    let a resume take that checkpoint for this cell's, so they stay, and the
-    cell fails for this run. A resume then starts it afresh."""
+    Its job 1 dies before its cell starts. This run's failure of seed 6
+    replaces the first sweep's record of seed 1 there, and its metrics go;
+    the checkpoint seed 1 left is marked another cell's, so no attempt of
+    seed 6 is handed it. A resume then starts seed 6 afresh, its second
+    attempt.
+
+    Regression: before, the first sweep's record stayed beside this run's
+    snapshot, which only a reload that set it aside read as this run's."""
+    from mushin._resume import discover_last_ckpt, read_cell_status
+
     wd = tmp_path / "s"
     tasks.die_when_told.run(seed=multirun([0, 1, 2]), working_dir=str(wd), **LOCAL)
+    (wd / "1" / "last.ckpt").write_text("seed 1's weights")
     monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
     second = dict(seed=multirun([5, 6, 7]), working_dir=str(wd), **LOCAL)
     with pytest.warns(UserWarning, match=r"failed: \['seed=6'\]"):
         tasks.die_when_told.run(
             on_error="nan", overrides=[tasks.DIE_BEFORE_START], **second
         )
-    record = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
-    assert record["status"] == "completed" and record["combo"] == {"seed": 1}
-    assert (wd / "1" / "mushin_metrics.json").exists()
-    # Beside them, this run's snapshot of seed 6's job, so a reload sets the
-    # first sweep's record aside and takes the cell's end from this run (#406).
-    this_run = json.loads((wd / "0" / "mushin_cell_status.json").read_text())
+    record = read_cell_status(wd / "1")
+    this_run = read_cell_status(wd / "0")
+    assert (record["status"], record["combo"], record["attempt"]) == (
+        "failed",
+        {"seed": 6},
+        1,
+    )
+    assert record["run_id"] == this_run["run_id"]
+    assert not (wd / "1" / "mushin_metrics.json").exists()
+    assert discover_last_ckpt(wd / "1") is None  # seed 1's, marked
     assert (
         snapshot_run_stamp(wd / "1" / ".hydra" / "hydra.yaml") == (this_run["run_id"])
     )
@@ -534,38 +547,43 @@ def test_a_dead_job_leaves_another_cells_record_in_a_reused_dir(tmp_path, monkey
     monkeypatch.delenv("MUSHIN_TEST_DIE_BEFORE_START")
     again = tasks.die_when_told.run(resume=True, **second)
     assert again["v"].values.tolist() == [5.0, 6.0, 7.0]
-    record = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
-    assert record["combo"] == {"seed": 6} and record["attempt"] == 1
+    record = read_cell_status(wd / "1")
+    assert record["combo"] == {"seed": 6} and record["attempt"] == 2
 
 
-def test_a_dead_job_leaves_this_cells_earlier_result_for_a_resume(
-    tmp_path, monkeypatch
-):
-    """An earlier run's completed record of the same cell, under the same
-    config and code, is what a resume reuses: a job that dies before its cell
-    starts fails the cell for its own run and leaves that result alone,
-    beside its own run's snapshot, so a reload counts the cell failed."""
+def test_a_dead_job_replaces_this_cells_earlier_result(tmp_path, monkeypatch):
+    """A run that is not a resume submits every cell, so an earlier run's
+    result in a cell's dir is not this run's: when the cell's job dies
+    before its cell starts, this run's failure replaces that result, and a
+    resume runs the cell again rather than reuse what this run failed.
+
+    Regression: before, the earlier run's completed record stayed beside
+    this run's snapshot, and a resume reused it."""
+    from mushin._resume import read_cell_status
+
     wd = tmp_path / "s"
     sweep = dict(seed=multirun([0, 1, 2]), working_dir=str(wd), **LOCAL)
     first = tasks.die_when_told.run(**sweep)
-    first_run = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
+    first_run = read_cell_status(wd / "1")
     monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
     with pytest.warns(UserWarning, match=r"failed: \['seed=1'\]"):
         tasks.die_when_told.run(
             on_error="nan", overrides=[tasks.DIE_BEFORE_START], **sweep
         )
-    record = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
-    assert record["status"] == "completed"
-    # The first run's record, beside the second run's snapshot (#406).
-    second_run = json.loads((wd / "0" / "mushin_cell_status.json").read_text())
-    assert record["run_id"] == first_run["run_id"] != second_run["run_id"]
+    record = read_cell_status(wd / "1")
+    second_run = read_cell_status(wd / "0")
+    assert record["status"] == "failed" and record["attempt"] == 2
+    assert record["run_id"] == second_run["run_id"] != first_run["run_id"]
+    assert not (wd / "1" / "mushin_metrics.json").exists()
     assert (
         snapshot_run_stamp(wd / "1" / ".hydra" / "hydra.yaml") == (second_run["run_id"])
     )
     monkeypatch.delenv("MUSHIN_TEST_DIE_BEFORE_START")
     again = tasks.die_when_told.run(resume=True, **sweep)
-    # The first run's result, reused; the second run recomputed the others.
-    assert again["pid"].values[1] == first["pid"].values[1]
+    # Seed 1 ran again; the second run's other cells were reused.
+    assert again["v"].values.tolist() == [0.0, 1.0, 2.0]
+    assert again["pid"].values[1] != first["pid"].values[1]
+    assert read_cell_status(wd / "1")["status"] == "completed"
 
 
 def _combos(cells: list[dict]) -> list[str]:
@@ -1471,31 +1489,88 @@ def test_resume_shows_a_resubmitted_cell_queued(tmp_path, monkeypatch, mushin_lo
     assert _show(wd) == {0: "completed", 1: "completed", 2: "completed"}
 
 
-def test_dead_before_start_over_an_earlier_terminal_record(
-    tmp_path, monkeypatch, mushin_local
+@pytest.mark.parametrize("snapshot", ["written", "not written"])
+@pytest.mark.parametrize("earlier", ["failed", "completed", "another combo"])
+def test_dead_before_start_over_an_earlier_record_fails_in_this_run(
+    tmp_path, monkeypatch, mushin_local, earlier, snapshot
 ):
-    """A resubmitted job dies before its runner, in a dir holding the first
-    run's failure, which the driver does not overwrite. The cell is queued
-    until the job has ended; then, its launch no longer read (a local job's
-    process has exited), the dir's earlier record shows."""
+    """A resumed job dies before its runner starts, in a dir an earlier run
+    left an end in: its own failure, a result the resume cannot reuse (the
+    config changed), or another cell's result. The cell is queued until the
+    job has ended; then this run's failure replaces the earlier end, so the
+    manifest, `show`, a reload and a later resume all take the cell as
+    failed in this run, and the later resume runs it; also when the driver
+    cannot replace the earlier run's `.hydra/` snapshot, which may be
+    another cell's: the reload keys the cell by its record.
+
+    Regression: none released; found in review: the driver left an earlier
+    record that already said 'failed' in place, so a reload reported the
+    cell as not run while the manifest said failed, and an earlier result
+    beside this run's snapshot."""
+    import warnings
+
+    from mushin._sweep_io import combo_key
+
     wd = tmp_path / "s"
     sweep = dict(seed=multirun([0, 1, 2]), working_dir=str(wd), **LOCAL)
-    monkeypatch.setenv("MUSHIN_TEST_DIE", "1")
-    with pytest.warns(UserWarning, match="failed"):
+    if earlier == "failed":
+        monkeypatch.setenv("MUSHIN_TEST_DIE", "1")
+        with pytest.warns(UserWarning, match="failed"):
+            tasks.die_when_told.run(on_error="nan", **sweep)
+        monkeypatch.delenv("MUSHIN_TEST_DIE")
+        overrides = [tasks.DIE_BEFORE_START]
+    elif earlier == "completed":
         tasks.die_when_told.run(on_error="nan", **sweep)
-    first = (wd / "1" / "mushin_cell_status.json").read_text()
-    monkeypatch.delenv("MUSHIN_TEST_DIE")
+        # Another config: the resume cannot reuse the earlier results.
+        overrides = [tasks.DIE_BEFORE_START, "+note=changed"]
+    else:
+        # Another grid in the same dir: dir 1 holds seed 6's result.
+        tasks.die_when_told.run(
+            on_error="nan", **{**sweep, "seed": multirun([5, 6, 7])}
+        )
+        overrides = [tasks.DIE_BEFORE_START]
+    before = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
     monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
     seen = _watch(monkeypatch, mushin_local, wd)
-    with pytest.warns(UserWarning, match="failed"):
-        tasks.die_when_told.run(
-            on_error="nan", resume=True, overrides=[tasks.DIE_BEFORE_START], **sweep
+    with monkeypatch.context() as m, warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a changed config warns; the cell fails
+        if snapshot == "not written":
+            from mushin import workflows
+
+            def unwritable(*args, **kwargs):
+                raise OSError(28, "No space left on device")
+
+            m.setattr(workflows, "_write_run_snapshot", unwritable)
+        ds = tasks.die_when_told.run(
+            on_error="nan", resume=True, overrides=overrides, **sweep
         )
+    monkeypatch.delenv("MUSHIN_TEST_DIE_BEFORE_START")
     assert seen["before"][1] == "queued"
-    assert len(seen["launches after"]) == 1  # still there after `_wait`
     assert seen["after"][1] == "failed"
-    assert (wd / "1" / "mushin_cell_status.json").read_text() == first
+    assert np.isnan(ds["v"].values[1])
+
+    record = json.loads((wd / "1" / "mushin_cell_status.json").read_text())
+    assert record["status"] == "failed" and record["combo"] == {"seed": 1}
+    assert record["run_id"] != before.get("run_id")
+    # The attempt counted over the earlier record of this cell, as the
+    # job's runner counts it; 1 over another cell's.
+    expected = before["attempt"] + 1 if before["combo"] == {"seed": 1} else 1
+    assert record["attempt"] == expected
+    assert not (wd / "1" / "mushin_metrics.json").exists()
+    error = (wd / "1" / "mushin_error.txt").read_text()
+    assert "ended before its runner started (state: " in error
+    assert _cells(wd)[combo_key({"seed": 1})] == "failed"
     assert _show(wd)[1] == "failed" and _launches(wd) == []
+    reloaded = _reloaded(wd)
+    assert [f["combo"] for f in reloaded.failures] == ["seed=1"]
+    assert np.isnan(reloaded.to_xarray()["v"].values[1])
+
+    # A later resume takes the cell as failed, and runs it.
+    again = tasks.die_when_told.run(
+        on_error="nan", resume=True, overrides=overrides[1:], **sweep
+    )
+    assert again["v"].values.tolist() == [0.0, 1.0, 2.0]
+    assert _status(wd / "1") == "completed"
 
 
 def test_dead_before_start_in_a_fresh_dir_is_queued_then_failed(
@@ -2871,24 +2946,26 @@ def test_a_job_that_dies_part_way_keeps_its_finished_cells(
     assert pids[1] == pids[2] != pids[0]  # one job, for the two cells it ran
 
 
-def test_a_dead_jobs_unreached_cell_leaves_an_earlier_runs_record(
+def test_a_dead_jobs_unreached_cell_replaces_an_earlier_runs_record(
     tmp_path, monkeypatch
 ):
     """A fresh run (not a resume) into a dir an earlier run filled, whose job
-    dies at cell 1: cell 2, never reached, keeps the earlier run's record,
-    with this run's snapshot beside it, so the reload reports it failed as
-    the run did (#406, through a job of several cells). A guard of the dead
-    path per cell; the mutant of the test above fails it too."""
+    dies at cell 1: cell 2, never reached, gets this run's failure over the
+    earlier run's record, with this run's snapshot, so the reload reports it
+    failed as the run did (#406, through a job of several cells). A guard of
+    the dead path per cell; the mutant of the test above fails it too."""
     wd = tmp_path / "s"
     sweep = dict(seed=multirun([0, 1, 2]), working_dir=str(wd), **GROUPS)
     tasks.die_when_told.run(**sweep)
-    earlier = (wd / "2" / "mushin_cell_status.json").read_text()
+    earlier = _record(wd / "2")
     monkeypatch.setenv("MUSHIN_TEST_DIE", "1")
     with pytest.warns(UserWarning, match="2 run"):
         tasks.die_when_told.run(on_error="nan", **sweep)
     this_run = _record(wd / "0")["run_id"]
-    assert this_run != json.loads(earlier)["run_id"]
-    assert (wd / "2" / "mushin_cell_status.json").read_text() == earlier
+    assert this_run != earlier["run_id"]
+    record = _record(wd / "2")
+    assert (record["status"], record["run_id"]) == ("failed", this_run)
+    assert record["attempt"] == earlier["attempt"] + 1
     assert snapshot_run_stamp(wd / "2" / ".hydra" / "hydra.yaml") == this_run
     reloaded = _reloaded(wd)
     assert _combos(reloaded.failures) == ["seed=1", "seed=2"]
