@@ -1,0 +1,581 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Property tests for fixed bugs in reloading a sweep from its directory:
+over any sequence of sweeps, resumes, failures, `sample=` and budget skips
+into one working_dir, `load_from_dir` gives what the run gave, and both give
+what a model of the sweep says; a job that died after Hydra's snapshot, a
+config-group axis, a missing config and a reused loader are covered too.
+
+Every sweep here runs on Hydra's in-process launcher, into a fresh directory
+under the test's tmp_path."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import shutil
+import tempfile
+import types
+import warnings
+from collections import UserDict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
+from omegaconf import OmegaConf
+
+from mushin import multirun
+from mushin._resume import STATUS_FILE, read_cell_status
+from mushin._sweep_io import MANIFEST_FILE, METRICS_FILE, combo_key
+from mushin.workflows import MultiRunMetricsWorkflow
+
+# Sweeps cost a fraction of a second each; an example runs several.
+_SETTINGS = settings(
+    deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
+)
+
+
+def _fresh(tmp_path) -> Path:
+    return Path(tempfile.mkdtemp(dir=tmp_path))
+
+
+# What each cell's task does in the sweep about to run: set before each run,
+# read by the task in the same process (Hydra's local launcher runs jobs
+# in-process). One task, so its source (the code fingerprint) never changes.
+_PLAN: dict[int, str] = {}
+_CALLS: list[int] = []
+
+
+def _value(x: int) -> float:
+    """The metric of cell x: different for every cell, so a value read for
+    the wrong cell is seen."""
+    return x + 0.5
+
+
+class _Planned(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        _CALLS.append(x)
+        outcome = _PLAN[x]
+        if outcome == "fail":
+            raise RuntimeError(f"planned failure of x={x}")
+        if outcome == "none":
+            return None
+        return dict(v=_value(x))
+
+
+_POOL = tuple(range(6))
+_OUTCOMES = ("ok", "ok", "none", "fail")
+
+
+@dataclass
+class _Step:
+    grid: list[int]
+    outcomes: dict[int, str]
+    resume: bool = False
+    sample: int | None = None
+    budget: bool = False
+
+
+@dataclass
+class _Cell:
+    """What a cell's directory holds after a run: whose record, its status,
+    and its metric (None for a completed cell whose task returned None)."""
+
+    x: int
+    status: str
+    value: float | None = None
+
+
+@dataclass
+class _Model:
+    """The sweep as the docs describe it. Every sweep has the same number of
+    cells, so each run rewrites every cell dir (dir i holds job i's cell)."""
+
+    dirs: list[_Cell] = field(default_factory=list)
+
+    def run(self, step: _Step) -> list[int]:
+        """Apply ``step``; return the cells whose task it calls, in order."""
+        n = len(step.grid)
+        sampled = None
+        if step.sample is not None and step.sample < n:
+            # `run`'s documented draw: seeded on (cells, sample, sample_seed),
+            # so a later resume can tell which cells were left out.
+            rng = random.Random(f"{n}:{step.sample}:0")
+            sampled = set(rng.sample(range(n), step.sample))
+        # A resume reuses each cell its prior run completed, from that cell's
+        # dir (the plans below never rewrite that dir before it is read).
+        completed = (
+            {c.x: c for c in self.dirs if c.status == "completed"}
+            if step.resume
+            else {}
+        )
+        calls, started, new = [], False, []
+        for i, x in enumerate(step.grid):
+            if sampled is not None and i not in sampled:
+                new.append(_Cell(x, "skipped"))
+            elif x in completed:
+                new.append(_Cell(x, "completed", completed[x].value))
+            elif step.budget and started:
+                # The first computed cell starts the clock; a budget of a
+                # microsecond is then spent, and every later one is skipped.
+                new.append(_Cell(x, "skipped"))
+            else:
+                started = True
+                calls.append(x)
+                outcome = step.outcomes[x]
+                if outcome == "fail":
+                    new.append(_Cell(x, "failed"))
+                else:
+                    value = None if outcome == "none" else _value(x)
+                    new.append(_Cell(x, "completed", value))
+        self.dirs = new
+        return calls
+
+
+@st.composite
+def _sweeps(draw, max_steps=4):
+    """Sweeps of n cells into one working_dir. A resume may change the grid
+    (a=[1,2,3] then a=[3,5,6], #124), but keeps each earlier value at or
+    before its earlier position: a value moved later is read from a dir an
+    earlier job of the resume rewrote (see the xfail below).
+
+    Every sweep has the same n: a smaller sweep after a larger one leaves the
+    larger one's higher-numbered dirs, which a reload reads as results of the
+    latest grid (a known bug, pinned as an xfail in
+    tests/test_regressions_views.py::
+    test_a_reload_of_a_reused_dir_agrees_with_the_run_and_the_views)."""
+    n = draw(st.integers(1, 3))
+    steps: list[_Step] = []
+    for _ in range(draw(st.integers(1, max_steps))):
+        prev = steps[-1].grid if steps else None
+        resume = prev is not None and draw(st.booleans())
+        if resume:
+            grid: list[int] = []
+            for i in range(n):
+                kept = [v for j, v in enumerate(prev) if j >= i and v not in grid]
+                fresh = [v for v in _POOL if v not in prev and v not in grid]
+                grid.append(draw(st.sampled_from(kept + fresh)))
+        else:
+            grid = draw(
+                st.lists(st.sampled_from(_POOL), min_size=n, max_size=n, unique=True)
+            )
+        steps.append(
+            _Step(
+                grid=grid,
+                outcomes={x: draw(st.sampled_from(_OUTCOMES)) for x in grid},
+                resume=resume,
+                # `sample=` with `resume=True` is refused (#140).
+                sample=None if resume else draw(st.none() | st.integers(1, n)),
+                budget=draw(st.booleans()),
+            )
+        )
+    return steps
+
+
+def _launch(wd: Path, step: _Step, workflow=_Planned):
+    _PLAN.clear()
+    _PLAN.update(step.outcomes)
+    _CALLS.clear()
+    wf = workflow()
+    kwargs = dict(x=multirun(step.grid), working_dir=str(wd), on_error="nan")
+    if step.resume:
+        kwargs["resume"] = True
+    if step.sample is not None:
+        kwargs["sample"] = step.sample
+    if step.budget:
+        kwargs["max_total_seconds"] = 1e-6
+    with warnings.catch_warnings():
+        # Failed and skipped cells warn; that is not what is checked here.
+        warnings.simplefilter("ignore")
+        wf.run(**kwargs)
+    return wf
+
+
+def _seen(wf, grid) -> dict:
+    """What a workflow reports for each cell: its metric (NaN when it has
+    none), and the cells it records failed and not run."""
+    ds = wf.to_xarray()
+    values = {
+        x: (float(ds["v"].sel(x=x)) if "v" in ds.data_vars else math.nan) for x in grid
+    }
+    return dict(
+        values=values,
+        failed={f["combo"] for f in wf.failures},
+        skipped={s["combo"] for s in wf.skipped},
+        complete=wf.is_complete,
+    )
+
+
+def _expected(model: _Model) -> dict:
+    key = lambda c: combo_key({"x": c.x})  # noqa: E731
+    return dict(
+        values={c.x: c.value if c.value is not None else math.nan for c in model.dirs},
+        failed={key(c) for c in model.dirs if c.status == "failed"},
+        skipped={key(c) for c in model.dirs if c.status == "skipped"},
+        complete=all(c.status == "completed" for c in model.dirs),
+    )
+
+
+def _same_report(got: dict, want: dict) -> bool:
+    nan = lambda v: isinstance(v, float) and math.isnan(v)  # noqa: E731
+    return (
+        got["values"].keys() == want["values"].keys()
+        and all(
+            (nan(got["values"][x]) and nan(want["values"][x]))
+            or got["values"][x] == want["values"][x]
+            for x in got["values"]
+        )
+        and got["failed"] == want["failed"]
+        and got["skipped"] == want["skipped"]
+        and got["complete"] == want["complete"]
+    )
+
+
+def _check_dirs(wd: Path, model: _Model) -> None:
+    """Each cell dir describes its own cell: its record names the cell and
+    its status, and it holds a metrics file exactly when that cell completed
+    with metrics, holding that cell's metric."""
+    for i, cell in enumerate(model.dirs):
+        d = wd / str(i)
+        record = read_cell_status(d)
+        assert record is not None and record["combo"] == {"x": cell.x}, (i, record)
+        assert record["status"] == cell.status, (i, record, cell)
+        metrics = d / METRICS_FILE
+        if cell.status == "completed" and cell.value is not None:
+            assert json.loads(metrics.read_text())["v"] == cell.value, (i, cell)
+        else:
+            assert not metrics.exists(), (i, cell, metrics.read_text())
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(steps=_sweeps())
+@example(  # #360: an earlier sweep's metrics in a cell whose task returns None
+    steps=[_Step([1], {1: "ok"}), _Step([2], {2: "none"})]
+)
+@example(  # #374: a completed cell whose task returned None, reloaded
+    steps=[_Step([1, 2], {1: "ok", 2: "none"})]
+)
+@example(  # #145: a fail-soft, sampled and budget-skipped sweep, reloaded
+    steps=[_Step([1, 2, 3], {1: "ok", 2: "fail", 3: "ok"}, sample=2, budget=True)]
+)
+@example(  # #145: a failing cell drops the metrics of an earlier success
+    steps=[_Step([1, 2], {1: "ok", 2: "ok"}), _Step([1, 2], {1: "fail", 2: "ok"})]
+)
+@example(  # #124: a resume reusing dirs a prior sweep filled with other cells
+    steps=[
+        _Step([1, 2, 3], {1: "ok", 2: "ok", 3: "ok"}),
+        _Step([3, 5, 4], {3: "fail", 5: "ok", 4: "ok"}, resume=True),
+    ]
+)
+@example(  # #388: a resume reuses a completed cell whose task returned None
+    steps=[
+        _Step([1, 2], {1: "ok", 2: "none"}),
+        _Step([1, 2], {1: "fail", 2: "fail"}, resume=True),
+    ]
+)
+@example(  # #254: a reloaded sweep reports its failed and skipped cells
+    steps=[_Step([1, 2, 3], {1: "ok", 2: "fail", 3: "ok"}, budget=True)]
+)
+def test_a_reload_gives_what_the_run_gave_over_any_sequence_of_sweeps(tmp_path, steps):
+    """Over any sequence of sweeps of one grid size into one working_dir
+    (fresh runs and resumes, cells that complete, return None or fail, cells
+    `sample=` leaves out or past the budget), every run calls exactly the
+    cells it must compute, its cell dirs each describe their own cell, and
+    its dataset, failures, skipped cells and completeness equal the model's;
+    so does a reload of the directory with `load_from_dir`.
+
+    Regression: 0.20.0 (f88fe4f, #360): an earlier sweep's metrics stayed in
+    a cell whose task returned None, and a reload took them. Regression:
+    0.20.0 (853c3e7, #374): a reload raised FileNotFoundError for a cell whose
+    task returned None. Regression: 0.20.0 (af2033e, #388): a resume re-ran
+    such a cell. Regression: 0.16.0 (9b59420, #254): a reload reported no
+    failed or skipped cell. Regression: 0.10.1 (b0ae7e0, #145): a reload of a
+    fail-soft, sampled or budget-skipped sweep raised or took a stale metrics
+    file, and a failing cell kept an earlier success's. Regression: 0.10.0
+    (d6674b3, #124): a resume that reused a cell left the job dir's earlier
+    metrics, and a reload keyed them under the reused cell."""
+    wd = _fresh(tmp_path)
+    model = _Model()
+    for step in steps:
+        wf = _launch(wd, step)
+        calls = model.run(step)
+        want = _expected(model)
+        assert _CALLS == calls, (step, _CALLS, calls)
+        assert _same_report(_seen(wf, step.grid), want), (step, _seen(wf, step.grid))
+        _check_dirs(wd, model)
+        back = _Planned().load_from_dir(wd, METRICS_FILE)
+        assert _same_report(_seen(back, step.grid), want), (
+            step,
+            _seen(back, step.grid),
+        )
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="new bug: a resume reads a completed cell's result from the dir its "
+    "record is in, but runs its cells in grid order, each job writing its "
+    "'running' record into its own dir first; a completed cell moved later in "
+    "the grid (a value prepended to an axis) finds its dir rewritten, and is "
+    "re-run with a false 'completed under a different config' warning",
+)
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 10))
+@given(
+    grid=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+    added=st.lists(st.sampled_from(range(10, 13)), min_size=1, max_size=2, unique=True),
+)
+@example(grid=[1, 2, 3], added=[10])
+def test_a_resume_reuses_every_completed_cell_wherever_the_grid_moves_it(
+    tmp_path, grid, added
+):
+    """A resume whose grid adds values to an axis, ahead of the values a
+    completed sweep ran, runs only the added cells: the completed ones are
+    reused, whatever their new positions. Found while writing the property
+    above (which therefore keeps earlier values at or before their
+    positions); not a fixed bug."""
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step(grid, {x: "ok" for x in grid}))
+    resumed = [*added, *grid]
+    _launch(wd, _Step(resumed, {x: "ok" for x in resumed}, resume=True))
+    assert _CALLS == added
+
+
+# --------------------------------------------------------------------------
+# A job that died after Hydra's snapshot, before its first record (#362).
+
+
+def _files(d: Path) -> dict[str, bytes]:
+    return {
+        name: (d / name).read_bytes()
+        for name in (STATUS_FILE, METRICS_FILE)
+        if (d / name).exists()
+    }
+
+
+def _older_than(path: Path, files: list[Path]) -> None:
+    """Give ``files`` a time a second before ``path``'s: written earlier."""
+    t = path.stat().st_mtime_ns - 10**9
+    for f in files:
+        os.utime(f, ns=(t, t))
+
+
+@st.composite
+def _two_grids(draw):
+    """Two grids of one size, and a non-empty set of cell positions."""
+    n = draw(st.integers(1, 3))
+    grid = st.lists(st.sampled_from(_POOL), min_size=n, max_size=n, unique=True)
+    return draw(grid), draw(grid), draw(st.sets(st.integers(0, n - 1), min_size=1))
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(case=_two_grids())
+@example(case=([1], [2], {0}))  # another cell's record and metrics
+@example(case=([1, 2], [1, 2], {1}))  # the same cell's, from an earlier run
+def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, case):
+    """In a working_dir a second sweep reused, a cell whose job died after
+    Hydra wrote its snapshot and before the cell recorded anything (the
+    earlier sweep's record and metrics still there, older than the snapshot)
+    reloads as NaN and not run, while every other cell keeps its result.
+
+    Regression: 0.20.0 (a839f9f, #362): the reload took the earlier sweep's
+    record and metrics as the dead cell's, keyed under its config."""
+    first, second, dead = case
+    n = len(first)
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step(first, {x: "ok" for x in first}))
+    earlier = {i: _files(wd / str(i)) for i in range(n)}
+    manifest = (wd / MANIFEST_FILE).read_bytes()
+    _launch(wd, _Step(second, {x: "ok" for x in second}))
+
+    # The driver was killed too, so the manifest is the earlier sweep's.
+    (wd / MANIFEST_FILE).write_bytes(manifest)
+    for i in dead:
+        d = wd / str(i)
+        for name in (STATUS_FILE, METRICS_FILE):
+            (d / name).unlink(missing_ok=True)
+        for name, content in earlier[i].items():
+            (d / name).write_bytes(content)
+        _older_than(d / ".hydra" / "hydra.yaml", [d / n_ for n_ in earlier[i]])
+    _older_than(wd / "0" / ".hydra" / "hydra.yaml", [wd / MANIFEST_FILE])
+
+    back = _Planned().load_from_dir(wd, METRICS_FILE)
+    got = _seen(back, second)
+    for i, x in enumerate(second):
+        if i in dead:
+            assert math.isnan(got["values"][x]), (i, x, got)
+            assert combo_key({"x": x}) in got["skipped"]
+        else:
+            assert got["values"][x] == _value(x), (i, x, got)
+    assert got["failed"] == set()
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(
+    grid=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+    outcomes=st.lists(st.sampled_from(_OUTCOMES), min_size=3, max_size=3),
+)
+def test_a_sweep_copied_without_its_files_times_reloads_every_result(
+    tmp_path, grid, outcomes
+):
+    """A sweep copied without its files' times (every record now older than
+    its snapshot) reloads as it ran: the records name the run their
+    snapshots do, so none is taken for an earlier run's.
+
+    Regression: 0.20.0 (a839f9f, #362): the guard is by the run each file
+    names, not by age alone, which would drop every result of such a copy."""
+    wd = _fresh(tmp_path)
+    step = _Step(grid, dict(zip(grid, outcomes, strict=False)))
+    wf = _launch(wd, step)
+    copy = _fresh(tmp_path) / "copy"
+    shutil.copytree(wd, copy)  # copy2 keeps times; set them as a copy may not
+    for i in range(len(grid)):
+        d = copy / str(i)
+        _older_than(
+            d / ".hydra" / "hydra.yaml", [p for p in d.iterdir() if p.is_file()]
+        )
+    back = _Planned().load_from_dir(copy, METRICS_FILE)
+    assert _same_report(_seen(back, grid), _seen(wf, grid))
+
+
+# --------------------------------------------------------------------------
+# Config-group axes, a missing config, a reused loader, Mapping results.
+
+_option_names = st.from_regex(r"[a-z][a-z0-9_]{0,5}", fullmatch=True).filter(
+    lambda s: s not in {"true", "false", "null", "yes", "no", "on", "off", "nan", "inf"}
+)
+
+
+@pytest.mark.config_group("model")
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(
+    widths=st.dictionaries(_option_names, st.integers(1, 99), min_size=1, max_size=3),
+    seeds=st.lists(st.integers(0, 9), min_size=1, max_size=2, unique=True),
+    legacy=st.booleans(),
+)
+@example(widths={"small": 4, "big": 8}, seeds=[0], legacy=False)
+@example(widths={"small": 4, "big": 8}, seeds=[0, 1], legacy=True)
+def test_a_config_group_sweep_reloads_as_it_ran(
+    tmp_path, restore_config_group, widths, seeds, legacy
+):
+    """A sweep over a config group's options (and a value axis) reloads with
+    the values it ran with, keyed by option name: from the cells' records,
+    and from each cell's hydra.yaml for a sweep whose records predate the
+    choices being recorded there.
+
+    Regression: 0.10.1 (b0ae7e0, #145): load_from_dir did not recover each
+    cell's config-group choice, so a finished group sweep reloaded all-NaN."""
+    from hydra.core.config_store import ConfigStore
+    from hydra_zen import make_config
+
+    cs = ConfigStore.instance()
+    for name, width in widths.items():
+        cs.store(group="model", name=name, node={"width": width})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(model, seed):
+            return dict(w=float(model["width"]) + seed / 100)
+
+    wd = _fresh(tmp_path)
+    wf = Grouped(make_config(model=None, seed=0))
+    wf.run(working_dir=str(wd), model=multirun(list(widths)), seed=multirun(seeds))
+    if legacy:
+        for record in wd.glob(f"*/{STATUS_FILE}"):
+            data = json.loads(record.read_text())
+            data.pop("job_num", None), data.pop("choices", None)
+            record.write_text(json.dumps(data))
+    back = Grouped(make_config(model=None, seed=0)).load_from_dir(wd, METRICS_FILE)
+    ds = back.to_xarray()
+    for name, width in widths.items():
+        for seed in seeds:
+            got = float(ds["w"].sel(model=name, seed=seed))
+            assert got == width + seed / 100, (name, seed, got)
+    assert back.is_complete
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(case=_two_grids())
+@example(case=([1, 2], [1, 2], {1}))
+def test_a_cell_without_its_config_is_reported_as_a_missing_file(tmp_path, case):
+    """A reload of a sweep any of whose cells lost its `.hydra/config.yaml`
+    raises FileNotFoundError naming a lost file, under `python -O` too.
+
+    Regression: 0.10.0 (313bed0, #118): a bare assert stood in for the
+    check, an AssertionError (and nothing at all under -O)."""
+    grid, _, lost = case
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step(grid, {x: "ok" for x in grid}))
+    for i in lost:
+        (wd / str(i) / ".hydra" / "config.yaml").unlink()
+    with pytest.raises(FileNotFoundError) as raised:
+        _Planned().load_from_dir(wd, METRICS_FILE)
+    assert any(f"{os.sep}{i}{os.sep}.hydra" in str(raised.value) for i in lost)
+
+
+class _TwoAxes(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, y):
+        return dict(v=x * 10.0 + y)
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(
+    first=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+    second=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+    ys=st.lists(st.integers(0, 3), min_size=1, max_size=2, unique=True),
+)
+@example(first=[0, 1, 2], second=[3], ys=[0, 1])
+def test_a_loader_reused_for_another_sweep_reads_it_as_a_fresh_one_does(
+    tmp_path, first, second, ys
+):
+    """One workflow object that loads a sweep, then another (a different
+    grid, a different axis), gives the second's dataset exactly as a fresh
+    object loading only the second does.
+
+    Regression: 0.4.0 (cf10162, #49): load_from_dir kept the overrides it had
+    memoized from the first directory, so the second loaded with the first's
+    grid."""
+    a, b = _fresh(tmp_path), _fresh(tmp_path)
+    _launch(a, _Step(first, {x: "ok" for x in first}))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _TwoAxes().run(x=multirun(second), y=multirun(ys), working_dir=str(b))
+    reused = _TwoAxes()
+    reused.load_from_dir(a, METRICS_FILE).to_xarray()
+    got = reused.load_from_dir(b, METRICS_FILE).to_xarray()
+    want = _TwoAxes().load_from_dir(b, METRICS_FILE).to_xarray()
+    assert got.identical(want), (got, want)
+
+
+_mappings = st.sampled_from([dict, UserDict, types.MappingProxyType, OmegaConf.create])
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
+@given(
+    wrap=_mappings,
+    grid=st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+)
+@example(wrap=UserDict, grid=[1, 2])
+def test_any_mapping_a_task_returns_reloads_as_its_metrics(tmp_path, wrap, grid):
+    """Whatever Mapping a task returns as its metrics (a dict, a UserDict, a
+    MappingProxyType, a DictConfig), its cell writes a metrics file, and a
+    reload gives the values the run gave.
+
+    Regression: 0.20.0 (c3b578c, #387): only a dict was written, so a reload
+    raised FileNotFoundError for a sweep the run had finished."""
+
+    class Wrapped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return wrap({"v": _value(x), "nested": {"w": float(x)}})
+
+    wd = _fresh(tmp_path)
+    wf = Wrapped()
+    wf.run(x=multirun(grid), working_dir=str(wd))
+    back = Wrapped().load_from_dir(wd, METRICS_FILE)
+    assert _same_report(_seen(back, grid), _seen(wf, grid))
+    assert all(back.to_xarray()["v"].sel(x=x) == _value(x) for x in grid)
