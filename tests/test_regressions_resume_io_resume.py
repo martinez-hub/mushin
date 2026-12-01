@@ -265,7 +265,9 @@ def test_a_cache_dir_spelled_relative_is_hit_from_any_working_dir(
     launch = _fresh(tmp_path)
     (launch / "sub").mkdir()
     monkeypatch.chdir(launch)
+    # `~` is HOME on POSIX and USERPROFILE on Windows (Path.expanduser).
     monkeypatch.setenv("HOME", str(launch))
+    monkeypatch.setenv("USERPROFILE", str(launch))
     first, second = _Cached(), _Cached()
     first.run(x=multirun(grid), working_dir=str(_fresh(tmp_path)), cache_dir=spelling)
     _CALLS.clear()
