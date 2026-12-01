@@ -87,6 +87,33 @@ _HYDRA_KEYS = st.sampled_from(
 _AFFIX = st.text(string.ascii_letters + "/_-", max_size=3)
 
 
+@pytest.fixture
+def no_caller_hydra_config():
+    """Run with no HydraConfig installed in this process, and put back what
+    was there afterwards. HydraConfig is process-global: an earlier test, or
+    a Hydra app around the caller, can leave one installed, and reading a
+    sweep's overrides back resolves `${hydra:...}` against it (pinned below
+    as a strict xfail). Without this, the property below passed alone and
+    failed after a test that left a HydraConfig behind."""
+    from hydra.core.hydra_config import HydraConfig
+
+    instance = HydraConfig.instance()
+    saved = instance.cfg
+    instance.cfg = None
+    yield
+    instance.cfg = saved
+
+
+def _caller_hydra_config(output_dir: str):
+    """The HydraConfig a `@hydra.main` app has installed while its body runs."""
+    from hydra.conf import HydraConf
+
+    cfg = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+    cfg.hydra.runtime.output_dir = output_dir
+    cfg.hydra.job.name = "caller"
+    return cfg
+
+
 @settings(**_TMP, max_examples=5)  # each example runs two sweeps
 @given(
     key=_HYDRA_KEYS,
@@ -96,7 +123,7 @@ _AFFIX = st.text(string.ascii_letters + "/_-", max_size=3)
 )
 @example(key="runtime.output_dir", prefix="", suffix="", n=2)
 def test_a_fixed_hydra_interpolation_reads_back_without_stopping_anything(
-    tmp_path, key, prefix, suffix, n
+    tmp_path, no_caller_hydra_config, key, prefix, suffix, n
 ):
     """A fixed value holding any `${hydra:...}` interpolation, which no
     driver can resolve after the run, lets run() finish, reads back the same
@@ -122,6 +149,50 @@ def test_a_fixed_hydra_interpolation_reads_back_without_stopping_anything(
         target_job_dirs=wf.multirun_working_dirs, out=out, working_dir=str(base / "b")
     )
     assert later.target_dir_multirun_overrides["out"] == [out] * n
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="new bug: `_override_texts` keeps a `${hydra:...}` override as "
+    "written only when resolving it fails, so with a HydraConfig installed "
+    "(inside a @hydra.main app, or left by earlier code) a later sweep's "
+    "`target_dir_multirun_overrides` reports the caller's value instead of "
+    "the text its target dirs hold",
+)
+@settings(**_TMP, max_examples=5)  # each example runs two sweeps
+@given(
+    key=st.sampled_from(["runtime.output_dir", "job.name"]),
+    caller_dir=st.text(string.ascii_letters + "/_", min_size=1, max_size=8),
+)
+@example(key="runtime.output_dir", caller_dir="/app")
+def test_a_later_sweep_reads_a_hydra_interpolation_as_written_inside_a_hydra_app(
+    tmp_path, no_caller_hydra_config, key, caller_dir
+):
+    """A later sweep over a sweep's job dirs reads a fixed `${hydra:...}`
+    value as those dirs hold it, whatever HydraConfig the reading process
+    has installed (a `@hydra.main` app's own, while its body runs).
+
+    Regression: none yet; found when the property above failed only after
+    another test had left a HydraConfig installed. The #352 fix keeps the
+    text only when resolution fails, and with a HydraConfig installed it
+    succeeds against the wrong config."""
+    from hydra.core.hydra_config import HydraConfig
+
+    out = f"${{hydra:{key}}}"
+    base = _fresh(tmp_path)
+    first = _OwnHydra()
+    first.run(x=multirun([0, 1]), out=out, working_dir=str(base / "a"))
+    HydraConfig.instance().set_config(_caller_hydra_config(caller_dir))
+    try:
+        later = _OnDirs()
+        later.run(
+            target_job_dirs=first.multirun_working_dirs,
+            out=out,
+            working_dir=str(base / "b"),
+        )
+        assert later.target_dir_multirun_overrides["out"] == [out, out]
+    finally:
+        HydraConfig.instance().cfg = None
 
 
 # --------------------------------------------------------------------------
