@@ -393,6 +393,12 @@ result = compare_llms(
 The cache stores **outputs only** (not metric scores) so you can freely change
 the metric and re-run without re-calling the systems.
 
+A line of the cache that cannot be read (a write cut off by a crash, or an
+edit) is skipped, with one warning per file naming it and how many lines it
+skipped, and an input whose output was only on such a line is sent to the
+system again. Under `-W
+error` the warning is logged on the `mushin` logger instead of raised.
+
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the
     callable actually does. If you change the model, prompt template, or
@@ -429,6 +435,12 @@ the metric and re-run without re-calling the systems.
   `{"squad": SQuAD(), "squad_f1": custom}` produces two `squad_f1`), `compare_llms`
   raises a `ValueError` rather than silently overwriting one score. Rename the
   battery key to disambiguate.
+- **System names must stay distinct as labels.** The result's `method`
+  coordinate holds what numpy makes of the names: it drops trailing NUL
+  characters and turns names of mixed types into strings, so `"a"` and
+  `"a\x00"`, or `1` and `"1"`, would be one system. `compare_llms` raises a
+  `ValueError` naming them before any system runs, and likewise for battery
+  keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
   the input, so distinct inputs never collide: `{1: "x"}` vs `{"1": "x"}`, or a
   tuple vs a list, hash differently (plain JSON would conflate them). Use

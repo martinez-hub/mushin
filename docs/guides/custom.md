@@ -36,7 +36,12 @@ compare(
 ```
 
 Each value must be a `torchmetrics.Metric` instance. The keys become the
-data variable names in `result.data`.
+data variable names in `result.data`. A metric's `compute()` returns one
+number: a scalar, or a tensor, numpy array, list or tuple holding exactly one
+value, in any shape, which mushin reads with `.item()`. A `compute()` that
+returns a dict of such numbers gives one data variable per key. A value
+holding more than one number, or one that is not a number, raises a
+`TypeError` saying so.
 
 ### prob_metrics
 

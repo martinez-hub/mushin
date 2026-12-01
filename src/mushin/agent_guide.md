@@ -212,8 +212,9 @@ rules:
   saved metrics without running, wherever the new grid puts them. A resume
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
   it cannot check: each runs again, and fails, with a warning.
-- **`compare_methods` needs exactly two dims, `method` and `seed`,** and string
-  `method` values. Select or average away other dims on the Dataset first:
+- **`compare_methods` needs exactly two dims, `method` and `seed`,** and
+  `method` labels that stay distinct as text (it names them by `str()`, so an
+  integer id is fine). Select or average away other dims on the Dataset first:
   `ds.sel(lr=0.01)`, or `ds.mean("lr", keep_attrs=True)` (older xarray drops
   attrs in a reduction unless asked). The record of failed cells lives in
   `ds.attrs`, and `compare_methods` checks it there: `ds["score"]`, and

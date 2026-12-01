@@ -24,14 +24,9 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
-
-# The statistics are the optional `eval` extra (scipy, torchmetrics); skip, as
-# tests/test_benchmark/ does, on a core install.
-pytest.importorskip("torchmetrics")
-
-import xarray as xr
 
 from mushin.benchmark import (
     BenchmarkResult,

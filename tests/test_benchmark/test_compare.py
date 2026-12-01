@@ -355,3 +355,76 @@ def test_prob_metrics_outside_battery_raises():
             metrics={"acc": _DTypeSpy()},
             prob_metrics={"brier"},
         )
+
+
+class _Spy(torch.nn.Module):
+    """Counts its forward calls: a refusal up front must leave it at zero."""
+
+    calls = 0
+
+    def forward(self, x):
+        type(self).calls += 1
+        return torch.zeros(len(x), 3)
+
+
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [(["a", "a\x00"], r"'a' and 'a\\x00' become 'a'"), ([1, "1"], "1 and '1'")],
+)
+def test_method_names_that_share_a_label_are_refused_before_any_model_runs(
+    names, message
+):
+    _Spy.calls = 0
+    with pytest.raises(ValueError, match=message):
+        compare({n: [_Spy(), _Spy()] for n in names}, _loader(0), num_classes=3)
+    assert _Spy.calls == 0
+
+
+def test_metric_names_that_read_alike_are_refused_before_any_model_runs():
+    from torchmetrics.classification import MulticlassAccuracy
+
+    _Spy.calls = 0
+    battery = {1: MulticlassAccuracy(3), "1": MulticlassAccuracy(3)}
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare({"a": [_Spy(), _Spy()]}, _loader(0), metrics=battery)
+    assert _Spy.calls == 0
+
+
+def test_a_dict_metric_key_reading_as_another_metric_name_collides():
+    from mushin.benchmark._inference import accumulate_metric
+
+    out = {"1": 0.5}
+    with pytest.raises(ValueError, match="colliding"):
+        accumulate_metric(out, "per_class", {1: torch.tensor(0.25)})
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        accumulate_metric({}, "per_class", {1: 0.25, "1": 0.75})
+
+
+@pytest.mark.parametrize(
+    ("counts", "message"),
+    [
+        ((2, 1), "ragged `methods`: method 'b' has 1 model"),
+        ((2, 0), "'b' has no models"),
+    ],
+)
+def test_a_ragged_or_empty_set_of_models_is_refused_before_any_model_runs(
+    counts, message
+):
+    _Spy.calls = 0
+    methods = {name: [_Spy() for _ in range(k)] for name, k in zip("ab", counts)}
+    with pytest.raises(ValueError, match=message):
+        compare(methods, _loader(0), num_classes=3)
+    assert _Spy.calls == 0
+
+
+def test_a_method_given_as_a_one_shot_iterable_is_still_evaluated():
+    """No len() to check up front: it is counted as it is evaluated."""
+    import warnings
+
+    loader = _loader(0)
+    models = {"a": [_Perfect(loader), _Perfect(loader)]}
+    models["b"] = (m for m in [_Perfect(loader), _Perfect(loader)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # both methods are constant across seeds
+        result = compare(models, loader, num_classes=3, test="welch")
+    assert result.data.sizes == {"method": 2, "seed": 2}

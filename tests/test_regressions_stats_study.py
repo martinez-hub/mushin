@@ -20,15 +20,10 @@ from collections import OrderedDict
 from pathlib import Path
 
 import pytest
-from hypothesis import HealthCheck, example, given, settings
-from hypothesis import strategies as st
-
-# Study's evaluation side is the optional `eval` extra; skip, as
-# tests/test_study/ does, on a core install.
-pytest.importorskip("torchmetrics")
-
 import torch
 import torchmetrics
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 from torch.utils.data import DataLoader, TensorDataset
 
 from mushin import Study
