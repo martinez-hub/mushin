@@ -327,7 +327,7 @@ def test_batch_pin_invalid_found_max_raises(tmp_path):
 
     pin_path = tmp_path / "bad.yaml"
     _write_pin(pin_path, {"found_max_device_batch": 0})
-    with pytest.raises(ValueError, match="invalid found_max_device_batch"):
+    with pytest.raises(ValueError, match="found_max_device_batch=0, not a batch size"):
         tune_batch_size(
             _make_trainer(),
             object(),

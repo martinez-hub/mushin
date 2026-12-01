@@ -134,8 +134,8 @@ def test_a_tuning_pin_reads_back_as_written_whatever_its_shape(tmp_path, documen
     assert _read_pin(path) == document
 
 
-# A pin holding a bare YAML scalar (`64`) is a known open bug, pinned once in
-# tests/test_regressions_launchers_misc.py through both public tuners.
+# A pin holding a bare YAML scalar (`64`), or bytes that are no YAML, is
+# refused through both public tuners in tests/test_regressions_launchers_misc.py.
 
 
 @pytest.mark.parametrize("name", ["llm", "lightning", "benchmark", "mcp", "testing"])
