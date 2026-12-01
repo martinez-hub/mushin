@@ -412,8 +412,37 @@ def forget_config(name: str) -> None:
     supports."""
     from hydra.core.config_store import ConfigStore
 
-    key = name if name.endswith(".yaml") else f"{name}.yaml"
-    ConfigStore.instance().repo.pop(key, None)
+    ConfigStore.instance().repo.pop(_config_key(name), None)
+
+
+def _config_key(name: str) -> str:
+    return name if name.endswith(".yaml") else f"{name}.yaml"
+
+
+@contextlib.contextmanager
+def _callers_config(name: str) -> Iterator[None]:
+    """What the caller's ConfigStore holds under ``name`` (usually nothing),
+    put back on the way out, whatever happened inside. The store is
+    process-wide, so a config left there outlives the call: it kept the
+    last sweep's config alive, and replaced for good a config the caller
+    had stored under the same name, which a ``@hydra.main`` app composing
+    that name then no longer found. The caller's own store object is the
+    one restored: a launch whose jobs run in this process replaces Hydra's
+    singletons with copies, and `callers_hydra_state` puts the caller's
+    back."""
+    from hydra.core.config_store import ConfigStore
+
+    key = _config_key(name)
+    repo = ConfigStore.instance().repo
+    missing = object()
+    callers = repo.get(key, missing)
+    try:
+        yield
+    finally:
+        if callers is missing:
+            repo.pop(key, None)
+        else:
+            repo[key] = callers
 
 
 def _task_config(config: Any, to_dictconfig: bool) -> Any:
@@ -445,12 +474,13 @@ def initialized(
     caller passed to ``run()``; `version_base_kwargs`). Yields
     ``GlobalHydra.instance()``. The caller's Hydra state is left as it was
     found, on an error too (`callers_hydra_state`), so this runs inside a
-    ``@hydra.main`` app as well. The config stays stored, for the next store
-    to replace."""
+    ``@hydra.main`` app as well; so is what the caller's ConfigStore held
+    under ``config_name`` (`_callers_config`): the config is stored only
+    while Hydra is initialized for it."""
     from hydra import initialize
     from hydra.core.global_hydra import GlobalHydra
 
-    with callers_hydra_state():
+    with callers_hydra_state(), _callers_config(config_name):
         store_config(config_name, _task_config(config, to_dictconfig))
         with initialize(
             config_path=None, job_name=job_name, **version_base_kwargs(version_base)

@@ -188,25 +188,38 @@ class _Seed(MultiRunMetricsWorkflow):
         max_size=3,
     ),
     takes_replace=st.booleans(),
+    callers=st.sets(st.sampled_from(["mushin_workflow", "mushin_regress_a"])),
 )
-@example(names=["mushin_workflow", "mushin_workflow"], takes_replace=False).via(
-    "#437: a second run() in one process re-stored its config"
-)
-def test_any_number_of_runs_in_one_process_store_their_configs_without_a_warning(
-    tmp_path, names, takes_replace
+@example(
+    names=["mushin_workflow", "mushin_workflow"], takes_replace=False, callers=set()
+).via("#437: a second run() in one process re-stored its config")
+@example(
+    names=["mushin_workflow"], takes_replace=True, callers={"mushin_workflow"}
+).via("a run() left its own config in the store, in place of the caller's")
+def test_any_number_of_runs_in_one_process_leave_the_store_as_they_found_it(
+    tmp_path, names, takes_replace, callers
 ):
     """For any sequence of run() calls in one process, under any config
     names, on a store that takes ``replace=`` or not, with Hydra 1.4's
-    warning for a name stored twice in place: no run shows a warning, and
-    the store ends holding each name.
+    warning for a name stored twice in place, and whether or not the caller
+    stored a config of its own under a name first: no run shows a warning,
+    and the store ends as it began, the caller's own configs (the same
+    objects) under their names and nothing under the others.
 
     Regression: unreleased (77312ef, #437): each run() stored its config
     under its name again, which Hydra 1.4 warns of (and 1.5 will refuse);
-    and Hydra 1.4 warned over the default version_base at every call.
+    and Hydra 1.4 warned over the default version_base at every call. And
+    each run() left its config stored once it returned: the last sweep's
+    config stayed referenced, and a config the caller had stored under the
+    same name (one a ``@hydra.main`` app composes) was replaced for good.
     """
     from hydra.core.config_store import ConfigStore
 
     base = _fresh(tmp_path)
+    for name in callers:
+        ConfigStore.instance().store(name=name, node={"callers": name})
+    store = ConfigStore.instance()
+    before = {name: store.repo.get(f"{name}.yaml") for name in set(names) | callers}
     try:
         with (
             pytest.MonkeyPatch.context() as mp,
@@ -221,10 +234,12 @@ def test_any_number_of_runs_in_one_process_store_their_configs_without_a_warning
                     config_name=name,
                 )
         assert _shown(seen) == []
-        for name in names:
-            assert f"{name}.yaml" in ConfigStore.instance().repo
+        assert ConfigStore.instance() is store
+        after = {name: store.repo.get(f"{name}.yaml") for name in before}
+        assert all(after[name] is node for name, node in before.items()), after
+        assert {name for name, node in after.items() if node is not None} == callers
     finally:
-        for name in set(names) - {"mushin_workflow"}:
+        for name in callers:
             forget_config(name)
 
 

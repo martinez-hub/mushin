@@ -303,10 +303,10 @@ def _composed_for_launch(
     override names an option, not a value, and a swept group picks each
     job's schema for what lies under it, while this config holds only its
     default's. ``cfg`` is stored and Hydra initialized as `launch` does it
-    (`mushin._hydra.initialized`), which replaces what is stored under
-    ``config_name`` (`launch` stores it again, after this) and clears
-    Hydra's global state on its way out. A compose that fails here fails in
-    ``launch`` too, from the same inputs, so it is not caught."""
+    (`mushin._hydra.initialized`), which puts back what was stored under
+    ``config_name`` and Hydra's global state on its way out (`launch`
+    stores it again). A compose that fails here fails in ``launch`` too,
+    from the same inputs, so it is not caught."""
     from hydra.types import RunMode
 
     with initialized(
