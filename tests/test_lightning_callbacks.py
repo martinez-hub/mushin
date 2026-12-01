@@ -166,3 +166,67 @@ def test_metrics_callback_standalone_validate_gets_own_file(tmp_path):
     assert not (tmp_path / "fit_metrics.pt").exists()
     assert cb.validate_metrics["val_acc"] == pytest.approx([0.7])
     assert cb.val_metrics == {}  # the fit series is untouched
+
+
+@pytest.mark.parametrize("validates", [True, False])
+def test_a_fit_without_a_validation_round_says_it_wrote_no_file(tmp_path, validates):
+    """The callback records validation rounds: a fit that runs none writes no
+    ``fit_`` file, and says so at its end, naming the file; a fit that
+    validates writes it and says nothing."""
+    import warnings
+
+    cb = MetricsCallback(save_dir=tmp_path)
+    trainer = Trainer(
+        max_epochs=1,
+        limit_train_batches=2,
+        limit_val_batches=2 if validates else 0,
+        num_sanity_val_steps=0,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        callbacks=[cb],
+    )
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        trainer.fit(SimpleLightningModule())
+    said = [w for w in seen if "ran no validation round" in str(w.message)]
+    if validates:
+        assert (tmp_path / "fit_metrics.pt").exists()
+        assert said == []
+    else:
+        assert not (tmp_path / "fit_metrics.pt").exists()
+        assert len(said) == 1
+        assert str(tmp_path / "fit_metrics.pt") in str(said[0].message)
+
+
+def test_only_rank_zero_says_a_fit_wrote_no_file(tmp_path, recwarn):
+    """Every rank runs the callback, and only rank 0 writes: only rank 0 says
+    the fit wrote nothing."""
+    cb = MetricsCallback(save_dir=tmp_path)
+    module = _make_fake_module(current_epoch=0)
+    other_rank = _make_fake_trainer({}, is_global_zero=False)
+    cb.on_fit_start(other_rank, module)
+    cb.on_fit_end(other_rank, module)
+    assert not [w for w in recwarn if "ran no validation round" in str(w.message)]
+
+
+def test_a_second_fit_counts_its_own_rounds(tmp_path):
+    """A callback reused for a second fit says the second fit wrote nothing
+    when it ran no validation round, though the first one did."""
+    cb = MetricsCallback(save_dir=tmp_path)
+    module = _make_fake_module(current_epoch=0)
+    trainer = _make_fake_trainer({"val_acc": torch.tensor(0.5)})
+    cb.on_fit_start(trainer, module)
+    cb.on_validation_end(trainer, module)
+    cb.on_fit_end(trainer, module)
+    cb.on_fit_start(trainer, module)
+    with pytest.warns(UserWarning, match="ran no validation round"):
+        cb.on_fit_end(trainer, module)
+
+
+def test_train_metrics_is_deprecated_and_empty():
+    """`train_metrics` was never filled; it reads as empty, with a
+    DeprecationWarning, for one release."""
+    with pytest.warns(DeprecationWarning, match="train_metrics is deprecated"):
+        assert MetricsCallback().train_metrics == {}
