@@ -614,18 +614,23 @@ def test_an_unexpected_budget_error_never_fails_the_cell(tmp_path, monkeypatch):
     assert isinstance(_copy(runner)(_cell(root, 1, monkeypatch)), _SkippedRun)
 
 
-def test_a_warning_turned_error_never_fails_the_cell(tmp_path, monkeypatch):
+def test_a_warning_turned_error_never_fails_the_cell(tmp_path, monkeypatch, caplog):
     """Workers inherit PYTHONWARNINGS=error. The fallback's warning then
     raises, which must neither fail the cell nor leave the process without a
-    deadline."""
+    deadline; the notice reaches the `mushin` log instead."""
+    import logging
+
     _refuse_start_files(monkeypatch, PermissionError(13, "Permission denied"))
     root = tmp_path / "s"
     runner = _runner(max_total_seconds=0.2)
+    caplog.set_level(logging.WARNING, logger="mushin")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert _copy(runner)(_cell(root, 0, monkeypatch)) == {"v": 0.0}
         time.sleep(0.3)
         assert isinstance(_copy(runner)(_cell(root, 1, monkeypatch)), _SkippedRun)
+    logged = [r.getMessage() for r in caplog.records if r.name == "mushin"]
+    assert any("budget may not hold across worker processes" in m for m in logged)
 
 
 def _as_pickled_by_an_earlier_mushin(runner):

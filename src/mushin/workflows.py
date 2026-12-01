@@ -33,7 +33,7 @@ from hydra.core.override_parser.types import (
 )
 from hydra.core.utils import JobReturn, JobStatus
 
-from ._console import echo
+from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
@@ -1850,10 +1850,9 @@ class _TaskRunner:
         call site, counted so the warning names the caller of `__call__`.
         """
         import time
-        import warnings
 
-        # The deadline first, so a warning that raises cannot leave the
-        # process without one.
+        # The deadline first, so the process has one before anything is
+        # reported about it.
         if self._known_deadline() is None:
             _remember_deadline(
                 self.budget_id, time.monotonic() + self.max_total_seconds
@@ -1863,18 +1862,15 @@ class _TaskRunner:
         # submitit), never the warning filters of the process that called
         # run(); the deadline above makes it once per process and run. A
         # filter that turns it into an error (PYTHONWARNINGS=error, which the
-        # workers inherit) must not fail the cell over a degraded budget, so
-        # the error is dropped.
-        try:
-            warnings.warn(
-                f"`max_total_seconds`: {reason}; this worker process times the "
-                "budget from its own first cell, so the budget may not hold "
-                "across worker processes.",
-                UserWarning,
-                stacklevel=stacklevel + 1,
-            )
-        except Warning:
-            pass
+        # workers inherit) must not fail the cell over a degraded budget:
+        # `warn_best_effort` logs it then instead.
+        warn_best_effort(
+            f"`max_total_seconds`: {reason}; this worker process times the "
+            "budget from its own first cell, so the budget may not hold "
+            "across worker processes.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
 
     def _shared_budget_start(self, root: Path) -> tuple[float, bool] | None:
         """``(start, created)``: the sweep's budget start as a ``time.time()``
@@ -2640,7 +2636,6 @@ class _TaskRunner:
         return JobStatus.COMPLETED, dead
 
     def __call__(self, cfg):
-        import warnings
         from pathlib import Path
 
         from ._provenance import (
@@ -2704,22 +2699,20 @@ class _TaskRunner:
             # the job.
             if not self._budget_rank_warned:
                 # A filter that turns this into an error must not fail the
-                # cell over a disabled budget, as in `_budget_fallback`.
-                try:
-                    warnings.warn(
-                        "`max_total_seconds` is disabled for this cell: it runs "
-                        "under a multi-rank launch, as one of several ranks or "
-                        "tasks (SLURM_NTASKS, SUBMITIT_LOCAL_NTASKS or "
-                        "WORLD_SIZE > 1), which check "
-                        "the deadline at different moments and could diverge: "
-                        "DDP could hang at rendezvous, or a late task record "
-                        "the cell skipped. Use the scheduler's time limit "
-                        "(e.g. submitit's `timeout_min`) to bound such jobs.",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                except Warning:
-                    pass
+                # cell over a disabled budget, as in `_budget_fallback`:
+                # `warn_best_effort` logs it then instead.
+                warn_best_effort(
+                    "`max_total_seconds` is disabled for this cell: it runs "
+                    "under a multi-rank launch, as one of several ranks or "
+                    "tasks (SLURM_NTASKS, SUBMITIT_LOCAL_NTASKS or "
+                    "WORLD_SIZE > 1), which check "
+                    "the deadline at different moments and could diverge: "
+                    "DDP could hang at rendezvous, or a late task record "
+                    "the cell skipped. Use the scheduler's time limit "
+                    "(e.g. submitit's `timeout_min`) to bound such jobs.",
+                    UserWarning,
+                    stacklevel=2,
+                )
                 self._budget_rank_warned = True
         elif self.max_total_seconds is not None:
             # Start the clock first (a no-op once this process knows the

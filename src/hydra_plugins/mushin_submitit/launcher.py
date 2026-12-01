@@ -197,8 +197,6 @@ if _plugin_launcher is not None:
             whatever reason, is left to its job, which decides as before; the
             driver warns once. Warnings from judging a cell are the job's to
             give, and are not shown here."""
-            import warnings
-
             runner = self.task_function
             settles = getattr(runner, "settles_in_driver", None)
             if not (
@@ -208,6 +206,7 @@ if _plugin_launcher is not None:
                 and not OmegaConf.select(self.config, "hydra.callbacks")
             ):
                 return {}
+            from mushin._console import warn_best_effort
             from mushin._resume import judging_quietly
 
             settled, writes, own, reads, errors = {}, {}, {}, {}, []
@@ -254,16 +253,16 @@ if _plugin_launcher is not None:
                     del settled[idx]
             if errors:
                 idx, exc = errors[0]
-                try:
-                    warnings.warn(
-                        f"{len(errors)} of {len(job_overrides)} cells could not "
-                        f"be settled before submitting (#{idx}: {exc!r}); they "
-                        "are submitted, and their jobs decide as before.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                except Warning:  # warnings as errors: settling is best effort
-                    pass
+                # The cells are submitted and their jobs decide, so a filter
+                # that turns this into an error must not fail the launch:
+                # `warn_best_effort` logs it then instead.
+                warn_best_effort(
+                    f"{len(errors)} of {len(job_overrides)} cells could not "
+                    f"be settled before submitting (#{idx}: {exc!r}); they "
+                    "are submitted, and their jobs decide as before.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             if environment:
                 log.info(
                     f"{environment} of {len(job_overrides)} cells read the "

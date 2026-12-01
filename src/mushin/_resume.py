@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._console import warn_best_effort
 from ._sweep_io import _atomic_write_json, _json_normalize
 
 STATUS_FILE = "mushin_cell_status.json"
@@ -2444,21 +2445,13 @@ def _warn_if_moved(key, what: str, identity: tuple, digest: str) -> None:
 
 
 def _warn_stale(what: str) -> None:
-    _best_effort_warning(
+    warn_best_effort(
         f"resume/cache_dir: {what} changed on disk after this process loaded it; "
         "unless it was reloaded, the old code still runs while the cells computed "
         "now are recorded as the new code's: reload it (or restart) before "
-        "resuming."
+        "resuming.",
+        stacklevel=3,
     )
-
-
-def _best_effort_warning(message: str) -> None:
-    import warnings
-
-    try:
-        warnings.warn(message, UserWarning, stacklevel=4)
-    except Warning:  # warnings as errors: the record is best effort
-        pass
 
 
 def _namespace_modules(namespace: dict) -> list[str]:
@@ -4871,10 +4864,11 @@ def _error_kind(error: BaseException) -> str:
 def _warn_notebook_truncated() -> None:
     if not _NOTEBOOK_TRUNCATION_WARNED:
         _NOTEBOOK_TRUNCATION_WARNED.append(True)
-        _best_effort_warning(
+        warn_best_effort(
             "resume/cache_dir: the notebook code this task reaches is larger "
             "than the record covers, so it is not compared; use a fresh "
-            "working_dir after editing it."
+            "working_dir after editing it.",
+            stacklevel=3,
         )
 
 
@@ -4889,10 +4883,11 @@ def _warn_annotations_unrecorded(error: BaseException | None) -> None:
             if error is None
             else f"could not be read ({_error_kind(error)})"
         )
-        _best_effort_warning(
+        warn_best_effort(
             "resume/cache_dir: the notebook code that the task's annotations "
             f"name {why}, so it is not compared; use a fresh working_dir after "
-            "editing it."
+            "editing it.",
+            stacklevel=3,
         )
 
 
@@ -4902,10 +4897,11 @@ def _warn_notebook_unrecorded(error: BaseException) -> None:
     if _NOTEBOOK_FAILURE_WARNED:
         return
     _NOTEBOOK_FAILURE_WARNED.append(True)
-    _best_effort_warning(
+    warn_best_effort(
         "resume/cache_dir: the notebook code this task reaches could "
         f"not be recorded ({_error_kind(error)}), so it is not compared; use a "
-        "fresh working_dir after editing it."
+        "fresh working_dir after editing it.",
+        stacklevel=3,
     )
 
 
@@ -4916,10 +4912,11 @@ def _warn_cells_unread(error: BaseException) -> None:
     if _CELL_SCAN_WARNED:
         return
     _CELL_SCAN_WARNED.append(True)
-    _best_effort_warning(
+    warn_best_effort(
         "resume/cache_dir: the project modules the notebook's cells import "
         f"could not be read ({_error_kind(error)}), so an edit to one may go "
-        "unnoticed; use a fresh working_dir after editing one."
+        "unnoticed; use a fresh working_dir after editing one.",
+        stacklevel=3,
     )
 
 
@@ -4930,10 +4927,11 @@ def _warn_history_unread(error: BaseException) -> None:
     if _HISTORY_WARNED:
         return
     _HISTORY_WARNED.append(True)
-    _best_effort_warning(
+    warn_best_effort(
         "resume/cache_dir: the shell's input history could not be read "
         f"({_error_kind(error)}), so code in a cell holding a form feed may "
-        "not be compared; use a fresh working_dir after editing it."
+        "not be compared; use a fresh working_dir after editing it.",
+        stacklevel=3,
     )
 
 
@@ -5330,18 +5328,20 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
     code.update(later_entries)
     if cut and not _TRUNCATION_WARNED:
         _TRUNCATION_WARNED.append(True)
-        _best_effort_warning(
+        warn_best_effort(
             "resume/cache_dir: the task's code imports more project files than "
             "the fingerprint covers, so edits past that point are not compared; "
-            "use a fresh working_dir after a large refactor."
+            "use a fresh working_dir after a large refactor.",
+            stacklevel=3,
         )
     elif later_cut and not cut and not _LATER_TRUNCATION_WARNED:
         _LATER_TRUNCATION_WARNED.append(True)
-        _best_effort_warning(
+        warn_best_effort(
             "resume/cache_dir: the project modules the notebook's cells import, "
             "and those its code reaches through a default, a rebinding or a lazy "
             "import, reach more files than the fingerprint covers, so an edit past "
-            "that point may go unnoticed; use a fresh working_dir after editing one."
+            "that point may go unnoticed; use a fresh working_dir after editing one.",
+            stacklevel=3,
         )
     return {"python": f"{sys.version_info[0]}.{sys.version_info[1]}", "code": code}
 
@@ -5390,10 +5390,11 @@ def project_fingerprints(fn, *more, scripts=None) -> dict | None:
     except Exception:  # noqa: BLE001 - a best-effort guard never fails the sweep
         if not _FAILURE_WARNED:
             _FAILURE_WARNED.append(True)
-            _best_effort_warning(
+            warn_best_effort(
                 "resume/cache_dir: the project code this task uses could not be "
                 "fingerprinted, so a resume does not compare it and cache_dir is not "
-                "used; use a fresh working_dir after editing it."
+                "used; use a fresh working_dir after editing it.",
+                stacklevel=3,
             )
         return None
 
