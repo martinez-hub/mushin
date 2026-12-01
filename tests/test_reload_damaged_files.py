@@ -151,7 +151,9 @@ def test_a_cell_whose_overrides_file_is_damaged_keeps_its_result(
     if not hydra_too:
         assert values == ran and back.is_complete and said == []
         return
-    assert len(said) == 1 and str(wd / str(cell)) in said[0], said
+    # The warning quotes the cell's dir as repr() does (backslashes doubled
+    # on Windows).
+    assert len(said) == 1 and repr(str(wd / str(cell))) in said[0], said
     # Cells in job order, as the grid lists them: x's elements, then seed.
     lost = [i for i, (v, r) in enumerate(zip(values, ran, strict=True)) if v != r]
     assert lost == ([cell] if cell < 2 else [])

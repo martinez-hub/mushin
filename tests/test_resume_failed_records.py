@@ -231,4 +231,5 @@ def test_the_warning_is_logged_under_an_error_filter(tmp_path, monkeypatch, capl
         warnings.simplefilter("error")
         with caplog.at_level(logging.WARNING, logger="mushin"):
             runner.record_a_failed_task(_ret(root), JOB)
-    assert str(entry) in caplog.text
+    # The warning quotes each path as repr() does (backslashes doubled on Windows).
+    assert repr(str(entry)) in caplog.text
