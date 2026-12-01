@@ -386,3 +386,49 @@ def test_subprocess_call_unchanged_when_chdir_is_on(monkeypatch, tmp_path):
     job_dir = Path(captured["output_dir"]).resolve()
     assert Path(captured["task_cwd"]).resolve() == job_dir  # chdir happened
     assert Path(captured["cwd"]).resolve() == job_dir
+
+
+def test_the_lifecycle_helpers_import_on_the_installed_lightning():
+    """The launcher mirrors the base launcher's lifecycle through two private
+    Lightning helpers, imported under a guard so that a Lightning that moves
+    one still imports. This fails on such a release (the latest-deps job
+    runs it against the newest), rather than letting child ranks go
+    unreaped and threads uncapped unnoticed."""
+    import mushin.lightning.launchers as L
+
+    assert L._launch_process_observer is not None
+    assert L._set_num_threads_if_needed is not None
+
+
+def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
+    """When the installed Lightning has neither helper, a launch still runs,
+    and says, once per process for each, what goes without it."""
+    import warnings
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: object())
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L, "_launch_process_observer", None)
+    monkeypatch.setattr(L, "_set_num_threads_if_needed", None)
+    monkeypatch.setattr(L, "_WARNED_MISSING", set())
+    monkeypatch.setattr(L, "_MUSHIN_SET_ENV", set())
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            launcher = L._HydraReattachLauncher(
+                cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+            )
+            assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+            L._teardown()
+    said = sorted(
+        str(w.message) for w in seen if "installed Lightning" in str(w.message)
+    )
+    assert len(said) == 2
+    assert "`_launch_process_observer`" in said[0] and "not stopped" in said[0]
+    assert "`_set_num_threads_if_needed`" in said[1] and "not capped" in said[1]

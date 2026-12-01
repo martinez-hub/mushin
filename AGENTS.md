@@ -107,7 +107,9 @@ local pass therefore does not cover them, and you should not claim it does.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen or submitit (`hydra._internal`,
   `omegaconf._utils`, `JobReturn._return_value`) is reached through a helper
-  there, or listed with its reason in `tests/test_upstream_internals.py`.
+  there, or listed with its reason in `tests/test_upstream_internals.py`;
+  one of Lightning's (`_SubprocessScriptLauncher`) is listed there, since
+  `_hydra.py` must not import Lightning.
   Its scan of `src/` fails on any other private import from upstream, string
   naming an upstream private module, or private attribute that only
   upstream's classes define, read off any object. Read YAML back through

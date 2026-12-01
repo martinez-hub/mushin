@@ -173,8 +173,11 @@ def _subprocess_call(
 # Private Lightning helpers mirrored from the base launcher's lifecycle:
 # the observer reaps child ranks if rank 0 dies (no orphaned GPU
 # processes), and the thread cap stops N ranks from each spawning
-# cpu_count() OMP/torch threads. Guarded so a future PL relocation
-# degrades to the old behavior instead of breaking imports.
+# cpu_count() OMP/torch threads. Imported under a guard so that a Lightning
+# release that moves one still imports mushin.lightning; the launcher then
+# warns at launch (`_missing_lifecycle_helper`), and
+# tests/test_lightning_launchers.py fails on that release, so the
+# latest-deps job sees the move.
 try:
     from pytorch_lightning.strategies.launchers.subprocess_script import (
         _launch_process_observer,
@@ -187,6 +190,24 @@ try:
     )
 except ImportError:
     _set_num_threads_if_needed = None
+
+# The lifecycle helpers this process has already warned are missing.
+_WARNED_MISSING: set[str] = set()
+
+
+def _missing_lifecycle_helper(name: str, consequence: str) -> None:
+    """Warn, once per process, that the installed Lightning has no ``name``
+    where mushin imports it from, so the launcher runs without it."""
+    if name in _WARNED_MISSING:
+        return
+    _WARNED_MISSING.add(name)
+    from .._console import warn_best_effort
+
+    warn_best_effort(
+        f"HydraDDP/HydraFSDP: the installed Lightning has no `{name}` where "
+        f"mushin imports it from, so {consequence}. Training goes on; please "
+        "report the Lightning version to mushin."
+    )
 
 
 class _HydraReattachMixin:
@@ -367,10 +388,22 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             # leaving them orphaned holding GPU memory.
             if _launch_process_observer is not None:
                 _launch_process_observer(self.procs)
+            else:
+                _missing_lifecycle_helper(
+                    "_launch_process_observer",
+                    "the child ranks are not stopped if this rank dies: they "
+                    "can keep running, holding their GPU memory",
+                )
         # Cap intra-op threads so N ranks don't each spawn cpu_count()
         # thread pools (mirrors the base launcher).
         if _set_num_threads_if_needed is not None:
             _set_num_threads_if_needed(num_processes=self.num_processes)
+        else:
+            _missing_lifecycle_helper(
+                "_set_num_threads_if_needed",
+                "each rank's thread pools are not capped: every rank can start "
+                "as many threads as the machine has CPUs",
+            )
 
         return function(*args, **kwargs)
 

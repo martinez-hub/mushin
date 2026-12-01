@@ -1,13 +1,15 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen
-and submitit, and the helpers in `mushin._hydra` that keep it working across
-their releases.
+"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen,
+submitit and Lightning, and the helpers in `mushin._hydra` that keep it
+working across their releases.
 
 `src/mushin/_hydra.py` holds those uses where it can. The few that stay
 elsewhere are listed in `ALLOWED`, each with the reason, and the scan below
 fails on any use not listed and on a listed one that is gone, so the next
-upstream release has one list to check.
+upstream release has one list to check. Lightning's stay in
+`mushin.lightning`: `_hydra.py` is imported by `import mushin`, which must not
+load Lightning.
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ UPSTREAM = (
     "hydra_zen",
     "submitit",
     "hydra_plugins.hydra_submitit_launcher",
+    "pytorch_lightning",
+    "lightning_fabric",
 )
 
 #: Each upstream internal used outside `mushin._hydra`, by file, and why it
@@ -89,6 +93,26 @@ ALLOWED: dict[str, dict[str, str]] = {
             ("._sub_jobs", "._results_timeout_s", "._process"),
             "submitit's job internals, where the plugin waits on its jobs and "
             "reads why one ended (tests/test_submitit_local.py runs them).",
+        ),
+    },
+    "src/mushin/lightning/launchers.py": {
+        "pytorch_lightning.strategies.launchers.subprocess_script."
+        "_SubprocessScriptLauncher": "HydraDDP and HydraFSDP start their child "
+        "ranks with a subclass of Lightning's own subprocess launcher, which "
+        "they install from `_configure_launcher` as Lightning's strategies "
+        "do: Lightning has no public hook for how a strategy starts its "
+        "ranks (tests/test_lightning_hydra_ddp.py runs it on two ranks).",
+        **dict.fromkeys(
+            (
+                "pytorch_lightning.strategies.launchers.subprocess_script."
+                "_launch_process_observer",
+                "lightning_fabric.utilities.distributed._set_num_threads_if_needed",
+            ),
+            "The base launcher's lifecycle, mirrored: reap the child ranks when "
+            "rank 0 dies, and cap each rank's threads. Imported under a guard, "
+            "so a Lightning that moves one still imports; the launcher then "
+            "warns at launch, and tests/test_lightning_launchers.py fails on "
+            "it.",
         ),
     },
     "src/mushin/_jobs.py": {

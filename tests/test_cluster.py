@@ -198,7 +198,9 @@ def test_seed_everything_per_rank_warns_when_the_seed_cannot_be_recorded(
         raise PermissionError(13, "Permission denied", str(self))
 
     monkeypatch.setattr(Path, "write_text", read_only)
-    with pytest.warns(UserWarning, match=r"could not record seed 7 .*mushin_seed\.json"):
+    with pytest.warns(
+        UserWarning, match=r"could not record seed 7 .*mushin_seed\.json"
+    ):
         assert seed_everything_per_rank(7) == 7
     with warnings.catch_warnings():
         warnings.simplefilter("error")
