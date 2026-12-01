@@ -491,9 +491,9 @@ things differ:
   about 80 levels of mappings anyway, but 2.4.1 crashes the process on a
   file nested some 30,000 levels deep. Any file mushin cannot build a config
   from (this one, YAML that does not parse, a value its tag cannot
-  construct, a bare scalar at the top) raises a `ValueError` naming the
-  file, chained from the parser's own error; a file that cannot be read
-  raises its `OSError`.
+  construct, a bare scalar at the top, an empty file) raises a `ValueError`
+  naming the file, chained from the parser's own error; a file that cannot
+  be read raises its `OSError`.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
   instantiates a `_target_` that no execution whitelist allows (Hydra 1.5
   refuses it), and it instantiates each `hydra.callbacks` entry that way.

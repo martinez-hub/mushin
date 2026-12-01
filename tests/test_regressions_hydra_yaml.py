@@ -472,12 +472,13 @@ def _yaml_bytes(draw) -> bytes:
 @example(data=b"5\n").via("a top-level number raised OSError, though read")
 @example(data=b"a: \xff\n").via("bytes that are not UTF-8 raised UnicodeDecodeError")
 @example(data=b"a: " + b"[" * 600 + b"]" * 600).via("past the nesting limit")
-@example(data=b"").via("an empty file is an empty config")
+@example(data=b"").via("an empty file read as an empty config")
 def test_a_yaml_read_gives_a_config_or_a_yaml_read_error(tmp_path, data):
     """For any bytes in a file, `load_yaml` returns a DictConfig or a
-    ListConfig, read from a mapping or a list at the file's top (or from no
-    document at all), or raises `YamlReadError` (from the parser's error,
-    when one raised), and nothing else; the hydra.yaml readers
+    ListConfig, read from a mapping or a list at the file's top, or raises
+    `YamlReadError` (from the parser's error, when one raised), and nothing
+    else; a file holding no document (empty, or a null) is refused, as no
+    file of a sweep is written so. The hydra.yaml readers
     (`load_hydra_record`, `read_hydra_job`) likewise. A caller that reads a
     sweep dir catches exactly ``(OSError, YamlReadError)``.
 
@@ -502,12 +503,12 @@ def test_a_yaml_read_gives_a_config_or_a_yaml_read_error(tmp_path, data):
         else:
             assert isinstance(result, returns), (read, result)
             # A config is read from a mapping or a list, never from a scalar
-            # (OmegaConf 2.3 read a string there again, as YAML text).
-            assert not any(
-                isinstance(node, yaml.ScalarNode) for node in _top_nodes(data)
+            # (OmegaConf 2.3 read a string there again, as YAML text) nor
+            # from no document at all (read as an empty config).
+            assert all(
+                isinstance(node, (yaml.MappingNode, yaml.SequenceNode))
+                for node in _top_nodes(data)
             ), (read, result)
-            if read is load_yaml and not data.strip():
-                assert result == {}
 
 
 def _top_nodes(data: bytes) -> list:

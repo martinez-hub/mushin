@@ -682,8 +682,7 @@ class YamlReadError(ValueError):
 def load_yaml(path: Any) -> Any:
     """The config the YAML file at ``path`` holds, as ``OmegaConf.load``
     reads it (as hydra-zen's ``load_from_yaml`` called it): a ``DictConfig``,
-    or a ``ListConfig`` for a top-level list. An empty file is an empty
-    ``DictConfig``.
+    or a ``ListConfig`` for a top-level list.
 
     The file is read once (an ``OSError`` there is raised as it is: the
     only one this raises), then `yaml_config` builds the config from those
@@ -703,11 +702,15 @@ def yaml_config(data: bytes, where: Any) -> Any:
     a ``pathlib`` path written on Python 3.13 read back
     (`patch_yaml_loader_for_paths`). A file nested deeper than
     `YAML_MAX_NESTING` is refused before OmegaConf reads it, and so is one
-    whose top is a scalar: OmegaConf reads a top-level string as YAML text
-    again (``"just a string"`` becomes ``{'just a string': None}``), and
-    refuses a number with an ``OSError`` though nothing failed to read.
-    Every such failure, and any error from the parse, is raised as
-    `YamlReadError` from it; a ``MemoryError`` is raised as it is."""
+    whose top is no mapping or list (`_not_a_container`): a scalar, which
+    OmegaConf reads as YAML text again when it is a string (``"just a
+    string"`` becomes ``{'just a string': None}``) and refuses with an
+    ``OSError`` when it is a number, though nothing failed to read; or no
+    document at all (an empty file, a null), which OmegaConf reads as an
+    empty config, though no file of a sweep is written empty: one cut short
+    while it was written reads as nothing, not as a config. Every such
+    failure, and any error from the parse, is raised as `YamlReadError`
+    from it; a ``MemoryError`` is raised as it is."""
     import io
 
     from omegaconf import OmegaConf
@@ -718,7 +721,7 @@ def yaml_config(data: bytes, where: Any) -> Any:
         # a decoding error is the file's content, not its read.
         text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
         check_yaml_nesting(text, where)
-        top = _top_level_scalar(text)
+        top = _not_a_container(text)
         if top is None:
             stream = io.StringIO(text)
             if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
@@ -730,35 +733,35 @@ def yaml_config(data: bytes, where: Any) -> Any:
         raise
     except Exception as e:
         raise YamlReadError(f"{where}: not a config ({type(e).__name__}: {e})") from e
-    raise YamlReadError(
-        f"{where}: not a config: its top is {top}, not a mapping or a list"
-    )
+    raise YamlReadError(f"{where}: not a config: {top}, not a mapping or a list")
 
 
-def _top_level_scalar(text: str) -> str | None:
-    """What ``text``'s first document's top node is when it is a scalar (or
-    an alias), else None: also for a file with no document,
-    which OmegaConf reads as an empty config. Asked of both of PyYAML's
-    parsers, libyaml's (which OmegaConf 2.4.1 reads with) and its own
-    (OmegaConf 2.3's), which differ on text such as a tab before a value;
-    each reads events only up to that first node. A parser that fails
-    before it says nothing here: the reader raises its own error, or reads
-    with the other parser, which answered."""
+def _not_a_container(text: str) -> str | None:
+    """What ``text`` holds when its first document's top is not a mapping
+    or a list: a scalar (or an alias), or no document at all; else None.
+    Asked of both of PyYAML's parsers, libyaml's (which OmegaConf 2.4.1
+    reads with) and its own (OmegaConf 2.3's), which differ on text such as
+    a tab before a value; each reads events only up to that first node. A
+    parser that fails before it says nothing here: the reader raises its
+    own error, or reads with the other parser, which answered."""
     import yaml
 
+    empty = False
     loaders = [getattr(yaml, "CBaseLoader", None), yaml.BaseLoader]
     for loader in filter(None, loaders):
         try:
             for event in yaml.parse(text, Loader=loader):
                 if isinstance(event, yaml.ScalarEvent):
-                    return f"the scalar {event.value!r}"
+                    return f"its top is the scalar {event.value!r}"
                 if isinstance(event, yaml.AliasEvent):
-                    return f"the alias *{event.anchor}"
+                    return f"its top is the alias *{event.anchor}"
                 if isinstance(event, yaml.NodeEvent):
                     break
+            else:  # the stream ended before any node
+                empty = True
         except yaml.YAMLError:
             continue
-    return None
+    return "it holds no YAML document" if empty else None
 
 
 def check_yaml_nesting(text: str, where: Any) -> None:

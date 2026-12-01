@@ -74,11 +74,14 @@ def _outcome(read, path):
     `YamlReadError`, from the error the old read raised, which counts as
     that error. And it refuses a file whose top is a scalar, which the old
     read built a config from (a string, read again as YAML text) or refused
-    with an OSError (a number): both reads count as refusing it."""
+    with an OSError (a number), and one holding no document, which it read
+    as an empty config: both reads count as refusing them."""
     ours = read is read_hydra_job
-    if _top_is_a_scalar(path):
+    if _not_a_container(path):
         if ours:
-            with pytest.raises(YamlReadError, match="its top is"):
+            with pytest.raises(
+                YamlReadError, match="not a config: (its top is|it holds no)"
+            ):
                 read(path)
         return "refused", "a scalar at the top"
     # _types iterates any config returned, which resolves its interpolations
@@ -94,23 +97,28 @@ def _outcome(read, path):
         return "raises", type(e).__name__
 
 
-def _top_is_a_scalar(path) -> bool:
+def _not_a_container(path) -> bool:
     """Whether the file's first YAML node, as either of PyYAML's parsers
-    reads it, is a scalar (or an alias): what `load_yaml` refuses."""
+    reads it, is a scalar (or an alias), or the file holds none: what
+    `load_yaml` refuses."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except UnicodeDecodeError:
         return False
     loaders = [getattr(yaml, "CBaseLoader", None), yaml.BaseLoader]
     for loader in filter(None, loaders):
+        first = None
         try:
+            # Up to the first node only, as the reader asks: a parse error
+            # past it is the reader's to raise.
             for event in yaml.parse(text, Loader=loader):
-                if isinstance(event, (yaml.ScalarEvent, yaml.AliasEvent)):
-                    return True
                 if isinstance(event, yaml.NodeEvent):
+                    first = event
                     break
         except yaml.YAMLError:
             continue
+        if first is None or isinstance(first, (yaml.ScalarEvent, yaml.AliasEvent)):
+            return True
     return False
 
 
