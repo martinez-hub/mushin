@@ -37,6 +37,7 @@ from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
+    YamlReadError,
     hydra_at_least_14,
     initialized,
     job_return_value,
@@ -3664,19 +3665,29 @@ class BaseWorkflow:
 
     def _cell_overrides(self, i: int) -> dict:
         """Job ``i``'s own overrides, parsed as the sweep's are, its
-        interpolations unresolved; empty when they cannot be read."""
+        interpolations unresolved; empty when its dir holds no overrides
+        Hydra wrote (a cell that never ran, or a file edited by hand), which
+        leaves the cell's element unknown."""
+        from hydra.errors import OverrideParseException
         from omegaconf import OmegaConf
 
-        try:
-            jobs = getattr(self, "jobs", None)
-            if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
-                texts = list(jobs[i].overrides)
-            else:
-                dir_ = self.multirun_working_dirs[i]
-                path = dir_ / str(self.output_subdir) / "overrides.yaml"
+        jobs = getattr(self, "jobs", None)
+        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
+            texts = list(jobs[i].overrides)
+        else:
+            dir_ = self.multirun_working_dirs[i]
+            path = dir_ / str(self.output_subdir) / "overrides.yaml"
+            try:
                 texts = OmegaConf.to_container(load_from_yaml(path), resolve=False)
+            except (OSError, YamlReadError):
+                return {}
+            if not isinstance(texts, list) or not all(
+                isinstance(t, str) for t in texts
+            ):
+                return {}
+        try:
             return self._parse_overrides(texts)
-        except Exception:  # noqa: BLE001 - its cell keys by its record
+        except OverrideParseException:
             return {}
 
     def _interpolated_names(self) -> dict[str, list]:
