@@ -8,19 +8,14 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-try:  # the `mcp` package ships in the optional `mcp` extra
-    from mushin.mcp.server import create_server
-except ImportError:
-    create_server = None  # kept module-level so main() can give a clear hint
+from mushin.mcp.server import create_server
+
+#: What to install when the `mcp` package, which `create_server` imports, is
+#: missing: it ships in the optional `mcp` extra.
+_HINT = 'the MCP server requires the optional `mcp` extra: pip install "mushin-py[mcp]"'
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    if create_server is None:
-        raise SystemExit(
-            "the MCP server requires the optional `mcp` extra: "
-            'pip install "mushin-py[mcp]"'
-        )
-
     parser = argparse.ArgumentParser(
         prog="mushin-mcp",
         description="Read-only MCP server for analyzing mushin experiments.",
@@ -31,7 +26,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Restrict experiment access to this directory (recommended).",
     )
     args = parser.parse_args(argv)
-    server = create_server(root=args.root)
+    try:
+        server = create_server(root=args.root)
+    except ModuleNotFoundError as error:
+        # Only the `mcp` package itself (or one of its modules) missing is
+        # the extra not installed; any other missing module is its own
+        # error, raised as it is.
+        if error.name == "mcp" or (error.name or "").startswith("mcp."):
+            raise SystemExit(_HINT) from error
+        raise
     server.run()  # MCPServer defaults to stdio transport
 
 

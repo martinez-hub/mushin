@@ -292,9 +292,9 @@ cell whose job is submitted but has not started is `queued`. After the rows
 it prints the latest run's progress, for example `run 3f2a9c1e, started
 2026-11-29 10:02 UTC: 12 of 24 cells done (11 completed, 1 failed), 2
 running, 10 not started; not finished`, and returns it as `.progress`. Go by
-that line, not by counting rows: a reused `working_dir` keeps an earlier
-run's rows, `completed` ones included, until this run reaches each cell, and
-the line counts them as rows from an earlier run, not as done.
+that line, not by counting rows: only the cells this run has reached have
+rows (in a reused `working_dir`, an earlier run's cells are not listed until
+this run reaches each one), and the line counts the cells not started too.
 
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells

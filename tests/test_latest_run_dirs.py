@@ -18,6 +18,7 @@ import tempfile
 import warnings
 from pathlib import Path
 
+import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
@@ -186,3 +187,174 @@ def test_with_no_run_named_the_manifest_decides_before_the_grid(tmp_path):
     assert latest_run_dirs(tmp_path, dirs) == [dirs[1]]
     (tmp_path / MANIFEST_FILE).unlink()
     assert latest_run_dirs(tmp_path, dirs) == dirs
+
+
+# --- A damaged file is said to be, never taken in silence --------------------
+
+
+def _legacy(tmp_path, grid=(1, 2), later=(1,)) -> Path:
+    """A reused dir of two sweeps from before runs were named, with no
+    manifest: its dirs are scoped by its grid's size."""
+    wd = tmp_path / "s"
+    _run(wd, list(grid), k=0)
+    _run(wd, list(later), k=1)
+    _strip_run_ids(wd)
+    (wd / MANIFEST_FILE).unlink()
+    return wd
+
+
+def test_an_unreadable_multirun_yaml_names_no_run_and_says_so(tmp_path):
+    """One that is there and cannot be read (here, cut short) is warned
+    about, naming it, and the sweep is scoped as one from before runs were
+    named; one that is not there is no sweep's, in silence."""
+    wd = _legacy(tmp_path)
+    dirs = _cell_dirs(wd)
+    (wd / "multirun.yaml").write_text("hydra: {sweeper: [", encoding="utf-8")
+    with pytest.warns(UserWarning, match=r"multirun\.yaml' could not be read") as w:
+        assert latest_run_dirs(wd, dirs) == dirs
+    assert "YamlReadError" in str(w[0].message)
+    (wd / "multirun.yaml").unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert latest_run_dirs(wd, dirs) == dirs
+
+
+def test_a_bug_reading_multirun_yaml_is_raised(tmp_path, monkeypatch):
+    """Only what `load_yaml`'s contract raises (OSError, YamlReadError) is
+    a file that cannot be read; any other error is a bug, and propagates."""
+    from mushin import _hydra
+
+    wd = _legacy(tmp_path)
+
+    def broken(path):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(_hydra, "load_yaml", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        latest_run_dirs(wd, _cell_dirs(wd))
+
+
+def test_a_damaged_grid_is_warned_about_and_another_sweeper_skips_the_step(
+    tmp_path,
+):
+    """A multirun.yaml that names no sweeper holds no grid that can be
+    counted: every dir is taken, with a warning saying why, as collect
+    refuses it. Another sweeper decides its own cells, so the job-number
+    step is skipped for it, in silence."""
+    wd = _legacy(tmp_path)
+    dirs = _cell_dirs(wd)
+    text = (wd / "multirun.yaml").read_text()
+    basic = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
+    assert basic in text
+    assert latest_run_dirs(wd, dirs) == dirs[:1]
+    (wd / "multirun.yaml").write_text(text.replace(basic, "my_pkg.MySweeper"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert latest_run_dirs(wd, dirs) == dirs
+    (wd / "multirun.yaml").write_text(text.replace("_target_: " + basic, "x: 1"))
+    with pytest.warns(UserWarning, match="names no sweeper"):
+        assert latest_run_dirs(wd, dirs) == dirs
+
+
+def test_a_snapshot_with_no_job_number_keeps_its_dir_and_says_so(tmp_path):
+    """With no record of the job number, a dir's snapshot gives it; one that
+    cannot be read, or holds no int there, leaves the dir's number unknown
+    (kept), named in one warning with why. A bug in the reader propagates."""
+    wd = _legacy(tmp_path, grid=(1, 2, 3), later=(1,))
+    dirs = _cell_dirs(wd)
+    for path in wd.glob(f"*/{STATUS_FILE}"):
+        path.unlink()  # a sweep from before records
+    assert latest_run_dirs(wd, dirs) == dirs[:1]
+    (dirs[1] / ".hydra" / "hydra.yaml").write_text("hydra: [", encoding="utf-8")
+    (dirs[2] / ".hydra" / "hydra.yaml").write_text("hydra:\n  job:\n    num: two\n")
+    with pytest.warns(UserWarning, match="job number of 2 cell dir") as w:
+        assert latest_run_dirs(wd, dirs) == dirs
+    message = str(w[0].message)
+    assert "YamlReadError" in message and "'two', not an int" in message
+
+
+def test_a_bug_reading_a_snapshot_is_raised(tmp_path, monkeypatch):
+    from mushin import _hydra_yaml
+
+    wd = _legacy(tmp_path)
+    for path in wd.glob(f"*/{STATUS_FILE}"):
+        path.unlink()
+
+    def broken(path):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(_hydra_yaml, "read_hydra_job", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        latest_run_dirs(wd, _cell_dirs(wd))
+
+
+def test_one_dir_per_cell_tells_a_copy_from_two_cells_of_one_value(tmp_path):
+    """A copy of a cell dir copies its record's job number; two elements of
+    an interpolated axis that resolve to one value are two cells, of two job
+    numbers, and both are kept, with no warning (#386). Of a copy and its
+    original, the manifest's dir is read, else the newest record, ties by
+    dir name."""
+    import os
+
+    from mushin._resume import write_cell_status
+    from mushin._sweep_io import combo_key, one_dir_per_cell
+
+    def cell(name, num):
+        d = tmp_path / name
+        write_cell_status(
+            d, status="completed", combo={"x": 0}, attempt=1, job_num=num, choices={}
+        )
+        return d
+
+    two = [cell("0", 0), cell("1", 1)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert one_dir_per_cell(tmp_path, two) == two
+    copy = cell("00", 0)
+    t = (two[0] / STATUS_FILE).stat().st_mtime_ns
+    os.utime(copy / STATUS_FILE, ns=(t, t))
+    dirs = [*two, copy]
+    with pytest.warns(UserWarning, match="held by more than one dir"):
+        assert one_dir_per_cell(tmp_path, dirs) == two  # a tie: "0" first
+    os.utime(copy / STATUS_FILE, ns=(t + 10**9, t + 10**9))
+    with pytest.warns(UserWarning, match="'00' over '0'"):
+        assert one_dir_per_cell(tmp_path, dirs) == [two[1], copy]  # newest
+    manifest = {"schema": 1, "cells": {combo_key({"x": 0}): {"dir": "0"}}}
+    (tmp_path / MANIFEST_FILE).write_text(json.dumps(manifest))
+    with pytest.warns(UserWarning, match="'0' over '00'"):
+        assert one_dir_per_cell(tmp_path, dirs) == two  # the manifest's
+
+
+def test_judge_record_is_the_one_judgement_of_a_record_beside_its_snapshot(
+    tmp_path,
+):
+    """A record older than its dir's snapshot, and another run's, does not
+    stand (its job died before its first record); a newer record of a run
+    beside another run's snapshot stands and keys the cell (a driver that
+    recorded a dead job could not write the snapshot); a snapshot that names
+    no run, or no snapshot, judges nothing."""
+    import os
+
+    from mushin._resume import write_cell_status
+    from mushin._sweep_io import judge_record
+
+    d = tmp_path / "0"
+    write_cell_status(d, status="failed", combo={"x": 0}, attempt=1, run_id="a" * 32)
+    snapshot = d / ".hydra" / "hydra.yaml"
+    snapshot.parent.mkdir()
+
+    def stamped(run, newer):
+        line = f"    mushin_run_id: {run}\n" if run else ""
+        snapshot.write_text(f"hydra:\n  job:\n    name: t\n{line}")
+        t = (d / STATUS_FILE).stat().st_mtime_ns + (10**9 if newer else -(10**9))
+        os.utime(snapshot, ns=(t, t))
+        judged = judge_record(d, snapshot)
+        return judged.stands, judged.keyed_by_record
+
+    assert stamped("b" * 32, newer=True) == (False, False)
+    assert stamped("b" * 32, newer=False) == (True, True)
+    assert stamped("a" * 32, newer=True) == (True, False)
+    assert stamped(None, newer=True) == (True, False)
+    judged = judge_record(d, None)
+    assert (judged.stands, judged.keyed_by_record) == (True, False)
+    assert judged.record["combo"] == {"x": 0}

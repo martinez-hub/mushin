@@ -588,8 +588,6 @@ for name, step in [
 ]:
     try:
         steps[name] = step()
-    except ImportError as exc:  # mushin.mcp needs the mcp extra
-        steps[name] = {"skip": repr(exc)}
     except Exception as exc:
         steps[name] = {"error": repr(exc)}
 print(json.dumps(steps))
@@ -652,9 +650,9 @@ def test_export_table_writes_utf8_under_a_locale_that_lacks_a_metric_name(
 
 
 def test_mcp_get_failures_reads_the_traceback_under_that_locale(ascii_locale_run):
+    # `_get_failures` needs no `mcp` package (only `create_server` imports
+    # it), so an ImportError here is a failure like any other, not a skip.
     _, _, steps = ascii_locale_run
-    if isinstance(steps["mcp"], dict) and "skip" in steps["mcp"]:
-        pytest.skip(steps["mcp"]["skip"])
     assert isinstance(steps["mcp"], str), steps["mcp"]
     assert f"ValueError: bad {ALPHA}" in steps["mcp"]
 

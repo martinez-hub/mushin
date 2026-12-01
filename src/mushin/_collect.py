@@ -21,6 +21,7 @@ submitit, Hydra and the launcher plugin are imported only by a collect.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,10 @@ def collect(working_dir, metrics_filename="mushin_metrics.json"):
         collect where it does). Or ``working_dir`` is not the dir the run
         was submitted in, but a copy or a move of it (nothing is written).
         Or, under ``on_error="raise"``, a cell failed: its own error is
-        raised, once every cell is recorded, as a waited run raises it.
+        raised, once every cell is recorded, as a waited run raises it. Or
+        the run's ``multirun.yaml`` cannot be read, so the run to collect is
+        unknown, or its grid cannot be counted, so a removed launch file
+        could go unseen (nothing is written).
     ImportError
         The ``slurm`` extra is not installed.
 
@@ -113,7 +117,8 @@ def collect_into(wf, working_dir, metrics_filename):
     if not root.is_dir():
         raise FileNotFoundError(f"mushin.collect: {str(root)!r} is not a directory")
     root = root.resolve()
-    run_id = _run_id(root)
+    multirun_cfg = _multirun(root)
+    run_id = _run_stamp(multirun_cfg)
     # A workflow collected on keeps nothing of a run it held before, whatever
     # collect does next: raises, reloads, or post-processes.
     _forget_run(wf)
@@ -145,7 +150,7 @@ def collect_into(wf, working_dir, metrics_filename):
             "the jobs have ended, run the sweep again with `resume=True`, which "
             "reuses the cells they completed (or `mushin.cancel` them)."
         )
-    _refuse_missing(root, ours)
+    _refuse_missing(root, ours, multirun_cfg)
     plugin = _plugin()
     for launch in ours:
         if launch.cells and launch.submitit_folder is None:
@@ -264,11 +269,12 @@ def _forget_run(wf) -> None:
     wf.multirun_working_dirs = None
 
 
-def _run_id(root: Path) -> str | None:
-    """The run ``root``'s multirun.yaml names (`run()` sets it); None for a
-    sweep from before runs were named."""
+def _multirun(root: Path):
+    """``root``'s multirun.yaml, which names the run to collect (`run()`
+    sets it) and its grid. Raises, writing nothing, when there is none, or
+    it cannot be read: the run to collect is then unknown."""
+    from ._hydra import YamlReadError
     from ._hydra import load_yaml as load_from_yaml
-    from ._hydra_yaml import hydra_run_stamp
 
     path = root / "multirun.yaml"
     if not path.is_file():
@@ -276,7 +282,22 @@ def _run_id(root: Path) -> str | None:
             f"mushin.collect: no multirun.yaml in {str(root)!r}: not a sweep's "
             "working_dir, or none of its cells was launched."
         )
-    return hydra_run_stamp(load_from_yaml(path))
+    try:
+        return load_from_yaml(path)
+    except (OSError, YamlReadError) as error:
+        raise RuntimeError(
+            f"mushin.collect: {str(path)!r} cannot be read "
+            f"({type(error).__name__}: {error}), so the run to collect is "
+            "unknown; nothing was written."
+        ) from error
+
+
+def _run_stamp(multirun_cfg) -> str | None:
+    """The run a multirun.yaml names; None for a sweep from before runs
+    were named."""
+    from ._hydra_yaml import hydra_run_stamp
+
+    return hydra_run_stamp(multirun_cfg)
 
 
 def _refuse_elsewhere(root: Path, path: str) -> None:
@@ -308,38 +329,117 @@ def _refuse_elsewhere(root: Path, path: str) -> None:
 
 def grid_size(multirun_cfg) -> int | None:
     """The number of cells in the grid a sweep's ``multirun.yaml`` (as
-    `load_from_yaml` reads it) launches: the product of its swept
-    overrides' lengths, parsed as `run()` parses them. None when its task
-    overrides cannot be read or parsed. A basic sweeper's count: another
-    sweeper decides its own cells."""
+    `load_from_yaml` reads it) launches, or None when it cannot be counted
+    (`_grid` says why): Hydra's basic sweeper runs one cell per element of
+    the Cartesian product of its swept overrides, so the count is the
+    product of their lengths.
+
+    Another sweeper decides its own cells, so its sweep has no grid to
+    count: `collect` then checks only for gaps among the cells its launch
+    files name, and `latest_run_dirs` skips the job-number step. A file
+    that names no sweeper, or holds no grid that parses, is damaged, and
+    each caller treats it as it treats a multirun.yaml it cannot read:
+    `collect` refuses the run, and `latest_run_dirs` warns before taking
+    every dir, never in silence."""
+    return _grid(multirun_cfg).cells
+
+
+@dataclass(frozen=True)
+class _Count:
+    """`_grid`'s answer: ``cells``, the grid's count, or None; ``sweeper``,
+    the sweeper's ``_target_`` as written (None when the file names none);
+    and ``why``, when ``cells`` is None, why not."""
+
+    cells: int | None
+    sweeper: str | None
+    why: str | None = None
+
+    @property
+    def another_sweeper(self) -> bool:
+        """Whether a sweeper other than Hydra's basic one ran the sweep: it
+        decides its own cells, so there is no grid to count."""
+        from ._hydra import BASIC_SWEEPER
+
+        return self.sweeper is not None and self.sweeper != BASIC_SWEEPER
+
+
+def _grid(multirun_cfg) -> _Count:
+    """The grid a sweep's ``multirun.yaml`` launches, counted from its task
+    overrides (``hydra.overrides.task``) as written, which is what Hydra's
+    basic sweeper parsed to launch the cells: an interpolation in a swept
+    value is one element, whatever it resolves to, and is not resolved
+    here. Not counted, with the reason: another sweeper ran the sweep; the
+    file names no sweeper, or holds no list of task overrides; or an
+    override does not parse (Hydra's parser refuses it, or it sweeps with
+    ``glob``/``interval``, which mushin cannot lay out as a grid)."""
     import math
 
-    from .workflows import BaseWorkflow, _override_texts, multirun
+    from hydra.errors import OverrideParseException
+    from omegaconf import OmegaConf
 
+    from .workflows import BaseWorkflow, multirun
+
+    tree = (
+        OmegaConf.to_container(multirun_cfg, resolve=False)
+        if OmegaConf.is_config(multirun_cfg)
+        else multirun_cfg
+    )
+    hydra = tree.get("hydra") if isinstance(tree, dict) else None
+    hydra = hydra if isinstance(hydra, dict) else {}
+    sweeper = hydra.get("sweeper")
+    target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
+    count = _Count(None, target if isinstance(target, str) else None)
+    if count.another_sweeper:
+        return _Count(None, count.sweeper, f"its sweeper is {count.sweeper!r}")
+    if count.sweeper is None:
+        return _Count(None, None, "it names no sweeper (hydra.sweeper._target_)")
+    overrides = hydra.get("overrides")
+    task = overrides.get("task") if isinstance(overrides, dict) else None
+    if not (isinstance(task, list) and all(isinstance(t, str) for t in task)):
+        return _Count(
+            None,
+            count.sweeper,
+            "it holds no list of task overrides (hydra.overrides.task)",
+        )
     try:
-        task = multirun_cfg.hydra.overrides.task
-        parsed = BaseWorkflow._parse_overrides(_override_texts(task))
-        return math.prod(len(v) for v in parsed.values() if isinstance(v, multirun))
-    except Exception:  # noqa: BLE001 - an unreadable grid has no count
-        return None
+        parsed = BaseWorkflow._parse_overrides(task)
+    # Hydra's parser refusing an override, or mushin's refusal of a sweep it
+    # cannot lay out as a grid (`_parse_overrides`): no other error is the
+    # file's, so none other is taken for one.
+    except (OverrideParseException, ValueError) as error:
+        return _Count(
+            None,
+            count.sweeper,
+            f"its overrides do not parse ({type(error).__name__}: {error})",
+        )
+    cells = math.prod(len(v) for v in parsed.values() if isinstance(v, multirun))
+    return _Count(cells, count.sweeper)
 
 
-def _refuse_missing(root: Path, launches) -> None:
+def _refuse_missing(root: Path, launches, multirun_cfg) -> None:
     """Refuse a run some of whose cells no launch file names: its sweep has
-    more cells (as its multirun.yaml gives the grid) than its launches hold,
-    so a launch file was removed (by hand, or by `cancel` once its jobs were
-    cancelled), and a dataset of the rest would read as the whole sweep.
-    Hydra numbers a sweep's cells 0, 1, ... across its batches."""
-    from ._hydra import load_yaml as load_from_yaml
+    more cells (as its multirun.yaml, ``multirun_cfg``, gives the grid) than
+    its launches hold, so a launch file was removed (by hand, or by
+    `cancel` once its jobs were cancelled), and a dataset of the rest would
+    read as the whole sweep. Hydra numbers a sweep's cells 0, 1, ... across
+    its batches.
 
+    Refuse too a run of Hydra's basic sweeper whose grid cannot be counted
+    (`_grid`): a removed launch file of its last cells would go unseen. A
+    run of another sweeper, which decides its own cells, has no grid to
+    count: only a gap below its highest named cell is seen."""
     named = {cell.num for launch in launches for cell in launch.cells}
     named |= {cell.num for launch in launches for cell in launch.settled}
-    try:
-        cells = grid_size(load_from_yaml(root / "multirun.yaml"))
-    except Exception:  # noqa: BLE001 - only gaps among the named are seen
-        cells = None
-    if cells is None:
-        cells = max(named) + 1
+    grid = _grid(multirun_cfg)
+    if grid.cells is None and not grid.another_sweeper:
+        raise RuntimeError(
+            f"mushin.collect: the grid of the run in {str(root)!r} cannot be "
+            f"counted from its multirun.yaml ({grid.why}), so a launch file of "
+            "its last cells could be missing unseen; nothing was written. "
+            "`mushin.show` lists what its cells recorded, and a run with "
+            "`resume=True` reuses the cells that completed and runs the rest."
+        )
+    cells = max(named) + 1 if grid.cells is None else grid.cells
     missing = sorted(set(range(max(cells, max(named) + 1))) - named)
     if missing:
         raise RuntimeError(

@@ -6,8 +6,11 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
+import mushin
+from mushin import multirun
 from mushin._hydra import omegaconf_yaml_loader_factory
 from mushin.mcp.server import RootError, _resolve, _to_jsonable
+from mushin.workflows import MultiRunMetricsWorkflow
 
 
 def test_to_jsonable_scalar_tensor():
@@ -457,6 +460,32 @@ def test_metric_symlink_outside_root_skipped(tmp_path):
     assert "leak_metrics" not in out["per_run"][0]  # escaping symlink refused
 
 
+def test_get_failures_reads_no_cell_a_symlink_leads_out_of_root(tmp_path):
+    """A failed cell's record outside --root, reached through a symlinked
+    dir or a symlinked record, is not read: its combo is not served."""
+    from mushin._resume import STATUS_FILE, write_cell_status
+    from mushin.mcp.server import _get_failures
+
+    root = tmp_path / "allowed"
+    exp = root / "exp"
+    outside = tmp_path / "outside"
+    for name in ("0", "1"):
+        write_cell_status(
+            outside / name, status="failed", combo={"secret": name}, attempt=1
+        )
+    write_cell_status(exp / "2", status="failed", combo={"x": 2}, attempt=1)
+    (exp / "0").symlink_to(outside / "0", target_is_directory=True)
+    (exp / "1").mkdir()
+    (exp / "1" / STATUS_FILE).symlink_to(outside / "1" / STATUS_FILE)
+
+    assert sorted(f["combo"] for f in _get_failures(exp)["failures"]) == [
+        "secret=0",
+        "secret=1",
+        "x=2",
+    ]
+    assert [f["combo"] for f in _get_failures(exp, root)["failures"]] == ["x=2"]
+
+
 def test_tensor_metrics_skipped_on_unsafe_torch(tmp_path):
     """A raw-tensor metrics file is skipped (never unsafely loaded) on old torch."""
     from mushin.mcp import server
@@ -627,7 +656,7 @@ def test_job_sort_key_prefers_the_runs_own_sidecar(tmp_path, monkeypatch):
     def _parsed(path):
         raise AssertionError(f"parsed {path}")
 
-    monkeypatch.setattr(server, "read_hydra_job", _parsed)
+    monkeypatch.setattr(server, "load_hydra_record", _parsed)
     assert _job_sort_key(hydra_dir, None) == (0, 4, "")
 
 
@@ -669,16 +698,16 @@ def test_job_sort_key_survives_a_sidecar_it_cannot_open(tmp_path, monkeypatch):
 # YAML the readers fail on outside their own error types: PyYAML's int and
 # timestamp constructors index into an empty scalar (IndexError,
 # AttributeError), and OmegaConf asserts a quoted top-level string is a
-# container (AssertionError).
+# container (AssertionError). `load_yaml` raises each as YamlReadError.
 _YAML_BEYOND_ITS_ERRORS = ["!!int", "hydra: !!int", "!!timestamp", '"1.5"']
 
 
 @pytest.mark.parametrize("text", _YAML_BEYOND_ITS_ERRORS)
 def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(tmp_path, text):
-    """A config or hydra.yaml the server did not write can make the YAML
-    readers raise any type; the run is listed with no config, ordered by its
-    directory name, and the other runs are unaffected."""
-    from mushin.mcp.server import _job_sort_key, _load_runs
+    """A config or hydra.yaml the server did not write may hold no config;
+    the run is listed with no config, saying why, ordered by its directory
+    name, and the other runs are unaffected."""
+    from mushin.mcp.server import _get_config, _job_sort_key, _load_runs
 
     exp = tmp_path / "exp"
     for name in ("7", "8"):
@@ -692,6 +721,29 @@ def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(tmp_path, text):
     # with its own.
     runs = _load_runs(exp)
     assert [r.cfg for r in runs] == [None, {"lr": 0.1}]
+    assert list(runs[0].errors) == [".hydra/config.yaml"]
+    assert runs[0].errors[".hydra/config.yaml"].startswith("YamlReadError: ")
+    out = _get_config(exp)
+    assert out["configs"] == [None, {"lr": 0.1}]
+    assert out["config_errors"] == {"0": runs[0].errors[".hydra/config.yaml"]}
+
+
+def test_job_sort_key_raises_a_bug_in_the_hydra_yaml_reader(tmp_path, monkeypatch):
+    """Only a file that cannot be read or holds no config orders a run by
+    its name; anything else the reader raises is a bug, and propagates."""
+    from mushin.mcp import server
+
+    run = tmp_path / "exp" / "7"
+    (run / ".hydra").mkdir(parents=True)
+    (run / ".hydra" / "hydra.yaml").write_text("hydra: {job: {num: 3}}\n")
+    assert server._job_sort_key(run / ".hydra", None) == (0, 3, "")
+
+    def broken(*a, **k):
+        raise NameError("a bug in the reader")
+
+    monkeypatch.setattr(server, "load_hydra_record", broken)
+    with pytest.raises(NameError, match="a bug in the reader"):
+        server._job_sort_key(run / ".hydra", None)
 
 
 def test_job_sort_key_ignores_an_out_of_root_sidecar(tmp_path):
@@ -849,24 +901,67 @@ def test_get_metrics_reads_workflow_json_sidecar(tmp_path):
 
 def test_one_corrupt_config_does_not_kill_experiment(tmp_path):
     # A single half-written config.yaml (e.g. from a killed job) must not make
-    # every query for the whole experiment raise.
-    from mushin.mcp.server import _get_metrics
+    # every query for the whole experiment raise; the run says why it has no
+    # config.
+    from mushin.mcp.server import _describe_experiment, _get_config, _get_metrics
 
     base = _make_experiment(tmp_path / "exp")
     (base / "1" / ".hydra" / "config.yaml").write_text(":\n- [broken")
     out = _get_metrics(base, reduce=None)
     assert out["num_runs"] == 2
     assert out["per_run"][0]["metrics"]["accuracy"] == pytest.approx(0.8, abs=1e-5)
+    assert list(out["unreadable"]) == ["1"]
+    (why,) = out["unreadable"]["1"].values()
+    assert why.startswith("YamlReadError: ") and "config.yaml" in why
+    assert _describe_experiment(base)["unreadable"] == out["unreadable"]
+    assert _get_config(base, job=1) == {
+        "path": str(base),
+        "job": 1,
+        "config": None,
+        "config_error": why,
+    }
+    assert "config_error" not in _get_config(base, job=0)
+
+
+def test_an_unreadable_metrics_file_is_reported_not_dropped(tmp_path):
+    """A metrics file the server cannot read safely (a damaged archive, a
+    pickle it refuses, a JSON file that is not JSON) is not served, and the
+    run says which and why, rather than reading as a run without it."""
+    from mushin.mcp.server import _describe_experiment, _get_metrics
+
+    base = _make_experiment(tmp_path / "exp")
+    (base / "1" / "metrics.pt").write_bytes(b"PK\x03\x04 not a zip")
+    (base / "0" / "mushin_metrics.json").write_text("{not json", encoding="utf-8")
+    out = _get_metrics(base)
+    assert out["per_run"][1] == {}
+    assert set(out["per_run"][0]) == {"metrics"}
+    assert set(out["unreadable"]) == {"0", "1"}
+    assert list(out["unreadable"]["0"]) == ["mushin_metrics.json"]
+    assert out["unreadable"]["0"]["mushin_metrics.json"].startswith("JSONDecodeError")
+    assert list(out["unreadable"]["1"]) == ["metrics.pt"]
+    assert _describe_experiment(base)["unreadable"] == out["unreadable"]
+
+
+def _failed_cell(base: Path, name: str, combo: dict) -> None:
+    """``base / name`` as a failed cell leaves it: its record, which says
+    it failed (the manifest, written after it, adds the error)."""
+    from mushin._resume import write_cell_status
+
+    write_cell_status(base / name, status="failed", combo=combo, attempt=1)
 
 
 def test_get_failures_surfaces_manifest_and_traceback(tmp_path):
-    """Failed cells are a primary reason to query a sweep; the manifest's
-    failed entries (and the on-disk traceback) must be reachable."""
+    """Failed cells are a primary reason to query a sweep; each failed
+    cell's error (from the manifest) and its on-disk traceback must be
+    reachable."""
     import json
 
+    from mushin._resume import write_cell_status
     from mushin.mcp.server import _get_failures
 
     base = _make_experiment(tmp_path / "exp")
+    write_cell_status(base / "0", status="completed", combo={"lr": 0.1}, attempt=1)
+    _failed_cell(base, "1", {"lr": 0.2})
     (base / "1" / "mushin_error.txt").write_text("Traceback ...\nRuntimeError: boom")
     (base / "mushin_sweep_manifest.json").write_text(
         json.dumps(
@@ -885,6 +980,58 @@ def test_get_failures_surfaces_manifest_and_traceback(tmp_path):
     (f,) = out["failures"]
     assert f["combo"] == "lr=0.2" and f["dir"] == "1" and f["error"] == "boom"
     assert "RuntimeError: boom" in f["traceback"]
+    assert "unreadable" not in out
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [b"{not json", b"\xff\xfe{}", b"[" * 100_000],
+    ids=["corrupt", "not-utf8", "too-deep"],
+)
+def test_get_failures_lists_failures_whatever_the_manifest(tmp_path, damage):
+    """An unreadable manifest does not make a sweep's failures read as none:
+    they are the cells' own records, as `show` lists them; only the errors
+    the manifest held are missing, and the result says why.
+
+    Regression: unreleased: get_failures read only the manifest, and one it
+    could not read gave {"count": 0}, "the sweep had zero failures"."""
+    from mushin.mcp.server import _get_failures
+
+    seen = []
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            if x == 1:
+                raise RuntimeError("boom")
+            return dict(v=float(x))
+
+    wd = tmp_path / "s"
+    W().run(x=multirun([0, 1, 2]), working_dir=str(wd), on_error="nan")
+    seen.append(_get_failures(wd))
+    (wd / "mushin_sweep_manifest.json").write_bytes(damage)
+    seen.append(_get_failures(wd))
+    shown = [r["x"] for r in mushin.show(wd).rows if r["status"] == "failed"]
+    assert shown == [1]
+    for out in seen:
+        assert out["count"] == 1
+        (f,) = out["failures"]
+        assert f["combo"] == "x=1" and "RuntimeError: boom" in f["traceback"]
+    assert "boom" in seen[0]["failures"][0]["error"]
+    assert seen[1]["failures"][0]["error"] is None
+    assert list(seen[1]["unreadable"]) == ["mushin_sweep_manifest.json"]
+
+
+def test_get_failures_raises_for_a_dir_it_cannot_list(tmp_path):
+    """Only a directory that is not there, or cannot be listed, raises; a
+    file in its place is no sweep directory."""
+    from mushin.mcp.server import _get_failures
+
+    (tmp_path / "f").write_text("not a dir")
+    with pytest.raises(FileNotFoundError):
+        _get_failures(tmp_path / "f")
+    with pytest.raises(FileNotFoundError):
+        _get_failures(tmp_path / "nope")
 
 
 def test_get_failures_reads_a_traceback_an_earlier_release_wrote(tmp_path, monkeypatch):
@@ -898,6 +1045,7 @@ def test_get_failures_reads_a_traceback_an_earlier_release_wrote(tmp_path, monke
 
     jose = "Jos" + chr(0xE9)
     base = _make_experiment(tmp_path / "exp")
+    _failed_cell(base, "1", {"lr": 0.2})
     text = f'File "C:\\Users\\{jose}\\task.py", line 3\nRuntimeError: boom'
     (base / "1" / "mushin_error.txt").write_bytes(text.encode("cp1252"))
     (base / "mushin_sweep_manifest.json").write_text(
@@ -981,11 +1129,41 @@ def test_get_metrics_summarizes_long_sequences(tmp_path):
 
 
 def test_main_without_mcp_extra_gives_actionable_hint(monkeypatch):
+    """A core install has no `mcp` package, which only `create_server`
+    imports: `mushin-mcp` says which extra to install.
+
+    Regression: unreleased: the hint was given only when importing the
+    server module failed, which no longer imports `mcp`, so a core install
+    got a raw ModuleNotFoundError."""
+    import sys
+
     import mushin.mcp.__main__ as cli
 
-    monkeypatch.setattr(cli, "create_server", None)  # simulate core install
-    with pytest.raises(SystemExit, match=r"mushin-py\[mcp\]"):
+    # As a core install has it: importing `mcp` (or any module of it) fails.
+    for name in [m for m in sys.modules if m == "mcp" or m.startswith("mcp.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "mcp", None)
+    with pytest.raises(SystemExit, match=r"mushin-py\[mcp\]") as caught:
         cli.main([])
+    cause = caught.value.__cause__
+    assert isinstance(cause, ModuleNotFoundError)
+    assert cause.name == "mcp" or cause.name.startswith("mcp."), cause.name
+
+
+@pytest.mark.parametrize("name", ["anyio", "mcpx", None])
+def test_main_raises_another_missing_module_as_it_is(monkeypatch, name):
+    """Only the `mcp` package missing is the extra not installed: any other
+    missing module (one of `mcp`'s own dependencies, one named like it) is
+    raised as it is, not hidden behind the install hint."""
+    import mushin.mcp.__main__ as cli
+
+    def create_server(root):
+        raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+
+    monkeypatch.setattr(cli, "create_server", create_server)
+    with pytest.raises(ModuleNotFoundError) as caught:
+        cli.main([])
+    assert caught.value.name == name
 
 
 def test_get_failures_missing_path_raises(tmp_path):

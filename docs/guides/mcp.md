@@ -48,11 +48,20 @@ Add an entry to your `claude_desktop_config.json`:
 | `get_metrics` | Per-run metrics; optional `mean`/`std` reduction across runs. |
 | `get_config` | The Hydra config for a run (or all runs), as written: interpolations are not resolved. |
 | `read_dataset` | Dimensions, coordinates, data variables, and basic statistics of a saved netCDF file. |
-| `get_failures` | Failed sweep cells from the manifest: combo, directory, error, and the recorded traceback. |
+| `get_failures` | Failed cells of the sweep's latest run, as `mushin.show` lists them: combo, directory, the error the manifest records, and the recorded traceback. |
 | `get_provenance` | Per-run provenance records: git SHA, package versions, accelerator (CUDA/cuDNN/device, when the cell's process imported torch). |
 
 All tools are read-only. The server never writes files, trains models, or
 launches sweeps.
+
+A run whose config or metrics file cannot be read (cut short, damaged, or a
+pickle the server refuses to load) is still served, without that file, and
+says so: `get_config` gives the run's `config_error` (`config_errors`, by
+job, for all runs), and `describe_experiment` and `get_metrics` list such
+files under `unreadable`, by job, each with the reason, as `get_provenance`
+does for a provenance record it cannot read. `get_failures` reads
+the cells' own records, so a manifest it cannot read leaves out only the
+errors the manifest holds, and says so under `unreadable`.
 
 ## Prompt and resource
 

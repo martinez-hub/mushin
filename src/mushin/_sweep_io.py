@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -495,10 +496,10 @@ DISPLACED_DIR = (".mushin", "displaced")
 
 def _newest_first(cell_dir: Path) -> tuple:
     """A sort key that puts a cell's newest record first: its record file's
-    time (ns), then its dir's name, numeric names first and in number order,
-    so records of the same tick (a coarse clock) sort the same way however
-    the filesystem lists them. A record whose time cannot be read sorts
-    last."""
+    time (ns), then its dir's name, numeric names first and in number order
+    (then by the name itself: ``0`` before ``00``), so records of the same
+    tick (a coarse clock) sort the same way however the filesystem lists
+    them. A record whose time cannot be read sorts last."""
     from ._resume import STATUS_FILE
 
     try:
@@ -506,7 +507,7 @@ def _newest_first(cell_dir: Path) -> tuple:
     except OSError:
         written = -1
     name = cell_dir.name
-    by_name = (0, int(name), "") if name.isdigit() else (1, 0, name)
+    by_name = (0, int(name), name) if name.isdigit() else (1, 0, name)
     return (-written, by_name)
 
 
@@ -660,12 +661,71 @@ def clear_displaced(root) -> None:
 _READ_IT = object()
 
 
+@dataclass(frozen=True)
+class RecordJudgement:
+    """How every reader of a sweep takes a cell dir's status record
+    (`judge_record`): ``record`` (None when it has none, or none that
+    reads), ``stands`` and ``keyed_by_record``."""
+
+    record: dict | None
+    stands: bool
+    keyed_by_record: bool
+
+
+def judge_record(
+    cell_dir, snapshot: Path | None, record: Any = _READ_IT
+) -> RecordJudgement:
+    """The one judgement of a cell dir's status record beside its Hydra
+    snapshot (``<dir>/<output_subdir>/hydra.yaml``; None when the dir has
+    none to judge it by), which `_show._scan`, `load_from_dir` and
+    `one_dir_per_cell` all take, so they cannot diverge:
+
+    - ``stands`` is False when the record is older than the snapshot and
+      another run's (`record_of_another_run`): the job died after Hydra's
+      snapshot and before its first record, so the record is an earlier
+      run's, not the dir's cell, which has no record (#355);
+    - ``keyed_by_record`` is True when the record stands, names a run and
+      the snapshot names another: only a driver that recorded a job that
+      ended before its runner started, and could not replace an earlier
+      run's snapshot, leaves such a pair, so the cell is the one the record
+      names, not the snapshot's config's.
+
+    A snapshot that names no run (from before the stamp) says nothing. The
+    record's age is taken before its content (`record_predates`), so a
+    record replaced in between is judged in its newer state; ``record`` is
+    the record, for a caller that has read it."""
+    from ._resume import (
+        read_cell_status,
+        record_of_another_run,
+        record_predates,
+        snapshot_run_stamp,
+    )
+
+    older = snapshot is not None and record_predates(cell_dir, snapshot)
+    if record is _READ_IT:
+        record = read_cell_status(cell_dir)
+    if snapshot is None or not isinstance(record, dict):
+        return RecordJudgement(record, True, False)
+    stamp = snapshot_run_stamp(snapshot)
+    if older and record_of_another_run(record, stamp):
+        return RecordJudgement(record, False, False)
+    run = record.get("run_id")
+    keyed = (
+        isinstance(record.get("combo"), dict)
+        and isinstance(run, str)
+        and isinstance(stamp, str)
+        and stamp != run
+    )
+    return RecordJudgement(record, True, keyed)
+
+
 def latest_run_dirs(
     root,
     dirs,
     *,
     output_subdir: str | None = ".hydra",
     run_id: Any = _READ_IT,
+    multirun_cfg: Any = _READ_IT,
 ) -> list[Path]:
     """The dirs among ``dirs`` (cell dirs under sweep root ``root``, in the
     caller's order, which is kept) that hold cells of the latest run in
@@ -674,7 +734,7 @@ def latest_run_dirs(
     A reused working_dir holds earlier runs' dirs too (a narrower grid, or
     one whose cells came out in other dirs), and they are not the latest
     run's cells, whatever combo they hold. `load_from_dir` scopes a sweep by
-    this rule, and the views of a sweep dir (`_show._scan`) are to as well,
+    this rule, and so do the views of a sweep dir (`_show._scan`),
     so the two cannot disagree on which dirs are the sweep.
 
     - multirun.yaml names a run: a dir is that run's when its status record
@@ -689,24 +749,45 @@ def latest_run_dirs(
     - else, when the grid's size can be counted (`_collect.grid_size`), the
       dirs whose job number (their record's ``job_num``, else their
       snapshot's) is below it, and those whose number is unknown;
-    - else every dir.
+    - else every dir. A sweep another sweeper than Hydra's basic one ran
+      has no grid to count (that sweeper decides its own cells), so this
+      step is skipped for it, as `collect` checks such a run only for gaps
+      among the cells its launch files name. A multirun.yaml that is there
+      but cannot be read, or holds no grid that can be counted (no sweeper
+      named, no task overrides, overrides that do not parse), is damaged:
+      as `collect` refuses it, this warns, naming it and why, before taking
+      every dir, never in silence.
 
-    ``run_id`` is the run multirun.yaml names (None for none), for a caller
-    that has read the file; else it is read here, as None when the file is
-    missing or cannot be read. Reads each dir's status record, its snapshot
-    only when the record does not settle it, and never a metrics file."""
+    Then one dir per cell (`one_dir_per_cell`): where two dirs hold the
+    same cell (a hand copy of a cell dir), one is read for it, by one rule
+    every reader shares, and the others are left out, with a warning.
+
+    ``run_id`` is the run multirun.yaml names (None for none), and
+    ``multirun_cfg`` the file as `load_yaml` reads it (None when there is
+    none to read), for a caller that has read it; else it is read here
+    (`_read_multirun`): a file that is not there names no run, and one that
+    cannot be read names none either, with a warning naming it. Reads each
+    dir's status record, its snapshot only when the record does not settle
+    it, and never a metrics file. A snapshot that cannot be read for a job
+    number leaves its dir's number unknown (kept), with one warning naming
+    every such snapshot and why."""
     from ._resume import read_cell_status, snapshot_run_stamp
 
     root = Path(root)
     dirs = list(dirs)
-    multirun_cfg = None
     if run_id is _READ_IT:
-        multirun_cfg = _read_multirun(root)
+        if multirun_cfg is _READ_IT:
+            multirun_cfg = _read_multirun(root)
         run_id = None if multirun_cfg is None else _run_stamp(multirun_cfg)
     records = {d: read_cell_status(d) for d in dirs}
 
     def snapshot(d: Path) -> Path | None:
         return None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
+
+    def per_cell(kept: list[Path]) -> list[Path]:
+        return one_dir_per_cell(
+            root, kept, records=records, output_subdir=output_subdir
+        )
 
     if isinstance(run_id, str):
         kept = []
@@ -718,7 +799,7 @@ def latest_run_dirs(
             yaml = snapshot(d)
             if yaml is not None and snapshot_run_stamp(yaml) == run_id:
                 kept.append(d)
-        return kept
+        return per_cell(kept)
 
     manifest = Manifest.load_or_new(root, []).cells
     if manifest:
@@ -732,38 +813,142 @@ def latest_run_dirs(
                     kept.append(d)
             elif records[d] is None and d.name in listed:
                 kept.append(d)
-        return kept
+        return per_cell(kept)
 
-    if multirun_cfg is None:
+    if multirun_cfg is _READ_IT:
         multirun_cfg = _read_multirun(root)
-    size = None
-    if multirun_cfg is not None:
-        from ._collect import grid_size
+    if multirun_cfg is None:  # none, or warned about: no grid to count
+        return per_cell(dirs)
+    from ._collect import _grid
 
-        size = grid_size(multirun_cfg)
-    if size is None:
-        return dirs
+    grid = _grid(multirun_cfg)
+    if grid.cells is None:
+        if not grid.another_sweeper:
+            from ._console import warn_best_effort
+
+            warn_best_effort(
+                f"{str(root / 'multirun.yaml')!r} holds no grid that can be "
+                f"counted ({grid.why}), so which dirs are this sweep's cannot "
+                "be told by their job numbers: every dir is taken.",
+                stacklevel=3,
+            )
+        return per_cell(dirs)
+    size = grid.cells
     kept = []
+    unread: list[str] = []
     for d in dirs:
         num = (records[d] or {}).get("job_num")
         if not (isinstance(num, int) and not isinstance(num, bool)):
-            num = _snapshot_job_num(snapshot(d))
+            num = _snapshot_job_num(snapshot(d), unread)
         if num is None or num < size:
             kept.append(d)
-    return kept
+    if unread:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"the job number of {len(unread)} cell dir(s) of the sweep in "
+            f"{str(root)!r} could not be read from its Hydra snapshot, so each "
+            "is taken for a cell of the sweep's grid: "
+            + "; ".join(unread[:5])
+            + (" ..." if len(unread) > 5 else ""),
+            stacklevel=3,
+        )
+    return per_cell(kept)
+
+
+def one_dir_per_cell(
+    root, dirs, *, records: dict | None = None, output_subdir: str | None = ".hydra"
+) -> list[Path]:
+    """``dirs`` (cell dirs under sweep root ``root``, in the caller's
+    order, which is kept) with one dir per cell. Where two or more hold a
+    record of the same cell (its combo and job number, which a hand copy of
+    a cell dir copies; two cells of an interpolated axis can share a combo,
+    never a job number),
+    the one read for it is the dir the sweep manifest lists for that cell
+    when it is one of them, else the one whose record is newest (its
+    file's mtime_ns), ties by dir name, numeric names first in number order
+    (`_newest_first`, the order a resume tries a cell's records in); the
+    others are left out, with one warning naming them. Every reader of a
+    sweep's cells takes its dirs through `latest_run_dirs`, which applies
+    this, so `show` and its siblings, a reload and the MCP server read the
+    same dir for a cell.
+
+    A dir with no record (a sweep from before records) holds no cell here
+    and is kept, and so is one whose record does not stand for it
+    (`judge_record`, the judgement every reader takes).
+    ``records`` maps each dir to its status record, for a caller that has
+    read them."""
+    root = Path(root)
+    dirs = list(dirs)
+    if records is None:
+        records = {}
+    by_cell: dict[tuple, list[Path]] = {}
+    for d in dirs:
+        snapshot = (
+            None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
+        )
+        judged = judge_record(d, snapshot, records.get(d, _READ_IT))
+        record = judged.record
+        if not judged.stands or not (
+            isinstance(record, dict) and isinstance(record.get("combo"), dict)
+        ):
+            continue
+        # The job number too: two elements of an interpolated axis can
+        # resolve to one value (#386), two cells with one combo in their
+        # records; a copy of a dir copies its record's job number.
+        num = record.get("job_num")
+        num = num if isinstance(num, int) and not isinstance(num, bool) else None
+        by_cell.setdefault((combo_key(record["combo"]), num), []).append(d)
+    held = {key: ds for key, ds in by_cell.items() if len(ds) > 1}
+    if not held:
+        return dirs
+    manifest = Manifest.load_or_new(root, []).cells
+    left_out: set[Path] = set()
+    notes = []
+    for (key, _), ds in held.items():
+        listed = manifest.get(key, {}).get("dir")
+        chosen = next((d for d in ds if d.name == listed), None)
+        if chosen is None:
+            chosen = min(ds, key=_newest_first)
+        rest = sorted((d for d in ds if d != chosen), key=lambda d: d.name)
+        left_out.update(rest)
+        notes.append(f"{chosen.name!r} over {', '.join(repr(d.name) for d in rest)}")
+    from ._console import warn_best_effort
+
+    warn_best_effort(
+        f"{len(held)} cell(s) of the sweep in {str(root)!r} are held by more "
+        "than one dir (a copy of a cell dir?); each is read from one, the dir "
+        "the manifest lists for it, else the one with the newest record: "
+        + "; ".join(notes[:5])
+        + (" ..." if len(notes) > 5 else "")
+        + ". The others are left out.",
+        stacklevel=3,
+    )
+    return [d for d in dirs if d not in left_out]
 
 
 def _read_multirun(root: Path):
-    """``root/multirun.yaml`` as `load_yaml` reads it, or None when it is
-    missing or cannot be read (no run is then named, as for a legacy sweep)."""
-    from ._hydra import load_yaml
+    """``root/multirun.yaml`` as `load_yaml` reads it, or None when there is
+    none (no run is then named, as for a sweep from before runs were named).
+    One that is there and cannot be read (no permission, cut short,
+    damaged: `load_yaml`'s OSError or YamlReadError) names no run either,
+    with a warning naming it and why: the sweep is then scoped as one from
+    before runs were named, which may not be what it is."""
+    from ._console import warn_best_effort
+    from ._hydra import YamlReadError, load_yaml
 
     path = root / "multirun.yaml"
-    if not path.is_file():
-        return None
     try:
         return load_yaml(path)
-    except (OSError, ValueError, RecursionError):
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, YamlReadError) as error:
+        warn_best_effort(
+            f"{str(path)!r} could not be read ({type(error).__name__}: {error}), "
+            "so the latest run in this sweep dir is unknown: its dirs are taken "
+            "as a sweep from before runs were named.",
+            stacklevel=4,
+        )
         return None
 
 
@@ -773,14 +958,26 @@ def _run_stamp(multirun_cfg) -> str | None:
     return hydra_run_stamp(multirun_cfg)
 
 
-def _snapshot_job_num(yaml: Path | None) -> int | None:
-    """The job number a cell's hydra.yaml records, or None."""
-    if yaml is None or not yaml.is_file():
-        return None
-    from ._hydra_yaml import hydra_job_fields, load_hydra_record
+def _snapshot_job_num(yaml: Path | None, unread: list[str]) -> int | None:
+    """The job number a cell's hydra.yaml records, as Hydra writes it (an
+    int, not a bool), or None: no snapshot (none written, or
+    ``hydra.output_subdir=null``), or one that gives no such number, which
+    is added to ``unread`` with why. Unreadable means what the hydra.yaml
+    reader's contract raises (OSError, YamlReadError, a missing or
+    unresolvable number included); anything else is a bug, and propagates."""
+    from ._hydra import YamlReadError
+    from ._hydra_yaml import read_hydra_job
 
-    try:
-        num, _ = hydra_job_fields(load_hydra_record(yaml))
-    except Exception:  # noqa: BLE001 - an unreadable snapshot gives no number
+    if yaml is None:
         return None
-    return num if isinstance(num, int) and not isinstance(num, bool) else None
+    try:
+        num, _ = read_hydra_job(yaml)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, YamlReadError) as error:
+        unread.append(f"{str(yaml)!r} ({type(error).__name__}: {error})")
+        return None
+    if isinstance(num, int) and not isinstance(num, bool):
+        return num
+    unread.append(f"{str(yaml)!r} (its job number is {num!r}, not an int)")
+    return None

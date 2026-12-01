@@ -4,6 +4,7 @@
 
 """Tests for mushin._utils.load_experiment."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -130,6 +131,20 @@ def test_load_from_checkpoint_missing_model_attr_raises(tmp_path):
     model = torch.nn.Linear(1, 1, bias=False)
     with pytest.raises(AttributeError, match="no_such_submodule"):
         load_from_checkpoint(model, ckpt=ckpt, model_attr="no_such_submodule")
+
+
+def test_load_experiment_raises_for_a_config_it_cannot_read(tmp_path):
+    """A run whose config.yaml holds no config (cut short, damaged) is not
+    loaded as a run without one: the error names the file."""
+    from mushin._hydra import YamlReadError
+
+    for i in range(2):
+        _write_hydra_cfg(tmp_path / str(i) / ".hydra", lr=0.1)
+        _write_metrics(tmp_path / str(i))
+    broken = tmp_path / "1" / ".hydra" / "config.yaml"
+    broken.write_text("lr: [0.1", encoding="utf-8")
+    with pytest.raises(YamlReadError, match=re.escape(str(broken))):
+        load_experiment(tmp_path)
 
 
 def test_load_experiment_missing_path_raises_filenotfound(tmp_path):

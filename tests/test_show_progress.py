@@ -30,15 +30,20 @@ def _clear_seen():
     SEEN.clear()
 
 
-def _sweep(wd, xs, *, look_at=None, fail_at=None, **run_kwargs):
+def _sweep(wd, xs, *, look_at=None, fail_at=None, look_at_rows=False, **run_kwargs):
     """Run ``task(x)`` over ``xs`` into ``wd``. The cell ``x == look_at``
-    records what `show` says while it runs; ``x == fail_at`` raises."""
+    records what `show` says while it runs (its progress, and with
+    ``look_at_rows`` its rows, sorted by ``x``, after it); ``x == fail_at``
+    raises."""
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(x):
             if x == look_at:
-                SEEN.append(mushin.show(wd).progress)
+                shown = mushin.show(wd)
+                SEEN.append(shown.progress)
+                if look_at_rows:
+                    SEEN.append(sorted(shown.rows, key=lambda r: r["x"]))
             if x == fail_at:
                 raise RuntimeError("boom")
             return dict(score=float(x))
@@ -126,13 +131,14 @@ def test_mid_run_view_of_a_fresh_sweep(tmp_path):
 
 def test_a_rerun_does_not_count_an_earlier_runs_cells(tmp_path):
     # The same grid again, without resume: until the rerun reaches a cell,
-    # the cell's row is the first run's, completed. It counts as earlier,
-    # and the first run's manifest does not make the rerun finished.
+    # its dir holds the first run's record, completed, which is not the
+    # rerun's cell: it has no row and is not counted, and the first run's
+    # manifest does not make the rerun finished.
     wd = tmp_path / "s"
     _sweep(wd, [0, 1, 2, 3])
     first = _run_id(wd)
-    _sweep(wd, [0, 1, 2, 3], look_at=2)
-    (seen,) = SEEN
+    _sweep(wd, [0, 1, 2, 3], look_at=2, look_at_rows=True)
+    (seen, rows) = SEEN
     assert seen.run_id != first
     assert _counts(seen) == dict(
         cells=4,
@@ -142,10 +148,15 @@ def test_a_rerun_does_not_count_an_earlier_runs_cells(tmp_path):
         running=1,
         queued=0,
         not_started=1,
-        earlier=1,
+        earlier=0,
         finished=False,
     )
-    assert "; 1 row is from an earlier run; not finished" in str(seen)
+    assert [(r["x"], r["status"]) for r in rows] == [
+        (0, "completed"),
+        (1, "completed"),
+        (2, "running"),
+    ]
+    assert "earlier" not in str(seen)
     after = mushin.show(wd).progress
     assert (after.completed, after.earlier, after.finished) == (4, 0, True)
 
@@ -155,7 +166,7 @@ def test_a_narrower_rerun_counts_its_own_grid(tmp_path):
     _sweep(wd, [0, 1, 2, 3])
     _sweep(wd, [0, 1], look_at=1)
     (seen,) = SEEN
-    # Dirs 2 and 3 hold the wider run's cells: rows, not this run's.
+    # Dirs 2 and 3 hold the wider run's cells: not this run's, no rows.
     assert _counts(seen) == dict(
         cells=2,
         completed=1,
@@ -164,11 +175,9 @@ def test_a_narrower_rerun_counts_its_own_grid(tmp_path):
         running=1,
         queued=0,
         not_started=0,
-        earlier=2,
+        earlier=0,
         finished=False,
     )
-    assert "; 2 rows are from earlier runs;" in str(seen)
-    # Once it finishes, its manifest scopes the table to its grid.
     after = mushin.show(wd).progress
     assert (after.cells, after.completed, after.earlier, after.finished) == (
         2,
@@ -228,10 +237,10 @@ def test_a_resume_counts_the_cells_it_reuses(tmp_path):
     first = _run_id(wd)
     # The resume re-runs only the failed cell 1: a reused cell does not call
     # the task, so the view is taken from cell 1. By then the resume has
-    # reached cell 0 and recorded it, reused, as its own; cells 2 and 3 are
-    # still the first run's rows.
-    _sweep(wd, [0, 1, 2, 3], look_at=1, resume=True)
-    (seen,) = SEEN
+    # reached cell 0 and recorded it, reused, as its own; cells 2 and 3 still
+    # hold the first run's records, which are not the resume's cells.
+    _sweep(wd, [0, 1, 2, 3], look_at=1, resume=True, look_at_rows=True)
+    (seen, rows) = SEEN
     assert seen.run_id != first
     assert _counts(seen) == dict(
         cells=4,
@@ -241,9 +250,10 @@ def test_a_resume_counts_the_cells_it_reuses(tmp_path):
         running=1,
         queued=0,
         not_started=2,
-        earlier=2,
+        earlier=0,
         finished=False,
     )
+    assert [(r["x"], r["status"]) for r in rows] == [(0, "completed"), (1, "running")]
     after = mushin.show(wd).progress
     assert (after.completed, after.failed, after.finished) == (4, 0, True)
 
@@ -271,7 +281,15 @@ def test_no_progress_from_a_multirun_yaml_that_names_no_run(tmp_path, edit):
     _sweep(wd, [0, 1])
     path = wd / "multirun.yaml"
     path.write_text(edit(path.read_text()))
-    assert mushin.show(wd).progress is None
+    if "valid yaml" in path.read_text():
+        # One that cannot be read is said to be, naming it, once (it is read
+        # once), not taken quietly for a sweep from before runs were named.
+        (wd / MANIFEST_FILE).unlink()  # so the scoping would read it again
+        with pytest.warns(UserWarning, match="multirun.yaml' could not be read") as w:
+            assert mushin.show(wd).progress is None
+        assert sum("multirun.yaml" in str(x.message) for x in w) == 1
+    else:
+        assert mushin.show(wd).progress is None
 
 
 def test_a_manifest_from_before_run_ids_finishes_nothing(tmp_path):
