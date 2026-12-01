@@ -20,7 +20,12 @@ from pytorch_lightning.strategies.launchers.subprocess_script import (
 )
 from torch import distributed
 
-from .._hydra import NODE_LIMIT_ENV, YAML_READ_NODE_LIMIT
+from .._hydra import (
+    NODE_LIMIT_ENV,
+    YAML_MAX_NESTING,
+    YAML_READ_NODE_LIMIT,
+    YamlReadError,
+)
 from .._hydra import load_yaml as load_from_yaml
 from ..workflows import _hydra_quoted
 
@@ -142,7 +147,22 @@ def _subprocess_call(
             f"{config} not found; HydraDDP re-launches each rank from the "
             "job's saved Hydra config and cannot proceed without it."
         )
-    cfg = load_from_yaml(config)
+    try:
+        cfg = load_from_yaml(config)
+    # `load_yaml`'s contract: OSError when the file cannot be read,
+    # YamlReadError when what it holds is no config. Either way no rank can
+    # start from it, so none is started: a rank that did would fail, and
+    # leave this one waiting at the rendezvous.
+    except (OSError, YamlReadError) as exc:
+        raise RuntimeError(
+            "HydraDDP starts each rank past the first from the job's saved "
+            f"config, {config}, which cannot be read back ({type(exc).__name__}: "
+            f"{exc}), so no other rank was started. Hydra wrote it at the "
+            "job's start: a file cut short (a full disk, say) is fixed by "
+            "running the job again; a config nested more than "
+            f"{YAML_MAX_NESTING} levels deep cannot be read back by any rank, "
+            "and must be flattened."
+        ) from exc
     if "trainer" not in cfg or "module" not in cfg:
         raise ConfigAttributeError(
             "Missing configurations `trainer` and `module` are required for use with HydraDDP.  See documentation for further details."

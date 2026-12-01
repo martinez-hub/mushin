@@ -1,0 +1,1 @@
+`HydraDDP` and `HydraFSDP` refuse a job's saved `config.yaml` that cannot be read back with a `RuntimeError` naming the file and how to recover, before starting any other rank, where the YAML reader's own error escaped.

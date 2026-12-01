@@ -320,6 +320,34 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
     return captured
 
 
+@pytest.mark.parametrize("unreadable", ["not a config", "no permission"])
+def test_a_saved_config_that_cannot_be_read_back_starts_no_rank(
+    monkeypatch, tmp_path, unreadable
+):
+    """A job's saved config.yaml that `load_yaml` refuses (YamlReadError:
+    what it holds is no config; OSError: it cannot be read) is refused
+    before any child rank starts, naming the file, chained from the cause,
+    and saying how to recover; never as the bare reader error, and never
+    after a rank that would fail has started."""
+    from mushin._hydra import YamlReadError
+
+    cause = (
+        YamlReadError("config.yaml: not a config (IndexError: string index)")
+        if unreadable == "not a config"
+        else PermissionError(13, "Permission denied")
+    )
+
+    def refused(path):
+        raise cause
+
+    monkeypatch.setattr(launchers, "load_from_yaml", refused)
+    with pytest.raises(RuntimeError, match="cannot be read back") as info:
+        _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])
+    assert info.value.__cause__ is cause
+    message = str(info.value)
+    assert "config.yaml" in message and "no other rank was started" in message
+
+
 def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
     # Under version_base >= 1.2 semantics Hydra does NOT chdir into the job
     # dir. The rank re-launcher must locate the job's saved config.yaml and
