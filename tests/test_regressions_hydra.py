@@ -311,35 +311,67 @@ def _stale_hydra_config():
         forget_config("mushin_regress_stale")
 
 
+#: Every spelling of a call to Hydra's ``hydra`` resolver OmegaConf's
+#: grammar reads as one: blanks around the resolver's name, and the call
+#: nested in another resolver's arguments.
+_HYDRA_CALLS = st.builds(
+    lambda before, after, key, nest: nest.format(f"${{{before}hydra{after}:{key}}}"),
+    st.sampled_from(["", " ", "\t", "  "]),
+    st.sampled_from(["", " ", "\t"]),
+    st.sampled_from(
+        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
+    ),
+    st.sampled_from(["{}", "${{oc.select:no_such_key,{}}}"]),
+)
+
+
 @_SWEEP
 @given(
     prefix=st.sampled_from(["", "out/", "sweeps_"]),
-    key=st.sampled_from(
-        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
-    ),
+    call=_HYDRA_CALLS,
     suffix=st.sampled_from(["", "/s", "_x/y"]),
     stale=st.booleans(),
     resume=st.booleans(),
     dry_run=st.booleans(),
 )
 @example(
-    prefix="", key="runtime.cwd", suffix="/s", stale=True, resume=False, dry_run=False
+    prefix="",
+    call="${hydra:runtime.cwd}",
+    suffix="/s",
+    stale=True,
+    resume=False,
+    dry_run=False,
 ).via("#441: refused by resolving it, a stale HydraConfig let it launch")
+@example(
+    prefix="",
+    call="${ hydra:runtime.output_dir}",
+    suffix="/sweep",
+    stale=True,
+    resume=False,
+    dry_run=False,
+).via("review of 34a40cd: refused by its text, a blank let it launch in an app")
 def test_a_working_dir_only_the_launch_resolves_is_refused_before_anything_is_written(
-    tmp_path, prefix, key, suffix, stale, resume, dry_run
+    tmp_path, prefix, call, suffix, stale, resume, dry_run
 ):
-    """For any working_dir that reads ``${hydra:...}`` anywhere in it, with
-    or without a HydraConfig left in the process, resumed or not, a dry run
-    or not: run() refuses it with its advice before writing anything.
+    """For any working_dir that calls Hydra's ``hydra`` resolver anywhere in
+    it, however OmegaConf lets it be spelled (``${ hydra:...}``, nested in
+    another resolver), with or without a HydraConfig left in the process
+    (as a ``@hydra.main`` app has its own), resumed or not, a dry run or
+    not: run() refuses it with its advice before writing anything.
 
     Regression: unreleased (29c13b7, #441): run() reads the sweep dir before
     the launch (to resume, and to refuse a second driver), so such a dir was
     read as its text and a resume re-ran every cell; and the first refusal
     resolved it first, so a HydraConfig left in the process made it resolve
-    to a dir that is not the sweep's, and it launched there.
+    to a dir that is not the sweep's, and it launched there. Regression:
+    unreleased (found in review of 34a40cd, which let run() work inside an
+    app): the refusal matched the text ``${hydra:``, so inside an app
+    ``${ hydra:runtime.output_dir}/sweep`` resolved against the app's
+    HydraConfig before the launch and against the sweep's in it, and the
+    sweep ran in ``None/sweep``.
     """
     cwd = _fresh(tmp_path)
-    working_dir = f"{prefix}${{hydra:{key}}}{suffix}"
+    working_dir = f"{prefix}{call}{suffix}"
     with (
         pytest.MonkeyPatch.context() as mp,
         _stale_hydra_config() if stale else contextlib.nullcontext(),
