@@ -21,6 +21,9 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
+from mushin import multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.
 _PER_EXAMPLE_DIRS = settings(
@@ -400,3 +403,85 @@ def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
     assert marks == sorted(xs)
     assert not (base / "ran_here.txt").exists()
     assert wf.to_xarray()["v"].values.tolist() == [float(x) for x in xs]
+
+
+# --- the caller's HydraConfig survives a sweep (found here) -------------------
+
+
+class _Leaves(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        return dict(m=float(a))
+
+
+def _caller_hydra_config(job_name: str):
+    """The HydraConfig a `@hydra.main` app has installed while its body runs."""
+    from hydra.conf import HydraConf
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+    cfg.hydra.job.name = job_name
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "launcher_kwargs",
+    [
+        pytest.param({}, id="basic"),
+        pytest.param(
+            dict(launcher="joblib", launcher_config={"n_jobs": 2}), id="joblib-2"
+        ),
+        pytest.param(
+            dict(launcher="joblib", launcher_config={"n_jobs": 1}),
+            id="joblib-1",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="new bug: with n_jobs=1 joblib runs the jobs in the "
+                "caller's process, and run() leaves the sweep's HydraConfig "
+                "installed there, replacing a @hydra.main app's own or "
+                "installing one where there was none; a later read of a "
+                "`${hydra:...}` override then resolves against it",
+            ),
+        ),
+    ],
+)
+@settings(_PER_EXAMPLE_DIRS, max_examples=4)  # each example runs a sweep
+@given(caller=st.none() | st.text(string.ascii_letters, min_size=1, max_size=8))
+@example(caller=None)
+@example(caller="app")
+def test_a_sweep_leaves_the_callers_hydra_config_as_it_found_it(
+    tmp_path, launcher_kwargs, caller
+):
+    """Whatever HydraConfig the calling process has installed (none, or a
+    `@hydra.main` app's own while its body runs), run() leaves it installed
+    as it was, under every launcher.
+
+    Regression: none yet; found when a property that reads `${hydra:...}`
+    overrides back passed alone and failed after
+    tests/test_launcher_config.py, whose joblib sweep with n_jobs=1 had left
+    its HydraConfig installed in the test process."""
+    from hydra.core.hydra_config import HydraConfig
+
+    def installed():
+        # Read the singleton afresh each time: a launch can replace the
+        # HydraConfig object itself (joblib's in-process job restores the
+        # driver's whole Singleton state), so a reference taken before the
+        # run would not see what the caller sees after it.
+        cfg = HydraConfig.instance().cfg
+        return None if cfg is None else cfg.hydra.job.name
+
+    saved = HydraConfig.instance().cfg
+    try:
+        if caller is None:
+            HydraConfig.instance().cfg = None
+        else:
+            HydraConfig.instance().set_config(_caller_hydra_config(caller))
+        before = installed()
+        _Leaves().run(
+            a=multirun([1, 2]),
+            working_dir=str(_fresh(tmp_path) / "wd"),
+            **launcher_kwargs,
+        )
+        assert installed() == before
+    finally:
+        HydraConfig.instance().cfg = saved
