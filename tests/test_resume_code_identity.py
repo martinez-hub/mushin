@@ -429,3 +429,43 @@ def test_the_drivers_script_record_that_cannot_be_taken_is_warned_about(
     entries, said = _caught(_resume.driver_script_entries, (_f,))
     assert entries == {}
     assert len(said) == 1 and "RuntimeError" in said[0], said
+
+
+# Study decides which methods it cannot fingerprint from what the shared
+# implementation reports, never from the text of an identity: a bound
+# string may hold any character, '?' included.
+_texts_with_marks = st.text(max_size=6).map(lambda t: f"http://x/?q={t}?")
+
+
+@_SETTINGS
+@given(value=_values | _texts_with_marks, wrap=_wrappings)
+@example(value="http://x/?q=1", wrap=lambda p: p)
+@example(value=["?", {"?": "?"}], wrap=_wrapped)
+def test_study_calls_no_method_with_faithful_bound_arguments_blind(value, wrap):
+    """A Study method that is a partial (through any wrapping) over values
+    the fingerprint represents faithfully, strings holding '?' included, is
+    fingerprinted, by the identity the task's guard takes, and is not
+    called blind or partly covered.
+
+    Regression: unreleased (S05 review): Study took any identity holding a
+    '?' for an unreadable one, so `partial(train, url="http://x/?q=1")`
+    was warned about as a method whose changes a resume cannot detect."""
+    from mushin.study._sweep import _method_identities
+
+    method = wrap(functools.partial(_f, a=value))
+    identities, blind, uncovered = _method_identities({"m": method})
+    assert blind == [] and uncovered == {}
+    assert identities == {"m": code_identity(method)[0]}
+
+
+def test_study_names_what_it_cannot_fingerprint():
+    """A method with no source, and one binding a value with no faithful
+    text, are reported as such: the first blind, the second partly
+    covered."""
+    from mushin.study._sweep import _method_identities
+
+    methods = {"builtin": len, "object": functools.partial(_f, a=object())}
+    identities, blind, uncovered = _method_identities(methods)
+    assert blind == ["builtin"] and identities["builtin"] == "?"
+    assert list(uncovered) == ["object"]
+    assert "functools.partial binds" in uncovered["object"][0]

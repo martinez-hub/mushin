@@ -2602,16 +2602,19 @@ def test_a_cell_whose_job_died_is_failed_as_its_runs_manifest_says(tmp_path, man
     assert not loaded.failures
 
 
-def test_a_snapshot_from_before_the_run_stamp_says_nothing(tmp_path):
-    """A snapshot that names no run (written before it was stamped) leaves
-    the record standing, as before. The earlier sweep's value then shows
-    for this cell: a known limit for sweeps from before the stamp, pinned so
-    a change to it is deliberate."""
+def test_a_dir_that_names_no_run_is_not_the_named_runs(tmp_path):
+    """In a sweep whose multirun.yaml names its run, a dir whose snapshot
+    names no run (written before runs were stamped) and whose record names
+    another is not that run's (`latest_run_dirs`): its cell reloads as not
+    run. Before, the record stood, and the earlier sweep's value showed for
+    this cell, a limit this test pinned so that a change to it would be
+    deliberate."""
     first = dict(x=multirun([1, 2]), lr=1.0)
     second = dict(x=multirun([3, 4]), lr=1.0)
     wd = _a_job_died_before_its_first_record(tmp_path, first, second, stamp=False)
     loaded = _ReusedDir().load_from_dir(wd, "mushin_metrics.json")
-    assert loaded.to_xarray()["v"].values.tolist() == [1.0, 4.0]
+    v = loaded.to_xarray()["v"].values.tolist()
+    assert v[0] != v[0] and v[1] == 4.0
 
 
 def test_another_runs_record_is_found_whatever_the_dirs_order(tmp_path):

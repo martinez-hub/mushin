@@ -1124,28 +1124,42 @@ def test_settling_is_best_effort_under_warnings_as_errors(tmp_path, monkeypatch,
     assert re.search(r"2 of 2 cells could not be settled.*here", shown.out + shown.err)
 
 
-def test_the_drivers_judging_shows_no_warning(tmp_path, monkeypatch):
+def test_the_driver_shows_what_judging_a_cell_it_settles_said(tmp_path, monkeypatch):
     """What the driver sees while judging a cell (a module it finds edited,
-    say) is the job's to warn about, in the job's process."""
+    say) is shown, once, for a cell it settles, which no job will judge
+    again; for a cell it submits, it is the job's to warn about, in the
+    job's process, and the driver does not show it.
+
+    Regression: unreleased (S07): the driver held back every warning of its
+    judging as its job's, so a cell settled in the driver, which has no
+    job, never showed one."""
     import warnings
 
     from mushin.workflows import _TaskRunner
 
     wd = tmp_path / "s"
-    sweep = dict(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    sweep = dict(seed=multirun([0, 1, 2]), working_dir=str(wd), **LOCAL)
     tasks.record_pid.run(**sweep)
+    submitted = len(_job_dirs(wd))
     original = _TaskRunner.settle_in_driver
 
     def noisy(self, ret):
-        warnings.warn("seen while judging", UserWarning)
-        return original(self, ret)
+        seed = ret.cfg.seed
+        warnings.warn("seen while judging every cell", UserWarning)
+        warnings.warn(f"seen while judging seed {seed}", UserWarning)
+        return None if seed == 2 else original(self, ret)
 
     monkeypatch.setattr(_TaskRunner, "settle_in_driver", noisy)
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         tasks.record_pid.run(resume=True, **sweep)
-    assert not [w for w in seen if "while judging" in str(w.message)]
-    assert len(_job_dirs(wd)) == 2  # both settled: nothing submitted
+    shown = sorted(str(w.message) for w in seen if "while judging" in str(w.message))
+    assert shown == [
+        "seen while judging every cell",
+        "seen while judging seed 0",
+        "seen while judging seed 1",
+    ]
+    assert len(_job_dirs(wd)) - submitted == 1  # seed 2 only
 
 
 def test_a_sweep_with_nothing_to_submit_keeps_the_sweep_dirs_mode(tmp_path):
