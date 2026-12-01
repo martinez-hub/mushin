@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 from torchmetrics import Metric as TorchMetric
 
-from mushin.benchmark._aggregate import to_dataset
+from mushin.benchmark._aggregate import check_method_names, to_dataset
 from mushin.benchmark._inference import _as_float
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
@@ -206,6 +206,7 @@ def compare_llms(
     # before any (possibly token-spending) system calls or cache writes.
     _check_test(test)
     _check_correction(correction)
+    check_method_names(systems)
     if isinstance(metric, dict) and not metric:
         raise ValueError("`metric` battery is empty; provide at least one metric")
     _check_item_bootstrap(item_bootstrap)

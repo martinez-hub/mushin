@@ -946,3 +946,22 @@ def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
     plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
     boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
     assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
+
+
+def test_system_names_that_collide_are_refused_before_any_call(tmp_path):
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return ["yes" for _ in inputs]
+
+    with pytest.raises(ValueError, match=r"'s' and 's\\x00' become 's'"):
+        compare_llms(
+            {"s": system, "s\x00": system},
+            _data(),
+            metric=exact,
+            seeds=range(3),
+            cache=tmp_path / "cache",
+        )
+    assert calls == []
+    assert not (tmp_path / "cache").exists()

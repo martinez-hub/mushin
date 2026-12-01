@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator, Sequence
 
 import torch
 
-from ._aggregate import to_dataset
+from ._aggregate import check_method_names, to_dataset
 from ._inference import PredictFn, evaluate
 from ._result import BenchmarkResult
 from ._stats import _check_correction, _check_test, compare_methods
@@ -36,7 +36,11 @@ def compare(
     ----------
     methods : dict[str, Sequence[torch.nn.Module]]
         ``{method_name: [model_per_seed, ...]}``; every model is evaluated on
-        ``data``, giving one score per (method, seed).
+        ``data``, giving one score per (method, seed). The names must stay
+        distinct as the dataset's ``method`` labels: numpy drops a trailing NUL
+        character and turns names of mixed types into strings, so ``"a"`` and
+        ``"a\\x00"``, or ``1`` and ``"1"``, raise ``ValueError`` before any
+        model is evaluated.
     data : Iterable
         A re-iterable batch source (e.g. a ``DataLoader``); it is streamed once
         per model.
@@ -79,6 +83,7 @@ def compare(
     # slow) model evaluation runs.
     _check_test(test)
     _check_correction(correction)
+    check_method_names(methods)
 
     spec = task if isinstance(task, Task) else get_task(task)
 

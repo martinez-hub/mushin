@@ -107,7 +107,12 @@ class Study:
         return study
 
     def run(self) -> BenchmarkResult:
+        # Before any training: names that would share a `method` label are
+        # refused by `compare` too, but only after every method has trained.
+        from mushin.benchmark._aggregate import check_method_names
+
         if self._methods is not None:
+            check_method_names(self._methods)
             base = Path(self.working_dir or ".").resolve()
             ckpt_dir = base / "study_checkpoints"
             # `run_training_sweep` raises `IncompleteSweepError` itself (see

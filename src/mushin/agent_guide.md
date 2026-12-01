@@ -209,8 +209,9 @@ rules:
   change, use a new `working_dir`. `cache_dir=` keys on the same fingerprints. Hydra still
   lists every cell when a resume launches; the completed ones return their
   saved metrics without running.
-- **`compare_methods` needs exactly two dims, `method` and `seed`,** and string
-  `method` values. Select or average away other dims on the Dataset first:
+- **`compare_methods` needs exactly two dims, `method` and `seed`,** and
+  `method` labels that stay distinct as text (it names them by `str()`, so an
+  integer id is fine). Select or average away other dims on the Dataset first:
   `ds.sel(lr=0.01)`, or `ds.mean("lr", keep_attrs=True)` (older xarray drops
   attrs in a reduction unless asked). The record of failed cells lives in
   `ds.attrs`, and `compare_methods` checks it there: `ds["score"]`, and

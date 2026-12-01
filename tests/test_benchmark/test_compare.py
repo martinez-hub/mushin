@@ -355,3 +355,26 @@ def test_prob_metrics_outside_battery_raises():
             metrics={"acc": _DTypeSpy()},
             prob_metrics={"brier"},
         )
+
+
+class _Spy(torch.nn.Module):
+    """Counts its forward calls: a refusal up front must leave it at zero."""
+
+    calls = 0
+
+    def forward(self, x):
+        type(self).calls += 1
+        return torch.zeros(len(x), 3)
+
+
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [(["a", "a\x00"], r"'a' and 'a\\x00' become 'a'"), ([1, "1"], "1 and '1'")],
+)
+def test_method_names_that_share_a_label_are_refused_before_any_model_runs(
+    names, message
+):
+    _Spy.calls = 0
+    with pytest.raises(ValueError, match=message):
+        compare({n: [_Spy(), _Spy()] for n in names}, _loader(0), num_classes=3)
+    assert _Spy.calls == 0
