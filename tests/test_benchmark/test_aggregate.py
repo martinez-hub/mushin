@@ -1,3 +1,4 @@
+import re
 import warnings
 
 import numpy as np
@@ -107,6 +108,12 @@ def test_method_names_are_refused_iff_they_collide_as_labels(names):
         assert result.summary(reference=names[-1]).equals(summary)
 
 
+def test_metric_names_that_read_alike_are_refused():
+    results = {"a": [{1: 1.0, "1": 2.0}], "b": [{1: 1.0, "1": 3.0}]}
+    with pytest.raises(ValueError, match=re.escape("1 and '1' read '1'")):
+        to_dataset(results)
+
+
 def test_compare_methods_refuses_a_dataset_whose_labels_read_alike():
     values = np.arange(10.0).reshape(2, 5)
     ds = xr.Dataset(
@@ -114,4 +121,10 @@ def test_compare_methods_refuses_a_dataset_whose_labels_read_alike():
         coords={"method": ["a", "a"], "seed": range(5)},
     )
     with pytest.raises(ValueError, match=r"'a' \(2 labels\)"):
+        compare_methods(ds, test="welch")
+    ds = xr.Dataset(
+        {1: (("method", "seed"), values), "1": (("method", "seed"), values)},
+        coords={"method": ["a", "b"], "seed": range(5)},
+    )
+    with pytest.raises(ValueError, match="metric names collide"):
         compare_methods(ds, test="welch")

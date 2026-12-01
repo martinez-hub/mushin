@@ -13,8 +13,8 @@ import xarray as xr
 def _read_alike(labels: Iterable) -> dict[str, list[int]]:
     """The positions of labels that read the same as text, by that text, for
     every text more than one label reads as. The comparison table and
-    ``BenchmarkResult.summary`` name methods by ``str()``, so two such labels
-    are one method to them."""
+    ``BenchmarkResult.summary`` name methods and metrics by ``str()``, so two
+    such labels are one method (or metric) to them."""
     groups: dict[str, list[int]] = {}
     for i, label in enumerate(labels):
         groups.setdefault(str(label), []).append(i)
@@ -47,10 +47,28 @@ def check_method_names(names: Iterable[Hashable]) -> None:
         )
 
 
+def check_metric_names(names: Iterable[Hashable]) -> None:
+    """Raise ``ValueError`` if two metric names read the same as text (``1``
+    and ``"1"``): the comparison table names each metric by ``str()``, so
+    their rows could not be told apart."""
+    names = list(names)
+    clashes = _read_alike(names)
+    if clashes:
+        detail = "; ".join(
+            " and ".join(repr(names[i]) for i in where) + f" read {text!r}"
+            for text, where in clashes.items()
+        )
+        raise ValueError(
+            f"metric names collide as text: {detail}. The comparison table "
+            "names metrics by str(), so their rows could not be told apart; "
+            "rename them."
+        )
+
+
 def check_dataset_labels(ds: xr.Dataset) -> None:
-    """Raise ``ValueError`` if two of ``ds``'s ``method`` labels read the same
-    as text: the comparison table names methods by ``str()``, so it could not
-    tell them apart."""
+    """Raise ``ValueError`` if two of ``ds``'s ``method`` labels, or two of its
+    data variable names, read the same as text: the comparison table names
+    both by ``str()``, so it could not tell them apart."""
     clashes = _read_alike(ds["method"].values)
     if clashes:
         detail = ", ".join(
@@ -61,6 +79,7 @@ def check_dataset_labels(ds: xr.Dataset) -> None:
             f"as text: {detail}. The comparison table names methods by str(), "
             "so it could not tell them apart; give each method its own label."
         )
+    check_metric_names(ds.data_vars)
 
 
 def to_dataset(results: dict[str, list[dict[str, float]]]) -> xr.Dataset:
@@ -68,7 +87,8 @@ def to_dataset(results: dict[str, list[dict[str, float]]]) -> xr.Dataset:
 
     Returns a Dataset with dims ``(method, seed)`` and one data variable per
     metric. All methods must have the same seeds and metric keys, and the
-    method names must stay distinct as labels (``check_method_names``).
+    method and metric names must stay distinct as labels
+    (``check_method_names``, ``check_metric_names``).
 
     Note: the ``method`` dimension shadows xarray's reserved ``.sel(method=...)``
     keyword, so select along it with the dict form: ``ds.sel({"method": name})``.
@@ -87,6 +107,7 @@ def to_dataset(results: dict[str, list[dict[str, float]]]) -> xr.Dataset:
 
     n_seeds = len(results[methods[0]])
     metric_names = list(results[methods[0]][0])
+    check_metric_names(metric_names)
     metric_keys = set(metric_names)
 
     # All methods must share the same seed count and metric keys, or the stacked

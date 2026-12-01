@@ -433,7 +433,8 @@ the metric and re-run without re-calling the systems.
   coordinate holds what numpy makes of the names: it drops trailing NUL
   characters and turns names of mixed types into strings, so `"a"` and
   `"a\x00"`, or `1` and `"1"`, would be one system. `compare_llms` raises a
-  `ValueError` naming them before any system runs.
+  `ValueError` naming them before any system runs, and likewise for battery
+  keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
   the input, so distinct inputs never collide: `{1: "x"}` vs `{"1": "x"}`, or a
   tuple vs a list, hash differently (plain JSON would conflate them). Use

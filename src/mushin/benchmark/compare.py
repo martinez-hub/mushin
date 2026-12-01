@@ -8,7 +8,7 @@ from collections.abc import Iterable, Iterator, Sequence
 
 import torch
 
-from ._aggregate import check_method_names, to_dataset
+from ._aggregate import check_method_names, check_metric_names, to_dataset
 from ._inference import PredictFn, evaluate
 from ._result import BenchmarkResult
 from ._stats import _check_correction, _check_test, compare_methods
@@ -110,6 +110,7 @@ def compare(
         pm = spec.prob_metrics if metrics is None else frozenset()
     else:
         pm = frozenset(prob_metrics)
+    check_metric_names(battery)
     missing = pm - battery.keys()
     if missing:
         raise ValueError(

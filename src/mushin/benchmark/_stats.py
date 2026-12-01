@@ -371,9 +371,9 @@ def compare_methods(
         so a metric that is legitimately NaN for other reasons does not trigger
         it.
     ValueError
-        If two ``method`` labels read the same as text: the rows name methods
-        by ``str()``, so they could not be told apart. Labels of any type are
-        compared otherwise (an integer method id from a
+        If two ``method`` labels, or two data variable names, read the same as
+        text: the rows name both by ``str()``, so they could not be told apart.
+        Labels of any type are compared otherwise (an integer method id from a
         sweep names its rows ``"0"``, ``"1"``, ...).
     """
     # Refuse an incomplete sweep — failed cells (on_error="nan") AND cells that

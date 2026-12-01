@@ -12,7 +12,11 @@ from typing import Any
 import numpy as np
 from torchmetrics import Metric as TorchMetric
 
-from mushin.benchmark._aggregate import check_method_names, to_dataset
+from mushin.benchmark._aggregate import (
+    check_method_names,
+    check_metric_names,
+    to_dataset,
+)
 from mushin.benchmark._inference import _as_float
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
@@ -88,6 +92,9 @@ def _score_one(
         value = m.compute()
         base = name if name is not None else _snake(type(m).__name__)
         if isinstance(value, dict):
+            # Keys are written as text below: two that read alike would
+            # overwrite one another.
+            check_metric_names(value)
             return {
                 (f"{base}_{k}" if name is not None else str(k)): _to_scalar(v)
                 for k, v in value.items()
@@ -134,8 +141,9 @@ def _score(
         scored, per_item = _score_one(name, m, outputs, refs, seed)
         # A dict-returning metric expands to `<name>_<subkey>`, which can collide
         # with another battery entry (e.g. {"squad": SQuAD(), "squad_f1": ...}).
-        # Silently overwriting would report the wrong metric, so reject it.
-        clash = row.keys() & scored.keys()
+        # Silently overwriting would report the wrong metric, so reject it. By
+        # str(): the comparison table names metrics so, so 1 and "1" clash too.
+        clash = {str(k) for k in row} & {str(k) for k in scored}
         if clash:
             raise ValueError(
                 f"metric battery produced colliding output name(s) "
@@ -209,6 +217,8 @@ def compare_llms(
     check_method_names(systems)
     if isinstance(metric, dict) and not metric:
         raise ValueError("`metric` battery is empty; provide at least one metric")
+    if isinstance(metric, dict):
+        check_metric_names(metric)
     _check_item_bootstrap(item_bootstrap)
     inputs, refs = _normalize_examples(data)
     if not inputs:

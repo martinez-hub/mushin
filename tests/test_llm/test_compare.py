@@ -948,7 +948,7 @@ def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
     assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
 
 
-def test_system_names_that_collide_are_refused_before_any_call(tmp_path):
+def test_system_and_metric_names_that_collide_are_refused_before_any_call(tmp_path):
     calls = []
 
     def system(inputs, seed):
@@ -963,5 +963,26 @@ def test_system_names_that_collide_are_refused_before_any_call(tmp_path):
             seeds=range(3),
             cache=tmp_path / "cache",
         )
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"s": system}, _data(), metric={1: exact, "1": exact})
     assert calls == []
     assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("name", [None, "split"])
+def test_a_dict_metric_whose_keys_read_alike_is_refused_not_overwritten(name):
+    """Its keys are written as text (`str(k)`, or `<name>_<k>`), so 1 and "1"
+    would overwrite one another."""
+    from torchmetrics.text import WordErrorRate
+
+    class AlikeKeys(WordErrorRate):
+        def compute(self):
+            return {1: 0.25, "1": 0.75}
+
+    def system(inputs, seed):
+        return ["the cat"] * len(inputs)
+
+    data = [{"input": i, "reference": "the cat"} for i in range(4)]
+    metric = AlikeKeys() if name is None else {name: AlikeKeys()}
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"A": system}, data, metric=metric, seeds=range(2))

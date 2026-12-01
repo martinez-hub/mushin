@@ -915,17 +915,20 @@ def test_cluster_label_shape_is_checked_against_the_scores_shape():
         paired_item_bootstrap(a, a + 1, clusters=[0, 1, 0, 1, 0])
 
 
-def test_compare_methods_counts_metrics_whose_names_stringify_alike():
-    """Two data variables named 1 and "1" are two metrics: a method constant in
-    both is constant in every metric and gets the deterministic-method warning,
-    which keying the metrics by their string once suppressed."""
+def test_compare_methods_refuses_metrics_whose_names_stringify_alike():
+    """Two data variables named 1 and "1" are refused: the table names both
+    "1", so their rows could not be told apart, and summary() marked each
+    with the first one's significance. (#269 counted them as two metrics for
+    the deterministic-method warning; refusing them leaves nothing to count.)"""
     scores = np.array([[1.0, 1.0, 1.0], [0.1, 0.2, 0.3]])
     ds = xr.Dataset(
         {1: (("method", "seed"), scores), "1": (("method", "seed"), scores.copy())},
         coords={"method": ["a", "b"], "seed": [0, 1, 2]},
     )
-    with pytest.warns(UserWarning, match="method 'a' produced identical scores"):
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
         compare_methods(ds, test="welch")
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        BenchmarkResult(ds, compare_methods(ds.drop_vars(1), test="welch")).summary()
 
 
 @pytest.mark.parametrize("test", ["welch", "ttest_ind", "ttest_rel"])

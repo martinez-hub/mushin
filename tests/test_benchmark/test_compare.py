@@ -378,3 +378,23 @@ def test_method_names_that_share_a_label_are_refused_before_any_model_runs(
     with pytest.raises(ValueError, match=message):
         compare({n: [_Spy(), _Spy()] for n in names}, _loader(0), num_classes=3)
     assert _Spy.calls == 0
+
+
+def test_metric_names_that_read_alike_are_refused_before_any_model_runs():
+    from torchmetrics.classification import MulticlassAccuracy
+
+    _Spy.calls = 0
+    battery = {1: MulticlassAccuracy(3), "1": MulticlassAccuracy(3)}
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare({"a": [_Spy(), _Spy()]}, _loader(0), metrics=battery)
+    assert _Spy.calls == 0
+
+
+def test_a_dict_metric_key_reading_as_another_metric_name_collides():
+    from mushin.benchmark._inference import accumulate_metric
+
+    out = {"1": 0.5}
+    with pytest.raises(ValueError, match="colliding"):
+        accumulate_metric(out, "per_class", {1: torch.tensor(0.25)})
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        accumulate_metric({}, "per_class", {1: 0.25, "1": 0.75})
