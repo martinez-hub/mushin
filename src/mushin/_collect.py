@@ -413,11 +413,10 @@ def _plugin():
     from hydra.core.plugins import Plugins
 
     Plugins.instance()
-    try:
-        module = importlib.import_module("hydra_plugins.mushin_submitit.launcher")
-    except ImportError:  # pragma: no cover - the package ships it
-        module = None
-    if module is None or getattr(module, "rebuild_jobs", None) is None:
+    # The package ships the module; without the `slurm` extra it imports
+    # and defines nothing.
+    module = importlib.import_module("hydra_plugins.mushin_submitit.launcher")
+    if getattr(module, "rebuild_jobs", None) is None:
         raise ImportError(
             "mushin.collect needs submitit and hydra-submitit-launcher: pip "
             "install 'mushin-py[slurm]'"

@@ -114,6 +114,20 @@ local pass therefore does not cover them, and you should not claim it does.
   `_hydra.load_yaml`, not `OmegaConf.load`. The `latest-deps` workflow runs the suite
   each day against the newest releases and against Hydra's pre-releases, with
   Hydra's deprecations raised as errors.
+- **A marker that excuses something says why.** ruff selects `BLE`: a blind
+  `except Exception` names what it expects, or carries
+  `# noqa: BLE001 - <reason>` where swallowing everything is the policy.
+  `RUF100` refuses a `noqa` that suppresses nothing, and `PGH003`/`PGH004` a
+  `type: ignore` or `noqa` with no code (no type checker runs). In tests
+  only `B905`, `B028` and `B007` are off; `pytest.raises(Exception)` (B017)
+  is not allowed. `tests/test_source_hygiene.py` checks the rest: the
+  reason after every `noqa: BLE001`, no `pragma: no cover` in `src/` (no
+  coverage gate runs), an issue (`#NNN`) on every to-do marker in `src/`
+  and `tests/`, a warning caught in `src/` only by
+  `warn_best_effort` in `src/mushin/_console.py` (a warning about work that
+  goes on regardless: under `-W error` it logs the text on the `mushin`
+  logger instead of raising or dropping it), and `pipefail` for every
+  workflow `run:` block that pipes (give the step `shell: bash`).
 - **Dependency floors are justified and tested.** Most floors in
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not

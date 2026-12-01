@@ -4704,15 +4704,15 @@ class BaseWorkflow:
             "job_ids": list(dict.fromkeys(p.job_id.split("_")[0] for p in pending)),
         }
 
-    def jobs_post_process(self):  # pragma: no cover
+    def jobs_post_process(self):
         """Method to extract attributes and metrics relevant to the workflow."""
         raise NotImplementedError()
 
-    def plot(self, **kwargs) -> None:  # pragma: no cover
+    def plot(self, **kwargs) -> None:
         """Plot workflow metrics."""
         raise NotImplementedError()
 
-    def to_xarray(self):  # pragma: no cover
+    def to_xarray(self):
         """Convert workflow data to xArray Dataset or DataArray."""
         raise NotImplementedError()
 
@@ -4874,10 +4874,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         dirs = self.multirun_working_dirs or []
         return representative_record(Path(d) / "mushin_provenance.json" for d in dirs)
 
-    # TODO: add target_job_dirs example
-    #      Document .swap_dims({"job_dir": <...>}) and .set_index(job_dir=[...]).unstack("job_dir")
-    #      for re-indexing based on overrides values
-
     _JOBDIR_NAME: str = "job_dir"
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
     # Per-job `runtime.choices` recovered by `load_from_dir` (job-num order),
@@ -4897,7 +4893,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     multirun_working_dirs: list[Path] | None = None
 
     @staticmethod
-    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any]:  # pragma: no cover
+    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any]:
         """Abstract `staticmethod` for users to define the task that is configured and
         launched by the workflow"""
         raise NotImplementedError()
@@ -5396,7 +5392,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def jobs_post_process(self):
         assert len(self.jobs) > 0
-        # TODO: Make protocol type for JobReturn
         assert isinstance(self.jobs[0], JobReturn)
         self.jobs: list[JobReturn]
 
@@ -6220,7 +6215,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             v = _coerce_list_of_arraylikes(self.metrics[coord_from_metrics])
             v = np.asarray(v)
 
-            if v.ndim > 1:  # pragma: no cover
+            if v.ndim > 1:
                 # assume this coord was repeated across experiments, e.g., "epochs"
                 v = v[0]
             metric_coords[coord_from_metrics] = v
@@ -6641,7 +6636,8 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             if group is None:
                 plots = xdata[metric].plot.line(x="epsilon", ax=ax, **kwargs)
             else:
-                # TODO: xarray.groupby doesn't support multidimensional grouping
+                # `group` takes one name: xarray at the 2024.6.0 floor
+                # cannot group by several.
                 dg = xdata.groupby(group)
                 plots = [
                     grp[metric].plot(x="epsilon", label=name, ax=ax, **kwargs)

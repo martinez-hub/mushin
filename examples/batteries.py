@@ -401,7 +401,7 @@ if __name__ == "__main__":
             # failure: `pip install "mushin-py[eval]"` should still exit 0.
             _skipped.append(_name)
             print(f"  {_name}: SKIP (optional extra not installed) {_exc}")
-        except Exception as _exc:  # noqa: BLE001
+        except Exception as _exc:  # noqa: BLE001 - a failure, and exit 1 below
             _failed.append(_name)
             print(f"  {_name}: FAIL  {_exc!r}")
     if _skipped:

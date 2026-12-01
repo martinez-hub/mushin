@@ -179,13 +179,13 @@ try:
     from pytorch_lightning.strategies.launchers.subprocess_script import (
         _launch_process_observer,
     )
-except ImportError:  # pragma: no cover
+except ImportError:
     _launch_process_observer = None
 try:
     from lightning_fabric.utilities.distributed import (
         _set_num_threads_if_needed,
     )
-except ImportError:  # pragma: no cover
+except ImportError:
     _set_num_threads_if_needed = None
 
 
@@ -209,7 +209,7 @@ class _HydraReattachMixin:
         super().setup_environment()
 
     def _configure_launcher(self) -> None:
-        if self.cluster_environment is None:  # pragma: no cover
+        if self.cluster_environment is None:
             raise TypeError(f"{type(self).__name__}.cluster_environment is None")
         if not self.cluster_environment.creates_processes_externally:
             self._launcher = _HydraReattachLauncher(
@@ -321,7 +321,7 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
     @property
-    def is_interactive_compatible(self) -> bool:  # pragma: no cover
+    def is_interactive_compatible(self) -> bool:
         return True
 
     def launch(
