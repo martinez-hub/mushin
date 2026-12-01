@@ -1180,10 +1180,9 @@ def test_resolve_in_place_keeps_an_escaped_interpolation_as_text():
 #: Where the upstream bug below is described, for the maintainer to file.
 _RESOLVE_UNESCAPES = (
     "OmegaConf.resolve writes an escaped interpolation back unescaped, as a "
-    "live one, so the config then reads a value where it read text; Hydra's "
-    "instantiate resolves with it (issue drafted, not filed). This flips "
-    "when upstream fixes it: then zen's own resolve "
-    "(`_hydra.resolve_in_place`) may give way to it."
+    "live one, so the config then reads a value where it read text (issue "
+    "drafted, not filed). This flips when upstream fixes it: then zen's own "
+    "resolve (`_hydra.resolve_in_place`) may give way to it."
 )
 
 
@@ -1196,18 +1195,45 @@ def test_omegaconf_resolve_keeps_an_escaped_interpolation_as_text():
     assert cfg.b == "${base}"
 
 
-@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
-def test_hydras_instantiate_keeps_an_escaped_interpolation_as_text():
-    """What `zen` hands a task from a field that is a config goes through
-    Hydra's ``instantiate``: there an escaped interpolation still becomes
-    the value it names."""
+def _instantiated_text(**node) -> str:
+    """What Hydra's ``instantiate`` (`_hydra.instantiate`) gives for an
+    escaped interpolation (``\\${base}``) held by a config's field."""
     from omegaconf import OmegaConf
 
     cfg = OmegaConf.create(
-        {"base": 1, "obj": {"_target_": "builtins.str", "object": "\\${base}"}}
+        {
+            "base": 1,
+            "obj": {"_target_": "builtins.str", "object": "\\${base}", **node},
+        }
     )
     assert OmegaConf.to_container(cfg, resolve=True)["obj"]["object"] == "${base}"
-    assert _hydra.instantiate(cfg.obj) == "${base}"
+    return _hydra.instantiate(cfg.obj)
+
+
+@pytest.mark.xfail(
+    not hydra_at_least_14(),
+    strict=True,
+    reason="Hydra 1.3's instantiate resolves a copy of the config with "
+    "OmegaConf.resolve before it builds the object, so the escape becomes the "
+    "value (the OmegaConf bug above); Hydra 1.4's resolves eagerly only under "
+    "`_isolate_: true` (pinned below).",
+)
+def test_hydras_instantiate_keeps_an_escaped_interpolation_as_text():
+    """What `zen` hands a task from a field that is a config goes through
+    Hydra's ``instantiate``: on Hydra 1.3 an escaped interpolation there
+    still becomes the value it names, on 1.4 it stays the text."""
+    assert _instantiated_text() == "${base}"
+
+
+@pytest.mark.skipif(
+    not hydra_at_least_14(), reason="Hydra 1.3's instantiate has no `_isolate_`"
+)
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_hydras_isolated_instantiate_keeps_an_escaped_interpolation_as_text():
+    """Hydra 1.4's ``instantiate`` under ``_isolate_: true`` resolves the
+    copy it builds from with ``OmegaConf.resolve``, so there the escape
+    still becomes the value."""
+    assert _instantiated_text(_isolate_=True) == "${base}"
 
 
 def test_instantiate_takes_a_dataclass_config_holding_an_object():

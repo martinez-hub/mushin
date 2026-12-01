@@ -432,7 +432,9 @@ the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
 One difference: an escaped interpolation in a config value (`\${x}`)
 reaches the task as the text `${x}`, as OmegaConf documents it, where
 hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
-config, Hydra's `instantiate` still gives the value: an upstream bug.
+config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
+Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
+otherwise.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The

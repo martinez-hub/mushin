@@ -598,6 +598,10 @@ def test_a_group_choice_through_a_resolver_is_refused_before_anything_is_written
     from hydra_zen import make_config
 
     cs = ConfigStore.instance()
+    # The group is stored afresh in each example: a name stored again warns
+    # on Hydra 1.4 (raises under HYDRA_DEPRECATION_WARNINGS_AS_ERRORS, and
+    # on Hydra 1.5).
+    cs.repo.pop(_GROUP, None)
     cs.store(group=_GROUP, name="small", node={"width": 4})
     cs.store(group=_GROUP, name="big", node={"width": 8})
     value = multirun([*others, choice]) if swept else choice
@@ -634,22 +638,28 @@ class _Where(MultiRunMetricsWorkflow):
 
 @_SWEEP
 @given(
-    # Each version_base the installed Hydra takes: 1.4 refuses 1.1 and 1.2.
+    # Each version_base the installed Hydra takes without objection. Hydra
+    # 1.4 deprecates passing one at all (it warns, and raises under
+    # HYDRA_DEPRECATION_WARNINGS_AS_ERRORS) and refuses 1.1 and 1.2, so there
+    # only the two run() leaves out: None and its default.
     version_base=st.sampled_from(
-        ["1.3", None, VERSION_BASE_DEFAULT]
-        + ([] if hydra_at_least_14() else ["1.1", "1.2"])
+        [None, VERSION_BASE_DEFAULT]
+        + ([] if hydra_at_least_14() else ["1.1", "1.2", "1.3"])
     ),
     seeds=st.lists(st.integers(0, 9), min_size=1, max_size=3, unique=True),
     callers=st.sampled_from([None, "hydra.job.chdir=True", "hydra.job.chdir=true"]),
 )
 @example(
-    version_base="1.3" if hydra_at_least_14() else "1.1", seeds=[0, 1], callers=None
+    version_base=VERSION_BASE_DEFAULT if hydra_at_least_14() else "1.1",
+    seeds=[0, 1],
+    callers=None,
 ).via("#82: Hydra's job-chdir deprecation warning fired in every sweep")
 def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
     tmp_path, version_base, seeds, callers
 ):
-    """For any version_base Hydra 1.3 takes and any grid, each cell runs in
-    its own job dir and writes its metrics there, no warning about the job's
+    """For any version_base the installed Hydra takes and any grid, each
+    cell runs in its own job dir and writes its metrics there (nothing in
+    the process's own working directory), no warning about the job's
     working directory is shown, and a caller's own ``hydra.job.chdir`` is
     the one Hydra receives.
 
@@ -686,6 +696,8 @@ def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
     for d in jobs:
         assert d.parent == (cwd / "s").resolve()
         assert (d / "mushin_metrics.json").exists()
+    assert sorted(p.name for p in cwd.iterdir()) == ["s"]
+    assert wf.to_xarray()["val"].values.tolist() == [float(seed) for seed in seeds]
     (overrides,) = launched
     chdir = [o for o in overrides if o.split("=", 1)[0] == "hydra.job.chdir"]
     assert chdir == [callers or "hydra.job.chdir=True"]

@@ -122,8 +122,9 @@ def resolve_in_place(cfg: Any) -> None:
     resolved once, in order, where it sits, as OmegaConf does: a node
     interpolation (``${model}``) after the node it names, then copied in,
     and a value that interpolates to a missing one is left missing
-    (``???``). Hydra's ``instantiate`` itself still unescapes
-    (`tests/test_upstream_internals.py` pins it as a strict xfail)."""
+    (``???``). Hydra 1.3's ``instantiate`` itself still unescapes, as it
+    resolves with ``OmegaConf.resolve``, and Hydra 1.4's does under
+    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationToMissingValueError
 
