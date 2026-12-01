@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .._console import warn_best_effort
+
 
 def _canonical(value: Any) -> Any:
     """A type-preserving, order-stable structure for hashing inputs.
@@ -53,25 +55,43 @@ class OutputCache:
         if not path.exists():
             return {}
         out: dict[str, Any] = {}
+        damaged: list[int] = []
         # errors="replace": a stray byte (a torn write) must spoil only its own
         # line, not raise UnicodeDecodeError here and block the whole (system,
         # seed) file.
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
             # put_many writes ASCII (json.dumps escapes everything else), so a
             # line holding any other character, the U+FFFD of a stray byte
-            # included, is damage: skip it like a torn line rather than replay
-            # an output with a replacement character in it.
-            if not line.strip() or not line.isascii():
-                continue
+            # included, is damage, like a line that is not a whole record.
+            # Each spoils only itself: rather than replay an output with a
+            # replacement character in it, or let one line make the whole
+            # (system, seed) file unreadable on every load, its input is
+            # called for again.
             try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                # A crash/OOM/disk-full mid-append can leave a truncated final
-                # line. The cache is an optimization, so skip the unreadable
-                # record (its input is simply recomputed) rather than poison the
-                # whole (system, seed) file on every future load.
+                rec = json.loads(line) if line.isascii() else None
+            except json.JSONDecodeError:  # a crash, OOM or full disk mid-append
+                rec = None
+            if not (isinstance(rec, dict) and {"key", "output"} <= rec.keys()):
+                damaged.append(number)
                 continue
             out[rec["key"]] = rec["output"]
+        if damaged:
+            # Said, not skipped in silence: the system is called again for an
+            # input whose output only such a line held, and a stochastic system
+            # then answers differently from the run that cached it.
+            where = ("line " if len(damaged) == 1 else "lines ") + ", ".join(
+                map(str, damaged)
+            )
+            warn_best_effort(
+                f"LLM output cache: skipped {len(damaged)} unreadable line(s) of "
+                f"{path} ({where}): a write cut off by a crash, or an edit. "
+                "An input whose output was only on such a line is sent to the "
+                "system again. Delete those lines to stop this warning.",
+                stacklevel=5,  # _load, partition, _run, compare_llms: its caller
+            )
         return out
 
     def partition(self, system: str, seed: int, inputs: list[Any]):
@@ -90,7 +110,17 @@ class OutputCache:
         """Append (input, output) pairs to the cache."""
         path = self._path(system, seed)
         path.parent.mkdir(parents=True, exist_ok=True)
+        # A crash mid-append leaves a last line with no newline. Appending after
+        # it would join this call's first record to it, losing that record
+        # too, so end that line first.
+        cut_off = False
+        if path.exists() and path.stat().st_size:
+            with path.open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                cut_off = f.read(1) != b"\n"
         with path.open("a", encoding="utf-8") as f:
+            if cut_off:
+                f.write("\n")
             for inp, output in pairs:
                 try:
                     record = json.dumps({"key": _key(inp), "output": output})

@@ -393,6 +393,11 @@ result = compare_llms(
 The cache stores **outputs only** (not metric scores) so you can freely change
 the metric and re-run without re-calling the systems.
 
+A line of the cache that cannot be read (a write cut off by a crash, or an
+edit) is skipped with a warning naming the file and the line, and an input
+whose output was only on that line is sent to the system again. Under `-W
+error` the warning is logged on the `mushin` logger instead of raised.
+
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the
     callable actually does. If you change the model, prompt template, or
