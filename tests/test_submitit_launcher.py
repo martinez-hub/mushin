@@ -249,6 +249,7 @@ def test_recording_a_dead_cell_never_fails_the_run(tmp_path):
         on_error="nan",
         prior={},
         run_id="r",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
 
 
@@ -288,6 +289,7 @@ def test_a_dead_cell_records_this_sweeps_combo(tmp_path):
             on_error="raise",
             prior=read_cell_status(tmp_path / "0"),
             run_id="r",
+            launched={"attempt": 1, "config_hash": None, "code_hash": None},
         )
         status = read_cell_status(tmp_path / "0")
         assert status["status"] == "failed" and status["combo"] == recorded
@@ -343,6 +345,8 @@ def test_a_dead_cell_is_recorded_as_350_did_with_its_run_and_job(tmp_path):
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        # What `_launched_attempt` gives for this run's own record.
+        launched={"attempt": 3, "config_hash": "c", "code_hash": "k"},
     )
     status = read_cell_status(cell)
     assert status["status"] == "failed" and status["attempt"] == 3
@@ -378,6 +382,7 @@ def test_a_dead_cell_gets_this_jobs_snapshot_over_an_earlier_runs(tmp_path, earl
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
     assert hydra_run_stamp(load_hydra_record(snapshot / "hydra.yaml")) == "this"
     assert "lr: 0.2" in (snapshot / "config.yaml").read_text()
@@ -754,6 +759,7 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=keepable)
     status, value = runner.record_dead_cell(_dead_ret(tmp_path), dead)
 
@@ -850,6 +856,7 @@ def test_a_dead_job_leaves_this_runs_snapshot_beside_another_runs_end(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], sampled
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
     returned, value = runner.record_dead_cell(ret, dead)
 
@@ -883,6 +890,7 @@ def test_a_snapshot_it_cannot_write_never_fails_the_run(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
     ret = _dead_ret(tmp_path, output_subdir="blocker/.hydra")
     assert runner.record_dead_cell(ret, dead) == (JobStatus.COMPLETED, dead)
@@ -900,6 +908,7 @@ def test_a_dead_jobs_completed_record_takes_its_cache_entry_with_it(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     runner.cache_dir, runner.cache_ok = str(tmp_path / "cache"), True
     runner.code_hash, runner.code_roots = "k", ()
     deps = {"code": {"pkg/a.py": "1"}}
@@ -1173,6 +1182,7 @@ def test_a_dead_job_keeps_a_swept_non_finite_cells_own_result(tmp_path, x):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED
@@ -1207,6 +1217,7 @@ def test_a_dead_job_keeps_its_result_when_its_value_resolves_anew(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED and value == {"v": 1.0}
@@ -1231,6 +1242,7 @@ def test_a_dead_jobs_record_keeps_the_combo_its_job_resolved(tmp_path, status):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     runner.record_dead_cell(ret, _DeadJob(RuntimeError("x"), "died"))
     record = read_cell_status(cell)
     assert record["status"] == "failed" and record["combo"] == {"lr": "t1"}
@@ -1271,6 +1283,7 @@ def test_a_dead_cell_names_its_job_and_only_its_own_host(
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
     entry = read_cell_status(cell)["submitit"]
     assert (entry["job_id"], entry["logs"]) == ("7", "/s/.submitit/7")

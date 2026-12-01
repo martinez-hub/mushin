@@ -1603,6 +1603,7 @@ def _record_dead_cell(
     on_error: str,
     prior: dict,
     run_id: str | None,
+    launched: dict,
     keep_metrics: bool = False,
 ) -> None:
     """Record in its cell that the cell's job ended without a result (#345).
@@ -1612,6 +1613,10 @@ def _record_dead_cell(
     'running', or none (the job died before the runner wrote anything,
     perhaps before Hydra made the cell's dir), or the job's own completed
     record when it cannot stand for the job's result (#406).
+    ``launched`` is the record's ``attempt``, ``config_hash`` and
+    ``code_hash`` (`_TaskRunner._launched_attempt`): those the job's runner
+    would have written for the attempt the run launched, whatever it got to
+    write before it died.
 
     The cell gets the ``status`` the runner would have recorded: 'skipped'
     for a cell ``sample=`` left out, else 'failed', as for a task that
@@ -1636,7 +1641,7 @@ def _record_dead_cell(
     before resuming. Never raises."""
     from omegaconf import OmegaConf
 
-    from ._resume import STATUS_FILE, attempt_of, write_cell_status
+    from ._resume import STATUS_FILE, write_cell_status
     from ._sweep_io import METRICS_FILE, remove_sidecar
 
     try:
@@ -1675,9 +1680,9 @@ def _record_dead_cell(
             # This sweep's combo (None: it could not be computed); a prior
             # record's may be an earlier sweep's.
             combo=prior.get("combo", {}) if combo is None else combo,
-            attempt=max(attempt_of(prior.get("attempt")), 1),
-            config_hash=prior.get("config_hash"),
-            code_hash=prior.get("code_hash"),
+            attempt=launched["attempt"],
+            config_hash=launched["config_hash"],
+            code_hash=launched["code_hash"],
             job_num=num,
             choices=_group_choices_of_job(ret),
             run_id=run_id,
@@ -1811,6 +1816,33 @@ def _reads_environment(ret: JobReturn) -> bool:
         )
     except Exception:  # noqa: BLE001 - not examinable: as if it did
         return True
+
+
+def _config_hash_in_driver(ret: JobReturn) -> str | None:
+    """The fingerprint a job computes for its config, computed in the driver
+    from the config mushin's launcher composed for it, under the variables
+    Hydra sets for the job (``hydra.job.env_set``), as `settle_in_driver`
+    computes it; called, as that is, with HydraConfig set to the job's
+    config. None when the driver cannot compute it as the job would: the
+    config reads the environment (`_reads_environment`), its variables do not
+    resolve or cannot be set here, or the config does not resolve."""
+    from hydra.core.utils import env_override
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    from ._resume import resolved_config, resolved_config_hash
+
+    if _reads_environment(ret):
+        return None
+    try:
+        env_set = OmegaConf.select(ret.hydra_cfg, "hydra.job.env_set", default=None)
+        with env_override(dict(env_set or {})):
+            return resolved_config_hash(resolved_config(ret.cfg))
+    # A variable that does not resolve (OmegaConf's errors), or a value the
+    # environment refuses (not a string, or one holding a NUL): the job is
+    # where such a config resolves.
+    except (OmegaConfBaseException, TypeError, ValueError):
+        return None
 
 
 def _write_run_snapshot(ret: JobReturn, cell_dir: Path, run_id: str | None) -> None:
@@ -3005,6 +3037,51 @@ class _TaskRunner:
         entry = Path(self.cache_dir) / key / METRICS_FILE
         return [] if remove_sidecar(entry) else [entry]
 
+    def _launched_attempt(
+        self, ret: JobReturn, verdict: str, prior: dict, own: bool, cell_dir, combo
+    ) -> dict:
+        """The ``attempt``, ``config_hash`` and ``code_hash`` of a dead
+        cell's record: those the job's runner would have written for the
+        attempt the run launched, so the record says the same whether the job
+        died before its tasks wrote anything or after one or both of them
+        wrote 'running' or more, and whichever of them, or the driver, wrote
+        last. ``prior`` is the cell's record as the driver read it, and
+        ``own`` whether it is this run's record of this cell.
+
+        A skipped cell's are those of the runner's skipped record: attempt 1,
+        and the fingerprints of an earlier record of this cell
+        (`_kept_fingerprint`), else this run's. Otherwise, this run's: the
+        code's is the runner's own (each task records it); the config's and
+        the attempt are those of ``prior`` when it is this run's (the job
+        computed them; a config_hash absent there, the job could not), else
+        the config's is the one the driver computes from the config it
+        composed for the job (`_config_hash_in_driver`) and the attempt is
+        counted over ``prior`` as the job's runner counts it
+        (`build_resume_context`). Never an earlier run's fingerprint, which a
+        'running' record that run left holds."""
+        from ._resume import attempt_of, same_cell
+
+        if verdict == "skipped":
+            kept = (
+                _kept_fingerprint(cell_dir, combo)
+                if cell_dir is not None and combo is not None
+                else {}
+            )
+            if kept:
+                return {"attempt": 1, **kept}
+        if own:
+            return {
+                "attempt": max(attempt_of(prior.get("attempt")), 1),
+                "config_hash": prior.get("config_hash"),
+                "code_hash": self.code_hash,
+            }
+        this_cell = combo is not None and same_cell(prior.get("combo"), combo)
+        return {
+            "attempt": attempt_of(prior.get("attempt")) + 1 if this_cell else 1,
+            "config_hash": _config_hash_in_driver(ret),
+            "code_hash": self.code_hash,
+        }
+
     def record_dead_cell(self, ret: JobReturn, dead: _DeadJob) -> tuple[Any, Any]:
         """Record a cell whose job ended without a result (#345), and return
         the status and value of the JobReturn mushin's submitit launcher
@@ -3038,7 +3115,9 @@ class _TaskRunner:
         kept as it is, and the cell fails.
 
         Otherwise, over a 'running' record or none, the job died before its
-        runner recorded an end, and `_record_dead_cell` records it. Any
+        runner recorded an end, and `_record_dead_cell` records it, with the
+        attempt and fingerprints of the attempt the run launched
+        (`_launched_attempt`), whatever the job got to write first. Any
         other terminal record (an earlier run's, which a resume may reuse,
         or another cell's in a reused dir, #355) is left as it is, and the
         cell fails for this run. This run's ``.hydra/`` snapshot goes beside
@@ -3124,6 +3203,9 @@ class _TaskRunner:
                 on_error=self.on_error,
                 prior=prior,
                 run_id=self.run_id,
+                launched=self._launched_attempt(
+                    ret, verdict, prior, own, cell_dir, combo
+                ),
                 # Another job's file, in a dir two cells share, stays: that
                 # job's coming record names it, and a reload raises over a
                 # record whose file is gone.

@@ -438,6 +438,137 @@ def test_show_never_lists_an_earlier_runs_end_for_a_cell_this_run_failed(
     assert {row["status"] for row in mushin.show(root).rows} <= {"failed"}
 
 
+# The writes a job of two tasks makes to its cell's record before it dies, in
+# the order they land: each task's runner records 'running', and task 0,
+# whose task returns, then 'completed' (its job died, as task 1 did, so the
+# record cannot stand for the job's result).
+_JOB_WRITES = st.permutations(
+    ["task 0 running", "task 1 running", "task 0 completed"]
+).flatmap(
+    lambda order: st.integers(min_value=0, max_value=3).map(
+        # The ones that landed before the driver read the record; a task's
+        # 'completed' never lands before its 'running'.
+        lambda n: [
+            w
+            for w in order[:n]
+            if w != "task 0 completed" or "task 0 running" in order[: order.index(w)]
+        ]
+    )
+)
+# What the dir held before the job: nothing, a 'running' record an earlier
+# (killed) run left for this cell, under another config and code, or one it
+# left for another cell.
+_BEFORE = st.sampled_from(["nothing", "this cell's", "another cell's"])
+
+
+def _job_write(runner, cell: Path, write: str, attempts: dict) -> None:
+    """One of the job's writes, as its runner makes it: this run's record of
+    this cell, with the attempt the task counted over the record there when
+    it started (kept in ``attempts``, by task), the config's fingerprint as
+    the job computes it, and the runner's code fingerprint."""
+    from omegaconf import OmegaConf
+
+    from mushin._resume import (
+        build_resume_context,
+        resolved_config,
+        resolved_config_hash,
+    )
+
+    chash = resolved_config_hash(resolved_config(OmegaConf.create(THIS)))
+    write_status = runner._status_writer(chash, NUM, {}, JOB)
+    task, _, step = write.rpartition(" ")
+    if step == "running":
+        attempts[task] = build_resume_context(cell, THIS).attempt
+        write_status(cell, status="running", combo=THIS, attempt=attempts[task])
+    else:
+        write_status(
+            cell, status="completed", combo=THIS, attempt=attempts[task], metrics=None
+        )
+
+
+@_PER_EXAMPLE_DIRS
+@given(writes=_JOB_WRITES, before=_BEFORE)
+# The reported case (CI, macOS 3.15): the job died before either task wrote,
+# in one run, and after both did, in another.
+@example(writes=[], before="nothing")
+@example(writes=["task 0 running", "task 1 running"], before="nothing")
+def test_a_dead_jobs_failed_record_is_the_same_whatever_the_job_wrote_first(
+    tmp_path, writes, before
+):
+    """However far a dead job of two tasks got, and in whatever order its
+    tasks' records landed before the driver read the cell's, the failed
+    record the driver writes holds the fingerprints of the attempt the run
+    launched (the config's as the job computes it, the run's code's), never
+    an earlier run's, and is otherwise the same record, but for the attempt
+    a task counted over its sibling's record.
+
+    Regression: none released; found by CI (macOS 3.15): a waited run and a
+    collected one recorded a job that died before its tasks wrote anything
+    without fingerprints, and one that died after with them, since the
+    driver took them from whatever record it found."""
+    from omegaconf import OmegaConf
+
+    from mushin._resume import (
+        read_cell_status,
+        resolved_config,
+        resolved_config_hash,
+        write_cell_status,
+    )
+
+    runner = _runner()
+    runner.code_hash = "this run's code"
+    expected = resolved_config_hash(resolved_config(OmegaConf.create(THIS)))
+    records = []
+    for landed in ([], writes):
+        cell = _fresh(tmp_path) / "0"
+        cell.mkdir()
+        if before != "nothing":
+            write_cell_status(
+                cell,
+                status="running",
+                combo=THIS if before == "this cell's" else {"lr": 0.9},
+                attempt=1,
+                config_hash="an earlier config",
+                code_hash="earlier code",
+                run_id="earlier",
+                job_id="3",
+            )
+        attempts: dict = {}
+        for write in landed:
+            _job_write(runner, cell, write, attempts)
+        runner.record_dead_cell(_ret(cell.parent), _dead(keepable=False))
+        records.append(read_cell_status(cell))
+    nothing_landed, after = records
+    assert after["status"] == "failed"
+    assert (after["config_hash"], after["code_hash"]) == (expected, "this run's code")
+    # The attempt the job's first task counts over what the dir held; the
+    # second task counts one more over its sibling's 'running' record.
+    counted = 2 if before == "this cell's" else 1
+    assert nothing_landed["attempt"] == counted
+    if sum(w.endswith("running") for w in writes) <= 1:
+        assert after["attempt"] == counted
+    assert {k: v for k, v in after.items() if k != "attempt"} == {
+        k: v for k, v in nothing_landed.items() if k != "attempt"
+    }
+
+
+def test_the_driver_computes_a_jobs_config_fingerprint_as_the_job_does():
+    """The driver's fingerprint of a dead job's config is the one the job
+    computes, under the variables Hydra sets for the job; none for a config
+    that reads the environment, which the job's may hold differently."""
+    from omegaconf import OmegaConf
+
+    from mushin._resume import resolved_config, resolved_config_hash
+    from mushin.workflows import _config_hash_in_driver
+
+    ret = _ret(Path("."))
+    assert _config_hash_in_driver(ret) == resolved_config_hash(
+        resolved_config(OmegaConf.create(THIS))
+    )
+    ret.cfg = OmegaConf.create({"lr": "${oc.env:MUSHIN_TEST_LR,0.2}"})
+    assert _config_hash_in_driver(ret) is None
+
+
 # --- waiting on jobs (`_wait`) -------------------------------------------------
 
 
