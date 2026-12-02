@@ -376,10 +376,28 @@ brackets (`score: "0.8"`, `score: “0.8”`, `score: «0.8»`, `score: (0.8)`,
 (`**Score:** 0.8`, `` score: `0.8` ``, `**(0.8)**`), the label's colon or
 equals sign may be fullwidth (`score：0.8`), and a label may follow an
 underscore (`final_score: 0.8`) but not a letter or digit (`subscore:` is not
-a label). A `score` with no colon, or followed by `is` or `of`, is a label too
-when a number follows it on its line (`yes, score 0.2`, `the score is 0.8`,
-`a score of 0.2`), so a hedged reply's number is read rather than its verdict;
-`a high score` states none and is not one.
+a label). A label may name its scale before the colon: `Score (0-1): 0.75`
+reads 0.75, `Score out of 10: 7` reads 0.7, and another range
+(`Score (1-10): 7`) refuses a bare number, as a scale named elsewhere does. A
+Markdown heading `### Score` is read by the number on the next line.
+
+A `score` with no colon, or followed by `is` or `of`, is a label too where it
+opens the reply or a line, after at most a `yes`/`no` and `a`, `the`, `my`,
+`final` or `overall` (`yes, score 0.2`, `the score is 0.8`, `a score of 0.2`,
+`My score is 0.8.`), and its number ends its clause, so a hedged reply's
+number is read rather than its verdict. Anywhere else it is prose and is not
+read: in `No, the answer does not deserve a score of 1.`,
+`Yes. A score of 0 would mean the answer is wrong.` and
+`Score: 0.8` followed by `Accuracy score 1, style score 0.6`, the verdict or
+the labelled score is the reply's; `a high score` states none.
+
+A reply that is a JSON object with a top-level `score` key, as a JSON-mode
+judge writes it (in a code fence or not), is read by that value, a number or
+text read as above, and its other keys (its reasons) are not read:
+`{"score": 0.7, "reason": "..."}` reads 0.7. A reply with one
+`<score>...</score>` element is read by its content. Any line break, a
+Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line as
+`\n` does.
 
 A reply it cannot read as exactly one score raises a `ValueError` rather than
 being scored in part or guessed at:
