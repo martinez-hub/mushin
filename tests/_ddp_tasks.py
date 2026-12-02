@@ -39,16 +39,25 @@ class RankNamedMetricsCallback(MetricsCallback):
 class WeightsAtStageStart(Callback):
     """Saves this rank's module weights as each stage starts, once the
     strategy has set the module up (DDP's wrapper for fit, Lightning's
-    broadcast of rank 0's module states for the other stages), as
-    ``weights_rank{global rank}.pt`` in the job's dir. Each stage overwrites
-    the file, so a test compares the ranks' files after each stage."""
+    broadcast of rank 0's module states for the other stages) and restored
+    the stage's checkpoint, as ``weights_rank{global rank}.pt`` in the job's
+    dir, with the checkpoint this rank restored (``trainer.ckpt_path``) and
+    its step. Each stage overwrites the file, so a test compares the ranks'
+    files after each stage."""
 
     def _save(self, trainer, pl_module):
         from hydra.core.hydra_config import HydraConfig
 
         job_dir = Path(HydraConfig.get().runtime.output_dir)
         weights = [p.detach().cpu().clone() for p in pl_module.parameters()]
-        torch.save(weights, job_dir / f"weights_rank{trainer.global_rank}.pt")
+        torch.save(
+            dict(
+                weights=weights,
+                ckpt_path=trainer.ckpt_path and str(trainer.ckpt_path),
+                global_step=trainer.global_step,
+            ),
+            job_dir / f"weights_rank{trainer.global_rank}.pt",
+        )
 
     def on_train_start(self, trainer, pl_module):
         self._save(trainer, pl_module)

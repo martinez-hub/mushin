@@ -83,6 +83,17 @@ that exits with an error is named in a warning too (its own output says
 why). When the stage fails on rank 0, the other ranks cannot finish it, and
 are killed at once.
 
+## Checkpoints
+
+A stage's `ckpt_path` reaches every rank. `HydraDDP` and `HydraFSDP` resolve
+it on rank 0, as Lightning does for the stage (`"best"` and `"last"` from the
+Trainer's checkpoint callback, a path as given), and the ranks they start
+restore that same file, with the stage's `weights_only`. So
+`trainer.fit(module, ckpt_path="last")` resumes every rank from the same
+point, `trainer.test(ckpt_path="best")` after a fit tests the best weights on
+every rank, and FSDP, which restores a checkpoint after it wraps the module,
+has every rank load it.
+
 ## Several stages in one task
 
 A task can run several stages on one `HydraDDP` Trainer (`fit`, then `test`),
@@ -97,10 +108,9 @@ A `HydraFSDP` Trainer runs one stage: a second raises a `RuntimeError` before
 it starts any rank. The ranks a stage starts take rank 0's module states as
 FSDP wraps the module, but after the first stage rank 0's module is wrapped
 already, so new ranks would wait for states it does not send. Run each later
-stage in a job of its own, whose task loads the checkpoint the fit saved into
-its module before the stage (rank 0's states reach every rank as FSDP wraps
-it), or start every rank yourself (SLURM, torchrun), where each rank runs the
-whole task.
+stage in a job of its own, given the checkpoint the fit saved
+(`trainer.test(module, ckpt_path=...)`, which every rank restores), or start
+every rank yourself (SLURM, torchrun), where each rank runs the whole task.
 
 ## DeepSpeed
 
