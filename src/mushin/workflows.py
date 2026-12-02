@@ -632,8 +632,21 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     A top-level key of a dataclass config (a type, as ``make_config`` and
     ``builds`` make, or an instance) is looked up among its fields
     (`_dataclass_missing_or_none`), not its attributes.
+
+    A top-level key that names a config group (`_names_config_group`) is
+    the override of a group, not of a field, whatever field of its name the
+    config declares or key it holds: `+` appends the group to the primary
+    config's defaults list, and without it Hydra overrides the group's entry
+    there, which it refuses when the list names no such group ("Could not
+    override 'model'. No match in the defaults list"). So a group the
+    defaults list names is overridden (`+` there would add it a second
+    time: "appears more than once"), and any other appended, as it was
+    before the field and key look-ups above, which took the `+` away from a
+    group named like a required field, a default_factory or a dict's key.
     """
     if "." not in key:
+        if _names_config_group(key):
+            return not _defaults_name_group(cfg, key)
         if isinstance(cfg, Mapping):
             return key not in cfg.keys() or _holds_none(cfg, key)
         if dataclasses.is_dataclass(cfg):
@@ -648,6 +661,56 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     except Exception:  # noqa: BLE001 - unresolvable path -> treat as append
         return True
     return val is _missing or val is None
+
+
+def _names_config_group(key: str) -> bool:
+    """Whether ``key`` names a config group in Hydra's ConfigStore, where a
+    sweep's groups are stored (``ConfigStore.instance().store(group=...)``).
+    Only the ConfigStore is asked: a group that is only on a search path of
+    files (a config dir a ``hydra.searchpath`` override adds) is not seen,
+    and its override takes the field and key look-ups of
+    `_cfg_missing_or_none`, which may leave out the `+` it needs."""
+    from hydra.core.config_store import ConfigStore
+    from hydra.core.object_type import ObjectType
+
+    return ConfigStore.instance().get_type(key) is ObjectType.GROUP
+
+
+def _defaults_name_group(cfg: Any, group: str) -> bool:
+    """Whether the defaults list of the primary config ``cfg`` (its
+    ``defaults``: ``make_config(hydra_defaults=[...])``'s, a dict's) names
+    the config group ``group``: whether a dict entry's key is the group
+    (``{"model": "small"}``, ``{"model": None}``), without Hydra's
+    ``override`` and ``optional`` keywords, a leading ``/`` (an absolute
+    group) or an ``@package``. A string entry names no group: Hydra loads
+    ``"model/small"`` as a config, which ``model=big`` does not override
+    ("No match in the defaults list") and ``+model=big`` adds the group
+    beside. A nested group's key (``"model/encoder"``) is not ``model``. A
+    config whose defaults cannot be read names none: its launch then says
+    why it cannot be read."""
+    from omegaconf import OmegaConf
+
+    try:
+        if OmegaConf.is_config(cfg) or not isinstance(cfg, Mapping):
+            node = cfg
+            if not OmegaConf.is_config(node):
+                node = OmegaConf.structured(node, flags={"allow_objects": True})
+            held = node["defaults"] if "defaults" in node.keys() else None
+            defaults = OmegaConf.to_container(held, resolve=False) if held else None
+        else:
+            defaults = cfg.get("defaults")
+    except Exception:  # noqa: BLE001 - unreadable: names none, the launch says why
+        return False
+    if not isinstance(defaults, Sequence) or isinstance(defaults, str):
+        return False
+    for entry in defaults:
+        for key in entry if isinstance(entry, Mapping) else ():
+            text = str(key).strip()
+            while text.startswith(("override ", "optional ")):
+                text = text.split(" ", 1)[1].lstrip()
+            if text.lstrip("/").split("@", 1)[0] == group:
+                return True
+    return False
 
 
 def _holds_none(cfg: Mapping, key: str) -> bool:

@@ -181,10 +181,17 @@ list of values, and every combination is one cell.
   register your options (e.g. `cs.store(group="model", name="small", ...)`),
   give the workflow `eval_task_cfg=make_config(model=None)`, and sweep
   `model=multirun(["small", "big"])`. The dataset coordinate is the chosen
-  option *name*. On Hydra 1.4, an option chosen through a resolver
-  (`model="${oc.env:MODEL}"`) is refused before launch, fixed or swept: 1.4
-  resolves only another group's choice (`${group}`) there, so the job would
-  fail to compose. Pass the option's name, read in Python (`os.environ`). A
+  option *name*. mushin writes the override as `+model=small`, which adds
+  the group to the defaults list, whatever the field's default (none, a
+  dict, None); when the config's own defaults list names the group
+  (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
+  it writes `model=small`, which replaces that entry. Only the ConfigStore's
+  groups are known as groups: a group only in a config directory on Hydra's
+  search path is taken for a field. On Hydra 1.4, an option chosen through
+  a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
+  swept: 1.4 resolves only another group's choice (`${group}`) there, so the
+  job would fail to compose. Pass the option's name, read in Python
+  (`os.environ`). A
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
   every job's config first), so `on_error` does not apply.
