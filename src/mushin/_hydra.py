@@ -546,8 +546,11 @@ def callers_hydra_state() -> Iterator[None]:
     - OmegaConf's resolver table, which ``Singleton.set_state`` replaces
       with a copy too (a resolver registered in place, as Hydra registers
       its own, stays).
-    - Inside an app, its logging (`_callers_logging`). Outside one, logging
-      is left as the launch configured it, as it always was.
+    - The caller's logging (`_callers_logging`), inside an app or not: a
+      script's ``logging.basicConfig(filename=..., filemode="w")`` keeps
+      getting its lines after run(), and the launch leaves no handler of
+      its own (Hydra's console one, a job's log file) on the caller's
+      loggers.
 
     The ConfigStore is the caller's, and keeps what the launch adds to it
     but one entry: what `initialized` stores under the task's config name
@@ -576,13 +579,10 @@ def callers_hydra_state() -> Iterator[None]:
     instances = dict(Singleton._instances)
     global_hydra = instances.get(GlobalHydra)
     callers_hydra = None if global_hydra is None else global_hydra.hydra
-    apps_logging = (
-        contextlib.nullcontext() if callers_hydra is None else _callers_logging()
-    )
     if global_hydra is not None:
         global_hydra.clear()
     try:
-        with apps_logging:
+        with _callers_logging():
             yield
     finally:
         Singleton._instances = {**Singleton._instances, **instances}
@@ -601,8 +601,8 @@ def callers_hydra_state() -> Iterator[None]:
 
 @contextlib.contextmanager
 def _callers_logging() -> Iterator[None]:
-    """The logging a ``@hydra.main`` app configured, kept working through a
-    launch and put back after it.
+    """The caller's logging (a script's, a ``@hydra.main`` app's, a test
+    runner's), kept working through a launch and put back after it.
 
     The launch configures logging Hydra's way for itself and each job
     (``with_log_configuration``, run()'s default) with
@@ -611,19 +611,31 @@ def _callers_logging() -> Iterator[None]:
     ``logging._handlerList``, where a handler lists itself when made. A
     closed handler does not always work again. A ``FileHandler`` opened
     with mode ``'w'`` never reopens (CPython's guard, bpo-42378: reopening
-    would truncate its file), so the app's log stopped getting its lines
-    with no error; a ``MemoryHandler`` drops its target, and a handler of
-    the app's own may not reopen at all. So for the launch the handlers the
-    process has are taken out of that list, which hides them from
-    ``dictConfig`` and changes nothing else about them (``dictConfig``
-    still clears ``logging._handlers``, the handlers by name, which is
-    filled again after). Afterwards each
-    logger the app had gets back its handlers, filters, level,
-    ``propagate`` and ``disabled``; the handlers the launch attached, which
-    that leaves on no logger, are closed, as the next ``dictConfig`` would
-    close them; and the app's handlers are listed again, so that
-    ``logging.shutdown`` flushes and closes them when the process exits. A
-    logger the launch created keeps what the launch gave it."""
+    would truncate its file), so the caller's log (a file
+    ``logging.basicConfig`` opened with ``filemode="w"``) stopped getting
+    its lines with no error;
+    a ``MemoryHandler`` drops its target, and a handler of the caller's own
+    may not reopen at all. So for the launch the handlers the process has
+    are taken out of that list, which hides them from ``dictConfig`` and
+    changes nothing else about them (``dictConfig`` still clears
+    ``logging._handlers``, the handlers by name, which is filled again
+    after). Afterwards each logger the caller had gets back its handlers,
+    filters, level, ``propagate`` and ``disabled``; the handlers the launch
+    attached (Hydra's console handler, a job's log file), which that leaves
+    on no logger, are closed, as the next ``dictConfig`` would close them;
+    and the caller's handlers are listed again, so that ``logging.shutdown``
+    flushes and closes them when the process exits. A logger the launch
+    created keeps what the launch gave it.
+
+    This reaches into the stdlib's private ``logging._handlerList`` (under
+    ``logging._lock``, which ``logging`` holds to change it) because nothing
+    public can: ``dictConfig`` closes whatever that list holds
+    (``logging.config._clearExistingHandlers``), and ``logging.shutdown``
+    flushes at exit only what it holds, so a handler left out of it for
+    good would lose what it buffers. The use stays here, beside Hydra's
+    internals: the scan in tests/test_upstream_internals.py fails on a
+    ``logging._x`` anywhere else in mushin, and that file's contract test
+    pins what this relies on, on every Python CI runs."""
     import logging
 
     loggers = [

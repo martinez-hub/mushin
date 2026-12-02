@@ -894,3 +894,116 @@ def test_a_hydra_app_runs_sweeps_and_keeps_its_own_hydra_state(tmp_path, launche
             assert lines.count("the app's line, before its sweeps") == 1, log
             assert lines.count("the app's line, after its sweeps") == 1, log
     assert sorted(p.name for p in sweep.iterdir() if p.is_dir()) == ["0", "1"]
+
+
+#: A plain script (no Hydra app) that logs to a file of its own through
+#: `logging.basicConfig(filename=..., filemode="w")`, and through a
+#: MemoryHandler whose target writes `buffered.log`, which only
+#: `logging.shutdown` flushes, at exit; it logs a line, runs a sweep twice,
+#: and logs another. Its task logs a line of its own.
+_SCRIPT = """
+import json, logging, logging.handlers, os, sys
+
+from mushin import multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+
+class W(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        logging.getLogger("task").info("the task's line")
+        return dict(v=float(x))
+
+
+out = sys.argv[1]
+logging.basicConfig(
+    filename=os.path.join(out, "script.log"), filemode="w", level=logging.INFO
+)
+buffered = logging.getLogger("buffered")
+buffered.propagate = False
+buffered.addHandler(
+    logging.handlers.MemoryHandler(
+        capacity=1000,
+        flushLevel=logging.CRITICAL,
+        target=logging.FileHandler(os.path.join(out, "buffered.log"), mode="w"),
+    )
+)
+
+
+def state():
+    root = logging.getLogger()
+    return {
+        "root": [id(h) for h in root.handlers],
+        "root_level": root.level,
+        "buffered": [id(h) for h in buffered.handlers],
+    }
+
+
+for log in (logging.getLogger("script"), buffered):
+    log.info("the script's line, before its sweeps")
+before = state()
+launcher = json.loads(os.environ["LAUNCHER"])
+results = []
+for i in range(2):
+    w = W()
+    w.run(x=multirun([1, 2]), working_dir=os.path.join(out, f"sweep{i}"), **launcher)
+    results.append(w.to_xarray()["v"].values.tolist())
+after = state()
+for log in (logging.getLogger("script"), buffered):
+    log.info("the script's line, after its sweeps")
+print("REPORT:" + json.dumps({"before": before, "after": after, "results": results}))
+"""
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_a_scripts_own_logging_keeps_its_lines_through_run(tmp_path, launcher):
+    """A script that is no Hydra app, logging to a file it opened in mode
+    'w' and through a MemoryHandler, calls run() twice: each line it logs
+    before and after the sweeps lands in its own log, once, and the
+    buffered one too (flushed at exit, so the handler is listed again for
+    `logging.shutdown`); its loggers hold the handlers and level they held
+    before; its log gets none of Hydra's or the task's lines, which each
+    job's log gets; and nothing it logs after the sweeps goes to Hydra's
+    console handler on stdout.
+
+    Regression: unreleased (found in review of d37d6a4, which fixed it
+    inside a Hydra app only), and in every release before it: the launch's
+    `dictConfig` closed the script's handlers, and a closed mode-'w'
+    FileHandler never reopens, so the lines after run() were lost with no
+    error; the root logger was left holding Hydra's console handler (the
+    lines went to stdout as ``[HYDRA] ...``) at level INFO."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "a_script.py"
+    script.write_text(_SCRIPT, encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    done = subprocess.run(
+        [sys.executable, str(script), str(out)],
+        cwd=tmp_path,
+        env={**os.environ, "LAUNCHER": json.dumps(launcher)},
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (report,) = [
+        json.loads(x[len("REPORT:") :])
+        for x in done.stdout.splitlines()
+        if x.startswith("REPORT:")
+    ]
+    assert report["results"] == [[1.0, 2.0], [1.0, 2.0]]
+    assert report["after"] == report["before"]
+    for log in ("script.log", "buffered.log"):
+        lines = (out / log).read_text(encoding="utf-8")
+        assert lines.count("the script's line, before its sweeps") == 1, log
+        assert lines.count("the script's line, after its sweeps") == 1, log
+        assert "the task's line" not in lines, log
+        assert "Launching 2 jobs" not in lines, log
+    assert "the script's line" not in done.stdout + done.stderr
+    for i in range(2):
+        for num in range(2):
+            job_log = out / f"sweep{i}" / str(num) / "mushin_workflow.log"
+            assert "the task's line" in job_log.read_text(encoding="utf-8")

@@ -1,8 +1,8 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen,
-submitit and Lightning, and the helpers in `mushin._hydra` that keep it
-working across their releases.
+submitit, Lightning and the standard library's `logging`, and the helpers in
+`mushin._hydra` that keep it working across their releases.
 
 `src/mushin/_hydra.py` holds those uses where it can. The few that stay
 elsewhere are listed in `ALLOWED`, each with the reason, and the scan below
@@ -61,6 +61,13 @@ UPSTREAM = (
     "pytorch_lightning",
     "lightning_fabric",
 )
+
+#: Standard-library modules whose internals count as upstream's. A use is
+#: found by what a name resolves to (``logging._handlerList``, through an
+#: alias or ``from logging import _lock``), never by the attribute name
+#: alone: ``logging``'s classes name their own fields ``_name``, ``_fmt``
+#: and the like, which mushin's objects may use for theirs.
+STDLIB = ("logging",)
 
 #: Each upstream internal used outside `mushin._hydra`, by file, and why it
 #: stays there.
@@ -130,7 +137,7 @@ ALLOWED: dict[str, dict[str, str]] = {
 
 
 def _is_upstream(module: str) -> bool:
-    return any(module == u or module.startswith(f"{u}.") for u in UPSTREAM)
+    return any(module == u or module.startswith(f"{u}.") for u in UPSTREAM + STDLIB)
 
 
 def _private(dotted: str) -> bool:
@@ -506,6 +513,64 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
     }
 
 
+def test_the_scan_finds_a_logging_internal_however_it_is_reached(tmp_path):
+    """The stdlib's ``logging`` internals are reached only through
+    `mushin._hydra` (`_callers_logging`), as Hydra's are: the scan finds one
+    by what the name resolves to, a module, an alias of it or a name
+    imported from it, and leaves a private attribute of any other object
+    alone, one named like a field of ``logging``'s classes included."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import logging
+            import logging.config
+            import logging as lg
+            from logging import _lock
+            from logging.config import _clearExistingHandlers
+
+            logging._handlerList
+            logging.config._handlers
+            lg._handlers
+            handlers = logging
+            handlers._acquireLock()
+            getattr(logging, "_levelToName")
+            logging.getLogger()._cache
+            logging.getLogger("a").handlers
+            formatter._fmt
+            handler._closed
+            self._lock
+            name = "logging._StderrHandler"
+            """
+        )
+    )
+    assert _private_uses(probe, _foreign_private_names()) == {
+        "logging._lock",
+        "logging.config._clearExistingHandlers",
+        "logging._handlerList",
+        "logging.config._handlers",
+        "logging._handlers",
+        "logging._acquireLock",
+        "logging._levelToName",
+        "logging.getLogger()._cache",
+        "logging._StderrHandler",
+    }
+
+
+def test_logging_is_scanned_by_resolution_alone():
+    """``logging`` joins the scan by what names resolve to: the private
+    fields only its classes define are not flagged off any object, as
+    upstream's are (they would flag a ``_fmt`` or ``_closed`` of mushin's
+    own objects)."""
+    assert not set(STDLIB) & set(UPSTREAM)
+    assert _is_upstream("logging.config")
+    assert not _is_upstream("logging_extra")
+    own = _defined_in(r for name in STDLIB for r in _package_roots(name))
+    only_logging = own - _upstream_private_names()
+    assert {"_fmt", "_closed"} <= only_logging
+    assert not only_logging & _foreign_private_names()
+
+
 def test_the_scan_finds_an_upstream_attribute_set_on_self(tmp_path):
     """A class tied to an upstream one (a subclass, a subclass of one, or a
     mixin listed beside one) that sets an upstream-only private attribute on
@@ -826,6 +891,91 @@ def test_launch_puts_back_the_hydra_state_a_job_replaces(launch_in, caller):
             assert left <= _HYDRA_SINGLETONS, left - _HYDRA_SINGLETONS
     finally:
         HydraConfig.instance().cfg = saved
+
+
+# --- the stdlib's logging -----------------------------------------------------
+
+#: What `_hydra._callers_logging` relies on in the stdlib's private
+#: `logging`, run in a process of its own: `dictConfig` and `shutdown` act on
+#: every handler of the process, pytest's included. It hides three handlers
+#: from `dictConfig` as `_callers_logging` hides the caller's (their weak
+#: references taken out of `logging._handlerList`, under `logging._lock`),
+#: leaves one listed, configures logging, lists one buffer again and leaves
+#: another out, and calls `logging.shutdown()`, as the process's exit does.
+_LOGGING_CONTRACT = """
+import logging, logging.config, logging.handlers, os, sys
+from collections.abc import MutableMapping
+
+out = sys.argv[1]
+
+
+def file_handler(name):
+    return logging.FileHandler(os.path.join(out, name), mode="w")
+
+
+def buffer(name):
+    return logging.handlers.MemoryHandler(
+        capacity=100, flushLevel=logging.CRITICAL, target=file_handler(name)
+    )
+
+
+def emit(handler, msg):
+    handler.handle(logging.makeLogRecord({"msg": msg, "levelno": logging.INFO}))
+
+
+listed = file_handler("listed.log")
+hidden = file_handler("hidden.log")
+relisted = buffer("relisted.log")
+unlisted = buffer("unlisted.log")
+with logging._lock:
+    # The handlers by name, which it copies and fills again.
+    assert isinstance(logging._handlers, MutableMapping)
+    refs = {id(ref()): ref for ref in logging._handlerList}
+    hide = (hidden, relisted.target, relisted, unlisted.target, unlisted)
+    taken = [refs[id(h)] for h in hide]
+    for ref in taken:
+        logging._handlerList.remove(ref)
+for handler in (listed, hidden):
+    emit(handler, "before")
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+for handler in (listed, hidden):
+    emit(handler, "after")
+emit(relisted, "buffered")
+emit(unlisted, "buffered")
+with logging._lock:
+    logging._handlerList[:0] = taken[:3]
+logging.shutdown()
+"""
+
+
+def test_the_stdlib_logging_internals_callers_logging_relies_on(tmp_path):
+    """`_hydra._callers_logging` keeps the caller's logging working through
+    a launch with the stdlib's private `logging._handlerList` and
+    `logging._lock` (no public API does it); this pins what it relies on,
+    on every Python CI runs. `with logging._lock` works, the list holds a
+    weak reference to each handler made, and `logging._handlers` is a
+    mapping; `dictConfig` closes a listed FileHandler opened in mode 'w',
+    which then drops its lines (it never reopens: bpo-42378), and leaves
+    one taken out of the list writing; `logging.shutdown()`, which the
+    process's exit calls, flushes a MemoryHandler listed again into its
+    target, and not one left out, which is why `_callers_logging` lists the
+    caller's handlers again. A Python that changes any of it fails here
+    before a user's log loses a line."""
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _LOGGING_CONTRACT, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+
+    def lines(name):
+        return (tmp_path / name).read_text(encoding="utf-8").splitlines()
+
+    assert lines("listed.log") == ["before"]
+    assert lines("hidden.log") == ["before", "after"]
+    assert lines("relisted.log") == ["buffered"]
+    assert lines("unlisted.log") == []
 
 
 class _Where(MultiRunMetricsWorkflow):
