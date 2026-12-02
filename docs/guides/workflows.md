@@ -468,12 +468,16 @@ Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
 behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 `pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
-One difference: an escaped interpolation in a config value (`\${x}`)
+Two differences. An escaped interpolation in a config value (`\${x}`)
 reaches the task as the text `${x}`, as OmegaConf documents it, where
 hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
 config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
 Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
-otherwise.
+otherwise. And a task parameter named like one of the methods of OmegaConf's
+`DictConfig` (`items`, `keys`, `values`, `get`, `pop`, `copy`, `update`, and
+the rest) receives the config's value: mushin's `zen` reads each field by
+key, where hydra-zen's reads it by attribute, which finds the method first
+and hands the task that method.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The

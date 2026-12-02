@@ -12,14 +12,20 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import inspect
 import pickle
+import re
 import subprocess
 import sys
 import warnings
 from pathlib import Path
+from typing import Any
 
+import hypothesis.strategies as st
 import pytest
+from hypothesis import example, given
 from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import ConfigAttributeError, MissingMandatoryValue
 
 import mushin
 from mushin import MultiRunMetricsWorkflow
@@ -246,6 +252,95 @@ def test_validate_says_what_hydra_zens_says(task, cfg):
         return None
 
     assert outcome(zen) == outcome(_hydra_zen().zen)
+
+
+#: Every name a DictConfig answers attribute access with before its keys,
+#: but a dunder: its methods (`items`, `keys`, `get`, ..., and the private
+#: ones) and an instance's own attributes (`_content`, `_metadata`, ...).
+_DICTCONFIG_NAMES = sorted(
+    {name for name in dir(DictConfig) if not name.startswith("__")}
+    | set(vars(OmegaConf.create({})))
+)
+
+
+def _config_holding(kind: str, name: str, held: str):
+    """A config of ``kind`` holding ``other: 2`` and, unless ``held`` is
+    "absent", ``name``: 3 ("value"), ``${other}`` ("interpolation") or
+    ``???``."""
+    fields = {"other": 2}
+    if held != "absent":
+        fields[name] = {"value": 3, "interpolation": "${other}", "???": "???"}[held]
+    if kind == "dataclass":
+        return dataclasses.make_dataclass(
+            "Config", [(key, Any, value) for key, value in fields.items()]
+        )
+    if kind == "dict":
+        return fields
+    cfg = OmegaConf.create(fields)
+    # A job's config, as Hydra hands it to the task: a key it lacks is
+    # "not in struct", where a plain DictConfig's is a "Missing key".
+    OmegaConf.set_struct(cfg, kind == "a job's DictConfig")
+    return cfg
+
+
+@given(
+    name=st.sampled_from(_DICTCONFIG_NAMES),
+    held=st.sampled_from(["value", "interpolation", "???", "absent"]),
+    has_default=st.booleans(),
+    kind=st.sampled_from(["dict", "DictConfig", "a job's DictConfig", "dataclass"]),
+    resolve=st.booleans(),
+)
+# The reported input (CI's Hydra pre-release job): the task's `items` got
+# the bound method `DictConfig.items` for the config's 1.
+@example(
+    name="items",
+    held="value",
+    has_default=False,
+    kind="a job's DictConfig",
+    resolve=True,
+)
+@example(name="keys", held="absent", has_default=False, kind="DictConfig", resolve=True)
+@example(name="get", held="???", has_default=True, kind="dict", resolve=False)
+def test_a_field_named_like_a_dictconfig_attribute_is_read_by_key(
+    name, held, has_default, kind, resolve
+):
+    """A task parameter named like any attribute of OmegaConf's DictConfig
+    is the config's field of that name, read as attribute access reads a
+    field of any other name, whatever the config was given as: the value
+    held there, an interpolation resolved, `???` raising
+    MissingMandatoryValue (default or not), a field the config lacks its
+    default, or with none the ConfigAttributeError attribute access raises
+    for it; and validate() passes, raises the same MissingMandatoryValue,
+    or names the missing field. Regression: every release (hydra-zen's
+    `zen`, and mushin's own after it, read a field by attribute, which finds
+    the class's attributes first): a parameter `items`, `keys`, `get`, ...
+    received the DictConfig's bound method for the config's value, and
+    validate() took such a field for present when the config lacked it."""
+    default = 0 if has_default else inspect.Parameter.empty
+    task = lambda **kwargs: kwargs  # noqa: E731
+    task.__signature__ = inspect.Signature(
+        [inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)]
+    )
+    wrapped = zen(task, resolve_pre_call=resolve)
+    cfg = lambda: _config_holding(kind, name, held)  # noqa: E731
+    if held == "???":
+        expected = f"Missing mandatory value: {re.escape(name)}\n"
+        with pytest.raises(MissingMandatoryValue, match=expected):
+            wrapped(cfg())
+        with pytest.raises(MissingMandatoryValue, match=expected):
+            wrapped.validate(cfg())
+    elif held == "absent" and not has_default:
+        with pytest.raises(ConfigAttributeError, match=rf"\b{re.escape(name)}\b"):
+            wrapped(cfg())
+        with pytest.raises(
+            ConfigValidationError,
+            match=f"missing the following fields: {re.escape(name)}$",
+        ):
+            wrapped.validate(cfg())
+    else:
+        value = {"value": 3, "interpolation": 2, "absent": 0}[held]
+        assert wrapped(cfg()) == {name: value}
+        assert wrapped.validate(cfg()) is None
 
 
 def test_a_callable_without_a_signature_is_refused():
