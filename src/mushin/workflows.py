@@ -594,13 +594,19 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     like one (``items``, ``keys``, ``get``, ...) that it lacks (``items=...``,
     which Hydra refuses to override). A key holding ``???`` or an
     interpolation counts as present and not None without being read, as
-    on a dataclass config, whose class attribute holds that text: a
-    present key needs no ``+``, and reading would raise for a ``???``, and
-    for an interpolation of a key that only another override adds.
+    on a dataclass config, whose field default holds that text: a present
+    key needs no ``+``, and reading would raise for a ``???``, and for an
+    interpolation of a key that only another override adds.
+
+    A top-level key of a dataclass config (a type, as ``make_config`` and
+    ``builds`` make, or an instance) is looked up among its fields
+    (`_dataclass_missing_or_none`), not its attributes.
     """
     if "." not in key:
         if isinstance(cfg, Mapping):
             return key not in cfg.keys() or _holds_none(cfg, key)
+        if dataclasses.is_dataclass(cfg):
+            return _dataclass_missing_or_none(cfg, key)
         return not hasattr(cfg, key) or getattr(cfg, key) is None
     from omegaconf import OmegaConf
 
@@ -624,6 +630,31 @@ def _holds_none(cfg: Mapping, key: str) -> bool:
     ):
         return False
     return cfg[key] is None
+
+
+def _dataclass_missing_or_none(cfg: Any, key: str) -> bool:
+    """`_cfg_missing_or_none` of a top-level key of a dataclass config (a
+    type, or an instance): whether it declares no field ``key``, or one
+    that holds None (a type's default; an instance's value). Every field it
+    declares is present, whatever its default. One with a
+    ``default_factory`` (``make_config(widths=[64, 64])``'s list, any
+    mutable default) or with none (``make_config("depth")``, a required
+    parameter of ``builds(..., populate_full_signature=True)``: OmegaConf's
+    ``???``) has no class attribute, so ``hasattr`` took it for absent, and
+    its override got a ``+``. Hydra refuses that onto a factory's value
+    unless the value given is a list or a dict ("Could not append to
+    config. An item is already at"), and takes it onto a ``???`` as for a
+    key the config lacks, so the override of a declared field was written
+    as one that adds it. A factory is not called: what it makes is taken
+    for not None."""
+    field = next((f for f in dataclasses.fields(cfg) if f.name == key), None)
+    if field is None:
+        return True
+    if isinstance(cfg, type):
+        return field.default is None
+    # An instance's value; a field with `init=False` and no default is
+    # unset on it, which OmegaConf reads as `???`: not None.
+    return getattr(cfg, key, dataclasses.MISSING) is None
 
 
 def _format_dry_run(summary: Mapping[str, Any]) -> str:
