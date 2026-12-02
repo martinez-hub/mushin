@@ -64,6 +64,7 @@ _TOKEN = re.compile(
 # value may be wrapped in them ("score: **0.8**").
 _MARKS = re.compile("[*_`]+")
 _PADDED = rf"(?:[*_`]|{_BLANK})*"  # marks and blanks
+_PADDED_MATCH = re.compile(_PADDED)
 _BLANKS = re.compile(rf"{_BLANK}*")
 _SPACE = re.compile(r"\s*")  # whitespace, line breaks too
 # A value may be wrapped once in one of these pairs (brackets, quotes,
@@ -131,6 +132,21 @@ _OUT_OF_ON = re.compile(rf"{_PADDED}(?:[(,]{_BLANK}*)?out{_BLANK}+of(?![^\W\d_])
 # What may follow a leading bare integer that is the whole reply: blanks,
 # Markdown marks, and a full stop or an exclamation mark ("1.", "1!").
 _TRAILER = re.compile(rf"(?:[.!*_`]|{_BLANK})*")
+# A label counts only outside braces: inside them ("No. The candidate wrote
+# {score: 0.9}.") it quotes something. Braces are counted outside code (a
+# run of backticks to the next run of as many: an inline span or a fence),
+# and an escaped one (LaTeX's `\{`) is not counted, so a stray brace in
+# code ("`function f() {`") or in math leaves the labels after it read.
+_TICKS = re.compile("`+")
+_BRACES = re.compile(r"\\[{}]|[{}]")
+# The mention check: forms of a score that no rule reads, and that the
+# reply's score must not contradict (`_mentions`): the word `score` with a
+# number after it on its line, not as a label; a `<score>` element; a
+# Markdown heading that ends in `score` over a line that opens with a
+# number; a label inside braces.
+_WORD = re.compile(r"(?<![^\W_])score(?![^\W\d_])")
+_AHEAD = re.compile(rf"{_ANY_SIGN}?[.{_POINTS}]?\d")
+_XML = re.compile(r"<score\s*>(.{0,1000}?)</score\s*>", re.S)
 
 # The scale rule: a reply that names a scale with numbers other than 0 to 1
 # may give its score on that scale, so a bare number inside the range is
@@ -435,9 +451,13 @@ def parse_score(reply: str) -> float:
        ``=`` or their fullwidth forms. Its value, after whitespace, is a
        number by the grammar, optionally wrapped once in ``()``, ``[]``,
        quotes (straight or curly) or the same run of marks on both sides
-       (``score: **0.8**``). A label whose value is not one readable number
-       refuses the reply; labels that agree (the same value, or the same
-       float) give the score, and labels that differ are refused.
+       (``score: **0.8**``). A label counts only outside braces (counted
+       outside backtick code and fences, an escaped ``\\{`` not counted):
+       inside them (``{score: 0.6}``) it is a mention, below, and an
+       unclosed ``{`` makes every label after it one. A label whose value
+       is not one readable number refuses the reply; labels that agree
+       (the same value, or the same float) give the score, and labels that
+       differ are refused.
     3. **Verdict.** The first word, after optional marks, is ``yes`` or
        ``no``, a whole word: 1.0 or 0.0, whatever follows.
     4. **Leading number.** The reply opens with a number by the grammar:
@@ -466,6 +486,20 @@ def parse_score(reply: str) -> float:
     ``out of N`` that lies inside the range is refused (``score: 1``
     beside ``a 1-10 scale``); ``0.8`` there, or ``8/10``, is read.
 
+    A reply that also mentions a score in another form is refused unless
+    every mention states the score that was read. A mention is the word
+    ``score`` with a number after it on its line, not as a label (``score
+    0.9``, ``a score of 1``, ``the score is 0.8``, ``Score (1-10): 2``); a
+    ``<score>`` element; a Markdown heading that ends in ``score`` over a
+    line that opens with a number; or a label inside braces. Its number is
+    read by the same grammar, and one that does not read (``(1-10)``)
+    states no score. A reply read by its verdict or its leading number is
+    refused beside any mention (``Yes. A score of 0 would be wrong.``); one
+    read by its labels, beside a mention that states another score
+    (``Score: 0.4`` then ``Overall, the score is 0.9.``), while ``Score:
+    0.8`` then ``the score is 0.8.`` reads 0.8. A whole JSON reply (rule 1)
+    is not checked.
+
     Any refusal raises ValueError, and its message gives these formats.
     """
     text = "\n".join(reply.strip().splitlines())
@@ -476,23 +510,137 @@ def parse_score(reply: str) -> float:
             raise _unparsed(reply, " (its JSON object has no top-level `score`)")
         return _decide([_json_number(v, reply) for v in values], text, reply)
     text = text.lower()
-    labels = list(_LABEL.finditer(text))
+    found_labels = list(_LABEL.finditer(text))
+    depths = _depths(text, [m.start() for m in found_labels])
+    labels = [m for m, d in zip(found_labels, depths, strict=True) if d == 0]
+    inner = [m for m, d in zip(found_labels, depths, strict=True) if d > 0]
     if labels:  # 2. Labels
-        return _decide([_labelled(text, m, reply) for m in labels], text, reply)
-    if yn := _VERDICT.match(text):  # 3. Verdict
-        return 1.0 if yn[1] == "yes" else 0.0
-    m = _TOKEN.match(text)  # 4. Leading number
-    if m is None:
-        raise _unparsed(reply)  # 5.
-    if _bare_int(m) and _TRAILER.fullmatch(text, m.end()) is None:
-        # "0 issues found", "3 reasons...", "1. The answer...": a count, and
-        # reading it as a score would be silently, maximally wrong.
+        stated = [_labelled(text, m, reply) for m in labels]
+        score = _decide(stated, text, reply)
+        read, rule = stated[0][0], "labels"
+    elif yn := _VERDICT.match(text):  # 3. Verdict
+        score, read, rule = (1.0 if yn[1] == "yes" else 0.0), None, "verdict"
+    else:
+        m = _TOKEN.match(text)  # 4. Leading number
+        if m is None:
+            raise _unparsed(reply)  # 5.
+        if _bare_int(m) and _TRAILER.fullmatch(text, m.end()) is None:
+            # "0 issues found", "3 reasons...", "1. The answer...": a count,
+            # and reading it as a score would be silently, maximally wrong.
+            raise _unparsed(
+                reply,
+                " (a leading bare integer with text after it, more likely a count)",
+            )
+        if why := _refused(text, m.end()):
+            raise _unparsed(reply, f" (it opens with {m.group(0)!r}, {why})")
+        score = _decide([(_read(m, reply), _carries(m))], text, reply)
+        read, rule = None, "leading number"
+    # The mention check, refuse-only: a score the reply also mentions in a
+    # form no rule reads may be the one it meant ("Yes.\n### Score\n0", a
+    # retraction in a `<score>` element, a quoted "{score: 0.9}"). Beside a
+    # verdict or a leading number any mention refuses the reply; beside
+    # labels, one that does not state their score (or that does not read).
+    mentions = _mentions(text, inner, reply)
+    if mentions and (
+        read is None or any(n is None or not _agree(read, n) for n in mentions)
+    ):
         raise _unparsed(
-            reply, " (a leading bare integer with text after it, more likely a count)"
+            reply,
+            f" (it mentions a score in another form, beside its {rule}, that "
+            "it does not state as the score read)",
         )
-    if why := _refused(text, m.end()):
-        raise _unparsed(reply, f" (it opens with {m.group(0)!r}, {why})")
-    return _decide([(_read(m, reply), _carries(m))], text, reply)
+    return score
+
+
+def _depths(text: str, positions: list[int]) -> list[int]:
+    """The brace depth at each of ``positions`` (ascending): braces counted
+    outside code spans and fences, an escaped one not counted, a closing
+    one with none open ignored. One pass over the text."""
+    runs = [m.span() for m in _TICKS.finditer(text)]
+    by_length: dict[int, list[int]] = {}
+    for i, (a, b) in enumerate(runs):
+        by_length.setdefault(b - a, []).append(i)
+    code: list[tuple[int, int]] = []
+    i = 0
+    while i < len(runs):  # a run of backticks closes at the next as long
+        same = by_length[runs[i][1] - runs[i][0]]
+        k = bisect.bisect_right(same, i)
+        if k < len(same):
+            code.append((runs[i][0], runs[same[k]][1]))
+            i = same[k] + 1
+        else:
+            i += 1  # a run never closed is text
+    steps: list[tuple[int, int]] = []
+    c = 0
+    for m in _BRACES.finditer(text):
+        if len(m[0]) == 2:
+            continue  # escaped
+        while c < len(code) and code[c][1] <= m.start():
+            c += 1
+        if c < len(code) and code[c][0] <= m.start():
+            continue  # in code
+        steps.append((m.start(), 1 if m[0] == "{" else -1))
+    depths, depth, k = [], 0, 0
+    for at in positions:
+        while k < len(steps) and steps[k][0] < at:
+            depth = max(0, depth + steps[k][1])
+            k += 1
+        depths.append(depth)
+    return depths
+
+
+def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | None]:
+    """The numbers of the score's mentions in ``text`` that no rule reads,
+    None for one whose number does not read: each label inside braces
+    (``inner``), each `<score>` element, the word `score` with a number
+    after it on its line (not as a label), and a heading that ends in
+    `score` over a line that opens with a number. One pass over the
+    text."""
+    found: list[_Number | None] = []
+    for label in inner:
+        try:
+            found.append(_labelled(text, label, reply)[0])
+        except ValueError:
+            found.append(None)
+    for element in _XML.finditer(text):
+        found.append(_number_at(element[1].strip().strip("*_`").strip(), 0, reply))
+    # The first number after a word on its line is found once per run of
+    # words with no number between them, so a line of many is one search.
+    line_end, ahead, hit = -1, -1, False
+    for word in _WORD.finditer(text):
+        at = word.start()
+        if text[max(0, at - 2) : at].endswith(("<", "</")) or _LABEL.match(text, at):
+            continue  # a `<score>` tag, or a label
+        if at > line_end:
+            line_end = text.find("\n", at) % (len(text) + 1)
+        if ahead < word.end():
+            n = _AHEAD.search(text, word.end(), line_end)
+            ahead, hit = (n.start(), True) if n else (line_end, False)
+        if hit:
+            found.append(_number_at(text, ahead, reply))
+    lines = text.split("\n")
+    for line, after in zip(lines, lines[1:], strict=False):
+        head = line.rstrip(" \t*_`")
+        if (
+            line.startswith("#")
+            and head.endswith("score")
+            and _WORD.match(head, len(head) - 5)
+        ):
+            at = _PADDED_MATCH.match(after).end()
+            if _starts_number(after, at):
+                found.append(_number_at(after, at, reply))
+    return found
+
+
+def _number_at(text: str, at: int, reply: str) -> _Number | None:
+    """The number at ``at``, read whole, or None when none is."""
+    m = _TOKEN.match(text, at)
+    if m is None or _refused(text, m.end()):
+        return None
+    try:
+        return _read(m, reply)
+    except ValueError:  # a zero denominator
+        return None
 
 
 def _decide(stated: list[tuple[_Number, bool]], text: str, reply: str) -> float:
@@ -630,7 +778,9 @@ def default_template(rubric: str, output: Any, reference: Any) -> str:
     ref = "" if reference is None else f"\nReference answer:\n{reference}\n"
     return (
         f"{rubric}\n\nCandidate answer:\n{output}\n{ref}\n"
-        "Reply with `yes` or `no`, or `score: <a number from 0 to 1>`."
+        "Reply with `yes` or `no`, or `score: <a number from 0 to 1>`. A reply "
+        "that also mentions a score in another form is refused unless every "
+        "mention states the score that was read."
     )
 
 
@@ -646,22 +796,23 @@ def llm_judge(
     (a user-supplied, provider-agnostic `judge(prompt, seed) -> reply`) to score
     each output against `rubric`, parsing the reply to a float.
 
-    The default template asks for `yes` or `no`, or `score: <a number from
-    0 to 1>`. The default `parse` (`parse_score`) reads the reply by the
-    first of these rules that applies: a reply that is one JSON object
-    (in a code fence or not) by its top-level `score` key; else its
-    `score: X` labels (`final_score:` and `**score**:` count; they must
-    agree); else a first word `yes` (1) or `no` (0); else a leading number,
-    a bare integer followed by text being refused as a count. `X` is a
-    number from 0 to 1 (`0.8`, `.5`, `1e-3`), a fraction (`8/10`, `8 out of
-    10`) or a percent (`80%`), optionally wrapped once in brackets, quotes
-    or Markdown marks. A reply it cannot read as one score raises
-    ValueError rather than guessing: a number that runs on (`0,8`, `0.5.3`),
-    opens a range, list or operation (`0.8 - 0.9`, `0.5, 0.6`, `0.5 x 2`),
-    or lies outside [0, 1], a label with no number (`score: high`), labels
-    that differ, or a bare score inside a scale the reply names other than
-    0 to 1 (`score: 1` beside `a 1-10 scale`). Pass `parse=` for another
-    reply format or scale."""
+    The default template asks for `yes` or `no`, or `score: <a number from 0
+    to 1>`. The default `parse` (`parse_score`) reads the reply by the first
+    of these rules that applies: a reply that is one JSON object (in a code
+    fence or not) by its top-level `score` key; else its `score: X` labels
+    (`final_score:` and `**score**:` count; they must agree); else a first
+    word `yes` (1) or `no` (0); else a leading number, a bare integer followed
+    by text being refused as a count. `X` is a number from 0 to 1 (`0.8`,
+    `.5`, `1e-3`), a fraction (`8/10`, `8 out of 10`) or a percent (`80%`),
+    optionally wrapped once in brackets, quotes or Markdown marks. A reply it
+    cannot read as one score raises ValueError rather than guessing: a number
+    that runs on (`0,8`, `0.5.3`), opens a range, list or operation (`0.8 -
+    0.9`, `0.5, 0.6`, `0.5 x 2`), or lies outside [0, 1], a label with no
+    number (`score: high`), labels that differ, or a bare score inside a scale
+    the reply names other than 0 to 1 (`score: 1` beside `a 1-10 scale`). A
+    label inside braces is not read. A reply that also mentions a score in
+    another form is refused unless every mention states the score that was
+    read. Pass `parse=` for another reply format or scale."""
 
     def metric(output: Any, reference: Any, seed: int = seed) -> float:
         # `seed` defaults to the llm_judge seed; compare_llms overrides it with the

@@ -363,7 +363,9 @@ result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
 The default template asks the judge to "Reply with `yes` or `no`, or
-`score: <a number from 0 to 1>`." The default `parse` reads the reply by a
+`score: <a number from 0 to 1>`. A reply that also mentions a score in another
+form is refused unless every mention states the score that was read." The
+default `parse` reads the reply by a
 small, fixed grammar. The reply is stripped and its line breaks (`\r\n`, `\r`,
 a Unicode line separator) read as `\n`; then the first of these rules that
 applies decides:
@@ -382,7 +384,13 @@ applies decides:
    (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8`). Its value, after
    whitespace, is a number by the grammar, optionally wrapped once in `()`,
    `[]`, quotes (straight or curly) or the same run of marks on both sides
-   (`score: (0.8)`, `score: "0.8"`, `score: **0.8**`). If any label's value is
+   (`score: (0.8)`, `score: "0.8"`, `score: **0.8**`). A label counts only
+   outside braces: inside them (`No. The candidate wrote {score: 0.9}.`,
+   `{score: 0.6}`) it is a mention (below). Braces are counted outside
+   backtick code spans and fences, and an escaped one (`\{`, `\}`) is not
+   counted, so a stray brace in code (`` `function f() {` ``) or in LaTeX
+   leaves the labels after it read; an unclosed `{` elsewhere makes every
+   label after it a mention. If any label's value is
    not one readable number, the reply is refused (`score: high`,
    `**Score:** 0.8`, whose `**` closes nothing). If all labels agree (the same
    value, or the same float: `1/3` and `0.3333333333333333`), that is the
@@ -429,11 +437,30 @@ with no `/N`, `%` or `out of N` that lies inside that range is refused
 scale), as is one that carries its scale (`On a 1-10 scale, score: 8/10` reads
 0.8) and any score beside a 0-1 scale.
 
-Nothing else is read. A `score` with no colon is prose, whether or not a
-number follows it (`The score is 0.8.`, `yes, score 0.2` reads 1.0); so are a
-Markdown heading, a `<score>` element, and a JSON object beside other text. A
-judge prompted with its own template should reply in one of the forms above;
-pass your own `parse=` for another reply format or scale.
+Nothing else is read, but a score the reply mentions in another form must
+not contradict the score read. A reply that also mentions a score in another
+form is refused unless every mention states the score that was read. A
+**mention** is:
+
+- the word `score` (not preceded by a letter or digit) with a number after it
+  on its line, not as a label: `score 0.9`, `a score of 1`, `the score is
+  0.8`, `Score (1-10): 2`;
+- a `<score>...</score>` element;
+- a Markdown heading that ends in `score` (`### Score`) over a line that
+  opens with a number;
+- a label inside braces.
+
+A mention's number is read by the same grammar, and one that does not read
+(the `1-10` of `Score (1-10): 2`, a run-on number) counts as a different
+score. A reply read by its verdict (rule 3) or its leading number (rule 4) is
+refused beside any mention: `Yes, score 0.2`, `Yes.` over `### Score` and `0`,
+and `No. A score of 1 would need a citation.` are refused. A reply read by its
+labels is refused beside a mention that states another score
+(`Score: 0.4` then `Overall, the score is 0.9.`, or `<score>0.9</score>`), and
+read beside one that states the same (`Score: 0.8` then `the score is 0.8.`
+reads 0.8). A whole JSON reply (rule 1) is not checked. A judge prompted with
+the default template should reply in one of the forms above; pass your own
+`parse=` for another reply format or scale.
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
