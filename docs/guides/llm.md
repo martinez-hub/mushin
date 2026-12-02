@@ -173,6 +173,12 @@ run says nothing about decoding noise) or a 2-D `(n_seeds, n_items)` array, whic
 gives both dimensions. Systems must cover the same items in the same order; call
 once per metric.
 
+Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
+complex number, a timedelta or a bytearray, raises a `TypeError` naming the
+system and the item, rather than being read as NaN, a real part, a count of
+units or byte codes.
+
 ## Using another harness (Inspect AI)
 
 You ran the same eval on two models with [Inspect AI](https://inspect.aisi.org.uk).
@@ -349,6 +355,19 @@ def my_judge(prompt, seed):
 metric = llm_judge(my_judge, rubric="Is this answer factually correct?")
 result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
+
+The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
+reads every `score: X` the reply states (they must agree), else a leading
+`yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
+`8/10` or `80%`, and must lie in [0, 1]. Markdown emphasis around the label or
+the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``), and a label may
+follow an underscore (`final_score: 0.8`) but not a letter or digit
+(`subscore:` is not a label). A reply it cannot read as exactly one score
+raises a `ValueError` rather than being scored in part: a number that runs on
+into more of one (`0,8`, `0.5.3`, `0.8-0.9`), two labelled values that differ
+(`relevance_score: 0.3, fluency_score: 0.9`), or a leading bare integer
+followed by text (`"0 issues found"`, more likely a count). Pass your own
+`parse=` for another reply format or scale.
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 

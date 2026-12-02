@@ -866,6 +866,117 @@ def test_compare_scores_rejects_malformed_input(scores, kwargs, match):
         compare_scores(scores, **kwargs)
 
 
+def _as_text(f, kind):
+    """``f`` written as a CSV holds it, as text of ``kind``."""
+    text = repr(f)
+    return {"str": text, "np_str": np.str_(text), "bytes": text.encode()}[kind]
+
+
+# A score compare_scores is given: (the float it is read as, or the error it
+# raises; the score).
+_SCORE = st.one_of(
+    st.booleans().map(lambda b: (float(b), b)),
+    st.integers(-1000, 1000).map(lambda i: (float(i), i)),
+    st.floats(-1e6, 1e6).map(lambda f: (f, f)),
+    st.fractions(-1000, 1000, max_denominator=1000).map(lambda q: (float(q), q)),
+    st.floats(-1e3, 1e3, width=32).map(lambda f: (f, np.float32(f))),
+    st.floats(-1e3, 1e3, width=32).flatmap(
+        lambda f: st.sampled_from(
+            [torch.tensor(f), torch.tensor(f, dtype=torch.bfloat16), np.array(f)]
+        ).map(lambda x: (float(x), x))
+    ),
+    # Numeric text, as a CSV's columns hold it, is read with float().
+    st.tuples(st.floats(-1e6, 1e6), st.sampled_from(["str", "np_str", "bytes"])).map(
+        lambda fk: (fk[0], _as_text(*fk))
+    ),
+    st.sampled_from(["x", "", "0,5"]).map(lambda t: (ValueError, t)),
+    # Not numbers: read by np.asarray(raw, dtype=float) as byte codes, NaN, a
+    # real part, a count of units.
+    st.sampled_from([b"0.5", b"12"]).flatmap(
+        lambda b: st.sampled_from([bytearray, memoryview]).map(
+            lambda kind: (TypeError, kind(b))
+        )
+    ),
+    st.just((TypeError, None)),
+    st.complex_numbers(max_magnitude=1e3).map(lambda c: (TypeError, c)),
+    st.tuples(
+        st.integers(0, 10**5),
+        st.sampled_from(["D", "s", "ns"]),
+        st.sampled_from([np.datetime64, np.timedelta64]),
+    ).map(lambda nuk: (TypeError, nuk[2](nuk[0], nuk[1]))),
+    st.just((TypeError, {"score": 0.5})),
+)
+
+
+@pytest.mark.filterwarnings("error")
+@given(
+    scores=st.lists(_SCORE, min_size=1, max_size=4),
+    form=st.sampled_from([list, tuple, "object_array", "two_runs"]),
+)
+# The reported inputs: a bytearray, a complex number, a timedelta in
+# nanoseconds and None, each read as a number.
+@example(scores=[(TypeError, bytearray(b"12")), (1.0, 1.0)], form=list)
+@example(scores=[(TypeError, 1 + 0j), (1.0, 1.0)], form=list)
+@example(scores=[(1.0, 1.0), (TypeError, np.timedelta64(5, "ns"))], form="two_runs")
+@example(scores=[(TypeError, None), (1.0, 1.0)], form=list)
+# Numeric text, as a CSV holds it, is still read.
+@example(scores=[(0.8, "0.8"), (0.25, b"0.25")], form=list)
+# A 0-d tensor or array, which an object array holds as one object.
+@example(
+    scores=[(0.5, torch.tensor(0.5, dtype=torch.float64)), (0.25, np.array(0.25))],
+    form=list,
+)
+def test_compare_scores_reads_numbers_and_numeric_text_and_refuses_anything_else(
+    scores, form
+):
+    """`compare_scores` reads each score that is a number, by the rule a
+    metric value follows, or numeric text, as a CSV holds it, with float();
+    anything else raises TypeError naming the system and the item, and text
+    float() cannot read raises ValueError.
+
+    Regression: round 2 (C3). `np.asarray(raw, dtype=float)` read a
+    bytearray as its byte codes, a complex number as its real part, a
+    timedelta64 as its count of units and None as NaN."""
+    from mushin.llm._compare import _score_array
+
+    expected = [e for e, _ in scores]
+    values = [x for _, x in scores]
+    if form == "object_array":
+        raw = np.empty(len(values), dtype=object)
+        for i, x in enumerate(values):
+            raw[i] = x
+    elif form == "two_runs":
+        raw = [values, list(values)]
+    else:
+        raw = form(values)
+    bad = [i for i, e in enumerate(expected) if isinstance(e, type)]
+    if bad:
+        with pytest.raises(expected[bad[0]]) as e:
+            _score_array("sysA", raw)
+        where = f"item {bad[0]}" if form != "two_runs" else f"run 0, item {bad[0]}"
+        assert f"scores for 'sysA' hold {values[bad[0]]!r} at {where}" in str(e.value)
+    else:
+        got = _score_array("sysA", raw)
+        assert got.tolist() == (expected if form != "two_runs" else [expected] * 2)
+
+
+@pytest.mark.parametrize(
+    "raw, where",
+    [
+        ([1.0, bytearray(b"12"), 0.0], "item 1"),
+        ([[1.0, 0.0], [None, 1.0]], "run 1, item 0"),
+        (np.array([1, 2], dtype="m8[ns]"), "item 0"),
+    ],
+)
+def test_compare_scores_names_the_system_and_item_that_is_not_a_number(raw, where):
+    """End to end, the TypeError names the system and the item."""
+    from mushin.llm import compare_scores
+
+    other = np.zeros(np.shape(np.asarray(raw, dtype=object)))
+    with pytest.raises(TypeError, match=rf"scores for 'gpt' hold .* at {where},"):
+        compare_scores({"base": other, "gpt": raw}, item_bootstrap=0)
+
+
 def test_compare_scores_rejects_bad_item_bootstrap():
     from mushin.llm import compare_scores
 

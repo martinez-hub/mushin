@@ -54,7 +54,10 @@ def _as_float(v) -> float:
     ``float()`` would read (``"0.5"``, ``b"0.5"``, ``np.str_("0.5")``): a
     metric that returns text has not produced a number (a judge's reply
     nobody parsed, a label), so it is refused rather than scored as whatever
-    the text spells. A complex value is refused, whatever its imaginary part.
+    the text spells. A complex value is refused, whatever its imaginary part,
+    and so is a numpy datetime or timedelta (``np.timedelta64(5, "ns")``),
+    which is a time, not a score, though ``.item()`` gives its count of units
+    as an int.
 
     (The COCO ``-1.0`` 'not applicable' sentinel is normalized to ``NaN``
     upstream, inside the detection mAP battery (not here) so it is not applied
@@ -62,6 +65,12 @@ def _as_float(v) -> float:
     """
     x, outer = v, ()  # outer: the dims of the one-element containers unwrapped
     while True:
+        # A numpy datetime64 or timedelta64 (scalar or array) is refused before
+        # .item() below reads it: in units finer than a microsecond, or with no
+        # unit, .item() gives a plain int, the count of units, which would
+        # then pass for a number.
+        if getattr(getattr(x, "dtype", None), "kind", None) in ("m", "M"):
+            raise TypeError(_not_a_number(v, x))
         # A torch tensor's size is numel(); a numpy array's or scalar's is an
         # int `.size`.
         if isinstance(x, (list, tuple)):
