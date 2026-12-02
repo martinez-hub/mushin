@@ -315,14 +315,18 @@ def _strings(value: Any) -> list[str] | None:
     return None
 
 
-def _cell_entry(value: Any) -> dict | None:
+def _cell_entry(value: Any) -> dict:
     """A manifest's cell entry as mushin writes it (`Manifest.mark`,
-    `Manifest.from_cell_status`), field by field: one that is not a mapping
-    reads as absent (None), and in one that is, a ``dir`` that is not a
+    `Manifest.from_cell_status`), field by field: a ``dir`` that is not a
     non-empty string, a ``status`` or ``error`` that is not a string, and
-    ``others`` that are not non-empty strings each read as absent."""
+    ``others`` that are not non-empty strings each read as absent. An entry
+    that is not a mapping is an entry none of whose fields can be read
+    (``{}``), not an absent one: the manifest still lists its cell, so a
+    reader that scopes a sweep to the cells its manifest lists keeps it, and
+    finds its dir from its own record, as a resume does for a cell with no
+    dir to read."""
     if not isinstance(value, dict):
-        return None
+        return {}
     entry = dict(value)
     for field, fits in (
         ("dir", lambda v: isinstance(v, str) and bool(v)),
@@ -393,11 +397,7 @@ class Manifest:
             # resume would raise for the whole sweep). A cell's entry too.
             cells = d.get("cells")
             cells = (
-                {
-                    k: entry
-                    for k, entry in ((k, _cell_entry(v)) for k, v in cells.items())
-                    if entry is not None
-                }
+                {k: _cell_entry(v) for k, v in cells.items()}
                 if isinstance(cells, dict)
                 else {}
             )
@@ -858,7 +858,9 @@ def latest_run_dirs(
       names no run (an earlier mushin's) is not the latest run's.
     - It names none (a sweep from before runs were named): when the sweep
       manifest lists cells, the dirs it lists, each for the combo its record
-      holds (any combo, for a dir with no record, from before records);
+      holds (any combo, for a dir with no record, from before records); a
+      cell it lists with no dir to read (a damaged entry) is in the dir whose
+      record holds its combo;
     - else, when the grid's size can be counted (`_collect.grid_size`), the
       dirs whose job number (their record's ``job_num``, else their
       snapshot's) is below it, and those whose number is unknown;
@@ -926,7 +928,10 @@ def latest_run_dirs(
             combo = (records[d] or {}).get("combo")
             if isinstance(combo, dict):
                 entry = manifest.get(combo_key(combo))
-                if isinstance(entry, dict) and entry.get("dir") == d.name:
+                # A cell listed with no dir to read (a damaged entry) is
+                # found from its own record: this dir holds it. Leaving it
+                # out would hide a cell the manifest lists.
+                if entry is not None and entry.get("dir", d.name) == d.name:
                     kept.append(d)
             elif records[d] is None and d.name in listed:
                 kept.append(d)
