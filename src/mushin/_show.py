@@ -281,13 +281,13 @@ def _scan(
             records.append({**fields, "combo": s["combo"], "dir": d})
         if d not in ours:
             continue  # an earlier run's cell, or one of no run named
-        if not judged.stands:
+        if s is None or not judged.stands:
             # No record of the dir's cell stands: its job died after Hydra's
-            # snapshot and before its first record, or a late job of an
-            # earlier run wrote over it. The run's manifest may call the
-            # cell failed, as a reload takes it (`run_failed_cell`): then it
-            # is a failed row of the latest run, beside a late record's own
-            # row.
+            # snapshot and before its first record (in a fresh dir, or over
+            # an earlier run's), or a late job of an earlier run wrote over
+            # it. The run's manifest may call the cell failed, as a reload
+            # takes it (`run_failed_cell`): then it is a failed row of the
+            # latest run, beside a late record's own row.
             verdict = run_failed_cell(manifest.cells, d, snapshot_of(d), manifest_mtime)
             if verdict is not None:
                 cells.append(_failed_by_manifest(d, verdict[0], latest, mtimes, within))

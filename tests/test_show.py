@@ -422,6 +422,75 @@ def test_a_cell_whose_swept_value_is_an_interpolation_is_failed_by_its_key(
     assert said["diff"] == ["lr=0.01", "lr=0.1"]
 
 
+@pytest.mark.parametrize("ended", ["failed", "killed"])
+def test_a_fresh_dir_whose_job_died_before_its_record_is_read_alike(tmp_path, ended):
+    """Dir 0 holds only Hydra's snapshot: x=2's job died after Hydra wrote
+    it and before mushin's runner recorded the cell (a SLURM job killed
+    then), in a fresh dir. When the run's manifest says x=2 failed, every
+    reader lists it failed, with the manifest's error; when the run was
+    killed too, so its manifest says nothing, every reader counts it not
+    run. A reload raises neither way.
+
+    Regression: unreleased (round 8c): the reload read the dir as a
+    completed cell of a sweep from before records and raised
+    `FileNotFoundError` for its metrics file, while the views left it out."""
+    import warnings
+
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = tmp_path / "s"
+    if ended == "failed":
+        _sweep(wd, [2, 5], 0, fail=[2])
+    else:
+        _sweep(wd, [2, 5], 0, kill=[5])
+    for name in os.listdir(wd / "0"):
+        if name != ".hydra":
+            (wd / "0" / name).unlink()
+
+    said = _what_readers_say(wd)
+    if ended == "failed":
+        error = "RuntimeError('boom x=2 k=0')"
+        assert said["show"] == [("x=2", "failed"), ("x=5", "completed")]
+        assert said["show_failed"][0]["x"] == 2
+        assert said["reload"] == [("x=2", error)]
+        assert said["mcp"] == [("x=2", "0", error)]
+        assert said["export"] == ["2,failed,", "5,completed,5.0"]
+        assert said["diff"] == ["x=2", "x=5"]
+    else:
+        assert said["show"] == [("x=5", "running")]
+        assert said["reload"] == said["mcp"] == []
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            loaded = _Failing().load_from_dir(wd, METRICS_FILE)
+        assert sorted(s["combo"] for s in loaded.skipped) == ["x=2", "x=5"]
+
+
+def test_a_dir_of_a_sweep_from_before_records_names_itself_when_its_file_is_lost(
+    tmp_path,
+):
+    """A sweep from before records (no status record, no run named in its
+    snapshots or its multirun.yaml) reads each dir as a completed cell, as
+    it always has: one whose metrics file is lost raises
+    `FileNotFoundError`, which names the dir and why it was read so."""
+    import re
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5], 0)
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        text = path.read_text()
+        path.write_text(re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+    for record in wd.glob(f"*/{STATUS_FILE}"):
+        record.unlink()
+    (wd / "1" / METRICS_FILE).unlink()
+    with pytest.raises(FileNotFoundError) as raised:
+        _Failing().load_from_dir(wd, METRICS_FILE)
+    message = str(raised.value)
+    assert repr(str(wd / "1")) in message and "holds no status record" in message
+
+
 def test_an_earlier_runs_manifest_calls_no_cell_of_the_latest_run_failed(
     tmp_path,
 ):

@@ -98,7 +98,10 @@ column it adds to name each row's run. When the latest run's manifest says
 that dir's cell failed, every reader lists the cell failed: the reload, with
 the manifest's error, `show`, `diff`, the export, and the MCP server's
 `get_failures`, with the error too. So too for a cell whose job died after
-Hydra wrote its snapshot and before the cell recorded anything. Such a
+Hydra wrote its snapshot and before the cell recorded anything, whether its
+dir kept an earlier run's record or holds none (a SLURM job killed before
+mushin's runner started); when the manifest says nothing of it (the run was
+killed too), every reader counts it not run. Such a
 row's swept values come from the cell's Hydra snapshot, or are text when
 the snapshot does not give them as the manifest names the cell (a swept
 value written as an interpolation).

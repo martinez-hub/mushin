@@ -969,12 +969,15 @@ def test_a_wrong_shape_manifest_reads_as_none(tmp_path, _templates, payload):
     assert views["show"] == {1: 101.0, 2: 102.0, 3: 103.0}
 
 
-def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manifest):
+def _a_job_died(
+    base: Path, templates: Path, later: str, dead, *, run_id, manifest, fresh=False
+):
     """The earlier sweep's directory as the ``later`` sweep leaves it when
     the jobs of the cells in ``dead`` die after Hydra wrote their ``.hydra/``
     snapshot and before they recorded anything: the later sweep's
     multirun.yaml and other cells, and in each dead dir its snapshot over the
-    earlier run's record and metrics. ``run_id=False`` drops the earlier
+    earlier run's record and metrics, or, with ``fresh``, over nothing (a
+    dir no earlier run had used). ``run_id=False`` drops the earlier
     record's run id, as a release before it wrote; ``manifest`` brings the
     later sweep's manifest, which says those cells failed."""
     wd = base / "s"
@@ -1002,6 +1005,10 @@ def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manife
         for f in (wd / name / ".hydra").iterdir():
             os.utime(f, ns=(t, t))
         snapshots_at = max(snapshots_at, t)
+        if fresh:
+            for f in (wd / name).iterdir():
+                if f.name != ".hydra":
+                    f.unlink()
     if manifest:
         payload = json.loads((source / MANIFEST_FILE).read_text())
         for key, entry in payload["cells"].items():
@@ -1019,13 +1026,17 @@ def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manife
     dead=st.lists(st.sampled_from(["0", "1", "2"]), min_size=1, unique=True),
     run_id=st.booleans(),
     manifest=st.booleans(),
+    fresh=st.booleans(),
 )
 # The reported input (#363): the first cell's job died, in a dir an earlier
 # sweep of other cells left.
-@example(later="other", dead=["0"], run_id=True, manifest=False)
-@example(later="same", dead=["1"], run_id=True, manifest=True)  # round 8c
+@example(later="other", dead=["0"], run_id=True, manifest=False, fresh=False)
+# Round 8c: the manifest says it failed; and in a dir with no record at all.
+@example(later="same", dead=["1"], run_id=True, manifest=True, fresh=False)
+@example(later="other", dead=["0"], run_id=True, manifest=True, fresh=True)
+@example(later="other", dead=["2"], run_id=True, manifest=False, fresh=True)
 def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
-    tmp_path, _templates, later, dead, run_id, manifest
+    tmp_path, _templates, later, dead, run_id, manifest, fresh
 ):
     """In a directory a later sweep reused, a cell whose job died after
     Hydra's snapshot and before it recorded anything has no row of the
@@ -1034,16 +1045,25 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
     `load_from_dir` does; where the later sweep's manifest says the cell
     failed, every one of them, and the MCP server's `get_failures`, lists it
     failed, as the reload does, with the manifest's error; else none lists
-    it. Whatever the earlier sweep's cells and whichever jobs died.
+    it, and the reload counts it not run. Whatever the earlier sweep's
+    cells, whichever jobs died, and whether the dir kept the earlier
+    sweep's record or holds none (``fresh``).
 
     Regression: 0.20.0 (#363): the views listed the earlier sweep's record
     and metrics for such a cell, as if this run's. Regression: unreleased
     (round 8c): the views and `get_failures` left out a cell the reload
-    listed failed by its manifest."""
+    listed failed by its manifest; and a reload raised `FileNotFoundError`
+    for a dir with no record at all."""
     from mushin.mcp.server import _get_failures
 
     wd = _a_job_died(
-        _fresh(tmp_path), _templates, later, dead, run_id=run_id, manifest=manifest
+        _fresh(tmp_path),
+        _templates,
+        later,
+        dead,
+        run_id=run_id,
+        manifest=manifest,
+        fresh=fresh,
     )
     grid = [4, 5, 6] if later == "other" else [1, 2, 3]
     died = {grid[int(name)] for name in dead}
