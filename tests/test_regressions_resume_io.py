@@ -67,7 +67,12 @@ def _fresh(tmp_path) -> Path:
 # round-trip properties compare the sidecar's reader against.
 
 _TAG = "__mushin_nonfinite__"
-_keys = st.text(max_size=6).filter(lambda k: k != _TAG)
+# Biased to the names numpy's and torch's values answer to: a mapping that
+# answers attribute access with its keys (a DictConfig) holds them as keys.
+_ARRAY_NAMES = ("item", "ndim", "tolist", "size")
+_keys = (st.sampled_from(_ARRAY_NAMES) | st.text(max_size=6)).filter(
+    lambda k: k != _TAG
+)
 _floats = st.floats(allow_nan=True, allow_infinity=True)
 # The values OmegaConf can hold, for the DictConfig / ListConfig containers.
 _plain_leaves = (
@@ -178,6 +183,9 @@ def _strict_json(text: str):
 @example(metrics={"when": datetime.datetime(2026, 1, 1), "where": PurePosixPath("r")})
 @example(metrics={"nested": UserDict({"a": types.MappingProxyType({"b": 1.0})})})
 @example(metrics=UserDict({"v": OmegaConf.create({"w": [1, 2]})}))
+# The reported input (the Hydra 1.4 run): a DictConfig holding `tolist`,
+# which attribute access answers with the key's value.
+@example(metrics=OmegaConf.create({"tolist": None}))
 def test_a_metrics_file_reads_back_what_the_task_returned(tmp_path, metrics):
     """Any metrics a task returns, of any nesting of dicts, lists, numpy,
     Mappings and OmegaConf containers, write without raising to a strict-JSON
@@ -188,13 +196,110 @@ def test_a_metrics_file_reads_back_what_the_task_returned(tmp_path, metrics):
     of a cell that had succeeded, and NaN/Infinity were written as non-JSON
     literals. Regression: 0.10.1 (b0ae7e0, #145): +-Inf read back as NaN.
     Regression: 0.20.0 (c3b578c, #387): a nested Mapping other than a dict
-    was written as its text."""
+    was written as its text. Regression: unreleased: a DictConfig holding a
+    `tolist` key was taken for a numpy array, and its value called."""
     d = _fresh(tmp_path)
     write_metrics_sidecar(d, metrics)
     stored = _strict_json((d / METRICS_FILE).read_text(encoding="utf-8"))
     assert isinstance(stored, dict)
     back = read_metrics_sidecar(d)
     assert _same(back, _as_read_back(metrics)), (back, metrics)
+
+
+class _AttrDict(dict):
+    """An attribute-access mapping, as addict's, Box's and EasyDict's are: an
+    attribute it does not have is its key's value."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+class _Spy:
+    """A value that records each call: a reader that takes the mapping
+    holding it for a numpy or torch value calls it as that value's method."""
+
+    calls: list = []
+
+    def __call__(self, *args, **kwargs):
+        _Spy.calls.append(args)
+        return 0
+
+    def __repr__(self) -> str:
+        return "<spy>"
+
+
+_SPY = _Spy()
+_PLAIN = st.none() | st.booleans() | st.integers(-5, 5) | st.text(max_size=3)
+
+
+@st.composite
+def _array_named_mappings(draw):
+    """A mapping whose keys include the names numpy's and torch's values
+    answer to (``item``, ``ndim``, ``tolist``, ``size``), with any values,
+    as a dict, a DictConfig or an attribute-access dict (the latter two
+    answer attribute access with a key's value); a dict's values may be a
+    callable that records its calls."""
+    kind = draw(st.sampled_from(["dict", "DictConfig", "attribute dict"]))
+    names = draw(st.lists(st.sampled_from(_ARRAY_NAMES), min_size=1, unique=True))
+    values = _PLAIN if kind == "DictConfig" else _PLAIN | st.just(_SPY)
+    plain = {name: draw(values) for name in names}
+    if draw(st.booleans()):
+        plain["ndim"] = 0  # as a 0-d numpy value's
+    if kind == "DictConfig":
+        return OmegaConf.create(plain)
+    return _AttrDict(plain) if kind == "attribute dict" else plain
+
+
+@_SETTINGS
+@given(m=_array_named_mappings())
+@example(m=OmegaConf.create({"tolist": None}))
+@example(m=OmegaConf.create({"item": 1, "ndim": 0}))
+@example(m=_AttrDict({"item": _SPY, "ndim": 0, "tolist": _SPY, "size": 1}))
+def test_a_mapping_with_array_method_keys_is_read_as_a_mapping(tmp_path, m):
+    """A mapping a task returns, or a swept value, whose keys are named as
+    numpy's and torch's methods and attributes (`item`, `ndim`, `tolist`,
+    `size`) is a mapping to every reader: the metrics writer, the reload's
+    coordinate and value readers, the override and combo writers, a cell's
+    record, and compare's metric reading take it as its keys and values, as
+    they take a plain dict, and never call one of its values.
+
+    Regression: unreleased: each recognised a numpy or torch value by an
+    instance attribute (`hasattr(v, "tolist")`), which a DictConfig or an
+    attribute-access dict answers with its key, so its value was called
+    (TypeError: 'NoneType' object is not callable), or the mapping read as
+    a 0-d scalar."""
+    from mushin.benchmark._inference import _as_float
+    from mushin.workflows import (
+        _plain_value,
+        _scalar_repr,
+        _to_override_element,
+        _unwrap_scalar,
+    )
+
+    _Spy.calls.clear()
+    plain = dict(m)
+    # The metrics writer and reader.
+    d, e = _fresh(tmp_path), _fresh(tmp_path)
+    write_metrics_sidecar(d, m)
+    write_metrics_sidecar(e, plain)
+    assert _same(read_metrics_sidecar(d), read_metrics_sidecar(e))
+    # The reload's coordinate and value readers, and the override writer.
+    assert _unwrap_scalar(m) is m
+    assert _scalar_repr(m) == (type(m).__name__, repr(m))
+    assert _plain_value(m) == _plain_value(plain)
+    assert _to_override_element(m) == _to_override_element(plain)
+    # The combo and record writers.
+    assert combo_key({"p": m}) == combo_key({"p": plain})
+    write_cell_status(d, status="completed", combo={"p": m}, attempt=1)
+    write_cell_status(e, status="completed", combo={"p": plain}, attempt=1)
+    assert _same(read_cell_status(d)["combo"], read_cell_status(e)["combo"])
+    # Compare's metric reading: no number, refused as one.
+    with pytest.raises(TypeError, match="which is not a number"):
+        _as_float(m)
+    assert _Spy.calls == []
 
 
 @_SETTINGS

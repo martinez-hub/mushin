@@ -48,6 +48,7 @@ from ._hydra import (
     zen_resolves,
 )
 from ._hydra import load_yaml as load_from_yaml
+from ._sweep_io import array_like, array_scalar
 from ._validate import value_check
 
 # mushin's own, in place of hydra-zen's (`_zen`); `multirun` and `hydra_list`
@@ -120,7 +121,7 @@ def _to_override_element(item: Any) -> str:
     # Unwrap a NumPy/torch 0-d scalar (e.g. from ``np.arange`` or RobustnessCurve's
     # epsilon array) to its Python scalar first, so a swept number is emitted
     # unquoted rather than falling through to the quoted-string fallback.
-    if hasattr(item, "item") and getattr(item, "ndim", None) == 0:
+    if array_scalar(item):
         item = item.item()
 
     if item is None:
@@ -132,7 +133,7 @@ def _to_override_element(item: Any) -> str:
         return str(item)
     if isinstance(item, str):
         return _quoted(item)
-    if hasattr(item, "tolist") and getattr(item, "ndim", 0) >= 1:
+    if array_like(item) and getattr(item, "ndim", 0) >= 1:
         # A NumPy array (or a tensor): its elements, not its text (#321).
         return _to_override_element(item.tolist())
     if _is_list_config(item):
@@ -552,7 +553,7 @@ def _scalar_repr(item: Any) -> Any:
     while ``1`` and ``1`` do. Those two still key one cell; the check over the
     parsed grid in ``run`` refuses them.
     """
-    if hasattr(item, "item") and getattr(item, "ndim", None) == 0:
+    if array_scalar(item):
         item = item.item()
     # repr keeps the key hashable (list-valued elements) and type-aware.
     return (type(item).__name__, repr(item))
@@ -804,9 +805,9 @@ def _plain_value(item: Any) -> Any:
     """``item`` as a job reads it back when run() writes it
     (`_to_override_element`): a NumPy scalar as its Python scalar, an array,
     tuple, range or ListConfig as a list, a mapping as a dict."""
-    if hasattr(item, "item") and getattr(item, "ndim", None) == 0:
+    if array_scalar(item):
         return item.item()
-    if hasattr(item, "tolist") and getattr(item, "ndim", 0) >= 1:
+    if array_like(item) and getattr(item, "ndim", 0) >= 1:
         return _plain_value(item.tolist())
     if _is_list_config(item):
         from omegaconf import OmegaConf
@@ -5939,7 +5940,7 @@ def _unwrap_scalar(item: Any) -> Any:
     """Unwrap a NumPy/torch 0-d scalar (e.g. from ``np.arange``) to its Python
     scalar. Mirrors the unwrapping in ``_to_override_element`` so that a swept
     value read back from a config keys identically to its override element."""
-    if hasattr(item, "item") and getattr(item, "ndim", None) == 0:
+    if array_scalar(item):
         return item.item()
     return item
 
