@@ -112,7 +112,9 @@ class WriteOnPredictEnd(Callback):
     writer would (``pred_rank{rank}.done``)."""
 
     def on_predict_end(self, trainer, pl_module):
-        (_job_dir() / f"pred_rank{trainer.global_rank}.done").write_text("ok")
+        (_job_dir() / f"pred_rank{trainer.global_rank}.done").write_text(
+            "ok", encoding="utf-8"
+        )
 
 
 class GatherOnFitEnd(Callback):
@@ -122,7 +124,7 @@ class GatherOnFitEnd(Callback):
     def on_fit_end(self, trainer, pl_module):
         got = pl_module.all_gather(torch.tensor([float(trainer.global_rank)]))
         path = _job_dir() / f"gathered_rank{trainer.global_rank}.txt"
-        path.write_text(repr(got.tolist()))
+        path.write_text(repr(got.tolist()), encoding="utf-8")
 
 
 class BarrierOnTeardown(Callback):
@@ -131,4 +133,35 @@ class BarrierOnTeardown(Callback):
 
     def teardown(self, trainer, pl_module, stage):
         trainer.strategy.barrier("test.teardown")
-        (_job_dir() / f"teardown_rank{trainer.global_rank}.done").write_text(stage)
+        path = _job_dir() / f"teardown_rank{trainer.global_rank}.done"
+        path.write_text(stage, encoding="utf-8")
+
+
+class EndsUncleanAfterTheStage(Callback):
+    """In the cell whose ``seed`` is ``failing_seed``, rank 1 ends its stage
+    normally (past the closing barrier) and then does not end cleanly: its
+    interpreter dies at exit with code 134 (``"crash"``, as a native
+    library's exit-time crash would), or never exits (``"hang"``); rank 0
+    meanwhile spends ``rank0_delay`` seconds in its own ``on_fit_end`` (a
+    logger's upload, say), longer than Lightning's observer takes to poll.
+    Every rank records that its ``on_fit_end`` ran
+    (``fit_end_rank{rank}.done``)."""
+
+    def __init__(self, seed: int, failing_seed: int, how: str, rank0_delay: float):
+        self.failing = seed == failing_seed
+        self.how = how
+        self.rank0_delay = rank0_delay
+
+    def on_fit_end(self, trainer, pl_module):
+        if self.failing and trainer.global_rank == 1:
+            import atexit
+            import os
+
+            if self.how == "crash":
+                atexit.register(lambda: os._exit(134))
+            else:
+                atexit.register(lambda: time.sleep(600))
+        elif self.failing:
+            time.sleep(self.rank0_delay)
+        path = _job_dir() / f"fit_end_rank{trainer.global_rank}.done"
+        path.write_text("ok", encoding="utf-8")

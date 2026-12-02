@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from hydra.core.utils import JobReturn
@@ -614,12 +615,11 @@ def _rank_trainer(callbacks, **trainer):
         strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=60)),
         logger=False,
         enable_progress_bar=False,
-        enable_checkpointing=False,
         callbacks=callbacks,
         # A plain list, which Lightning adds its callbacks to (Hydra 1.4
         # hands a target the config's own containers read-only).
         hydra_convert="all",
-        **trainer,
+        **{"enable_checkpointing": False, **trainer},
     )
 
 
@@ -723,8 +723,100 @@ def test_a_stages_end_hooks_run_on_every_rank_in_its_group(monkeypatch, hook):
     out = _output_dir(job)
     if hook == "on_fit_end":
         for rank in (0, 1):
-            gathered = (out / f"gathered_rank{rank}.txt").read_text()
+            gathered = (out / f"gathered_rank{rank}.txt").read_text(encoding="utf-8")
             assert gathered == "[[0.0], [1.0]]"
     else:
         for rank in (0, 1):
-            assert (out / f"teardown_rank{rank}.done").read_text() == "fit"
+            assert (out / f"teardown_rank{rank}.done").read_text(
+                encoding="utf-8"
+            ) == "fit"
+
+
+class _FitsOnTwoRanks(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.fit(module)
+        return dict(val=float(seed))
+
+
+@pytest.mark.parametrize("how", ["crash", "hang"])
+def test_a_rank_that_ends_uncleanly_after_the_stage_fails_its_cell(
+    tmp_path, monkeypatch, how
+):
+    """In a two-cell sweep run in the driver's process, cell 0's rank 1
+    passes the stage's closing barrier, then does not end cleanly: it dies
+    at exit with code 134, or does not exit and is killed at the bound,
+    while rank 0 is still in its own `on_fit_end`, longer than Lightning's
+    observer takes to poll. The cell fails (recorded, under `on_error="nan"`,
+    with the rank's exit), and the driver goes on: cell 1 runs and
+    completes.
+
+    Regression: unreleased (found in review): the observer still watched
+    rank 1 through rank 0's end hooks, so this driver was SIGKILLed when they
+    took 5 s or more, and otherwise the exit was a warning and the cell
+    completed."""
+    import mushin.lightning.launchers as L
+    from _ddp_tasks import EndsUncleanAfterTheStage
+
+    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 2.0)
+    trainer = _rank_trainer(
+        [
+            builds(
+                EndsUncleanAfterTheStage,
+                seed="${seed}",
+                failing_seed=0,
+                how=how,
+                rank0_delay=7.0 if how == "crash" else 0.0,
+            )
+        ],
+        max_epochs=1,
+        fast_dev_run=True,
+    )
+    wd = tmp_path / "sweep"
+    wf = _FitsOnTwoRanks(
+        make_config(trainer=trainer, module=builds(SimpleLightningModule))
+    )
+    with pytest.warns(UserWarning, match="fail"):
+        wf.run(seed=multirun([0, 1]), working_dir=str(wd), on_error="nan")
+    ran = wf.to_xarray()
+    val = ran["val"].values.tolist()
+    assert np.isnan(val[0]) and val[1] == 1.0
+    failed, completed = (Path(d) for d in wf.multirun_working_dirs)
+    error = (failed / "mushin_error.txt").read_text(encoding="utf-8")
+    expected = "exited with code 134" if how == "crash" else "was killed"
+    assert "rank 1 (pid" in error and expected in error, error
+    for job in (failed, completed):
+        assert sorted(p.name for p in job.glob("fit_end_rank*.done")) == [
+            "fit_end_rank0.done",
+            "fit_end_rank1.done",
+        ]
+    assert not torch.distributed.is_initialized()
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_rank_whose_failure_syncs_on_its_way_out_still_fails_the_stage():
+    """Rank 1 fails late in its predict loop, after rank 0 has reached the
+    stage's closing barrier, with Lightning's `OnExceptionCheckpoint`, whose
+    checkpoint ends in a barrier: that barrier completes rank 0's closing
+    one (torch's barriers carry no name), so rank 0 ends its stage. Rank 1's
+    exit with an error still fails the stage, and the job.
+
+    Regression: unreleased (found in review): rank 0 took that barrier for
+    the stage's end on every rank, and the failure was a warning: the job
+    completed."""
+    from pytorch_lightning.callbacks import OnExceptionCheckpoint
+
+    from _ddp_tasks import Rank1FailsLateInPredict, WriteOnPredictEnd
+
+    Config = make_config(
+        trainer=_rank_trainer(
+            [builds(WriteOnPredictEnd), builds(OnExceptionCheckpoint, dirpath=".")],
+            limit_predict_batches=2,
+            enable_checkpointing=True,  # OnExceptionCheckpoint is a checkpoint
+        ),
+        module=builds(Rank1FailsLateInPredict),
+    )
+    with pytest.raises(RuntimeError, match=r"rank 1 \(pid \d+\) exited with code 1"):
+        launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert not torch.distributed.is_initialized()

@@ -533,10 +533,10 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
     """A child rank still running when its stage is over is not waited on
     for ever. After a stage that ended (its function returned on rank 0,
     every rank past the stage's closing barrier), rank 0 gives it the bound
-    to exit, then kills it, with a warning naming its rank and pid; after
-    one that failed on rank 0, the strategy's teardown kills it at once (it
-    cannot end a stage rank 0 left), and says nothing of it (the failure
-    has its own exception). Either way it has been reaped, and Lightning's
+    to exit, then kills it, and the stage fails: the launch raises, naming
+    its rank and pid. After one that failed on rank 0, the strategy's
+    teardown kills it at once (it cannot end a stage rank 0 left), and says
+    nothing of it (the failure has its own exception). Either way it has been reaped, and Lightning's
     own observer, which watches the list it was handed, finds nothing there
     to act on: it would take the kill for a rank failing mid-stage and kill
     this process, the driver of a sweep run in it, with it.
@@ -608,7 +608,8 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
                     strategy.launcher.launch(the_stage, trainer=None)
                 strategy.teardown()  # as Lightning tears down a failed stage
             else:
-                assert strategy.launcher.launch(the_stage, trainer=None) == "ran"
+                with pytest.raises(RuntimeError, match="not cleanly") as failed:
+                    strategy.launcher.launch(the_stage, trainer=None)
         (child,) = started
         (observer,) = observers
         verdicts = []
@@ -626,14 +627,14 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
     first, after_kill = waits[:2]
     assert after_kill == L._KILLED_RANK_TIMEOUT
     said = [str(w.message) for w in seen if "HydraDDP" in str(w.message)]
+    assert said == []
     if stage == "ended":
         assert bound - 0.5 < first <= bound
-        assert len(said) == 1
-        assert f"rank 1 (pid {child.pid}) was killed" in said[0]
-        assert f"{bound:g} s after the stage" in said[0]
+        message = str(failed.value)
+        assert f"rank 1 (pid {child.pid}) was killed" in message
+        assert f"{bound:g} s after the stage" in message
     else:
         assert first == 0  # not the bound: at once
-        assert said == []
 
 
 @pytest.mark.parametrize(
