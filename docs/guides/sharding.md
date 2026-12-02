@@ -104,10 +104,10 @@ Lightning's, which SIGKILLs it.
 - A rank that fails before the closing step says so under a key of its own
   (before any other callback's `on_exception`, which could wait in a barrier
   rank 0 is not in), and exits. mushin's observer then kills the other ranks
-  and, over NCCL, aborts rank 0's communicators (torch 2.7 and later, whose
-  `ProcessGroup.abort` is public; on an older torch a pending NCCL
-  collective fails at NCCL's own timeout). Rank 0 fails the stage at its
-  next collective, or at the closing step. Over gloo, which has nothing to
+  and, over NCCL, aborts rank 0's communicators through the public
+  `ProcessGroup.abort` (torch 2.7 and later), so that a collective rank 0
+  waits in raises at once. Rank 0 fails the stage at its next collective, or
+  at the closing step. Over gloo, which has nothing to
   abort, a collective rank 0 waits in fails when the rank's process is gone:
   at once over gloo's TCP transport (Linux), at the strategy's `timeout`
   over its libuv one (Windows, macOS).
@@ -118,6 +118,17 @@ Lightning's, which SIGKILLs it.
 
 When the stage fails on rank 0, the other ranks cannot finish it, and are
 killed at once.
+
+On a torch before 2.7, which has no public `ProcessGroup.abort`, mushin
+aborts nothing (it does not reach for torch's private calls), and rank 0 says
+so once, as its first stage starts, over NCCL: a rank that fails while rank
+0 waits for it in an NCCL collective then releases rank 0 only at NCCL's
+timeout, whose watchdog may end rank 0's process, and under a launcher that
+runs jobs in it (Hydra's basic one), that is the sweep's driver, as before
+this release. torch 2.7 or later lifts this. On an older torch, run such a
+sweep under a submitit launcher (`launcher="submitit_local"` or
+`"submitit_slurm"`), where each cell is a process of its own, so that such
+an end takes one job, not the sweep.
 
 None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
 T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs
