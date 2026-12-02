@@ -578,6 +578,14 @@ def test_a_working_dir_reading_a_swept_config_group_is_refused(
         sweep = {"mushin_regress_model": multirun(["small", "big"])}
     with pytest.MonkeyPatch.context() as mp:
         mp.chdir(cwd)
+        if swept == "multirun" and spelling.startswith("${oc.select:"):
+            # The sweep's config composes no option of a group a `+group=`
+            # sweep adds, so the read finds nothing there and takes its
+            # fallback: one dir for the whole sweep, as a per-job value
+            # written out changed names.
+            workflow.run(working_dir=f"runs/{spelling}", **sweep)
+            assert workflow.working_dir == (cwd / "runs" / "0").resolve()
+            return
         with pytest.raises(ValueError, match=f"reads `{reads}`, which only each"):
             workflow.run(working_dir=f"runs/{spelling}", **sweep)
     assert list(cwd.iterdir()) == []
@@ -684,69 +692,189 @@ def test_a_working_dir_named_by_overrides_that_keep_a_swept_key_is_refused(
 
 
 #: A working_dir that writes out each job's overrides, or a swept key,
-#: changed (hashed, cut short, upper-cased: no mark shows in it), with what
-#: it reads, and the Hydra it needs (None for either).
+#: changed (hashed, cut short, upper-cased: its placeholder shows in it
+#: changed, if at all), and the Hydra it needs (None for either).
 _CHANGED_PER_JOB = {
-    "hashed overrides": (
-        "${mushin_regress_hash:${hydra:overrides.task}}",
-        "hydra.overrides.task",
-        None,
-    ),
-    "cut overrides": (
-        "${mushin_regress_cut:${hydra:overrides.task}}",
-        "hydra.overrides.task",
-        None,
-    ),
+    "hashed overrides": ("${mushin_regress_hash:${hydra:overrides.task}}", None),
+    "cut overrides": ("${mushin_regress_cut:${hydra:overrides.task}}", None),
     "upper-cased overrides": (
         "${mushin_regress_upper:${hydra:overrides.task}}",
-        "hydra.overrides.task",
         None,
     ),
-    "hashed swept key": ("${mushin_regress_hash:${seed}}", "seed", None),
+    "hashed swept key": ("${mushin_regress_hash:${seed}}", None),
+    "cached hash of overrides": (
+        "${mushin_regress_cached_hash:${hydra:overrides.task}}",
+        None,
+    ),
     "upper-cased override dirname": (
         "${mushin_regress_upper:${hydra:job.override_dirname}}",
-        "hydra.job.override_dirname",
         None,
     ),
     "element resolver": (
         "${hydra_override_dirname:{element_resolver:mushin_regress_hash}}",
-        "hydra.overrides.task",
         "1.4",
     ),
-    "hashed resolver": (
-        "${mushin_regress_hash:${hydra_override_dirname:}}",
-        "hydra.overrides.task",
-        "1.4",
-    ),
+    "hashed resolver": ("${mushin_regress_hash:${hydra_override_dirname:}}", "1.4"),
 }
 
 
 @pytest.mark.parametrize("case", list(_CHANGED_PER_JOB))
-def test_a_working_dir_that_changes_a_per_job_value_is_refused(tmp_path, case):
+def test_a_working_dir_that_changes_a_per_job_value_names_one_stable_dir(
+    tmp_path, case
+):
     """A working_dir that writes out what only each job's config holds
     changed (hashed, cut short, upper-cased, through a resolver of the
-    caller's own or Hydra 1.4's `element_resolver`), so that no mark shows
-    in it, is refused before anything is written, naming what it reads:
-    each job names another dir with it.
+    caller's own or Hydra 1.4's `element_resolver`) names one dir for the
+    whole sweep, as Hydra names `hydra.sweep.dir` from the sweep's own
+    config: each job's value is a fixed placeholder there. The run and its
+    resume name the same dir, every cell runs once under it, and the
+    resume reuses every cell.
 
-    Regression: unreleased (found in review of 36bbdc8): the swept entries
-    of the overrides were marked with text, found only where it showed in
-    the dir, so such a dir was accepted, pinned to another dir on each
-    call, and a resume re-ran every cell.
+    Regression: unreleased (found in review of 36bbdc8, then of 6e71dce):
+    marked with random text, such a dir was pinned to another dir on each
+    call, and a resume re-ran every cell; resolved twice to catch that, a
+    clock, or a resolver making the dir it names, was read several times
+    and refused, and a resolver caching its results got past it.
     """
-    import re
-
     from hydra_zen import make_config
 
-    spelling, reads, needs = _CHANGED_PER_JOB[case]
+    spelling, needs = _CHANGED_PER_JOB[case]
     if needs == "1.4" and not hydra_at_least_14():
         pytest.skip("Hydra 1.3 has no `hydra_override_dirname` resolver")
     cwd = _fresh(tmp_path)
+    ran = []
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
         mp.chdir(cwd)
-        with pytest.raises(ValueError, match=re.escape(f"reads `{reads}`")):
+        for _ in range(2):
+            _COUNTED_LR.clear()
+            wf = _CountedLr(make_config(seed=0, lr=0.0))
+            wf.run(
+                seed=multirun([0, 1, 2]),
+                lr=0.5,
+                working_dir=f"runs/{spelling}",
+                resume=True,
+            )
+            ran.append((wf.working_dir, sorted(_COUNTED_LR)))
+    (first, cells), (resumed, again) = ran
+    assert first == resumed
+    assert first.is_relative_to(cwd.resolve() / "runs")
+    assert cells == [(0, 0.5), (1, 0.5), (2, 0.5)]
+    assert again == []
+
+
+def test_a_working_dir_is_resolved_once(tmp_path):
+    """A working_dir's resolver of the caller's own is called once per
+    run(): a clock that reads another second each time it is read names
+    the dir of its first reading, and a resolver that names a new dir
+    where its first choice exists (and makes it) runs the sweep there,
+    leaving no other dir made.
+
+    Regression: unreleased (found in review of 6e71dce): resolved twice to
+    tell per-job reads, a dir that changed between the two readings was
+    refused as reading every per-job value, a resolver making the dir it
+    names was called many times, and a dir of each kind was left behind.
+    """
+    from omegaconf import OmegaConf
+
+    cwd = _fresh(tmp_path)
+    readings = iter(range(120000, 120100))
+    calls: list[str] = []
+
+    def stamp():
+        calls.append("stamp")
+        return str(next(readings))
+
+    def fresh(path):
+        calls.append(path)
+        made = Path(path if not Path(path).exists() else f"{path}-new")
+        made.mkdir(parents=True)
+        return str(made)
+
+    OmegaConf.register_new_resolver("mushin_regress_stamp", stamp)
+    OmegaConf.register_new_resolver("mushin_regress_fresh", fresh)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.chdir(cwd)
+            stamped = _Seed()
+            stamped.run(
+                seed=multirun([0, 1]), working_dir="runs/${mushin_regress_stamp:}"
+            )
+            assert calls == ["stamp"]
+            assert stamped.working_dir == (cwd / "runs" / "120000").resolve()
+            calls.clear()
+            made = _Seed()
+            made.run(
+                seed=multirun([0, 1]), working_dir="${mushin_regress_fresh:exp/sweep}"
+            )
+            assert calls == ["exp/sweep"]
+            assert made.working_dir == (cwd / "exp" / "sweep").resolve()
+            assert sorted(p.name for p in (cwd / "exp").iterdir()) == ["sweep"]
+    finally:
+        OmegaConf.clear_resolver("mushin_regress_stamp")
+        OmegaConf.clear_resolver("mushin_regress_fresh")
+
+
+def test_a_resolver_leaving_the_swept_overrides_out_names_one_dir(tmp_path):
+    """A resolver of the caller's own that writes out the sweep's overrides
+    but the swept ones (iterating `${hydra:overrides.task}`, as Hydra's
+    `exclude_keys` does), or picks a fixed one, names the same dir in
+    every job: run() accepts it, and a resume reuses every cell.
+
+    Regression: unreleased (found in review of 6e71dce): the swept entries
+    were marked with interpolations, which iterating the list resolved, so
+    such a resolver was refused as reading each job's overrides.
+    """
+    from hydra_zen import make_config
+    from omegaconf import OmegaConf
+
+    def without(task, key):
+        return ",".join(o for o in task if o.partition("=")[0].lstrip("+") != key)
+
+    def pick(task, key):
+        return next(o for o in task if o.startswith(key + "="))
+
+    OmegaConf.register_new_resolver("mushin_regress_without", without)
+    OmegaConf.register_new_resolver("mushin_regress_pick_override", pick)
+    try:
+        for spelling in [
+            "${mushin_regress_without:${hydra:overrides.task},seed}",
+            "${mushin_regress_pick_override:${hydra:overrides.task},lr}",
+        ]:
+            cwd = _fresh(tmp_path)
+            ran = []
+            with pytest.MonkeyPatch.context() as mp:
+                mp.chdir(cwd)
+                for _ in range(2):
+                    _COUNTED_LR.clear()
+                    wf = _CountedLr(make_config(seed=0, lr=0.0))
+                    wf.run(
+                        seed=multirun([0, 1]),
+                        lr=0.5,
+                        working_dir=f"runs/{spelling}",
+                        resume=True,
+                    )
+                    ran.append((wf.working_dir, sorted(_COUNTED_LR)))
+            (first, cells), (resumed, again) = ran
+            assert first == resumed == (cwd / "runs" / "lr=0.5").resolve()
+            assert cells == [(0, 0.5), (1, 0.5)]
+            assert again == []
+    finally:
+        OmegaConf.clear_resolver("mushin_regress_without")
+        OmegaConf.clear_resolver("mushin_regress_pick_override")
+
+
+def test_a_working_dir_naming_a_swept_value_as_it_is_is_refused(tmp_path):
+    """`out/lr_${lr}`, with `lr` swept, names each cell's own dir: run()
+    refuses it, naming `lr`, before anything is written (per-cell naming
+    is `hydra.sweep.subdir`'s)."""
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `lr`, which only each job's"):
             _CountedLr(make_config(seed=0, lr=0.0)).run(
-                seed=multirun([0, 1]), lr=0.5, working_dir=f"runs/{spelling}"
+                seed=0, lr=multirun([0.1, 0.2]), working_dir="out/lr_${lr}"
             )
     assert list(cwd.iterdir()) == []
 
@@ -975,6 +1103,12 @@ def _test_resolvers(root: Path):
 
     from omegaconf import OmegaConf
 
+    for name, cached in [("mushin_regress_cached_hash", True)]:
+        OmegaConf.register_new_resolver(
+            name,
+            lambda v: hashlib.md5(str(v).encode()).hexdigest()[:8],
+            use_cache=cached,
+        )
     resolvers = {
         "mushin_regress_root": lambda: str(root),
         "mushin_regress_pick": lambda key, _root_: OmegaConf.select(_root_, key),
@@ -987,7 +1121,7 @@ def _test_resolvers(root: Path):
     try:
         yield
     finally:
-        for name in resolvers:
+        for name in [*resolvers, "mushin_regress_cached_hash"]:
             OmegaConf.clear_resolver(name)
 
 
