@@ -83,11 +83,17 @@ class _Whole:
 def _prepared(v):
     """``v`` ready for ``np.asarray(..., dtype=object)``, through lists and
     tuples: each real tensor a float64 numpy array, each bytearray or
-    memoryview a `_Whole`. numpy reads a tensor through ``.numpy()``, which
+    memoryview a `_Whole`, each numpy datetime or timedelta array a list of
+    its numpy scalars. numpy reads a tensor through ``.numpy()``, which
     has no bfloat16, so a bf16 tensor anywhere in ``v`` made it raise;
-    float64 holds every real dtype's values exactly."""
+    float64 holds every real dtype's values exactly. A datetime64 or
+    timedelta64 array made an object array of plain ints (its count of
+    nanoseconds, say), which would pass for numbers; its scalars keep their
+    type, so `_as_float` refuses them."""
     if isinstance(v, torch.Tensor) and not v.is_complex():
         return v.detach().to("cpu", torch.float64).numpy()
+    if isinstance(v, np.ndarray) and v.dtype.kind in "mM":
+        return [_prepared(x) for x in v] if v.ndim else v[()]
     if isinstance(v, (list, tuple)):
         return [_prepared(x) for x in v]
     if isinstance(v, (bytearray, memoryview)):
@@ -423,6 +429,65 @@ def _attach_item_bootstrap(
     return out
 
 
+def _score_array(name: str, raw) -> np.ndarray:
+    """The scores ``compare_scores`` was given for system ``name``, as a 1-D or
+    2-D float64 array of the shape they were given in; any other shape raises
+    ValueError.
+
+    Each score must be a number by `_as_float`'s rule, or numeric text (a
+    ``str`` or ``bytes``, as a CSV's columns hold) read with ``float()``.
+    Anything else raises TypeError naming the system and the item:
+    ``np.asarray(raw, dtype=float)`` read a bytearray as its byte codes, a
+    complex number as its real part, a timedelta64 as its count of units
+    and None as NaN. Text ``float()`` cannot read raises ValueError, as it
+    did."""
+    held = _prepared(raw)
+    # A numeric array (bool, int, float) is read as it is.
+    fast = isinstance(held, np.ndarray) and held.dtype.kind in "biuf"
+    cells = held if fast else np.asarray(held, dtype=object)
+    if cells.ndim == 0:
+        raise ValueError(
+            f"scores for {name!r} is a scalar; pass a sequence of per-item "
+            "scores (1-D) or an (n_runs, n_items) array"
+        )
+    if cells.ndim > 2:
+        raise ValueError(
+            f"scores for {name!r} must be 1-D (one run) or 2-D "
+            f"(n_runs x n_items), got shape {cells.shape}"
+        )
+    if fast:
+        return held.astype(np.float64)
+    out = np.empty(cells.shape, dtype=np.float64)
+    for at, x in np.ndenumerate(cells):
+        where = f"item {at[0]}" if len(at) == 1 else f"run {at[0]}, item {at[1]}"
+        if isinstance(x, (list, tuple, np.ndarray)):
+            # numpy nests regular sequences into dimensions; one left as an
+            # element means the runs differ in length, or a score is itself
+            # a sequence.
+            raise ValueError(
+                f"scores for {name!r} hold {x!r} at {where}: the runs are not of "
+                "one length, or a score is a sequence; pass one number per item"
+            )
+        if isinstance(x, (str, bytes)):
+            try:
+                out[at] = float(x)
+            except ValueError as e:
+                raise ValueError(
+                    f"scores for {name!r} hold {x!r} at {where}, text float() "
+                    "does not read as a number"
+                ) from e
+            continue
+        try:
+            out[at] = _as_float(x.value if isinstance(x, _Whole) else x)
+        except TypeError as e:
+            raise TypeError(
+                f"scores for {name!r} hold {x!r} at {where}, which is not a "
+                "number; a score is a number, or text float() reads as one "
+                "(as a CSV's columns hold)"
+            ) from e
+    return out
+
+
 def compare_scores(
     scores: dict[str, Any],
     *,
@@ -451,6 +516,12 @@ def compare_scores(
     Every system must cover the *same* items in the *same order*: item ``i`` of
     one system is paired with item ``i`` of another. Call once per metric.
 
+    Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+    holds it (``"0.8"``, ``b"0.8"``), which is read with ``float()``. Anything
+    else (``None``, a complex number, a datetime or timedelta, a bytearray)
+    raises ``TypeError`` naming the system and the item; text ``float()``
+    cannot read, and a NaN or infinite score, raise ``ValueError``.
+
     ``clusters`` names each item's group; the item-level bootstrap then draws
     whole groups, so items of one group are resampled together. Supply it when
     items are grouped (several questions per passage), or the interval will be
@@ -469,17 +540,7 @@ def compare_scores(
 
     arrays: dict[str, np.ndarray] = {}
     for name, raw in scores.items():
-        arr = np.asarray(raw, dtype=float)
-        if arr.ndim == 0:
-            raise ValueError(
-                f"scores for {name!r} is a scalar; pass a sequence of per-item "
-                "scores (1-D) or an (n_runs, n_items) array"
-            )
-        if arr.ndim > 2:
-            raise ValueError(
-                f"scores for {name!r} must be 1-D (one run) or 2-D "
-                f"(n_runs x n_items), got shape {arr.shape}"
-            )
+        arr = _score_array(name, raw)
         if arr.ndim == 1:
             arr = arr[np.newaxis, :]
         if arr.size == 0:

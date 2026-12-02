@@ -173,6 +173,12 @@ run says nothing about decoding noise) or a 2-D `(n_seeds, n_items)` array, whic
 gives both dimensions. Systems must cover the same items in the same order; call
 once per metric.
 
+Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
+complex number, a timedelta or a bytearray, raises a `TypeError` naming the
+system and the item, rather than being read as NaN, a real part, a count of
+units or byte codes.
+
 ## Using another harness (Inspect AI)
 
 You ran the same eval on two models with [Inspect AI](https://inspect.aisi.org.uk).

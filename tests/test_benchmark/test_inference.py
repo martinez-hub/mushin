@@ -533,8 +533,11 @@ def _metric_value(draw):
     elif kind == "torch_complex":
         value = torch.full(draw(_ONES), draw(st.complex_numbers(max_magnitude=1e3)))
     elif kind == "date":
+        # In units finer than a microsecond, .item() gives the count of units
+        # as an int rather than a date or a timedelta.
         n = draw(st.integers(0, 10**5))
-        value = draw(st.sampled_from([np.datetime64(n, "D"), np.timedelta64(n, "s")]))
+        unit = draw(st.sampled_from(["D", "s", "us", "ns", "ps"]))
+        value = draw(st.sampled_from([np.datetime64(n, unit), np.timedelta64(n, unit)]))
     else:
         value = {"score": 0.5}
     if kind in ("bool", "int", "float", "fraction", "decimal", "numpy"):
@@ -546,7 +549,14 @@ def _metric_value(draw):
     # One element in an array numpy builds itself, or in an object array,
     # which holds any value as it is.
     held = draw(st.sampled_from(["as_is", "array", "object_array"]))
-    if held == "array" and kind in ("float", "text", "np_text", "bytes", "complex"):
+    if held == "array" and kind in (
+        "float",
+        "text",
+        "np_text",
+        "bytes",
+        "complex",
+        "date",
+    ):
         value = np.array([value])
     elif held == "object_array":
         boxed = np.empty(draw(_ONES), dtype=object)
@@ -587,6 +597,10 @@ def _same_float(got, expected):
 @example(case=(None, None))
 @example(case=(1.0, True))
 @example(case=(0.5, [torch.tensor([0.5], dtype=torch.bfloat16)]))
+# A time whose .item() is its count of units, an int, and an array of them,
+# which numpy made an object array of those ints.
+@example(case=(None, np.timedelta64(5, "ns")))
+@example(case=(None, np.array([np.datetime64(5, "ns")])))
 def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
     """One rule for what a metric value holding one value scores, in
     `compare`'s battery and in `compare_llms` (a plain callable's score, and
@@ -598,7 +612,8 @@ def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
     raises, but _as_float ended in float(), which reads text: "0.5", b"0.5",
     ["0.5"] and np.array(["0.5"]) scored 0.5. compare_llms's torchmetrics
     path read None as NaN and a bytearray as its byte codes, and failed on a
-    bfloat16 tensor."""
+    bfloat16 tensor. Round 2: a datetime64 or timedelta64 in nanoseconds
+    still scored its count of units, as .item() gives it."""
     from mushin.llm._compare import _to_scalar
 
     expected, value = case
