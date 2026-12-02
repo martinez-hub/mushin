@@ -1038,6 +1038,59 @@ def judge_record(
     return RecordJudgement(record, True, keyed)
 
 
+def job_override_texts(snapshot_dir) -> tuple[list[str] | None, list]:
+    """The overrides a job's Hydra snapshot (``snapshot_dir``, its
+    ``<output_subdir>``) says it ran with, as written, and why not: its
+    ``overrides.yaml``, else the same list in its ``hydra.yaml``
+    (``hydra.overrides.task``), as a list of strings Hydra's override parser
+    takes. ``(None, errors)``, one per file, when neither gives one: the
+    snapshot does not say which cell the dir ran. The one reading of a dir
+    no record of which stands that a reload keys its cell by and the views
+    list it by, so a dir whose snapshot cannot say names no cell in any."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.errors import OverrideParseException
+    from omegaconf import OmegaConf
+
+    from ._hydra import YamlReadError, load_yaml
+    from ._hydra_yaml import load_hydra_record
+
+    snapshot_dir = Path(snapshot_dir)
+
+    def from_overrides_yaml():
+        return OmegaConf.to_container(
+            load_yaml(snapshot_dir / "overrides.yaml"), resolve=False
+        )
+
+    def from_hydra_yaml():
+        record = load_hydra_record(snapshot_dir / "hydra.yaml")
+        if not isinstance(record, dict):
+            record = OmegaConf.to_container(record, resolve=False)
+        return record["hydra"]["overrides"]["task"]
+
+    errors: list = []
+    for read in (from_overrides_yaml, from_hydra_yaml):
+        try:
+            texts = read()
+            if not (isinstance(texts, list) and all(isinstance(t, str) for t in texts)):
+                raise ValueError(f"not a list of overrides: {texts!r:.80}")
+            OverridesParser.create().parse_overrides(overrides=texts)
+            return texts, errors
+        # What a damaged file gives: one that cannot be read, or what it
+        # holds is not a config (`load_yaml`'s contract), not this shape (a
+        # KeyError, TypeError or ValueError), or overrides Hydra does not
+        # parse.
+        except (
+            OSError,
+            YamlReadError,
+            KeyError,
+            TypeError,
+            ValueError,
+            OverrideParseException,
+        ) as error:
+            errors.append(error)
+    return None, errors
+
+
 def manifest_entry_of(
     cells: dict, cell_dir, *, key: str | None = None
 ) -> tuple[str, dict] | None:

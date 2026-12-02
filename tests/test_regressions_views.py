@@ -1250,18 +1250,21 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     zs=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     as_=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     fails=st.sets(st.tuples(st.integers(1, 3), st.integers(1, 3)), max_size=2),
-    layout=st.sampled_from(["before records", "0.20"]),
+    layout=st.sampled_from(["before records", "0.20", "0.21, copied"]),
 )
-# F18: one failed, one completed; G10: as 0.20 left them.
+# F18: one failed, one completed; G10: as 0.20 left them; H8: as 0.21 left
+# them, copied without its files' times.
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="before records")
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.20")
+@example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.21, copied")
 def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     tmp_path, zs, as_, fails, layout
 ):
     """A sweep as an earlier mushin left it: from before cell records (no
-    records, no run named anywhere), or as 0.20 did (records and snapshots
-    name their run, the manifest none); either way its error files have no
-    line naming their run. Every reader takes each cell alike, as a reload
+    records, no run named anywhere), as 0.20 did (records and snapshots
+    name their run, the manifest none), or as 0.21 did (all name their
+    run), copied without its files' times; either way its error files have
+    no line naming their run. Every reader takes each cell alike, as a reload
     reads it: `show`, the export and `diff` list the completed cells with
     the reload's values and the failed ones failed, as the reload and the
     MCP server's `get_failures` do, with the manifest's error and the
@@ -1272,8 +1275,15 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     cells of a sweep from before records, which only the manifest's failure
     rule reached; (F19) a row only the manifest gives had its combo in the
     key's (alphabetical) order; (round 10, G10) a 0.20 sweep's failed
-    records had their tracebacks hidden as another run's."""
-    from _sweep_files import as_before_records, as_mushin_0_20
+    records had their tracebacks hidden as another run's; (round 11, H8) so
+    had a 0.21 sweep's, copied without its times, though the record and the
+    manifest name one run."""
+    from _sweep_files import (
+        as_before_records,
+        as_mushin_0_20,
+        as_mushin_0_21,
+        copied_without_times,
+    )
 
     wd = _fresh(tmp_path) / "s"
     _PAIR_FAILS.clear()
@@ -1286,7 +1296,13 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
             )
     finally:
         _PAIR_FAILS.clear()
-    (as_before_records if layout == "before records" else as_mushin_0_20)(wd)
+    if layout == "before records":
+        as_before_records(wd)
+    elif layout == "0.20":
+        as_mushin_0_20(wd)
+    else:
+        as_mushin_0_21(wd)
+        copied_without_times(wd)
 
     said = _every_reader(wd, _Pair, ["z", "a"])
     cells = [{"z": z, "a": a} for z in zs for a in as_]
@@ -1312,6 +1328,95 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     assert said["diff"] == sorted(said["show"])
     assert said["show_columns"] == {("z", "a")}
     assert said["export_header"] == ["z", "a"]
+
+
+#: The x `_Shuffled`'s task fails at, set per example.
+_SHUFFLED_FAILS: set = set()
+
+
+class _Shuffled(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        if x in _SHUFFLED_FAILS:
+            raise RuntimeError(f"boom x={x}")
+        return dict(v=float(x))
+
+
+@_SETTINGS
+@given(
+    xs=st.lists(st.integers(1, 9), min_size=2, max_size=4, unique=True),
+    pick=st.integers(0, 3),
+    damage=st.sampled_from(["none", "lost", "late", "before records"]),
+)
+@example(xs=[1, 2, 3], pick=0, damage="lost")  # the reported inputs
+@example(xs=[1, 2, 3], pick=0, damage="before records")
+@example(xs=[1, 2, 3], pick=0, damage="late")
+def test_a_shuffled_sweep_reads_alike_in_every_reader(tmp_path, xs, pick, damage):
+    """A sweep over `shuffle(...)`, which Hydra's basic sweeper runs in a
+    random order, so its job numbers are no grid positions. One cell fails;
+    its dir then loses its record, or a late job of an earlier run writes
+    its own there, or the whole sweep is laid out as a mushin from before
+    records left it. Every reader reads each dir as the cell its job's own
+    overrides name: the reload's values and failures (with the manifest's
+    error) are the cells' own, as `show`, the export, `diff` and the MCP
+    server's `get_failures` list them.
+
+    Regression: unreleased (round 11, H7): the reload keyed a dir with no
+    record that stands by its job number as a grid position, so the failed
+    cell was lost, and a sweep from before records read its values onto
+    other cells."""
+    from _sweep_files import as_before_records
+    from mushin._sweep_io import METRICS_FILE
+
+    failing = xs[pick % len(xs)]
+    wd = _fresh(tmp_path) / "s"
+    _SHUFFLED_FAILS.clear()
+    _SHUFFLED_FAILS.add(failing)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if damage == "late":
+                _Shuffled().run(x=multirun([0]), working_dir=str(wd))
+                held = {
+                    n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)
+                }
+            _Shuffled().run(
+                overrides=[f"+x=shuffle({','.join(map(str, xs))})"],
+                working_dir=str(wd),
+                on_error="nan",
+            )
+    finally:
+        _SHUFFLED_FAILS.clear()
+    (cell,) = [
+        d
+        for d in wd.glob("[0-9]*")
+        if json.loads((d / STATUS_FILE).read_text())["combo"]["x"] == failing
+    ]
+    if damage == "lost":
+        (cell / STATUS_FILE).unlink()
+    elif damage == "late":
+        t = (cell / ".hydra" / "hydra.yaml").stat().st_mtime_ns + 10**9
+        for name, content in held.items():
+            (cell / name).unlink(missing_ok=True)
+            (cell / name).write_bytes(content)
+            os.utime(cell / name, ns=(t, t))
+    elif damage == "before records":
+        as_before_records(wd)
+
+    said = _every_reader(wd, _Shuffled, ["x"])
+    error = f"RuntimeError('boom x={failing}')"
+    done = {f"x={x}": float(x) for x in xs if x != failing}
+    assert said["reload"] == done
+    assert said["reload_failed"] == said["mcp"] == {f"x={failing}": error}
+    assert said["show"] == {
+        **{k: ("completed", v) for k, v in done.items()},
+        f"x={failing}": ("failed", None),
+    }
+    assert said["show_others"] == (
+        {"x=0": ("completed", 0.0)} if damage == "late" else {}
+    )
+    assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
 
 
 @pytest.mark.config_group("model")

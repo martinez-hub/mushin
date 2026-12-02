@@ -834,6 +834,117 @@ def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
     assert row["x"] == f"{cell.absolute()}/a" and row["k"] == str(failing)
 
 
+@pytest.mark.parametrize("how", ["lost record", "late record"])
+def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how):
+    """x=2 failed in dir 0, which then holds no record of it that stands,
+    and whose Hydra snapshot cannot say which cell it ran (its
+    overrides.yaml is damaged, and its hydra.yaml holds no
+    ``hydra.overrides.task``). It names no cell in any reader: the reload
+    counts x=2 not run, `show`, the export, `diff` and `get_failures` list
+    no row the manifest gives, and each warns, naming the dir as unreadable.
+    Nothing is guessed from its position or its config.
+
+    Regression: unreleased (round 11, H7): the reload keyed such a dir by
+    its job number, the views by the manifest's entry for it."""
+    import warnings
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = tmp_path / "s"
+    _sweep(wd, [4], 1)
+    late = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+    _sweep(wd, [2, 5], 0, fail=[2])
+    snapshot = wd / "0" / ".hydra"
+    if how == "lost record":
+        (wd / "0" / STATUS_FILE).unlink()
+    else:
+        t = (snapshot / "hydra.yaml").stat().st_mtime_ns + 10**9
+        _put_back(wd / "0", late, t)
+    (snapshot / "overrides.yaml").write_text("{not: [a, list", encoding="utf-8")
+    hydra = snapshot / "hydra.yaml"
+    text = hydra.read_text(encoding="utf-8")
+    hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+
+    said = _what_readers_say(wd)
+    assert said["show"] == [("x=5", "completed")]
+    assert said["reload"] == said["mcp"] == []
+    assert said["export"] == ["5,completed,5.0"] and said["diff"] == ["x=5"]
+    # The reload and `show` each name the dir as one that names no cell.
+    readers = {
+        "reload": lambda: _Failing().load_from_dir(wd, METRICS_FILE),
+        "show": lambda: mushin.show(wd),
+    }
+    for name, read in readers.items():
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            got = read()
+        named = [str(w.message) for w in caught if "names no cell" in str(w.message)]
+        assert len(named) == 1 and repr(str(wd / "0")) in named[0], (name, named)
+        if name == "reload":
+            assert [s["combo"] for s in got.skipped] == ["x=2"]
+
+
+def test_a_completed_dir_from_before_records_whose_snapshot_cannot_say_has_no_result(
+    tmp_path,
+):
+    """In a sweep from before records, the completed x=5's dir has a
+    snapshot that cannot say which cell it ran: it names no cell, so its
+    metrics file is no cell's result, never one guessed from its config. The
+    reload gives x=5 no value and counts it not run, as the views list no
+    row for it; x=2 is still failed and x=7 completed in every reader.
+
+    Regression: unreleased (round 11, H7): such a dir's metrics were keyed
+    by its job number, or its config."""
+    import warnings
+
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5, 7], 0, fail=[2])
+    as_before_records(wd)
+    snapshot = wd / "1" / ".hydra"  # x=5's: the jobs run in grid order here
+    (snapshot / "overrides.yaml").write_text("{not: [a, list", encoding="utf-8")
+    hydra = snapshot / "hydra.yaml"
+    text = hydra.read_text(encoding="utf-8")
+    hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+
+    said = _what_readers_say(wd)
+    error = "RuntimeError('boom x=2 k=0')"
+    assert said["show"] == [("x=2", "failed"), ("x=7", "completed")]
+    assert said["reload"] == [("x=2", error)] and said["mcp"] == [("x=2", "0", error)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        loaded = _Failing().load_from_dir(wd, METRICS_FILE)
+        values = loaded.to_xarray()["v"].values.ravel().tolist()
+    assert values[0] != values[0] and values[1] != values[1] and values[2] == 7.0
+    assert [s["combo"] for s in loaded.skipped] == ["x=5"]
+
+
+@pytest.mark.parametrize("layout", ["0.20", "0.21, copied"])
+def test_get_failures_shows_an_older_traceback_by_run_ids_first(tmp_path, layout):
+    """A failed cell's traceback from before the run line: as 0.20 left it
+    (its manifest names no run), it is the failure's by its age; as 0.21
+    left it (its record and manifest name one run), by those run ids,
+    whatever times a copy that did not keep them gave the files.
+
+    Regression: unreleased (round 11, H8): the 0.21 copy's traceback was
+    dated by its file times, which the copy had changed, and hidden as
+    another run's beside the manifest's error, which the run ids gave."""
+    from _sweep_files import as_mushin_0_21, copied_without_times
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5], 0, fail=[2])
+    if layout == "0.20":
+        as_mushin_0_20(wd)
+    else:
+        as_mushin_0_21(wd)
+        copied_without_times(wd)
+    said = _what_readers_say(wd)
+    assert said["mcp"] == [("x=2", "0", "RuntimeError('boom x=2 k=0')")]
+    assert said["tracebacks"] == {"x=2": "RuntimeError: boom x=2 k=0"}
+
+
 def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):
     """A sweep from before cell records: every reader takes each cell as
     its manifest gives it, as a reload has always read it: `show`, the

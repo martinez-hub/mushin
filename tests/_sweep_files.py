@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from mushin._resume import STATUS_FILE
@@ -76,3 +77,29 @@ def as_mushin_0_20(wd) -> None:
     payload.pop("run_id", None)
     manifest.write_text(json.dumps(payload), encoding="utf-8")
     os.utime(manifest, ns=(t, t))
+
+
+def as_mushin_0_21(wd) -> None:
+    """``wd``'s finished sweep as mushin 0.21 left it: its records, snapshots
+    and manifest name their run, but its error files have no line naming
+    their run. Each file rewritten keeps its time."""
+    wd = Path(wd)
+    for error in wd.glob(f"*/{ERROR_FILE}"):
+        t = error.stat().st_mtime_ns
+        error.write_text(
+            error.read_text(encoding="utf-8").split("\n", 1)[1], encoding="utf-8"
+        )
+        os.utime(error, ns=(t, t))
+
+
+def copied_without_times(wd) -> None:
+    """``wd`` as a copy that did not keep its files' times (``cp -r``, ``scp
+    -r`` without ``-p``) can leave it: each file dated by when it was
+    copied, here the sweep's own files (its manifest first) before its cell
+    dirs', so the manifest is older than every cell's files."""
+    wd = Path(wd)
+    files = [p for p in wd.iterdir() if p.is_file()]
+    files += sorted(p for p in wd.rglob("*") if p.is_file() and p.parent != wd)
+    t = time.time_ns()
+    for i, path in enumerate(files):
+        os.utime(path, ns=(t + i * 10**6, t + i * 10**6))
