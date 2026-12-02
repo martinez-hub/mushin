@@ -1,6 +1,8 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 
+import pytest
+
 
 def test_hydra_fsdp_is_fsdp_strategy_with_mixin():
     from pytorch_lightning.strategies import FSDPStrategy
@@ -21,9 +23,14 @@ def test_hydra_fsdp_configures_reattach_launcher_single_node():
     class _Env:
         creates_processes_externally = False
 
+        def local_rank(self):
+            return 0
+
     strat.cluster_environment = _Env()
-    # num_processes is derived from parallel_devices on FSDPStrategy
-    strat.parallel_devices = [torch.device("cpu")] * 2
+    strat.kwargs = {}
+    # num_processes is derived from parallel_devices on FSDPStrategy; FSDP
+    # runs on GPUs (a device object needs none)
+    strat.parallel_devices = [torch.device("cuda", i) for i in range(2)]
     strat.num_nodes = 1
     strat._configure_launcher()
     assert isinstance(strat._launcher, _HydraReattachLauncher)
@@ -44,9 +51,14 @@ def test_hydra_fsdp_steps_aside_under_external_launcher():
     class _Env:
         creates_processes_externally = True
 
+        def local_rank(self):
+            return 0
+
     strat.cluster_environment = _Env()
-    # num_processes is derived from parallel_devices on FSDPStrategy
-    strat.parallel_devices = [torch.device("cpu")] * 4
+    strat.kwargs = {}
+    # num_processes is derived from parallel_devices on FSDPStrategy; FSDP
+    # runs on GPUs (a device object needs none)
+    strat.parallel_devices = [torch.device("cuda", i) for i in range(4)]
     strat.num_nodes = 2
     strat._launcher = None
     strat._configure_launcher()
@@ -61,3 +73,80 @@ def test_hydra_fsdp_exported():
     assert A is B
     assert "HydraFSDP" in mushin.__all__
     assert "HydraFSDP" in mushin.lightning.__all__
+
+
+def _hydra_fsdp(monkeypatch, path, devices, nodes=1, **kwargs):
+    """A HydraFSDP strategy as the Trainer builds it, its launcher configured,
+    on ``path``: "mushin" (it starts the other ranks: no LOCAL_RANK set) or
+    "external" (an external launcher started this rank: LOCAL_RANK set, as
+    torchrun sets it). ``devices`` are this node's."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    from mushin.lightning import HydraFSDP
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    if path == "external":
+        monkeypatch.setenv("LOCAL_RANK", "0")
+    strategy = HydraFSDP(
+        cluster_environment=LightningEnvironment(), parallel_devices=devices, **kwargs
+    )
+    strategy.num_nodes = nodes
+    strategy._configure_launcher()
+    return strategy
+
+
+@pytest.mark.parametrize("path", ["mushin", "external"])
+@pytest.mark.parametrize(
+    "user", [{}, {"sync_module_states": True}, {"sync_module_states": False}]
+)
+def test_rank_0s_module_states_reach_every_rank_unless_the_user_says(
+    monkeypatch, path, user
+):
+    """On GPUs, HydraFSDP has FSDP broadcast rank 0's module states to every
+    rank as it wraps the module, on either launch path: the other ranks
+    build their own module (from the config, or with a seed of their own),
+    and whatever rank 0's task did to its module (a checkpoint load, a
+    custom init) would otherwise be missing from the model FSDP shards. A
+    `sync_module_states` the user gave, either way, is kept."""
+    import torch
+
+    from mushin.lightning.launchers import _HydraReattachLauncher
+
+    devices = [torch.device("cuda", i) for i in range(2)]
+    strategy = _hydra_fsdp(monkeypatch, path, devices, **user)
+    assert strategy.kwargs["sync_module_states"] is user.get("sync_module_states", True)
+    # Lightning hands FSDP these kwargs as they are (`_setup_model`).
+    assert strategy.kwargs["use_orig_params"] is True
+    started_here = isinstance(strategy.launcher, _HydraReattachLauncher)
+    assert started_here is (path == "mushin")
+
+
+@pytest.mark.parametrize("path", ["mushin", "external"])
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+@pytest.mark.parametrize(
+    "devices, nodes",
+    [(1, 1), (2, 1), (1, 2)],
+    ids=["one-rank", "two-devices", "two-nodes"],
+)
+def test_a_run_of_several_ranks_off_cuda_is_refused(
+    monkeypatch, path, device, devices, nodes
+):
+    """Off CUDA, where torch will not broadcast a module's states for FSDP
+    (it refuses `sync_module_states` for CPU tensors), a HydraFSDP run of more
+    than one rank, over devices or nodes, is refused as the Trainer is built,
+    saying why and pointing to HydraDDP, rather than shard modules that
+    disagree. A run of one rank has nothing to share: it goes on, without
+    the flag torch would refuse."""
+    import torch
+
+    on = [torch.device(device, 0)] * devices
+    if devices * nodes > 1:
+        with pytest.raises(RuntimeError) as refused:
+            _hydra_fsdp(monkeypatch, path, on, nodes)
+        said = str(refused.value)
+        assert "sync_module_states" in said and "HydraDDP" in said
+        assert f"{devices * nodes} ranks are on {device!r} devices" in said
+    else:
+        strategy = _hydra_fsdp(monkeypatch, path, on, nodes)
+        assert "sync_module_states" not in strategy.kwargs

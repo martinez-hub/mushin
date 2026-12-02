@@ -366,7 +366,7 @@ def task_runs_stages(cfg: Any):
         rank_1 = load_from_yaml(job_dir / ".pl_hydra_rank_1" / "config.yaml")
         mode = [s for s, flag in _STAGE_FLAGS.items() if rank_1[flag]] or ["fit"]
         rank_0, rank_1_weights = (
-            torch.load(job_dir / f"weights_rank{rank}.pt") for rank in (0, 1)
+            torch.load(job_dir / f"weights_rank{rank}.pt")["weights"] for rank in (0, 1)
         )
         ran.append(
             dict(
@@ -445,4 +445,137 @@ def test_a_task_runs_several_stages_on_two_ranks(stages, trainers, sweep):
         # The fit moved the weights the next stage started from: rank 1
         # matching rank 0 there is rank 0's training, not a shared init.
         assert ran[1]["weights_sum"] != ran[0]["weights_sum"]
+    assert not torch.distributed.is_initialized()
+
+
+def _checkpoint_weights(path) -> list[torch.Tensor]:
+    """A checkpoint's module weights, in the module's parameter order."""
+    state = torch.load(path, weights_only=False)["state_dict"]
+    return [state[name] for name, _ in SimpleLightningModule().named_parameters()]
+
+
+def _rank_restored(job_dir: Path, rank: int, ckpt) -> dict:
+    """What rank ``rank`` held as its last stage started: whether its weights
+    were checkpoint ``ckpt``'s, the checkpoint it restored, and its step."""
+    seen = torch.load(job_dir / f"weights_rank{rank}.pt")
+    return dict(
+        ckpt_weights=all(map(torch.equal, seen["weights"], _checkpoint_weights(ckpt))),
+        restored=seen["ckpt_path"] and Path(seen["ckpt_path"]).name,
+        global_step=seen["global_step"],
+    )
+
+
+def task_restores_checkpoints(cfg: Any):
+    """Fits, saving a checkpoint each epoch and the last, then runs the
+    stages ``cfg.pattern`` names, each from a checkpoint, and records what
+    each rank held as each started. Before each later stage on the fitted
+    Trainer, rank 0's weights are moved off every checkpoint's, so a rank
+    holds a checkpoint's weights only by restoring it (or by Lightning's
+    broadcast of what rank 0 restored)."""
+    from hydra.core.hydra_config import HydraConfig
+
+    job_dir = Path(HydraConfig.get().runtime.output_dir)
+    module = instantiate(cfg.module)
+    trainer = instantiate(cfg.trainer)
+    trainer.fit(module)
+    saved = trainer.checkpoint_callback
+    first = str(sorted(Path(saved.dirpath).glob("epoch=*.ckpt"))[0])
+    runs = {
+        # (the stage, the Trainer it runs on, its arguments, the checkpoint
+        # they name)
+        "evaluate": [
+            ("test", "fitted", dict(ckpt_path="best"), saved.best_model_path),
+            ("test", "fitted", dict(ckpt_path="last"), saved.last_model_path),
+            ("test", "fitted", dict(ckpt_path=first), first),
+            ("validate", "fitted", dict(ckpt_path=first), first),
+            ("predict", "fitted", dict(ckpt_path=first), first),
+        ],
+        # A Trainer of its own whose only stage tests a checkpoint.
+        "fresh-test": [("test", "fresh", dict(ckpt_path=first), first)],
+        # A Trainer of its own that resumes the fit from its first epoch.
+        "resume-fit": [("fit", "fresh", dict(ckpt_path=first), first)],
+    }[cfg.pattern]
+    ran = []
+    for stage, on, arguments, ckpt in runs:
+        if on == "fitted":
+            with torch.no_grad():
+                for p in module.parameters():
+                    p.add_(10.0)
+            getattr(trainer, stage)(**arguments)
+            exits = _child_exit_codes(trainer)
+        else:
+            fresh = instantiate(cfg.trainer)
+            getattr(fresh, stage)(instantiate(cfg.module), **arguments)
+            exits = _child_exit_codes(fresh)
+        ran.append(
+            dict(
+                stage=stage,
+                ckpt=Path(ckpt).name,
+                exits=exits,
+                ranks=[_rank_restored(job_dir, rank, ckpt) for rank in (0, 1)],
+            )
+        )
+    return ran
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.parametrize("pattern", ["evaluate", "fresh-test", "resume-fit"])
+def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
+    """A stage given a checkpoint (`ckpt_path` "best", "last" or a path;
+    test, validate or predict after a fit, a fresh Trainer's only test, a
+    fit resumed) restores it on every rank: each rank holds its weights as
+    the stage starts, restored that same checkpoint (rank 0 resolves "best"
+    and "last" from its Trainer's state, and the other ranks get the path),
+    a resumed fit starts each at the checkpoint's step, and each has exited
+    cleanly when the stage returns.
+
+    Regression: unreleased (found in review): the other ranks ran their
+    stage with no checkpoint. Lightning's broadcast of rank 0's module
+    states covered the weights of an evaluation, but a resumed fit restored
+    its loops and optimizers on rank 0 alone: rank 1 ran the epochs rank 0
+    had done, waited in a collective rank 0 never joined, and was killed
+    once the stage ended."""
+    from pytorch_lightning.callbacks import ModelCheckpoint
+
+    from _ddp_tasks import WeightsAtStageStart
+
+    trainer = builds(
+        Trainer,
+        max_epochs=2,
+        limit_train_batches=2,
+        limit_val_batches=1,
+        limit_test_batches=2,
+        limit_predict_batches=2,
+        num_sanity_val_steps=0,
+        accelerator=ACCELERATOR,
+        devices="${devices}",
+        strategy=builds(HydraDDP),
+        logger=False,
+        enable_progress_bar=False,
+        callbacks=[
+            builds(WeightsAtStageStart),
+            builds(ModelCheckpoint, save_top_k=-1, save_last=True),
+        ],
+        # A plain list, which Lightning adds its callbacks to (Hydra 1.4
+        # hands a target the config's own containers read-only).
+        hydra_convert="all",
+    )
+    Config = make_config(
+        trainer=trainer,
+        module=builds(SimpleLightningModule),
+        devices=2,
+        pattern=pattern,
+    )
+    job = launch(
+        Config, task_restores_checkpoints, **version_base_kwargs(VERSION_BASE_DEFAULT)
+    )
+    for r in job.return_value:
+        assert r["exits"] == [0], r
+        for rank in r["ranks"]:
+            assert rank["ckpt_weights"], r
+            assert rank["restored"] == r["ckpt"], r
+        if r["stage"] == "fit":
+            # Both resume where the first epoch's two steps left the fit.
+            assert [rank["global_step"] for rank in r["ranks"]] == [2, 2], r
     assert not torch.distributed.is_initialized()

@@ -7,6 +7,7 @@ This script is called from `mushin.lightning.launchers.HydraDDP
 """
 
 import logging
+import os
 
 import hydra
 from pytorch_lightning import LightningDataModule, LightningModule, Trainer
@@ -18,6 +19,7 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._zen import zen
+from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
 
 # A `hydra.main` app in a process of its own: Hydra builds its argument
 # parser, which Python 3.14 refuses on hydra-core 1.3 unpatched, and reads
@@ -39,18 +41,25 @@ def task(
     pl_validating: bool = False,
     pl_local_rank: int = 0,
 ) -> None:
+    # The checkpoint rank 0's stage restores, resolved there ("best", "last"),
+    # and its `weights_only`, from the environment HydraDDP/HydraFSDP started
+    # this rank with (`launchers._subprocess_call`): every rank restores the
+    # same one.
+    stage = {"ckpt_path": os.environ.get(CKPT_PATH_ENV)}
+    if WEIGHTS_ONLY_ENV in os.environ:
+        stage["weights_only"] = os.environ[WEIGHTS_ONLY_ENV] == "true"
     if pl_testing:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Training.test")
-        trainer.test(module, datamodule=datamodule)
+        trainer.test(module, datamodule=datamodule, **stage)
     elif pl_predicting:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Trainer.predict")
-        trainer.predict(module, datamodule=datamodule)
+        trainer.predict(module, datamodule=datamodule, **stage)
     elif pl_validating:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Trainer.validate")
-        trainer.validate(module, datamodule=datamodule)
+        trainer.validate(module, datamodule=datamodule, **stage)
     else:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Training.fit")
-        trainer.fit(module, datamodule=datamodule)
+        trainer.fit(module, datamodule=datamodule, **stage)
 
 
 # On Hydra 1.4, which deprecates version_base, it is not passed (as in run()).

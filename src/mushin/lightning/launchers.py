@@ -2,6 +2,7 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
+import inspect
 import os
 import subprocess
 import sys
@@ -143,15 +144,87 @@ def _global_rank(node_rank: int, num_processes: int, local_rank: int) -> int:
     return int(node_rank) * int(num_processes) + int(local_rank)
 
 
+# The environment variables in which a child rank gets the checkpoint its
+# stage restores and the stage's `weights_only` (`_pl_main.task`), so that
+# every rank restores what rank 0 does (`_stage_checkpoint`). A path is not
+# config: an override would pass it through OmegaConf, which takes a `${` in
+# it for an interpolation, where the environment hands it over as written.
+CKPT_PATH_ENV = "MUSHIN_PL_CKPT_PATH"
+WEIGHTS_ONLY_ENV = "MUSHIN_PL_WEIGHTS_ONLY"
+
+# The `ckpt_path` values Lightning resolves from a Trainer's own state, or
+# (none) by whether a module was passed: as given, a child rank, whose
+# Trainer holds no checkpoint callback state and is always passed a module,
+# would restore another checkpoint, or none. A path, or a model registry's
+# name, resolves alike on every rank, so it goes to them as given.
+_RESOLVED_ON_RANK_0 = ("best", "last", "hpc")
+
+
+def _stage_checkpoint(trainer, function, args, kwargs) -> tuple[Any, bool | None]:
+    """The checkpoint the stage ``function`` (a Trainer's `_fit_impl`,
+    `_test_impl`, ...) is to restore on this rank, as Lightning resolves it
+    for the stage, and the stage's ``weights_only``: (None, None) where it
+    takes neither (``weights_only`` is newer than Lightning 2.4).
+
+    Lightning resolves a stage's ``ckpt_path`` inside the function this
+    launcher calls, after it has started the other ranks, and restores it
+    on this rank only; the other ranks run their stage from `_pl_main`. DDP
+    then broadcasts rank 0's module states, so an evaluation stage gave
+    every rank the checkpoint's weights, but a resumed fit restored the
+    loops, optimizers and schedulers on rank 0 alone (its ranks ran
+    different numbers of steps, and rank 1 waited in a collective rank 0
+    never joined), and FSDP, which restores after it wraps the module,
+    through collectives, had rank 0 enter them alone. So the path is
+    resolved here, by Lightning's own resolution (the one call it makes in
+    each stage), and handed to every rank."""
+    try:
+        given = inspect.signature(function).bind_partial(*args, **kwargs).arguments
+    except (TypeError, ValueError):
+        return None, None  # the stage raises its own error for its arguments
+    ckpt_path, weights_only = given.get("ckpt_path"), given.get("weights_only")
+    special = ckpt_path is None or (
+        isinstance(ckpt_path, str) and ckpt_path in _RESOLVED_ON_RANK_0
+    )
+    if trainer is None or not special:
+        return ckpt_path, weights_only
+    try:
+        select = trainer._checkpoint_connector._select_ckpt_path
+    except AttributeError:
+        _missing_lifecycle_helper(
+            "Trainer._checkpoint_connector._select_ckpt_path",
+            'a stage\'s `ckpt_path` of "best", "last", "hpc" or none is not '
+            "resolved for the other ranks: they restore no checkpoint",
+        )
+        return None, weights_only
+    resolved = select(
+        trainer.state.fn,
+        ckpt_path,
+        model_provided=given.get("model") is not None,
+        model_connected=trainer.lightning_module is not None,
+    )
+    return resolved, weights_only
+
+
 def _subprocess_call(
     local_rank: int,
     global_rank: int,
     testing: bool,
     predicting: bool,
     validating: bool = False,
+    ckpt_path: Any = None,
+    weights_only: bool | None = None,
 ) -> subprocess.Popen:
     env_copy = os.environ.copy()
     env_copy["LOCAL_RANK"] = f"{local_rank}"
+    # The checkpoint this stage restores on rank 0 and its `weights_only`
+    # (`_stage_checkpoint`), for the child to restore the same; unset where
+    # the stage restores none, whatever this process inherited.
+    env_copy.pop(CKPT_PATH_ENV, None)
+    env_copy.pop(WEIGHTS_ONLY_ENV, None)
+    if ckpt_path is not None:
+        env_copy[CKPT_PATH_ENV] = os.fspath(ckpt_path)
+    if weights_only is not None:
+        env_copy[WEIGHTS_ONLY_ENV] = "true" if weights_only else "false"
     # The child reads config.yaml through Hydra's own loader, which on
     # OmegaConf 2.4.1 refuses a file past 10,000 nodes; this rank read it
     # with mushin's limit (`load_yaml`), so a config holding a long list
@@ -325,6 +398,8 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     so a task can fit and then test one Trainer, as in plain Lightning. What
     the module's state dict does not hold (an attribute the task set on rank
     0's module) is not shared: the other ranks build theirs from the config.
+    A stage's `ckpt_path` (`"best"`, `"last"`, a path) is resolved on rank 0
+    and restored on every rank, so `fit(ckpt_path=...)` resumes them all.
     It requires that Hydra saves a `config.yaml` in the job's
     output directory (``hydra.runtime.output_dir``, under ``hydra.output_subdir``)
     with the following keys/properties set::
@@ -415,27 +490,83 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     Configure it with hydra-zen, e.g. ``strategy=builds(HydraFSDP)`` on a
     ``builds(pl.Trainer, ...)`` config.
 
+    Every rank shards rank 0's module: FSDP broadcasts its states from rank 0
+    as it wraps the module (``sync_module_states=True``, unless you pass
+    ``sync_module_states`` yourself), so the task may load a checkpoint into
+    its module, or initialize or change it, before the stage. The other
+    ranks build their own module (from the job's config on a single node,
+    with a seed of their own under ``seed_everything_per_rank``), and FSDP
+    would otherwise shard those copies as they are, without a word. torch
+    broadcasts a module's states only from a GPU, so on any device but CUDA
+    a run of more than one rank raises a ``RuntimeError`` when the Trainer
+    is built; ``HydraDDP`` shares rank 0's module states on any device.
+
+    A stage's ``ckpt_path`` (``"best"``, ``"last"``, a path) is resolved on
+    rank 0 and restored on every rank: FSDP restores a checkpoint after it
+    wraps the module, through collectives every rank must enter.
+
     On a single node, a Trainer runs one stage: a second (``fit`` then
-    ``test``) raises a ``RuntimeError`` before it starts any rank. The ranks
-    it would start anew from the config get no module states from rank 0
-    (Lightning's FSDP, unlike its DDP, does not broadcast them), so each
-    would shard weights of its own, not those the first stage trained. Run
-    each stage in a job of its own, with a module config that builds the
-    weights that stage needs (loading the checkpoint a fit saved), or start
-    every rank yourself (SLURM, torchrun), where each runs the whole task.
+    ``test``) raises a ``RuntimeError`` before it starts any rank. After the
+    first, rank 0's module is wrapped already, so the ranks started anew for
+    the second would wait for states rank 0 does not send. Run each later
+    stage in a job of its own, given the checkpoint the fit saved
+    (``ckpt_path=``), or start every rank yourself (SLURM, torchrun), where
+    each runs the whole task.
     """
 
     _later_stage_refusal = (
         "HydraFSDP starts the other ranks of a single-node job anew for each "
-        "stage, from the job's saved config, and Lightning's FSDP, unlike its "
-        "DDP, gives them none of rank 0's module states: they would shard "
-        "weights of their own, not those this Trainer's earlier stage left. "
-        "A Trainer under HydraFSDP runs one stage, so no rank was started for "
-        "this one. Run each stage in a job of its own, with a module config "
-        "that builds the weights that stage needs (loading the checkpoint a "
-        "fit saved), or start every rank yourself (submitit's SLURM launcher, "
-        "torchrun), where each rank runs the whole task."
+        "stage, from the job's saved config, and they take rank 0's module "
+        "states as FSDP wraps the module. After this Trainer's earlier stage, "
+        "rank 0's module is wrapped already (Lightning does not wrap it again, "
+        "or FSDP leaves its wrapped parameters out), so the new ranks would "
+        "wait for states rank 0 does not send. A Trainer under HydraFSDP runs "
+        "one stage, so no rank was started for this one. Run each later stage "
+        "in a job of its own, given the checkpoint the fit saved (`ckpt_path=`, "
+        "which every rank restores), or start every rank yourself (submitit's "
+        "SLURM launcher, torchrun), where each rank runs the whole task."
     )
+
+    def _configure_launcher(self) -> None:
+        # Lightning calls this when the Trainer is built, once the devices
+        # are known, on every rank of either launch path: mushin's, where it
+        # starts the other ranks, and an external launcher's (SLURM,
+        # torchrun), where it starts none.
+        self._share_rank_0_states()
+        super()._configure_launcher()
+
+    def _share_rank_0_states(self) -> None:
+        """Have FSDP broadcast rank 0's module states to every rank as it
+        wraps the module (``sync_module_states``), unless the user set it,
+        either way. On mushin's single-node path only rank 0 runs the task:
+        the other ranks build the module from the job's config. Under an
+        external launcher each rank runs it, with a seed of its own under
+        `seed_everything_per_rank`. Whatever rank 0's task did to its module
+        after building it (a checkpoint load, a custom init) is then missing
+        on the others, and FSDP shards each rank's copy as it is, so the
+        model trained is pieced together from modules that disagree, with no
+        error. DDP needs none of this: its wrapper broadcasts rank 0's states.
+
+        Only for a module on a CUDA device: torch refuses
+        ``sync_module_states`` for parameters or buffers on the CPU
+        (``_check_module_states_for_sync_module_states``), and Lightning
+        passes FSDP ``device_id=root_device.index``, which has it move the
+        module to that GPU before it broadcasts. Elsewhere a run of more
+        than one rank is refused here, before any rank starts, rather than
+        shard disagreeing modules; one rank has nothing to share."""
+        if self.root_device.type == "cuda":
+            self.kwargs.setdefault("sync_module_states", True)
+        elif self.num_nodes * self.num_processes > 1:
+            raise RuntimeError(
+                "HydraFSDP has FSDP broadcast rank 0's module states to every "
+                "rank as it wraps the module (`sync_module_states`), so that "
+                "each rank shards the module rank 0's task built, loaded or "
+                "changed, not a copy of its own; torch does that only from a "
+                f"CUDA device, and this run's {self.num_nodes * self.num_processes} "
+                f"ranks are on {self.root_device.type!r} devices. Run them on "
+                "CUDA GPUs, or train data-parallel with HydraDDP, which shares "
+                "rank 0's module states on any device."
+            )
 
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
@@ -490,7 +621,6 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         -------
         ReturnType
         """
-        del trainer  # unused
         self._stage_failed = False
         try:
             if not self.cluster_environment.creates_processes_externally:
@@ -500,8 +630,16 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 testing = function.__name__ == "_test_impl"
                 predicting = function.__name__ == "_predict_impl"
                 validating = function.__name__ == "_validate_impl"
+                # The checkpoint the stage restores, for every rank to restore.
+                ckpt_path, weights_only = _stage_checkpoint(
+                    trainer, function, args, kwargs
+                )
                 self._call_children_scripts(
-                    testing=testing, predicting=predicting, validating=validating
+                    testing=testing,
+                    predicting=predicting,
+                    validating=validating,
+                    ckpt_path=ckpt_path,
+                    weights_only=weights_only,
                 )
                 # Lightning's observer: when a child rank exits with an error
                 # mid-stage, it kills every rank, this one included, rather
@@ -606,7 +744,12 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 )
 
     def _call_children_scripts(
-        self, testing: bool, predicting: bool, validating: bool = False
+        self,
+        testing: bool,
+        predicting: bool,
+        validating: bool = False,
+        ckpt_path: Any = None,
+        weights_only: bool | None = None,
     ):
         # A child rank runs one stage and exits (`_pl_main`), so each stage
         # on this Trainer starts its own: those of an earlier one were reaped
@@ -636,7 +779,15 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         node_rank = self.cluster_environment.node_rank()
         for local_rank in range(1, self.num_processes):
             rank = _global_rank(node_rank, self.num_processes, local_rank)
-            proc = _subprocess_call(local_rank, rank, testing, predicting, validating)
+            proc = _subprocess_call(
+                local_rank,
+                rank,
+                testing,
+                predicting,
+                validating,
+                ckpt_path=ckpt_path,
+                weights_only=weights_only,
+            )
             self.procs.append(proc)
             self._in_stage.append(proc)
             self._rank_of[proc] = rank

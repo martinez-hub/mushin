@@ -57,7 +57,15 @@ def _launched_children(delay=None, child=None):
 
     seen = {"children": [], "sleeps": [], "observed": [], "threads": []}
 
-    def subprocess_call(local_rank, global_rank, testing, predicting, validating):
+    def subprocess_call(
+        local_rank,
+        global_rank,
+        testing,
+        predicting,
+        validating,
+        ckpt_path=None,
+        weights_only=None,
+    ):
         # stands in for the child's Popen
         proc = object() if child is None else child(local_rank)
         seen["children"].append(
@@ -67,6 +75,8 @@ def _launched_children(delay=None, child=None):
                 testing=testing,
                 predicting=predicting,
                 validating=validating,
+                ckpt_path=ckpt_path,
+                weights_only=weights_only,
                 proc=proc,
             )
         )
@@ -343,9 +353,9 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
     """Under `HydraDDP`, each stage a task runs on one Trainer, in any
     sequence of fit, validate, test and predict, starts its own child ranks,
     which run that stage's entry point, and its teardown reaps them before
-    the next stage starts others. Under `HydraFSDP`, whose ranks would get
-    none of rank 0's module states, the first stage does, and a later one
-    raises, saying what to do, before it starts any rank.
+    the next stage starts others. Under `HydraFSDP`, whose new ranks would
+    wait for states a wrapped rank 0 does not send, the first stage does,
+    and a later one raises, saying what to do, before it starts any rank.
 
     Regression: unreleased (found in review): a second stage on one Trainer
     raised Lightning's "The launcher can only create subprocesses once.",
@@ -360,10 +370,13 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
 
     pids = itertools.count(5000)
     with _launched_children(child=lambda local: _Child(next(pids), 0, False)) as seen:
+        # HydraFSDP runs on GPUs (device objects need none): off CUDA it
+        # refuses more than one rank.
+        kind = "cuda" if fsdp else "cpu"
         strategy = (HydraFSDP if fsdp else HydraDDP)(
             accelerator=CPUAccelerator(),
             cluster_environment=LightningEnvironment(),
-            parallel_devices=[torch.device("cpu")] * devices,
+            parallel_devices=[torch.device(kind, i) for i in range(devices)],
         )
         strategy._configure_launcher()
         for n, entry in enumerate(entries):
@@ -381,6 +394,122 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
             assert all(_child_runs(child) == [entry] for child in started)
             assert strategy.launcher.procs == [child["proc"] for child in started]
             assert all(child["proc"].returncode == 0 for child in started)
+
+
+# A checkpoint file's name: Lightning's own hold `=`; any may hold a quote,
+# a space or `${`, which an override would hand OmegaConf as an
+# interpolation.
+_CKPT_NAMES = st.text(
+    st.sampled_from(string.ascii_letters + string.digits + "=-_. '\"${}"),
+    min_size=1,
+    max_size=12,
+).filter(lambda name: name.strip(". ") and "/" not in name)
+
+
+@_PER_EXAMPLE_DIRS
+@given(
+    entry=st.sampled_from(_ENTRY_POINTS),
+    given_path=st.one_of(
+        st.sampled_from(["best", "last", None]),
+        _CKPT_NAMES.map(lambda n: ("path", n)),
+        _CKPT_NAMES.map(lambda n: ("Path", n)),
+    ),
+    model_given=st.booleans(),
+    weights_only=st.sampled_from([None, True, False]),
+    fsdp=st.booleans(),
+)
+@example(
+    entry="test", given_path="best", model_given=False, weights_only=None, fsdp=False
+)
+@example(entry="fit", given_path="last", model_given=True, weights_only=None, fsdp=True)
+@example(entry="fit", given_path=("path", "epoch=0-step=2.ckpt"), model_given=True,
+         weights_only=False, fsdp=False)  # fmt: skip
+def test_every_child_rank_gets_the_checkpoint_rank_0_restores(
+    tmp_path, entry, given_path, model_given, weights_only, fsdp
+):
+    """Whatever checkpoint a stage is given (`ckpt_path` "best", "last", a
+    path as text or a Path, or none, with or without a module), under
+    HydraDDP or HydraFSDP, each child rank the launcher starts gets the one
+    Lightning resolves for that stage on rank 0, from rank 0's Trainer
+    ("best" its checkpoint callback's best model, "last" the newest last
+    checkpoint, none the best model when no module was passed), and the
+    stage's `weights_only` where the Trainer takes one.
+
+    Regression: unreleased (found in review): the child ranks ran their
+    stage with no checkpoint, so a resumed fit restored its loops and
+    optimizers on rank 0 alone, and FSDP's restore, which follows its
+    wrap, through collectives, had rank 0 enter them alone."""
+    import inspect
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning import Trainer
+    from pytorch_lightning.accelerators import CPUAccelerator
+    from pytorch_lightning.callbacks import ModelCheckpoint
+    from pytorch_lightning.trainer.states import TrainerFn
+
+    from mushin.lightning import HydraDDP, HydraFSDP
+    from mushin.testing.lightning import SimpleLightningModule
+
+    root = _fresh(tmp_path)
+    saved = ModelCheckpoint(dirpath=root / "ckpts")
+    (root / "ckpts").mkdir()
+    (root / "ckpts" / "last.ckpt").write_bytes(b"")
+    saved.best_model_path = str(root / "ckpts" / "epoch=3-step=8.ckpt")
+    # Rank 0's Trainer, whose state resolves the stage's checkpoint.
+    trainer = Trainer(
+        accelerator="cpu",
+        devices=1,
+        callbacks=[saved],
+        logger=False,
+        enable_progress_bar=False,
+    )
+    trainer.strategy._lightning_module = SimpleLightningModule()  # as a fit leaves
+    trainer.state.fn = TrainerFn(
+        {"fit": "fit", "validate": "validate", "test": "test", "predict": "predict"}[
+            entry
+        ]
+    )
+    model_given = model_given or entry == "fit"  # fit takes a module
+    if isinstance(given_path, tuple):
+        kind, name = given_path
+        given_path = (str if kind == "path" else Path)(root / name)
+    # The stage as Lightning calls it: its own signature, arguments by position.
+    signature = inspect.signature(getattr(trainer, f"_{entry}_impl"))
+    takes = dict(
+        model=SimpleLightningModule() if model_given else None,
+        ckpt_path=given_path,
+        weights_only=weights_only,
+    )
+    args = [takes.get(name, p.default) for name, p in signature.parameters.items()]
+
+    def stage(*args):
+        return entry
+
+    stage.__name__ = f"_{entry}_impl"
+    stage.__signature__ = signature
+
+    if given_path is None and not model_given or given_path == "best":
+        expected = saved.best_model_path
+    elif given_path == "last":
+        expected = os.path.normpath(root / "ckpts" / "last.ckpt")
+    else:
+        expected = given_path
+    with _launched_children(child=lambda local: _Child(4100 + local, 0, False)) as seen:
+        strategy = (HydraFSDP if fsdp else HydraDDP)(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[
+                torch.device("cuda" if fsdp else "cpu", i) for i in range(2)
+            ],
+        )
+        strategy._configure_launcher()
+        assert strategy.launcher.launch(stage, *args, trainer=trainer) == entry
+        strategy.teardown()
+    (child,) = seen["children"]
+    assert child["ckpt_path"] == expected
+    taken = "weights_only" in signature.parameters
+    assert child["weights_only"] is (weights_only if taken else None)
 
 
 @given(

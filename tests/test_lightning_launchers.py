@@ -105,7 +105,7 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
     fake_procs = []
 
     def fake_subprocess_call(
-        local_rank, global_rank, testing, predicting, validating=False
+        local_rank, global_rank, testing, predicting, validating=False, **stage
     ):
         proc = object()
         fake_procs.append(proc)
@@ -236,7 +236,9 @@ def test_launch_dispatches_validate_as_validating_not_fit(monkeypatch):
 
     captured = []
 
-    def fake_subprocess_call(local_rank, global_rank, testing, predicting, validating):
+    def fake_subprocess_call(
+        local_rank, global_rank, testing, predicting, validating, **stage
+    ):
         captured.append(
             dict(testing=testing, predicting=predicting, validating=validating)
         )
@@ -599,3 +601,109 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
     else:
         assert said == []
         assert took < L._KILLED_RANK_TIMEOUT  # not the bound: at once
+
+
+@pytest.mark.parametrize(
+    "ckpt_path",
+    [
+        None,
+        "/runs/checkpoints/epoch=0-step=2.ckpt",
+        Path("/runs/it's here/${not.an.interpolation}=last.ckpt"),
+    ],
+)
+@pytest.mark.parametrize("weights_only", [None, True, False])
+def test_a_child_rank_gets_the_stage_checkpoint_as_written(
+    monkeypatch, tmp_path, ckpt_path, weights_only
+):
+    """The checkpoint a child rank's stage restores reaches it in its
+    environment exactly as rank 0 restores it (no override, which OmegaConf
+    would read a `${` in as an interpolation), with the stage's
+    `weights_only`; neither is set where the stage has none, whatever this
+    process inherited."""
+    from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
+
+    monkeypatch.setenv(CKPT_PATH_ENV, "/inherited.ckpt")
+    monkeypatch.setenv(WEIGHTS_ONLY_ENV, "true")
+    env = _run_subprocess_call_in_hydra_job(
+        monkeypatch, tmp_path, [], ckpt_path=ckpt_path, weights_only=weights_only
+    )["env"]
+    assert env.get(CKPT_PATH_ENV) == (None if ckpt_path is None else str(ckpt_path))
+    assert env.get(WEIGHTS_ONLY_ENV) == (
+        None if weights_only is None else str(weights_only).lower()
+    )
+
+
+@pytest.mark.parametrize("entry", ["fit", "validate", "test", "predict"])
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {},
+        {"MUSHIN_PL_CKPT_PATH": "/runs/epoch=0-step=2.ckpt"},
+        {"MUSHIN_PL_CKPT_PATH": "/runs/last.ckpt", "MUSHIN_PL_WEIGHTS_ONLY": "false"},
+        {"MUSHIN_PL_WEIGHTS_ONLY": "true"},
+    ],
+)
+def test_a_child_rank_runs_its_stage_from_the_checkpoint_rank_0_restores(
+    monkeypatch, entry, environment
+):
+    """`_pl_main` runs the child's stage with the checkpoint, and the
+    `weights_only`, its environment names (none where it names none)."""
+    from unittest.mock import MagicMock
+
+    from mushin.lightning._pl_main import task
+    from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
+
+    for name in (CKPT_PATH_ENV, WEIGHTS_ONLY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    trainer, module = MagicMock(), object()
+    flag = {
+        "validate": "pl_validating",
+        "test": "pl_testing",
+        "predict": "pl_predicting",
+    }
+    task(
+        trainer,
+        module,
+        datamodule=None,
+        **({flag[entry]: True} if entry in flag else {}),
+    )
+    expected = dict(datamodule=None, ckpt_path=environment.get(CKPT_PATH_ENV))
+    if WEIGHTS_ONLY_ENV in environment:
+        expected["weights_only"] = environment[WEIGHTS_ONLY_ENV] == "true"
+    getattr(trainer, entry).assert_called_once_with(module, **expected)
+
+
+def test_a_lightning_without_the_checkpoint_resolution_warns_once(monkeypatch):
+    """Where the installed Lightning has moved its resolution of a stage's
+    `ckpt_path`, a "best" or "last" is not handed on unresolved (a child
+    rank would resolve it from no state of its own): the children restore
+    none, and the launch says so, once per process. A path still goes as
+    given."""
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    monkeypatch.setattr(L, "_WARNED_MISSING", set())
+
+    def _test_impl(model=None, dataloaders=None, ckpt_path=None, weights_only=None):
+        pass
+
+    no_resolution = object()  # a Trainer with no `_checkpoint_connector`
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            got = L._stage_checkpoint(
+                no_resolution, _test_impl, (None, None, "best", False), {}
+            )
+            assert got == (None, False)
+        path = "/runs/epoch=0-step=2.ckpt"
+        assert L._stage_checkpoint(
+            no_resolution, _test_impl, (), dict(ckpt_path=path)
+        ) == (
+            path,
+            None,
+        )
+    said = [str(w.message) for w in seen if "installed Lightning" in str(w.message)]
+    assert len(said) == 1 and "_select_ckpt_path" in said[0]

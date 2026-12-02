@@ -131,6 +131,16 @@ ALLOWED: dict[str, dict[str, str]] = {
         "overrides to choose how its ranks start; the reattach mixin sets "
         "its own there (tests/test_lightning_launchers.py fails when DDP's "
         "or FSDP's strategy stops having either).",
+        **dict.fromkeys(
+            ("._checkpoint_connector", "._select_ckpt_path"),
+            "Lightning's resolution of a stage's `ckpt_path` (\"best\", "
+            '"last", none), the one call each stage makes, which the '
+            "launcher makes on rank 0 to hand every child rank the checkpoint "
+            "rank 0 restores: Lightning has no public one. Reached under a "
+            "guard that warns where it is gone "
+            "(tests/test_regressions_launchers_lightning.py resolves through "
+            "it on the installed Lightning).",
+        ),
     },
     "src/mushin/_jobs.py": {
         "submitit.local._local": "The module a submitit_local job's controller "
