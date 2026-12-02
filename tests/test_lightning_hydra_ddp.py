@@ -639,20 +639,37 @@ def task_fits(cfg: Any):
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_a_slower_rank_ends_its_stage_before_it_is_reaped(monkeypatch):
     """Predict ends with no collective, and its ranks get uneven work: rank
-    1 still predicting when rank 0 is done, longer than the bound on its
-    exit, ends its stage (its `on_predict_end` runs) and exits cleanly. Every
-    rank meets the others at the stage's closing barrier before any is
-    reaped.
+    1, still predicting when rank 0 is done, ends its stage (its
+    `on_predict_end` runs) and exits cleanly. Every rank meets the others at
+    the stage's closing barrier before any is reaped: rank 0's wait on rank
+    1's exit, and its bound, start only once rank 1 has ended its stage.
+
+    That is read off the reap itself (rank 1's `on_predict_end` record is
+    there when it starts), not off a short bound that rank 1's lag would
+    outlast: the bound keeps its product value, since a process's exit
+    after its stage (its teardown, the interpreter's with torch) takes
+    seconds on a loaded machine, and a rank killed at the bound fails the
+    stage.
 
     Regression: unreleased (found in review): rank 0 took the end of its
     own stage for every rank's, and killed rank 1 once the bound passed,
     with its predictions."""
     import warnings
 
+    from hydra.core.hydra_config import HydraConfig
+
     import mushin.lightning.launchers as L
     from _ddp_tasks import SlowRank1Predict, WriteOnPredictEnd
 
-    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 2.0)
+    reaped_after = []
+    reap = L._HydraReattachLauncher._reap_children
+
+    def recording_reap(self, at_once):
+        job = Path(HydraConfig.get().runtime.output_dir)
+        reaped_after.append((job / "pred_rank1.done").exists())
+        return reap(self, at_once)
+
+    monkeypatch.setattr(L._HydraReattachLauncher, "_reap_children", recording_reap)
     Config = make_config(
         trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
         module=builds(SlowRank1Predict, delay=6.0),
@@ -661,6 +678,7 @@ def test_a_slower_rank_ends_its_stage_before_it_is_reaped(monkeypatch):
         warnings.simplefilter("always")
         job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
     assert job.return_value == [0]
+    assert reaped_after == [True]  # rank 1 had ended its stage
     done = sorted(p.name for p in _output_dir(job).glob("pred_rank*.done"))
     assert done == ["pred_rank0.done", "pred_rank1.done"]
     assert not [w for w in seen if "was killed" in str(w.message)]
@@ -699,7 +717,7 @@ def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job(monkeypatch
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.filterwarnings("ignore::UserWarning")
 @pytest.mark.parametrize("hook", ["on_fit_end", "teardown"])
-def test_a_stages_end_hooks_run_on_every_rank_in_its_group(monkeypatch, hook):
+def test_a_stages_end_hooks_run_on_every_rank_in_its_group(hook):
     """A collective in a stage's end hooks (an `all_gather` in `on_fit_end`,
     a barrier in a callback's `teardown(stage)`) runs on every rank, with
     the group whole: they run after the closing barrier, and rank 0 reaps
@@ -709,10 +727,8 @@ def test_a_stages_end_hooks_run_on_every_rank_in_its_group(monkeypatch, hook):
     strategy's teardown, which Lightning runs before those hooks: rank 1,
     waiting in the collective, was killed once the bound passed, and rank
     0's all_gather, on the destroyed group, returned its own value alone."""
-    import mushin.lightning.launchers as L
     from _ddp_tasks import BarrierOnTeardown, GatherOnFitEnd
 
-    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 3.0)
     callback = GatherOnFitEnd if hook == "on_fit_end" else BarrierOnTeardown
     Config = make_config(
         trainer=_rank_trainer([builds(callback)], max_epochs=1, fast_dev_run=True),
@@ -758,7 +774,12 @@ def test_a_rank_that_ends_uncleanly_after_the_stage_fails_its_cell(
     import mushin.lightning.launchers as L
     from _ddp_tasks import EndsUncleanAfterTheStage
 
-    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 2.0)
+    if how == "hang":
+        # Rank 1 never exits, so the reap waits out the bound before it
+        # kills it: shorter than the product's 60 s, but comfortably above
+        # how long a clean rank (cell 1's) takes to exit after its stage on
+        # a loaded machine (seconds), which this bound applies to too.
+        monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 30.0)
     trainer = _rank_trainer(
         [
             builds(
