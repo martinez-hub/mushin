@@ -944,11 +944,18 @@ def judge_record(
       every record it writes. Such a record newer than the snapshot is
       ``late``: `show` lists it as a row of another run than the latest;
     - ``keyed_by_record`` is True when the record stands, names a run and
-      the snapshot names another, and the record's run is ``latest_run``
-      (any run, when ``latest_run`` is None): only a driver that recorded a
-      job that ended before its runner started, and could not replace an
-      earlier run's snapshot, leaves such a pair, so the cell is the one the
-      record names, not the snapshot's config's.
+      the snapshot names another, whichever run is ``latest_run``: the
+      record's job wrote no snapshot of its own there, so the snapshot is
+      another run's, of whatever cell that run put in the dir, and the cell
+      is the one the record names, not the snapshot's config's. A driver
+      that recorded a job that ended before its runner started, and could
+      not replace an earlier run's snapshot, leaves such a pair; so does a
+      run with ``hydra.output_subdir=null`` (its jobs write no snapshot) in
+      a dir where an earlier run left one. A run after either changes
+      neither file, so it cannot change whose cell the dir holds. A reader
+      of the latest run's cells never takes such a dir when neither file
+      names ``latest_run`` (`latest_run_dirs` leaves it out); the MCP
+      server, which serves every run in a reused dir, does.
 
     A snapshot that names no run (from before the stamp) says nothing, nor,
     beside one that names another run than ``latest_run``, does a record
@@ -978,9 +985,52 @@ def judge_record(
         and isinstance(run, str)
         and isinstance(stamp, str)
         and stamp != run
-        and (latest_run is None or run == latest_run)
     )
     return RecordJudgement(record, True, keyed)
+
+
+def run_failed_cell(
+    cells: dict,
+    cell_dir,
+    snapshot: Path | None,
+    manifest_mtime: float,
+    *,
+    key: str | None = None,
+) -> tuple[str, dict] | None:
+    """The sweep manifest's verdict that ``cell_dir`` holds a failed cell of
+    the run whose Hydra ``snapshot`` (``<dir>/<output_subdir>/hydra.yaml``;
+    None when the run writes none) is there, for a dir with no record of
+    that cell that stands (`judge_record`): its job died after Hydra's
+    snapshot and before its first record, or a late job of an earlier run
+    wrote over its record. The one rule a reload, `show` and its siblings,
+    and the MCP server's ``get_failures`` take, so each lists the cell
+    failed, or none does.
+
+    ``(key, entry)`` of the manifest's entry (``cells``, as
+    `Manifest.load_or_new` reads them, of a file written at
+    ``manifest_mtime``) when it is the one entry that names this dir, it
+    says failed, and the manifest is not older than the snapshot: the run
+    that wrote the snapshot wrote the manifest after it (a run that raises,
+    or is killed, writes none, and an earlier run's is older). ``key``, for
+    a caller that knows the dir's cell (a reload, from its config), must be
+    that entry's. None otherwise: no verdict on the cell, which has not run
+    as far as anything recorded says."""
+    if snapshot is None:
+        return None
+    name = Path(cell_dir).name
+    # Only the entry that names the dir: a damaged manifest that gives one
+    # dir to two cells says nothing of either.
+    named = [(k, e) for k, e in cells.items() if e.get("dir") == name]
+    if len(named) != 1:
+        return None
+    found, entry = named[0]
+    if (key is not None and key != found) or entry.get("status") != "failed":
+        return None
+    try:
+        written = Path(snapshot).stat().st_mtime
+    except OSError:  # no snapshot to date it by: not shown to be this run's
+        return None
+    return (found, entry) if manifest_mtime >= written else None
 
 
 def latest_run_dirs(

@@ -190,12 +190,14 @@ def _sweeps(draw, max_steps=4):
     return steps
 
 
-def _launch(wd: Path, step: _Step, workflow=_Planned):
+def _launch(wd: Path, step: _Step, workflow=_Planned, overrides=()):
     _PLAN.clear()
     _PLAN.update(step.outcomes)
     _CALLS.clear()
     wf = workflow()
     kwargs = dict(x=multirun(step.grid), working_dir=str(wd), on_error="nan")
+    if overrides:
+        kwargs["overrides"] = list(overrides)
     if step.resume:
         kwargs["resume"] = True
     if step.sample is not None:
@@ -577,6 +579,87 @@ def test_the_mcp_server_says_whose_config_a_dir_keyed_by_its_record_pairs(
     assert ".hydra/config.yaml" not in runs[1].errors
 
 
+#: A run whose jobs write no Hydra snapshot: a dir it reuses keeps the one
+#: an earlier run wrote there, perhaps of another cell, beside its record.
+_NO_SNAPSHOT = ("hydra.output_subdir=null",)
+
+
+def test_a_later_run_leaves_a_record_beside_another_cells_snapshot_unpaired(
+    tmp_path,
+):
+    """A run with `hydra.output_subdir=null` over a reordered grid leaves its
+    record of x=1 in dir 1 beside the first run's snapshot of x=2. The MCP
+    server serves that config without the record's metrics, saying they are
+    another cell's, and still does after a third run that rewrites only dir
+    0: a later run changes neither file, so not whose cell dir 1 holds.
+
+    Regression: unreleased (K1): a record beside another run's snapshot was
+    keyed by the cell it names only while its run was the latest, so after
+    the third run the server served x=2's config with x=1's metrics."""
+    try:
+        from mushin.mcp import server
+    except ImportError:
+        pytest.skip("the `mcp` extra is not installed")
+
+    def served() -> dict:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return {int(r.cfg.x): r for r in server._load_runs(wd)}
+
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step([1, 2], {1: "ok", 2: "ok"}))
+    _launch(wd, _Step([2, 1], {1: "ok", 2: "ok"}), overrides=_NO_SNAPSHOT)
+    assert read_cell_status(wd / "1")["combo"] == {"x": 1}
+    for later in (None, [3]):
+        if later is not None:
+            _launch(wd, _Step(later, {x: "ok" for x in later}))
+        runs = served()
+        assert set(runs) == ({1, 2} if later is None else {3, 2}), runs
+        dir_1 = runs[2]
+        assert "mushin_metrics" not in dir_1.metrics, (later, dir_1.metrics)
+        assert "of another cell" in dir_1.errors[METRICS_FILE], dir_1.errors
+
+
+@settings(_SETTINGS, max_examples=min(settings.default.max_examples, 15))
+@given(
+    runs=st.lists(
+        st.tuples(
+            st.lists(st.sampled_from(_POOL), min_size=1, max_size=3, unique=True),
+            st.booleans(),  # the run writes no snapshot (`_NO_SNAPSHOT`)
+        ),
+        min_size=1,
+        max_size=3,
+    )
+)
+@example(runs=[([1, 2], False), ([2, 1], True), ([3], False)])  # K1
+@example(runs=[([1, 2], False), ([2, 1], True), ([1, 2], True)])
+def test_the_mcp_server_pairs_a_config_only_with_its_own_cells_metrics(tmp_path, runs):
+    """Run any sweeps into one working_dir, any of them writing no Hydra
+    snapshot: after each run, the MCP server serves a run's metrics only
+    with the config of the cell that computed them, and a run it serves
+    without its metrics file says why, whichever run is the latest.
+
+    Regression: unreleased (K1): see the test above."""
+    try:
+        from mushin.mcp import server
+    except ImportError:
+        pytest.skip("the `mcp` extra is not installed")
+    wd = _fresh(tmp_path)
+    for grid, bare in runs:
+        step = _Step(grid, {x: "ok" for x in grid})
+        _launch(wd, step, overrides=_NO_SNAPSHOT if bare else ())
+        if not any(wd.glob("*/.hydra")):
+            continue  # no snapshot yet: the server finds no run to serve
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            served = server._load_runs(wd)
+        for r in served:
+            if "mushin_metrics" in r.metrics:
+                assert r.metrics["mushin_metrics"]["v"] == _value(int(r.cfg.x))
+            else:
+                assert METRICS_FILE in r.errors, (r.cfg, r.errors)
+
+
 def _mcp_pairs(wd: Path) -> set | None:
     """The (x, v) pairs the MCP server serves for ``wd``'s runs: each run's
     config with its metrics (None without the `mcp` extra)."""
@@ -613,7 +696,8 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     keeps its result; `show` lists the same cells of the latest run, with
     the same values, and the earlier record, when it is the newer, as a row
     of another run (as it lists a late job's record), never the latest
-    run's. So too when the earlier sweep's record names no run, as one of a
+    run's, while `best`, `diff` and the export read the latest run's cells
+    alone. So too when the earlier sweep's record names no run, as one of a
     mushin from before runs were named does (``unnamed``): the latest run
     stamps every record it writes.
 
@@ -627,8 +711,10 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     no run, which was judged by its age alone. Regression: unreleased (N-A):
     the MCP server judged the record by its age alone, so a copy without
     file times served the dead cell's config with the earlier record's
-    metrics."""
+    metrics. Regression: unreleased (L4): `best`, `diff` and the export took
+    the newer earlier record for one of the latest run's cells."""
     import mushin
+    from mushin import export
 
     first, second, dead = case
     n = len(first)
@@ -676,14 +762,28 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     )
     assert shown.progress.earlier == len(late)
     assert shown.progress.completed == len(second) - len(dead)
+    # The earlier record is labelled another run's, in a `run` column only
+    # then; `best`, `diff` and the export read the latest run's cells
+    # alone, as a reload does (L4).
+    assert any("run" in r for r in shown.rows) == bool(late)
+    live = {x: _value(x) for i, x in enumerate(second) if i not in dead}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compared = mushin.diff(wd, wd)
+        exported = export.table(wd).splitlines()[1:]
+        try:
+            top = mushin.best(wd, "v").value
+        except ValueError:  # no completed cell
+            top = None
+    assert sorted(r["x"] for r in compared.rows) == sorted(live)
+    assert sorted(exported) == sorted(f"{x},completed,{v}" for x, v in live.items())
+    assert top == (max(live.values()) if live else None)
     # The MCP server serves the same cells of the latest run with the same
     # values, a reload's, and never pairs a dead cell's config with the
     # earlier record beside it.
     served = _mcp_pairs(wd)
     if served is not None:
-        assert served == {
-            (x, _value(x)) for i, x in enumerate(second) if i not in dead
-        }, served
+        assert served == set(live.items()), served
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))

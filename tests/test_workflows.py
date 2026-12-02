@@ -1857,6 +1857,20 @@ def test_a_sweep_loaded_without_metrics_knows_it_is_incomplete(tmp_path):
         assert loader.skipped == [] and loader.is_complete is False
 
 
+def _as_before_status_sidecars(wd) -> None:
+    """``wd``'s sweep as a mushin from before status sidecars left it: no
+    cell records, and no run named in its snapshots or its multirun.yaml
+    (run ids came later still). A dir with no record whose snapshot names a
+    run is instead a job that died before its first record."""
+    import re
+
+    for status_file in wd.glob("*/mushin_cell_status.json"):
+        status_file.unlink()
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        text = path.read_text()
+        path.write_text(re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+
+
 def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     """Such a sweep has only the end-of-run manifest: its failed cell must stay
     a failure, and a completed cell whose metrics file holds `{}` a result."""
@@ -1875,8 +1889,7 @@ def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     wd = tmp_path / "s"
     with pytest.warns(UserWarning, match="failed"):
         W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan")
-    for status_file in wd.glob("*/mushin_cell_status.json"):
-        status_file.unlink()
+    _as_before_status_sidecars(wd)
     (wd / "2" / "mushin_metrics.json").write_text(json.dumps({}))
 
     loader = W().load_from_dir(wd, None)
@@ -1886,8 +1899,7 @@ def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     # Loaded with metrics: the `{}` file is a result too.
     wd2 = tmp_path / "s2"
     W().run(a=multirun([1, 3]), working_dir=str(wd2))
-    for status_file in wd2.glob("*/mushin_cell_status.json"):
-        status_file.unlink()
+    _as_before_status_sidecars(wd2)
     loader = W().load_from_dir(wd2, "mushin_metrics.json")
     assert loader.failures == [] and loader.skipped == []
     assert loader.is_complete is True

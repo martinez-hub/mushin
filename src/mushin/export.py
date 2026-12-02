@@ -31,6 +31,10 @@ def table(root, *, path=None, metrics: list[str] | None = None):
     """Export a sweep's cells as CSV: one row per cell with its swept params,
     ``status``, and metrics.
 
+    The cells are the latest run's, as ``mushin.best`` reads them: a record
+    another run wrote in one of its dirs (a late job of an earlier run,
+    which ``mushin.show`` lists as that run's row) is not exported.
+
     Parameters
     ----------
     root :

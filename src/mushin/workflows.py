@@ -7138,6 +7138,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         job_metrics: list[Any] | None,
         judged: list | None = None,
         refused: dict[int, str] | None = None,
+        manifest: tuple[dict, float] | None = None,
     ) -> None:
         """Rebuild `failures` and `skipped` for a sweep loaded from disk.
 
@@ -7165,20 +7166,28 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         result to why (its metrics file is not the one the record wrote,
         `_cells_without_result`): its cell failed, with that reason. It is
         found here, with one warning, when None.
+
+        A job dir with no record is read by `_recordless`: its run's
+        manifest calls its cell failed, or its job died before its first
+        record, or it is a cell of a sweep from before records, as above.
+        ``manifest`` is the sweep manifest's ``(cells, mtime)``
+        (`_reload_manifest`), as `load_metrics` read it to leave such a
+        dir's metrics unread; read here when None.
         """
         from ._resume import STATUS_FILE
-        from ._sweep_io import MANIFEST_FILE, Manifest, combo_key
+        from ._sweep_io import combo_key, run_failed_cell
 
-        try:
-            manifest_cells = Manifest.load_or_new(self.working_dir, []).cells
-            manifest_mtime = (self.working_dir / MANIFEST_FILE).stat().st_mtime
-        except Exception:  # noqa: BLE001 - the manifest is best-effort here
-            manifest_cells, manifest_mtime = {}, 0.0
+        if manifest is None:
+            manifest = self._reload_manifest()
+        manifest_cells, manifest_mtime = manifest
 
         with_result: set[str] = set()
         job_keys: dict[str, str] = {}
         dirs: dict[str, Path] = {}
         failed: set[str] = set()
+        # The failed cells only the manifest calls failed (`run_failed_cell`):
+        # no record of theirs stands to date the manifest's error by.
+        by_manifest: set[str] = set()
         reasons: dict[str, str] = {}
         if job_metrics is None:
             job_metrics = [None] * len(self.cfgs)
@@ -7219,23 +7228,35 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353).
             job_keys[key] = job_key
+            snapshot = (
+                None
+                if self.output_subdir is None
+                else dir_ / f"{self.output_subdir}/hydra.yaml"
+            )
             if another_runs:
-                # Its job died before its first record. The manifest knows
-                # how it ended when this run wrote it, after Hydra's snapshot
-                # (an earlier run's would call the earlier cell completed);
-                # in the same tick of a coarse clock counts as after.
-                entry = manifest_cells.get(job_key, {})
-                snapshot = dir_ / f"{self.output_subdir}/hydra.yaml"
-                ours = manifest_mtime >= _mtime(snapshot)
-                if (
-                    ours
-                    and entry.get("dir") == dir_.name
-                    and (entry.get("status") == "failed")
-                ):
+                # Its job died before its first record, or a late job of an
+                # earlier run wrote over it. The manifest knows how it ended
+                # when this run wrote it, after Hydra's snapshot (an earlier
+                # run's would call the earlier cell completed): the rule the
+                # views and the MCP server take too (`run_failed_cell`).
+                verdict = run_failed_cell(
+                    manifest_cells, dir_, snapshot, manifest_mtime, key=job_key
+                )
+                if verdict is not None:
                     failed.add(key)
+                    by_manifest.add(key)
                 dirs[key] = dir_
                 continue
             status = (sidecar or {}).get("status")
+            if sidecar is None and (how := self._recordless(i, manifest, job_key)):
+                # No record, and none is coming (`_recordless`): its run's
+                # manifest calls the cell failed, or its job died before its
+                # first record and nothing says how it ended (not run).
+                if how == "failed":
+                    failed.add(key)
+                    by_manifest.add(key)
+                dirs[key] = dir_
+                continue
             if sidecar is None:  # a sweep from before sidecars: ask the manifest
                 entry = manifest_cells.get(job_key, {})
                 if entry.get("dir") == dir_.name:
@@ -7270,9 +7291,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if key in failed:
                 # The manifest's error text, if it describes this attempt: it
                 # lists this dir, and was written after the cell's status (a
-                # resume killed before its own manifest leaves the old one).
+                # resume killed before its own manifest leaves the old one),
+                # or, for a cell only the manifest calls failed, after its
+                # snapshot, as `run_failed_cell` found: a late record of an
+                # earlier run there is newer than the manifest, and is not
+                # the cell's status.
                 entry = manifest_cells.get(job_keys.get(key, key), {})
-                current = (
+                current = key in by_manifest or (
                     entry.get("dir") == dir_.name
                     and _mtime(dir_ / STATUS_FILE) <= manifest_mtime
                 )
@@ -7305,6 +7330,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         is not loaded either: no task of that attempt wrote it, so the cell
         stays completed with no metrics, with one warning; other files the
         task wrote load as before.
+
+        A job dir with no status record that reads loads no metrics when its
+        run's manifest calls its cell failed, or its Hydra snapshot names a
+        run, which records every cell it runs: its job died after Hydra's
+        snapshot and before its first record, and the cell is failed (with
+        the manifest's error) or not run. Only a cell of a sweep from before
+        records loads its metrics without a record, as one that completed;
+        a missing file there raises ``FileNotFoundError``, naming the dir.
 
         Parameters
         ----------
@@ -7360,8 +7393,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._sweep_io import METRICS_FILE, metrics_not_recorded
 
         # Each record judged once (`_judged`), for loading its metrics here
-        # and for keying the cell they belong to.
+        # and for keying the cell they belong to; and the manifest read once,
+        # for a dir with no record (`_recordless`).
         judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
+        manifest = self._reload_manifest()
         job_metrics: list[Any] = []
         # Why each completed cell that has no result has none, and why a
         # metrics file beside a record that says its task wrote none is not
@@ -7379,6 +7414,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # has a cell whose record is another run's (`_judged`).
             record, another_runs = judged[i].record, not judged[i].stands
             status = (record or {}).get("status")
+            # A dir with no record of a run that records every cell (its job
+            # died before its first record), or whose run's manifest calls
+            # its cell failed, has no result either (`_recordless`): only a
+            # cell of a sweep from before records loads one without a record.
+            if record is None and self._recordless(i, manifest):
+                job_metrics.append(None)
+                continue
             if another_runs or status in (
                 "failed",
                 "skipped",
@@ -7419,7 +7461,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     continue
                 if not files:
                     hint = ""
-                    if (
+                    if record is None:
+                        hint = (
+                            f" ({str(dir_)!r} holds no status record that "
+                            "reads, and no Hydra snapshot there names a run, "
+                            "so it is read as a completed cell of a sweep from "
+                            "before records, whose metrics file is lost: its "
+                            "sweep's manifest does not say it failed)"
+                        )
+                    elif (
                         Path(name) == Path(METRICS_FILE)
                         and (record or {}).get("status") == "completed"
                         and "run_id" not in (record or {})
@@ -7448,13 +7498,50 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # and drop data cached from an earlier load so `to_xarray` rebuilds
             # it from these metrics and the two agree.
             self._metrics_by_combo = {}
-            self._record_cells_without_result(job_metrics, judged, refused)
+            self._record_cells_without_result(job_metrics, judged, refused, manifest)
         else:
             self._fail_cells_without_result(refused, judged)
         self._warn_not_recorded(refused, judged)
         self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
+
+    def _reload_manifest(self) -> tuple[dict, float]:
+        """The sweep manifest's ``(cells, mtime)`` as a reload reads it, or
+        ``({}, 0.0)`` when there is none to read: it is best-effort here."""
+        from ._sweep_io import MANIFEST_FILE, Manifest
+
+        try:
+            cells = Manifest.load_or_new(self.working_dir, []).cells
+            return cells, (self.working_dir / MANIFEST_FILE).stat().st_mtime
+        except Exception:  # noqa: BLE001 - the manifest is best-effort here
+            return {}, 0.0
+
+    def _recordless(
+        self, i: int, manifest: tuple[dict, float], key: str | None = None
+    ) -> str | None:
+        """How job dir ``i``, which holds no status record, is read:
+        ``"failed"`` when its run's manifest (``manifest``, `_reload_manifest`)
+        calls its cell failed, by the rule every reader takes
+        (`_sweep_io.run_failed_cell`; ``key`` is the cell's, when known);
+        else ``"not run"`` when its Hydra snapshot names a run, which records
+        every cell it runs, so its job died after Hydra's snapshot and before
+        its first record, and nothing says how it ended; else None: a cell of
+        a sweep from before records, which loads its metrics as one that
+        completed, and takes its status from the manifest."""
+        from ._resume import snapshot_run_stamp
+        from ._sweep_io import run_failed_cell
+
+        if self.output_subdir is None:
+            return None  # no snapshot to tell a dead job by
+        dir_ = (self.multirun_working_dirs or ())[i]
+        snapshot = dir_ / f"{self.output_subdir}/hydra.yaml"
+        cells, mtime = manifest
+        if run_failed_cell(cells, dir_, snapshot, mtime, key=key) is not None:
+            return "failed"
+        if snapshot_run_stamp(snapshot) is not None:
+            return "not run"
+        return None
 
     def _cells_without_result(self, judged: list) -> dict[int, str]:
         """``{job index: why}`` of the completed cells whose record stands

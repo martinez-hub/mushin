@@ -1344,6 +1344,62 @@ def test_config_keys_equal_only_as_text_are_not_merged(tmp_path):
     assert ".hydra/config.yaml" in described["unreadable"]["0"]
 
 
+def test_a_config_keeps_its_key_clash_reason_beside_the_same_cell_note(tmp_path):
+    """A config with keys equal only as text, which is another run's
+    snapshot beside the latest run's completed record of the same cell: its
+    `config_error` gives both reasons, the left-out keys and that the config
+    is the other run's, joined with "; ", and the record's metrics are
+    served.
+
+    Regression: unreleased (L6): the same-cell note replaced the key-clash
+    reason, so `get_config` left keys out without saying why."""
+    import os
+
+    from mushin._resume import write_cell_status
+    from mushin._sweep_io import write_metrics_sidecar
+    from mushin.mcp.server import _get_config, _get_metrics
+
+    sweep = tmp_path / "sweep"
+    cell = sweep / "0"
+    (cell / ".hydra").mkdir(parents=True)
+    (sweep / "multirun.yaml").write_text("hydra:\n  job:\n    mushin_run_id: runB\n")
+    # Run A's snapshot of the cell, written before run B's record.
+    (cell / ".hydra" / "hydra.yaml").write_text(
+        "hydra:\n  job:\n    num: 0\n    mushin_run_id: runA\n"
+    )
+    (cell / ".hydra" / "config.yaml").write_text("lr: 0.1\n1: int-key\n'1': str-key\n")
+    old = cell.stat().st_mtime - 100
+    for f in (cell / ".hydra").iterdir():
+        os.utime(f, (old, old))
+    digest = write_metrics_sidecar(cell, {"acc": 0.9})
+    write_cell_status(
+        cell,
+        status="completed",
+        combo={"lr": 0.1},
+        run_id="runB",
+        metrics=digest,
+        job_num=0,
+        choices={},
+        attempt=1,
+    )
+
+    out = _get_config(sweep)
+    metrics = _get_metrics(sweep)
+    if out["config"] is None:
+        # An OmegaConf that refuses such keys (2.4) reads no config: its read
+        # error is the reason, and with no config to compare the record's
+        # cell with, its metrics are not served.
+        assert out["config_error"].startswith("YamlReadError"), out
+        assert metrics["per_run"] == [{}]
+        return
+    assert out["config"] == {"lr": 0.1}
+    clash, note = out["config_error"].split("; ")
+    assert "1, '1' at its top level" in clash and "equal only as text" in clash
+    assert "'runA'" in note and "'runB'" in note and "may differ" in note
+    assert metrics["per_run"] == [{"mushin_metrics": {"acc": 0.9}}]
+    assert metrics["unreadable"] == {"0": {".hydra/config.yaml": out["config_error"]}}
+
+
 # Keys a .pt file or a YAML config can hold, several equal as text.
 _CLASHING_KEYS = st.one_of(
     st.integers(0, 2), st.sampled_from(["0", "1", "a", "True"]), st.booleans()

@@ -88,7 +88,23 @@ manifest instead, and where an earlier sweep's job dirs can then stand in for
 cells the new sweep has not run yet; give each sweep its own `working_dir`
 (resuming it is fine). A cell two dirs hold (a copy of a cell dir) is read
 once, by every reader alike: from the dir the sweep's manifest lists for it,
-else the one with the newest record, with a warning naming the others.
+else the one with the newest record, with a warning naming the others. A
+record an earlier run wrote in a dir of the latest run after that run's job
+started there (a late job of the earlier run, or a copy of the sweep that
+did not keep its files' times) is no result of the latest run: a reload,
+`collect`, the MCP server, `best`, `diff` and the export give that dir none,
+and `mushin.show` lists the record as the earlier run's row, in a `run`
+column it adds to name each row's run. When the latest run's manifest says
+that dir's cell failed, every reader lists the cell failed: the reload, with
+the manifest's error, `show`, `diff`, the export, and the MCP server's
+`get_failures`, with the error too. So too for a cell whose job died after
+Hydra wrote its snapshot and before the cell recorded anything, whether its
+dir kept an earlier run's record or holds none (a SLURM job killed before
+mushin's runner started); when the manifest says nothing of it (the run was
+killed too), every reader counts it not run. Such a
+row's swept values come from the cell's Hydra snapshot, or are text when
+the snapshot does not give them as the manifest names the cell (a swept
+value written as an interpolation).
 
 ## Resume: fill only the failed cells
 

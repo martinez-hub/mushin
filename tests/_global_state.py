@@ -27,7 +27,9 @@ and the modules that make it. An allowance can outlive its cause (a library
 stops setting its variable), so the guard records the allowances that
 excused a change, and ``--check-allowances`` (the nightly workflow's full
 run passes it) fails the run on one whose module was imported but whose
-change never happened: remove that entry.
+change never happened: remove that entry. Only the guard's own judgement
+of a test records an allowance: a test of the guard that judges snapshots it
+made up must not make an allowance look live.
 """
 
 from __future__ import annotations
@@ -162,8 +164,9 @@ def _registries() -> dict[str, dict[Any, Allowed]]:
     }
 
 
-#: The allowances that excused a change in this process, as
-#: ``(registry, key)``.
+#: The allowances that excused a change a test made in this process, as
+#: ``(registry, key)``: recorded by the guard's fixture alone (``leaks(...,
+#: record=True)``), never by a test that calls `leaks` on made-up snapshots.
 FIRED: set[tuple[str, Any]] = set()
 
 
@@ -294,27 +297,37 @@ def _allowance(facet: str, key: Any, before: Any, after: Any) -> tuple | None:
     return None
 
 
-def _allowed(facet: str, key: Any, before: Any, after: Any) -> str | None:
-    """Why the change of ``key`` in ``facet`` is not a leak, or None; the
-    allowance that says so is recorded as fired."""
+def _allowed(
+    facet: str, key: Any, before: Any, after: Any, *, record: bool = False
+) -> str | None:
+    """Why the change of ``key`` in ``facet`` is not a leak, or None; with
+    ``record``, the allowance that says so is recorded as fired."""
     found = _allowance(facet, key, before, after)
     if found is None:
         return None
-    FIRED.add(found)
+    if record:
+        FIRED.add(found)
     registry, name = found
     return _registries()[registry][name].reason
 
 
-def leaks(before: dict, after: dict) -> list[tuple[str, Any, Any, Any]]:
+def leaks(
+    before: dict, after: dict, *, record: bool = False
+) -> list[tuple[str, Any, Any, Any]]:
     """Each ``(facet, key, value before, value after)`` that changed and is
-    not allowed; ``_MISSING`` stands for an absent key."""
+    not allowed; ``_MISSING`` stands for an absent key. ``record`` records
+    each allowance that excused a change as fired (`FIRED`): only the
+    guard's fixture passes it, as only its snapshots are of the live state.
+    A test of the guard judges snapshots it made up, and an allowance they
+    excuse would otherwise look live to ``--check-allowances`` while no
+    library makes its change any more."""
     found = []
     for facet, old in before.items():
         new = after[facet]
         for key in old.keys() | new.keys():
             was, now = old.get(key, _MISSING), new.get(key, _MISSING)
             same = was == now if facet in _BY_VALUE else was is now
-            if not same and _allowed(facet, key, was, now) is None:
+            if not same and _allowed(facet, key, was, now, record=record) is None:
                 found.append((facet, key, was, now))
     return sorted(found, key=lambda leak: (leak[0], str(leak[1])))
 
@@ -407,7 +420,7 @@ def _restore(found: list[tuple[str, Any, Any, Any]]) -> None:
 def _no_global_state_leaks() -> Iterator[None]:
     before = snapshot()
     yield
-    found = leaks(before, snapshot())
+    found = leaks(before, snapshot(), record=True)
     if found:
         _restore(found)
         pytest.fail(

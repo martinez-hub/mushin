@@ -46,9 +46,10 @@ _SETTINGS = settings(
 )
 _STATUSES = ("completed", "failed", "running", "skipped")
 # The columns the views add beside the swept params and metrics (`status`;
-# with ``show(jobs=True)`` `job`, `host` and `logs`; `deltas` in `diff`): the
-# names a param or metric may share with them.
-_ADDED = ("status", "deltas", "job", "host", "logs")
+# `run` in `show` beside a row of another run; with ``show(jobs=True)``
+# `job`, `host` and `logs`; `deltas` in `diff`): the names a param or metric
+# may share with them.
+_ADDED = ("status", "run", "deltas", "job", "host", "logs")
 # A Hydra key: no space or parenthesis, which the renamed columns rely on.
 _IDENT = st.from_regex(r"[a-z_][a-z0-9_]{0,5}", fullmatch=True)
 _PARAM_NAMES = st.one_of(st.sampled_from([*_ADDED, "lr", "seed"]), _IDENT)
@@ -70,22 +71,38 @@ def _fresh(tmp_path) -> Path:
 
 
 def _write_cell(
-    root: Path, name: str, combo: dict, status="completed", metrics=None
+    root: Path,
+    name: str,
+    combo: dict,
+    status="completed",
+    metrics=None,
+    *,
+    run: tuple[str, str] | None = None,
 ) -> Path:
     """One cell as a sweep leaves it: its record, and its metrics file when
     it has metrics, written by mushin's own writers. A numeric ``name`` is
     the cell's job number too, as Hydra names a job's dir: two cells of one
     sweep can share a combo (an interpolated axis, #386) and stay two cells
     by their job numbers, where dirs with one combo and no job number are
-    copies of one cell, of which the views read one."""
+    copies of one cell, of which the views read one. ``run`` is ``(the run
+    the record names, the run its Hydra snapshot names)``, the record
+    written after the snapshot; None writes neither run nor snapshot."""
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
     # A sweep's job records its number with its config-group choices
     # (none here), never one without the other.
     job = {"job_num": int(name), "choices": {}} if name.isdigit() else {}
+    if run is not None:
+        (d / ".hydra").mkdir(exist_ok=True)
+        snapshot = d / ".hydra" / "hydra.yaml"
+        snapshot.write_text(f"hydra:\n  job:\n    mushin_run_id: {run[1]}\n")
+        job["run_id"] = run[0]
     write_cell_status(d, status=status, combo=combo, attempt=1, **job)
     if metrics:
         write_metrics_sidecar(d, metrics)
+    if run is not None:
+        t = snapshot.stat().st_mtime_ns + 10**9
+        os.utime(d / STATUS_FILE, ns=(t, t))
     return d
 
 
@@ -127,8 +144,10 @@ def _metric_names(draw, params: list[str]) -> list[str]:
 
 @st.composite
 def _sweeps(draw):
-    """``(cells, jobs)``: cells as ``(combo, status, metrics)``, each in its
-    own numbered dir, all over the same swept params; ``jobs`` is `show`'s."""
+    """``(cells, jobs, late)``: cells as ``(combo, status, metrics)``, each
+    in its own numbered dir, all over the same swept params; ``jobs`` is
+    `show`'s; ``late``, None or the index of the cell whose record an
+    earlier run wrote late, in a dir of the latest run (`_write_sweep`)."""
     params = draw(st.lists(_PARAM_NAMES, min_size=1, max_size=4, unique=True))
     metrics = draw(_metric_names(params))
     cells = []
@@ -138,18 +157,48 @@ def _sweeps(draw):
         cells.append(
             (combo, draw(st.sampled_from(_STATUSES)), {m: draw(_VALUES) for m in names})
         )
-    return cells, draw(st.booleans())
+    late = draw(st.none() | st.integers(0, len(cells) - 1))
+    return cells, draw(st.booleans()), late
 
 
-def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
-    """Every row holds one column per swept param, then ``status`` (and the
-    job columns with ``jobs``), then one per metric, each named after what it
-    holds (its own name, or that name with a suffix), so no value was
-    written over another; and the rows hold the cells' values, as a
-    multiset. Returns the column names."""
+#: The runs `_write_sweep` names: the latest, and an earlier one.
+_LATEST, _EARLIER = "a1b2c3d4e5f6", "0f9e8d7c6b5a"
+
+
+def _write_sweep(root: Path, cells, late) -> list:
+    """``cells`` (`_sweeps`') in ``root``, and the `run` each row of `show`
+    then has, by cell (None for a table without that column). With ``late``
+    an index, the sweep's multirun.yaml names run `_LATEST`, whose Hydra
+    snapshot every dir holds, and the records name it too, but the late
+    one's, which `_EARLIER` wrote after that snapshot: a late job's."""
+    if late is not None:
+        (root / "multirun.yaml").write_text(
+            f"hydra:\n  job:\n    mushin_run_id: {_LATEST}\n"
+        )
+    labels = []
+    for i, (combo, status, ms) in enumerate(cells):
+        run = None if late is None else (_EARLIER if i == late else _LATEST, _LATEST)
+        _write_cell(root, str(i), combo, status, ms, run=run)
+        labels.append(None if run is None else run[0][:8])
+    return labels
+
+
+def _assert_rows_keep_every_value(
+    rows: list[dict], cells, jobs: bool, runs: list | None = None
+) -> list:
+    """Every row holds one column per swept param, then ``status`` (then
+    ``run``, given ``runs``, each cell's; and the job columns with
+    ``jobs``), then one per metric, each named after what it holds (its own
+    name, or that name with a suffix), so no value was written over
+    another; and the rows hold the cells' values, as a multiset. Returns the
+    column names."""
     params = _union(c[0] for c in cells)
     metrics = _union(c[2] for c in cells)
-    added = ["status", *(("job", "host", "logs") if jobs else ())]
+    added = [
+        "status",
+        *(("run",) if runs is not None else ()),
+        *(("job", "host", "logs") if jobs else ()),
+    ]
     width = len(params) + len(added) + len(metrics)
     got = []
     for row in rows:
@@ -164,6 +213,7 @@ def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
                 (
                     tuple(row[k] for k in keys[: len(params)]),
                     row["status"],
+                    row.get("run") if runs is not None else None,
                     tuple(row[k] for k in metric_keys),
                 )
             )
@@ -173,10 +223,11 @@ def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
             (
                 tuple(combo.get(p) for p in params),
                 status,
+                runs[i] if runs is not None else None,
                 tuple(ms.get(m) for m in metrics),
             )
         )
-        for combo, status, ms in cells
+        for i, (combo, status, ms) in enumerate(cells)
     ]
     assert sorted(got) == sorted(expected)
     return list(rows[0]) if rows else []
@@ -194,6 +245,7 @@ def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
             ({"status": "a"}, "running", {"status": -1.0}),
         ],
         False,
+        None,
     )
 )
 @example(
@@ -203,34 +255,62 @@ def _assert_rows_keep_every_value(rows: list[dict], cells, jobs: bool) -> list:
             ({"lr": 0.01}, "completed", {"lr": 0.02, "loss": 1.0}),
         ],
         False,
+        None,
     )
 )
 @example(
     sweep=(
         [({"lr": 0.1}, "completed", {"lr": 4.0, "lr (metric)": 3.0})],
         True,
+        None,
+    )
+)
+# A late record of an earlier run beside a param and a metric named `run`
+# (L4): `show`'s `run` column moves them aside, and the export, which leaves
+# the late record out, has no `run` column to move them for.
+@example(
+    sweep=(
+        [
+            ({"run": 1}, "completed", {"run": 2.0}),
+            ({"run": 3}, "completed", {"run": 4.0, "run (metric)": 5.0}),
+        ],
+        True,
+        0,
     )
 )
 def test_show_and_export_never_overwrite_a_column(tmp_path, sweep):
-    """`show` (with or without its job columns) and the CSV export give each
-    swept param, the cell status and each metric a column of its own,
-    whatever they are called, so every value of every cell survives; and the
-    export's header and rows are `show`'s.
+    """`show` (with or without its job columns, and with the `run` column
+    it adds beside a row of another run) and the CSV export give each swept
+    param, the cell status and each metric a column of its own, whatever
+    they are called, so every value of every cell survives; and the
+    export's header and rows are `show`'s, but for a late record of an
+    earlier run, which `show` lists as that run's row and the export leaves
+    out: they are those of `show` of the sweep without it.
 
     Regression: 0.18.1 (#317): a swept param named `status` was overwritten
     by the cell status, and a metric already named `<name> (metric)` by the
     renamed metric; 0.10.1 (#147): a metric named like a swept param
     overwrote the param."""
-    cells, jobs = sweep
+    cells, jobs, late = sweep
     root = _fresh(tmp_path)
-    for i, (combo, status, ms) in enumerate(cells):
-        _write_cell(root, str(i), combo, status, ms)
+    labels = _write_sweep(root, cells, late)
+    runs = None if late is None else labels
 
-    _assert_rows_keep_every_value(mushin.show(root, jobs=jobs).rows, cells, jobs)
-    shown = mushin.show(root).rows
-    columns = _assert_rows_keep_every_value(shown, cells, jobs=False)
+    _assert_rows_keep_every_value(mushin.show(root, jobs=jobs).rows, cells, jobs, runs)
+    _assert_rows_keep_every_value(mushin.show(root).rows, cells, False, runs)
+    if late is not None:
+        # The sweep as the latest run alone left it: no late record.
+        without = _fresh(tmp_path)
+        rest = [c for i, c in enumerate(cells) if i != late]
+        _write_sweep(without, rest, None)
+        shown = mushin.show(without).rows
+        columns = _assert_rows_keep_every_value(shown, rest, jobs=False)
+    else:
+        shown = mushin.show(root).rows
+        columns = _assert_rows_keep_every_value(shown, cells, jobs=False)
     header, *body = _csv_rows(export.table(root))
-    assert header == columns
+    if shown:
+        assert header == columns
     assert body == [[_csv_text(row[c]) for c in columns] for row in shown]
 
 
@@ -458,13 +538,22 @@ class _Grid(MultiRunMetricsWorkflow):
 def _views(root: Path) -> dict:
     """What each view lists of ``root``: show's and the export's completed
     cells as ``{x: v}`` (and every other row as ``{x: status}``), best's max
-    and min, and the cells diff aligns."""
-    rows = mushin.show(root).rows
+    and min, and the cells diff aligns. Show's rows of another run than the
+    latest are apart, as ``late`` (sorted ``(x, status, run)``), with
+    whether its table has the ``run`` column and its progress line's
+    ``earlier`` count."""
+    shown = mushin.show(root)
+    latest = None if shown.progress is None else shown.progress.run_id[:8]
+    rows = [r for r in shown.rows if r.get("run", latest) == latest]
+    late = [r for r in shown.rows if r.get("run", latest) != latest]
     header, *body = _csv_rows(export.table(root))
     exported = [dict(zip(header, line, strict=True)) for line in body]
     out = {
         "show": {r["x"]: r["v"] for r in rows if r["status"] == "completed"},
         "show_other": {r["x"]: r["status"] for r in rows if r["status"] != "completed"},
+        "late": sorted((r["x"], r["status"], r["run"]) for r in late),
+        "run_column": any("run" in r for r in shown.rows),
+        "earlier": 0 if shown.progress is None else shown.progress.earlier,
         "export": {
             int(r["x"]): float(r["v"]) for r in exported if r["status"] == "completed"
         },
@@ -501,6 +590,7 @@ def _assert_views_list(
     where ``live`` has none)."""
     other = other or {}
     views = _views(root)
+    assert views["late"] == [] and not views["run_column"]
     assert views["show"] == live and views["export"] == live
     assert views["show_other"] == other and views["export_other"] == other
     assert views["max"] == (max(live.values()) if live else None)
@@ -600,8 +690,12 @@ def _assert_agree(snapshot) -> None:
     """The views list the cells a reload reads, each as the reload has it:
     the completed ones with its values, the failed ones as it records them
     failed (as the MCP server's `get_failures` lists them), and the running ones (a killed cell, or the cell running now)
-    as cells it records as not run; and no other row."""
+    as cells it records as not run; and no other row, but `show`'s rows of
+    another run (a late record), which come with the `run` column and are
+    counted as earlier, and which no other view lists."""
     views, reloaded, failed, not_run = snapshot
+    assert views["run_column"] == bool(views["late"])
+    assert views["earlier"] == len(views["late"])
     done = {x: v for x, v in reloaded.items() if v == v}
     assert views["show"] == views["export"] == done
     assert views["show_other"] == views["export_other"]
@@ -625,6 +719,9 @@ _STEPS = st.lists(
             "end": st.sampled_from(["finish", "kill", "fail"]),
             "at": st.integers(0, 2),
             "watch": st.none() | st.integers(0, 2),
+            # A dir whose earlier record a late job of that run writes
+            # again once this run has taken the dir (`_write_late`).
+            "late": st.none() | st.integers(0, 2),
         }
     ),
     min_size=1,
@@ -637,8 +734,64 @@ def _nan_as_none(values: dict) -> dict:
     return {x: None if v != v else v for x, v in values.items()}
 
 
-def _step(grid, k, *, resume=False, end="finish", at=0, watch=None):
-    return dict(grid=grid, k=k, resume=resume, end=end, at=at, watch=watch)
+def _step(grid, k, *, resume=False, end="finish", at=0, watch=None, late=None):
+    return dict(grid=grid, k=k, resume=resume, end=end, at=at, watch=watch, late=late)
+
+
+def _held(wd: Path, late) -> tuple[Path, dict] | None:
+    """The dir ``late`` picks among ``wd``'s cell dirs, by its order, and
+    the record and metrics file in it now (None for no record to hold)."""
+    from mushin._sweep_io import METRICS_FILE
+
+    dirs = sorted(
+        (d for d in wd.glob("[0-9]*") if d.is_dir()), key=lambda d: int(d.name)
+    )
+    if late is None or not dirs:
+        return None
+    d = dirs[late % len(dirs)]
+    files = {
+        name: (d / name).read_bytes()
+        for name in (STATUS_FILE, METRICS_FILE)
+        if (d / name).is_file()
+    }
+    return (d, files) if STATUS_FILE in files else None
+
+
+def _write_late(wd: Path, held) -> tuple | None:
+    """Write ``held`` (`_held`, taken before the latest run) back in its
+    dir, after the latest run's snapshot there: what a job of the earlier
+    run that ended late writes, over a record of the latest run (completed,
+    failed, or running). Returns ``(x of the cell whose record the dir
+    held, the row show then lists)``, or None when nothing was written."""
+    from mushin._hydra import load_yaml
+    from mushin._hydra_yaml import hydra_run_stamp
+    from mushin._resume import read_cell_status, snapshot_run_stamp
+    from mushin._sweep_io import METRICS_FILE
+
+    if held is None:
+        return None
+    d, files = held
+    latest = hydra_run_stamp(load_yaml(wd / "multirun.yaml"))
+    snapshot = d / ".hydra" / "hydra.yaml"
+    record = read_cell_status(d) or {}
+    if not (
+        snapshot.is_file()
+        and snapshot_run_stamp(snapshot) == latest
+        and record.get("run_id") == latest
+    ):
+        return None
+    earlier = json.loads(files[STATUS_FILE])
+    t = snapshot.stat().st_mtime_ns + 10**9
+    for name in (STATUS_FILE, METRICS_FILE):
+        # Unlinked first: a resume's files may be hard links to what it set
+        # aside, which a write in place would change too.
+        (d / name).unlink(missing_ok=True)
+        if name in files:
+            (d / name).write_bytes(files[name])
+            os.utime(d / name, ns=(t, t))
+    run = earlier.get("run_id")
+    row = (earlier["combo"]["x"], earlier["status"], run[:8] if run else None)
+    return record["combo"]["x"], row
 
 
 @_SETTINGS
@@ -658,19 +811,37 @@ def _step(grid, k, *, resume=False, end="finish", at=0, watch=None):
         _step([0, 1, 3], 1, resume=True, end="fail", at=2, watch=0),
     ]
 )
+# A late job of the first run writes its record of x=1 (101.0) in the dir
+# the second run gave x=2 (L4), over its result or its failure (which only
+# its manifest then states, round 8c), and one of a killed run's dir over a
+# resume.
+@example(steps=[_step([1, 2], 1), _step([2, 1], 0, late=0)])
+@example(steps=[_step([1, 2], 1), _step([2, 1], 0, end="fail", at=0, late=0)])
+@example(
+    steps=[
+        _step([0, 1], 0, end="kill", at=1),
+        _step([0, 1], 1, resume=True, late=1),
+    ]
+)
 def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
     """Run any sequence of sweeps into one working_dir: fresh, then reused
     with another grid or fixed value, killed at a cell, with a failed cell
-    (`on_error="nan"`), resumed. After each one, and from inside any cell
-    while it runs, `show`, the CSV export, `best`, `diff` and the MCP
-    server's `get_failures` list exactly the cells `load_from_dir` reads,
-    with its values; and after a run that
-    finished, both give the values that run returned in-process.
+    (`on_error="nan"`), resumed, and a job of the run before it that ends
+    late, writing its record again in a dir the run took. After each one,
+    and from inside any cell while it runs, `show`, the CSV export, `best`,
+    `diff` and the MCP server's `get_failures` list exactly the cells
+    `load_from_dir` reads, with its values, but for the late record, which
+    `show` lists as the earlier run's row alone; and after a run that
+    finished, both give the values that run returned in-process, but for
+    the cell whose dir the late record took, which has none.
 
     Regression: unreleased: the views scoped a reused dir by its manifest,
     which a run writes last, so mid-run (and after a run that was killed or
     raised) they listed an earlier run's cells beside the latest run's, or
-    in place of them, where a reload read the latest run's only."""
+    in place of them, where a reload read the latest run's only.
+    Regression: unreleased (L4): `best`, `diff` and the export took a late
+    record for one of the latest run's cells, which a reload gives no
+    result."""
     wd = _fresh(tmp_path) / "s"
     for i, step in enumerate(steps):
         grid, k = step["grid"], step["k"]
@@ -679,6 +850,7 @@ def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
         {"kill": _KILL, "fail": _FAIL}.get(step["end"], set()).add((k, hit))
         if step["watch"] is not None:
             _WATCH[(k, grid[step["watch"] % len(grid)])] = wd
+        held = _held(wd, step["late"])
         wf = _Steps()
         try:
             with warnings.catch_warnings():
@@ -697,12 +869,18 @@ def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
             _KILL.clear(), _FAIL.clear(), _WATCH.clear()
         for seen in _SEEN:
             _assert_agree(seen)
+        wrote = _write_late(wd, held)
         snapshot = _snapshot(wd)
         _assert_agree(snapshot)
+        if wrote is not None:
+            # Listed as the earlier run's row; its dir holds no result.
+            assert snapshot[0]["late"] == [wrote[1]]
         if finished:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 own = _values(wf.to_xarray())
+            if wrote is not None:
+                own[wrote[0]] = math.nan
             assert _nan_as_none(snapshot[1]) == _nan_as_none(own)
 
 
@@ -791,12 +969,15 @@ def test_a_wrong_shape_manifest_reads_as_none(tmp_path, _templates, payload):
     assert views["show"] == {1: 101.0, 2: 102.0, 3: 103.0}
 
 
-def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manifest):
+def _a_job_died(
+    base: Path, templates: Path, later: str, dead, *, run_id, manifest, fresh=False
+):
     """The earlier sweep's directory as the ``later`` sweep leaves it when
     the jobs of the cells in ``dead`` die after Hydra wrote their ``.hydra/``
     snapshot and before they recorded anything: the later sweep's
     multirun.yaml and other cells, and in each dead dir its snapshot over the
-    earlier run's record and metrics. ``run_id=False`` drops the earlier
+    earlier run's record and metrics, or, with ``fresh``, over nothing (a
+    dir no earlier run had used). ``run_id=False`` drops the earlier
     record's run id, as a release before it wrote; ``manifest`` brings the
     later sweep's manifest, which says those cells failed."""
     wd = base / "s"
@@ -824,6 +1005,10 @@ def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manife
         for f in (wd / name / ".hydra").iterdir():
             os.utime(f, ns=(t, t))
         snapshots_at = max(snapshots_at, t)
+        if fresh:
+            for f in (wd / name).iterdir():
+                if f.name != ".hydra":
+                    f.unlink()
     if manifest:
         payload = json.loads((source / MANIFEST_FILE).read_text())
         for key, entry in payload["cells"].items():
@@ -841,41 +1026,63 @@ def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manife
     dead=st.lists(st.sampled_from(["0", "1", "2"]), min_size=1, unique=True),
     run_id=st.booleans(),
     manifest=st.booleans(),
+    fresh=st.booleans(),
 )
 # The reported input (#363): the first cell's job died, in a dir an earlier
 # sweep of other cells left.
-@example(later="other", dead=["0"], run_id=True, manifest=False)
-def test_views_leave_out_a_cell_whose_job_died_before_its_record(
-    tmp_path, _templates, later, dead, run_id, manifest
+@example(later="other", dead=["0"], run_id=True, manifest=False, fresh=False)
+# Round 8c: the manifest says it failed; and in a dir with no record at all.
+@example(later="same", dead=["1"], run_id=True, manifest=True, fresh=False)
+@example(later="other", dead=["0"], run_id=True, manifest=True, fresh=True)
+@example(later="other", dead=["2"], run_id=True, manifest=False, fresh=True)
+def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
+    tmp_path, _templates, later, dead, run_id, manifest, fresh
 ):
     """In a directory a later sweep reused, a cell whose job died after
-    Hydra's snapshot and before it recorded anything is left out of `show`,
-    `best`, `diff` and the CSV export, which list the later sweep's other
-    cells with its values, as `load_from_dir` does (it counts the dead cell
-    as not run, or failed where its run's manifest says so), whatever the
-    earlier sweep's cells and whichever jobs died.
+    Hydra's snapshot and before it recorded anything has no row of the
+    earlier sweep's record in `show`, `best`, `diff` or the CSV export,
+    which list the later sweep's other cells with its values, as
+    `load_from_dir` does; where the later sweep's manifest says the cell
+    failed, every one of them, and the MCP server's `get_failures`, lists it
+    failed, as the reload does, with the manifest's error; else none lists
+    it, and the reload counts it not run. Whatever the earlier sweep's
+    cells, whichever jobs died, and whether the dir kept the earlier
+    sweep's record or holds none (``fresh``).
 
     Regression: 0.20.0 (#363): the views listed the earlier sweep's record
-    and metrics for such a cell, as if this run's."""
+    and metrics for such a cell, as if this run's. Regression: unreleased
+    (round 8c): the views and `get_failures` left out a cell the reload
+    listed failed by its manifest; and a reload raised `FileNotFoundError`
+    for a dir with no record at all."""
+    from mushin.mcp.server import _get_failures
+
     wd = _a_job_died(
-        _fresh(tmp_path), _templates, later, dead, run_id=run_id, manifest=manifest
+        _fresh(tmp_path),
+        _templates,
+        later,
+        dead,
+        run_id=run_id,
+        manifest=manifest,
+        fresh=fresh,
     )
     grid = [4, 5, 6] if later == "other" else [1, 2, 3]
     died = {grid[int(name)] for name in dead}
     live = {x: x + 100.0 for x in grid if x not in died}
+    other = {x: "failed" for x in died} if manifest else {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a reload of failed cells warns
-        _assert_views_list(wd, live, grid)
+        _assert_views_list(wd, live, grid, other)
         # Beside the later sweep, the dead cells are the only difference.
         compared = mushin.diff(wd, _templates / later)
-    assert compared.only_in_a == []
-    assert compared.only_in_b == [{"x": x} for x in sorted(died)]
-    assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
-    if manifest:
         loaded = _Grid().load_from_dir(wd, "mushin_metrics.json")
-        assert sorted(f["combo"] for f in loaded.failures) == sorted(
-            f"x={x}" for x in died
-        )
+        failures = _get_failures(wd)["failures"]
+    assert compared.only_in_a == []
+    gone = [] if manifest else [{"x": x} for x in sorted(died)]
+    assert compared.only_in_b == gone
+    assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
+    expected = sorted((f"x={x}", "died") for x in died) if manifest else []
+    assert sorted((f["combo"], f["exception"]) for f in loaded.failures) == expected
+    assert sorted((f["combo"], f["error"]) for f in failures) == expected
 
 
 def _readers(root: Path) -> dict:
