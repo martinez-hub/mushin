@@ -177,6 +177,28 @@ CHILD_RANK_ENV = "MUSHIN_PL_CHILD_RANK"
 STAGE_ENV = "MUSHIN_PL_STAGE"
 
 
+def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore":
+    """A client of the process group's c10d store, which rank 0 serves at
+    the cluster's main address and port.
+
+    It is opened with ``use_libuv=False`` on every platform and torch. A
+    client starts no server: for one, the flag only makes torch check that
+    it was built with libuv, and it connects to either kind of server, and
+    speaks to it, the same way. torch's Windows builds have no libuv, so
+    the default (``True``) raised there ("use_libuv was requested but
+    PyTorch was built without libuv support") and every stage failed. The
+    server is the one torch's rendezvous started for the process group,
+    with or without libuv as it chose (by the platform, the torch release
+    and ``USE_LIBUV``); this client works with either."""
+    return distributed.TCPStore(
+        host_name=environment.main_address,
+        port=environment.main_port,
+        is_master=False,
+        timeout=timeout,
+        use_libuv=False,
+    )
+
+
 def _stage_end_key(stage: str, rank: int) -> str:
     """The c10d store key a rank sets once it has ended stage ``stage``."""
     return f"mushin/stage/{stage}/ended/{rank}"
@@ -200,12 +222,7 @@ class _ReportStageFailure(Callback):
     def on_exception(self, trainer, pl_module, exception) -> None:
         try:
             environment = trainer.strategy.cluster_environment
-            store = distributed.TCPStore(
-                host_name=environment.main_address,
-                port=environment.main_port,
-                is_master=False,
-                timeout=timedelta(seconds=30),
-            )
+            store = _store_client(environment, timedelta(seconds=30))
             stage = os.environ.get(STAGE_ENV, "")
             error = f"{type(exception).__name__}: {exception}"
             store.set(_stage_failed_key(stage, trainer.global_rank), error[:500])
@@ -480,12 +497,7 @@ class _HydraReattachMixin:
             return  # no rank of this stage to meet (none started, or reaped)
         environment = self.cluster_environment
         timeout = self._timeout or default_pg_timeout
-        store = distributed.TCPStore(
-            host_name=environment.main_address,
-            port=environment.main_port,
-            is_master=False,
-            timeout=timeout,
-        )
+        store = _store_client(environment, timeout)
         if ours is None:
             stage = os.environ.get(STAGE_ENV, "")
             store.set(_stage_end_key(stage, self.global_rank), "ended")

@@ -432,9 +432,13 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
 
 
 @contextlib.contextmanager
-def _rank_0_store(environment):
+def _rank_0_store(environment, use_libuv=False):
     """The c10d store rank 0 serves, at ``environment``'s main address and
-    port, as a process group's rendezvous would start it."""
+    port, as a process group's rendezvous would start it.
+
+    Without libuv by default: the only kind torch's Windows builds can
+    start, and the kind its rendezvous starts there. TCPStore asks for
+    libuv unless told not to, and raises on those builds."""
     from datetime import timedelta
 
     from torch.distributed import TCPStore
@@ -446,6 +450,7 @@ def _rank_0_store(environment):
         True,
         timedelta(seconds=30),
         wait_for_workers=False,
+        use_libuv=use_libuv,
     )
     try:
         yield store
@@ -820,7 +825,8 @@ def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
             "import sys, time, pathlib; from datetime import timedelta; "
             "from torch.distributed import TCPStore; "
             f"s = TCPStore('127.0.0.1', {port}, None, True, timedelta(seconds=60), "
-            "wait_for_workers=False); "
+            # Without libuv, which torch's Windows builds lack (`_rank_0_store`).
+            "wait_for_workers=False, use_libuv=False); "
             f"pathlib.Path({str(ready)!r}).write_text('up', encoding='utf-8'); "
             "time.sleep(600)",
         ]
@@ -929,6 +935,113 @@ def test_a_child_says_its_stage_failed_before_any_other_callback(monkeypatch):
     with _rank_0_store(environment) as store:
         L._ReportStageFailure().on_exception(trainer, None, ValueError("bad batch"))
         key = L._stage_failed_key("the-stage", 1)
+        assert store.get(key).decode() == "ValueError: bad batch"
+
+
+def _build_has_libuv() -> bool:
+    """Whether the installed torch can start a c10d store server on libuv
+    (its Windows builds cannot)."""
+    from datetime import timedelta
+
+    from torch.distributed import DistStoreError, TCPStore
+
+    try:
+        store = TCPStore(
+            "127.0.0.1",
+            0,
+            None,
+            True,
+            timedelta(seconds=10),
+            wait_for_workers=False,
+            use_libuv=True,
+        )
+    except DistStoreError:
+        return False
+    return bool(store.libuvBackend)
+
+
+@pytest.mark.parametrize("libuv_server", [False, True], ids=["server", "libuv-server"])
+def test_the_closing_step_opens_its_store_as_a_build_without_libuv_can(
+    monkeypatch, libuv_server
+):
+    """The ranks' store clients (rank 0's closing step, a child's, and a
+    child's report that its stage failed) are opened as a torch built
+    without libuv, as its Windows builds are, can open them: without
+    libuv, which a client does not need, whichever kind of server the
+    process group's rendezvous started.
+
+    Regression: unreleased (found on CI's Windows legs): the clients took
+    TCPStore's default, `use_libuv=True`, and on Windows every stage of a
+    HydraDDP or HydraFSDP run failed with "use_libuv was requested but
+    PyTorch was built without libuv support"."""
+    import socket
+    from unittest import mock
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+    from torch.distributed import DistStoreError
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    if libuv_server and not _build_has_libuv():
+        pytest.skip("this torch build cannot serve a store on libuv")
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    monkeypatch.delenv(L.CHILD_RANK_ENV, raising=False)
+    environment = LightningEnvironment()
+    real = torch.distributed.TCPStore
+
+    def built_without_libuv(*args, use_libuv=True, **kwargs):
+        # What TCPStore does on such a build, server or client, when asked
+        # for libuv (its default): it raises, naming USE_LIBUV.
+        if use_libuv:
+            raise DistStoreError(
+                "use_libuv was requested but PyTorch was built without libuv "
+                "support, run with USE_LIBUV=0 to disable it."
+            )
+        return real(*args, use_libuv=False, **kwargs)
+
+    with _rank_0_store(environment, use_libuv=libuv_server) as store:
+        monkeypatch.setattr(L.distributed, "TCPStore", built_without_libuv)
+
+        # Rank 0's closing step: the child has ended the stage.
+        strategy = HydraDDP(
+            accelerator=CPUAccelerator(),
+            cluster_environment=environment,
+            parallel_devices=[torch.device("cpu")] * 2,
+        )
+        launcher = _launcher_with(_Running(4601))
+        store.set(L._stage_end_key("the-stage", 1), "ended")
+        strategy._end_stage_together(launcher)
+        assert store.check([L._stage_end_key("the-stage", 0)])
+
+        # A child's closing step: rank 0 has ended the stage.
+        monkeypatch.setenv("LOCAL_RANK", "1")
+        monkeypatch.setenv(L.CHILD_RANK_ENV, "1")
+        monkeypatch.setenv(L.STAGE_ENV, "a-child-stage")
+        child = HydraDDP(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[torch.device("cpu")] * 2,
+        )
+        child.set_world_ranks()
+        store.set(L._stage_end_key("a-child-stage", 0), "ended")
+        child._end_stage_together(None)
+        assert store.check([L._stage_end_key("a-child-stage", 1)])
+
+        # A child's report that its stage failed.
+        trainer = mock.MagicMock()
+        trainer.strategy.cluster_environment = environment
+        trainer.global_rank = 1
+        L._ReportStageFailure().on_exception(trainer, None, ValueError("bad batch"))
+        key = L._stage_failed_key("a-child-stage", 1)
+        assert store.check([key])
         assert store.get(key).decode() == "ValueError: bad batch"
 
 
