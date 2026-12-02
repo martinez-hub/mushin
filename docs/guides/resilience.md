@@ -45,11 +45,14 @@ the repr), alongside Hydra's own `.hydra/` config snapshot and job log for that
 cell. The file's first line names the run that wrote it (`mushin run: <id>`),
 so a reader can tell it from one a late job of another run wrote there: the
 MCP server's `get_failures` shows a traceback only when it is the failure's
-run's, and otherwise says it is another run's. When the cell's submitit job (`submitit_slurm` or `submitit_local`) ended
-without returning, the file starts with a one-line summary naming the job's
-log, then holds submitit's message: for a job killed out of memory, say, the
-job's error output (its start and end, when it is long); for one that could
-not import the task, its traceback.
+run's, and otherwise says it is another run's. A file written by mushin
+0.21.0 or earlier has no such line, and is the failure's when it dates
+between the cell's `.hydra/` snapshot and the run's manifest. After that
+line comes the traceback; or, when the cell's submitit job (`submitit_slurm`
+or `submitit_local`) ended without returning, a one-line summary naming the
+job's log (the file's second line), then submitit's message: for a job
+killed out of memory, say, the job's error output (its start and end, when
+it is long); for one that could not import the task, its traceback.
 
 The failed cells are also written to a **sweep manifest**,
 `<working_dir>/mushin_sweep_manifest.json`, which records every requested cell's

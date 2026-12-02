@@ -257,6 +257,8 @@ def _forget_run(wf) -> None:
     wf._interpolated_decision = None
     wf._target_dir_multirun_overrides = None
     wf._loaded_job_choices = None
+    wf._loaded_job_nums = None
+    wf._grid_by_job = False
     wf._job_metrics_by_index = None
     wf._run_stamps = None
     wf._manifest = None

@@ -187,7 +187,9 @@ def _scan(
     cell's record and Hydra snapshot are stat'ed (their ages), and the
     snapshot is read only when it is the newer. ``mtimes`` records every
     cell's ``status_mtime`` (``best(over=)`` reads it); otherwise the field
-    is 0.0. Each cell also carries its record's ``run_id``, ``job_num``,
+    is 0.0, as is ``snapshot_mtime``, its Hydra snapshot's (which a cell's
+    files of its run all come after). Each cell also carries its record's
+    ``run_id``, ``job_num``,
     ``job_id`` and ``job`` (the ``submitit`` entry naming its job, or None),
     and ``another_run``: True for a record of another run than the latest
     in a dir of the latest run, newer than its snapshot there
@@ -312,12 +314,17 @@ def _scan(
         # A late record of an earlier run (`judge_record`) is that run's row
         # (`SweepProgress.earlier`), never the latest run's: marked, so
         # `show` labels it and the readers of results skip it.
-        status_mtime = 0.0
+        status_mtime = snapshot_mtime = 0.0
         if mtimes:
             try:
                 status_mtime = (d / STATUS_FILE).stat().st_mtime
             except FileNotFoundError:  # removed since it was read
                 status_mtime = 0.0
+            snapshot = snapshot_of(d)
+            try:
+                snapshot_mtime = 0.0 if snapshot is None else snapshot.stat().st_mtime
+            except OSError:  # none, or removed since: not known
+                snapshot_mtime = 0.0
         status = s.get("status", "pending")
         # Only the metrics file the record wrote (`metrics_not_recorded`),
         # as a reload, the MCP server and a resume take it: beside another
@@ -339,6 +346,7 @@ def _scan(
                 "metrics": m,
                 "dir": d,
                 "status_mtime": status_mtime,
+                "snapshot_mtime": snapshot_mtime,
                 **fields,
                 "job": s["submitit"] if isinstance(s.get("submitit"), dict) else None,
                 "refused": why,
@@ -490,6 +498,7 @@ def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, wit
         "metrics": metrics if isinstance(metrics, dict) else {},
         "dir": d,
         "status_mtime": status_mtime,
+        "snapshot_mtime": status_mtime,
         "run_id": latest.run_id,
         "job_num": None,
         "job_id": None,

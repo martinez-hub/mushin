@@ -411,9 +411,11 @@ what SLURM does:
 
 **Report:** what `sacct` says for seeds 0, 2 and 3 (`TIMEOUT`,
 `OUT_OF_MEMORY`, `CANCELLED`),
-the first line of each `mushin_error.txt`, and whether the job id in that
-message matches the `job_id` in the cell's `mushin_cell_status.json` and
-`hydra.job.id` in its `hydra.yaml` (an array task's is `<array>_<task>`).
+the summary line of each `mushin_error.txt` (its second line: the first,
+`mushin run: <id>`, names the run, and must match the `run_id` in the cell's
+`mushin_cell_status.json`), and whether the job id in that summary matches
+the `job_id` in the cell's `mushin_cell_status.json` and `hydra.job.id` in
+its `hydra.yaml` (an array task's is `<array>_<task>`).
 
 
 ### T11: A resume submits only the cells it must compute (#345 item 3)

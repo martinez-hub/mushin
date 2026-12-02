@@ -56,3 +56,23 @@ def as_before_records(wd) -> None:
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     payload.pop("run_id", None)
     rewrite(manifest, json.dumps(payload))
+
+
+def as_mushin_0_20(wd) -> None:
+    """``wd``'s finished sweep as mushin 0.20 left it: its records and
+    snapshots name their run, but its manifest names none (``run_id``
+    arrived in 0.21), and its error files have no line naming their run
+    (it arrived after 0.21). Each file rewritten keeps its time."""
+    wd = Path(wd)
+    for error in wd.glob(f"*/{ERROR_FILE}"):
+        t = error.stat().st_mtime_ns
+        error.write_text(
+            error.read_text(encoding="utf-8").split("\n", 1)[1], encoding="utf-8"
+        )
+        os.utime(error, ns=(t, t))
+    manifest = wd / MANIFEST_FILE
+    t = manifest.stat().st_mtime_ns
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload.pop("run_id", None)
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    os.utime(manifest, ns=(t, t))

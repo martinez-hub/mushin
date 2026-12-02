@@ -1250,23 +1250,30 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     zs=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     as_=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     fails=st.sets(st.tuples(st.integers(1, 3), st.integers(1, 3)), max_size=2),
+    layout=st.sampled_from(["before records", "0.20"]),
 )
-@example(zs=[2, 1], as_=[1], fails={(2, 1)})  # F18: one failed, one completed
-def test_a_sweep_from_before_records_reads_alike_in_every_reader(
-    tmp_path, zs, as_, fails
+# F18: one failed, one completed; G10: as 0.20 left them.
+@example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="before records")
+@example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.20")
+def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
+    tmp_path, zs, as_, fails, layout
 ):
-    """A sweep from before cell records (no records, no run named anywhere,
-    error files without their run's line): every reader takes each cell as
-    its manifest gives it, as a reload has always read it. `show`, the
-    export and `diff` list the completed cells with the reload's values and
-    the failed ones failed, as the reload and the MCP server's
-    `get_failures` (with the manifest's error, and the cell's own
-    traceback) do; and the views keep the grid's column order (z, a).
+    """A sweep as an earlier mushin left it: from before cell records (no
+    records, no run named anywhere), or as 0.20 did (records and snapshots
+    name their run, the manifest none); either way its error files have no
+    line naming their run. Every reader takes each cell alike, as a reload
+    reads it: `show`, the export and `diff` list the completed cells with
+    the reload's values and the failed ones failed, as the reload and the
+    MCP server's `get_failures` do, with the manifest's error and the
+    cell's own traceback (it dates between its snapshot and the manifest);
+    and the views keep the grid's column order (z, a).
 
     Regression: unreleased (round 9, F18): the views listed only the failed
-    cells, which only the manifest's failure rule reached; (F19) a row only
-    the manifest gives had its combo in the key's (alphabetical) order."""
-    from _sweep_files import as_before_records
+    cells of a sweep from before records, which only the manifest's failure
+    rule reached; (F19) a row only the manifest gives had its combo in the
+    key's (alphabetical) order; (round 10, G10) a 0.20 sweep's failed
+    records had their tracebacks hidden as another run's."""
+    from _sweep_files import as_before_records, as_mushin_0_20
 
     wd = _fresh(tmp_path) / "s"
     _PAIR_FAILS.clear()
@@ -1279,7 +1286,7 @@ def test_a_sweep_from_before_records_reads_alike_in_every_reader(
             )
     finally:
         _PAIR_FAILS.clear()
-    as_before_records(wd)
+    (as_before_records if layout == "before records" else as_mushin_0_20)(wd)
 
     said = _every_reader(wd, _Pair, ["z", "a"])
     cells = [{"z": z, "a": a} for z in zs for a in as_]

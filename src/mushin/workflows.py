@@ -1724,9 +1724,10 @@ def _record_dead_cell(
     ``run_job`` would have written, so a reload finds this job's config
     beside its record. A metrics file a prior attempt left is removed,
     unless ``keep_metrics`` (another job's, in a dir two cells share), and
-    a failed cell under ``on_error="nan"`` gets mushin_error.txt: the
-    one-line summary, which names the job's log, then submitit's message
-    (under ``"raise"`` the raised error carries submitit's message alone).
+    a failed cell under ``on_error="nan"`` gets mushin_error.txt: the line
+    naming this run (`_sweep_io.error_file_text`), the one-line summary,
+    which names the job's log, then submitit's message (under ``"raise"``
+    the raised error carries submitit's message alone).
 
     The record is written first: it is what a reload, a resume and a later
     run read, and over the job's own completed record (#406) it must say
@@ -5725,6 +5726,8 @@ class BaseWorkflow:
         self._interpolated_decision = None
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
+        self._loaded_job_nums = None
+        self._grid_by_job = False
         self._job_metrics_by_index = None
         self._job_keys_by_index = None
         self._awaiting_collect = False
@@ -6089,6 +6092,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     # None: a record of another run there is not the cell's
     # (`_judged`, #355).
     _run_stamps: list[str | None] | None = None
+    # Each loaded job dir's job number, and whether they number the grid's
+    # cells (Hydra's basic sweeper), for keying a dir no record stands for.
+    _loaded_job_nums: list | None = None
+    _grid_by_job: bool = False
     # The run a loaded sweep's multirun.yaml names (None: none, or a
     # workflow that ran here), by which `_judged` takes each record.
     _latest_run_id: str | None = None
@@ -6238,7 +6245,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         on_error : str (default: "raise")
             ``"raise"`` propagates the first failing cell. ``"nan"`` records
             the failure (``self.failures``, the sweep manifest, and a
-            ``mushin_error.txt`` traceback in the cell dir), fills that cell's
+            ``mushin_error.txt`` traceback in the cell dir, after a first
+            line naming the run), fills that cell's
             metrics with NaN, and keeps sweeping. On the submitit launchers, a
             cell whose job ends without returning (an out-of-memory kill, a
             failed node, ``scancel``, or an error outside the task, such as
@@ -7015,6 +7023,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._awaiting_collect = False
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
+        self._loaded_job_nums = None
+        self._grid_by_job = False
         self._job_metrics_by_index = None
         self._job_keys_by_index = None
         self._run_stamps = None
@@ -7094,6 +7104,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 stamps[i] = hydra_run_stamp(record)
         _job_nums, _choices = zip(*fields, strict=True)
         stamps = _sort_x_by_k(stamps, _job_nums)
+        self._loaded_job_nums = _sort_x_by_k(list(_job_nums), _job_nums)
+        # Hydra's basic sweeper numbers its jobs in grid order; another
+        # sweeper decides its own cells.
+        from omegaconf import OmegaConf
+
+        sweeper = OmegaConf.select(multirun_cfg, "hydra.sweeper._target_")
+        self._grid_by_job = sweeper == _BASIC_SWEEPER
         job_dirs = _sort_x_by_k(job_dirs, _job_nums)
         cfgs = []
         for dir_ in job_dirs:
@@ -7224,13 +7241,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # warn <- here <- load_from_dir <- its caller
                 self._warn_not_recorded(refused, judged, stacklevel=3)
         self._job_keys_by_index = {}
+        try:
+            grid = self._grid_keys()
+        except Exception:  # noqa: BLE001 - a grid mushin cannot enumerate
+            grid = None
         for i, (dir_, cfg, metrics, judgement) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
         ):
             sidecar, another_runs = judgement.record, not judgement.stands
             stale = judgement.keyed_by_record
+            # A dir no record of which stands is keyed by its snapshot's job
+            # number in the grid, never by a combo recomputed for its job,
+            # which only this run's record of the cell can give (an
+            # interpolated axis resolves per job, #353): its manifest verdict
+            # is then the entry that names the dir, as the views take it.
+            by_num = (
+                self._grid_key_of_job(i, grid)
+                if another_runs or sidecar is None
+                else None
+            )
             try:
-                if stale:
+                if by_num is not None:
+                    key, job_key = by_num, None
+                elif stale:
                     # This run's record beside an earlier run's snapshot, of
                     # this cell or another: the driver recorded a job that
                     # ended before its runner started, and could not write
@@ -7245,8 +7278,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
                 continue  # other axes; its grid cell then counts as without result
             self._job_keys_by_index[i] = key
-            # The manifest keys a cell as its job resolved it (#353).
-            job_keys[key] = job_key
+            # The manifest keys a cell as its job resolved it (#353); a dir
+            # keyed by its job number takes the key of the entry naming it.
+            if job_key is not None:
+                job_keys[key] = job_key
             snapshot = (
                 None
                 if self.output_subdir is None
@@ -7262,6 +7297,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 if verdict is not None:
                     failed.add(key)
                     by_manifest.add(key)
+                    job_keys[key] = verdict[0]
                 dirs[key] = dir_
                 continue
             status = (sidecar or {}).get("status")
@@ -7273,6 +7309,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # manifest entry gives the status of, else counts completed
                 # by its metrics file.
                 reading = self._recordless(i, manifest, job_key)
+                if reading is not None and reading.key is not None:
+                    job_keys[key] = reading.key
                 if reading is not None and reading.status != "completed":
                     if reading.status == "failed":
                         failed.add(key)
@@ -7531,6 +7569,23 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
+
+    def _grid_key_of_job(self, i: int, grid: list[str] | None) -> str | None:
+        """The grid key of job dir ``i``'s cell by its job number (as its
+        snapshot, or its record that stands, gives it): Hydra's basic sweeper
+        numbers its jobs in grid order. None for a sweep another sweeper
+        ran (it decides its own cells), a grid that cannot be enumerated, or
+        a number outside it."""
+        nums = self._loaded_job_nums
+        dirs = self.multirun_working_dirs or ()
+        if not self._grid_by_job or grid is None or nums is None:
+            return None
+        if len(nums) != len(dirs):
+            return None
+        num = nums[i]
+        if not isinstance(num, int) or isinstance(num, bool):
+            return None
+        return grid[num] if 0 <= num < len(grid) else None
 
     def _reload_manifest(self) -> tuple[Any, float]:
         """The sweep's ``(Manifest, mtime)`` as a reload reads it, or an
