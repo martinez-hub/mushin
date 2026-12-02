@@ -534,7 +534,8 @@ class SweepProgress:
         or a ``max_total_seconds`` budget left out as ``skipped``. Once the
         run has finished, they are its manifest's verdicts on every cell of
         its grid, which include a cell whose job died before it recorded
-        anything.
+        anything, except a completed cell whose metrics file is not its
+        record's, which counts failed, as its row says.
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,

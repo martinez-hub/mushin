@@ -158,6 +158,23 @@ def test_no_reader_takes_a_metrics_file_its_record_did_not_write(
     assert set(failures) == {combo_key({"x": x}) for x in bad}
     assert all(_REFUSED in why for why in failures.values())
     assert not back.is_complete
+    # A load of the statuses alone takes them the same way, with one
+    # warning, and so does a first `load_metrics`, which reads them first.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        statuses = _W().load_from_dir(wd, None)
+    assert [f["combo"] for f in statuses.failures] == [
+        f["combo"] for f in back.failures
+    ]
+    assert not statuses.is_complete
+    assert len([w for w in caught if _REFUSED in str(w.message)]) == 1
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        first = _W()
+        first.working_dir = wd
+        first.load_metrics(METRICS_FILE)
+    assert len([w for w in caught if _REFUSED in str(w.message)]) == 1
+    assert [f["combo"] for f in first.failures] == [f["combo"] for f in back.failures]
 
     # The views: failed, no metrics.
     with warnings.catch_warnings():
@@ -198,11 +215,14 @@ def test_no_reader_takes_a_metrics_file_its_record_did_not_write(
         for x in grid:
             if x in bad:
                 assert "mushin_metrics" not in by_x[x].metrics, by_x[x]
-                why = by_x[x].errors[METRICS_FILE]
-                # Bytes that are not text cannot be read as such at all.
-                assert _REFUSED in why or how == "bytes", why
+                assert _REFUSED in by_x[x].errors[METRICS_FILE], by_x[x]
             else:
                 assert by_x[x].metrics["mushin_metrics"] == {"v": good[x]}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            listed = server._get_failures(wd)["failures"]
+        # Each with the reason a reload gives, not a manifest's error.
+        assert {f["combo"]: f["error"] for f in listed} == failures
 
     # A resume: exactly those cells run again, and nothing stays aside.
     _CALLS.clear()
@@ -305,3 +325,27 @@ def test_show_counts_the_results_a_resume_kept_aside(tmp_path, capsys):
     # Both reused from there, and recorded in dirs again: theirs went, and
     # the cells this resume left out are the ones kept aside now.
     assert set(displaced_records(wd)) == {combo_key({"x": 3}), combo_key({"x": 4})}
+
+
+def test_a_run_that_reads_its_metrics_back_fails_a_cell_whose_file_was_replaced(
+    tmp_path,
+):
+    """A workflow that ran here and reads its metrics back after one cell's
+    file was replaced: that cell is a failure with the reason, as a reload
+    lists it, its value leaves the dataset, and the run is not complete.
+
+    Regression: unreleased (H2): the workflow loaded NaN for the cell while
+    its `failures` and `is_complete` still said every cell completed."""
+    wd = _fresh(tmp_path)
+    wf = _run(wd, [1, 2])
+    _damage(wd, 1, "other-cell", 0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wf.load_metrics(METRICS_FILE)
+    assert len([w for w in caught if _REFUSED in str(w.message)]) == 1
+    (failure,) = wf.failures
+    assert failure["combo"] == combo_key({"x": 2})
+    assert _REFUSED in failure["exception"]
+    assert not wf.is_complete
+    values = wf.to_xarray()["v"].values.tolist()
+    assert values[0] == 1.5 and math.isnan(values[1]), values

@@ -217,9 +217,9 @@ def metrics_sidecar_differs(job_dir, digest: Any) -> bool:
 
 
 def metrics_not_recorded(cell_dir, record: Any, text: str | None = None) -> str | None:
-    """Why the metrics file in ``cell_dir`` is not the result of
-    ``record``, the cell's status record there, or None when nothing says
-    so. The one rule every reader of a cell's result takes
+    """Why the metrics file in ``cell_dir`` (``mushin_metrics.json``) is not
+    the result of ``record``, the cell's status record there, or None when
+    nothing says so. The one rule every reader of a cell's result takes
     (`read_recorded_metrics`, `load_metrics`, the MCP server, a resume's
     reuse), so none reads such a file as the cell's result, and the cell has
     none: a completed record names the file it wrote (its ``metrics``, the
@@ -228,25 +228,44 @@ def metrics_not_recorded(cell_dir, record: Any, text: str | None = None) -> str 
     a kill between them (as a ``cache_dir`` hit in 0.21.0 and earlier could
     leave in a dir that held another cell's record), a copy of part of a
     dir, or a hand edit can leave another result, or a write cut short,
-    beside a record.
+    beside a record. A file whose bytes are not UTF-8 text is not one the
+    record wrote.
 
     None for a record that names no digest (one from before the field, a
     result with a value written as its text, a task that returned None, a
-    record that is not completed): such a record is read as it was. None as
-    well when there is no file (a lost file is reported as before), or it
-    cannot be read for another reason than its bytes (no permission: the
-    reader's own read fails the same way). A file whose bytes are not UTF-8
-    text is not one the record wrote. ``text`` is the file's text, for a
-    caller that has read it; else it is read here."""
-    if not _names_its_metrics(record):
+    record that is not completed): such a record is read as it was. In
+    0.20.0 and 0.21.0 every task of a job of several wrote its own record,
+    so one whose task returned None can stand beside the metrics file its
+    first task wrote, which is the cell's result. None as well when there is
+    no file (a lost file is reported as before), or it cannot be read for
+    another reason than its bytes (no permission: the reader's own read
+    fails the same way). ``text`` is the file's text, for a caller that has
+    read it; else it is read here."""
+    if text is None:
+        return _judge_file(cell_dir, record, *_read_text(cell_dir))
+    return _judge_file(cell_dir, record, text, None)
+
+
+def _read_text(cell_dir) -> tuple[str | None, BaseException | None]:
+    """The text of ``cell_dir``'s metrics file, or the error reading it
+    raised (`ValueError` for bytes that are not UTF-8 text)."""
+    try:
+        return (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8"), None
+    except (OSError, ValueError) as error:
+        return None, error
+
+
+def _judge_file(
+    cell_dir, record: Any, text: str | None, error: BaseException | None
+) -> str | None:
+    """`metrics_not_recorded`'s rule over the file's ``text``, or, when it
+    could not be read, the ``error`` reading it raised."""
+    if not _names_its_metrics(record) or isinstance(error, FileNotFoundError):
         return None
     if text is None:
-        try:
-            text = (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8")
-        except ValueError:  # not UTF-8 text, as every file mushin writes is
-            return _not_recorded(cell_dir)
-        except OSError:
-            return None
+        # Bytes that are not UTF-8 text are no file mushin wrote; another
+        # error leaves it unchecked, and the reader's own read fails alike.
+        return _not_recorded(cell_dir) if isinstance(error, ValueError) else None
     return None if _digest(text) == record["metrics"] else _not_recorded(cell_dir)
 
 
@@ -277,16 +296,9 @@ def read_recorded_metrics(cell_dir, record: Any) -> tuple[dict | None, str | Non
     ``(None, why)`` when it is not the record's result
     (`metrics_not_recorded`). The file is read once, so what is checked is
     what is parsed."""
-    try:
-        text = (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None, None
-    except ValueError:  # its bytes are not UTF-8 text
-        return None, (_not_recorded(cell_dir) if _names_its_metrics(record) else None)
-    except OSError:
-        return None, None
-    why = metrics_not_recorded(cell_dir, record, text)
-    if why is not None:
+    text, error = _read_text(cell_dir)
+    why = _judge_file(cell_dir, record, text, error)
+    if why is not None or text is None:
         return None, why
     try:
         return _restore_nonfinite(json.loads(text)), None
@@ -773,12 +785,13 @@ def unclaimed_displaced(root) -> dict[str, list[str]]:
         if d.name == DISPLACED_DIR[0] or not d.is_dir():
             continue
         record = read_cell_status(d)
-        if (
+        if not (
             record is not None
             and record.get("status") == "completed"
             and isinstance(record.get("combo"), dict)
-            and metrics_not_recorded(d, record) is None
         ):
+            continue
+        if metrics_not_recorded(d, record) is None:
             recorded.add(combo_key(record["combo"]))
     return {key: wheres for key, wheres in held.items() if key not in recorded}
 

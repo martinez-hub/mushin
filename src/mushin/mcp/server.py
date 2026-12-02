@@ -316,9 +316,12 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             except FileNotFoundError:
                 pass  # a run that wrote no metrics file
             # A file that cannot be read, or is not JSON (bytes that are not
-            # UTF-8 included; RecursionError for one nested too deep).
+            # UTF-8 included; RecursionError for one nested too deep). One
+            # its record disowns (bytes that are not text cannot match the
+            # digest it names) says so instead.
             except (OSError, ValueError, RecursionError) as error:
-                errors[_name(sidecar, run_dir)] = _reason(error)
+                why = metrics_not_recorded(run_dir, read_cell_status(run_dir))
+                errors[_name(sidecar, run_dir)] = _reason(error) if why is None else why
         ckpts = [
             str(c.resolve())
             for c in run_dir.glob("**/*.ckpt")
@@ -561,7 +564,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         failure = {
             "combo": key,
             "dir": where.name,
-            "error": entry.get("error") if current else None,
+            # A completed cell whose metrics file is not its record's has no
+            # result (`_scan`): its reason, as a reload's `failures` give it.
+            "error": cell.get("refused") or (entry.get("error") if current else None),
         }
         tb = where / "mushin_error.txt"
         if tb.exists() and _within_root(tb, rootp):
