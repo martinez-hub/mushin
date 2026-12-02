@@ -433,17 +433,30 @@ class _HydraReattachMixin:
         group, only once its stage function has returned
         (`_HydraReattachLauncher.launch`). Rank 0 ending its own stage is
         not the stage's end: a rank with more to predict, or a slower shard,
-        can still be at work. Lightning's observer stays attached through
-        the barrier, so a rank that fails before it reaches it fails the
-        stage rather than end it with a warning. A stage that failed here
-        has no such end: rank 0 kills the ranks it started at once, reaps
-        them, and destroys the group."""
+        can still be at work. How far behind rank 0 a healthy rank may end
+        its stage is bounded by the strategy's ``timeout`` (Lightning's
+        default is 30 minutes), the process group's for every collective,
+        this barrier's included: raise it for a long, uneven predict.
+
+        Lightning's observer stays attached through the barrier, so a rank
+        that dies before it reaches it stops every rank (over NCCL, whose
+        barrier can wait out its timeout; over gloo, rank 0's barrier
+        raises first). Once the barrier passes, rank 0 takes the ranks it
+        started back from the observer, so how long its own end hooks take
+        decides nothing: a rank that then does not end cleanly (an end hook
+        that fails, a crash at exit, a hang) fails the stage when rank 0
+        reaps it, as does one whose failure an anonymous barrier on its way
+        out (Lightning's ``OnExceptionCheckpoint``) let pass for this one.
+        A stage that failed here has no such end: rank 0 kills the ranks it
+        started at once, reaps them, and destroys the group."""
         launcher = self.launcher
         ours = launcher if isinstance(launcher, _HydraReattachLauncher) else None
         failed = self._stage_failed or (ours is not None and ours._stage_failed)
         try:
             if not failed and self._ends_stage_with_rank_0():
                 self.barrier("mushin.stage_end")
+                if ours is not None:
+                    ours._detach_children()
             super().teardown()
             _teardown()
             if failed and ours is not None:
@@ -463,7 +476,11 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     wrapper for `fit`, a broadcast for the others), so a task can fit and
     then test one Trainer, as in plain Lightning. The stage ends on every
     rank together, at a closing barrier, before its end hooks run, and rank
-    0 reaps the ranks it started once the stage has returned. What
+    0 reaps the ranks it started once the stage has returned: a rank that
+    does not end cleanly (fails, crashes at exit, does not exit) fails the
+    stage. The strategy's `timeout` (Lightning's default is 30 minutes)
+    bounds how far behind rank 0 a healthy rank may end its stage: raise it
+    for a long, uneven predict, whose ranks get unequal shares. What
     the module's state dict does not hold (an attribute the task set on rank
     0's module) is not shared: the other ranks build theirs from the config.
     A stage's `ckpt_path` (`"best"`, `"last"`, a path) is resolved on rank 0
@@ -573,7 +590,10 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
 
     A stage's ``ckpt_path`` (``"best"``, ``"last"``, a path) is resolved on
     rank 0 and restored on every rank: FSDP restores a checkpoint after it
-    wraps the module, through collectives every rank must enter.
+    wraps the module, through collectives every rank must enter. A stage
+    ends as under ``HydraDDP``: every rank together, at a closing barrier
+    whose wait the strategy's ``timeout`` bounds (Lightning's default is 30
+    minutes), and a rank that does not end cleanly fails it.
 
     On a single node, a Trainer runs one stage: a second (``fit`` then
     ``test``) raises a ``RuntimeError`` before it starts any rank. After the
@@ -647,6 +667,9 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     # once-only spawn check read it); each child's global rank; and whether
     # the stage left this rank by an exception.
     _in_stage: list[subprocess.Popen]
+    # The child ranks taken back from the observer at the stage's closing
+    # barrier, not yet reaped.
+    _to_reap: list[subprocess.Popen]
     _rank_of: dict[subprocess.Popen, int]
     _stage_failed: bool
     # The strategy's `_later_stage_refusal`.
@@ -657,6 +680,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     ) -> None:
         super().__init__(*args, **kwargs)
         self._in_stage = []
+        self._to_reap = []
         self._rank_of = {}
         self._stage_failed = False
         self._later_stage_refusal = later_stage_refusal
@@ -747,10 +771,29 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             raise
         # The stage ended on every rank (they met at its closing barrier, in
         # the strategy's teardown) and its end hooks have run: only now are
-        # the ranks this one started reaped, and their group destroyed.
-        self._reap_children(at_once=False)
-        _destroy_launched_process_group(self.cluster_environment)
+        # the ranks this one started reaped, and their group destroyed. One
+        # that did not end cleanly fails the stage (`_reap_children` raises,
+        # once the group is gone): Lightning tears it down as a failed one.
+        try:
+            self._reap_children(at_once=False)
+        except BaseException:
+            self._stage_failed = True
+            raise
+        finally:
+            _destroy_launched_process_group(self.cluster_environment)
         return result
+
+    def _detach_children(self) -> None:
+        """Take the child ranks back from Lightning's observer, once every
+        rank has passed the stage's closing barrier, to be reaped when the
+        stage returns. The observer polls every 5 s and kills every rank,
+        this one included, on a child's non-zero exit: left attached through
+        this rank's end hooks, a child that failed after the barrier had
+        this process (in a sweep, the driver) killed or not by how long
+        those hooks took. It reads the list it was given on each poll, so
+        that list is emptied in place, and it ends at its next poll."""
+        self._to_reap.extend(self._in_stage)
+        self._in_stage.clear()
 
     def _reap_children(self, at_once: bool) -> None:
         """Wait for the child ranks this launcher started, so that each has
@@ -767,23 +810,23 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         all to exit; after one that failed (``at_once``), none, since they
         cannot end a stage this rank left. One still running then is killed
         with SIGKILL, as Lightning's observer kills (SIGTERM does not stop a
-        rank waiting in a collective), and reaped. Whatever a child did,
-        this only warns, through `warn_best_effort`, as mushin does of work
-        that goes on regardless: the stage's outcome here is decided, so a
-        rank that would not exit is no reason to fail a job whose results
-        are complete, nor to replace the exception of one that failed. After
-        a stage that ended, the warning names each rank killed or exited
-        with an error, by rank and pid; after one that failed, killing its
-        ranks is the expected end, and the failure has its own exception.
-        Either way it names a rank still running after it was killed, which
-        may hold its GPU memory until it ends."""
-        children = list(self._in_stage)
-        # Taken back from Lightning's observer first: it reads the list it
-        # was given on each poll, so emptied, it ends at its next. Its role
-        # ends with the stage (no collective is left to wait in), and it
-        # would take a child killed here, or one that exited with an error
-        # after the stage, for a rank failing mid-stage, and kill this
-        # process: in a sweep run in the driver's process, the driver.
+        rank waiting in a collective), and reaped.
+
+        After a stage that ended, a child that did not end cleanly (exited
+        with an error, or was killed at the bound) fails the stage: this
+        raises a ``RuntimeError`` naming each such rank and its pid, once
+        every child is reaped, so the job is recorded failed, whatever rank
+        0's own end hooks did meanwhile. After a stage that failed, killing
+        its ranks is the expected end, and the failure has its own
+        exception: only a rank still running after it was killed, which may
+        hold its GPU memory, is named, in a warning (`warn_best_effort`)."""
+        children = self._to_reap + self._in_stage
+        # Taken back from Lightning's observer (those still watched): it
+        # reads the list it was given on each poll, so emptied in place, it
+        # ends at its next. It would take a child killed here for a rank
+        # failing mid-stage, and kill this process: in a sweep run in the
+        # driver's process, the driver.
+        self._to_reap = []
         self._in_stage.clear()
         if not children:
             return
@@ -791,8 +834,9 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
 
         failed = at_once
         deadline = monotonic() + (0.0 if failed else _RANK_EXIT_TIMEOUT)
+        unclean = []
         for proc in children:
-            who = f"HydraDDP/HydraFSDP: rank {self._rank_of[proc]} (pid {proc.pid})"
+            who = f"rank {self._rank_of[proc]} (pid {proc.pid})"
             try:
                 code = proc.wait(timeout=max(0.0, deadline - monotonic()))
             except subprocess.TimeoutExpired:
@@ -806,22 +850,27 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 try:
                     proc.wait(timeout=_KILLED_RANK_TIMEOUT)
                 except subprocess.TimeoutExpired:
-                    warn_best_effort(
+                    stuck = (
                         f"{who} was killed ({why}), and had still not exited "
                         f"{_KILLED_RANK_TIMEOUT:g} s later: it may hold its GPU "
-                        "memory until it does."
+                        "memory until it does"
                     )
+                    if failed:
+                        warn_best_effort(f"HydraDDP/HydraFSDP: {stuck}.")
+                    else:
+                        unclean.append(stuck)
                     continue
                 if not failed:
-                    warn_best_effort(
-                        f"{who} was killed: {why}. Its own output may say what held it."
-                    )
+                    unclean.append(f"{who} was killed: {why}")
                 continue
             if code != 0 and not failed:
-                warn_best_effort(
-                    f"{who} exited with code {code} after the stage it was "
-                    "started for; its own output says why."
-                )
+                unclean.append(f"{who} exited with code {code}")
+        if unclean:
+            raise RuntimeError(
+                "HydraDDP/HydraFSDP: the stage ended on rank 0, but not "
+                f"cleanly on every rank it started: {'; '.join(unclean)}. "
+                "Each rank's own output says why; the stage failed."
+            )
 
     def _call_children_scripts(
         self,
@@ -833,10 +882,11 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     ):
         # A child rank runs one stage and exits (`_pl_main`), so each stage
         # on this Trainer starts its own: those of an earlier one were reaped
-        # by its teardown, and their handles go (Lightning's launcher, whose
+        # as it ended, and their handles go (Lightning's launcher, whose
         # children run the whole script, starts them once and refuses more).
-        # One not reaped (`_in_stage`) is left for Lightning's check below.
-        if self.procs and not self._in_stage:
+        # One not reaped (`_in_stage`, `_to_reap`) is left for Lightning's
+        # check below.
+        if self.procs and not (self._in_stage or self._to_reap):
             if self._later_stage_refusal is not None:
                 raise RuntimeError(self._later_stage_refusal)
             self.procs = []
@@ -847,6 +897,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         # same children, until the teardown reaps them.
         self.procs = []
         self._in_stage = []
+        self._to_reap = []
         self._rank_of = {}
 
         # DDP Environment variables (tracked so _teardown clears only these)

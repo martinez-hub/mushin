@@ -80,18 +80,34 @@ waits at a closing barrier for the others to end theirs, since rank 0 can be
 done while another rank is still at work (predict has no collective of its
 own, and its ranks get uneven shares). The stage's end hooks (`on_fit_end`,
 `teardown`) then run on every rank, with the process group whole, so a
-collective in them works as in plain Lightning. A rank that fails before the
-barrier fails the stage, and the job: over gloo rank 0's barrier raises, and
-over NCCL, which can wait out its timeout, Lightning's process observer,
-still watching, stops every rank.
+collective in them works as in plain Lightning.
+
+How far behind rank 0 a healthy rank may end its stage is bounded by the
+strategy's `timeout` (Lightning's default is 30 minutes), which the process
+group applies to every collective, the closing barrier included. For a long,
+uneven predict, whose slowest rank may lag by more, raise it:
+`builds(HydraDDP, timeout=builds(timedelta, hours=2))`.
 
 Once the stage has returned on rank 0, `HydraDDP`/`HydraFSDP` wait for the
 ranks they started to exit, up to 60 seconds in all, so that none is left
-behind when the next job of a sweep starts in the same process. A rank still
-running then is killed, with a warning naming the rank and its pid; a rank
-that exits with an error then is named in a warning too (its own output says
-why). When the stage fails on rank 0, the other ranks cannot finish it, and
-are killed at once.
+behind when the next job of a sweep starts in the same process.
+
+Any rank that does not end cleanly fails the stage, and the job (in a sweep
+under `on_error="nan"`, its cell is recorded failed, with the rank's exit, and
+the sweep goes on):
+
+- A rank that fails before the closing barrier: over gloo, rank 0's barrier
+  raises; over NCCL, which can wait out its timeout, Lightning's process
+  observer, which watches the ranks until the barrier passes, stops every
+  rank.
+- A rank that passes the barrier, then exits with an error (a failing end
+  hook, a crash at exit), or is still running 60 seconds after the stage
+  returned (it is killed): rank 0 names it, by rank and pid, in the error
+  its stage raises. So does a rank whose failure a barrier on its way out
+  (Lightning's `OnExceptionCheckpoint`) let rank 0 through its own.
+
+When the stage fails on rank 0, the other ranks cannot finish it, and are
+killed at once.
 
 ## Checkpoints
 

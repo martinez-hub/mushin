@@ -278,20 +278,23 @@ _ENDINGS = st.one_of(
 def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
     """However the child ranks end once rank 0's stage is over (each exits
     with any code, or does not exit, killable or not), and whether the stage
-    ended or failed on rank 0, the strategy's teardown leaves each one that
-    can be stopped reaped (its exit code on its Popen; one that would not
-    exit, killed), waits no longer than the bound after a stage that ended
-    and not at all after one that failed, takes the children back from
-    Lightning's observer, which then finds nothing to act on, and warns,
-    naming rank and pid, of exactly the ranks that a stage that ended left
-    killed or exited with an error, and of any rank still running after it
-    was killed.
+    ended or failed on rank 0, each one that can be stopped is reaped (its
+    exit code on its Popen; one that would not exit, killed), with no wait
+    past the bound after a stage that ended and none at all after one that
+    failed, and taken back from Lightning's observer, which then finds
+    nothing to act on. After a stage that ended, any rank that did not end
+    cleanly (exited with an error, was killed) fails it: the launch raises,
+    naming exactly those ranks by rank and pid, and it warns of nothing.
+    After one that failed, only a rank still running after it was killed is
+    named, in a warning.
 
     Regression: unreleased (found in review): nothing but Lightning's
     observer, which polls every 5 s, waited on a child rank (since 0.9.0,
     78e8386, #109; nothing at all before), so one that had exited stayed a
     zombie until then, and warned that it was "still running" (a
-    ResourceWarning) if the process ended first."""
+    ResourceWarning) if the process ended first. And (found in a later
+    review) a rank that did not end cleanly after the stage was a warning,
+    so the job completed."""
     import torch
     from lightning_fabric.plugins.environments import LightningEnvironment
     from lightning_fabric.strategies.launchers.subprocess_script import (
@@ -321,14 +324,21 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
             parallel_devices=[torch.device("cpu")] * (len(endings) + 1),
         )
         strategy._configure_launcher()
+        unclean = [
+            kind == "hangs" or value != 0 for kind, value in endings
+        ]  # the ranks a stage that ended leaves unclean
+        raised = None
         with warnings.catch_warnings(record=True) as said:
             warnings.simplefilter("always")
             if failed:
                 with pytest.raises(ValueError):
                     strategy.launcher.launch(stage, trainer=None)
                 strategy.teardown()  # as Lightning tears down a failed stage
+            elif any(unclean):
+                # Its function returned: the launch reaps, and fails.
+                with pytest.raises(RuntimeError, match="not cleanly") as raised:
+                    strategy.launcher.launch(stage, trainer=None)
             else:
-                # Its function returned: the launch reaps.
                 strategy.launcher.launch(stage, trainer=None)
     (watched,) = seen["observed"]
     verdicts = []
@@ -336,7 +346,7 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
     observer._terminate_all = lambda: verdicts.append(1)
     assert observer._run() is True and verdicts == []
 
-    named = set()
+    failed_ranks, warned_ranks = set(), set()
     for local, proc in children.items():
         kind, value = endings[local - 1]
         if kind == "exits":
@@ -345,12 +355,18 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
             assert proc.returncode == -9  # killed, then reaped
         first = proc.waits[0]
         assert (first == 0) if failed else (0 < first <= L._RANK_EXIT_TIMEOUT)
-        stuck = kind == "hangs" and value
-        if stuck or (not failed and proc.returncode != 0):
-            named.add(f"rank {local} (pid {proc.pid})")
+        name = f"rank {local} (pid {proc.pid})"
+        if failed and kind == "hangs" and value:
+            warned_ranks.add(name)
+        elif not failed and unclean[local - 1]:
+            failed_ranks.add(name)
     warned = [str(w.message) for w in said if "HydraDDP" in str(w.message)]
-    assert len(warned) == len(named)
-    assert all(sum(name in m for m in warned) == 1 for name in named)
+    assert len(warned) == len(warned_ranks)
+    assert all(sum(name in m for m in warned) == 1 for name in warned_ranks)
+    message = str(raised.value) if raised is not None else ""
+    for local, proc in children.items():
+        name = f"rank {local} (pid {proc.pid})"
+        assert (name in message) is (name in failed_ranks)
 
 
 @settings(deadline=None)
@@ -412,9 +428,11 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
 def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
     """On the single-node path a stage ends in order: the strategy's
     teardown meets the other ranks at a closing barrier while Lightning's
-    observer still watches them, the stage's end hooks run with them still
-    in the group, and only once the stage function has returned does rank 0
-    reap them and destroy the group. A stage that failed has no such end:
+    observer still watches them, takes them back from it once the barrier
+    passes (so how long rank 0's own end hooks take decides nothing), the
+    stage's end hooks run with them still in the group, and only once the
+    stage function has returned does rank 0 reap them and destroy the
+    group. A stage that failed has no such end:
     no barrier, and the teardown kills the ranks at once (its first wait
     gives none of the bound), reaps them and destroys the group.
 
@@ -479,7 +497,7 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
     else:
         assert events == [
             ("barrier", 2, unreaped),  # the observer still watches them
-            ("end hooks", 2, unreaped),
+            ("end hooks", 0, unreaped),  # ... and no longer, once it passed
             ("destroy", 0, [0, 0]),
             ("returned", 0, [0, 0]),
         ]
