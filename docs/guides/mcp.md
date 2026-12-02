@@ -82,12 +82,14 @@ under `unreadable` with that reason, and `get_failures` lists its cell as
 failed, with that reason as its `error`, as `mushin.show` does. A run whose
 record is another run's (a copy of the sweep made without its files' times),
 or of another cell than its config (its job ended before its runner
-started), is served without its metrics file, which is not that config's
-result, and `unreadable` says why. A run whose record is the latest run's
-beside an earlier run's snapshot of the same cell is served its metrics,
-and `unreadable` notes under its `.hydra/config.yaml` that the config is
-that earlier run's: only its swept values are known to match, so its other
-values may differ from those that computed the metrics. `get_failures` reads
+started, or its run wrote no `.hydra/` snapshot, `hydra.output_subdir=null`,
+so the dir kept an earlier run's), is served without its metrics file,
+which is not that config's result, and `unreadable` says why, whichever
+run is the latest. A run whose record names another run than its snapshot,
+of the same cell, is served its metrics, and `unreadable` notes under its
+`.hydra/config.yaml` that the config is that other run's: only its swept
+values are known to match, so its other values may differ from those that
+computed the metrics. `get_failures` reads
 the cells' own records, so a manifest it cannot read leaves out only the
 errors the manifest holds, and says so under `unreadable`.
 

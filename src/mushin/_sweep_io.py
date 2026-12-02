@@ -944,11 +944,18 @@ def judge_record(
       every record it writes. Such a record newer than the snapshot is
       ``late``: `show` lists it as a row of another run than the latest;
     - ``keyed_by_record`` is True when the record stands, names a run and
-      the snapshot names another, and the record's run is ``latest_run``
-      (any run, when ``latest_run`` is None): only a driver that recorded a
-      job that ended before its runner started, and could not replace an
-      earlier run's snapshot, leaves such a pair, so the cell is the one the
-      record names, not the snapshot's config's.
+      the snapshot names another, whichever run is ``latest_run``: the
+      record's job wrote no snapshot of its own there, so the snapshot is
+      another run's, of whatever cell that run put in the dir, and the cell
+      is the one the record names, not the snapshot's config's. A driver
+      that recorded a job that ended before its runner started, and could
+      not replace an earlier run's snapshot, leaves such a pair; so does a
+      run with ``hydra.output_subdir=null`` (its jobs write no snapshot) in
+      a dir where an earlier run left one. A run after either changes
+      neither file, so it cannot change whose cell the dir holds. A reader
+      of the latest run's cells never takes such a dir when neither file
+      names ``latest_run`` (`latest_run_dirs` leaves it out); the MCP
+      server, which serves every run in a reused dir, does.
 
     A snapshot that names no run (from before the stamp) says nothing, nor,
     beside one that names another run than ``latest_run``, does a record
@@ -978,7 +985,6 @@ def judge_record(
         and isinstance(run, str)
         and isinstance(stamp, str)
         and stamp != run
-        and (latest_run is None or run == latest_run)
     )
     return RecordJudgement(record, True, keyed)
 
