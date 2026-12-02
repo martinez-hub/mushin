@@ -944,6 +944,28 @@ emit(relisted, "buffered")
 emit(unlisted, "buffered")
 with logging._lock:
     logging._handlerList[:0] = taken[:3]
+
+# The launch's handlers are what its `dictConfig`s made: each is named, and
+# so in `logging._handlers` while its configuration lasts. The next one
+# closes it and takes it out of that table, but leaves its name on it, and
+# leaves it on a logger the new configuration does not name.
+logging.getLogger("pkg.sub")
+assert isinstance(logging.Logger.manager.loggerDict["pkg"], logging.PlaceHolder)
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"made": {"class": "logging.NullHandler"}},
+        "loggers": {"pkg": {"handlers": ["made"], "level": "DEBUG"}},
+    }
+)
+pkg = logging.Logger.manager.loggerDict["pkg"]
+assert isinstance(pkg, logging.Logger)
+(made,) = pkg.handlers
+assert made.get_name() == "made" and logging._handlers["made"] is made
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+assert "made" not in logging._handlers
+assert pkg.handlers == [made] and made.get_name() == "made"
 logging.shutdown()
 """
 
@@ -959,8 +981,12 @@ def test_the_stdlib_logging_internals_callers_logging_relies_on(tmp_path):
     one taken out of the list writing; `logging.shutdown()`, which the
     process's exit calls, flushes a MemoryHandler listed again into its
     target, and not one left out, which is why `_callers_logging` lists the
-    caller's handlers again. A Python that changes any of it fails here
-    before a user's log loses a line."""
+    caller's handlers again. And `dictConfig` names each handler it makes,
+    listing it in `logging._handlers` under that name; the next one takes
+    it out of the table and closes it but leaves its name, and leaves it on
+    a logger its own configuration does not name, which is how
+    `_callers_logging` tells the launch's handlers. A Python that changes
+    any of it fails here before a user's log loses a line."""
     done = subprocess.run(
         [sys.executable, "-I", "-c", _LOGGING_CONTRACT, str(tmp_path)],
         capture_output=True,

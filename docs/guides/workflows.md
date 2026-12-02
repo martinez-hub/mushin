@@ -464,9 +464,16 @@ returns, your process's logging is as you set it, in a script or in a Hydra
 app: each logger has its handlers, filters and level back, and your handlers
 stay open through the sweep, so a log file opened in mode `"w"`
 (`logging.basicConfig(filename=..., filemode="w")`) keeps getting its lines.
-Hydra's console handler is not left on your root logger, so a script that
-configures no logging of its own does not print its `logging.info(...)`
-lines after `run()`; call `logging.basicConfig(level=logging.INFO)` for them.
+No handler Hydra made (its console handler, a job's log file) is left on any
+logger, so a script that configures no logging of its own does not print its
+`logging.info(...)` lines after `run()`; call
+`logging.basicConfig(level=logging.INFO)` for them. A logger the sweep's
+config configures (`hydra.job_logging.loggers`, `hydra.hydra_logging.loggers`,
+`hydra.verbose`) that you had not made yourself, such as `my_project` while
+your code logs through `my_project.sub`, is left as a new logger is: level
+`NOTSET`, propagating, with no filters, so `my_project.sub` logs at your
+level and to your handlers again. What the task or a library it imports does
+to a logger of its own (adding a `NullHandler`, say) stays.
 
 ## Inside a Hydra app
 
