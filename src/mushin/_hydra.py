@@ -781,8 +781,9 @@ def launch(
     through Hydra internals of its own, and so lacks what Hydra has added to
     them since. On Hydra 1.4, ``Hydra.multirun`` installs the sweep's own
     config while the sweeper and launcher run, so a ``${hydra:...}`` in a
-    raw ``hydra.sweep.dir`` override resolves (``run()`` refuses one in
-    ``working_dir``, which it reads before the launch), and it calls the
+    raw ``hydra.sweep.dir`` override resolves (``run()`` resolves its
+    ``working_dir`` before the launch, as `sweep_dir`, and launches with
+    what it gives), and it calls the
     callbacks' ``on_multirun_end`` even when a job raises. ``Hydra.multirun``
     is internal, but takes the same arguments in every Hydra mushin supports
     (1.3.7 to 1.4)."""
@@ -837,6 +838,125 @@ def launch(
             stacklevel=2,
         )
     return jobs
+
+
+class UnresolvedSweepDir(Exception):
+    """A sweep's ``hydra.sweep.dir`` that its own config cannot resolve
+    (`sweep_dir`). ``per_job`` names what it reads that only each job's
+    config holds; otherwise it is chained from OmegaConf's error, which
+    says why."""
+
+    def __init__(self, message: str, per_job: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.per_job = list(per_job)
+
+
+def sweep_dir(
+    config: Any,
+    *,
+    overrides: Sequence[str],
+    version_base: Any,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+) -> str:
+    """The sweep dir of the sweep `launch` would run from these arguments:
+    its config composed as ``Hydra.multirun`` composes it (`initialized`),
+    and installed as the HydraConfig while ``hydra.sweep.dir`` is resolved
+    from it, as Hydra 1.4's multirun installs it for its sweeper and
+    launcher, which make the dir and save ``multirun.yaml`` there. So
+    ``${hydra:job.name}``, an ``${oc.select:hydra.job.name,x}`` and a
+    resolver of the caller's own read the sweep's config, not whatever
+    HydraConfig the process holds (a ``@hydra.main`` app's own), and the
+    caller's is put back after (`callers_hydra_state`).
+
+    ``run()`` resolves its ``working_dir`` here once, reads the dir this
+    gives before the launch (to resume, to refuse a second driver) and
+    launches with it as a literal ``hydra.sweep.dir``, so the dir it reads
+    and the one Hydra writes are the same string: resolved twice, a
+    ``${now:...}`` would differ, and Hydra 1.3, whose multirun installs no
+    HydraConfig, fails a ``${hydra:...}`` in its launcher.
+
+    What only each job's config holds cannot name the one dir every cell
+    is written under: what Hydra leaves unset (``???``) in the sweep's
+    config and sets in each job's (``hydra.job.num``,
+    ``hydra.runtime.output_dir``), ``hydra.job.override_dirname``, which
+    Hydra writes from each job's overrides, and a key the sweep's
+    overrides sweep. Each is replaced, for this resolution only, by an
+    interpolation of a key no config has, so that reading it fails however
+    it is read: Hydra's ``hydra`` resolver selects an unset value as None,
+    and ``${hydra:runtime.output_dir}/s`` resolved to ``None/s``; an
+    ``oc.select`` would take its default.
+
+    Raises `UnresolvedSweepDir` where the sweep's config cannot resolve it,
+    naming what it read that only each job's holds; a compose that fails
+    raises as `launch` would."""
+    import uuid
+
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.types import RunMode
+    from omegaconf import OmegaConf
+
+    with initialized(
+        config,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
+        job_name=job_name,
+        version_base=version_base,
+    ) as global_hydra:
+        hydra = global_hydra.hydra
+        assert hydra is not None  # set by `initialize`
+        cfg = hydra.compose_config(
+            config_name=config_name,
+            overrides=list(overrides),
+            run_mode=RunMode.MULTIRUN,
+            with_log_configuration=False,
+        )
+        if hydra_at_least_14() and cfg.hydra.mode is None:
+            cfg.hydra.mode = RunMode.MULTIRUN  # as 1.4's multirun sets it
+        per_job = [
+            *_unset_keys(OmegaConf.to_container(cfg.hydra, resolve=False), "hydra"),
+            "hydra.job.override_dirname",
+        ]
+        task_overrides = OmegaConf.to_container(cfg.hydra.overrides.task)
+        for override in OverridesParser.create().parse_overrides(task_overrides):
+            key = override.key_or_group
+            if override.is_sweep_override() and not OmegaConf.is_config(
+                OmegaConf.select(
+                    cfg, key, default=None, throw_on_resolution_failure=False
+                )
+            ):
+                per_job.append(key)
+        marks = {}
+        for key in per_job:
+            mark = f"mushin_per_job_{uuid.uuid4().hex}"
+            try:
+                # Added where the sweep's config lacks it (a key a `+x=...`
+                # sweep appends), so that a read of it names it too.
+                OmegaConf.update(cfg, key, f"${{{mark}}}", merge=False, force_add=True)
+            except Exception:  # noqa: BLE001 - nothing can read it there
+                continue
+            marks[mark] = key
+        HydraConfig.instance().set_config(cfg)
+        try:
+            return str(cfg.hydra.sweep.dir)
+        except Exception as e:  # OmegaConf's error says why
+            read = [key for mark, key in marks.items() if mark in str(e)]
+            raise UnresolvedSweepDir(str(e), read) from e
+
+
+def _unset_keys(node: Any, key: str) -> Iterator[str]:
+    """The keys under ``key`` of a container (``OmegaConf.to_container``,
+    unresolved) whose value is OmegaConf's missing-value marker, ``???``."""
+    if isinstance(node, dict):
+        for name, value in node.items():
+            yield from _unset_keys(value, f"{key}.{name}")
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _unset_keys(value, f"{key}[{i}]")
+    elif node == "???":
+        yield key
 
 
 @contextlib.contextmanager

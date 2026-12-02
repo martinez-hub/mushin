@@ -38,11 +38,13 @@ from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
+    UnresolvedSweepDir,
     YamlReadError,
     hydra_at_least_14,
     initialized,
     job_return_value,
     launch,
+    sweep_dir,
     zen_resolves,
 )
 from ._hydra import load_yaml as load_from_yaml
@@ -428,25 +430,6 @@ def _hydra_quoted(text: str) -> str:
     return QuotedString(text=text, quote=Quote.single).with_quotes()
 
 
-def _resolved_working_dir(working_dir) -> str:
-    """``working_dir`` as Hydra resolves it, for a check made before the
-    launch: an interpolation (``${oc.env:SWEEP_ROOT}``) names the dir Hydra
-    writes to, not its text (#410). The backslashes are doubled first, as
-    `_quoted` writes the override Hydra reads, so a Windows path resolves as
-    Hydra's does. One that cannot be resolved before the launch is taken as
-    written: one that fails to, and one that reads Hydra's ``hydra``
-    resolver (`_working_dir_reads_hydra`), which resolves here against the
-    HydraConfig this process holds (a ``@hydra.main`` app's own, or one an
-    earlier launch left), not the sweep's."""
-    text = str(working_dir)
-    if "${" not in text or _working_dir_reads_hydra(text):
-        return text
-    try:
-        return _resolved_working_dir_or_raise(text)
-    except Exception:  # noqa: BLE001 - checked as written
-        return text
-
-
 def _working_dir_text(working_dir) -> str:
     """``working_dir`` as OmegaConf reads it in the launch: with its
     backslashes doubled, as `_quoted` writes a string holding ``${`` into
@@ -454,21 +437,83 @@ def _working_dir_text(working_dir) -> str:
     return str(working_dir).replace("\\", "\\\\")
 
 
-def _working_dir_reads_hydra(working_dir) -> bool:
-    """Whether resolving ``working_dir`` calls Hydra's ``hydra`` resolver,
-    asked of OmegaConf's grammar (`_reaches_hydra_resolver`), as the launch
-    reads it: so ``${ hydra:x}`` and ``${hydra :x}``, which OmegaConf
-    resolves as ``${hydra:x}``, and one nested in another resolver's
-    arguments, count too."""
-    return _reaches_hydra_resolver(_working_dir_text(working_dir))
+def _pinned_working_dir(
+    working_dir, overrides: list[str], *, launcher, **compose: Any
+) -> str:
+    """The dir a ``working_dir`` holding ``${`` names, resolved once, before
+    the launch, against the config the launch composes from ``overrides``
+    (which write it as ``hydra.sweep.dir``; `mushin._hydra.sweep_dir`).
+
+    run() reads the sweep dir before the launch: to resume from its cells,
+    to refuse a second driver on a sweep whose submitit jobs still run
+    (#345), for the lineage a detached run records. Each read takes this
+    dir, and the launch takes it as a literal ``hydra.sweep.dir``, so the
+    dir run() reads and the one Hydra writes are the same string whatever
+    the spelling: a resolver of the caller's own, an ``${oc.select:...}``
+    of a key under ``hydra``, a ``${now:...}``. Read as its text (#441),
+    or resolved apart from the sweep's config (the HydraConfig an app or
+    an earlier launch left, or none), such a dir was not the one the
+    launch wrote, and a resume re-ran every cell.
+
+    Refused, naming why: one that reads what only each job's config holds
+    (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
+    parameter), since every cell is written under the one dir; one the
+    sweep's config cannot resolve otherwise (an environment variable may be
+    unset); one OmegaConf cannot parse; and one whose dir holds ``${``
+    itself, which Hydra would resolve again. A compose that fails raises as
+    the launch would (`_with_launcher_hint`)."""
+    from omegaconf import grammar_parser
+
+    text = str(working_dir)
+    try:
+        grammar_parser.parse(_working_dir_text(text))
+    except Exception as e:  # its message is the reason
+        raise ValueError(_working_dir_refusal(text, e)) from e
+    try:
+        pinned = sweep_dir(overrides=_route_to_mushin_launchers(overrides), **compose)
+    except UnresolvedSweepDir as e:
+        raise ValueError(_working_dir_refusal(text, e.__cause__, e.per_job)) from e
+    except Exception as e:
+        amended = _with_launcher_hint(e, launcher)
+        if amended is not None:
+            raise amended from e
+        raise
+    if "${" in pinned:
+        raise ValueError(
+            f"`working_dir` {text!r} resolves to {pinned!r}, which holds `${{`: "
+            "Hydra would read the dir it names as an interpolation again. Pass "
+            "a dir whose path holds no `${`."
+        )
+    return pinned
 
 
-def _resolved_working_dir_or_raise(working_dir) -> str:
-    """`_resolved_working_dir`, raising OmegaConf's error where it cannot
-    resolve, for a refusal to name the reason."""
-    from omegaconf import OmegaConf
+#: Why run() resolves a `working_dir` before the launch, for its refusals.
+_WHY_PINNED = (
+    "run() writes every cell under the one dir it names, resolved once against "
+    "the sweep's config before the launch (to resume, and to refuse a second "
+    "driver on a running sweep)"
+)
 
-    return str(OmegaConf.create({"dir": _working_dir_text(working_dir)})["dir"])
+
+def _working_dir_refusal(text: str, error: Any, per_job: Sequence[str] = ()) -> str:
+    """Why run() refuses ``working_dir`` ``text``: it reads ``per_job``,
+    what only each job's config holds, or ``error`` stopped it from
+    resolving against the sweep's config (`_pinned_working_dir`)."""
+    if per_job:
+        read = ", ".join(f"`{key}`" for key in per_job)
+        return (
+            f"`working_dir` {text!r} reads {read}, which only each job's config "
+            f"holds, but {_WHY_PINNED}. Pass the dir itself, or one the sweep's "
+            "config names: `${hydra:runtime.cwd}` is `os.getcwd()`, and "
+            "`${hydra:job.name}` the sweep's job name, while "
+            "`${hydra:runtime.output_dir}`, `${hydra:job.num}` and the swept "
+            "parameters are each job's own."
+        )
+    return (
+        f"`working_dir` {text!r} cannot be resolved against the sweep's config "
+        f"({type(error).__name__}: {error}), but {_WHY_PINNED}. Pass the dir "
+        "itself, or set what it reads."
+    )
 
 
 def _quoted(text: str) -> str:
@@ -859,13 +904,9 @@ def _detach_refusal(launcher, sweeper, overrides, working_dir) -> str | None:
             "`wait=False` needs `working_dir=`: `mushin.collect(working_dir)` finds "
             "the sweep there, and Hydra's default dir holds a time stamp."
         )
-    if "${" in _resolved_working_dir(working_dir):
-        # One only the launch resolves (`${hydra:...}`): run() would learn
-        # where its jobs write only after submitting them.
-        return (
-            f"`wait=False` needs a `working_dir` that names its dir before the "
-            f"launch, and {str(working_dir)!r} resolves only inside it."
-        )
+    # One that names its dir only through what each job resolves
+    # (`${hydra:runtime.output_dir}`) is refused for every run, when run()
+    # resolves it (`_pinned_working_dir`).
     if sweeper not in (None, "basic") or raw_sweeper not in (None, "basic"):
         return (
             "`wait=False` needs Hydra's basic sweeper (`sweeper=None` or "
@@ -4740,7 +4781,15 @@ class BaseWorkflow:
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
-            setting `hydra.sweep.dir`. A run refuses a ``working_dir`` whose
+            setting `hydra.sweep.dir`. One holding an interpolation
+            (``${oc.env:SWEEP_ROOT}/exp``, ``${hydra:job.name}``, a resolver
+            of your own) is resolved once, before the launch, against the
+            sweep's own config, and every cell runs under the dir it names,
+            which a resume, a dry run's summary and ``wait=False`` read too.
+            One that reads what only each job's config holds
+            (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
+            parameter), or that cannot be resolved, raises a ``ValueError``
+            before anything is written. A run refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
@@ -4935,36 +4984,9 @@ class BaseWorkflow:
         with self._checking_own(resume=resume):
             if resume and working_dir is None:
                 raise ValueError("`resume=True` requires `working_dir` to be provided.")
-        # run() reads the sweep dir before the launch: to resume from its
-        # cells, and to refuse a second driver on a sweep whose submitit jobs
-        # still run (#345). A `${hydra:...}` resolves only inside the launch,
-        # so both would read the text instead, and a resume re-ran every
-        # cell. Hydra 1.3 failed such a dir in the launch ("HydraConfig was
-        # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
-        # the same on both.
-        # A `${hydra:...}` is refused as OmegaConf's grammar reads it, not
-        # resolved: resolved here it would read whatever HydraConfig the
-        # process holds (a Hydra app's own, or one an earlier launch left),
-        # not the sweep's (`_resolved_working_dir`).
         if working_dir is not None and not isinstance(working_dir, (str, os.PathLike)):
             with self._checking_own(working_dir=working_dir):
                 raise TypeError(f"`working_dir` must be a path, got {working_dir!r}.")
-        if working_dir is not None and "${" in _resolved_working_dir(working_dir):
-            if _working_dir_reads_hydra(working_dir):
-                why = "resolves only inside the launch"
-                advice = "`${hydra:runtime.cwd}` is `os.getcwd()`"
-            else:  # an unset variable, an unknown resolver
-                try:
-                    _resolved_working_dir_or_raise(working_dir)
-                    why = "cannot be resolved before the launch"
-                except Exception as e:  # noqa: BLE001 - its message is the reason
-                    why = f"cannot be resolved ({type(e).__name__}: {e})"
-                advice = "or set what it reads"
-            raise ValueError(
-                f"`working_dir` {str(working_dir)!r} {why}, but run() reads the "
-                "sweep dir before the launch (to resume, and to refuse a second "
-                f"driver on a running sweep). Pass the dir itself: {advice}."
-            )
 
         with self._checking_own(max_total_seconds=max_total_seconds):
             _check_count(
@@ -5001,6 +5023,9 @@ class BaseWorkflow:
         if overrides is not None:
             launch_overrides.extend(overrides)
 
+        # Where `hydra.sweep.dir` sits in them, for the dir it names once
+        # resolved (`_pinned_working_dir`, below).
+        sweep_dir_at = len(launch_overrides)
         if working_dir is not None:
             # Quote the path: dirs named after params (`lr=0.1`) or containing
             # commas would otherwise be re-split by Hydra's override parser.
@@ -5479,6 +5504,29 @@ class BaseWorkflow:
         if misread:
             raise ValueError(_swept_strings_refusal(misread))
 
+        # run() reads the sweep dir before the launch: to resume from its
+        # cells, to refuse a second driver on a sweep whose submitit jobs
+        # still run (#345), and for a detached run's lineage. A `working_dir`
+        # holding an interpolation is resolved once here, against the config
+        # the launch composes from these overrides, and every read and the
+        # launch take what it names, so they are the same dir by
+        # construction. One only each job resolves is refused, a dry run's
+        # included, before anything is written.
+        if working_dir is not None and "${" in str(working_dir):
+            working_dir = _pinned_working_dir(
+                working_dir,
+                launch_overrides,
+                launcher=launcher,
+                config=self.eval_task_cfg,
+                version_base=version_base,
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+            )
+            launch_overrides[sweep_dir_at] = (
+                f"hydra.sweep.dir={_to_override_element(working_dir)}"
+            )
+
         # `sample=` bounds what actually COMPUTES; the dry-run preview reports
         # that. The gate below still fires on the full grid: Hydra enumerates
         # and composes every cell regardless of sampling, and launches each
@@ -5539,7 +5587,7 @@ class BaseWorkflow:
         if working_dir is not None:
             from ._jobs import refuse_live_launches
 
-            _over_launches = refuse_live_launches(_resolved_working_dir(working_dir))
+            _over_launches = refuse_live_launches(str(working_dir))
 
         if task_fn_wrapper is None:
             task_fn_wrapper = _identity
@@ -5568,8 +5616,9 @@ class BaseWorkflow:
         if resume:
             _prior_manifest = _PriorCells.for_resume(
                 # The dir Hydra writes to, not the text of an interpolation
-                # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410).
-                Path(_resolved_working_dir(working_dir)).resolve(),
+                # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410):
+                # `working_dir` holds what it resolved to (above).
+                Path(working_dir).resolve(),
                 list(_swept_names),
             )
             # A resume whose grid shape differs from the prior sweep (an axis
@@ -5621,7 +5670,7 @@ class BaseWorkflow:
         _lineage = None
         lineage_of = getattr(self, "_lineage_of", None)
         if detach and lineage_of is not None:
-            _notes, _tags = lineage_of(Path(_resolved_working_dir(working_dir)))
+            _notes, _tags = lineage_of(Path(working_dir))
             _lineage = {"notes": _notes, "tags": list(_tags or [])}
         task_call = _TaskRunner(
             task=_wrapped_task,
@@ -5763,7 +5812,7 @@ class BaseWorkflow:
         finishes now."""
         from ._jobs import forget_launch, read_launches
 
-        root = Path(_resolved_working_dir(working_dir))
+        root = Path(working_dir)
         self.working_dir = root
         if pending:
             from ._collect import _forget_run
@@ -7853,7 +7902,15 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
-            setting `hydra.sweep.dir`. A run refuses a ``working_dir`` whose
+            setting `hydra.sweep.dir`. One holding an interpolation
+            (``${oc.env:SWEEP_ROOT}/exp``, ``${hydra:job.name}``, a resolver
+            of your own) is resolved once, before the launch, against the
+            sweep's own config, and every cell runs under the dir it names,
+            which a resume, a dry run's summary and ``wait=False`` read too.
+            One that reads what only each job's config holds
+            (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
+            parameter), or that cannot be resolved, raises a ``ValueError``
+            before anything is written. A run refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when

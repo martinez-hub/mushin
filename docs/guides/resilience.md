@@ -111,11 +111,16 @@ compare_methods(wf.to_xarray())  # no longer raises
 ```
 
 `resume=True` requires `working_dir` to be set (there is nothing to resume from
-without a stable location). The completed cells are not recomputed, so a resume
-of a mostly-successful sweep is cheap. That holds wherever the new grid puts
-them: values added in front of an axis, or its values reordered, give each
-completed cell another job dir, so before it launches a resume sets every
-completed cell aside under `working_dir/.mushin/` and reuses each from there.
+without a stable location). One holding an interpolation
+(`${oc.env:SWEEP_ROOT}/exp`) is resolved once, against the sweep's config,
+and the resume reads the cells of the directory it names, which is the one
+the sweep then runs in (see
+[Where a sweep runs](workflows.md#where-a-sweep-runs)). The completed cells
+are not recomputed, so a resume of a mostly-successful sweep is cheap. That
+holds wherever the new grid puts them: values added in front of an axis, or
+its values reordered, give each completed cell another job dir, so before it
+launches a resume sets every completed cell aside under `working_dir/.mushin/`
+and reuses each from there.
 Once the run has saved its manifest, what it set aside goes for every cell a
 dir records completed again; the rest stays, as it may be the only copy of a
 result: a cell whose job ended before it started (under `on_error="nan"`) is

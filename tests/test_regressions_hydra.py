@@ -308,36 +308,59 @@ def test_any_grid_launches_on_the_installed_hydra_and_runs_each_cell_once(
 
 @contextlib.contextmanager
 def _stale_hydra_config():
-    """A HydraConfig left in the process, as a Hydra app holds its own, or
-    as an earlier launch could leave one: ``${hydra:...}`` then resolves in
-    the driver, to a dir that is not the sweep's."""
+    """A HydraConfig left in the process, as a Hydra app's job holds its
+    own (its job's name, number and output dir set), or as an earlier
+    launch could leave one: ``${hydra:...}`` resolved against it names a dir
+    that is not the sweep's."""
     from hydra import compose, initialize
     from hydra.core.config_store import ConfigStore
     from hydra.core.hydra_config import HydraConfig
+    from omegaconf import open_dict
 
     outer = HydraConfig.instance().cfg
     ConfigStore.instance().store(name="mushin_regress_stale", node={"a": 1})
     try:
-        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
-            HydraConfig.instance().set_config(
-                compose("mushin_regress_stale", return_hydra_config=True)
-            )
+        with initialize(
+            config_path=None,
+            job_name="an_app",
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
+        ):
+            cfg = compose("mushin_regress_stale", return_hydra_config=True)
+        with open_dict(cfg.hydra):
+            cfg.hydra.runtime.output_dir = "an_app_output"
+            cfg.hydra.job.num = 7
+            cfg.hydra.job.id = "7"
+        HydraConfig.instance().set_config(cfg)
         yield
     finally:
         HydraConfig.instance().cfg = outer
         forget_config("mushin_regress_stale")
 
 
+#: Keys of Hydra's config a sweep dir cannot read, and what a working_dir
+#: reading each is refused for: what only each job's config holds (the
+#: subdir reads the job's number), or the sweep dir itself, which does not
+#: resolve.
+_JOBS_OWN = {
+    "runtime.output_dir": "`hydra.runtime.output_dir`, which only each job's",
+    "job.num": "`hydra.job.num`, which only each job's",
+    "job.id": "`hydra.job.id`, which only each job's",
+    "sweep.subdir": "`hydra.job.num`, which only each job's",
+    "job.override_dirname": "`hydra.job.override_dirname`, which only each job's",
+    "sweep.dir": "cannot be resolved against the sweep's config",
+}
+
 #: Every spelling of a call to Hydra's ``hydra`` resolver OmegaConf's
-#: grammar reads as one: blanks around the resolver's name, and the call
-#: nested in another resolver's arguments.
+#: grammar reads as one (blanks around the resolver's name, the call nested
+#: in another resolver's arguments) of such a key, with that key.
 _HYDRA_CALLS = st.builds(
-    lambda before, after, key, nest: nest.format(f"${{{before}hydra{after}:{key}}}"),
+    lambda before, after, key, nest: (
+        nest.format(f"${{{before}hydra{after}:{key}}}"),
+        key,
+    ),
     st.sampled_from(["", " ", "\t", "  "]),
     st.sampled_from(["", " ", "\t"]),
-    st.sampled_from(
-        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
-    ),
+    st.sampled_from(list(_JOBS_OWN)),
     st.sampled_from(["{}", "${{oc.select:no_such_key,{}}}"]),
 )
 
@@ -353,7 +376,7 @@ _HYDRA_CALLS = st.builds(
 )
 @example(
     prefix="",
-    call="${hydra:runtime.cwd}",
+    call=("${hydra:runtime.output_dir}", "runtime.output_dir"),
     suffix="/s",
     stale=True,
     resume=False,
@@ -361,20 +384,25 @@ _HYDRA_CALLS = st.builds(
 ).via("#441: refused by resolving it, a stale HydraConfig let it launch")
 @example(
     prefix="",
-    call="${ hydra:runtime.output_dir}",
+    call=("${ hydra:runtime.output_dir}", "runtime.output_dir"),
     suffix="/sweep",
     stale=True,
     resume=False,
     dry_run=False,
 ).via("review of 34a40cd: refused by its text, a blank let it launch in an app")
-def test_a_working_dir_only_the_launch_resolves_is_refused_before_anything_is_written(
+def test_a_working_dir_only_each_job_resolves_is_refused_before_anything_is_written(
     tmp_path, prefix, call, suffix, stale, resume, dry_run
 ):
-    """For any working_dir that calls Hydra's ``hydra`` resolver anywhere in
-    it, however OmegaConf lets it be spelled (``${ hydra:...}``, nested in
-    another resolver), with or without a HydraConfig left in the process
-    (as a ``@hydra.main`` app has its own), resumed or not, a dry run or
-    not: run() refuses it with its advice before writing anything.
+    """For any working_dir that reads, through Hydra's ``hydra`` resolver
+    however OmegaConf lets it be spelled (``${ hydra:...}``, nested in
+    another resolver), what only each job's config holds
+    (``runtime.output_dir``, ``job.num``, ``job.override_dirname``; Hydra's
+    resolver reads one the sweep's config leaves unset as None) or the
+    sweep dir itself, with or without a HydraConfig left in the process
+    that sets them all (as a ``@hydra.main`` app's job has its own),
+    resumed or not, a dry run or not: run() refuses it, naming what it
+    reads, before writing anything, since it resolves the sweep dir against
+    the sweep's own config, once, before the launch.
 
     Regression: unreleased (29c13b7, #441): run() reads the sweep dir before
     the launch (to resume, and to refuse a second driver), so such a dir was
@@ -387,21 +415,56 @@ def test_a_working_dir_only_the_launch_resolves_is_refused_before_anything_is_wr
     HydraConfig before the launch and against the sweep's in it, and the
     sweep ran in ``None/sweep``.
     """
+    import re
+
     cwd = _fresh(tmp_path)
+    call, key = call
     working_dir = f"{prefix}{call}{suffix}"
     with (
         pytest.MonkeyPatch.context() as mp,
         _stale_hydra_config() if stale else contextlib.nullcontext(),
     ):
         mp.chdir(cwd)
-        with pytest.raises(ValueError, match="resolves only inside the launch") as e:
+        with pytest.raises(ValueError, match=re.escape(_JOBS_OWN[key])) as e:
             _Seed().run(
                 seed=multirun([0, 1]),
                 working_dir=working_dir,
                 resume=resume,
                 dry_run=dry_run,
             )
-    assert "os.getcwd()" in str(e.value)
+    assert "run() writes every cell under the one dir it names" in str(e.value)
+    assert list(cwd.iterdir()) == []
+
+
+@_SWEEP
+@given(
+    spelling=st.sampled_from(
+        ["${seed}", "${oc.select:seed,0}", "${mushin_regress_pick:seed}"]
+    ),
+    default=st.booleans(),
+)
+def test_a_working_dir_reading_a_swept_parameter_is_refused(
+    tmp_path, spelling, default
+):
+    """A working_dir that reads a parameter the sweep sweeps, directly, with
+    a fallback, or through a resolver of the caller's own, whether the
+    config holds a default for it or not, is refused before anything is
+    written, naming the parameter: each cell has its own value of it, and
+    run() writes every cell under one dir.
+
+    Regression: unreleased (found in review of 2cb33fc, whose fix resolves
+    the dir against the sweep's config): resolved there, such a dir took
+    the parameter's default, and every cell ran under it.
+    """
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `seed`, which only each job's"):
+            _Seed(make_config(seed=5) if default else None).run(
+                seed=multirun([0, 1]), working_dir=f"runs/{spelling}"
+            )
     assert list(cwd.iterdir()) == []
 
 
@@ -484,6 +547,114 @@ def test_a_resume_reuses_the_cells_of_the_dir_its_working_dir_names(
         resumed.run(seed=multirun(seeds), working_dir=spelled[second], resume=True)
     assert _COUNTED == []
     assert resumed.to_xarray().equals(fresh.to_xarray())
+
+
+#: How a working_dir may spell its dir, and the dir each names under the
+#: directory run() is called in (None where it differs each time it is
+#: resolved). Each resolves against the sweep's own config, whatever the
+#: process holds: a resolver whose argument names a key under `hydra`
+#: (`oc.select`, one of the test's own), Hydra's `hydra` resolver, one that
+#: gives another value each time (`now`, to the microsecond), a resolver of
+#: the test's own, an environment variable, and a plain path.
+_SPELLINGS = {
+    "oc.select of a hydra key": (
+        "${oc.select:hydra.job.name,fallback}/sweep",
+        "mushin_workflow/sweep",
+    ),
+    "hydra resolver": ("${hydra:job.name}/sweep", "mushin_workflow/sweep"),
+    "hydra runtime.cwd": ("${hydra:runtime.cwd}/sweep", "sweep"),
+    "own resolver of a hydra key": (
+        "${mushin_regress_pick:hydra.job.name}/sweep",
+        "mushin_workflow/sweep",
+    ),
+    "own resolver": ("${mushin_regress_root:}/sweep", "root/sweep"),
+    "oc.env": ("${oc.env:MUSHIN_REGRESS_SWEEP_ROOT}/sweep", "root/sweep"),
+    "now": ("${now:%H-%M-%S-%f}/sweep", None),
+    "plain": ("sweep", "sweep"),
+}
+
+
+@contextlib.contextmanager
+def _test_resolvers(root: Path):
+    """The test's own resolvers, registered while it runs: one giving
+    ``root``, and one reading a key of the config it resolves in."""
+    from omegaconf import OmegaConf
+
+    OmegaConf.register_new_resolver("mushin_regress_root", lambda: str(root))
+    OmegaConf.register_new_resolver(
+        "mushin_regress_pick", lambda key, _root_: OmegaConf.select(_root_, key)
+    )
+    try:
+        yield
+    finally:
+        OmegaConf.clear_resolver("mushin_regress_root")
+        OmegaConf.clear_resolver("mushin_regress_pick")
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "in_an_app"])
+@pytest.mark.parametrize("spelling", list(_SPELLINGS))
+def test_run_reads_the_dir_its_launch_writes_and_a_resume_reuses_it(
+    tmp_path, spelling, stale
+):
+    """For each way a working_dir may name its dir (a resolver whose
+    argument names a key under `hydra`, Hydra's `hydra` resolver, `now`, a
+    resolver of the caller's own, an environment variable, a plain path),
+    with or without a HydraConfig left in the process (a Hydra app's job's
+    own, whose job name is another): the dir run() reads before the launch
+    (to refuse a second driver, and to resume) is the dir the launch
+    writes, which is the one the spelling names in the sweep's own config;
+    and a resume then reuses every cell, where the spelling names the same
+    dir each time.
+
+    Regression: unreleased (found in review of 2cb33fc): run() refused only
+    a `working_dir` that calls Hydra's `hydra` resolver, and resolved any
+    other before the launch apart from the sweep's config, so
+    `${oc.select:hydra.job.name,fallback}/sweep` (or a resolver of the
+    caller's own reading such a key) was read as `fallback/sweep` and
+    written as `mushin_workflow/sweep`: a resume found no cell and re-ran
+    them all. And a dir resolved twice (`${now:...}`) is not the same dir.
+    """
+    from mushin import _jobs
+
+    cwd = _fresh(tmp_path)
+    root = cwd / "root"
+    working_dir, names = _SPELLINGS[spelling]
+    read: list[str] = []
+    real = _jobs.refuse_live_launches
+
+    def spy(working_dir, *args, **kwargs):
+        read.append(str(working_dir))
+        return real(working_dir, *args, **kwargs)
+
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        _test_resolvers(root),
+        _stale_hydra_config() if stale else contextlib.nullcontext(),
+    ):
+        mp.chdir(cwd)
+        mp.setenv("MUSHIN_REGRESS_SWEEP_ROOT", str(root))
+        mp.setattr(_jobs, "refuse_live_launches", spy)
+        runs = []
+        for _ in range(2):
+            _COUNTED.clear()
+            wf = _Counted()
+            wf.run(seed=multirun([0, 1, 2]), working_dir=working_dir, resume=True)
+            runs.append((wf, sorted(_COUNTED)))
+    for (wf, _), dir_read in zip(runs, read, strict=True):
+        written = wf.working_dir
+        assert Path(cwd, dir_read).resolve() == written
+        assert {d.parent for d in wf.multirun_working_dirs} == {written}
+        if names is not None:
+            assert written == (cwd / names).resolve()
+    (first, ran_first), (resumed, ran_resumed) = runs
+    assert ran_first == [0, 1, 2]
+    if names is None:
+        # Another dir each time: the resume starts afresh, in its own.
+        assert resumed.working_dir != first.working_dir
+        assert ran_resumed == [0, 1, 2]
+    else:
+        assert ran_resumed == []
+        assert resumed.to_xarray().equals(first.to_xarray())
 
 
 #: The `on_multirun_end` calls `_EndOfSweep` saw.
