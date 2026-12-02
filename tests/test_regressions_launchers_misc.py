@@ -1187,3 +1187,211 @@ def test_the_loggers_a_sweeps_config_configures_are_left_as_new_ones(
             assert "the script's" not in text
             if in_process:
                 assert "the task's line" in text
+
+
+#: A plain script that logs to a file of its own three ways: the root logger
+#: (basicConfig), `my_app` through a handler a `dictConfig` of its own made
+#: (named `app`), which a library's own `dictConfig` at import then takes
+#: out of logging's tables, as mlflow's does, and `my_project.sub`, a child
+#: of a logger the sweep's config configures, through a handler of its own.
+#: Its task imports a library that configures its own logger with a
+#: `dictConfig` of that logger alone (a named handler, no propagation), the
+#: first time. It runs a sweep twice: the second with Hydra's `disabled`
+#: job logging, which disables every logger that exists. After each run()
+#: it reports its loggers and logs a line through each.
+_OWN_HANDLERS_SCRIPT = """
+import json, logging, logging.config, os, sys
+
+from mushin import multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+out = sys.argv[1]
+
+
+def lib_import():
+    if "task_lib" not in logging.Logger.manager.loggerDict:
+        # A logger the script had already (a library it imported made it):
+        # what the task adds to it is the task's.
+        logging.getLogger("shared_lib").addHandler(logging.NullHandler())
+        logging.config.dictConfig(
+            {
+                "version": 1,
+                "disable_existing_loggers": False,
+                "handlers": {
+                    "task_lib_file": {
+                        "class": "logging.FileHandler",
+                        "filename": os.path.join(out, "task_lib.log"),
+                    }
+                },
+                "loggers": {
+                    "task_lib": {
+                        "handlers": ["task_lib_file"],
+                        "level": "INFO",
+                        "propagate": False,
+                    }
+                },
+            }
+        )
+
+
+class W(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        lib_import()
+        logging.getLogger("task_lib").info("the library's line")
+        return dict(v=float(x))
+
+
+logging.basicConfig(
+    filename=os.path.join(out, "script.log"), filemode="w", level=logging.INFO
+)
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {
+            "app": {
+                "class": "logging.FileHandler",
+                "filename": os.path.join(out, "app.log"),
+            }
+        },
+        "loggers": {"my_app": {"handlers": ["app"], "level": "INFO"}},
+    }
+)
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"lib_console": {"class": "logging.NullHandler"}},
+        "loggers": {"import_lib": {"handlers": ["lib_console"], "propagate": False}},
+    }
+)
+logging.getLogger("shared_lib")
+sub = logging.getLogger("my_project.sub")
+sub.setLevel(logging.INFO)
+sub.addHandler(logging.FileHandler(os.path.join(out, "sub.log")))
+loggers = ("my_app", "my_project.sub", "import_lib", "task_lib", "shared_lib")
+
+
+def handlers():
+    found = {}
+    for name in loggers:
+        logger = logging.Logger.manager.loggerDict.get(name)
+        if isinstance(logger, logging.Logger):
+            found[name] = [h.get_name() or type(h).__name__ for h in logger.handlers]
+            found[name].append(logger.disabled)
+    return found
+
+
+before = handlers()
+ids = {name: [id(h) for h in logging.getLogger(name).handlers] for name in loggers[:3]}
+launcher = json.loads(os.environ["LAUNCHER"])
+sweeps = [
+    [
+        "+hydra.job_logging.loggers.my_project.level=INFO",
+        "+hydra.job_logging.loggers.my_project.handlers=[file]",
+    ],
+    ["hydra/job_logging=disabled"],
+]
+reports = []
+for i, overrides in enumerate(sweeps):
+    W().run(
+        x=multirun([1, 2]),
+        working_dir=os.path.join(out, f"sweep{i}"),
+        overrides=overrides,
+        **launcher,
+    )
+    reports.append(
+        {
+            "handlers": handlers(),
+            "same": all(
+                [id(h) for h in logging.getLogger(name).handlers] == ids[name]
+                for name in ids
+            ),
+            "sub": sub.level,
+        }
+    )
+    for name in loggers:
+        logging.getLogger(name).info(f"the script's line after sweep {i}")
+logging.shutdown()
+print("REPORT:" + json.dumps({"before": before, "after": reports}))
+"""
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_a_sweep_leaves_alone_every_logger_its_config_does_not_configure(
+    tmp_path, launcher
+):
+    """A script's handler on its own logger, made by a `dictConfig` of its
+    own and then taken out of logging's tables by a library's `dictConfig`
+    at import; a handler a library gives its own logger, imported before
+    run() or by the task inside it, and one the task adds to a logger the
+    script had; and the script's handler and level on
+    `my_project.sub`, a child of a logger the sweep's config configures
+    (which `dictConfig` resets): each is on its logger after each run(),
+    the same object, and gets the script's lines after it, under each
+    launcher; and no logger stays disabled after a sweep with Hydra's
+    `disabled` job logging, which disables every logger that exists.
+
+    Regression: unreleased (found in review of 29dcfb5): the launch's
+    handlers were known by their names, which `dictConfig` gives each, and
+    taken off every logger: the script's `app` handler, which a library's
+    `dictConfig` had taken out of logging's tables, and the library's own
+    handler, made during the run, were taken off and closed, so their
+    lines after run() were lost."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "a_script.py"
+    script.write_text(_OWN_HANDLERS_SCRIPT, encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    done = subprocess.run(
+        [sys.executable, str(script), str(out)],
+        cwd=tmp_path,
+        env={**os.environ, "LAUNCHER": json.dumps(launcher)},
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (report,) = [
+        json.loads(x[len("REPORT:") :])
+        for x in done.stdout.splitlines()
+        if x.startswith("REPORT:")
+    ]
+    import logging
+
+    # Hydra's basic launcher, and joblib's with one job, run the jobs in the
+    # script's process; joblib's with two, in others.
+    in_process = launcher.get("launcher_config", {}).get("n_jobs", 1) == 1
+    own = {
+        "my_app": ["app", False],
+        "my_project.sub": ["FileHandler", False],
+        "import_lib": ["lib_console", False],
+    }
+    assert report["before"] == {**own, "shared_lib": [False]}
+    for after in report["after"]:
+        if in_process:
+            assert after["handlers"] == {
+                **own,
+                "task_lib": ["task_lib_file", False],
+                "shared_lib": ["NullHandler", False],
+            }
+        else:  # the library runs in the jobs' processes
+            after["handlers"].pop("task_lib", None)
+            assert after["handlers"] == {**own, "shared_lib": [False]}
+        assert after["same"]
+        assert after["sub"] == logging.INFO
+    for log, name in [("app.log", "my_app"), ("sub.log", "my_project.sub")]:
+        lines = (out / log).read_text(encoding="utf-8")
+        for i in range(2):
+            assert lines.count(f"the script's line after sweep {i}") == 1, name
+    if in_process:
+        lines = (out / "task_lib.log").read_text(encoding="utf-8")
+        # Hydra's `disabled` job logging disables the library's logger in
+        # the second sweep's jobs, as it does every logger.
+        assert lines.count("the library's line") == 2
+        for i in range(2):
+            assert lines.count(f"the script's line after sweep {i}") == 1

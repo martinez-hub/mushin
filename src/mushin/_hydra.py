@@ -460,7 +460,7 @@ def initialized(
     config_name: str,
     job_name: str,
     version_base: Any,
-    launch_loggers: set[str] | None = None,
+    launch_loggers: dict[str, bool] | None = None,
 ) -> Iterator[Any]:
     """Hydra set up to compose ``config`` as `launch` composes it: stored
     (`_task_config`, `store_config`) under ``config_name``, and Hydra
@@ -510,7 +510,9 @@ def _stored(name: str, node: Any) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def callers_hydra_state(launch_loggers: set[str] | None = None) -> Iterator[None]:
+def callers_hydra_state(
+    launch_loggers: dict[str, bool] | None = None,
+) -> Iterator[None]:
     """Hydra's process-wide state as the caller had it, put back on the way
     out, whatever happened inside. ``launch_loggers``, which the launch
     fills while it runs, names the loggers its logging configs configure
@@ -585,7 +587,7 @@ def callers_hydra_state(launch_loggers: set[str] | None = None) -> Iterator[None
     if global_hydra is not None:
         global_hydra.clear()
     try:
-        with _callers_logging(set() if launch_loggers is None else launch_loggers):
+        with _callers_logging({} if launch_loggers is None else launch_loggers):
             yield
     finally:
         Singleton._instances = {**Singleton._instances, **instances}
@@ -603,52 +605,60 @@ def callers_hydra_state(launch_loggers: set[str] | None = None) -> Iterator[None
 
 
 @contextlib.contextmanager
-def _callers_logging(launch_loggers: set[str]) -> Iterator[None]:
+def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
     """The caller's logging (a script's, a ``@hydra.main`` app's, a test
     runner's), kept working through a launch and put back after it.
 
     The launch configures logging Hydra's way for itself and each job
     (``with_log_configuration``, run()'s default) with
-    ``logging.config.dictConfig``, which takes every logger's handlers off
-    it and closes every handler in the process: each one in
-    ``logging._handlerList``, where a handler lists itself when made. A
-    closed handler does not always work again. A ``FileHandler`` opened
-    with mode ``'w'`` never reopens (CPython's guard, bpo-42378: reopening
-    would truncate its file), so the caller's log (a file
-    ``logging.basicConfig`` opened with ``filemode="w"``) stopped getting
-    its lines with no error;
-    a ``MemoryHandler`` drops its target, and a handler of the caller's own
-    may not reopen at all. So for the launch the handlers the process has
-    are taken out of that list, which hides them from ``dictConfig`` and
-    changes nothing else about them (``dictConfig`` still clears
-    ``logging._handlers``, the handlers by name, which is filled again
-    after).
+    ``logging.config.dictConfig``, which closes every handler in the
+    process: each one in ``logging._handlerList``, where a handler lists
+    itself when made. A closed handler does not always work again. A
+    ``FileHandler`` opened with mode ``'w'`` never reopens (CPython's
+    guard, bpo-42378: reopening would truncate its file), so the caller's
+    log (a file ``logging.basicConfig`` opened with ``filemode="w"``)
+    stopped getting its lines with no error; a ``MemoryHandler`` drops its
+    target, and a handler of the caller's own may not reopen at all. So for
+    the launch the handlers the process has are taken out of that list,
+    which hides them from ``dictConfig`` and changes nothing else about
+    them (``dictConfig`` still clears ``logging._handlers``, the handlers by
+    name, which is filled again after).
 
     Afterwards, what the launch's logging configuration did is undone, and
-    what other code run inside it did (the task, a library's import-time
-    ``addHandler(logging.NullHandler())``) is kept:
+    nothing else: the launch is known by the loggers it configures, not by
+    its handlers. A ``dictConfig`` configures the root logger and the keys
+    of its ``loggers:`` (``hydra.hydra_logging.loggers``,
+    ``hydra.job_logging.loggers``), resets each existing child of those
+    keys (level NOTSET, no handlers, ``propagate`` on), and sets
+    ``disabled`` on every other existing logger (to its
+    ``disable_existing_loggers``); ``hydra.verbose`` sets its names to
+    DEBUG (``launch_loggers`` maps each name the sweep's config gives to
+    whether a ``dictConfig`` configures it). So:
 
-    - Each logger the caller had gets back its handlers, filters, level,
-      ``propagate`` and ``disabled``.
-    - The launch's handlers come off every logger, one the caller had, one
-      made from a placeholder (``my_project`` once ``my_project.sub``
-      existed) or one made new, and are closed, as the next ``dictConfig``
-      would close them. They are those ``dictConfig`` made, which names
-      each: so the last configuration's, in ``logging._handlers``, and an
-      earlier one's, which the next closed and took out of that table but
-      left on a logger it did not configure, with its name. A handler left
-      on no logger once the caller's loggers are put back (Hydra's console
-      handler on the root logger when a config is null) is closed too.
-    - A logger the launch's configs name (``launch_loggers``: the keys of
-      ``hydra.hydra_logging.loggers`` and ``hydra.job_logging.loggers``, and
-      the names in ``hydra.verbose``; Hydra's own default sets
-      ``logging_example`` to DEBUG) that the caller had not made, or had
-      only as a placeholder, is left as a new logger is: level NOTSET, no
-      filters, ``propagate`` on, enabled. Left as the launch set it, a
-      DEBUG level on ``my_project`` let a script's ``my_project.sub`` log
-      DEBUG lines after run(), and a ``propagate=false`` kept them from the
-      script's own handlers; and the next launch took that logger for the
-      caller's and gave it back its job log.
+    - The root logger, and each logger ``launch_loggers`` names that the
+      caller had, get back their handlers, filters, level, ``propagate``
+      and ``disabled``; one the caller had not made, or had only as a placeholder (``my_project``
+      while it logs through ``my_project.sub``), is left as a new logger
+      is: no handlers, level NOTSET, no filters, ``propagate`` on, enabled.
+      Left as the launch set it, a DEBUG level on ``my_project`` let a
+      script's ``my_project.sub`` log DEBUG lines after run(), its
+      ``propagate=false`` kept them from the script's own handlers, and
+      its handler sent them to the last job's log.
+    - Each child of a configured key that the caller had gets back the same.
+    - Every other logger the caller had gets back ``disabled`` only: a
+      ``hydra/job_logging=disabled`` disabled each of them for good.
+    - The handlers this takes off those loggers (the launch's, and
+      whatever other code put there while it ran) are closed where no
+      logger holds them any more, as the next ``dictConfig`` would close
+      them; a handler the caller had is never closed.
+    - Any other logger is left alone: a handler the caller put on its own
+      logger stays on it, though an earlier ``dictConfig`` (a library's
+      own, at import) took it out of ``logging._handlers``, and so does one
+      a library or the task gives its own logger while the sweep runs
+      (``dictConfig`` of its logger alone, an import-time
+      ``addHandler(logging.NullHandler())``). Known by its name, as
+      ``dictConfig`` names its handlers, such a handler was taken for the
+      launch's and closed.
     - The caller's handlers are listed again, so that ``logging.shutdown``
       flushes and closes them when the process exits.
 
@@ -665,35 +675,22 @@ def _callers_logging(launch_loggers: set[str]) -> Iterator[None]:
     import logging
 
     manager = logging.Logger.manager
-
-    def every_logger() -> list[logging.Logger]:
-        return [
-            logging.getLogger(),
-            *(
-                logger
-                for logger in list(manager.loggerDict.values())
-                if isinstance(logger, logging.Logger)
-            ),
-        ]
-
-    # A name that is no logger yet (absent, or a placeholder) is one the
-    # launch may make one of.
+    root = logging.getLogger()
     had = {
-        name
-        for name, logger in manager.loggerDict.items()
+        name: logger
+        for name, logger in list(manager.loggerDict.items())
         if isinstance(logger, logging.Logger)
     }
-    state = [
-        (
-            logger,
+    state = {
+        id(logger): (
             list(logger.handlers),
             list(logger.filters),
             logger.level,
             logger.propagate,
             logger.disabled,
         )
-        for logger in every_logger()
-    ]
+        for logger in (root, *had.values())
+    }
     # Under the lock `logging` takes to change these.
     with logging._lock:
         listed = logging._handlerList[:]
@@ -704,51 +701,48 @@ def _callers_logging(launch_loggers: set[str]) -> Iterator[None]:
     finally:
         callers = {id(handler) for wr in listed if (handler := wr()) is not None}
         callers.update(id(handler) for handler in named.values())
-        with logging._lock:
-            configured = list(logging._handlers.values())
-        # The launch's: what its `dictConfig`s made, named.
-        launched = {
-            id(handler): handler
-            for handler in (
-                *configured,
-                *(h for logger in every_logger() for h in logger.handlers),
+        # The loggers the launch's logging configures: the root logger,
+        # those its configs name (made by it, or the caller's), and the
+        # caller's children of a `dictConfig`'s keys, which it resets.
+        configured = {id(root): root}
+        for name in launch_loggers:
+            logger = root if name == "root" else manager.loggerDict.get(name)
+            if isinstance(logger, logging.Logger):
+                configured[id(logger)] = logger
+        prefixes = tuple(
+            f"{name}." for name, by_config in launch_loggers.items() if by_config
+        )
+        if prefixes:
+            for name, logger in had.items():
+                if name.startswith(prefixes):
+                    configured[id(logger)] = logger
+        dropped = {}
+        for key, logger in configured.items():
+            handlers, filters, level, propagate, disabled = state.get(
+                key, ([], [], logging.NOTSET, True, False)
             )
-            if id(handler) not in callers and handler.get_name() is not None
-        }
-        # Any other on a logger the caller had, which putting the caller's
-        # handlers back takes off it.
-        replaced = {
-            id(handler): handler
-            for logger, *_ in state
-            for handler in logger.handlers
-            if id(handler) not in callers and id(handler) not in launched
-        }
-        for logger, handlers, filters, level, propagate, disabled in state:
+            kept = {id(handler) for handler in handlers}
+            dropped.update(
+                (id(handler), handler)
+                for handler in logger.handlers
+                if id(handler) not in kept
+            )
             logger.handlers = handlers
             logger.filters = filters
             logger.setLevel(level)
             logger.propagate = propagate
             logger.disabled = disabled
-        for name in launch_loggers:
-            if name in had:
-                continue  # the caller's, put back above
-            logger = manager.loggerDict.get(name)
-            if isinstance(logger, logging.Logger):
-                logger.filters = []
-                logger.setLevel(logging.NOTSET)
-                logger.propagate = True
-                logger.disabled = False
-        attached = set()
-        for logger in every_logger():
-            kept = [h for h in logger.handlers if id(h) not in launched]
-            if len(kept) != len(logger.handlers):
-                logger.handlers = kept
-            attached.update(id(handler) for handler in kept)
+        for logger in had.values():
+            if id(logger) not in configured:
+                logger.disabled = state[id(logger)][4]
+        attached = {
+            id(handler)
+            for logger in [root, *manager.loggerDict.values()]
+            for handler in getattr(logger, "handlers", ())
+        }
         try:
-            for handler in launched.values():
-                handler.close()
-            for key, handler in replaced.items():
-                if key not in attached:
+            for key, handler in dropped.items():
+                if key not in attached and key not in callers:
                     handler.close()
         finally:
             # After the closes: a handler's `close` drops its name from
@@ -805,7 +799,7 @@ def launch(
     # `initialized` leaves the caller's Hydra state as it found it, the
     # jobs' replacement of it included (`callers_hydra_state`), and the
     # loggers the sweep's config configures as new ones (`launch_loggers`).
-    launch_loggers: set[str] = set()
+    launch_loggers: dict[str, bool] = {}
     with initialized(
         config,
         to_dictconfig=to_dictconfig,
@@ -960,7 +954,7 @@ def _unset_keys(node: Any, key: str) -> Iterator[str]:
 
 
 @contextlib.contextmanager
-def _noting_loggers(hydra: Any, names: set[str]) -> Iterator[None]:
+def _noting_loggers(hydra: Any, names: dict[str, bool]) -> Iterator[None]:
     """``hydra`` (the Hydra `initialized` made) adding to ``names``, as
     ``Hydra.multirun`` composes the sweep's config, the loggers that
     config's logging configures (`_configured_loggers`), for
@@ -979,7 +973,8 @@ def _noting_loggers(hydra: Any, names: set[str]) -> Iterator[None]:
     def compose_noting(*args: Any, **kwargs: Any) -> Any:
         vars(hydra).pop("compose_config", None)
         cfg = compose(*args, **kwargs)
-        names.update(_configured_loggers(cfg))
+        for name, by_config in _configured_loggers(cfg).items():
+            names[name] = names.get(name, False) or by_config
         return cfg
 
     hydra.compose_config = compose_noting
@@ -989,32 +984,33 @@ def _noting_loggers(hydra: Any, names: set[str]) -> Iterator[None]:
         vars(hydra).pop("compose_config", None)
 
 
-def _configured_loggers(cfg: Any) -> set[str]:
-    """The names of the loggers a composed config's logging configures, as
-    Hydra's ``configure_log`` reads them: the keys of
-    ``hydra.hydra_logging.loggers`` and ``hydra.job_logging.loggers``
-    (configured by ``logging.config.dictConfig``), and those
-    ``hydra.verbose`` sets to DEBUG (a name, or a list of them; ``true``
-    means the root logger, which every caller has). One that does not
-    resolve configures nothing: Hydra fails on it first."""
+def _configured_loggers(cfg: Any) -> dict[str, bool]:
+    """The loggers a composed config's logging configures, as Hydra's
+    ``configure_log`` reads them, each mapped to whether a
+    ``logging.config.dictConfig`` configures it: the keys of
+    ``hydra.hydra_logging.loggers`` and ``hydra.job_logging.loggers`` (True),
+    and those ``hydra.verbose`` only sets to DEBUG (False; a name, or a list
+    of them; ``true`` means the root logger, which every launch
+    configures). One that does not resolve configures nothing: Hydra fails
+    on it first."""
     from omegaconf import OmegaConf
 
-    names: set[str] = set()
+    names: dict[str, bool] = {}
+    try:
+        verbose = OmegaConf.select(cfg, "hydra.verbose")
+    except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
+        verbose = None
+    if isinstance(verbose, str):
+        names[verbose] = False
+    elif OmegaConf.is_list(verbose):
+        names.update((str(name), False) for name in verbose)
     for key in ("hydra.hydra_logging.loggers", "hydra.job_logging.loggers"):
         try:
             loggers = OmegaConf.select(cfg, key)
         except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
             continue
         if OmegaConf.is_dict(loggers):
-            names.update(str(name) for name in loggers)
-    try:
-        verbose = OmegaConf.select(cfg, "hydra.verbose")
-    except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
-        verbose = None
-    if isinstance(verbose, str):
-        names.add(verbose)
-    elif OmegaConf.is_list(verbose):
-        names.update(str(name) for name in verbose)
+            names.update((str(name), True) for name in loggers)
     return names
 
 
