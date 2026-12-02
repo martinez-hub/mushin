@@ -81,7 +81,8 @@ uv run --extra eval --extra viz --extra netcdf \
     pytest --nbmake docs/notebooks/ -p no:cacheprovider
 ```
 
-Tests marked `real_data` are deselected by default (they download data). The
+Tests marked `real_data` are deselected by default (they download data);
+`.github/workflows/latest-deps.yml` runs them once a day on `main`. The
 `HydraDDP` tests run two ranks, on two GPUs where a host has them, else on the
 CPU over gloo (on Linux, macOS and Windows alike). No test runs multi-node DDP
 or `HydraFSDP` end to end (FSDP needs GPUs): `docs/guides/multinode.md` and
