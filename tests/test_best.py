@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import mushin
+from _sweep_files import rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -415,7 +416,7 @@ def test_best_skips_an_int_metric_beyond_float_range(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     lucky = _cell_dir(wd, lr=0.1, seed=2)  # score 10.0, the single best
-    (lucky / "mushin_metrics.json").write_text(json.dumps({"score": 10**400}))
+    rewrite_metrics(lucky, json.dumps({"score": 10**400}))
     assert mushin.best(wd, "score").combo["lr"] == 0.2
     with pytest.warns(UserWarning, match="skipped 1 of 2"):
         assert mushin.best(wd, "score", over="seed").combo == {"lr": 0.2}
@@ -517,10 +518,10 @@ def test_best_over_skips_a_group_whose_mean_overflows(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     for seed in (0, 1, 2):
-        path = _cell_dir(wd, lr=0.1, seed=seed) / "mushin_metrics.json"
-        payload = json.loads(path.read_text())
+        cell = _cell_dir(wd, lr=0.1, seed=seed)
+        payload = json.loads((cell / "mushin_metrics.json").read_text())
         payload["score"] = 1e308
-        path.write_text(json.dumps(payload))
+        rewrite_metrics(cell, json.dumps(payload))
     with pytest.warns(UserWarning, match="mean overflows"):
         r = mushin.best(wd, "score", over="seed")
     assert r.combo == {"lr": 0.2}
@@ -550,7 +551,7 @@ def test_best_tolerates_a_metrics_sidecar_past_the_json_digit_limit(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     lucky = _cell_dir(wd, lr=0.1, seed=2)
-    (lucky / "mushin_metrics.json").write_text('{"score": 1' + "0" * 5000 + "}")
+    rewrite_metrics(lucky, '{"score": 1' + "0" * 5000 + "}")
     assert mushin.best(wd, "score").combo["lr"] == 0.2
     assert len(mushin.show(wd).rows) == 6
 
@@ -578,10 +579,10 @@ def test_best_over_omits_a_secondary_metric_whose_mean_overflows(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     for seed in (0, 1, 2):
-        path = _cell_dir(wd, lr=0.2, seed=seed) / "mushin_metrics.json"
-        payload = json.loads(path.read_text())
+        cell = _cell_dir(wd, lr=0.2, seed=seed)
+        payload = json.loads((cell / "mushin_metrics.json").read_text())
         payload["loss"] = 1e308
-        path.write_text(json.dumps(payload))
+        rewrite_metrics(cell, json.dumps(payload))
     r = mushin.best(wd, "score", over="seed")
     assert r.combo == {"lr": 0.2} and r.metrics["score"] == pytest.approx(1.0)
     assert "loss" not in r.metrics

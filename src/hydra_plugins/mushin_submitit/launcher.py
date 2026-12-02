@@ -956,8 +956,9 @@ if _plugin_launcher is not None:
         returned."""
         from hydra.core.utils import JobStatus
 
-        from mushin._sweep_io import read_metrics_sidecar
-        from mushin.workflows import _job_dir, _SkippedRun
+        from mushin._resume import read_cell_status
+        from mushin._sweep_io import read_recorded_metrics
+        from mushin.workflows import _FailedRun, _job_dir, _SkippedRun
 
         returns = {}
         with _as_submitted(state):
@@ -990,12 +991,27 @@ if _plugin_launcher is not None:
                     value = None
                 else:
                     # The driver wrote it into the cell's dir from the result
-                    # it reused, and no job writes that dir.
-                    value = read_metrics_sidecar(_job_dir(ret))
+                    # it reused, and no job writes that dir; only the file
+                    # its record wrote is that result (`metrics_not_recorded`).
+                    cell_dir = _job_dir(ret)
+                    value, why = read_recorded_metrics(
+                        cell_dir, read_cell_status(cell_dir)
+                    )
+                    if why is not None:
+                        # The cell has no result: it fails, as a reload of
+                        # the sweep takes it.
+                        error = RuntimeError(f"mushin.collect: cell #{cell.num}: {why}")
+                        if launcher.task_function.on_error == "raise":
+                            ret.status, ret.return_value = JobStatus.FAILED, error
+                        else:
+                            ret.status = JobStatus.COMPLETED
+                            ret.return_value = _FailedRun(error)
+                        returns[cell.num] = ret
+                        continue
                     if value is None:
                         raise RuntimeError(
                             f"mushin.collect: cell #{cell.num}'s metrics file, "
-                            f"which its run reused, is gone from {_job_dir(ret)}."
+                            f"which its run reused, is gone from {cell_dir}."
                         )
                 ret.status, ret.return_value = JobStatus.COMPLETED, value
                 returns[cell.num] = ret

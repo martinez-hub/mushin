@@ -262,8 +262,12 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 
     A file of a run that cannot be read does not make the experiment
     unqueryable: the run is served without it, and its ``errors`` say which
-    file and why (`_unreadable` serves them). A cell two run dirs of a
-    sweep hold is served once (`_one_per_cell`)."""
+    file and why (`_unreadable` serves them). So is a metrics file that is
+    not the one its run's record wrote (`metrics_not_recorded`: a write cut
+    short, a file rewritten since), which is not the run's result. A cell
+    two run dirs of a sweep hold is served once (`_one_per_cell`)."""
+    from mushin._sweep_io import metrics_not_recorded
+
     if not p.exists():
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
@@ -302,9 +306,13 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             run_dir, hydra_dir / "hydra.yaml", rootp
         ):
             try:
-                metrics[sidecar.stem] = _restore_nonfinite(
-                    json.loads(sidecar.read_text(encoding="utf-8"))
-                )
+                text = sidecar.read_text(encoding="utf-8")
+                # Read once: the text checked is the text parsed.
+                why = metrics_not_recorded(run_dir, read_cell_status(run_dir), text)
+                if why is not None:
+                    errors[_name(sidecar, run_dir)] = why
+                else:
+                    metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
             except FileNotFoundError:
                 pass  # a run that wrote no metrics file
             # A file that cannot be read, or is not JSON (bytes that are not

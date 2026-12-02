@@ -2674,9 +2674,9 @@ def test_a_cell_that_completes_after_a_load_counts_on_the_next_read(tmp_path):
     run = hydra_run_stamp(load_hydra_record(wd / "0" / ".hydra" / "hydra.yaml"))
     path = wd / "0" / "mushin_cell_status.json"
     record = json.loads(path.read_text())
-    record.update(run_id=run, combo={"x": 3})
+    written = write_metrics_sidecar(wd / "0", {"v": 3.0})
+    record.update(run_id=run, combo={"x": 3}, metrics=written)
     path.write_text(json.dumps(record))
-    write_metrics_sidecar(wd / "0", {"v": 3.0})
     assert wf.load_metrics("mushin_metrics.json") == {"v": [3.0, 4.0]}
 
 

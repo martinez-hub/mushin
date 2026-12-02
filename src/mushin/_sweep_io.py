@@ -216,6 +216,84 @@ def metrics_sidecar_differs(job_dir, digest: Any) -> bool:
     return _digest(text) != digest
 
 
+def metrics_not_recorded(cell_dir, record: Any, text: str | None = None) -> str | None:
+    """Why the metrics file in ``cell_dir`` is not the result of
+    ``record``, the cell's status record there, or None when nothing says
+    so. The one rule every reader of a cell's result takes
+    (`read_recorded_metrics`, `load_metrics`, the MCP server, a resume's
+    reuse), so none reads such a file as the cell's result, and the cell has
+    none: a completed record names the file it wrote (its ``metrics``, the
+    digest `write_metrics_sidecar` returned), and the file there is another.
+    A cell's metrics file and its record are written one after the other, so
+    a kill between them (as a ``cache_dir`` hit in 0.21.0 and earlier could
+    leave in a dir that held another cell's record), a copy of part of a
+    dir, or a hand edit can leave another result, or a write cut short,
+    beside a record.
+
+    None for a record that names no digest (one from before the field, a
+    result with a value written as its text, a task that returned None, a
+    record that is not completed): such a record is read as it was. None as
+    well when there is no file (a lost file is reported as before), or it
+    cannot be read for another reason than its bytes (no permission: the
+    reader's own read fails the same way). A file whose bytes are not UTF-8
+    text is not one the record wrote. ``text`` is the file's text, for a
+    caller that has read it; else it is read here."""
+    if not _names_its_metrics(record):
+        return None
+    if text is None:
+        try:
+            text = (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8")
+        except ValueError:  # not UTF-8 text, as every file mushin writes is
+            return _not_recorded(cell_dir)
+        except OSError:
+            return None
+    return None if _digest(text) == record["metrics"] else _not_recorded(cell_dir)
+
+
+def _names_its_metrics(record: Any) -> bool:
+    """Whether ``record`` is a completed one that names the metrics file it
+    wrote by its digest (`metrics_not_recorded`)."""
+    return (
+        isinstance(record, dict)
+        and record.get("status") == "completed"
+        and isinstance(record.get("metrics"), str)
+    )
+
+
+def _not_recorded(cell_dir) -> str:
+    """`metrics_not_recorded`'s reason, which each reader words its own
+    message around."""
+    return (
+        f"the metrics file beside its record in {str(cell_dir)!r} is not the "
+        "one the record wrote (rewritten since, or a write cut short), so it "
+        "is not the cell's result"
+    )
+
+
+def read_recorded_metrics(cell_dir, record: Any) -> tuple[dict | None, str | None]:
+    """The metrics file of ``cell_dir`` as the result of ``record``, its
+    status record: ``(metrics, None)``, the file as `read_metrics_sidecar`
+    reads it (None when there is none, or it cannot be read or parsed), or
+    ``(None, why)`` when it is not the record's result
+    (`metrics_not_recorded`). The file is read once, so what is checked is
+    what is parsed."""
+    try:
+        text = (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, None
+    except ValueError:  # its bytes are not UTF-8 text
+        return None, (_not_recorded(cell_dir) if _names_its_metrics(record) else None)
+    except OSError:
+        return None, None
+    why = metrics_not_recorded(cell_dir, record, text)
+    if why is not None:
+        return None, why
+    try:
+        return _restore_nonfinite(json.loads(text)), None
+    except (ValueError, RecursionError):
+        return None, None
+
+
 def _digest(text: str) -> str:
     import hashlib
 
@@ -677,33 +755,19 @@ def displaced_records(root) -> dict[str, list[str]]:
     return found
 
 
-def clear_displaced(root) -> None:
-    """Remove the entries a resume set aside in ``root`` whose cells are
-    recorded completed in a cell dir again, once the run has saved its
-    manifest: each cell the run reused, or ran again (under another config),
-    and each its grid left out whose dir still holds its record. An entry is
-    kept while it may be the only copy of its cell's result: a job that
-    ended before its runner started, under ``on_error="nan"``, is recorded
-    failed over that result in the cell's dir (`_record_dead_cell`), as is a
-    job of several tasks one of which died after the first reused it, and a
-    cell the grid left out may have had its dir taken by another cell's job.
-    A later resume reuses the result from the entry, after comparing its
-    config and code; a later run that records the cell completed in a dir
-    lets it go. Entries are never removed while a run is under way, so every
-    task of a job of several, and every cell, reads the same ones
-    (`_TaskRunner._settle`); until the save, a resume that raised or was
-    killed leaves every entry for the next one (`Manifest.from_cell_status`).
-    An entry that cannot be removed is warned about: it stays harmless, but
-    holds copies of results the user may think gone."""
-    import shutil
-
+def unclaimed_displaced(root) -> dict[str, list[str]]:
+    """``{combo_key: [entry, ...]}`` of the entries a resume set aside in
+    ``root`` (`displaced_records`) whose cell no cell dir records completed
+    with its result, as a resume reads the dirs (`Manifest.from_cell_status`)
+    and every reader takes a result (`metrics_not_recorded`: a completed
+    record beside a metrics file it did not write holds none). Each may be
+    the only copy of its cell's result: `clear_displaced` keeps them, a later
+    resume reuses them, and `show` counts them."""
     from ._resume import read_cell_status
 
-    store = _displaced_root(root)
-    if not store.exists():
-        return
-    # The cells some dir records completed, as a resume reads the dirs
-    # (`Manifest.from_cell_status`): their results are there.
+    held = displaced_records(root)
+    if not held:
+        return held
     recorded = set()
     for d in Path(root).iterdir():
         if d.name == DISPLACED_DIR[0] or not d.is_dir():
@@ -713,12 +777,42 @@ def clear_displaced(root) -> None:
             record is not None
             and record.get("status") == "completed"
             and isinstance(record.get("combo"), dict)
+            and metrics_not_recorded(d, record) is None
         ):
             recorded.add(combo_key(record["combo"]))
+    return {key: wheres for key, wheres in held.items() if key not in recorded}
+
+
+def clear_displaced(root) -> None:
+    """Remove the entries a resume set aside in ``root`` whose cells are
+    recorded completed in a cell dir again, with their results, once the run
+    has saved its manifest: each cell the run reused, or ran again (under
+    another config), and each its grid left out whose dir still holds its
+    record. An entry is kept while it may be the only copy of its cell's
+    result (`unclaimed_displaced`): a job that ended before its runner
+    started, under ``on_error="nan"``, is recorded failed over that result
+    in the cell's dir (`_record_dead_cell`), as is a job of several tasks one
+    of which died after the first reused it; a cell the grid left out may
+    have had its dir taken by another cell's job; and a completed record
+    beside a metrics file it did not write holds no result. A later resume
+    reuses the result from the entry, after comparing its config and code; a
+    later run that records the cell completed in a dir lets it go. Deleting
+    the entries by hand while no run is under way loses nothing but those
+    results, which a later resume then computes again. Entries are never
+    removed while a run is under way, so every task of a job of several, and
+    every cell, reads the same ones (`_TaskRunner._settle`); until the save,
+    a resume that raised or was killed leaves every entry for the next one
+    (`Manifest.from_cell_status`). An entry that cannot be removed is warned
+    about: it stays harmless, but holds copies of results the user may think
+    gone."""
+    import shutil
+
+    store = _displaced_root(root)
+    if not store.exists():
+        return
     kept = {
         Path(where).name
-        for key, wheres in displaced_records(root).items()
-        if key not in recorded
+        for wheres in unclaimed_displaced(root).values()
         for where in wheres
     }
     if kept:

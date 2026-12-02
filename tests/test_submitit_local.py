@@ -2222,6 +2222,39 @@ def _steps(case: str) -> list:
     return [(tasks.unpicklable_result, dict(seed=multirun([0, 1])), {})]
 
 
+def test_collect_takes_no_metrics_file_a_settled_cells_record_did_not_write(
+    tmp_path, left
+):
+    """A detached resume whose driver settled the cells it reused (writing
+    each one's metrics file and record), one of whose metrics files is
+    replaced before the collect: that file is not the cell's result
+    (`metrics_not_recorded`), so the collect fails the cell, saying why,
+    as a reload of the sweep takes it, and gives the other cells theirs.
+
+    Regression: unreleased (E5): collect read whatever metrics file was in
+    a settled cell's dir as its result."""
+    import warnings
+
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = tmp_path / "s"
+    sweep = dict(seed=multirun([0, 2, 3]), on_error="nan", **LOCAL)
+    tasks.fates.run(working_dir=str(wd), **{**sweep, "seed": multirun([0, 2])})
+    summary = _detach(tasks.fates, wd, left, resume=True, **sweep)
+    assert summary["submitted"] == 1  # seeds 0 and 2 settled in the driver
+    other = wd / "0" / "other.json"
+    other.write_text(json.dumps({"v": 7.0}, indent=2), encoding="utf-8")
+    os.replace(other, wd / "0" / METRICS_FILE)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the failed cell warns
+        wf = _collect(lambda: MultiRunMetricsWorkflow().collect(wd))
+    values = wf.to_xarray()["v"].values.tolist()
+    assert np.isnan(values[0]) and values[1:] == [2.0, 3.0], values
+    (failure,) = wf.failures
+    assert failure["combo"] == "seed=0"
+    assert "is not the one the record wrote" in failure["exception"], failure
+
+
 @pytest.mark.parametrize(
     "case",
     [
