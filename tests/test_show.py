@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
+import hypothesis.strategies as st
 import pytest
+from hypothesis import HealthCheck, example, given, settings
 
 import mushin
-from _sweep_files import as_before_records, rewrite_metrics
+from _sweep_files import as_before_records, as_mushin_0_20, rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -719,6 +722,116 @@ def test_get_failures_shows_a_traceback_only_of_its_failures_run(tmp_path, case)
     if not shown:
         (failure,) = [f for f in _get_failures(wd)["failures"] if f["dir"] == "0"]
         assert "another run's" in failure["traceback_error"]
+
+
+@pytest.mark.parametrize("when", ["as written", "after the manifest"])
+def test_get_failures_shows_the_traceback_of_a_sweep_mushin_0_20_wrote(tmp_path, when):
+    """A sweep as mushin 0.20 left it: its records name their run, its
+    manifest names none, and its error files have no run line. A failed
+    cell's traceback is its own when it dates between the cell's snapshot
+    and the manifest, as it does as written: `get_failures` shows it beside
+    the manifest's error, as the reload gives that error. One dated after
+    the manifest is not shown, and `traceback_error` says why.
+
+    Regression: unreleased (round 10, G10): a failed record's traceback
+    without a run line was shown only when the record's run was the
+    manifest's, which a 0.20 manifest never names, so every 0.20 sweep's
+    tracebacks were hidden as another run's."""
+    from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE
+    from mushin.mcp.server import _get_failures
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5], 0, fail=[2])
+    as_mushin_0_20(wd)
+    if when == "after the manifest":
+        t = (wd / MANIFEST_FILE).stat().st_mtime_ns + 10**9
+        os.utime(wd / "0" / ERROR_FILE, ns=(t, t))
+
+    said = _what_readers_say(wd)
+    error = "RuntimeError('boom x=2 k=0')"
+    assert said["reload"] == [("x=2", error)]
+    assert said["mcp"] == [("x=2", "0", error)]
+    shown = when == "as written"
+    assert said["tracebacks"] == {
+        "x=2": "RuntimeError: boom x=2 k=0" if shown else None
+    }
+    if not shown:
+        (failure,) = _get_failures(wd)["failures"]
+        assert "another run's" in failure["traceback_error"]
+
+
+@settings(
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+    max_examples=min(settings.default.max_examples, 8),
+)
+@given(
+    how=st.sampled_from(["late record", "lost record"]),
+    failing=st.sampled_from([0, 1]),
+)
+@example(how="late record", failing=0)  # the reported inputs
+@example(how="lost record", failing=0)
+def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
+    tmp_path, how, failing
+):
+    """An axis whose element resolves per job (`${hydra:runtime.output_dir}/a`,
+    #353): the latest run's cell of that element with k=``failing`` fails,
+    and its dir then holds no record of it that stands (a late job of an
+    earlier run wrote its own, or the record was lost). The reload keys the
+    dir by its snapshot's job number in the grid and takes the manifest
+    entry naming the dir, as the views do, so it lists the cell failed, in
+    that dir, with the manifest's error, as `show` and `get_failures` do.
+
+    Regression: unreleased (round 10, G11): the reload looked the manifest
+    up by a key recomputed for the job, which only the cell's own record
+    gives on such an axis, and counted the cell not run."""
+    import warnings
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    class PerJob(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, k):
+            if str(x).endswith("/a") and k == failing:
+                raise RuntimeError(f"boom k={k}")
+            return dict(v=float(k) + (0.5 if str(x).endswith("/a") else 0.0))
+
+    import tempfile
+
+    wd = Path(tempfile.mkdtemp(dir=tmp_path)) / "s"  # one per example
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        PerJob().run(x=multirun(["b"]), k=7, working_dir=str(wd))
+        late = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+        PerJob().run(
+            x=multirun(["${hydra:runtime.output_dir}/a", "b"]),
+            k=multirun([0, 1]),
+            working_dir=str(wd),
+            on_error="nan",
+        )
+    cell = wd / str(failing)  # (x=a, k) is job k: x is the outer axis
+    if how == "late record":
+        snapshot = (cell / ".hydra" / "hydra.yaml").stat().st_mtime_ns
+        _put_back(cell, late, snapshot + 10**9)
+    else:
+        (cell / STATUS_FILE).unlink()
+
+    error = f"RuntimeError('boom k={failing}')"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        loaded = PerJob().load_from_dir(wd, METRICS_FILE)
+        failures = _get_failures(wd)["failures"]
+        rows = mushin.show(wd).rows
+    assert [(f["working_dir"], f["exception"]) for f in loaded.failures] == [
+        (str(cell.absolute()), error)
+    ]
+    assert [(f["dir"], f["error"]) for f in failures] == [(cell.name, error)]
+    # Its row's values are the manifest key's text: its snapshot writes x
+    # as the interpolation, which does not key as the cell does.
+    (row,) = [r for r in rows if r["status"] == "failed"]
+    assert row["x"] == f"{cell.absolute()}/a" and row["k"] == str(failing)
 
 
 def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):

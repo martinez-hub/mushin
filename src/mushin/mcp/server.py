@@ -809,21 +809,25 @@ def _traceback_is_the_failures(
     - A file that names its run: that run is the failure's (the run its
       record names, or, for a cell only the ``manifest`` calls failed, the
       manifest's run).
-    - An older file, beside a failed record: the record's run is the
-      manifest's (both name none, from before runs were named, counts so).
-    - An older file, for a cell only the manifest calls failed: the
-      manifest is the snapshot's run's, and the file dates between the
-      snapshot (the row's ``status_mtime``) and the manifest."""
-    if cell["by_manifest"]:
-        if run is not None:
-            want = (
-                manifest.run_id if isinstance(manifest.run_id, str) else cell["run_id"]
-            )
-            return run == want
-        return cell["dated"] and 0 < cell["status_mtime"] <= written <= manifest_mtime
+    - An older file (mushin 0.21 and earlier wrote no run line), the one
+      age rule for both: the manifest is the failure's run's word (beside a
+      failed record, `manifest_is_runs`, which dates it by age when either
+      names no run, as a 0.20 manifest names none; for a cell only the
+      manifest calls failed, ``dated``), and the file dates between the
+      cell's snapshot (the row's ``snapshot_mtime``) and the manifest."""
     if run is not None:
+        if cell["by_manifest"]:
+            ours = manifest.run_id
+            return run == (ours if isinstance(ours, str) else cell["run_id"])
         return run == cell["run_id"]
-    return cell["run_id"] == manifest.run_id
+    if cell["by_manifest"]:
+        words = cell["dated"]
+    else:
+        words = manifest_is_runs(
+            manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
+        )
+    after = cell["snapshot_mtime"] or cell["status_mtime"]  # no snapshot: its record
+    return bool(words) and 0 < after <= written <= manifest_mtime
 
 
 def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:

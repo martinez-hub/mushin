@@ -514,10 +514,11 @@ def test_mcp_lists_the_failed_cells_show_lists_whatever_the_manifest(
 ):
     """`get_failures` lists exactly the cells `show` lists as failed (those
     of the sweep whose records say so), in dir order, each with its traceback when its dir
-    holds one, and with the manifest's error only when the manifest's entry
-    for that cell names its dir; whatever the manifest holds (any shape,
-    entries that disagree with the records, or no JSON at all) it neither
-    raises nor changes which cells failed.
+    holds one that a manifest dates as its own, and with the manifest's
+    error only when the manifest's entry for that cell names its dir;
+    whatever the manifest holds (any shape, entries that disagree with the
+    records, or no JSON at all) it neither raises nor changes which cells
+    failed.
 
     Regression: 0.10.0 (313bed0, #118): valid JSON of the wrong shape (a
     list, cells that are not objects) raised out of the tool; unreleased: the
@@ -557,7 +558,15 @@ def test_mcp_lists_the_failed_cells_show_lists_whatever_the_manifest(
     assert sorted(shown) == [i for i in listed if statuses[i] == "failed"]
     assert out["count"] == len(shown)
     for f, x in zip(out["failures"], sorted(shown), strict=True):
-        assert (f["combo"], f["dir"], f["traceback"]) == (f"x={x}", str(x), f"boom {x}")
+        assert (f["combo"], f["dir"]) == (f"x={x}", str(x))
+        # Its traceback names no run (as before files named theirs), so it is
+        # the failure's by the documented age rule: it dates between the
+        # cell's record and a manifest that lists cells. With no such
+        # manifest to date it by, it is not shown, and the reply says why.
+        if cells:
+            assert f["traceback"] == f"boom {x}"
+        else:
+            assert "traceback" not in f and "another run's" in f["traceback_error"]
         entry = cells.get(f"x={x}")
         error = entry.get("error") if dir_of(entry) == str(x) else None
         assert f["error"] == (error if isinstance(error, str) else None)
