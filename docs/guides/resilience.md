@@ -141,7 +141,15 @@ one written over it since) is not the cell's result, whoever reads it:
 MCP server serves its run without the file, and a resume runs the cell again,
 unless it reuses an earlier result set aside for it. A record from a mushin
 before 0.20 (or of a result with a value written as its text) names no
-digest, and its file is read as before.
+digest, and its file is read as before. A record now also says its format
+(`"format": 1`: one task writes each cell's record and metrics file), so
+when it says its task returned None, a `mushin_metrics.json` beside it is
+no task's of that attempt: every reader ignores the file, with a warning,
+and the cell stays completed with no metrics. A record with no format
+(0.21.0 and earlier) is read as before, since there every task of a job of
+several wrote its own record, and one whose task returned None can stand
+beside the metrics file the first task wrote. Only `mushin_metrics.json` is
+judged: a file a task writes itself (a `metrics.pt`, say) loads as before.
 
 That holds when the cause was outside your code: a full disk, a lost node, a
 flaky download. If the fix is an edit to the task or to a project file its

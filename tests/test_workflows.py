@@ -2997,11 +2997,18 @@ def test_the_sidecar_may_be_named_as_a_path(tmp_path):
 
 
 def test_a_none_cell_whose_metrics_file_exists_loads_it(tmp_path):
-    """In a job of several tasks, one returning None can write its record
-    over that of the task that wrote the metrics: a file there still loads."""
+    """In a job of several tasks of 0.20.0 or 0.21.0, one returning None
+    could write its record over that of the task that wrote the metrics: a
+    file there still loads. Such a record has no ``format``: a record of
+    one writer per attempt says its task wrote no file, and one beside it
+    is ignored (`tests/test_recorded_metrics.py`)."""
     from mushin._sweep_io import write_metrics_sidecar
 
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
+    path = tmp_path / "1" / "mushin_cell_status.json"
+    record = json.loads(path.read_text())
+    del record["format"]  # as 0.21.0 wrote it
+    path.write_text(json.dumps(record))
     write_metrics_sidecar(tmp_path / "1", {"v": 2.0})
     loaded = _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
     assert loaded.to_xarray()["v"].values.tolist() == [1.0, 2.0]

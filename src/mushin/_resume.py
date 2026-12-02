@@ -80,7 +80,8 @@ def write_cell_status(
     last_ckpt: str | None = None,
     reused: str | None = None,
 ) -> None:
-    """Atomically write this cell's status sidecar into its own dir.
+    """Atomically write this cell's status sidecar into its own dir. Every
+    record holds ``format``, `RECORD_FORMAT`: one writer per cell attempt.
 
     ``job_num`` and ``choices`` are the Hydra job number and config-group
     choices the job's hydra.yaml also records. Written when both are known
@@ -133,6 +134,8 @@ def write_cell_status(
         # A copy, NaN tagged: a null is a swept None (#355).
         "combo": _json_normalize(combo, tag_nan=True),
         "attempt": int(attempt),
+        # One writer per cell attempt (`RECORD_FORMAT`).
+        "format": RECORD_FORMAT,
     }
     if config_hash is not None:
         payload["config_hash"] = config_hash
@@ -185,6 +188,25 @@ def _is_job_entry(entry: Any) -> bool:
         and {"job_id", "logs"} <= set(entry) <= _JOB_ENTRY_KEYS
         and all(isinstance(v, str) and v for v in entry.values())
     )
+
+
+#: The format of the records `write_cell_status` writes, in each one's
+#: ``format``. 1: one writer per cell attempt. Only global rank 0 of a job
+#: of several tasks writes the record and the metrics file, and a cell's
+#: first write removes a metrics file another run left, so a metrics file
+#: beside a record of this format that says its task returned None is never
+#: that attempt's. A record with no format (0.20.0, 0.21.0, or one written
+#: by hand) may be a sibling task's, written over the first task's record
+#: beside the metrics file that task wrote, the cell's result (#374).
+RECORD_FORMAT = 1
+
+
+def record_format(record: Any) -> int | None:
+    """A record's ``format`` (`RECORD_FORMAT`), or None when it has none, or
+    one of another type than mushin writes (an int, not a bool): such a
+    field reads as absent."""
+    value = record.get("format") if isinstance(record, dict) else None
+    return value if type(value) is int else None
 
 
 def wrote_no_metrics(record: Any) -> bool:

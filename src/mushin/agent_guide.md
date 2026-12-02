@@ -301,7 +301,7 @@ aside under `.mushin/` that no cell directory records: a later resume
 reuses them, so a cell listed `failed` may still have its result there. A
 cell whose `mushin_metrics.json` is not the file its record wrote (a write
 cut short) is listed `failed`, with a warning; a resume does not reuse that
-file.
+file. One beside a record that says its task returned None is ignored.
 
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells

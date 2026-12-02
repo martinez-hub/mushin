@@ -349,3 +349,134 @@ def test_a_run_that_reads_its_metrics_back_fails_a_cell_whose_file_was_replaced(
     assert not wf.is_complete
     values = wf.to_xarray()["v"].values.tolist()
     assert values[0] == 1.5 and math.isnan(values[1]), values
+
+
+class _NoneThenOwnFile(MultiRunMetricsWorkflow):
+    """A task that returns None and writes a metrics file of its own."""
+
+    @staticmethod
+    def task(x):
+        _CALLS.append(x)
+        Path("own.json").write_text(json.dumps({"w": x + 0.25}))
+
+
+#: What a reader says of a metrics file it ignores.
+_IGNORED = "the record says its task returned None and wrote none"
+
+
+@pytest.mark.parametrize("content", [b'{"v": 9.5}', b"\xff\xfe not text"])
+def test_a_metrics_file_beside_a_current_record_that_wrote_none_is_ignored(
+    tmp_path, content
+):
+    """A completed cell whose record (of one writer per attempt, its
+    ``format``) says its task returned None, with a `mushin_metrics.json`
+    beside it anyway, which no task of that attempt wrote: the file is not
+    its result, and every reader ignores it, once warned. `show` lists the
+    cell completed with no metrics, a reload gives NaN and the cell
+    completed, the MCP server serves the run without the file and says why,
+    and a resume reuses the cell with no metrics and leaves no such file in
+    its dir. A file the task wrote itself loads as before.
+
+    Regression: 0.21.0 (N-B): every reader took the file for the cell's
+    result, and a resume carried it into the cell's new dir."""
+    wd = _fresh(tmp_path)
+    _CALLS.clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _NoneThenOwnFile().run(x=multirun([1, 2]), working_dir=str(wd))
+    assert read_cell_status(wd / "1")["format"] == 1
+    _replace(wd / "1" / METRICS_FILE, content)
+
+    def once(caught) -> None:
+        said = [str(w.message) for w in caught if _IGNORED in str(w.message)]
+        assert len(said) == 1 and repr(combo_key({"x": 2})) in said[0], said
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rows = mushin.show(wd).rows
+    once(caught)
+    assert [(r["x"], r["status"], r.get("v")) for r in rows] == [
+        (1, "completed", None),
+        (2, "completed", None),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        back = _NoneThenOwnFile().load_from_dir(wd, ["own.json", METRICS_FILE])
+        ds = back.to_xarray()
+    once(caught)
+    assert back.is_complete and back.failures == []
+    assert "v" not in ds  # no cell has the metric: the file is not read
+    assert ds["w"].values.tolist() == [1.25, 2.25]  # the task's own file is
+
+    try:
+        from mushin.mcp import server
+    except ImportError:  # no `mcp` extra
+        server = None
+    if server is not None:
+        by_x = {int(r.cfg.x): r for r in server._load_runs(wd)}
+        assert "mushin_metrics" not in by_x[2].metrics
+        assert _IGNORED in by_x[2].errors[METRICS_FILE], by_x[2].errors
+
+    _CALLS.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _NoneThenOwnFile().run(x=multirun([1, 2]), working_dir=str(wd), resume=True)
+    once(caught)
+    assert _CALLS == []
+    assert not (wd / "1" / METRICS_FILE).exists()
+    assert read_cell_status(wd / "1")["no_metrics"] is True
+
+
+@pytest.mark.parametrize("value", [None, "1", True, 1.0])
+def test_a_record_with_no_format_of_its_own_reads_a_metrics_file_as_before(
+    tmp_path, value
+):
+    """A record that says its task returned None, with no ``format`` or one
+    of another type than mushin writes (which reads as absent), may be a
+    sibling task's of a job of 0.20.0 or 0.21.0, written over the record of
+    the task that wrote the metrics file beside it: that file loads, as
+    before (#374)."""
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _NoneThenOwnFile().run(x=multirun([1, 2]), working_dir=str(wd))
+    path = wd / "1" / STATUS_FILE
+    record = json.loads(path.read_text())
+    record.pop("format")
+    if value is not None:
+        record["format"] = value
+    path.write_text(json.dumps(record))
+    _replace(wd / "1" / METRICS_FILE, b'{"v": 9.5}')
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # nothing is ignored, so no warning
+        rows = mushin.show(wd).rows
+        back = _NoneThenOwnFile().load_from_dir(wd, METRICS_FILE)
+    assert [r.get("v") for r in rows] == [None, 9.5]
+    assert back.to_xarray()["v"].values.tolist()[1] == 9.5
+
+
+def test_every_record_names_its_format(tmp_path):
+    """Every record a run writes (completed, failed, skipped, a task that
+    returned None, a reuse) holds ``format``: one writer per attempt."""
+    from mushin._resume import RECORD_FORMAT
+
+    class Fates(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            if x == 2:
+                raise RuntimeError("boom")
+            return None if x == 3 else dict(v=float(x))
+
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Fates().run(
+            x=multirun([1, 2, 3, 4]), working_dir=str(wd), on_error="nan", sample=3
+        )
+        Fates().run(
+            x=multirun([1, 2, 3, 4]), working_dir=str(wd), on_error="nan", resume=True
+        )
+    records = [read_cell_status(d) for d in sorted(wd.glob("[0-9]*"))]
+    assert {r["status"] for r in records} >= {"completed", "failed"}
+    assert all(r["format"] == RECORD_FORMAT for r in records), records

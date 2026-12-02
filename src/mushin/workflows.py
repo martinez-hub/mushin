@@ -2853,10 +2853,23 @@ class _TaskRunner:
         # another cell's result, or another attempt's. A record with no
         # digest to check (from before the field, or a result with a value
         # written as its text) is read as it was.
-        cached, why = read_recorded_metrics(cell_dir, prior)
-        if why is not None:
+        cached, not_its = read_recorded_metrics(cell_dir, prior)
+        if not_its is not None and not_its.refused:
             return (
-                f"resume: cell {key!r}: {why}; the cell runs instead of being reused."
+                f"resume: cell {key!r}: {not_its.why}; the cell runs instead of "
+                "being reused."
+            )
+        if not_its is not None:
+            # Beside a record of one writer per attempt whose task returned
+            # None: no task of that attempt wrote the file. The cell is
+            # reused with no metrics, and the file is not carried over.
+            from ._console import warn_best_effort
+
+            # warn <- here <- _reuse_prior <- _settle <- __call__ <- its caller
+            warn_best_effort(
+                f"resume: cell {key!r}: {not_its.why}; the cell is reused as "
+                "completed with no metrics.",
+                stacklevel=5,
             )
 
         def running():
@@ -7238,7 +7251,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         record holds the file's digest) has no result, whichever files are
         loaded: it loads as NaN, it is listed in ``failures`` with the
         reason (in a loaded sweep, as in one that ran in this process), and
-        one warning names every such cell.
+        one warning names every such cell. A ``mushin_metrics.json`` beside
+        a current record (its ``format``) that says its task returned None
+        is not loaded either: no task of that attempt wrote it, so the cell
+        stays completed with no metrics, with one warning; other files the
+        task wrote load as before.
 
         Parameters
         ----------
@@ -7297,8 +7314,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # and for keying the cell they belong to.
         judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
         job_metrics: list[Any] = []
-        # Why each completed cell that has no result has none, by job index.
+        # Why each completed cell that has no result has none, and why a
+        # metrics file beside a record that says its task wrote none is not
+        # read, by job index.
         refused: dict[int, str] = {}
+        ignored: dict[int, str] = {}
         for i, dir_ in enumerate(self.multirun_working_dirs):
             # A cell recorded 'failed' or 'skipped' (fail-soft, `sample=`, or an
             # exhausted `max_total_seconds` budget) deliberately has no valid
@@ -7322,11 +7342,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # write cut short, a file rewritten since) has no result, by the
             # rule every reader takes (`metrics_not_recorded`), whichever
             # files this load reads: the cell loads as NaN, a failed cell.
-            why = metrics_not_recorded(dir_, record)
-            if why is not None:
-                refused[i] = why
+            not_its = metrics_not_recorded(dir_, record)
+            if not_its is not None and not_its.refused:
+                refused[i] = not_its.why
                 job_metrics.append(None)
                 continue
+            if not_its is not None:
+                # Beside a record whose task returned None (one writer per
+                # attempt): not its result, and not read; the cell completed
+                # with no metrics. Only mushin's own file: the task's own
+                # files load as before.
+                ignored[i] = not_its.why
             # A completed cell whose task returned None wrote no metrics
             # file, and its record says so (#364): its sidecar is not looked
             # for. Any other missing file still raises: a lost one, a file of
@@ -7334,6 +7360,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             _metrics = {}
             for name in metrics_filename:
                 files = sorted(dir_.glob(name))
+                if i in ignored:
+                    files = [f for f in files if f != dir_ / METRICS_FILE]
                 if (
                     not files
                     and Path(name) == Path(METRICS_FILE)
@@ -7375,6 +7403,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         else:
             self._fail_cells_without_result(refused, judged)
         self._warn_not_recorded(refused, judged)
+        self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
 
@@ -7390,9 +7419,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         ):
             if not judgement.stands:
                 continue
-            why = metrics_not_recorded(dir_, judgement.record)
-            if why is not None:
-                refused[i] = why
+            not_its = metrics_not_recorded(dir_, judgement.record)
+            if not_its is not None and not_its.refused:
+                refused[i] = not_its.why
         return refused
 
     def _warn_not_recorded(
@@ -7400,12 +7429,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         found: dict[int, str],
         judged: list,
         *,
+        ignored: bool = False,
         stacklevel: int = 2,
     ) -> None:
         """The one warning of a load that names each cell in ``found`` (job
-        index: why), whose metrics file is not its record's, so it has no
-        result. ``stacklevel`` is the warning's from the caller of this
-        method."""
+        index: why), whose metrics file is not its record's: so it has no
+        result, or, with ``ignored``, its record says its task returned None
+        and the file is not read. ``stacklevel`` is the warning's from the
+        caller of this method."""
         if not found:
             return
         from ._console import warn_best_effort
@@ -7416,12 +7447,19 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             return repr(combo_key(combo)) if isinstance(combo, dict) else "?"
 
         notes = [f"cell {cell(i)}: {why}" for i, why in found.items()]
+        if ignored:
+            head = "have a metrics file their record says they never wrote: "
+            tail = ". Each loads as completed, with no metrics."
+        else:
+            head = "have no result: "
+            tail = ". Each loads as NaN, listed in `failures`."
         warn_best_effort(
             f"{len(found)} completed cell(s) of the sweep in "
-            f"{str(self.working_dir)!r} have no result: "
+            f"{str(self.working_dir)!r} "
+            + head
             + "; ".join(notes[:5])
             + (" ..." if len(notes) > 5 else "")
-            + ". Each loads as NaN, listed in `failures`.",
+            + tail,
             stacklevel=stacklevel + 1,
         )
 

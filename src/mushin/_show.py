@@ -243,6 +243,7 @@ def _scan(
     )
     cells: list[dict] = []
     refused: list[str] = []
+    ignored: list[str] = []
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
         # one its record names, even beside another run's snapshot.
@@ -266,13 +267,17 @@ def _scan(
             except FileNotFoundError:  # removed since it was read
                 status_mtime = 0.0
         status = s.get("status", "pending")
-        # Only the metrics file the record wrote (`metrics_not_recorded`):
-        # beside another one, a completed cell has no result, as a reload,
-        # the MCP server and a resume take it, so it is listed failed.
-        m, why = read_recorded_metrics(d, s)
-        if why is not None:
-            status = "failed"
+        # Only the metrics file the record wrote (`metrics_not_recorded`),
+        # as a reload, the MCP server and a resume take it: beside another
+        # one, a completed cell has no result, so it is listed failed; beside
+        # one its record says its task never wrote, it completed with none.
+        m, not_its = read_recorded_metrics(d, s)
+        why = None
+        if not_its is not None and not_its.refused:
+            status, why = "failed", not_its.why
             refused.append(f"cell {combo_key(s['combo'])!r}: {why}")
+        elif not_its is not None:
+            ignored.append(f"cell {combo_key(s['combo'])!r}: {not_its.why}")
         if not isinstance(m, dict):
             m = {}
         cells.append(
@@ -297,6 +302,17 @@ def _scan(
             + (" ..." if len(refused) > 5 else "")
             + ". Each is listed failed, with no metrics, and a resume does not "
             "reuse that file.",
+            stacklevel=stacklevel,
+        )
+    if ignored:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"{len(ignored)} completed cell(s) of the sweep in {str(root)!r} have "
+            "a metrics file their record says they never wrote: "
+            + "; ".join(ignored[:5])
+            + (" ..." if len(ignored) > 5 else "")
+            + ". Each is listed completed, with no metrics.",
             stacklevel=stacklevel,
         )
     return cells, manifest_mtime
@@ -803,7 +819,11 @@ def show(
     A completed cell whose metrics file is not the one its record wrote (a
     write cut short, a file rewritten since) has no result: its row says
     ``failed``, with no metrics, and a warning names the cell and why, as a
-    reload, the MCP server and a resume take it. And when a resume set aside
+    reload, the MCP server and a resume take it. Beside a record that says
+    its task returned None (it wrote no metrics file; a record of 0.21.0 or
+    earlier excepted, #374), such a file is ignored: the row says
+    ``completed``, with no metrics, and a warning says so. And when a resume
+    set aside
     completed results that no cell dir records completed (under
     ``root/.mushin/``: a cell whose job ended before it started, recorded
     failed under ``on_error="nan"``, or one a narrower grid left out whose

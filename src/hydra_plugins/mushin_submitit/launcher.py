@@ -994,13 +994,16 @@ if _plugin_launcher is not None:
                     # it reused, and no job writes that dir; only the file
                     # its record wrote is that result (`metrics_not_recorded`).
                     cell_dir = _job_dir(ret)
-                    value, why = read_recorded_metrics(
+                    value, not_its = read_recorded_metrics(
                         cell_dir, read_cell_status(cell_dir)
                     )
-                    if why is not None:
+                    if not_its is not None:
                         # The cell has no result: it fails, as a reload of
-                        # the sweep takes it.
-                        error = RuntimeError(f"mushin.collect: cell #{cell.num}: {why}")
+                        # the sweep takes it. (One whose task returned None
+                        # was settled as such, and reads no file.)
+                        error = RuntimeError(
+                            f"mushin.collect: cell #{cell.num}: {not_its.why}"
+                        )
                         if launcher.task_function.on_error == "raise":
                             ret.status, ret.return_value = JobStatus.FAILED, error
                         else:

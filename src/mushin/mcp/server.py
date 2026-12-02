@@ -444,9 +444,9 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             try:
                 text = sidecar.read_text(encoding="utf-8")
                 # Read once: the text checked is the text parsed.
-                why = metrics_not_recorded(run_dir, record, text)
-                if why is not None:
-                    errors[_name(sidecar, run_dir)] = why
+                not_its = metrics_not_recorded(run_dir, record, text)
+                if not_its is not None:
+                    errors[_name(sidecar, run_dir)] = not_its.why
                 else:
                     metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
             except FileNotFoundError:
@@ -454,10 +454,13 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             # A file that cannot be read, or is not JSON (bytes that are not
             # UTF-8 included; RecursionError for one nested too deep). One
             # its record disowns (bytes that are not text cannot match the
-            # digest it names) says so instead.
+            # digest it names; a task that returned None wrote no file) says
+            # so instead.
             except (OSError, ValueError, RecursionError) as error:
-                why = metrics_not_recorded(run_dir, record)
-                errors[_name(sidecar, run_dir)] = _reason(error) if why is None else why
+                not_its = metrics_not_recorded(run_dir, record)
+                errors[_name(sidecar, run_dir)] = (
+                    _reason(error) if not_its is None else not_its.why
+                )
         ckpts = [
             str(c.resolve())
             for c in run_dir.glob("**/*.ckpt")
