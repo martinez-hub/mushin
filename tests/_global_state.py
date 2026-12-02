@@ -111,16 +111,56 @@ ENVIRON_SET_ALLOWED: dict[str, Allowed] = {
     ),
 }
 
+
+def _setup_globals_resolvers() -> tuple[str, ...]:
+    """The resolvers the installed Hydra's `setup_globals` registers, read
+    by running it against an empty table, which is then put back: Hydra 1.4
+    added ``hydra_override_dirname`` and
+    ``hydra_deprecated_override_dirname`` to 1.3's three, and an allowance
+    the installed Hydra never fires is one ``--check-allowances`` fails
+    the nightly run on. Hydra's own pytest plugin (an entry point, so
+    loaded before any conftest) has imported hydra.core.utils already."""
+    from hydra.core.utils import setup_globals
+    from omegaconf.basecontainer import BaseContainer
+
+    table = BaseContainer._resolvers
+    BaseContainer._resolvers = {}
+    try:
+        setup_globals()
+        return tuple(BaseContainer._resolvers)
+    finally:
+        BaseContainer._resolvers = table
+
+
+def _instantiate_override_resolver() -> str | None:
+    """The resolver Hydra 1.4's ``instantiate`` registers when it is given
+    overrides, by the name Hydra keeps it under; None on Hydra 1.3, which
+    has none."""
+    from hydra._internal.instantiate import _instantiate2
+
+    return getattr(_instantiate2, "_INSTANTIATE_OVERRIDE_RESOLVER", None)
+
+
 #: OmegaConf resolvers a test may leave registered or replaced, each with
-#: the reason.
+#: the reason: those the installed Hydra registers, and only those.
 RESOLVERS_ALLOWED: dict[str, Allowed] = {
     name: Allowed(
         "Hydra's `setup_globals` (hydra/core/utils.py) registers it, with "
         "replace=True, at every launch and every job",
         ("hydra.core.utils",),
     )
-    for name in ("hydra", "now", "python_version")
+    for name in _setup_globals_resolvers()
 }
+_OVERRIDE_RESOLVER = _instantiate_override_resolver()
+if _OVERRIDE_RESOLVER is not None:
+    RESOLVERS_ALLOWED[_OVERRIDE_RESOLVER] = Allowed(
+        "Hydra 1.4's `instantiate` registers it, with replace=True, whenever "
+        "it is given overrides (hydra/_internal/instantiate/_instantiate2.py, "
+        "_copy_config_with_override_interpolations), as every launch does "
+        "when it instantiates the sweeper and the launcher with their "
+        "`_target_` (hydra/core/plugins.py, Plugins._instantiate)",
+        ("hydra._internal.instantiate._instantiate2",),
+    )
 
 #: PyYAML table entries, as ``(table, repr(key))``, that a test may leave
 #: added (and only that) on any class that sees the table, each with the
