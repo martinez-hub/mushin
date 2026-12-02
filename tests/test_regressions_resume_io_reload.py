@@ -745,6 +745,10 @@ def test_a_config_group_sweep_reloads_as_it_ran(
     from hydra_zen import make_config
 
     cs = ConfigStore.instance()
+    # Stored afresh in each example, which Hypothesis runs several of within
+    # the one test: a name stored again warns on Hydra 1.4 (raises under
+    # HYDRA_DEPRECATION_WARNINGS_AS_ERRORS, and on Hydra 1.5).
+    cs.repo.pop("model", None)
     for name, width in widths.items():
         cs.store(group="model", name=name, node={"width": width})
 
