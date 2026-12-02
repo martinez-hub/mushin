@@ -44,8 +44,26 @@ Config = make_config(trainer=TrainerConf, module=...)  # your LightningModule co
 keys in the job dir (the same contract as `HydraDDP`). Its launcher is
 `HydraDDP`'s, which CI runs on two CPU ranks; no automated test runs FSDP
 itself, which needs GPUs (torch's FSDP refuses a process with no accelerator).
-`examples/sharding_fsdp_multirun.py` is the manual check: a 2-GPU sweep to run
-by hand on a host with two GPUs.
+The manual check is a run of `examples/sharding_fsdp_multirun.py` on a host
+with two GPUs: a 2-job sweep whose task loads weights into its module before
+training, and which raises on any rank that does not shard those weights.
+
+## Every rank shards rank 0's module
+
+`HydraFSDP` has FSDP broadcast rank 0's module states to every rank as it
+wraps the module (`sync_module_states=True`, unless you pass
+`sync_module_states` to `HydraFSDP` yourself). So the task may load a
+checkpoint into its module, or initialize or change it, before it trains:
+every rank shards the module rank 0 holds. Without it, FSDP would shard each
+rank's own copy as it is, with no error: on a single node the other ranks
+build their module from the job's config and do not run the task, and under
+SLURM or torchrun each rank runs the task with a seed of its own
+(`seed_everything_per_rank`).
+
+torch broadcasts a module's states only from a GPU (Lightning has FSDP move
+the module to the rank's GPU first). On any device but CUDA, `HydraFSDP`
+refuses a run of more than one rank when the Trainer is built; `HydraDDP`
+shares rank 0's module states on any device.
 
 ## Rank-launch stagger
 
@@ -76,13 +94,13 @@ state dict holds is shared: the other ranks build everything else from the
 config, not from what the task did to rank 0's objects.
 
 A `HydraFSDP` Trainer runs one stage: a second raises a `RuntimeError` before
-it starts any rank. Lightning's FSDP gives the ranks it would start none of
-rank 0's module states, so each would shard weights of its own; a second
-Trainer in the same task is no way around this, since its ranks are built
-from the config too. Run each FSDP stage in a job of its own, with a module
-config that builds the weights that stage needs (loading the checkpoint the
-fit saved), or start every rank yourself (SLURM, torchrun), where each rank
-runs the whole task.
+it starts any rank. The ranks a stage starts take rank 0's module states as
+FSDP wraps the module, but after the first stage rank 0's module is wrapped
+already, so new ranks would wait for states it does not send. Run each later
+stage in a job of its own, whose task loads the checkpoint the fit saved into
+its module before the stage (rank 0's states reach every rank as FSDP wraps
+it), or start every rank yourself (SLURM, torchrun), where each rank runs the
+whole task.
 
 ## DeepSpeed
 

@@ -415,27 +415,80 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     Configure it with hydra-zen, e.g. ``strategy=builds(HydraFSDP)`` on a
     ``builds(pl.Trainer, ...)`` config.
 
+    Every rank shards rank 0's module: FSDP broadcasts its states from rank 0
+    as it wraps the module (``sync_module_states=True``, unless you pass
+    ``sync_module_states`` yourself), so the task may load a checkpoint into
+    its module, or initialize or change it, before the stage. The other
+    ranks build their own module (from the job's config on a single node,
+    with a seed of their own under ``seed_everything_per_rank``), and FSDP
+    would otherwise shard those copies as they are, without a word. torch
+    broadcasts a module's states only from a GPU, so on any device but CUDA
+    a run of more than one rank raises a ``RuntimeError`` when the Trainer
+    is built; ``HydraDDP`` shares rank 0's module states on any device.
+
     On a single node, a Trainer runs one stage: a second (``fit`` then
-    ``test``) raises a ``RuntimeError`` before it starts any rank. The ranks
-    it would start anew from the config get no module states from rank 0
-    (Lightning's FSDP, unlike its DDP, does not broadcast them), so each
-    would shard weights of its own, not those the first stage trained. Run
-    each stage in a job of its own, with a module config that builds the
-    weights that stage needs (loading the checkpoint a fit saved), or start
-    every rank yourself (SLURM, torchrun), where each runs the whole task.
+    ``test``) raises a ``RuntimeError`` before it starts any rank. After the
+    first, rank 0's module is wrapped already, so the ranks started anew for
+    the second would wait for states rank 0 does not send. Run each later
+    stage in a job of its own, whose task loads the checkpoint the fit saved
+    into its module before the stage, or start every rank yourself (SLURM,
+    torchrun), where each runs the whole task.
     """
 
     _later_stage_refusal = (
         "HydraFSDP starts the other ranks of a single-node job anew for each "
-        "stage, from the job's saved config, and Lightning's FSDP, unlike its "
-        "DDP, gives them none of rank 0's module states: they would shard "
-        "weights of their own, not those this Trainer's earlier stage left. "
-        "A Trainer under HydraFSDP runs one stage, so no rank was started for "
-        "this one. Run each stage in a job of its own, with a module config "
-        "that builds the weights that stage needs (loading the checkpoint a "
-        "fit saved), or start every rank yourself (submitit's SLURM launcher, "
-        "torchrun), where each rank runs the whole task."
+        "stage, from the job's saved config, and they take rank 0's module "
+        "states as FSDP wraps the module. After this Trainer's earlier stage, "
+        "rank 0's module is wrapped already (Lightning does not wrap it again, "
+        "or FSDP leaves its wrapped parameters out), so the new ranks would "
+        "wait for states rank 0 does not send. A Trainer under HydraFSDP runs "
+        "one stage, so no rank was started for this one. Run each later stage "
+        "in a job of its own, whose task loads the checkpoint the fit saved "
+        "into its module before the stage, or start every rank yourself "
+        "(submitit's SLURM launcher, torchrun), where each rank runs the "
+        "whole task."
     )
+
+    def _configure_launcher(self) -> None:
+        # Lightning calls this when the Trainer is built, once the devices
+        # are known, on every rank of either launch path: mushin's, where it
+        # starts the other ranks, and an external launcher's (SLURM,
+        # torchrun), where it starts none.
+        self._share_rank_0_states()
+        super()._configure_launcher()
+
+    def _share_rank_0_states(self) -> None:
+        """Have FSDP broadcast rank 0's module states to every rank as it
+        wraps the module (``sync_module_states``), unless the user set it,
+        either way. On mushin's single-node path only rank 0 runs the task:
+        the other ranks build the module from the job's config. Under an
+        external launcher each rank runs it, with a seed of its own under
+        `seed_everything_per_rank`. Whatever rank 0's task did to its module
+        after building it (a checkpoint load, a custom init) is then missing
+        on the others, and FSDP shards each rank's copy as it is, so the
+        model trained is pieced together from modules that disagree, with no
+        error. DDP needs none of this: its wrapper broadcasts rank 0's states.
+
+        Only for a module on a CUDA device: torch refuses
+        ``sync_module_states`` for parameters or buffers on the CPU
+        (``_check_module_states_for_sync_module_states``), and Lightning
+        passes FSDP ``device_id=root_device.index``, which has it move the
+        module to that GPU before it broadcasts. Elsewhere a run of more
+        than one rank is refused here, before any rank starts, rather than
+        shard disagreeing modules; one rank has nothing to share."""
+        if self.root_device.type == "cuda":
+            self.kwargs.setdefault("sync_module_states", True)
+        elif self.num_nodes * self.num_processes > 1:
+            raise RuntimeError(
+                "HydraFSDP has FSDP broadcast rank 0's module states to every "
+                "rank as it wraps the module (`sync_module_states`), so that "
+                "each rank shards the module rank 0's task built, loaded or "
+                "changed, not a copy of its own; torch does that only from a "
+                f"CUDA device, and this run's {self.num_nodes * self.num_processes} "
+                f"ranks are on {self.root_device.type!r} devices. Run them on "
+                "CUDA GPUs, or train data-parallel with HydraDDP, which shares "
+                "rank 0's module states on any device."
+            )
 
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):

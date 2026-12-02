@@ -343,9 +343,9 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
     """Under `HydraDDP`, each stage a task runs on one Trainer, in any
     sequence of fit, validate, test and predict, starts its own child ranks,
     which run that stage's entry point, and its teardown reaps them before
-    the next stage starts others. Under `HydraFSDP`, whose ranks would get
-    none of rank 0's module states, the first stage does, and a later one
-    raises, saying what to do, before it starts any rank.
+    the next stage starts others. Under `HydraFSDP`, whose new ranks would
+    wait for states a wrapped rank 0 does not send, the first stage does,
+    and a later one raises, saying what to do, before it starts any rank.
 
     Regression: unreleased (found in review): a second stage on one Trainer
     raised Lightning's "The launcher can only create subprocesses once.",
@@ -360,10 +360,13 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
 
     pids = itertools.count(5000)
     with _launched_children(child=lambda local: _Child(next(pids), 0, False)) as seen:
+        # HydraFSDP runs on GPUs (device objects need none): off CUDA it
+        # refuses more than one rank.
+        kind = "cuda" if fsdp else "cpu"
         strategy = (HydraFSDP if fsdp else HydraDDP)(
             accelerator=CPUAccelerator(),
             cluster_environment=LightningEnvironment(),
-            parallel_devices=[torch.device("cpu")] * devices,
+            parallel_devices=[torch.device(kind, i) for i in range(devices)],
         )
         strategy._configure_launcher()
         for n, entry in enumerate(entries):
