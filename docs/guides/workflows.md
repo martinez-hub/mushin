@@ -141,18 +141,23 @@ returns all read that same directory, so a resume through
 `${oc.env:SWEEP_ROOT}/exp` reuses its cells, and a `${now:...}` names one
 directory for the whole sweep.
 
-A `working_dir` that reads what only each job's config holds is refused
-before anything is written, since every cell runs under the one directory:
-`${hydra:runtime.output_dir}`, `${hydra:job.num}`, the job's overrides
-(`${hydra:overrides.task}`, `${hydra_override_dirname:}`,
-`${hydra:job.override_dirname}`), a parameter the sweep sweeps (any field of
-it, a dict's too), or a config group it sweeps (its choice,
-`${hydra:runtime.choices.model}`, or a field of the option it fills), and
-so is one that writes any of these out changed (hashed or cut short to keep
-a long name short, upper-cased): `run()` resolves the directory twice, with
-different stand-ins for each job's values, and refuses one that changes.
-One that cannot be resolved (an unset environment variable) is refused too,
-naming why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
+Every cell runs under the one directory, so a `working_dir` that writes out
+as it is what only each job's config holds is refused before anything is
+written: `out/lr_${lr}` with `lr` swept, `${hydra:runtime.output_dir}`,
+`${hydra:job.num}`, the job's overrides (`${hydra:overrides.task}`,
+`${hydra_override_dirname:}`, `${hydra:job.override_dirname}`), any field of
+a swept parameter (a dict's too), or a swept config group's choice
+(`${hydra:runtime.choices.model}`) or a field of the option it fills. In the
+sweep's own config, where `run()` resolves the directory, each of these is a
+fixed placeholder, so one written out changed (hashed or cut short to keep a
+long name short, upper-cased) names one directory for the whole sweep, the
+same on every call, by that placeholder, as Hydra names `hydra.sweep.dir` for
+a sweep, and a resume finds it again. To name each cell's directory after
+its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
+it is resolved in each job. One that cannot be resolved (an unset
+environment variable) is refused too, naming why. `${hydra:runtime.cwd}` is
+the directory `run()` is called in, and a resolver of your own (a clock, one
+that makes the directory it names) is called once.
 
 Hydra's idiom for one directory per sweep, its overrides with every swept
 key left out, is the same in every job, and runs:
@@ -160,9 +165,9 @@ key left out, is the same in every job, and runs:
 `${hydra:job.override_dirname}` with
 `hydra.job.config.override_dirname.exclude_keys` naming every swept key
 (`overrides=["hydra.job.config.override_dirname.exclude_keys=[seed]"]`),
-names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`, and a hash of it
-names one directory too. Leaving out only some of the swept keys is
-refused.
+names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`, as does a resolver
+of your own that leaves the swept overrides out. Leaving out only some of
+the swept keys is refused.
 
 ## Sweep-axis support and limits
 
