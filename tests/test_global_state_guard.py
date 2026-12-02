@@ -429,3 +429,42 @@ def test_without_the_option_no_allowance_is_judged(allowances_run):
     result = allowances_run()
     result.assert_outcomes(passed=2)
     assert result.ret == pytest.ExitCode.OK
+
+
+# A test of the guard, as those above are: it judges snapshots it made up,
+# in which the stale allowance excuses a change, in the run's own process.
+_JUDGES_SNAPSHOTS = """
+from _global_state import leaks
+
+
+def test_judges_made_up_snapshots():
+    before = {"os.environ": {}}
+    after = {"os.environ": {"MUSHIN_GUARD_STALE": "1"}}
+    assert leaks(before, after) == []
+"""
+
+
+def test_a_test_that_judges_made_up_snapshots_fires_no_allowance(
+    allowances_run, pytester
+):
+    """A test that calls `leaks` in the checked run's process, on snapshots
+    whose change an allowance excuses (as this module's tests of what the
+    guard allows do), does not make that allowance live: no library made
+    the change, so the check still names it stale.
+
+    Regression: unreleased (K4): every call of `leaks` recorded the
+    allowances that excused a change, so in the nightly run, which runs
+    this module, the tests above kept five allowances (TORCHINDUCTOR_CACHE_DIR,
+    Hydra's three resolvers and the hydra/ ConfigStore group) from ever being
+    reported stale."""
+    tests = pytester.path / "tests"
+    (tests / "test_judges.py").write_text(_JUDGES_SNAPSHOTS, encoding="utf-8")
+    result = allowances_run("--check-allowances")
+    result.assert_outcomes(passed=3)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    stale = [
+        line.strip() for line in result.outlines if line.startswith("  os.environ")
+    ]
+    assert stale == ["os.environ (set where unset): MUSHIN_GUARD_STALE"], (
+        result.outlines
+    )
