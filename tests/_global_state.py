@@ -152,9 +152,9 @@ _YAML_TABLES = (
 
 def _yaml_classes() -> dict[str, type]:
     """PyYAML's loaders, dumpers, and the constructor, representer and
-    resolver classes they inherit their tables from. A table is changed on
-    the class it is added to (``yaml.add_constructor`` gives the loader a
-    copy of its own), so each class's own tables are compared."""
+    resolver classes they inherit their tables from: an entry is added to
+    whichever of them a caller names (``yaml.add_constructor`` gives the
+    loader a copy of its own table first), so all are compared."""
     import yaml
 
     modules = [yaml.loader, yaml.dumper, yaml.constructor, yaml.representer]
