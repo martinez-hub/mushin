@@ -59,8 +59,8 @@ TrainerConfig = builds(
 def _output_dir(job: JobReturn) -> Path:
     """The job's output directory, where Hydra saves its config and HydraDDP
     starts the other ranks: its working directory only where Hydra changes
-    into it, as Hydra 1.3 does without a version_base (as these tests launch)
-    and Hydra 1.4 does not."""
+    into it, which Hydra 1.3 does without a version_base (its deprecated 1.1
+    default), and no Hydra does with the version_base these tests pass."""
     assert job.hydra_cfg is not None
     return Path(job.hydra_cfg.hydra.runtime.output_dir)
 
@@ -144,7 +144,9 @@ def test_ddp_with_hydra_output_subdir(subdir):
 
     module = builds(SimpleLightningModule)
     Config = make_config(trainer=TrainerConfig, module=module, devices=2)
-    job = launch(Config, task_fn, overrides)
+    job = launch(
+        Config, task_fn, overrides, **version_base_kwargs(VERSION_BASE_DEFAULT)
+    )
 
     if subdir is None:
         subdir = ".hydra"
@@ -162,7 +164,12 @@ def test_ddp_with_hydra_subprocess_runs_correct_mode(testing, predicting):
     overrides = [f"+run_test={testing}", f"+run_predict={predicting}"]
     module = builds(SimpleLightningModule)
     Config = make_config(trainer=TrainerConfig, module=module, devices=2)
-    job = launch(Config, task_fn, overrides=overrides)
+    job = launch(
+        Config,
+        task_fn,
+        overrides=overrides,
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
+    )
 
     cfg_file_run = _output_dir(job) / ".hydra/config.yaml"
     assert cfg_file_run.exists()
