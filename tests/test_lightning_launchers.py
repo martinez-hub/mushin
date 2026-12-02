@@ -27,6 +27,23 @@ def _environment_restored():
     launchers._MUSHIN_SET_ENV.clear()
 
 
+class _ExitedRank:
+    """Stands in for a child rank's Popen: one that has exited cleanly,
+    which the launch reaps once its stage returns."""
+
+    pid = 0
+    returncode = 0
+
+    def wait(self, timeout=None):
+        return 0
+
+    def poll(self):
+        return 0
+
+    def kill(self):
+        pass
+
+
 def test_teardown_clears_only_mushin_set_vars(monkeypatch):
     # scheduler-owned vars present but NOT set by mushin -> must be preserved
     monkeypatch.setenv("MASTER_ADDR", "scheduler-host")
@@ -107,7 +124,7 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
     def fake_subprocess_call(
         local_rank, global_rank, testing, predicting, validating=False, **stage
     ):
-        proc = object()
+        proc = _ExitedRank()
         fake_procs.append(proc)
         return proc
 
@@ -115,7 +132,9 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
     monkeypatch.setattr(
-        L, "_launch_process_observer", lambda procs: observed.setdefault("obs", procs)
+        L,
+        "_launch_process_observer",
+        lambda procs: observed.update(obs=procs, handed=list(procs)),
     )
     monkeypatch.setattr(
         L,
@@ -132,7 +151,9 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
 
     assert result == "ran"
     assert launcher.procs == fake_procs and len(launcher.procs) == 2
-    assert observed["obs"] == launcher.procs
+    # It watched the children through the stage; once the stage returned,
+    # they were reaped and taken back from it.
+    assert observed["handed"] == launcher.procs and observed["obs"] == []
     assert observed["threads"] == 3
 
 
@@ -242,7 +263,7 @@ def test_launch_dispatches_validate_as_validating_not_fit(monkeypatch):
         captured.append(
             dict(testing=testing, predicting=predicting, validating=validating)
         )
-        return object()
+        return _ExitedRank()
 
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
@@ -455,7 +476,7 @@ def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
 
     for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: object())
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: _ExitedRank())
     monkeypatch.setattr(L, "sleep", lambda *_: None)
     monkeypatch.setattr(L, "_launch_process_observer", None)
     monkeypatch.setattr(L, "_set_num_threads_if_needed", None)
@@ -508,21 +529,23 @@ def test_lightnings_strategies_still_take_a_launcher_from_the_hook(
 
 
 @pytest.mark.parametrize("stage", ["ended", "failed"])
-def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
-    monkeypatch, stage
-):
-    """A child rank still running when the strategy tears down after its
-    stage is not waited on for ever. After a stage that ended, it is killed
-    once the bound has passed, with a warning naming its rank and pid; after
-    one that failed on rank 0, at once (it cannot end a stage rank 0 left),
-    and without one (the failure has its own exception). Either way it has
-    been reaped when the teardown returns, and Lightning's own observer,
-    which watches the list it was handed, finds nothing there to act on: it
-    would take the kill for a rank failing mid-stage and kill this process,
-    the driver of a sweep run in it, with it."""
+def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
+    """A child rank still running when its stage is over is not waited on
+    for ever. After a stage that ended (its function returned on rank 0,
+    every rank past the stage's closing barrier), rank 0 gives it the bound
+    to exit, then kills it, with a warning naming its rank and pid; after
+    one that failed on rank 0, the strategy's teardown kills it at once (it
+    cannot end a stage rank 0 left), and says nothing of it (the failure
+    has its own exception). Either way it has been reaped, and Lightning's
+    own observer, which watches the list it was handed, finds nothing there
+    to act on: it would take the kill for a rank failing mid-stage and kill
+    this process, the driver of a sweep run in it, with it.
+
+    What the reap waited is read from the timeout it gave `Popen.wait`, not
+    from the wall clock, whose granularity (about 16 ms on Windows) can
+    make a wait end just short of the timeout it was given."""
     import signal
     import subprocess
-    import time
     import warnings
 
     import torch
@@ -545,6 +568,15 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
         )
         return started[-1]
 
+    waits = []
+    real_wait = subprocess.Popen.wait
+
+    def wait(self, timeout=None):
+        if self in started:
+            waits.append(timeout)
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
     observers = []
     # Lightning's observer as `_launch_process_observer` builds it, kept from
     # running: polled by hand below, where its verdict is recorded rather
@@ -569,21 +601,19 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
         return "ran"
 
     try:
-        if stage == "failed":
-            with pytest.raises(ValueError, match="failed on rank 0"):
-                strategy.launcher.launch(the_stage, trainer=None)
-        else:
-            assert strategy.launcher.launch(the_stage, trainer=None) == "ran"
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            if stage == "failed":
+                with pytest.raises(ValueError, match="failed on rank 0"):
+                    strategy.launcher.launch(the_stage, trainer=None)
+                strategy.teardown()  # as Lightning tears down a failed stage
+            else:
+                assert strategy.launcher.launch(the_stage, trainer=None) == "ran"
         (child,) = started
         (observer,) = observers
         verdicts = []
         monkeypatch.setattr(observer, "_terminate_all", lambda: verdicts.append(1))
-        began = time.monotonic()
-        with warnings.catch_warnings(record=True) as seen:
-            warnings.simplefilter("always")
-            strategy.teardown()
-        took = time.monotonic() - began
-        assert child.returncode is not None  # reaped: the teardown waited on it
+        assert child.returncode is not None  # reaped: rank 0 waited on it
         assert observer._run() is True and verdicts == []
     finally:
         for proc in started:
@@ -592,15 +622,18 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
                 proc.wait()
     if sys.platform != "win32":
         assert child.returncode == -signal.SIGKILL
+    # The first wait is the bound, or none; the second, the killed rank's.
+    first, after_kill = waits[:2]
+    assert after_kill == L._KILLED_RANK_TIMEOUT
     said = [str(w.message) for w in seen if "HydraDDP" in str(w.message)]
     if stage == "ended":
-        assert bound <= took < bound + L._KILLED_RANK_TIMEOUT
+        assert bound - 0.5 < first <= bound
         assert len(said) == 1
         assert f"rank 1 (pid {child.pid}) was killed" in said[0]
         assert f"{bound:g} s after the stage" in said[0]
     else:
+        assert first == 0  # not the bound: at once
         assert said == []
-        assert took < L._KILLED_RANK_TIMEOUT  # not the bound: at once
 
 
 @pytest.mark.parametrize(

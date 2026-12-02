@@ -11,6 +11,7 @@ name (the test puts tests/ on the ranks' PYTHONPATH).
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import torch
@@ -18,6 +19,7 @@ from pytorch_lightning import Callback
 from pytorch_lightning.trainer.states import TrainerFn
 
 from mushin.lightning import MetricsCallback
+from mushin.testing.lightning import SimpleLightningModule
 
 
 class RankNamedMetricsCallback(MetricsCallback):
@@ -71,3 +73,62 @@ class WeightsAtStageStart(Callback):
 
     def on_predict_start(self, trainer, pl_module):
         self._save(trainer, pl_module)
+
+
+def _job_dir() -> Path:
+    from hydra.core.hydra_config import HydraConfig
+
+    return Path(HydraConfig.get().runtime.output_dir)
+
+
+class SlowRank1Predict(SimpleLightningModule):
+    """Rank 1 is healthy, but its first predict batch takes ``delay``
+    seconds longer: predict ends with no collective, so rank 0 ends its own
+    stage first."""
+
+    def __init__(self, delay: float = 5.0):
+        super().__init__()
+        self.delay = delay
+
+    def predict_step(self, batch, batch_idx):
+        if self.trainer.global_rank == 1 and batch_idx == 0:
+            time.sleep(self.delay)
+        return self(batch)
+
+
+class Rank1FailsLateInPredict(SimpleLightningModule):
+    """Rank 1 fails in its own predict loop after rank 0 has ended its
+    stage."""
+
+    def predict_step(self, batch, batch_idx):
+        if self.trainer.global_rank == 1 and batch_idx == 1:
+            time.sleep(2)
+            raise RuntimeError("rank 1 failed late in its predict loop")
+        return self(batch)
+
+
+class WriteOnPredictEnd(Callback):
+    """Each rank records that it finished predicting, as a prediction
+    writer would (``pred_rank{rank}.done``)."""
+
+    def on_predict_end(self, trainer, pl_module):
+        (_job_dir() / f"pred_rank{trainer.global_rank}.done").write_text("ok")
+
+
+class GatherOnFitEnd(Callback):
+    """A global value gathered across ranks once the fit ends, as plain DDP
+    allows (``gathered_rank{rank}.txt``)."""
+
+    def on_fit_end(self, trainer, pl_module):
+        got = pl_module.all_gather(torch.tensor([float(trainer.global_rank)]))
+        path = _job_dir() / f"gathered_rank{trainer.global_rank}.txt"
+        path.write_text(repr(got.tolist()))
+
+
+class BarrierOnTeardown(Callback):
+    """A barrier in the stage's ``teardown`` hook, then a record that each
+    rank passed it (``teardown_rank{rank}.done``)."""
+
+    def teardown(self, trainer, pl_module, stage):
+        trainer.strategy.barrier("test.teardown")
+        (_job_dir() / f"teardown_rank{trainer.global_rank}.done").write_text(stage)
