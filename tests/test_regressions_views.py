@@ -660,7 +660,9 @@ class _Steps(MultiRunMetricsWorkflow):
         if (k, x) in _KILL:
             raise _Killed
         if (k, x) in _FAIL:
-            raise RuntimeError("boom")
+            # Its text names the cell and the run's fixed value, so an error
+            # and a traceback of two runs, or two cells, tell apart.
+            raise RuntimeError(f"boom x={x} k={k}")
         return dict(v=float(x) + 100.0 * k)
 
 
@@ -675,9 +677,14 @@ def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
     with warnings.catch_warnings(record=True) as warned:
         warnings.simplefilter("always")
         views = _views(root)
-        views["mcp_failures"] = sorted(
-            f["combo"] for f in _get_failures(root)["failures"]
-        )
+        failures = _get_failures(root)["failures"]
+        views["mcp_failures"] = sorted(f["combo"] for f in failures)
+        # Each traceback shown beside an error, by its last line.
+        views["mcp_tracebacks"] = [
+            (f["error"], f["traceback"].strip().splitlines()[-1])
+            for f in failures
+            if f.get("error") and f.get("traceback", "").strip()
+        ]
         wf = _Grid().load_from_dir(root, "mushin_metrics.json")
         reloaded = _values(wf.to_xarray())
     _WARNED.extend(str(w.message) for w in warned)
@@ -702,6 +709,11 @@ def _assert_agree(snapshot) -> None:
     other = views["show_other"]
     assert sorted(f"x={x}" for x, s in other.items() if s == "failed") == failed
     assert views["mcp_failures"] == failed
+    # A traceback the MCP server shows is the failure's own, never another
+    # run's that a late job wrote (round 9, F17): its last line is the error.
+    for error, last in views["mcp_tracebacks"]:
+        assert error.startswith("RuntimeError('") and error.endswith("')"), error
+        assert last == f"RuntimeError: {error[len('RuntimeError(') + 1 : -2]}"
     running = [f"x={x}" for x, s in other.items() if s == "running"]
     assert set(running) <= set(not_run), (running, not_run)
     assert set(other.values()) <= {"failed", "running"}
@@ -740,8 +752,9 @@ def _step(grid, k, *, resume=False, end="finish", at=0, watch=None, late=None):
 
 def _held(wd: Path, late) -> tuple[Path, dict] | None:
     """The dir ``late`` picks among ``wd``'s cell dirs, by its order, and
-    the record and metrics file in it now (None for no record to hold)."""
-    from mushin._sweep_io import METRICS_FILE
+    the record, metrics file and error file in it now (None for no record
+    to hold)."""
+    from mushin._sweep_io import ERROR_FILE, METRICS_FILE
 
     dirs = sorted(
         (d for d in wd.glob("[0-9]*") if d.is_dir()), key=lambda d: int(d.name)
@@ -751,7 +764,7 @@ def _held(wd: Path, late) -> tuple[Path, dict] | None:
     d = dirs[late % len(dirs)]
     files = {
         name: (d / name).read_bytes()
-        for name in (STATUS_FILE, METRICS_FILE)
+        for name in (STATUS_FILE, METRICS_FILE, ERROR_FILE)
         if (d / name).is_file()
     }
     return (d, files) if STATUS_FILE in files else None
@@ -766,7 +779,7 @@ def _write_late(wd: Path, held) -> tuple | None:
     from mushin._hydra import load_yaml
     from mushin._hydra_yaml import hydra_run_stamp
     from mushin._resume import read_cell_status, snapshot_run_stamp
-    from mushin._sweep_io import METRICS_FILE
+    from mushin._sweep_io import ERROR_FILE, METRICS_FILE
 
     if held is None:
         return None
@@ -782,7 +795,9 @@ def _write_late(wd: Path, held) -> tuple | None:
         return None
     earlier = json.loads(files[STATUS_FILE])
     t = snapshot.stat().st_mtime_ns + 10**9
-    for name in (STATUS_FILE, METRICS_FILE):
+    for name in (STATUS_FILE, METRICS_FILE, ERROR_FILE):
+        if name == ERROR_FILE and name not in files:
+            continue  # a job that did not fail writes none
         # Unlinked first: a resume's files may be hard links to what it set
         # aside, which a write in place would change too.
         (d / name).unlink(missing_ok=True)
@@ -817,6 +832,13 @@ def _write_late(wd: Path, held) -> tuple | None:
 # resume.
 @example(steps=[_step([1, 2], 1), _step([2, 1], 0, late=0)])
 @example(steps=[_step([1, 2], 1), _step([2, 1], 0, end="fail", at=0, late=0)])
+# Round 9 (F17): the late job failed too, and wrote its own traceback there.
+@example(
+    steps=[
+        _step([1, 2], 1, end="fail", at=0),
+        _step([1, 2], 0, end="fail", at=0, late=0),
+    ]
+)
 @example(
     steps=[
         _step([0, 1], 0, end="kill", at=1),
@@ -970,7 +992,16 @@ def test_a_wrong_shape_manifest_reads_as_none(tmp_path, _templates, payload):
 
 
 def _a_job_died(
-    base: Path, templates: Path, later: str, dead, *, run_id, manifest, fresh=False
+    base: Path,
+    templates: Path,
+    later: str,
+    dead,
+    *,
+    run_id,
+    manifest,
+    fresh=False,
+    earlier_failed=False,
+    tick=False,
 ):
     """The earlier sweep's directory as the ``later`` sweep leaves it when
     the jobs of the cells in ``dead`` die after Hydra wrote their ``.hydra/``
@@ -979,7 +1010,11 @@ def _a_job_died(
     earlier run's record and metrics, or, with ``fresh``, over nothing (a
     dir no earlier run had used). ``run_id=False`` drops the earlier
     record's run id, as a release before it wrote; ``manifest`` brings the
-    later sweep's manifest, which says those cells failed."""
+    later sweep's manifest, which says those cells failed. Without it, the
+    dir keeps the earlier sweep's manifest, which with ``earlier_failed``
+    says the cells it ran in the dead dirs failed (its own failures), and
+    with ``tick`` is dated as late as the later sweep's snapshots (a copy
+    that lost its files' times, or a coarse clock)."""
     wd = base / "s"
     shutil.copytree(templates / "earlier", wd)
     source = templates / later
@@ -1017,6 +1052,17 @@ def _a_job_died(
         (wd / MANIFEST_FILE).write_text(json.dumps(payload))
         t = snapshots_at + 10**9  # written after the snapshots
         os.utime(wd / MANIFEST_FILE, ns=(t, t))
+    else:
+        earlier = wd / MANIFEST_FILE
+        t = earlier.stat().st_mtime_ns
+        if earlier_failed:
+            payload = json.loads(earlier.read_text())
+            for key, entry in payload["cells"].items():
+                if entry["dir"] in dead:
+                    payload["cells"][key] = dict(entry, status="failed", error="its")
+            earlier.write_text(json.dumps(payload))
+        t = snapshots_at if tick else t
+        os.utime(earlier, ns=(t, t))
     return wd
 
 
@@ -1027,16 +1073,61 @@ def _a_job_died(
     run_id=st.booleans(),
     manifest=st.booleans(),
     fresh=st.booleans(),
+    earlier_failed=st.booleans(),
+    tick=st.booleans(),
 )
 # The reported input (#363): the first cell's job died, in a dir an earlier
 # sweep of other cells left.
-@example(later="other", dead=["0"], run_id=True, manifest=False, fresh=False)
+@example(
+    later="other",
+    dead=["0"],
+    run_id=True,
+    manifest=False,
+    fresh=False,
+    earlier_failed=False,
+    tick=False,
+)
 # Round 8c: the manifest says it failed; and in a dir with no record at all.
-@example(later="same", dead=["1"], run_id=True, manifest=True, fresh=False)
-@example(later="other", dead=["0"], run_id=True, manifest=True, fresh=True)
-@example(later="other", dead=["2"], run_id=True, manifest=False, fresh=True)
+@example(
+    later="same",
+    dead=["1"],
+    run_id=True,
+    manifest=True,
+    fresh=False,
+    earlier_failed=False,
+    tick=False,
+)
+@example(
+    later="other",
+    dead=["0"],
+    run_id=True,
+    manifest=True,
+    fresh=True,
+    earlier_failed=False,
+    tick=False,
+)
+@example(
+    later="other",
+    dead=["2"],
+    run_id=True,
+    manifest=False,
+    fresh=True,
+    earlier_failed=False,
+    tick=False,
+)
+# Round 9 (F15): the earlier sweep's manifest says its cell there failed,
+# dated with the later sweep's snapshots.
+@example(
+    later="same",
+    dead=["1"],
+    run_id=True,
+    manifest=False,
+    fresh=False,
+    earlier_failed=True,
+    tick=True,
+)
 def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
-    tmp_path, _templates, later, dead, run_id, manifest, fresh
+    tmp_path, _templates, later, dead, run_id, manifest, fresh, earlier_failed, tick
 ):
     """In a directory a later sweep reused, a cell whose job died after
     Hydra's snapshot and before it recorded anything has no row of the
@@ -1047,13 +1138,17 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
     failed, as the reload does, with the manifest's error; else none lists
     it, and the reload counts it not run. Whatever the earlier sweep's
     cells, whichever jobs died, and whether the dir kept the earlier
-    sweep's record or holds none (``fresh``).
+    sweep's record or holds none (``fresh``); and the earlier sweep's
+    manifest, which may say its own cells there failed and be dated with
+    the later sweep's snapshots, is never the later sweep's word.
 
     Regression: 0.20.0 (#363): the views listed the earlier sweep's record
     and metrics for such a cell, as if this run's. Regression: unreleased
     (round 8c): the views and `get_failures` left out a cell the reload
     listed failed by its manifest; and a reload raised `FileNotFoundError`
-    for a dir with no record at all."""
+    for a dir with no record at all. Regression: unreleased (round 9, F15):
+    an earlier sweep's manifest dated with the snapshots was taken for the
+    later sweep's, by its time alone."""
     from mushin.mcp.server import _get_failures
 
     wd = _a_job_died(
@@ -1064,6 +1159,8 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
         run_id=run_id,
         manifest=manifest,
         fresh=fresh,
+        earlier_failed=earlier_failed,
+        tick=tick,
     )
     grid = [4, 5, 6] if later == "other" else [1, 2, 3]
     died = {grid[int(name)] for name in dead}
@@ -1083,6 +1180,202 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
     expected = sorted((f"x={x}", "died") for x in died) if manifest else []
     assert sorted((f["combo"], f["exception"]) for f in loaded.failures) == expected
     assert sorted((f["combo"], f["error"]) for f in failures) == expected
+
+
+#: The (z, a) cells `_Pair`'s task fails, set per example.
+_PAIR_FAILS: set = set()
+
+
+class _Pair(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(z, a):
+        if (z, a) in _PAIR_FAILS:
+            raise RuntimeError(f"boom z={z} a={a}")
+        return dict(v=float(10 * z + a))
+
+
+def _every_reader(wd: Path, workflow, params: list) -> dict:
+    """What every reader gives of ``wd``'s cells, by combo key: `show`'s,
+    the export's and `diff`'s cells with their status (and value), the
+    reload's values and failures (with its error), and the MCP server's
+    failures (with its error, and whether its traceback is the error's)."""
+    from mushin.mcp.server import _get_failures
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        shown = mushin.show(wd)
+        header, *body = _csv_rows(export.table(wd))
+        compared = mushin.diff(wd, wd)
+        loaded = workflow().load_from_dir(wd, "mushin_metrics.json")
+        ds = loaded.to_xarray()
+        failures = _get_failures(wd)["failures"]
+
+    def key(row: dict) -> str:
+        return combo_key({p: row[p] for p in params})
+
+    import itertools
+
+    exported = [dict(zip(header, line, strict=True)) for line in body]
+    values = {}
+    axes = [ds[p].values.tolist() for p in params] if "v" in ds else []
+    for coords in itertools.product(*axes) if axes else ():
+        point = dict(zip(params, coords, strict=True))
+        value = float(ds["v"].sel(point))
+        if value == value:
+            values[combo_key(point)] = value
+    # The latest run's rows, and those `show` lists as another run's.
+    latest = None if shown.progress is None else shown.progress.run_id[:8]
+    own = [r for r in shown.rows if r.get("run", latest) == latest]
+    others = [r for r in shown.rows if r.get("run", latest) != latest]
+    return {
+        "show": {key(r): (r["status"], r.get("v")) for r in own},
+        "show_others": {key(r): (r["status"], r.get("v")) for r in others},
+        "show_columns": {tuple(list(r)[: len(params)]) for r in shown.rows},
+        "export_header": header[: len(params)],
+        "export": {key(r): r["status"] for r in exported},
+        "diff": sorted(key(r) for r in compared.rows),
+        "reload": values,
+        "reload_failed": {f["combo"]: f["exception"] for f in loaded.failures},
+        "mcp": {f["combo"]: f["error"] for f in failures},
+        "mcp_tracebacks": {
+            f["combo"]: f["traceback"].strip().splitlines()[-1]
+            for f in failures
+            if "traceback" in f
+        },
+    }
+
+
+@_SETTINGS
+@given(
+    zs=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
+    as_=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
+    fails=st.sets(st.tuples(st.integers(1, 3), st.integers(1, 3)), max_size=2),
+)
+@example(zs=[2, 1], as_=[1], fails={(2, 1)})  # F18: one failed, one completed
+def test_a_sweep_from_before_records_reads_alike_in_every_reader(
+    tmp_path, zs, as_, fails
+):
+    """A sweep from before cell records (no records, no run named anywhere,
+    error files without their run's line): every reader takes each cell as
+    its manifest gives it, as a reload has always read it. `show`, the
+    export and `diff` list the completed cells with the reload's values and
+    the failed ones failed, as the reload and the MCP server's
+    `get_failures` (with the manifest's error, and the cell's own
+    traceback) do; and the views keep the grid's column order (z, a).
+
+    Regression: unreleased (round 9, F18): the views listed only the failed
+    cells, which only the manifest's failure rule reached; (F19) a row only
+    the manifest gives had its combo in the key's (alphabetical) order."""
+    from _sweep_files import as_before_records
+
+    wd = _fresh(tmp_path) / "s"
+    _PAIR_FAILS.clear()
+    _PAIR_FAILS.update(fails)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _Pair().run(
+                z=multirun(zs), a=multirun(as_), working_dir=str(wd), on_error="nan"
+            )
+    finally:
+        _PAIR_FAILS.clear()
+    as_before_records(wd)
+
+    said = _every_reader(wd, _Pair, ["z", "a"])
+    cells = [{"z": z, "a": a} for z in zs for a in as_]
+    failed = {combo_key(c) for c in cells if (c["z"], c["a"]) in fails}
+    done = {
+        combo_key(c): float(10 * c["z"] + c["a"])
+        for c in cells
+        if combo_key(c) not in failed
+    }
+    assert said["reload"] == done
+    assert set(said["reload_failed"]) == failed
+    assert said["mcp"] == said["reload_failed"]
+    assert all(e and e.startswith("RuntimeError('boom") for e in said["mcp"].values())
+    assert said["mcp_tracebacks"] == {
+        k: f"RuntimeError: {e[len('RuntimeError(') + 1 : -2]}"
+        for k, e in said["mcp"].items()
+    }
+    assert said["show"] == {
+        **{k: ("completed", v) for k, v in done.items()},
+        **{k: ("failed", None) for k in failed},
+    }
+    assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
+    assert said["show_columns"] == {("z", "a")}
+    assert said["export_header"] == ["z", "a"]
+
+
+@pytest.mark.config_group("model")
+@_SETTINGS
+@given(
+    grid=st.permutations(["small", "big"]),
+    failing=st.sampled_from(["small", "big"]),
+    late=st.booleans(),
+)
+@example(grid=["small", "big"], failing="small", late=True)  # F14
+def test_a_group_sweeps_failed_cell_reads_alike_beside_a_late_record(
+    tmp_path, restore_config_group, grid, failing, late
+):
+    """A config-group axis: an earlier run ran model=big in dir 0, and the
+    latest run's ``failing`` option fails, in whichever dir its grid gives
+    it; a late job of the earlier run may then write its record of
+    model=big over dir 0. Every reader lists the latest run's failed cell
+    failed, with its error, and its completed cell with its value: a
+    record that does not stand keys nothing, so the reload keys its dir by
+    its snapshot, as the views do.
+
+    Regression: unreleased (round 9, F14): the reload keyed dir 0 by the
+    late record's choices and counted the failed cell not run."""
+    from hydra.core.config_store import ConfigStore
+    from hydra_zen import make_config
+
+    from mushin._sweep_io import METRICS_FILE
+
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="small", node={"width": 4})
+    cs.store(group="model", name="big", node={"width": 8})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(model=None, k=0):
+            if model["width"] == {"small": 4, "big": 8}[failing] and k == 0:
+                raise RuntimeError(f"boom {failing}")
+            return dict(v=float(model["width"]) + 100 * k)
+
+    wd = _fresh(tmp_path) / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Grouped(make_config(model=None, k=0)).run(
+            working_dir=str(wd), model=multirun(["big"]), k=1
+        )
+        held = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+        Grouped(make_config(model=None, k=0)).run(
+            working_dir=str(wd), model=multirun(list(grid)), on_error="nan"
+        )
+    if late:
+        t = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns + 10**9
+        for name in (STATUS_FILE, METRICS_FILE):
+            (wd / "0" / name).unlink(missing_ok=True)
+            (wd / "0" / name).write_bytes(held[name])
+            os.utime(wd / "0" / name, ns=(t, t))
+
+    said = _every_reader(wd, Grouped, ["model"])
+    took = grid[0]  # the cell whose dir the late record took
+    error = f"RuntimeError('boom {failing}')"
+    own = {f"model={m}": ("failed", None) for m in grid if m == failing}
+    for m in grid:
+        if m != failing:
+            own[f"model={m}"] = ("completed", {"small": 4.0, "big": 8.0}[m])
+    if late and took != failing:
+        own.pop(f"model={took}")  # its result is gone: not run
+    assert said["reload_failed"] == said["mcp"] == {f"model={failing}": error}
+    assert said["reload"] == {k: v for k, (s, v) in own.items() if s == "completed"}
+    assert said["show"] == own
+    assert said["show_others"] == ({"model=big": ("completed", 108.0)} if late else {})
+    assert said["export"] == {k: s for k, (s, _) in own.items()}
+    assert said["diff"] == sorted(own)
 
 
 def _readers(root: Path) -> dict:

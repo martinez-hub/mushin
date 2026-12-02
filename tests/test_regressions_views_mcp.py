@@ -198,23 +198,30 @@ def _served(exp: Path, root: Path | None = None) -> set:
 # whose dir still holds a metrics file.
 @example(dirs=[(("completed", "R1"), "R2", True)])
 @example(dirs=[(("failed", "R2"), "R2", False), (("running", "R2"), "R2", False)])
+# A mushin dir that lost its record (round 9, F16), and a plain Hydra run.
+@example(dirs=[(None, "R1", False), (None, None, False)])
 def test_mcp_serves_a_runs_metrics_as_show_lists_the_cell(tmp_path, dirs):
     """The MCP server's `get_metrics` serves a run dir's metrics file exactly
     when `show` lists that cell as completed (its record is completed, and is
-    the run its snapshot names), or the dir has no record at all (a plain
-    Hydra run), whatever records, runs and ages the dirs hold.
+    the run its snapshot names), or the dir has no record and its snapshot
+    names no run (a plain Hydra run), whatever records, runs and ages the
+    dirs hold. A dir with no record beside a snapshot that names a run is a
+    cell whose job died before its first record (or lost it), which a reload
+    counts as not run: no file of it is served.
 
     Regression: 0.20.0 (#409): `get_metrics` paired each dir's config with
     whatever metrics file was there, so a failed, running, or dead cell of a
-    reused dir was served an earlier run's metrics as its own (#407)."""
+    reused dir was served an earlier run's metrics as its own (#407).
+    Regression: unreleased (round 9, F16): a mushin dir with no record kept
+    its file, which the reload gave no cell."""
     exp = _fresh(tmp_path) / "exp"
     for i, (record, stamp, older) in enumerate(dirs):
         _run_dir(exp, i, record, stamp, older)
     shown = {row["x"]: row["status"] for row in mushin.show(exp).rows}
     expected = {
         10.0 + i
-        for i, (record, _, _) in enumerate(dirs)
-        if record is None or shown.get(i) == "completed"
+        for i, (record, stamp, _) in enumerate(dirs)
+        if (record is None and stamp is None) or shown.get(i) == "completed"
     }
     assert _served(exp) == expected
     assert _served(exp, root=exp.parent) == expected
@@ -341,9 +348,11 @@ def test_mcp_serves_a_workflow_sweeps_metrics_file(tmp_path, runs):
     exp = _fresh(tmp_path) / "exp"
     for i, (metrics, recorded) in enumerate(runs):
         d = _job(exp, str(i), {"x": i})
-        _snapshot(d / ".hydra" / "hydra.yaml", "R")
+        # Its own run's completed record; else a plain Hydra run's dir, whose
+        # snapshot names no run.
+        _snapshot(d / ".hydra" / "hydra.yaml", "R" if recorded else None)
         write_metrics_sidecar(d, metrics)
-        if recorded:  # its own run's completed record; else a plain dir
+        if recorded:
             write_cell_status(
                 d, status="completed", combo={"x": i}, attempt=1, run_id="R"
             )

@@ -2040,31 +2040,45 @@ def test_load_from_dir_counts_a_completed_cell_with_no_metrics_as_done(tmp_path)
 def test_load_from_dir_failure_text_is_not_from_an_older_attempt(tmp_path):
     """The manifest is written at the end of a run, so a resume killed before
     it leaves the previous attempt's error text in place: use it only when the
-    manifest is newer than the cell's status."""
+    manifest is the run's whose record says the cell failed (the run each
+    names; by age only for a record or manifest that names none), even when
+    the two are dated alike (a coarse clock, a copy that lost its times)."""
     import os
-    import time
 
     from mushin import multirun
     from mushin.workflows import MultiRunMetricsWorkflow
 
+    class Stop(BaseException):
+        """A kill: nothing catches it, so the run writes no manifest."""
+
+    attempt = {"n": 1}
+
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(a):
-            if a == 2:
-                raise RuntimeError("first attempt")
+            if a == 3 and attempt["n"] == 2:
+                raise Stop
+            if a in (2, 3):
+                raise RuntimeError(f"attempt {attempt['n']}")
             return dict(m=float(a))
 
     wd = tmp_path / "s"
     with pytest.warns(UserWarning, match="failed"):
-        W().run(a=multirun([1, 2]), working_dir=str(wd), on_error="nan")
+        W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan")
     loader = W().load_from_dir(wd, "mushin_metrics.json")
-    assert "first attempt" in loader.failures[0]["exception"]
+    assert "attempt 1" in loader.failures[0]["exception"]
 
-    later = time.time() + 60  # the cell failed again after the manifest was saved
-    os.utime(wd / "1" / "mushin_cell_status.json", (later, later))
-    loader = W().load_from_dir(wd, "mushin_metrics.json")
-    assert [f["combo"] for f in loader.failures] == ["a=2"]
-    assert loader.failures[0]["exception"] is None
+    attempt["n"] = 2  # a resume: a=2 fails again, and the run is killed at a=3
+    with pytest.raises(Stop), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan", resume=True)
+    for dated_alike in (False, True):
+        if dated_alike:
+            t = (wd / "mushin_sweep_manifest.json").stat().st_mtime
+            os.utime(wd / "1" / "mushin_cell_status.json", (t, t))
+        loader = W().load_from_dir(wd, "mushin_metrics.json")
+        assert [f["combo"] for f in loader.failures] == ["a=2"]
+        assert loader.failures[0]["exception"] is None
 
 
 def test_load_from_dir_record_paths_are_absolute(tmp_path, monkeypatch):

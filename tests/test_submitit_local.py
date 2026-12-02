@@ -41,6 +41,7 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._resume import snapshot_run_stamp
+from mushin._sweep_io import split_error_file
 from mushin.workflows import MultiRunMetricsWorkflow
 
 TESTS = Path(__file__).resolve().parent
@@ -155,7 +156,8 @@ def test_a_dead_jobs_long_error_stream_keeps_its_start_and_end(tmp_path):
         tasks.die_loudly.run(
             seed=multirun([0, 1]), working_dir=str(wd), on_error="nan", **LOCAL
         )
-    error = (wd / "1" / "mushin_error.txt").read_text()
+    # After the line naming its run (`split_error_file`).
+    error = split_error_file((wd / "1" / "mushin_error.txt").read_text())[1]
     assert len(error) < 25_000 and "characters cut by mushin" in error
     assert error.startswith("UncompletedJobError(")
     assert error.rstrip().endswith("the cause, last")
@@ -496,7 +498,7 @@ def test_a_result_submitit_could_not_save_fails_its_cell(tmp_path, on_error):
             ds = tasks.unpicklable_result.run(**sweep, **LOCAL)
         v = ds["v"].values
         assert np.isnan(v[0]) and v[1] == 1.0
-        error = (wd / "0" / "mushin_error.txt").read_text()
+        error = split_error_file((wd / "0" / "mushin_error.txt").read_text())[1]
         assert error.startswith("UncompletedJobError('submitit job ")
         assert "gave no result" in error
     # Failed, as the run reports it (#406): before, the job's completed record
@@ -2936,7 +2938,8 @@ def _left(wd: Path, run, ds) -> dict:
             record.get("no_metrics", False),
         )
     for path in sorted(wd.glob("*/mushin_error.txt")):
-        text = path.read_text()
+        # After the line naming its run, which each run's file names apart.
+        text = split_error_file(path.read_text())[1]
         causes = [m.group(0) for m in _CAUSE.finditer(text)]
         errors[path.parent.name] = (
             _summary_free(text.splitlines()[0]),

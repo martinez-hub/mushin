@@ -2,16 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Hand edits of a finished sweep's cell dirs that leave them as the cell's
 own writes would: a test that needs a metric value no task in it returns
-writes it with these."""
+writes it with these; and a sweep made to look as an earlier mushin left
+it (`as_before_records`)."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from mushin._resume import STATUS_FILE
-from mushin._sweep_io import METRICS_FILE, _digest
+from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE, METRICS_FILE, _digest
 
 
 def rewrite_metrics(cell_dir, text: str) -> None:
@@ -29,3 +31,28 @@ def rewrite_metrics(cell_dir, text: str) -> None:
     record["metrics"] = _digest(text)
     status.write_text(json.dumps(record), encoding="utf-8")
     os.utime(status, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+
+def as_before_records(wd) -> None:
+    """``wd``'s sweep as a mushin from before cell records left it: no
+    records, no run named in its snapshots, multirun.yaml or manifest, and
+    error files without the line naming their run. Each file rewritten keeps
+    its time: the run wrote it when it did."""
+    wd = Path(wd)
+
+    def rewrite(path: Path, text: str) -> None:
+        t = path.stat().st_mtime_ns
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, ns=(t, t))
+
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        text = path.read_text(encoding="utf-8")
+        rewrite(path, re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+    for record in wd.glob(f"*/{STATUS_FILE}"):
+        record.unlink()
+    for error in wd.glob(f"*/{ERROR_FILE}"):
+        rewrite(error, error.read_text(encoding="utf-8").split("\n", 1)[1])
+    manifest = wd / MANIFEST_FILE
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload.pop("run_id", None)
+    rewrite(manifest, json.dumps(payload))

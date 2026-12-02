@@ -26,7 +26,7 @@ import mushin
 from mushin import _resume, multirun
 from mushin import workflows as _workflows
 from mushin._resume import read_cell_status
-from mushin._sweep_io import METRICS_FILE, combo_key
+from mushin._sweep_io import METRICS_FILE, combo_key, split_error_file
 from mushin.workflows import MultiRunMetricsWorkflow
 
 _SETTINGS = settings(
@@ -166,7 +166,10 @@ def test_a_fail_soft_cell_keeps_its_whole_traceback(tmp_path, message):
     _quietly(_Raising().run, x=multirun([1]), working_dir=str(wd), on_error="nan")
     # Bytes decoded, not read_text: a "\r" in the message must not be turned
     # into a newline on the way back.
-    text = (wd / "0" / "mushin_error.txt").read_bytes().decode("utf-8")
+    raw = (wd / "0" / "mushin_error.txt").read_bytes().decode("utf-8")
+    # Its first line names the run that wrote it (`split_error_file`).
+    run, text = split_error_file(raw)
+    assert run is not None and raw.startswith(f"mushin run: {run}\n")
     assert text.startswith("Traceback (most recent call last):")
     assert f"ValueError: {message}" in text
     assert "raise ValueError(_Raising.message)" in text
