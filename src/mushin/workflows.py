@@ -4713,17 +4713,21 @@ class BaseWorkflow:
         axis whose override holds no interpolation (`_axis_coordinates`
         reads those) as its job received it, and whether the sweep's cells
         were known (until they are, ``output`` as it is). An element's
-        coordinate is the swept value in the config of the job whose own
+        coordinate is the swept value received by the job whose own
         override is the text the sweeper wrote for it (`_written_job_texts`;
         `_cell_override_texts`), where that keys otherwise than the element
         as written: Hydra's choice() writes a string bare, so ``'1e3'``
-        reaches a ``str`` field as ``'1000.0'``, and a ``float`` field takes
-        ``'1'`` as 1.0. The cell is then the one its job, its record, the
-        manifest and every view key it by. An element no job ran keeps its
-        written value, which becomes the received one once its cell runs.
+        reaches a ``str`` field as ``'1000.0'``, ``'null'`` reaches an
+        ``Optional[str]`` field as None, and a ``float`` field takes ``'1'``
+        as 1.0. The value is the one the job's record holds, whatever its
+        type (an Enum's member as its record names it), else, for a job
+        that died before its record, its config's. The cell is then the one
+        its job, its record, the manifest and every view key it by. An
+        element no job ran keeps its written value, which becomes the
+        received one once its cell runs.
         Two elements that received one value are one cell, the first's (a
         sweep run() refuses, by its duplicate-value guard). Not saved in
-        the manifest: the jobs' configs and snapshots give it on every read.
+        the manifest: the jobs' records and snapshots give it on every read.
         The per-element coordinates are kept for `_own_grid_keys`."""
         from ._sweep_io import combo_key
 
@@ -4736,17 +4740,37 @@ class BaseWorkflow:
             if _holds_interpolation(t)
         }
 
+        # In the run, each job's own config, as its job took it (a dir
+        # several cells share holds one record); on a reload, as each job's
+        # standing record names it, where it can (`_received_value`).
+        jobs = getattr(self, "jobs", None)
+        in_run = bool(jobs) and len(jobs) == len(cfgs)
+        recorded: list[dict | None] = []
+        for i in range(0 if in_run else len(cfgs)):
+            judged = self._judged(i)
+            record = judged.record if judged.stands else None
+            combo = record.get("combo") if isinstance(record, dict) else None
+            recorded.append(combo if isinstance(combo, dict) else None)
+
         def received(i: int, name: str) -> Any:
             choices = self._job_choices(i) or {}
             try:
-                return _swept_combo(
+                value = _swept_combo(
                     cfgs[i],
                     [name],
                     lambda n: None if choices.get(n) is None else str(choices[n]),
                     self._sanitize_coordinate_for_xarray,
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
-                return _NOT_TAKEN
+                value = _NOT_TAKEN
+            if in_run:
+                return value
+            if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
+                # A job that died before its record: its config's value, but
+                # not a config group's sub-config, read where no choice is
+                # known.
+                return _NOT_TAKEN if isinstance(value, Mapping) else value
+            return self._received_value(value, recorded[i], name)
 
         written_texts: dict[str, list[str]] | None = None
         own: list | None = None
@@ -4777,9 +4801,7 @@ class BaseWorkflow:
                 coord = elements[j]
                 if len(ran) == 1:
                     ((key, value),) = ran.items()
-                    # A scalar, as a coordinate is: a sub-config read where
-                    # no choice is known is no element's value.
-                    if key != written[j] and type(value) in (str, int, float, bool):
+                    if key != written[j]:
                         coord = value
                 coords.append(coord)
             self._received_elements[name] = coords
@@ -7247,6 +7269,33 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 combo[n] = self._unkeyed_value(cfg, n, i, choice_of)
         return {n: combo[n] for n in names if n in combo}
 
+    def _as_recorded(self, combo: dict, record: dict) -> dict:
+        """``combo`` (a reloaded job's `_combo_of_cfg`) with each swept value
+        as the job's standing ``record`` holds it, where it can
+        (`_received_value`): the config, read back from the job's snapshot,
+        may not say what the job received (an Enum's member is written as
+        its name). Not a value of an axis each job resolved for itself,
+        whose cell keys by its element (#353)."""
+        recorded = record.get("combo")
+        if not isinstance(recorded, dict):
+            return combo
+        interpolated = self._interpolated_names()
+        return {
+            n: v if n in interpolated else self._received_value(v, recorded, n)
+            for n, v in combo.items()
+        }
+
+    def _received_value(self, value: Any, recorded: dict, name: str) -> Any:
+        """The swept value ``name`` a reloaded job received: as its record
+        (``recorded``, its combo) holds it, whatever its type, where the
+        record can hold the value its config gives (``value``), which it
+        then holds as the job received it; else that value, which the
+        record's JSON cannot (a dict keyed by a number keeps its keys only
+        as text, `_round_trips`)."""
+        if name not in recorded or not (value is _NOT_TAKEN or _round_trips(value)):
+            return value
+        return self._sanitize_coordinate_for_xarray(_restore_tags(recorded[name]))
+
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell
         (an earlier sweep's, left in a reused working_dir): its record's
@@ -7617,7 +7666,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     key = job_key = combo_key(sidecar["combo"])
                 else:
                     choices = self._job_choices(i)
-                    grid_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
+                    grid_combo = self._as_recorded(
+                        self._combo_of_cfg(cfg, choices=choices, i=i), sidecar
+                    )
                     key = combo_key(grid_combo)
                     job_key = combo_key(self._job_combo(grid_combo, i))
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over

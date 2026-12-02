@@ -19,6 +19,8 @@ by one rule (`mushin._sweep_io.latest_run_dirs`)."""
 from __future__ import annotations
 
 import csv
+import dataclasses
+import enum
 import io
 import itertools
 import json
@@ -30,6 +32,7 @@ import tempfile
 import warnings
 from dataclasses import dataclass, make_dataclass
 from pathlib import Path
+from typing import Any
 
 import hypothesis.strategies as st
 import pytest
@@ -1207,6 +1210,25 @@ class _Pair(MultiRunMetricsWorkflow):
         return dict(v=float(10 * z + a))
 
 
+def _dataset_values(ds, params: list) -> dict:
+    """``{combo key: v}`` of each cell of ``ds`` that has a value, each cell
+    taken by its position. xarray holds a None coordinate as NaN: none of
+    these tests sweeps a NaN, so a NaN coordinate is the cell of None."""
+    values = {}
+    if "v" not in ds:
+        return values
+    labels = [
+        [None if isinstance(c, float) and c != c else c for c in ds[p].values.tolist()]
+        for p in params
+    ]
+    for at in itertools.product(*(range(len(axis)) for axis in labels)):
+        value = float(ds["v"].isel(dict(zip(params, at, strict=True))))
+        if value == value:
+            point = {p: labels[n][i] for n, (p, i) in enumerate(zip(params, at))}
+            values[combo_key(point)] = value
+    return values
+
+
 def _every_reader(wd: Path, workflow, params: list) -> dict:
     """What every reader gives of ``wd``'s cells, by combo key: `show`'s,
     the export's and `diff`'s cells with their status (and value), the
@@ -1226,16 +1248,12 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     def key(row: dict) -> str:
         return combo_key({p: row[p] for p in params})
 
-    import itertools
-
-    exported = [dict(zip(header, line, strict=True)) for line in body]
-    values = {}
-    axes = [ds[p].values.tolist() for p in params] if "v" in ds else []
-    for coords in itertools.product(*axes) if axes else ():
-        point = dict(zip(params, coords, strict=True))
-        value = float(ds["v"].sel(point))
-        if value == value:
-            values[combo_key(point)] = value
+    # The CSV writes None as an empty cell: none of these tests sweeps ''.
+    exported = [
+        {k: None if v == "" else v for k, v in zip(header, line, strict=True)}
+        for line in body
+    ]
+    values = _dataset_values(ds, params)
     # The latest run's rows, and those `show` lists as another run's.
     latest = None if shown.progress is None else shown.progress.run_id[:8]
     own = [r for r in shown.rows if r.get("run", latest) == latest]
@@ -1515,6 +1533,15 @@ _RECEIVED = {
     )
     * 2,
     "int": ({" 1": 1, "1": 1, "2": 2},) * 2,
+    # A bare 'null' reaches a field that takes None as None (round 13, K3).
+    "optional str": (
+        {"null": None, "a": "a", "1e3": "1000.0"},
+        {"null": "null", "a": "a", "1e3": "1e3"},
+    ),
+    "any": (
+        {"null": None, "a": "a", "1e3": 1000.0, "1": 1},
+        {"null": "null", "a": "a", "1e3": "1e3", "1": "1"},
+    ),
 }
 #: The value (its repr) `_Receiving` tasks fail at, set per example.
 _RECEIVED_FAILS: set = set()
@@ -1528,8 +1555,15 @@ def _received_metric(x) -> float:
 def _receiving(field: str):
     """A workflow whose task takes ``x`` through a ``field``-typed config."""
     # Built, not annotated: this module's annotations are text.
-    typ = {"str": str, "float": float, "int": int}[field]
-    config = make_dataclass("Config", [("x", typ, typ())])
+    typ = {
+        "str": str,
+        "float": float,
+        "int": int,
+        "optional str": str | None,
+        "any": Any,
+    }[field]
+    default = typ() if field in ("str", "float", "int") else None
+    config = make_dataclass("Config", [("x", typ, default)])
 
     class Receiving(MultiRunMetricsWorkflow):
         def __init__(self):
@@ -1560,16 +1594,8 @@ def _what_a_run_says(wf, params: list) -> dict:
     """An in-process (or reloaded) workflow's word on its cells, by combo
     key: its dataset's values, its failures and skipped cells, and whether
     it is complete."""
-    ds = wf.to_xarray()
-    values = {}
-    axes = [ds[p].values.tolist() for p in params] if "v" in ds else []
-    for coords in itertools.product(*axes) if axes else ():
-        point = dict(zip(params, coords, strict=True))
-        value = float(ds["v"].sel(point))
-        if value == value:
-            values[combo_key(point)] = value
     return {
-        "values": values,
+        "values": _dataset_values(wf.to_xarray(), params),
         "failed": sorted(f["combo"] for f in wf.failures),
         "skipped": sorted(s["combo"] for s in wf.skipped),
         "complete": wf.is_complete,
@@ -1592,6 +1618,9 @@ def _what_a_run_says(wf, params: list) -> dict:
 @example(case=("float", "shuffle", ["1", "2"]), order=None, fails=True)
 @example(case=("int", "list", [" 1", "2"]), order=None, fails=True)
 @example(case=("int", "shuffle", [" 1", "2"]), order=None, fails=False)
+# K3: a bare 'null' reaches an Optional[str] or untyped field as None.
+@example(case=("optional str", "shuffle", ["null", "a"]), order=None, fails=False)
+@example(case=("any", "choice", ["null", "a"]), order=None, fails=True)
 # Two that reach the task as one value: refused.
 @example(case=("str", "choice", ["1.5", "1.50"]), order=None, fails=False)
 @example(case=("float", "list", ["1", "1.0"]), order=None, fails=False)
@@ -1610,7 +1639,8 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
     Regression: unreleased (round 12): the dataset's grid held each element
     as written, so a cell keyed by its job's value was in no grid cell: its
     result was dropped (NaN, counted not run), in process and on reload,
-    while `show` listed it completed."""
+    while `show` listed it completed. (Round 13, K3): so was one whose job
+    received None, which no coordinate took."""
     from mushin._sweep_io import METRICS_FILE
 
     field, form, xs = case
@@ -1649,8 +1679,12 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
         _RECEIVED_FAILS.clear()
 
     said = _every_reader(wd, workflow, ["x"])
-    done = {k: _received_metric(r) for k, r in zip(keys, received) if r != failing}
     failed = [combo_key({"x": failing})] if fails else []
+    done = {
+        k: _received_metric(r)
+        for k, r in zip(keys, received, strict=True)
+        if k not in failed
+    }
     assert (
         in_process
         == reloaded
@@ -1668,6 +1702,63 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
         **{k: ("failed", None) for k in failed},
     }
     assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
+
+
+class _Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+
+
+class _Colored(MultiRunMetricsWorkflow):
+    """A workflow whose config types ``x`` as `_Color`; its BLUE cell fails."""
+
+    def __init__(self):
+        config = make_dataclass(
+            "Config", [("x", _Color, dataclasses.field(default=_Color.RED))]
+        )
+        super().__init__(eval_task_cfg=config)
+
+    @staticmethod
+    def task(x):
+        if x is _Color.BLUE:
+            raise RuntimeError("boom")
+        return dict(v=float(x.value))
+
+
+def test_an_enum_field_names_each_cell_as_its_record_does(tmp_path):
+    """A sweep of an Enum field's members by name (``multirun(["RED",
+    "BLUE"])``): each job receives the member, which its record names
+    (``_Color.RED``), and every reader names the cell so, with its value:
+    the dataset, failures, skipped cells and completeness in process and on
+    reload, `show`, the export, `diff` and the MCP server.
+
+    Regression: unreleased (round 13, K3): the grid held each name as
+    written, so in process every cell was NaN, while the reload (whose
+    config, read back from each snapshot, holds the name) had the values
+    under the names, and `show` listed the members."""
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = _fresh(tmp_path) / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ran = _Colored()
+        ran.run(x=multirun(["RED", "BLUE"]), working_dir=str(wd), on_error="nan")
+        in_process = _what_a_run_says(ran, ["x"])
+        reloaded = _what_a_run_says(_Colored().load_from_dir(wd, METRICS_FILE), ["x"])
+    said = _every_reader(wd, _Colored, ["x"])
+    red, blue = (combo_key({"x": str(c)}) for c in (_Color.RED, _Color.BLUE))
+    expected = {
+        "values": {red: 1.0},
+        "failed": [blue],
+        "skipped": [],
+        "complete": False,
+    }
+    assert in_process == reloaded == expected
+    assert said["reload"] == {red: 1.0}
+    assert sorted(said["mcp"]) == [blue]
+    assert said["show"] == {red: ("completed", 1.0), blue: ("failed", None)}
+    assert said["export"] == {red: "completed", blue: "failed"}
     assert said["diff"] == sorted(said["show"])
 
 

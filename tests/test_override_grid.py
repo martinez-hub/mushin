@@ -792,6 +792,12 @@ def test_dict_keys_hydra_can_write_reach_the_task(tmp_path):
     ds = wf.to_xarray()
     expected = {"a": 1, 2: "y", "a b": 3, 1.5: "f", True: "t", 7: "n"}
     assert {str(r) for r in ds["d_repr"].values} == {repr(expected)}
+    # Reloaded, the cell is named as the run named it: by the config's dict,
+    # not the record's, whose JSON keeps a key only as its text (round 13).
+    reloaded = _SeenDict().load_from_dir(tmp_path / "s", "mushin_metrics.json")
+    again = reloaded.to_xarray()
+    assert [repr(c) for c in again["d"].values] == [repr(c) for c in ds["d"].values]
+    assert {str(r) for r in again["d_repr"].values} == {repr(expected)}
 
 
 @pytest.mark.parametrize(

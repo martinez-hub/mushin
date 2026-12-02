@@ -216,11 +216,13 @@ list of values, and every combination is one cell.
   `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
   the task as other values still: a raw `choice(...)` or `shuffle(...)`
   writes each job's value without its quotes (`'1e3'` reaches a `str` field
-  as `"1000.0"`, `'1.50'` as `"1.5"`), and a quoted `'1'` reaches a `float`
-  field as `1.0`, a quoted `' 1'` an `int` field as `1`.
-  Every reader names such a cell by the value its job received, as its record
-  holds it: `to_xarray`'s coordinate, its reload, `show`, the export, `diff`
-  and the MCP server. A value whose cell has not run keeps its written text as
+  as `"1000.0"`, `'1.50'` as `"1.5"`, `'null'` an `Optional[str]` field as
+  `None`), and a quoted `'1'` reaches a `float` field as `1.0`, a quoted
+  `' 1'` an `int` field as `1`. An Enum field takes a member's name as the
+  member. Every reader names such a cell by the value its job received, as
+  its record holds it, whatever its type: `to_xarray`'s coordinate (a `None`
+  one is NaN there, as xarray holds it), its reload, `show`, the export,
+  `diff` and the MCP server. A value whose cell has not run keeps its written text as
   its coordinate until it runs. Two values that would reach the task as one
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
