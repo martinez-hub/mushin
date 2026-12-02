@@ -39,7 +39,6 @@ from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
     UnresolvedSweepDir,
-    YamlReadError,
     hydra_at_least_14,
     initialized,
     job_return_value,
@@ -4490,62 +4489,24 @@ class BaseWorkflow:
         """Job ``i``'s own overrides, parsed as the sweep's are, its
         interpolations unresolved: what place its cell on an axis whose
         override holds an interpolation (#353). In a run, its JobReturn's;
-        on a reload, its snapshot's ``overrides.yaml``, else, when that file
-        cannot be read or holds no list of overrides Hydra parses, the same
-        list its ``hydra.yaml`` holds (``hydra.overrides.task``): a completed
-        cell is not lost to one damaged file. Empty when neither can be
-        read, with a warning naming them: the cell then keys by its record's
-        value, which an element each job resolved for itself (a clock, a
-        counter) does not match: such a cell reloads without a result
-        (listed as not run)."""
-        from hydra.errors import OverrideParseException
-        from omegaconf import OmegaConf
-
+        on a reload, its snapshot's (`_sweep_io.job_override_texts`:
+        ``overrides.yaml``, else, when that file cannot be read or holds no
+        list of overrides Hydra parses, the same list its ``hydra.yaml``
+        holds, ``hydra.overrides.task``): a completed cell is not lost to one
+        damaged file. Empty when neither can be read, with a warning naming
+        them: the cell then keys by its record's value, which an element each
+        job resolved for itself (a clock, a counter) does not match: such a
+        cell reloads without a result (listed as not run)."""
         from ._console import warn_best_effort
-        from ._hydra_yaml import load_hydra_record
 
-        jobs = getattr(self, "jobs", None)
-        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
-            return self._parse_overrides(list(jobs[i].overrides))
+        own, errors = self._read_cell_overrides(i)
+        if own is not None:
+            return own
         snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
-
-        def from_overrides_yaml():
-            return OmegaConf.to_container(
-                load_from_yaml(snapshot / "overrides.yaml"), resolve=False
-            )
-
-        def from_hydra_yaml():
-            record = load_hydra_record(snapshot / "hydra.yaml")
-            if not isinstance(record, dict):
-                record = OmegaConf.to_container(record, resolve=False)
-            return record["hydra"]["overrides"]["task"]
-
-        failures = []
-        for read in (from_overrides_yaml, from_hydra_yaml):
-            try:
-                texts = read()
-                if not (
-                    isinstance(texts, list) and all(isinstance(t, str) for t in texts)
-                ):
-                    raise ValueError(f"not a list of overrides: {texts!r:.80}")
-                return self._parse_overrides(texts)
-            # What a damaged file gives: one that cannot be read, or what it
-            # holds is not a config (`load_yaml`'s contract), not this
-            # shape (a KeyError, TypeError or ValueError), or overrides
-            # Hydra does not parse.
-            except (
-                OSError,
-                YamlReadError,
-                KeyError,
-                TypeError,
-                ValueError,
-                OverrideParseException,
-            ) as error:
-                failures.append(error)
         warn_best_effort(
             f"reload: the overrides of cell {str(snapshot.parent)!r} could not be "
-            f"read from overrides.yaml ({_error_line(failures[0])}) nor from "
-            f"hydra.yaml ({_error_line(failures[1])}), so it is placed on an axis "
+            f"read from overrides.yaml ({_error_line(errors[0])}) nor from "
+            f"hydra.yaml ({_error_line(errors[1])}), so it is placed on an axis "
             "whose override holds an interpolation by the value its record holds: "
             "on an element each job resolved for itself, which that value does "
             "not match, it reloads without its result.",
@@ -4553,6 +4514,89 @@ class BaseWorkflow:
             stacklevel=3,
         )
         return {}
+
+    def _read_cell_overrides(self, i: int) -> tuple[dict | None, list]:
+        """Job ``i``'s own overrides, parsed (`_cell_overrides`), and why
+        not: ``(None, [one error per file])`` when its snapshot does not say
+        them (`_sweep_io.job_override_texts`)."""
+        from ._sweep_io import job_override_texts
+
+        jobs = getattr(self, "jobs", None)
+        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
+            return self._parse_overrides(list(jobs[i].overrides)), []
+        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
+        texts, errors = job_override_texts(snapshot)
+        if texts is None:
+            return None, errors
+        return self._parse_overrides(texts), []
+
+    def _own_grid_keys(self, judged: list) -> dict[int, str | None]:
+        """``{job index: grid key}`` of each job dir no record of which
+        stands (``judged``, each dir's `_judged`): the cell its job's own
+        overrides name in its snapshot (`_read_cell_overrides`), each swept
+        value matched to the element the sweep's override wrote, so the key
+        holds under any order its sweeper ran the jobs in (``shuffle()``) and
+        on an axis each job resolved for itself (#353). None for a dir whose
+        snapshot does not say, or names no cell of the grid: it names no
+        cell, never one guessed from its position or its config, and a
+        warning names each such dir as unreadable."""
+        from ._console import warn_best_effort
+        from ._sweep_io import combo_key
+
+        dirs = self.multirun_working_dirs or ()
+        wanted = [
+            i
+            for i, judgement in enumerate(judged)
+            if not judgement.stands or judgement.record is None
+        ]
+        if not wanted:
+            return {}
+        names = self._swept_param_names()
+        written = self._written_axes()
+        coords = {
+            n: self._sanitize_coordinate_for_xarray(self.multirun_task_overrides[n])
+            for n in names
+        }
+        keys: dict[int, str | None] = {}
+        unread: list[str] = []
+        for i in wanted:
+            own, errors = self._read_cell_overrides(i)
+            combo: dict | None = {} if own is not None else None
+            for n in names if own is not None else ():
+                j = _index_of(written.get(n, []), own.get(n, _MISSING_SWEPT))
+                if j is None or j >= len(coords[n]):
+                    combo = None
+                    break
+                combo[n] = coords[n][j]  # type: ignore[index]
+            keys[i] = None if combo is None else combo_key(combo)
+            if combo is None:
+                why = (
+                    f"its overrides name no cell of the grid: {own!r:.80}"
+                    if own is not None
+                    else f"overrides.yaml: {_error_line(errors[0])}; "
+                    f"hydra.yaml: {_error_line(errors[1])}"
+                )
+                unread.append(f"{str(dirs[i])!r} ({why})")
+        if unread:
+            warn_best_effort(
+                f"reload: {len(unread)} cell dir(s) hold no record of their cell "
+                "that stands, and their Hydra snapshot does not say which cell they "
+                "ran, so each names no cell, and its grid cell reloads as not run: "
+                + "; ".join(unread[:5])
+                + (" ..." if len(unread) > 5 else ""),
+                UserWarning,
+                stacklevel=4,
+            )
+        return keys
+
+    def _written_axes(self) -> dict[str, list]:
+        """``{swept name: its elements as the sweep's override wrote them}``,
+        in the grid's order (`_parse_overrides` reads a ``shuffle()`` sweep's
+        elements as written), their interpolations unresolved: what a job's
+        own override is matched against (`_own_grid_keys`)."""
+        loaded = load_from_yaml(self.working_dir / "multirun.yaml")
+        parsed = self._parse_overrides(_raw_override_texts(loaded.hydra.overrides.task))
+        return {n: list(v) for n, v in parsed.items() if isinstance(v, multirun)}
 
     def _interpolated_names(self) -> dict[str, list]:
         """{swept name: the element of each of this run's cells} for the
@@ -5735,8 +5779,6 @@ class BaseWorkflow:
         self._interpolated_decision = None
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
-        self._loaded_job_nums = None
-        self._grid_by_job = False
         self._job_metrics_by_index = None
         self._job_keys_by_index = None
         self._awaiting_collect = False
@@ -6101,10 +6143,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     # None: a record of another run there is not the cell's
     # (`_judged`, #355).
     _run_stamps: list[str | None] | None = None
-    # Each loaded job dir's job number, and whether they number the grid's
-    # cells (Hydra's basic sweeper), for keying a dir no record stands for.
-    _loaded_job_nums: list | None = None
-    _grid_by_job: bool = False
     # The run a loaded sweep's multirun.yaml names (None: none, or a
     # workflow that ran here), by which `_judged` takes each record.
     _latest_run_id: str | None = None
@@ -7032,8 +7070,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._awaiting_collect = False
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
-        self._loaded_job_nums = None
-        self._grid_by_job = False
         self._job_metrics_by_index = None
         self._job_keys_by_index = None
         self._run_stamps = None
@@ -7113,13 +7149,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 stamps[i] = hydra_run_stamp(record)
         _job_nums, _choices = zip(*fields, strict=True)
         stamps = _sort_x_by_k(stamps, _job_nums)
-        self._loaded_job_nums = _sort_x_by_k(list(_job_nums), _job_nums)
-        # Hydra's basic sweeper numbers its jobs in grid order; another
-        # sweeper decides its own cells.
-        from omegaconf import OmegaConf
-
-        sweeper = OmegaConf.select(multirun_cfg, "hydra.sweeper._target_")
-        self._grid_by_job = sweeper == _BASIC_SWEEPER
         job_dirs = _sort_x_by_k(job_dirs, _job_nums)
         cfgs = []
         for dir_ in job_dirs:
@@ -7181,6 +7210,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         judged: list | None = None,
         refused: dict[int, str] | None = None,
         manifest: tuple[Any, float] | None = None,
+        own_keys: dict[int, str | None] | None = None,
     ) -> None:
         """Rebuild `failures` and `skipped` for a sweep loaded from disk.
 
@@ -7214,7 +7244,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         record, or it is a cell of a sweep from before records, as above.
         ``manifest`` is the sweep's ``(Manifest, mtime)``
         (`_reload_manifest`), as `load_metrics` read it to leave such a
-        dir's metrics unread; read here when None.
+        dir's metrics unread, and ``own_keys`` the cell each dir no record of
+        which stands names (`_own_grid_keys`), as it keyed them; each read
+        here when None.
         """
         from ._resume import STATUS_FILE
         from ._sweep_io import combo_key, manifest_is_runs, run_failed_cell
@@ -7250,28 +7282,26 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # warn <- here <- load_from_dir <- its caller
                 self._warn_not_recorded(refused, judged, stacklevel=3)
         self._job_keys_by_index = {}
-        try:
-            grid = self._grid_keys()
-        except Exception:  # noqa: BLE001 - a grid mushin cannot enumerate
-            grid = None
+        if own_keys is None:
+            own_keys = self._own_grid_keys(judged)
         for i, (dir_, cfg, metrics, judgement) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
         ):
             sidecar, another_runs = judgement.record, not judgement.stands
             stale = judgement.keyed_by_record
-            # A dir no record of which stands is keyed by its snapshot's job
-            # number in the grid, never by a combo recomputed for its job,
-            # which only this run's record of the cell can give (an
-            # interpolated axis resolves per job, #353): its manifest verdict
-            # is then the entry that names the dir, as the views take it.
-            by_num = (
-                self._grid_key_of_job(i, grid)
-                if another_runs or sidecar is None
-                else None
-            )
             try:
-                if by_num is not None:
-                    key, job_key = by_num, None
+                if another_runs or sidecar is None:
+                    # No record of its cell stands: the cell its job's own
+                    # overrides name in its snapshot (`_own_grid_keys`), never
+                    # one guessed from its position or its config, nor a
+                    # combo recomputed for its job, which only its own record
+                    # gives (#353). Its manifest verdict is then the entry
+                    # that names the dir, as the views take it. A dir whose
+                    # snapshot does not say names no cell: its grid cell is
+                    # not run.
+                    key, job_key = own_keys.get(i), None
+                    if key is None:
+                        continue
                 elif stale:
                     # This run's record beside an earlier run's snapshot, of
                     # this cell or another: the driver recorded a job that
@@ -7288,7 +7318,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 continue  # other axes; its grid cell then counts as without result
             self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353); a dir
-            # keyed by its job number takes the key of the entry naming it.
+            # keyed by its own overrides takes the key of the entry naming it.
             if job_key is not None:
                 job_keys[key] = job_key
             snapshot = (
@@ -7469,6 +7499,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # for a dir with no record (`_recordless`).
         judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
         manifest = self._reload_manifest()
+        # The cell each dir no record of which stands names, by its own
+        # overrides (`_own_grid_keys`): one that names none has no result.
+        own_keys = self._own_grid_keys(judged)
         job_metrics: list[Any] = []
         # Why each completed cell that has no result has none, and why a
         # metrics file beside a record that says its task wrote none is not
@@ -7490,6 +7523,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # died before its first record), or whose run's manifest calls
             # its cell failed, has no result either (`_recordless`): only a
             # cell of a sweep from before records loads one without a record.
+            if i in own_keys and own_keys[i] is None:
+                job_metrics.append(None)  # it names no cell
+                continue
             reading = self._recordless(i, manifest) if record is None else None
             if reading is not None and reading.status != "completed":
                 job_metrics.append(None)
@@ -7571,30 +7607,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # and drop data cached from an earlier load so `to_xarray` rebuilds
             # it from these metrics and the two agree.
             self._metrics_by_combo = {}
-            self._record_cells_without_result(job_metrics, judged, refused, manifest)
+            self._record_cells_without_result(
+                job_metrics, judged, refused, manifest, own_keys
+            )
         else:
             self._fail_cells_without_result(refused, judged)
         self._warn_not_recorded(refused, judged)
         self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
-
-    def _grid_key_of_job(self, i: int, grid: list[str] | None) -> str | None:
-        """The grid key of job dir ``i``'s cell by its job number (as its
-        snapshot, or its record that stands, gives it): Hydra's basic sweeper
-        numbers its jobs in grid order. None for a sweep another sweeper
-        ran (it decides its own cells), a grid that cannot be enumerated, or
-        a number outside it."""
-        nums = self._loaded_job_nums
-        dirs = self.multirun_working_dirs or ()
-        if not self._grid_by_job or grid is None or nums is None:
-            return None
-        if len(nums) != len(dirs):
-            return None
-        num = nums[i]
-        if not isinstance(num, int) or isinstance(num, bool):
-            return None
-        return grid[num] if 0 <= num < len(grid) else None
 
     def _reload_manifest(self) -> tuple[Any, float]:
         """The sweep's ``(Manifest, mtime)`` as a reload reads it, or an

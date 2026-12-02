@@ -46,7 +46,9 @@ cell. The file's first line names the run that wrote it (`mushin run: <id>`),
 so a reader can tell it from one a late job of another run wrote there: the
 MCP server's `get_failures` shows a traceback only when it is the failure's
 run's, and otherwise says it is another run's. A file written by mushin
-0.21.0 or earlier has no such line, and is the failure's when it dates
+0.21.0 or earlier has no such line: it is the failure's when the cell's
+record and the run's manifest name one run (as 0.21's do, even in a copy
+that lost the files' times), or, when either names none, when it dates
 between the cell's `.hydra/` snapshot and the run's manifest. After that
 line comes the traceback; or, when the cell's submitit job (`submitit_slurm`
 or `submitit_local`) ended without returning, a one-line summary naming the
@@ -114,7 +116,12 @@ before runs were named is dated by its time, which a copy that lost its
 files' times (`cp -r`) or a coarse clock can blur. Such a
 row's swept values come from the cell's Hydra snapshot, or are text when
 the snapshot does not give them as the manifest names the cell (a swept
-value written as an interpolation).
+value written as an interpolation). Which cell such a dir held is what its
+job's own overrides in its snapshot say (`overrides.yaml`, or
+`hydra.overrides.task` in `hydra.yaml`), never its job number, which a
+`shuffle()` sweep does not give in the grid's order. A dir whose snapshot
+cannot say names no cell in any reader: its cell counts as not run, and the
+reload and `mushin.show` each warn, naming the dir.
 
 ## Resume: fill only the failed cells
 

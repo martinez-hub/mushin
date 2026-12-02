@@ -221,6 +221,7 @@ def _scan(
         Manifest,
         Recordless,
         combo_key,
+        job_override_texts,
         judge_record,
         latest_run_dirs,
         read_recorded_metrics,
@@ -273,6 +274,7 @@ def _scan(
     )
     cells: list[dict] = []
     refused: list[str] = []
+    unnamed: list[str] = []  # dirs whose snapshot does not say their cell
     ignored: list[str] = []
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
@@ -286,7 +288,28 @@ def _scan(
         if d not in ours:
             continue  # an earlier run's cell, or one of no run named
         reading = None
-        if not judged.stands:
+        names_none = False
+        sub = latest.output_subdir
+        if (not judged.stands or s is None) and sub is not None:
+            # No record of its cell stands: only its Hydra snapshot can say
+            # which cell the dir ran (`job_override_texts`), as a reload keys
+            # it. One that cannot names no cell in any reader: no row the
+            # manifest gives, and its grid cell is not run. A dir with no
+            # snapshot at all is no job's, as a reload finds them: nothing
+            # to warn of.
+            if not (d / sub).is_dir():
+                names_none = True
+            else:
+                texts, why = job_override_texts(d / sub)
+                if texts is None:
+                    names_none = True
+                    unnamed.append(
+                        f"{str(d)!r} (overrides.yaml: {_first_line(why[0])}; "
+                        f"hydra.yaml: {_first_line(why[1])})"
+                    )
+        if names_none:
+            pass  # no row the manifest gives; a late record keeps its own
+        elif not judged.stands:
             # No record of the dir's cell stands: its job died after Hydra's
             # snapshot and before its first record, over an earlier run's,
             # or a late job of an earlier run wrote over it. The run's
@@ -367,6 +390,18 @@ def _scan(
             "reuse that file.",
             stacklevel=stacklevel,
         )
+    if unnamed:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"{len(unnamed)} cell dir(s) of the sweep in {str(root)!r} hold no "
+            "record of their cell that stands, and their Hydra snapshot does not "
+            "say which cell they ran, so each names no cell: none is listed, and "
+            "a reload counts its grid cell not run: "
+            + "; ".join(unnamed[:5])
+            + (" ..." if len(unnamed) > 5 else ""),
+            stacklevel=stacklevel,
+        )
     if ignored:
         from ._console import warn_best_effort
 
@@ -379,6 +414,12 @@ def _scan(
             stacklevel=stacklevel,
         )
     return cells, manifest_mtime
+
+
+def _first_line(error: BaseException) -> str:
+    """An error as one short line, for a warning that lists several."""
+    text = f"{type(error).__name__}: {error}".strip().splitlines()
+    return (text[0] if text else type(error).__name__)[:120]
 
 
 def _combo_of_key(key: str) -> dict[str, str]:
@@ -1038,7 +1079,10 @@ def show(
     choices in its ``hydra.yaml``), or, when those do not give the cell the
     manifest names (a swept value written as an interpolation), the text
     of the manifest's key for it, so they are strings; either way in the
-    grid's order. The manifest is the run's word when it names the run the
+    grid's order. Only its snapshot's own overrides (``overrides.yaml``,
+    else ``hydra.overrides.task`` in ``hydra.yaml``) say which cell such a
+    dir ran: one whose snapshot cannot say names no cell, has no row, and
+    a warning names it, as a reload counts its cell not run. The manifest is the run's word when it names the run the
     dir's snapshot names (by age only when either names none, from before
     runs were named). A dir with no record beside a snapshot that names a
     run, and that no manifest calls failed, is a cell whose job died before
