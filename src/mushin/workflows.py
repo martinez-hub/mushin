@@ -303,10 +303,10 @@ def _composed_for_launch(
     override names an option, not a value, and a swept group picks each
     job's schema for what lies under it, while this config holds only its
     default's. ``cfg`` is stored and Hydra initialized as `launch` does it
-    (`mushin._hydra.initialized`), which replaces what is stored under
-    ``config_name`` (`launch` stores it again, after this) and clears
-    Hydra's global state on its way out. A compose that fails here fails in
-    ``launch`` too, from the same inputs, so it is not caught."""
+    (`mushin._hydra.initialized`), which puts the caller's Hydra state back
+    on its way out, what the store held under ``config_name`` included
+    (`launch` stores ``cfg`` again, after this). A compose that fails here
+    fails in ``launch`` too, from the same inputs, so it is not caught."""
     from hydra.types import RunMode
 
     with initialized(
@@ -433,10 +433,13 @@ def _resolved_working_dir(working_dir) -> str:
     launch: an interpolation (``${oc.env:SWEEP_ROOT}``) names the dir Hydra
     writes to, not its text (#410). The backslashes are doubled first, as
     `_quoted` writes the override Hydra reads, so a Windows path resolves as
-    Hydra's does. One that cannot be resolved before the launch (a
-    ``${hydra:...}``) is taken as written."""
+    Hydra's does. One that cannot be resolved before the launch is taken as
+    written: one that fails to, and one that reads Hydra's ``hydra``
+    resolver (`_working_dir_reads_hydra`), which resolves here against the
+    HydraConfig this process holds (a ``@hydra.main`` app's own, or one an
+    earlier launch left), not the sweep's."""
     text = str(working_dir)
-    if "${" not in text:
+    if "${" not in text or _working_dir_reads_hydra(text):
         return text
     try:
         return _resolved_working_dir_or_raise(text)
@@ -444,13 +447,28 @@ def _resolved_working_dir(working_dir) -> str:
         return text
 
 
+def _working_dir_text(working_dir) -> str:
+    """``working_dir`` as OmegaConf reads it in the launch: with its
+    backslashes doubled, as `_quoted` writes a string holding ``${`` into
+    the override Hydra reads."""
+    return str(working_dir).replace("\\", "\\\\")
+
+
+def _working_dir_reads_hydra(working_dir) -> bool:
+    """Whether resolving ``working_dir`` calls Hydra's ``hydra`` resolver,
+    asked of OmegaConf's grammar (`_reaches_hydra_resolver`), as the launch
+    reads it: so ``${ hydra:x}`` and ``${hydra :x}``, which OmegaConf
+    resolves as ``${hydra:x}``, and one nested in another resolver's
+    arguments, count too."""
+    return _reaches_hydra_resolver(_working_dir_text(working_dir))
+
+
 def _resolved_working_dir_or_raise(working_dir) -> str:
     """`_resolved_working_dir`, raising OmegaConf's error where it cannot
     resolve, for a refusal to name the reason."""
     from omegaconf import OmegaConf
 
-    text = str(working_dir)
-    return str(OmegaConf.create({"dir": text.replace("\\", "\\\\")})["dir"])
+    return str(OmegaConf.create({"dir": _working_dir_text(working_dir)})["dir"])
 
 
 def _quoted(text: str) -> str:
@@ -4653,7 +4671,10 @@ class BaseWorkflow:
             will remove Hydra's capability for validation with structured configurations.
 
         config_name : str (default: "mushin_workflow")
-            Name of the stored configuration in Hydra's ConfigStore API.
+            Name of the stored configuration in Hydra's ConfigStore API. It
+            is stored there for the launch only: afterwards the store holds
+            under this name what it held before (a config of the caller's
+            own, or nothing).
 
         job_name : str (default: "mushin_workflow")
             Name of job for logging.
@@ -4791,16 +4812,15 @@ class BaseWorkflow:
         # cell. Hydra 1.3 failed such a dir in the launch ("HydraConfig was
         # not set"); Hydra 1.4's multirun resolves it, so it is refused here,
         # the same on both.
-        # A `${hydra:...}` is refused by its text: resolved here it would read
-        # whatever HydraConfig the process holds (a Hydra app's own, or one an
-        # earlier launch left), not the sweep's.
+        # A `${hydra:...}` is refused as OmegaConf's grammar reads it, not
+        # resolved: resolved here it would read whatever HydraConfig the
+        # process holds (a Hydra app's own, or one an earlier launch left),
+        # not the sweep's (`_resolved_working_dir`).
         if working_dir is not None and not isinstance(working_dir, (str, os.PathLike)):
             with self._checking_own(working_dir=working_dir):
                 raise TypeError(f"`working_dir` must be a path, got {working_dir!r}.")
-        if working_dir is not None and (
-            "${hydra:" in str(working_dir) or "${" in _resolved_working_dir(working_dir)
-        ):
-            if "${hydra:" in str(working_dir):
+        if working_dir is not None and "${" in _resolved_working_dir(working_dir):
+            if _working_dir_reads_hydra(working_dir):
                 why = "resolves only inside the launch"
                 advice = "`${hydra:runtime.cwd}` is `os.getcwd()`"
             else:  # an unset variable, an unknown resolver

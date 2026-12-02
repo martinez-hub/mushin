@@ -30,7 +30,7 @@ from omegaconf import OmegaConf
 
 import mushin
 from mushin import multirun
-from mushin.workflows import MultiRunMetricsWorkflow
+from mushin.workflows import BaseWorkflow, MultiRunMetricsWorkflow
 
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it (`_fresh`): function-scoped, hence the suppression.
@@ -187,30 +187,37 @@ def test_a_later_sweep_reads_a_hydra_interpolation_as_written_inside_a_hydra_app
         HydraConfig.instance().cfg = None
 
 
-#: Reads a sweep dir back (``A``) and a later sweep over its job dirs (``B``),
-#: printing what each reads, in a new process; with ``APP`` set, inside the
-#: body of a ``@hydra.main`` app, whose own HydraConfig is then installed.
+#: Reads a sweep dir back (``A``), as a MultiRunMetricsWorkflow and as a
+#: plain BaseWorkflow, and a later sweep over its job dirs (``B``), printing
+#: what each reads, in a new process; with ``APP`` set, inside the body of a
+#: ``@hydra.main`` app, whose own HydraConfig is then installed.
 _READ_BACK = """
 import os, sys
-from mushin.workflows import MultiRunMetricsWorkflow
+from mushin.workflows import BaseWorkflow, MultiRunMetricsWorkflow
 
 def read():
     first = MultiRunMetricsWorkflow().load_from_dir(
         os.environ["A"], "mushin_metrics.json"
     )
+    plain = BaseWorkflow()
+    plain.working_dir = os.environ["A"]
     later = MultiRunMetricsWorkflow().load_from_dir(
         os.environ["B"], "mushin_metrics.json"
     )
-    print("READ:" + repr(
-        (first.multirun_task_overrides, later.target_dir_multirun_overrides)
-    ))
+    print("READ:" + repr((
+        first.multirun_task_overrides,
+        plain.multirun_task_overrides,
+        later.target_dir_multirun_overrides,
+    )))
 
 if os.environ.get("APP"):
     import hydra
-    from mushin._hydra import patch_hydra_main_parser
+    from mushin._hydra import (
+        VERSION_BASE_DEFAULT, patch_hydra_main_parser, version_base_kwargs
+    )
 
     patch_hydra_main_parser()
-    hydra.main(version_base=None)(lambda cfg: read())()
+    hydra.main(**version_base_kwargs(VERSION_BASE_DEFAULT))(lambda cfg: read())()
 else:
     read()
 """
@@ -218,8 +225,20 @@ else:
 
 def _read_back(a: Path, b: Path) -> str:
     first = MultiRunMetricsWorkflow().load_from_dir(a, "mushin_metrics.json")
+    # A workflow that keeps no cell records reads the overrides' text from
+    # multirun.yaml alone (`_override_texts`), where a value read through
+    # the config (`${ref}`) is followed to the `${hydra:...}` it reads; a
+    # MultiRunMetricsWorkflow reads an interpolated value from its cells.
+    plain = BaseWorkflow()
+    plain.working_dir = a
     later = MultiRunMetricsWorkflow().load_from_dir(b, "mushin_metrics.json")
-    return repr((first.multirun_task_overrides, later.target_dir_multirun_overrides))
+    return repr(
+        (
+            first.multirun_task_overrides,
+            plain.multirun_task_overrides,
+            later.target_dir_multirun_overrides,
+        )
+    )
 
 
 def _read_back_elsewhere(a: Path, b: Path, cwd: Path, app: bool) -> str:
@@ -261,20 +280,27 @@ _REACHES = st.sampled_from(["direct", "nested", "through_config"])
     stale=st.text(string.ascii_letters + "/_", min_size=1, max_size=8),
 )
 @example(key="runtime.output_dir", reach="direct", swept=False, stale="/app")
-@example(key="job.num", reach="through_config", swept=True, stale="x")
+# A key the stale HydraConfig and an app's own both hold, so that reading
+# `${ref}` through to `${hydra:...}` and resolving it differ there.
+@example(key="job.name", reach="through_config", swept=False, stale="x")
+@example(key="runtime.output_dir", reach="through_config", swept=True, stale="x")
 def test_a_hydra_interpolation_reads_back_from_the_sweep_dir_alone(
     tmp_path, no_caller_hydra_config, key, reach, swept, stale
 ):
     """For any override that reaches Hydra's `hydra` resolver (in its text,
     nested in another resolver, or through a config value it reads), fixed
-    or swept, what a reload of the sweep and of a later sweep over its job
-    dirs read back is a function of the sweep dirs alone: the same in this
-    process with no HydraConfig installed, with a stale one installed, in a
-    new process, and inside a `@hydra.main` app's body.
+    or swept, what a reload of the sweep (as a MultiRunMetricsWorkflow, and
+    as a BaseWorkflow, which reads the overrides from multirun.yaml alone)
+    and of a later sweep over its job dirs read back is a function of the
+    sweep dirs alone: the same in this process with no HydraConfig
+    installed, with a stale one installed, in a new process, and inside a
+    `@hydra.main` app's body.
 
     Not a regression: found while fixing N07 (unreleased): the read-back
     resolved `${hydra:...}` against the HydraConfig of whatever process
-    read it."""
+    read it. Found in review: read only through MultiRunMetricsWorkflow,
+    whose cells decide an interpolated value, this passed with the
+    following of `${ref}` to its `${hydra:...}` removed."""
     from hydra.core.hydra_config import HydraConfig
 
     inner = f"${{hydra:{key}}}"

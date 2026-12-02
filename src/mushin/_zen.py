@@ -147,9 +147,10 @@ class Zen:
     ``${x}``, as OmegaConf documents and as a plain Hydra task reads it
     (`mushin._hydra.resolve_in_place`); hydra-zen's ``zen``, which resolves
     with ``OmegaConf.resolve``, gave the value of ``x``. Inside a field
-    that is a config, Hydra's ``instantiate``, which resolves it with
-    ``OmegaConf.resolve``, still turns it into the value: an upstream bug
-    (``tests/test_upstream_internals.py`` pins it).
+    that is a config, Hydra 1.3's ``instantiate``, which resolves it with
+    ``OmegaConf.resolve``, still turns it into the value (an upstream bug),
+    and so does Hydra 1.4's under ``_isolate_: true``; Hydra 1.4's keeps
+    the text otherwise (``tests/test_upstream_internals.py`` pins each).
 
     hydra-zen's ``zen`` did this for mushin before (hydra-zen 0.17,
     ``hydra_zen.wrapper.Zen``), and this one behaves the same, but for
