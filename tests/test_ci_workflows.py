@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,8 @@ from pathlib import Path
 import pytest
 import yaml
 from hypothesis import settings
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
@@ -546,3 +550,304 @@ def test_the_nightly_report_is_written_where_the_report_job_reads_it(
     stem = "properties--properties-windows-latest-Python-3.15"
     assert written == [f"{stem}.log", f"{stem}.md"]
     assert fnmatch.fnmatch(f"{stem}.md", "properties--*.md")
+
+
+# --- the Hydra pre-release job ------------------------------------------------
+#
+# A PR that broke the suite on Hydra's 1.4 pre-release passed every CI leg,
+# since only the daily latest-deps.yml installed it, on main: the breakage
+# surfaced after the merge. CI's `hydra-prerelease` job runs the suite on
+# every code PR with a pinned pre-release installed over the lock and Hydra's
+# deprecations raised as errors.
+
+
+@cache
+def _hydra_job() -> dict:
+    return _workflow("ci.yml")["jobs"]["hydra-prerelease"]
+
+
+def _pins() -> list[Requirement]:
+    return [Requirement(pin) for pin in _hydra_job()["env"]["HYDRA_PRERELEASE"].split()]
+
+
+def _pinned(req: Requirement) -> str:
+    [spec] = req.specifier
+    return spec.version
+
+
+def test_every_ci_job_is_required():
+    """`ci-ok` is the one required check: a job it does not need can fail
+    without blocking a merge. It runs whatever happened to them."""
+    jobs = _workflow("ci.yml")["jobs"]
+    assert jobs["ci-ok"]["if"] == "always()"
+    assert set(jobs["ci-ok"]["needs"]) == set(jobs) - {"ci-ok"}
+    assert "hydra-prerelease" in jobs["ci-ok"]["needs"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("jq"),
+    reason="the step runs in Linux's bash, with jq",
+)
+@pytest.mark.parametrize(
+    "result, passes",
+    [("success", True), ("skipped", True), ("failure", False), ("cancelled", False)],
+)
+def test_ci_ok_counts_a_skipped_hydra_prerelease_job_as_passing(result, passes):
+    """As it does the test matrix's: a docs-only PR skips both."""
+    ok = _workflow("ci.yml")["jobs"]["ci-ok"]
+    [step] = ok["steps"]
+    needs = {name: {"result": "success", "outputs": {}} for name in ok["needs"]}
+    needs["hydra-prerelease"]["result"] = result
+    done = subprocess.run(
+        [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", step["run"]],
+        env={**os.environ, "NEEDS": json.dumps(needs)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (done.returncode == 0) is passes, done.stdout + done.stderr
+    if not passes:
+        assert f"hydra-prerelease: {result}" in done.stdout
+
+
+def test_the_hydra_prerelease_job_runs_where_the_test_matrix_does():
+    """On every PR that touches code (docs-only ones skip it, as they skip
+    the matrix), on the locked environment the matrix syncs, on Linux and
+    the newest Python, with the workflow's read-only permissions."""
+    workflow = _workflow("ci.yml")
+    job, test = _hydra_job(), workflow["jobs"]["test"]
+    assert job["needs"] == test["needs"] == "changes"
+    assert job["if"] == test["if"] == "needs.changes.outputs.code == 'true'"
+    assert job["runs-on"] == "ubuntu-latest"
+    assert "permissions" not in job and workflow["permissions"] == {"contents": "read"}
+    newest = _newest_python()
+    sync = _step(job["steps"], name=f"Sync environment (Python {newest})")
+    matrix_sync = _step(
+        test["steps"], name="Sync environment (Python ${{ matrix.python-version }})"
+    )
+    assert sync["run"] == matrix_sync["run"].replace(
+        "${{ matrix.python-version }}", newest
+    )
+
+
+def test_the_hydra_prerelease_job_pins_latest_deps_packages_exactly_in_one_place():
+    """The four packages latest-deps.yml installs at their newest
+    pre-releases, each pinned to one pre-release, in the job's env and
+    nowhere else in ci.yml, so moving the pin is a one-line change."""
+    install = _step(
+        _workflow("latest-deps.yml")["jobs"]["latest"]["steps"],
+        name="Install Hydra's newest pre-releases",
+    )
+    latest = re.findall(r'"([\w-]+)>=0\.0\.0\.dev0"', install["run"])
+    assert len(latest) == 4, install["run"]
+    pins = _pins()
+    assert sorted(req.name for req in pins) == sorted(latest)
+    for req in pins:
+        [spec] = req.specifier
+        assert spec.operator == "==", req
+        assert Version(spec.version).is_prerelease, req
+
+    def strings(node):
+        if isinstance(node, dict):
+            for value in node.values():
+                yield from strings(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from strings(value)
+        elif isinstance(node, str):
+            yield node
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text("utf-8"))
+    del workflow["jobs"]["hydra-prerelease"]["env"]["HYDRA_PRERELEASE"]
+    for req in pins:
+        named = [s for s in strings(workflow) if _pinned(req) in s]
+        assert not named, (req, named)
+
+
+def test_the_hydra_prerelease_job_raises_hydras_deprecations():
+    """The suite, after the pins are chosen, installed and checked, with
+    Hydra's deprecation warnings as errors, run as latest-deps.yml's
+    pre-release entry runs it, and serially, as the test matrix does."""
+    job = _hydra_job()
+    steps = job["steps"]
+    [suite] = [s for s in steps if _suite_runs(s.get("run", ""))]
+    env = {**job.get("env", {}), **suite.get("env", {})}
+    assert env.get("HYDRA_DEPRECATION_WARNINGS_AS_ERRORS") == "1"
+    [command] = _suite_runs(suite["run"])
+    assert command.startswith("uv run --no-sync pytest tests/")
+    assert " -n " not in command
+    tests = _step(_workflow("latest-deps.yml")["jobs"]["latest"]["steps"], id="tests")
+    assert _pytest_args(command) == _pytest_args(tests["run"])
+    pins = _step(steps, id="pins")
+    install = _step(steps, name="Install the pinned pre-releases")
+    check = _step(
+        steps, name="Show resolved environment, and check the versions under test"
+    )
+    assert steps.index(pins) < steps.index(install) < steps.index(check)
+    assert steps.index(check) < steps.index(suite)
+    assert install["if"] == "steps.pins.outputs.install != ''"
+    assert "if" not in check and "if" not in suite
+    for step in (install, check):
+        assert step["env"] == {"WANT": "${{ steps.pins.outputs.want }}"}
+
+
+def _fake_uv(tmp_path: Path, installed: dict[str, str]) -> dict[str, str]:
+    """An environment in which `uv run --no-sync python` is this Python,
+    seeing `installed` as those packages' versions, and any other `uv`
+    command is logged to `uv.log` instead of run."""
+    site = tmp_path / "site"
+    shutil.rmtree(site, ignore_errors=True)
+    for name, version in installed.items():
+        info = site / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir(parents=True)
+        (info / "METADATA").write_text(
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", "utf-8"
+        )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    uv = bin_dir / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2 $3" = "run --no-sync python" ]; then\n'
+        f'  shift 3; exec {shlex.quote(sys.executable)} "$@"\n'
+        "fi\n"
+        f'echo "uv $*" >> {shlex.quote(str(tmp_path / "uv.log"))}\n',
+        "utf-8",
+    )
+    uv.chmod(0o755)
+    return {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        # Ahead of site-packages, so these are the versions Python finds.
+        "PYTHONPATH": str(site),
+        "GITHUB_OUTPUT": str(tmp_path / "output"),
+        "HYDRA_PRERELEASE": _hydra_job()["env"]["HYDRA_PRERELEASE"],
+    }
+
+
+def _run_step(name: str, env: dict[str, str], **extra: str):
+    step = _step(_hydra_job()["steps"], name=name)
+    return subprocess.run(
+        [shutil.which("bash") or "bash", "-e", "-c", step["run"]],
+        env={**env, **extra},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _choose(tmp_path: Path, locked: dict[str, str]):
+    """Runs the step choosing the versions under test over a lock holding
+    `locked`: its outputs, and the notices it printed."""
+    env = _fake_uv(tmp_path, locked)
+    done = _run_step("Choose the versions under test", env)
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = Path(env["GITHUB_OUTPUT"]).read_text("utf-8").splitlines()
+    outputs = dict(line.split("=", 1) for line in lines)
+    assert set(outputs) == {"install", "want"}
+    notices = [line for line in done.stdout.splitlines() if line.startswith("::notice")]
+    return outputs["install"].split(), outputs["want"].split(), notices
+
+
+def _check(tmp_path: Path, installed: dict[str, str], want: list[str]):
+    env = _fake_uv(tmp_path, installed)
+    return _run_step(
+        "Show resolved environment, and check the versions under test",
+        env,
+        WANT=" ".join(want),
+    )
+
+
+_bash_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="the steps run in Linux's bash"
+)
+
+
+@_bash_only
+def test_a_lock_behind_the_pins_gets_every_pin(tmp_path):
+    """Today's case: the lock has Hydra 1.3, below every pin. Each pin is
+    installed, and the check passes once they are and fails until then."""
+    pins = _pins()
+    locked = {req.name: "0.0.1" for req in pins}
+    install, want, notices = _choose(tmp_path, locked)
+    assert install == want == [str(req) for req in pins]
+    assert notices == []
+    env = _fake_uv(tmp_path, locked)
+    done = _run_step("Install the pinned pre-releases", env, WANT=" ".join(want))
+    assert done.returncode == 0, done.stderr
+    log = (tmp_path / "uv.log").read_text("utf-8")
+    assert log == f"uv pip install --prerelease=explicit {' '.join(want)}\n"
+    assert _check(tmp_path, {r.name: _pinned(r) for r in pins}, want).returncode == 0
+    # A pin that did not take: the lock's version is still there.
+    not_taken = _check(tmp_path, locked, want)
+    assert not_taken.returncode != 0
+    assert f"{pins[0].name} 0.0.1, not =={_pinned(pins[0])}" in not_taken.stderr
+
+
+@_bash_only
+def test_a_lock_caught_up_with_the_pins_is_tested_as_locked(tmp_path):
+    """Hydra's release locked: nothing is installed, which would downgrade,
+    each package is tested at its locked version, and a notice per pin says
+    which version that is and that the pin is obsolete."""
+    pins = _pins()
+    # The release a pre-release precedes, which a string compare puts first.
+    locked = {req.name: Version(_pinned(req)).base_version for req in pins}
+    for req in pins:
+        assert locked[req.name] < _pinned(req), req
+        assert Version(locked[req.name]) > Version(_pinned(req)), req
+    install, want, notices = _choose(tmp_path, locked)
+    assert install == []
+    assert want == [f"{name}=={version}" for name, version in locked.items()]
+    assert len(notices) == len(pins)
+    for req, notice in zip(pins, notices, strict=True):
+        assert notice.startswith("::notice title=Obsolete Hydra pre-release pin::")
+        assert f"this job tests {req.name} {locked[req.name]}" in notice
+        assert f"pinned {_pinned(req)}" in notice and "obsolete" in notice
+    assert _check(tmp_path, locked, want).returncode == 0
+
+
+@_bash_only
+def test_each_pin_is_compared_with_its_locked_version_as_a_version(tmp_path):
+    """Package by package, in version order (where string order is wrong),
+    and a package the lock is not behind is held at its locked version
+    while the others are installed, so their install cannot move it."""
+    pins = {req.name: req for req in _pins()}
+    hydra, omegaconf = pins["hydra-core"], pins["omegaconf"]
+    submitit = pins["hydra-submitit-launcher"]
+    joblib = pins["hydra-joblib-launcher"]
+    major, minor = Version(_pinned(submitit)).release[:2]
+    locked = {
+        hydra.name: Version(_pinned(hydra)).base_version,  # above, string-below
+        omegaconf.name: "0.0.1",  # below
+        submitit.name: f"{major}.{minor + 10}.0",  # above, string-below
+        joblib.name: _pinned(joblib),  # the pin itself
+    }
+    assert locked[submitit.name] < _pinned(submitit)
+    assert Version(locked[submitit.name]) > Version(_pinned(submitit))
+    install, want, notices = _choose(tmp_path, locked)
+    assert install == [str(omegaconf)]
+    assert sorted(want) == sorted(
+        [
+            f"{hydra.name}=={locked[hydra.name]}",
+            str(omegaconf),
+            f"{submitit.name}=={locked[submitit.name]}",
+            f"{joblib.name}=={locked[joblib.name]}",
+        ]
+    )
+    noticed = [n.split("::")[2].split(" ")[0] for n in notices]
+    assert sorted(noticed) == sorted([hydra.name, submitit.name, joblib.name])
+    after = {**locked, omegaconf.name: _pinned(omegaconf)}
+    assert _check(tmp_path, after, want).returncode == 0
+    # Installing omegaconf's pin took Hydra down to its pre-release.
+    moved = _check(tmp_path, {**after, hydra.name: _pinned(hydra)}, want)
+    assert moved.returncode != 0
+    assert f"{hydra.name} {_pinned(hydra)}, not =={locked[hydra.name]}" in moved.stderr
+
+
+@_bash_only
+def test_the_check_fails_when_no_versions_were_chosen(tmp_path):
+    """An output the steps misname reads as empty: a check of nothing
+    would pass, and the suite run on the lock alone."""
+    done = _check(tmp_path, {}, [])
+    assert done.returncode != 0
+    assert "no versions to check" in done.stderr

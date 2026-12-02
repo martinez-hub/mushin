@@ -332,6 +332,123 @@ jobs:
         # the floors this job exists to validate.
         run: uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
 
+  hydra-prerelease:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The suite with Hydra's coming release installed over the lock and
+    # Hydra's deprecations raised as errors, so a PR cannot merge a change
+    # that breaks it. latest-deps.yml runs Hydra's pre-releases too, but daily
+    # on main: a PR that broke the suite on the 1.4 pre-release passed every
+    # leg here, and the breakage surfaced only after it merged. Linux and the
+    # newest Python, as the one shuffled leg of the matrix; serially, as every
+    # leg of the matrix runs.
+    runs-on: ubuntu-latest
+    env:
+      # The pre-releases this job installs, named here and nowhere else: the
+      # four packages latest-deps.yml installs, each pinned exactly. Not the
+      # newest, so a broken new release candidate cannot turn every PR red
+      # (latest-deps.yml chases the newest daily on main and files an issue
+      # instead). Moving a pin is a PR of its own, whose run of this job
+      # tests the new versions. A pin the lock is not behind (Hydra's release
+      # locked) is not installed, which would downgrade: the job then tests
+      # the locked version, still with Hydra's deprecations as errors, and a
+      # notice says the pin is obsolete.
+      HYDRA_PRERELEASE: >-
+        hydra-core==1.4.0rc3
+        omegaconf==2.4.1rc3
+        hydra-submitit-launcher==1.4.0rc3
+        hydra-joblib-launcher==1.4.0rc3
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Sync environment (Python 3.15)
+        run: uv sync --extra eval --extra detection --extra image --extra audio --python 3.15
+      # For each pin, whether the lock is behind it, in packaging's version
+      # order (hydra-core depends on packaging, so the venv has it): a string
+      # compare puts 1.4.0 before 1.4.0rc3, and 1.10 before 1.4. `want` holds an exact version for each package, its pin where
+      # the lock is behind it and its locked version elsewhere, so that
+      # installing the other pins cannot move it.
+      - name: Choose the versions under test
+        id: pins
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          install, want = [], []
+          for pin in os.environ["HYDRA_PRERELEASE"].split():
+              req = Requirement(pin)
+              [spec] = req.specifier
+              if spec.operator != "==":
+                  raise SystemExit(f"{pin}: pin an exact version (==)")
+              locked = version(req.name)
+              if Version(locked) < Version(spec.version):
+                  install.append(pin)
+                  want.append(pin)
+              else:
+                  want.append(f"{req.name}=={locked}")
+                  print(
+                      "::notice title=Obsolete Hydra pre-release pin::"
+                      f"{req.name} {locked} is locked, not older than the pinned"
+                      f" {spec.version}, so this job tests {req.name} {locked}"
+                      " (with Hydra's deprecations as errors). The pin is"
+                      " obsolete: move it in ci.yml to Hydra's next"
+                      " pre-release once there is one."
+                  )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"install={' '.join(install)}\n")
+              out.write(f"want={' '.join(want)}\n")
+          PY
+      # Every package at its exact version together, and `explicit` admits
+      # a pre-release only where a pin names one, so a dependency of these
+      # stays on its release (as in latest-deps.yml).
+      - name: Install the pinned pre-releases
+        if: steps.pins.outputs.install != ''
+        env:
+          WANT: ${{ steps.pins.outputs.want }}
+        run: |
+          read -ra want <<< "$WANT"
+          uv pip install --prerelease=explicit "${want[@]}"
+      # The suite must run on what the step above chose: this fails if a pin
+      # did not take, or installing one moved another package.
+      - name: Show resolved environment, and check the versions under test
+        env:
+          WANT: ${{ steps.pins.outputs.want }}
+        run: |
+          uv pip list
+          uv run --no-sync python - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from packaging.requirements import Requirement
+
+          want = [Requirement(spec) for spec in os.environ["WANT"].split()]
+          if not want:
+              raise SystemExit("no versions to check: the step choosing them wrote none")
+          wrong = [
+              f"{req.name} {version(req.name)}, not {req.specifier}"
+              for req in want
+              if not req.specifier.contains(version(req.name), prereleases=True)
+          ]
+          if wrong:
+              raise SystemExit("Not the versions under test: " + "; ".join(wrong))
+          print("Under test:", ", ".join(f"{r.name} {version(r.name)}" for r in want))
+          PY
+      - name: Run tests
+        # Hydra's own deprecation warnings raise under this (its
+        # `deprecation_warning` reads it), so a new "change this before Hydra
+        # 1.5" in a path mushin uses fails the PR; no other PR leg sets it.
+        # As latest-deps.yml's pre-release run: --no-sync, so `uv run` cannot
+        # sync the pins back to the lock, and the `ci` Hypothesis profile.
+        env:
+          HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: "1"
+        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider
+
   docs:
     runs-on: ubuntu-latest
     steps:
@@ -439,7 +556,7 @@ jobs:
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, changelog, min-versions, docs, core-only]
+    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, changelog, min-versions, hydra-prerelease, docs, core-only]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than
