@@ -285,6 +285,36 @@ def _job_read(job: str) -> Any:
         return _UNPARSED
 
 
+def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
+    """``{swept name: (its key, the value text Hydra's basic sweeper writes
+    into each element's job)}`` of the grid axes among ``overrides`` (a
+    sweep's override strings, unresolved), in the order the elements were
+    written. Hydra's own reading, as its sweeper takes it (``key=`` and each
+    element's text from ``sweep_string_iterator``), so a job is matched to
+    its element by what it ran with, never by the type it read its value
+    back as. Unshuffled: ``shuffle()`` only reorders the jobs, and the
+    grid's coordinates follow the order the elements were written in
+    (`BaseWorkflow._parse_overrides`)."""
+    texts: dict[str, tuple[str, list[str]]] = {}
+    for raw in overrides:
+        override = _override_parser().parse_overrides([raw])[0]
+        sweep = override.value()
+        if not isinstance(sweep, (ChoiceSweep, RangeSweep)):
+            continue  # not swept, or no grid axis (`_parse_overrides`)
+        sweep.shuffle = False  # this parse's own object: none else sees it
+        key = override.get_key_element()
+        texts[key.split("+")[-1]] = (key, list(override.sweep_string_iterator()))
+    return texts
+
+
+def _equal_numbers(values: list) -> bool:
+    """Whether two of ``values`` are numbers Python takes as equal though
+    they key apart (``1``, ``1.0`` and ``True``), which a typed field may
+    turn into one value."""
+    numbers = [v for v in values if isinstance(v, (int, float))]
+    return len(set(numbers)) < len(numbers)
+
+
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -4229,6 +4259,7 @@ class BaseWorkflow:
         {'foo': ['val'], 'bar': multirun(['a', 'b']), 'apple': 1}
         """
         if not self._multirun_task_overrides:
+            self._received_elements = {}
             loaded = load_from_yaml(self.working_dir / "multirun.yaml")
             task = loaded.hydra.overrides.task
             raw = _raw_override_texts(task)
@@ -4243,6 +4274,12 @@ class BaseWorkflow:
                 output, cells_known = self._overrides_from_cells(loaded, raw)
                 if not cells_known:
                     # Read again once the sweep's cells are known.
+                    return output
+            if hasattr(self, "_judged"):
+                # Each element as its job received it, once the cells are
+                # known: until then, as written, and read again.
+                output, cells_known = self._received_coordinates(output, raw)
+                if not cells_known:
                     return output
             self._multirun_task_overrides = output
 
@@ -4619,8 +4656,16 @@ class BaseWorkflow:
             return {}
         names = self._swept_param_names()
         written = self._written_job_texts()
+        # Each element's coordinate, as its job received it
+        # (`_received_coordinates`): an axis two elements of which received
+        # one value has fewer coordinates than elements.
+        received = self._received_elements or {}
         coords = {
-            n: self._sanitize_coordinate_for_xarray(self.multirun_task_overrides[n])
+            n: self._sanitize_coordinate_for_xarray(
+                multirun(received[n])
+                if n in received
+                else self.multirun_task_overrides[n]
+            )
             for n in names
         }
         keys: dict[int, str | None] = {}
@@ -4660,26 +4705,97 @@ class BaseWorkflow:
 
     def _written_job_texts(self) -> dict[str, list[str]]:
         """``{swept name: the override its sweeper wrote for each element}``,
-        in the grid's order: what a job's own override is matched against
-        (`_own_grid_keys`), as text. Hydra's own reading of the sweep's
-        override, as its basic sweeper takes it (``key=`` and each element's
-        text from ``sweep_string_iterator``), its interpolations unresolved,
-        so the match never asks what type a job read its value back as.
-        Unshuffled: ``shuffle()`` only reorders the jobs, and the grid's
-        coordinates follow the order the elements were written in
-        (`_parse_overrides`)."""
+        in the grid's order (`_sweep_job_texts`, of the sweep's
+        multirun.yaml): what a job's own override is matched against, as
+        text (`_own_grid_keys`, `_received_coordinates`)."""
         loaded = load_from_yaml(self.working_dir / "multirun.yaml")
-        texts: dict[str, list[str]] = {}
-        for raw in _raw_override_texts(loaded.hydra.overrides.task):
-            override = _override_parser().parse_overrides([raw])[0]
-            sweep = override.value()
-            if not isinstance(sweep, (ChoiceSweep, RangeSweep)):
-                continue  # not swept, or no grid axis (`_parse_overrides`)
-            sweep.shuffle = False  # this parse's own object: none else sees it
-            key = override.get_key_element()
-            name = key.split("+")[-1]
-            texts[name] = [f"{key}={t}" for t in override.sweep_string_iterator()]
-        return texts
+        return {
+            name: [f"{key}={text}" for text in texts]
+            for name, (key, texts) in _sweep_job_texts(
+                _raw_override_texts(loaded.hydra.overrides.task)
+            ).items()
+        }
+
+    def _received_coordinates(self, output: dict, raw: list[str]) -> tuple[dict, bool]:
+        """`multirun_task_overrides` (``output``) with each element of an
+        axis whose override holds no interpolation (`_axis_coordinates`
+        reads those) as its job received it, and whether the sweep's cells
+        were known (until they are, ``output`` as it is). An element's
+        coordinate is the swept value in the config of the job whose own
+        override is the text the sweeper wrote for it (`_written_job_texts`;
+        `_cell_override_texts`), where that keys otherwise than the element
+        as written: Hydra's choice() writes a string bare, so ``'1e3'``
+        reaches a ``str`` field as ``'1000.0'``, and a ``float`` field takes
+        ``'1'`` as 1.0. The cell is then the one its job, its record, the
+        manifest and every view key it by. An element no job ran keeps its
+        written value, which becomes the received one once its cell runs.
+        Two elements that received one value are one cell, the first's (a
+        sweep run() refuses, by its duplicate-value guard). Not saved in
+        the manifest: the jobs' configs and snapshots give it on every read.
+        The per-element coordinates are kept for `_own_grid_keys`."""
+        from ._sweep_io import combo_key
+
+        dirs, cfgs = self.multirun_working_dirs, self.cfgs
+        if not (dirs and cfgs is not None and len(dirs) == len(cfgs)):
+            return output, False
+        interpolated = {
+            _override_parser().parse_overrides([t])[0].get_key_element().split("+")[-1]
+            for t in raw
+            if _holds_interpolation(t)
+        }
+
+        def received(i: int, name: str) -> Any:
+            choices = self._job_choices(i) or {}
+            try:
+                return _swept_combo(
+                    cfgs[i],
+                    [name],
+                    lambda n: None if choices.get(n) is None else str(choices[n]),
+                    self._sanitize_coordinate_for_xarray,
+                )[name]
+            except Exception:  # noqa: BLE001 - a config without it: no reading
+                return _NOT_TAKEN
+
+        written_texts: dict[str, list[str]] | None = None
+        own: list | None = None
+        output = dict(output)
+        for name, elements in list(output.items()):
+            if name in interpolated or not isinstance(elements, multirun):
+                continue
+            written = [combo_key({name: self._element_coord(e)}) for e in elements]
+            values = [received(i, name) for i in range(len(cfgs))]
+            got = {combo_key({name: v}) for v in values if v is not _NOT_TAKEN}
+            if got <= set(written) and len(got) == len(written):
+                continue  # every element ran, each received as written
+            if written_texts is None:
+                written_texts = self._written_job_texts()
+                own = [self._cell_override_texts(i)[0] for i in range(len(cfgs))]
+            texts = written_texts.get(name, [])
+            if len(texts) != len(elements):
+                continue
+            coords = []
+            for j, text in enumerate(texts):
+                ran = {
+                    combo_key({name: values[i]}): values[i]
+                    for i in range(len(cfgs))
+                    if own[i] is not None  # type: ignore[index]
+                    and text in own[i]  # type: ignore[index]
+                    and values[i] is not _NOT_TAKEN
+                }
+                coord = elements[j]
+                if len(ran) == 1:
+                    ((key, value),) = ran.items()
+                    # A scalar, as a coordinate is: a sub-config read where
+                    # no choice is known is no element's value.
+                    if key != written[j] and type(value) in (str, int, float, bool):
+                        coord = value
+                coords.append(coord)
+            self._received_elements[name] = coords
+            kept: dict[str, Any] = {}
+            for coord in coords:
+                kept.setdefault(combo_key({name: self._element_coord(coord)}), coord)
+            output[name] = multirun(list(kept.values()))
+        return output, True
 
     def _interpolated_names(self) -> dict[str, list]:
         """{swept name: the element of each of this run's cells} for the
@@ -5500,6 +5616,83 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
+        # The same guard by the value each element reaches the task as, which
+        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
+        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
+        # field as '1.5', and a typed field takes its own way what it is given
+        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
+        # cell's result would be lost. Read as run() reads a swept string: its
+        # job's text read back (`_job_read`), then what the field makes of it
+        # (`_job_value`) in the config Hydra composes for the sweep, under the
+        # basic sweeper, which writes the jobs so. Composed only for an axis
+        # two values of which read back alike, or that holds two that Hydra's
+        # parser reads, bare, as one number (1 and 1.0, '1' and ' 1'), which a
+        # typed field takes as one: a sweep of strings Hydra keeps, and a `str`
+        # field (which keys a value by its text, as `combo_key` does), stop
+        # at the parser (#319). An axis holding an interpolation,
+        # which each job resolves for itself, or a value its job cannot parse
+        # or its field does not take (which fail in their jobs), is left as is.
+        reached = {
+            k: [_job_read(text) for text in texts]
+            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
+            if k in axes
+        }
+        suspects = {
+            k: reads
+            for k, reads in reached.items()
+            if not any(
+                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
+                for r in reads
+            )
+            and (
+                len({combo_key({k: r}) for r in reads}) < len(reads)
+                or _equal_numbers(
+                    [_job_read(r) if isinstance(r, str) else r for r in reads]
+                )
+            )
+        }
+        if suspects:
+            try:
+                master, groups, swept_groups = _composed_for_launch(
+                    self.eval_task_cfg,
+                    launch_overrides,
+                    list(suspects),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except Exception as e:
+                # It fails where `launch` would, and says so as launch does.
+                amended = _with_launcher_hint(e, launcher)
+                if amended is not None:
+                    raise amended from e
+                raise
+            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
+                suspects = {}
+        for k, reads in suspects.items():
+            # A config group's override names an option, and a key under a
+            # swept group takes each job's option's type: as read back.
+            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
+                job_cfg = copy.deepcopy(master)
+                reads = [_job_value(job_cfg, k, r) for r in reads]
+            if any(r is _NOT_TAKEN for r in reads):
+                continue
+            keys = [combo_key({k: r}) for r in reads]
+            if len(set(keys)) == len(keys):
+                continue
+            dupes = sorted(
+                f"{item!r} (as {r!r})"
+                for item, r, kk in zip(axes[k], reads, keys, strict=True)
+                if keys.count(kk) > 1
+            )
+            raise ValueError(
+                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
+                "reaches the task as the same value, so a repeated axis value "
+                "collapses to a single cell. Use distinct values, or add a "
+                "separate axis (e.g. seed) for repeat trials."
+            )
+
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
         # reached the task as that value, and one Hydra cannot write unquoted
@@ -6214,6 +6407,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     _JOBDIR_NAME: str = "job_dir"
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
+    # Per swept axis whose elements a job received otherwise than written,
+    # each element's coordinate (`_received_coordinates`), set with
+    # `multirun_task_overrides`, for `_own_grid_keys`.
+    _received_elements: dict[str, list] | None = None
     # Per-job `runtime.choices` recovered by `load_from_dir` (job-num order),
     # so offline loads key config-group axes by choice name like in-process.
     _loaded_job_choices: list[dict | None] | None = None
