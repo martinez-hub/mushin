@@ -78,12 +78,21 @@ def _job(root: Path, name: str, cfg) -> Path:
     return d
 
 
-def _snapshot(path: Path, stamp: str | None) -> Path:
+def _snapshot(path: Path, stamp: str | None, task: list[str] | None = None) -> Path:
     """A job's ``.hydra/hydra.yaml`` at ``path``, as Hydra writes it, naming
     its run (``stamp``) as mushin's runs do, or no run, as a sweep from
-    before them."""
+    before them; and, given ``task``, the job's own overrides
+    (``hydra.overrides.task``), which key a dir whose record does not stand,
+    so a reader names its cell rather than warning that it cannot."""
     line = f"    mushin_run_id: {stamp}\n" if stamp is not None else ""
-    path.write_text(f"hydra:\n  job:\n    name: task\n{line}", encoding="utf-8")
+    overrides = (
+        ""
+        if task is None
+        else "  overrides:\n    task:\n" + "".join(f"    - {t}\n" for t in task)
+    )
+    path.write_text(
+        f"hydra:\n  job:\n    name: task\n{line}{overrides}", encoding="utf-8"
+    )
     return path
 
 
@@ -171,7 +180,7 @@ def _run_dir(exp: Path, i: int, record, stamp, older) -> Path:
     ``stamp``, a metrics file holding ``acc=10+i``, and ``record`` (written
     a second before or after the snapshot)."""
     d = _job(exp, str(i), {"x": i})
-    snapshot = _snapshot(d / ".hydra" / "hydra.yaml", stamp)
+    snapshot = _snapshot(d / ".hydra" / "hydra.yaml", stamp, [f"x={i}"])
     write_metrics_sidecar(d, {"acc": 10.0 + i})
     if record is not None:
         status, run_id = record
@@ -350,7 +359,7 @@ def test_mcp_serves_a_workflow_sweeps_metrics_file(tmp_path, runs):
         d = _job(exp, str(i), {"x": i})
         # Its own run's completed record; else a plain Hydra run's dir, whose
         # snapshot names no run.
-        _snapshot(d / ".hydra" / "hydra.yaml", "R" if recorded else None)
+        _snapshot(d / ".hydra" / "hydra.yaml", "R" if recorded else None, [f"x={i}"])
         write_metrics_sidecar(d, metrics)
         if recorded:
             write_cell_status(
