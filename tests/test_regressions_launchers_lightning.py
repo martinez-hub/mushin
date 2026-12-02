@@ -56,7 +56,14 @@ def _launched_children(delay=None, child=None):
     after."""
     import mushin.lightning.launchers as L
 
-    seen = {"children": [], "sleeps": [], "observed": [], "handed": [], "threads": []}
+    seen = {
+        "children": [],
+        "sleeps": [],
+        "observed": [],
+        "handed": [],
+        "observers": [],
+        "threads": [],
+    }
 
     def subprocess_call(
         local_rank,
@@ -66,6 +73,7 @@ def _launched_children(delay=None, child=None):
         validating,
         ckpt_path=None,
         weights_only=None,
+        stage=None,
     ):
         # stands in for the child's Popen
         proc = (
@@ -98,13 +106,17 @@ def _launched_children(delay=None, child=None):
         stack.enter_context(
             mock.patch.object(L, "sleep", lambda s: seen["sleeps"].append(s))
         )
+        # mushin's observer, kept from running: what it was given to watch
+        # (the launcher's live list of the children in the stage), and the
+        # observer itself, to look through by hand.
         stack.enter_context(
             mock.patch.object(
-                L,
-                "_launch_process_observer",
-                lambda procs: (
-                    seen["observed"].append(procs),
-                    seen["handed"].append(list(procs)),
+                L._RankObserver,
+                "start",
+                lambda self: (
+                    seen["observed"].append(self._launcher._in_stage),
+                    seen["handed"].append(list(self._launcher._in_stage)),
+                    seen["observers"].append(self),
                 ),
             )
         )
@@ -281,7 +293,7 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
     ended or failed on rank 0, each one that can be stopped is reaped (its
     exit code on its Popen; one that would not exit, killed), with no wait
     past the bound after a stage that ended and none at all after one that
-    failed, and taken back from Lightning's observer, which then finds
+    failed, and taken back from mushin's observer, which then finds
     nothing to act on. After a stage that ended, any rank that did not end
     cleanly (exited with an error, was killed) fails it: the launch raises,
     naming exactly those ranks by rank and pid, and it warns of nothing.
@@ -297,9 +309,6 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
     so the job completed."""
     import torch
     from lightning_fabric.plugins.environments import LightningEnvironment
-    from lightning_fabric.strategies.launchers.subprocess_script import (
-        _ChildProcessObserver,
-    )
     from pytorch_lightning.accelerators import CPUAccelerator
 
     import mushin.lightning.launchers as L
@@ -340,11 +349,9 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
                     strategy.launcher.launch(stage, trainer=None)
             else:
                 strategy.launcher.launch(stage, trainer=None)
-    (watched,) = seen["observed"]
-    verdicts = []
-    observer = _ChildProcessObserver(main_pid=os.getpid(), child_processes=watched)
-    observer._terminate_all = lambda: verdicts.append(1)
-    assert observer._run() is True and verdicts == []
+    (observer,) = seen["observers"]
+    assert seen["observed"] == [[]]  # every child taken back from it
+    assert observer.look() is False and strategy.launcher._failure is None
 
     failed_ranks, warned_ranks = set(), set()
     for local, proc in children.items():
@@ -424,17 +431,40 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
             assert all(child["proc"].returncode == 0 for child in started)
 
 
+@contextlib.contextmanager
+def _rank_0_store(environment):
+    """The c10d store rank 0 serves, at ``environment``'s main address and
+    port, as a process group's rendezvous would start it."""
+    from datetime import timedelta
+
+    from torch.distributed import TCPStore
+
+    store = TCPStore(
+        environment.main_address,
+        environment.main_port,
+        None,
+        True,
+        timedelta(seconds=30),
+        wait_for_workers=False,
+    )
+    try:
+        yield store
+    finally:
+        del store
+
+
 @pytest.mark.parametrize("fails", [False, True], ids=["ended", "failed"])
 def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
     """On the single-node path a stage ends in order: the strategy's
-    teardown meets the other ranks at a closing barrier while Lightning's
-    observer still watches them, takes them back from it once the barrier
-    passes (so how long rank 0's own end hooks take decides nothing), the
-    stage's end hooks run with them still in the group, and only once the
-    stage function has returned does rank 0 reap them and destroy the
-    group. A stage that failed has no such end:
-    no barrier, and the teardown kills the ranks at once (its first wait
-    gives none of the bound), reaps them and destroys the group.
+    teardown meets the other ranks at the closing step (keys in the c10d
+    store) while mushin's observer still watches them, takes them back from
+    it once every rank has ended the stage (so how long rank 0's own end
+    hooks take decides nothing), the stage's end hooks run with them still
+    in the group, and only once the stage function has returned does rank 0
+    reap them, destroying the group alongside. A stage that failed has no
+    such end: no closing step, and the teardown kills the ranks at once
+    (its first wait gives none of the bound), reaps them and destroys the
+    group.
 
     Regression: unreleased (found in review): the strategy's teardown,
     which Lightning runs before the end hooks, reaped the ranks, as soon as
@@ -455,23 +485,36 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
         children.append(_Child(4300 + local, 0, False))
         return children[-1]
 
-    def state(event):
+    def state(event, codes=True):
         (watched,) = seen["observed"]
-        events.append((event, len(watched), [proc.returncode for proc in children]))
+        events.append(
+            (event, len(watched))
+            + ((tuple(proc.returncode for proc in children),) if codes else ())
+        )
 
     with (
         _launched_children(child=child) as seen,
         mock.patch.object(
-            L, "_destroy_launched_process_group", lambda env: state("destroy")
+            L, "_destroy_launched_process_group", lambda env: state("destroy", False)
         ),
     ):
+        environment = LightningEnvironment()
         strategy = HydraDDP(
             accelerator=CPUAccelerator(),
-            cluster_environment=LightningEnvironment(),
+            cluster_environment=environment,
             parallel_devices=[torch.device("cpu")] * 3,
         )
         strategy._configure_launcher()
-        strategy.barrier = lambda name=None: state("barrier")
+        closing_step = strategy._end_stage_together
+
+        def end_stage_together(ours):
+            state("closing step")
+            for proc in children:  # as each child does at its own end
+                rank = ours._rank_of[proc]
+                store.set(L._stage_end_key(ours._stage, rank), "ended")
+            closing_step(ours)
+
+        strategy._end_stage_together = end_stage_together
 
         def _fit_impl():
             # The end of Lightning's `_run`: the strategy's teardown, then the
@@ -482,24 +525,25 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
             state("end hooks")
             return "fit"
 
-        if fails:
-            with pytest.raises(ValueError):
-                strategy.launcher.launch(_fit_impl, trainer=None)
-            strategy.on_exception(ValueError())  # as Lightning's `_interrupt`
-            strategy.teardown()
-        else:
-            assert strategy.launcher.launch(_fit_impl, trainer=None) == "fit"
-            state("returned")
-    unreaped = [None, None]
+        with _rank_0_store(environment) as store:
+            if fails:
+                with pytest.raises(ValueError):
+                    strategy.launcher.launch(_fit_impl, trainer=None)
+                strategy.on_exception(ValueError())  # as Lightning's `_interrupt`
+                strategy.teardown()
+            else:
+                assert strategy.launcher.launch(_fit_impl, trainer=None) == "fit"
+                state("returned")
+    unreaped = (None, None)
     if fails:
-        assert events == [("destroy", 0, [0, 0])]
+        assert events == [("destroy", 0)]
         assert [proc.waits[0] for proc in children] == [0, 0]
     else:
         assert events == [
-            ("barrier", 2, unreaped),  # the observer still watches them
+            ("closing step", 2, unreaped),  # the observer still watches them
             ("end hooks", 0, unreaped),  # ... and no longer, once it passed
-            ("destroy", 0, [0, 0]),
-            ("returned", 0, [0, 0]),
+            ("destroy", 0),  # alongside the reap
+            ("returned", 0, (0, 0)),
         ]
         assert all(0 < proc.waits[0] <= L._RANK_EXIT_TIMEOUT for proc in children)
 
@@ -513,10 +557,14 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
     started_by_rank_0, fails, meets
 ):
     """A rank HydraDDP started (its environment says so) meets rank 0 at
-    the closing barrier of a stage it ended normally; not one whose stage
-    failed (rank 0 kills it), nor one an external launcher (torchrun,
+    the closing step of a stage it ended normally: it sets its key in the
+    c10d store, under its stage, and waits for rank 0's; not one whose
+    stage failed (rank 0 kills it), nor one an external launcher (torchrun,
     SLURM) started, which shares its LOCAL_RANK but whose ranks each run
-    the whole task. And `_subprocess_call` marks the ranks it starts."""
+    the whole task. And `_subprocess_call` marks the ranks it starts, with
+    the stage they run."""
+    import socket
+
     import torch
     from lightning_fabric.plugins.environments import LightningEnvironment
     from pytorch_lightning.accelerators import CPUAccelerator
@@ -524,27 +572,36 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
     import mushin.lightning.launchers as L
     from mushin.lightning import HydraDDP
 
-    met = []
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
     with mock.patch.dict(os.environ):
-        os.environ["LOCAL_RANK"] = "1"  # started by a launcher, not here
+        os.environ.update(
+            LOCAL_RANK="1", MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)
+        )
         os.environ.pop(L.CHILD_RANK_ENV, None)
+        os.environ[L.STAGE_ENV] = "the-stage"
         if started_by_rank_0:
             os.environ[L.CHILD_RANK_ENV] = "1"
+        environment = LightningEnvironment()
         strategy = HydraDDP(
             accelerator=CPUAccelerator(),
-            cluster_environment=LightningEnvironment(),
+            cluster_environment=environment,
             parallel_devices=[torch.device("cpu")] * 2,
         )
+        strategy.set_world_ranks()  # global rank 1, started by rank 0
         strategy._configure_launcher()
         assert strategy.launcher is None
-        strategy.barrier = lambda name=None: met.append(name)
-        if fails:
-            strategy.on_exception(ValueError("this rank's stage failed"))
-        strategy.teardown()
+        with _rank_0_store(environment) as store:
+            store.set(L._stage_end_key("the-stage", 0), "ended")  # rank 0's
+            if fails:
+                strategy.on_exception(ValueError("this rank's stage failed"))
+            strategy.teardown()
+            met = store.check([L._stage_end_key("the-stage", 1)])
         L._MUSHIN_SET_ENV.clear()
-    assert bool(met) is meets
+    assert met is meets
 
-    # The marker, in the environment of a rank `_subprocess_call` starts.
+    # The marks, in the environment of a rank `_subprocess_call` starts.
     got = {}
 
     def popen(command, env=None, cwd=None):
@@ -561,8 +618,305 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
             L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}
         ),
     ):
-        L._subprocess_call(1, 5, testing=False, predicting=False)
+        L._subprocess_call(1, 5, testing=False, predicting=False, stage="s1")
     assert got["env"][L.CHILD_RANK_ENV] == "5"
+    assert got["env"][L.STAGE_ENV] == "s1"
+
+
+class _Running(_Child):
+    """A child rank still in its stage: it ends only when killed."""
+
+    def __init__(self, pid):
+        super().__init__(pid, None, False)
+        self.killed = False
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        super().kill()
+        self.returncode = -9
+
+
+def _launcher_with(*children):
+    """A launcher whose stage holds ``children`` (their ranks 1, 2, ...)."""
+    import threading
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(),
+        num_processes=len(children) + 1,
+        num_nodes=1,
+    )
+    launcher._stage = "the-stage"
+    launcher._failed = threading.Event()
+    for rank, proc in enumerate(children, start=1):
+        launcher.procs.append(proc)
+        launcher._in_stage.append(proc)
+        launcher._rank_of[proc] = rank
+    return launcher
+
+
+def test_mushins_observer_stops_the_stage_never_this_process(monkeypatch):
+    """When a child rank exits with an error mid-stage, mushin's observer
+    records which (rank, pid, code), kills the other children, aborts rank
+    0's NCCL communicators, and wakes the closing step; it signals no other
+    process (Lightning's SIGKILLed rank 0's, the driver). A clean exit, or a
+    rank still running, is no failure.
+
+    Regression: unreleased (found in review): Lightning's observer SIGKILLed
+    the sweep's driver when a rank failed."""
+    import mushin.lightning.launchers as L
+
+    signalled, aborted = [], []
+    monkeypatch.setattr(L.os, "kill", lambda pid, sig: signalled.append(pid))
+    monkeypatch.setattr(L, "_abort_rank_0_group", lambda: aborted.append(1))
+    clean, running = _Child(4401, 0, False), _Running(4402)
+    clean.returncode = 0
+    launcher = _launcher_with(clean, running)
+    observer = L._RankObserver(launcher)
+    assert observer.look() is False and launcher._failure is None
+    failing = _Child(4403, 1, False)
+    failing.returncode = 1
+    launcher._in_stage.append(failing)
+    launcher._rank_of[failing] = 3
+    assert observer.look() is True
+    assert launcher._failure == (3, 4403, 1)
+    assert running.killed and launcher._failed.is_set()
+    assert aborted == [1] and signalled == []
+
+
+@pytest.mark.parametrize(
+    ("backend", "public_abort", "aborted"),
+    [("nccl", True, True), ("nccl", False, False), ("gloo", True, False)],
+    ids=["nccl", "nccl-torch-before-2.7", "gloo"],
+)
+def test_rank_0s_group_is_aborted_over_nccl_only(
+    monkeypatch, backend, public_abort, aborted
+):
+    """Aborting rank 0's group (so that a collective it waits in raises at
+    once) goes through the public `ProcessGroup.abort`, over NCCL; where the
+    installed torch has none (before 2.7) nothing is called, and over gloo,
+    whose abort interrupts nothing pending, neither."""
+    import mushin.lightning.launchers as L
+
+    calls = []
+
+    class _World:
+        if public_abort:
+
+            def abort(self):
+                calls.append("abort")
+
+    import types
+
+    # torch.distributed as the launcher sees it, with a group of ``backend``.
+    monkeypatch.setattr(
+        L,
+        "distributed",
+        types.SimpleNamespace(
+            is_available=lambda: True,
+            is_initialized=lambda: True,
+            get_backend=lambda *a: backend,
+            group=types.SimpleNamespace(WORLD=_World()),
+        ),
+    )
+    L._abort_rank_0_group()
+    assert (calls == ["abort"]) is aborted
+
+
+@pytest.mark.parametrize("how", ["reported", "exited", "observed", "timed-out"])
+def test_rank_0s_closing_step_fails_on_a_rank_that_did_not_end(monkeypatch, how):
+    """At the closing step rank 0 sets its key and waits for each child's;
+    it fails the stage at once, naming the rank, when one said its stage
+    failed (`_ReportStageFailure`), exited without setting its key, or was
+    seen failing by mushin's observer, and at the strategy's `timeout` when
+    one is still at work."""
+    import socket
+    from datetime import timedelta
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    environment = LightningEnvironment()
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=environment,
+        parallel_devices=[torch.device("cpu")] * 2,
+        timeout=timedelta(seconds=1),
+    )
+    child = _Running(4501)
+    launcher = _launcher_with(child)
+    with _rank_0_store(environment) as store:
+        if how == "reported":
+            store.set(L._stage_failed_key("the-stage", 1), "ValueError: bad batch")
+            expected = r"rank 1 \(pid 4501\) failed .*ValueError: bad batch"
+        elif how == "exited":
+            child.returncode = 0  # exited, without ending the stage
+            expected = r"rank 1 \(pid 4501\) exited with code 0 before it ended"
+        elif how == "observed":
+            launcher._failure = (1, 4501, 1)
+            expected = r"rank 1 \(pid 4501\) exited with code 1 before it ended"
+        else:
+            expected = r"rank\(s\) 1 had not ended the stage 1 s after rank 0"
+        with pytest.raises(RuntimeError, match=expected):
+            strategy._end_stage_together(launcher)
+        assert store.check([L._stage_end_key("the-stage", 0)])  # rank 0's key
+    assert launcher._in_stage == [child]  # not taken back: the stage failed
+
+
+def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
+    """A child rank waits for rank 0 at the closing step with no bound, but
+    the wait errors at once if rank 0's process, which serves the store,
+    dies: the child cannot wait for ever on a rank 0 that is gone."""
+    import socket
+    import subprocess
+    import sys
+    import threading
+    from unittest import mock
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    ready = tmp_path / "ready"
+    server = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time, pathlib; from datetime import timedelta; "
+            "from torch.distributed import TCPStore; "
+            f"s = TCPStore('127.0.0.1', {port}, None, True, timedelta(seconds=60), "
+            "wait_for_workers=False); "
+            f"pathlib.Path({str(ready)!r}).write_text('up', encoding='utf-8'); "
+            "time.sleep(600)",
+        ]
+    )
+    try:
+        for _ in range(600):
+            if ready.exists() or server.poll() is not None:
+                break
+            threading.Event().wait(0.1)
+        assert ready.exists(), "the store's process did not start"
+        with mock.patch.dict(os.environ):
+            os.environ.update(
+                LOCAL_RANK="1",
+                MASTER_ADDR="127.0.0.1",
+                MASTER_PORT=str(port),
+                **{L.CHILD_RANK_ENV: "1", L.STAGE_ENV: "the-stage"},
+            )
+            strategy = HydraDDP(
+                accelerator=CPUAccelerator(),
+                cluster_environment=LightningEnvironment(),
+                parallel_devices=[torch.device("cpu")] * 2,
+            )
+            strategy.set_world_ranks()
+            # Rank 0's process dies while this rank waits for its key.
+            threading.Timer(2.0, server.kill).start()
+            with pytest.raises(Exception, match="(?i)connection|closed|reset|recv"):
+                strategy._end_stage_together(None)
+    finally:
+        if server.poll() is None:
+            server.kill()
+        server.wait()
+
+
+def test_rank_0s_group_is_destroyed_alongside_the_reap(monkeypatch):
+    """Rank 0's process group is destroyed in a thread of its own, started
+    before the reap waits on any child (over NCCL a child's exit can wait in
+    its own destroy for rank 0's), and joined within a bound: one still
+    running then fails the stage as a stuck rank does.
+
+    Regression: unreleased (found in review): rank 0 destroyed the group
+    only once the reap had waited for every child."""
+    import threading
+
+    import mushin.lightning.launchers as L
+
+    started, release = threading.Event(), threading.Event()
+    seen_at_wait = []
+
+    class _ExitsOnceRank0Destroys(_Child):
+        def wait(self, timeout=None):
+            seen_at_wait.append(started.wait(5))
+            self.code = 0
+            return super().wait(timeout)
+
+    def destroy(environment):
+        started.set()
+        release.wait(30)
+
+    monkeypatch.setattr(L, "_destroy_launched_process_group", destroy)
+    launcher = _launcher_with(_ExitsOnceRank0Destroys(4601, None, False))
+    release.set()
+    launcher._reap_children(at_once=False)  # returns: the stage ended cleanly
+    assert seen_at_wait == [True]
+
+    # A destroy that does not finish within the bound is named.
+    started.clear()
+    release.clear()
+    monkeypatch.setattr(L, "_DESTROY_TIMEOUT", 0.2)
+    launcher = _launcher_with(_ExitsOnceRank0Destroys(4602, None, False))
+    try:
+        with pytest.raises(RuntimeError, match="still being destroyed"):
+            launcher._reap_children(at_once=False)
+    finally:
+        release.set()
+
+
+def test_a_child_says_its_stage_failed_before_any_other_callback(monkeypatch):
+    """`_pl_main` puts `_ReportStageFailure` first among a child rank's
+    callbacks, and on the stage's failure it sets the rank's failed key in
+    the c10d store to its error, under the stage, for rank 0's closing step
+    to see, before any other callback's `on_exception` (one can wait in a
+    barrier rank 0 is not in)."""
+    import socket
+    from unittest import mock
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning._pl_main import task
+
+    trainer = mock.MagicMock()
+    trainer.callbacks = [object()]
+    task(trainer, object(), datamodule=None)
+    assert isinstance(trainer.callbacks[0], L._ReportStageFailure)
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.setenv(L.STAGE_ENV, "the-stage")
+    environment = LightningEnvironment()
+    trainer = mock.MagicMock()
+    trainer.strategy.cluster_environment = environment
+    trainer.global_rank = 1
+    with _rank_0_store(environment) as store:
+        L._ReportStageFailure().on_exception(trainer, None, ValueError("bad batch"))
+        key = L._stage_failed_key("the-stage", 1)
+        assert store.get(key).decode() == "ValueError: bad batch"
 
 
 @pytest.mark.parametrize(

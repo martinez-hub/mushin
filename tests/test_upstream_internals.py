@@ -114,17 +114,11 @@ ALLOWED: dict[str, dict[str, str]] = {
         "they install from `_configure_launcher` as Lightning's strategies "
         "do: Lightning has no public hook for how a strategy starts its "
         "ranks (tests/test_lightning_hydra_ddp.py runs it on two ranks).",
-        **dict.fromkeys(
-            (
-                "pytorch_lightning.strategies.launchers.subprocess_script."
-                "_launch_process_observer",
-                "lightning_fabric.utilities.distributed._set_num_threads_if_needed",
-            ),
-            "The base launcher's lifecycle, mirrored: reap the child ranks when "
-            "rank 0 dies, and cap each rank's threads. Imported under a guard, "
-            "so a Lightning that moves one still imports; the launcher then "
-            "warns at launch, and tests/test_lightning_launchers.py fails on "
-            "it.",
+        "lightning_fabric.utilities.distributed._set_num_threads_if_needed": (
+            "The base launcher's thread cap, mirrored: each rank's threads "
+            "capped. Imported under a guard, so a Lightning that moves it "
+            "still imports; the launcher then warns at launch, and "
+            "tests/test_lightning_launchers.py fails on it."
         ),
         "self._launcher": "The strategy's launcher, which Lightning's "
         "strategies set in `_configure_launcher`, the hook a strategy "

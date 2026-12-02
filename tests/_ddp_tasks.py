@@ -165,3 +165,49 @@ class EndsUncleanAfterTheStage(Callback):
             time.sleep(self.rank0_delay)
         path = _job_dir() / f"fit_end_rank{trainer.global_rank}.done"
         path.write_text("ok", encoding="utf-8")
+
+
+class Rank0LagsAtStageEnd(Callback):
+    """Rank 0 spends ``lag`` seconds in its own ``on_predict_end``
+    (rank-zero-only work: an evaluation, an upload) after the other ranks
+    have ended their stage."""
+
+    def __init__(self, lag: float):
+        self.lag = lag
+
+    def on_predict_end(self, trainer, pl_module):
+        if trainer.global_rank == 0:
+            time.sleep(self.lag)
+
+
+class FailsEarlyInPredict(SimpleLightningModule):
+    """In the cell whose ``seed`` is ``failing_seed``, rank 1 fails on its
+    first predict batch while rank 0 is busy on its own for ``rank0_busy``
+    seconds (no collective is pending)."""
+
+    def __init__(self, seed: int, failing_seed: int, rank0_busy: float):
+        super().__init__()
+        self.failing = seed == failing_seed
+        self.rank0_busy = rank0_busy
+
+    def predict_step(self, batch, batch_idx):
+        if self.failing and batch_idx == 0:
+            if self.trainer.global_rank == 1:
+                raise RuntimeError("rank 1 failed on its first predict batch")
+            time.sleep(self.rank0_busy)
+        return self(batch)
+
+
+class FailsInTrainingStep(SimpleLightningModule):
+    """In the cell whose ``seed`` is ``failing_seed``, rank 1 fails in its
+    second training step, while rank 0 goes on to that step's backward and
+    waits in DDP's gradient all-reduce for it."""
+
+    def __init__(self, seed: int, failing_seed: int):
+        super().__init__()
+        self.failing = seed == failing_seed
+
+    def training_step(self, batch, batch_idx):
+        if self.failing and batch_idx == 1 and self.trainer.global_rank == 1:
+            raise RuntimeError("rank 1 failed in its second training step")
+        return super().training_step(batch, batch_idx)

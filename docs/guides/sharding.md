@@ -75,39 +75,53 @@ tune or disable it.
 ## When a stage ends
 
 Each child rank runs one stage (`fit`, `validate`, `test` or `predict`) and
-exits. The stage ends on every rank together: each rank whose stage ended
-waits at a closing barrier for the others to end theirs, since rank 0 can be
-done while another rank is still at work (predict has no collective of its
-own, and its ranks get uneven shares). The stage's end hooks (`on_fit_end`,
-`teardown`) then run on every rank, with the process group whole, so a
-collective in them works as in plain Lightning.
-
-How far behind rank 0 a healthy rank may end its stage is bounded by the
-strategy's `timeout` (Lightning's default is 30 minutes), which the process
-group applies to every collective, the closing barrier included. For a long,
-uneven predict, whose slowest rank may lag by more, raise it:
-`builds(HydraDDP, timeout=builds(timedelta, hours=2))`.
+exits. The stage ends on every rank together, at a closing step: each rank
+whose stage ended sets a key of its own in the process group's store (which
+rank 0 serves), since rank 0 can be done while another rank is still at work
+(predict has no collective of its own, and its ranks get uneven shares). A
+rank rank 0 started then waits for rank 0's key with no time limit, while
+rank 0's process lives; rank 0 waits for theirs within the strategy's
+`timeout` (Lightning's default is 30 minutes). That `timeout` bounds how far
+behind rank 0 another rank may end its stage, not the other way round: a
+rank 0 that ends late (rank-zero-only work at the end of its stage) times no
+one out. For a long, uneven predict, whose slowest rank may lag by more,
+raise it: `builds(HydraDDP, timeout=builds(timedelta, hours=2))`. The
+stage's end hooks (`on_fit_end`, `teardown`) then run on every rank, with
+the process group whole, so a collective in them works as in plain
+Lightning.
 
 Once the stage has returned on rank 0, `HydraDDP`/`HydraFSDP` wait for the
 ranks they started to exit, up to 60 seconds in all, so that none is left
-behind when the next job of a sweep starts in the same process.
+behind when the next job of a sweep starts in the same process, and destroy
+rank 0's process group alongside (over NCCL a rank's exit can wait for it).
 
-Any rank that does not end cleanly fails the stage, and the job (in a sweep
-under `on_error="nan"`, its cell is recorded failed, with the rank's exit, and
-the sweep goes on):
+Any rank that does not end cleanly fails the stage, and the job: in a sweep
+under `on_error="nan"`, its cell is recorded failed, naming the rank, and the
+sweep goes on. No rank's failure kills rank 0's process, the sweep's driver:
+mushin watches the ranks it started with an observer of its own, in place of
+Lightning's, which SIGKILLs it.
 
-- A rank that fails before the closing barrier: over gloo, rank 0's barrier
-  raises; over NCCL, which can wait out its timeout, Lightning's process
-  observer, which watches the ranks until the barrier passes, stops every
-  rank.
-- A rank that passes the barrier, then exits with an error (a failing end
-  hook, a crash at exit), or is still running 60 seconds after the stage
+- A rank that fails before the closing step says so under a key of its own
+  (before any other callback's `on_exception`, which could wait in a barrier
+  rank 0 is not in), and exits. mushin's observer then kills the other ranks
+  and, over NCCL, aborts rank 0's communicators (torch 2.7 and later, whose
+  `ProcessGroup.abort` is public; on an older torch a pending NCCL
+  collective fails at NCCL's own timeout). Rank 0 fails the stage at its
+  next collective, or at the closing step. Over gloo, which has nothing to
+  abort, a collective rank 0 waits in fails when the rank's process is gone:
+  at once over gloo's TCP transport (Linux), at the strategy's `timeout`
+  over its libuv one (Windows, macOS).
+- A rank that passes the closing step, then exits with an error (a failing
+  end hook, a crash at exit), or is still running 60 seconds after the stage
   returned (it is killed): rank 0 names it, by rank and pid, in the error
-  its stage raises. So does a rank whose failure a barrier on its way out
-  (Lightning's `OnExceptionCheckpoint`) let rank 0 through its own.
+  its stage raises.
 
 When the stage fails on rank 0, the other ranks cannot finish it, and are
 killed at once.
+
+None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
+T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs
+`tests/test_lightning_hydra_ddp.py` on two GPUs.
 
 ## Checkpoints
 
