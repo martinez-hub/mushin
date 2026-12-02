@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 from functools import cache
 from pathlib import Path
 
@@ -428,8 +429,9 @@ def test_the_nightly_report_holds_what_reproduces_each_failure(
     """Run on what Hypothesis and pytest print for real (under xdist, as
     the property legs run), the report has the commit, the run, the
     reproduce command, the failing tests, and each `@reproduce_failure`
-    line once, with its test. Under CI, pytest's short summary repeats
-    each failure's message whole, the decorator included."""
+    line once, with its test. Under CI, pytest 7.4 and later repeat each
+    failure's message whole in the short summary, the decorator included
+    (the next test pins that case whatever pytest is installed)."""
     for name in ("CI", "BUILD_NUMBER"):  # what pytest reads to tell CI
         monkeypatch.delenv(name, raising=False)
     if ci:
@@ -458,12 +460,31 @@ def test_the_nightly_report_holds_what_reproduces_each_failure(
         assert part in text, part
     blobs = nightly_report.reproduce_failures(log)
     assert sorted(b.split(":")[0] for b in blobs) == ["test_short", "test_small"], log
-    if ci:  # the short summary repeated each decorator
-        assert all(log.count(b.split(": ", 1)[1]) == 2 for b in blobs), log
     for blob in blobs:
         assert blob.split(": ", 1)[1].startswith("@reproduce_failure(")
         assert blob in text
     assert "did not finish" not in text and "before the tests ran" not in text
+
+
+def test_a_decorator_the_summary_repeats_is_named_once_with_its_test():
+    log = textwrap.dedent(
+        """\
+        ________________________________ test_a ________________________________
+        E       You can reproduce this test case by temporarily adding @reproduce_failure('6.1', b'AAA=') as a decorator on your test function
+        ________________________________ test_b ________________________________
+        E       You can reproduce this test case by temporarily adding @reproduce_failure('6.1', b'BBB=') as a decorator on your test function
+        =========================== short test summary info ============================
+        FAILED t.py::test_a - assert 10 < 10
+        You can reproduce this test case by temporarily adding @reproduce_failure('6.1', b'AAA=') as a decorator on your test function
+        FAILED t.py::test_b[x] - assert 2 < 2
+        You can reproduce this test case by temporarily adding @reproduce_failure('6.1', b'BBB=') as a decorator on your test function
+        ========================= 2 failed in 1.00s =========================
+        """
+    )
+    assert _nightly_report().reproduce_failures(log) == [
+        "test_a: @reproduce_failure('6.1', b'AAA=')",
+        "test_b: @reproduce_failure('6.1', b'BBB=')",
+    ]
 
 
 def test_the_nightly_report_says_when_pytest_did_not_finish():
