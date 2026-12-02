@@ -404,17 +404,22 @@ score is the reply's, and `score 0.8 because it is good` is refused;
 
 A JSON object anywhere in the reply, as a JSON-mode judge writes it (in a
 code fence or not, before or after prose), states the score of each `score`
-key it holds, at any depth: a number, or a string holding one number. Its
-other keys (its reasons) are not read: `{"score": 0.7, "reason": "A score of
-1 would need..."}` reads 0.7, and a nested sub-score must agree with it. A
+key it holds, in any case (`Score`, `SCORE`, but not `accuracy_score`) and at
+any depth: a number, or a string holding one number. Its other keys (its
+reasons) are not read: `{"score": 0.7, "reason": "A score of 1 would
+need..."}` reads 0.7, and a nested sub-score must agree with it. A
 `<score>...</score>` element states the one number it holds, and is not read
-for labels either. Every statement of the reply counts the same, wherever it
-is: a judge that corrects itself (`{"score": 0.4}`, then `<score>0.9</score>`
-or `Overall, the score is 0.9.`) states two scores and is refused, and so is a
-JSON object that states its `score` key twice. Any line break, a Windows
-`\r\n`, a lone `\r` or a Unicode line separator, ends a line as `\n` does;
-JSON is read as written first, since a JSON string may hold a Unicode line
-separator.
+for labels either. Text that is not valid JSON (`{"score": 0.8,}`, with its
+trailing comma) is read as prose, so its `"score": 0.8` is a label; valid JSON
+is not, so no statement counts twice. Every statement of the reply counts the
+same, wherever it is: a judge that corrects itself (`{"score": 0.4}`, then
+`<score>0.9</score>` or `Overall, the score is 0.9.`) states two scores and is
+refused, as is `{"score": 0.8, "Score": 0.9}`, and so is a JSON object that
+states its `score` key twice. Any line break, a Windows `\r\n`, a lone `\r`
+or a Unicode line separator, ends a line as `\n` does; JSON is read as written
+first, since a JSON string may hold a Unicode line separator. A reply holding
+more malformed JSON than the parser reads (hundreds of objects that fail to
+decode) is refused, and its error says that the JSON decoding budget ran out.
 
 A scale the reply names (on any line, before or after its score, or in a
 label's header), stated with numbers other than 0 to 1 (`a 1-10 scale`,

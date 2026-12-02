@@ -846,7 +846,7 @@ _REVIEWED = [
     ('```json\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
     ('```\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
     ('```JSON\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
-    ('{"Score": 0.7}', "could not parse"),
+    ('{"Score": 0.7}', 0.7),  # round 11b: a JSON key in any case
     ('{"score": 0.7, "score": 0.1}', "its JSON `score` twice"),
     (
         '{"evaluation": {"score": 0.8}}',
@@ -1049,8 +1049,10 @@ _REVIEWED = [
         0.8,
     ),  # main: refused
     ('{"score": 0.8} Score: 0.8', 0.8),
-    ('{"Score": 0.8}', "could not parse"),
-    ('{"score": 0.8, "Score": 0.9}', 0.8),  # main: refused
+    # Round 11b: `Score` is the score as `score` is, so these two keys
+    # are two statements, and they differ.
+    ('{"Score": 0.8}', 0.8),  # main: refused
+    ('{"score": 0.8, "Score": 0.9}', "different scores"),
     ('{"score": 0.8, "details": {"score": 0.1}}', "different scores"),
     ('{"score": 0.8}\n<score>0.8</score>', 0.8),  # main: refused
     ('{"score": 0.8}\n<score>0.2</score>', "different scores"),
@@ -1254,6 +1256,42 @@ _REVIEWED = [
     ("Score: 3/4 = 0.75 = 75%", 0.75),
     ("Score: 0.5 = 1/2 = 0.6", "an equation whose sides differ"),
     ('{"score": "8/10 = 0.9"}', "an equation whose sides differ"),
+    # Round 11b: a JSON key names the score in any case, and only that
+    # name: `score` and `Score` in one object are two statements, refused
+    # when they differ (`{"score": 0.8, "Score": 0.9}`, above).
+    ('{"SCORE": 0.7}', 0.7),  # main: refused
+    ('{"sCoRe": "70%"}', 0.7),  # main: refused
+    ('{"score": 0.8, "Score": 0.8}', 0.8),  # main: refused
+    ('{"Score": 0.8, "Score": 0.8}', "its JSON `score` twice"),
+    ('{"accuracy_score": 0.3, "score": 0.8}', 0.8),  # main: refused
+    ('{"Accuracy_Score": 0.3, "Score": 0.8}', 0.8),  # main: refused
+    ('{"scores": 0.3, "Score": 0.8}', 0.8),  # main: refused
+    ('{"\u017fcore": 0.3, "score": 0.8}', 0.8),  # long s, not ASCII; main: refused
+    ('{"result": {"SCORE": 0.4}, "score": 0.4}', 0.4),  # main: refused
+    # In the order the reply writes them.
+    ('{"result": {"SCORE": 0.4}, "score": 0.9}', r"different scores \(0\.4, 0\.9\)"),
+    ('[{"a": {"score": 0.2}}, {"Score": 0.7}]', r"different scores \(0\.2, 0\.7\)"),
+    # Valid JSON is out of the text the labels are read from, so its
+    # `"Score": X` is not read a second time as a label.
+    ('{"Score": 0.4}\n<score>0.9</score>', r"different scores \(0\.4, 0\.9\)"),
+    ('{"score": 0.4}\nScore: 0.9', r"different scores \(0\.4, 0\.9\)"),  # main: 0.9
+    (
+        '{"score": 0.8, "reason": "ok"}\nScore: 0.3',
+        r"different scores \(0\.8, 0\.3\)",
+    ),  # main: 0.3
+    # Text that is not valid JSON is prose: its `"score": X` is a label.
+    ('{"score": 0.8,}', 0.8),  # main: refused
+    ('{"Score": 0.8,}', 0.8),  # main: refused
+    ("{'score': 0.7}", 0.7),  # main: refused
+    ("{score: 0.6}", 0.6),
+    ('{"score": 0.8, "reason": "ok"', 0.8),  # main: refused
+    ('{"score": 0.8, "score": 0.3,}', r"different scores \(0\.8, 0\.3\)"),
+    ('{"score": 0.8,}\n<score>0.8</score>', 0.8),  # main: refused
+    ('{"score": 0.8,} {"score": 0.8}', 0.8),  # main: refused
+    ('{"score": 0.8,}\n{"score": 0.3}', "different scores"),
+    # A reply holding more malformed JSON than the parser reads says so.
+    ('{"' * 400, "JSON decoding budget ran out"),
+    ("Score: 0.3\n" + '{"a": [' * 3000, "JSON decoding budget ran out"),  # main: 0.3
     # A numbered list, wrapped or not, is not a score of 1.
     ("1) The answer is right", "ambiguous"),
     # Round 9 (F1): a label with no colon is one only where it opens the

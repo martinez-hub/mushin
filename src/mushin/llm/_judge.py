@@ -580,24 +580,29 @@ def parse_score(reply: str) -> float:
     is read whatever scale the reply names, and the word alone (``the scale
     of the issue``) names none.
 
-    Every statement of a score the reply makes is read, in every form: a
-    JSON object anywhere in it states the score of each ``score`` key it
-    holds, at any depth (a number, or a string holding one number; its
-    other values are not read), a ``<score>...</score>`` element the one
-    number it holds (not read for labels), and the labels and headings
-    below theirs. The reply is read when every statement agrees (the same
-    value, or the same float) and refused when any two differ, a judge that
-    corrects itself (``{"score": 0.4}`` then ``<score>0.9</score>``) among
-    them; a statement whose number is refused refuses the reply, and so
-    does a JSON ``score`` key stated twice. An equation whose sides read
-    equal states one value (``8/10 = 0.8``); one whose sides differ is
-    refused. A scale the reply names other than 0 to 1, anywhere (``a 1-10
+    Every statement of a score the reply makes is read, in every form: a JSON
+    object anywhere in it states the score of each ``score`` key it holds, in
+    any case (``Score``, ``SCORE``; not ``accuracy_score``) and at any depth
+    (a number, or a string holding one number; its other values are not read),
+    a ``<score>...</score>`` element the one number it holds (not read for
+    labels), and the labels and headings below theirs. Text that is not valid
+    JSON is read as prose, so its ``"score": X`` is a label; valid JSON is
+    not, so no statement counts twice. The reply is read when every statement
+    agrees (the same value, or the same float) and refused when any two
+    differ, a judge that corrects itself (``{"score": 0.4}`` then
+    ``<score>0.9</score>``) or a JSON object with ``score`` and ``Score`` keys
+    that differ among them; a statement whose number is refused refuses the
+    reply, and so does a JSON ``score`` key stated twice. An equation whose
+    sides read equal states one value (``8/10 = 0.8``); one whose sides differ
+    is refused. A scale the reply names other than 0 to 1, anywhere (``a 1-10
     scale``, ``a scale of 10``, read as 1 to 10, or a label's ``(1-10)``),
-    puts a bare number inside its range in doubt: it is left out when
-    another statement is read, and refused alone (``{"score": 1}`` beside
-    ``a 1-10 scale``); a number outside the range (``0.8``) is read. Any
-    line break (CR LF, CR, U+2028, ...) ends a line, as a line feed does,
-    though JSON is read as written first.
+    puts a bare number inside its range in doubt: it is left out when another
+    statement is read, and refused alone (``{"score": 1}`` beside ``a 1-10
+    scale``); a number outside the range (``0.8``) is read. Any line break (CR
+    LF, CR, U+2028, ...) ends a line, as a line feed does, though JSON is read
+    as written first. A reply with more malformed JSON than this reads
+    (hundreds of objects that fail to decode) is refused, its error saying
+    that the JSON decoding budget ran out.
 
     Every ``score:`` (or ``score =``, ``score：``, ``score is:``) whose
     ``score`` has no letter or digit on either side (``final_score:``, not
@@ -767,7 +772,11 @@ def _json_objects(text: str, budget: list[int], reply: str) -> tuple[str, list[A
     while start is not None:
         at = start.start()
         if budget[0] <= 0:
-            raise _unparsed(reply, " (it holds more malformed JSON than this reads)")
+            raise _unparsed(
+                reply,
+                " (its JSON decoding budget ran out: it holds more malformed "
+                "JSON than this reads)",
+            )
         try:
             found, end = _DECODER.raw_decode(text, at)
         except ValueError as e:  # not JSON there; the error read up to e.pos
@@ -786,19 +795,29 @@ def _json_objects(text: str, budget: list[int], reply: str) -> tuple[str, list[A
     return "".join(kept), values
 
 
+def _score_key(key: str) -> bool:
+    """Whether a JSON key names the score: `score` in any case ("Score",
+    "SCORE"), as a label does, and no other name ("accuracy_score" is a
+    sub-score). ASCII only, so no other letter folds into it."""
+    return key.isascii() and key.lower() == "score"
+
+
 def _score_keys(found: Any) -> list[Any]:
-    """The values of the `score` keys in a decoded JSON object, at any
-    depth, in document order (a nested sub-score must agree too)."""
+    """The values of the `score` keys in a decoded JSON object, in any
+    case and at any depth, in document order (a nested sub-score must agree
+    too, and so must `score` and `Score` in one object)."""
     values: list[Any] = []
-    todo = [found]
+    # Each item with whether a `score` key holds it, walked in pre-order so
+    # that the values come in the order the reply writes them.
+    todo: list[tuple[bool, Any]] = [(False, found)]
     while todo:
-        item = todo.pop()
+        named, item = todo.pop()
+        if named:
+            values.append(item)
         if isinstance(item, dict):
-            if "score" in item:
-                values.append(item["score"])
-            todo += reversed(list(item.values()))
+            todo += reversed([(_score_key(k), v) for k, v in item.items()])
         elif isinstance(item, list):
-            todo += reversed(item)
+            todo += reversed([(False, v) for v in item])
     return values
 
 
@@ -955,7 +974,8 @@ def llm_judge(
     each output against `rubric`, parsing the reply to a float.
 
     The default `parse` reads every score the reply states, which must all
-    agree: a JSON object's `score` anywhere in it (`{"score": 0.7}`), a
+    agree: a JSON object's `score` anywhere in it, in any case
+    (`{"score": 0.7}`, `{"Score": 0.7}`), a
     `<score>X</score>` element, and a `score: X` label (`final_score:`, a
     fullwidth `score：`, `Score (0-1): X`, `Score out of 10: X`, a `###
     Score` heading and Markdown emphasis such as `**score:** X` count, and
