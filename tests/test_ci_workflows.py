@@ -285,6 +285,7 @@ def test_the_nightly_shuffled_run_draws_a_fresh_seed_and_prints_it():
     assert "${{ steps.order.outputs.args }}" in suite
     assert " -n " not in suite
     assert "--hypothesis-profile fast" in suite
+    assert "--check-allowances" in suite  # the whole suite runs here
     report = _step(steps, name="Write the failure report")
     assert report["if"] == "failure()"
     assert report["env"]["KIND"] == "random-order"
@@ -315,6 +316,8 @@ def test_the_nightly_property_run():
     tests = _step(job["steps"], id="tests")
     [suite] = _suite_runs(tests["run"])
     assert "--hypothesis-profile nightly" in suite and " -n auto" in suite
+    # The slowest single property bounds the run: its time is printed.
+    assert "--durations=25" in suite
     assert "random-order" not in suite
     # A run-wide seed would turn the example database off.
     assert "--hypothesis-seed" not in suite
@@ -485,6 +488,35 @@ def test_a_decorator_the_summary_repeats_is_named_once_with_its_test():
         "test_a: @reproduce_failure('6.1', b'AAA=')",
         "test_b: @reproduce_failure('6.1', b'BBB=')",
     ]
+
+
+def test_the_nightly_report_names_the_stale_allowances(pytester):
+    """From the leak guard's own output: its stale-allowance section, run for
+    real with --check-allowances on an allowance nothing makes."""
+    tests = pytester.mkdir("tests")
+    (tests / "conftest.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(ROOT / 'tests')!r})\n"
+        "pytest_plugins = ['_global_state']\n"
+        "import _global_state as guard\n"
+        "guard.ENVIRON_SET_ALLOWED['MUSHIN_REPORT_STALE'] = guard.Allowed(\n"
+        "    'nothing sets it', ('json',)\n"
+        ")\n",
+        encoding="utf-8",
+    )
+    (tests / "test_one.py").write_text(
+        "import json  # noqa: F401\ndef test_one():\n    pass\n", encoding="utf-8"
+    )
+    result = pytester.runpytest_subprocess(
+        "-p", "no:cacheprovider", "--check-allowances", "tests"
+    )
+    log = "\n".join(result.outlines)
+    stale = _nightly_report().stale_allowances(log)
+    assert "os.environ (set where unset): MUSHIN_REPORT_STALE" in stale, log
+    text = _nightly_report().report(
+        log, leg="l", commit="c", run_url="u", reproduce="r"
+    )
+    assert "os.environ (set where unset): MUSHIN_REPORT_STALE" in text
+    assert "did not finish" not in text
 
 
 def test_the_nightly_report_says_when_pytest_did_not_finish():

@@ -343,3 +343,89 @@ def test_only_the_listed_yaml_entries_may_be_added():
     assert leaks(tables({}), tables({unlisted: represent})) == [
         ("PyYAML tables", unlisted, _MISSING, represent)
     ]
+
+
+# --- an allowance that never fires (--check-allowances) -----------------------
+
+_ALLOWANCES_CONFTEST = f"""
+import sys
+
+sys.path.insert(0, {str(TESTS)!r})
+pytest_plugins = ["_global_state"]
+
+import _global_state as guard
+
+# Only these, so that the run judges nothing but them (pytest's own
+# variable stays: it changes at every test).
+for registry in (
+    guard.ENVIRON_SET_ALLOWED,
+    guard.RESOLVERS_ALLOWED,
+    guard.YAML_ADDED_ALLOWED,
+    guard.CONFIG_GROUPS_ALLOWED,
+):
+    registry.clear()
+guard.ENVIRON_SET_ALLOWED.update(
+    MUSHIN_GUARD_FIRES=guard.Allowed("a test sets it", ("json",)),
+    MUSHIN_GUARD_AT_IMPORT=guard.Allowed("collection sets it", ("json",)),
+    MUSHIN_GUARD_STALE=guard.Allowed("nothing sets it any more", ("json",)),
+    MUSHIN_GUARD_UNJUDGED=guard.Allowed(
+        "its module is never imported", ("mushin_guard_never_imported",)
+    ),
+)
+"""
+
+_ALLOWANCES_TESTS = """
+import json  # noqa: F401 - the modules of the allowances
+import os
+
+# Set while collecting, before any test's snapshot: no test sees it change.
+os.environ["MUSHIN_GUARD_AT_IMPORT"] = "1"
+
+
+def test_sets_a_variable_once():
+    os.environ.setdefault("MUSHIN_GUARD_FIRES", "1")
+
+
+def test_another():
+    pass
+"""
+
+
+@pytest.fixture
+def allowances_run(pytester, monkeypatch):
+    for name in ("FIRES", "AT_IMPORT", "STALE", "UNJUDGED"):
+        monkeypatch.delenv(f"MUSHIN_GUARD_{name}", raising=False)
+    tests = pytester.mkdir("tests")
+    (tests / "conftest.py").write_text(_ALLOWANCES_CONFTEST, encoding="utf-8")
+    (tests / "test_allowances.py").write_text(_ALLOWANCES_TESTS, encoding="utf-8")
+
+    def run(*args):
+        return pytester.runpytest_subprocess("-p", "no:cacheprovider", *args, "tests")
+
+    return run
+
+
+@pytest.mark.parametrize("workers", [[], ["-n", "2"]], ids=["serial", "xdist"])
+def test_the_check_fails_the_run_on_an_allowance_that_never_fired(
+    allowances_run, workers
+):
+    """An allowance whose module was imported but whose change never
+    happened, in a test or while collecting, fails the run and is named;
+    one that fired, one whose change happened at collection, and one whose
+    module was never imported pass. Under xdist the workers' records are
+    joined."""
+    result = allowances_run("--check-allowances", *workers)
+    result.assert_outcomes(passed=2)
+    assert result.ret == pytest.ExitCode.TESTS_FAILED
+    stale = [
+        line.strip() for line in result.outlines if line.startswith("  os.environ")
+    ]
+    assert stale == ["os.environ (set where unset): MUSHIN_GUARD_STALE"], (
+        result.outlines
+    )
+
+
+def test_without_the_option_no_allowance_is_judged(allowances_run):
+    result = allowances_run()
+    result.assert_outcomes(passed=2)
+    assert result.ret == pytest.ExitCode.OK

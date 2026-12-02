@@ -308,8 +308,10 @@ therefore does not cover these, and you should not claim it does.
   torn down, with what they were before, and fails the test that changed one,
   naming each change. Put back what a test changes (`monkeypatch`, a fixture's
   teardown, `try`/`finally`). Its allow-lists hold only what an import or a
-  first use changes once per process, each with its evidence; they are not
-  for excusing a leak. A test that leaks makes the suite pass only in the
+  first use changes once per process, each with its evidence and the modules
+  that make it; they are not for excusing a leak. The nightly shuffled run
+  passes `--check-allowances`, which fails on an allowance whose module was
+  imported but whose change never happened: remove such an entry. A test that leaks makes the suite pass only in the
   order it happens to run in, which the shuffled runs above then break.
 
 ## Before you push

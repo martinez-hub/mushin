@@ -22,7 +22,12 @@ Importable as ``_global_state`` because pytest puts ``tests/`` on
 ``sys.path`` (``pythonpath`` in ``pyproject.toml``).
 
 Only changes some import or first use makes once in a process, and that no
-test can avoid, are allowed; each is listed below with the evidence for it.
+test can avoid, are allowed; each is listed below with the evidence for it
+and the modules that make it. An allowance can outlive its cause (a library
+stops setting its variable), so the guard records the allowances that
+excused a change, and ``--check-allowances`` (the nightly workflow's full
+run passes it) fails the run on one whose module was imported but whose
+change never happened: remove that entry.
 """
 
 from __future__ import annotations
@@ -31,15 +36,26 @@ import copy
 import os
 import sys
 from collections.abc import Callable, Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
+
+class Allowed(NamedTuple):
+    """Why a change is allowed, and the modules whose import or use makes
+    it: the staleness check judges an allowance only once one of them has
+    been imported."""
+
+    reason: str
+    setters: tuple[str, ...]
+
+
 #: Environment variables a test may leave changed, each with the reason.
-ENVIRON_ALLOWED: dict[str, str] = {
-    "PYTEST_CURRENT_TEST": (
+ENVIRON_ALLOWED: dict[str, Allowed] = {
+    "PYTEST_CURRENT_TEST": Allowed(
         "pytest sets it to the running test's id and phase and removes it "
-        "after the test"
+        "after the test",
+        ("pytest",),
     ),
 }
 
@@ -47,52 +63,61 @@ ENVIRON_ALLOWED: dict[str, str] = {
 #: only that), each with the reason: a library sets each once per process,
 #: when it is first imported or used, and only where it is unset, so the
 #: test that happens to import or use it first cannot avoid it.
-ENVIRON_SET_ALLOWED: dict[str, str] = {
-    "TORCHINDUCTOR_CACHE_DIR": (
+ENVIRON_SET_ALLOWED: dict[str, Allowed] = {
+    "TORCHINDUCTOR_CACHE_DIR": Allowed(
         "importing torch._dynamo, which torch does lazily on first use, sets "
         "it to its cache directory (torch/_dynamo/package.py calls "
-        "torch/_inductor/runtime/cache_dir_utils.py's cache_dir())"
+        "torch/_inductor/runtime/cache_dir_utils.py's cache_dir())",
+        ("torch._dynamo",),
     ),
-    "KMP_DUPLICATE_LIB_OK": (
+    "KMP_DUPLICATE_LIB_OK": Allowed(
         "scikit-learn and threadpoolctl set it with os.environ.setdefault "
-        "when imported (sklearn/__init__.py, threadpoolctl.py)"
+        "when imported (sklearn/__init__.py, threadpoolctl.py)",
+        ("sklearn", "threadpoolctl"),
     ),
-    "KMP_INIT_AT_FORK": (
+    "KMP_INIT_AT_FORK": Allowed(
         "scikit-learn and joblib set it with os.environ.setdefault when "
-        "imported (sklearn/__init__.py, joblib/__init__.py)"
+        "imported (sklearn/__init__.py, joblib/__init__.py)",
+        ("sklearn", "joblib"),
     ),
-    "HDF5_PLUGIN_PATH": (
+    "HDF5_PLUGIN_PATH": Allowed(
         "netCDF4 points it at the plugins its wheel ships, where it is unset, "
-        "when imported (netCDF4/__init__.py)"
+        "when imported (netCDF4/__init__.py)",
+        ("netCDF4",),
     ),
-    "PYTORCH_NVML_BASED_CUDA_CHECK": (
+    "PYTORCH_NVML_BASED_CUDA_CHECK": Allowed(
         "Lightning sets it when imported, which mushin does lazily "
-        "(lightning_fabric/__init__.py)"
+        "(lightning_fabric/__init__.py)",
+        ("lightning_fabric",),
     ),
-    "NO_MKDOCS_2_WARNING": (
+    "NO_MKDOCS_2_WARNING": Allowed(
         "mkdocs-material sets it when its theme is first imported, so that "
         "its notice prints once (material/templates/__init__.py); the docs "
-        "tests load the theme through mkdocs's config"
+        "tests load the theme through mkdocs's config",
+        ("material.templates",),
     ),
-    "PYDEVD_USE_FRAME_EVAL": (
+    "PYDEVD_USE_FRAME_EVAL": Allowed(
         "debugpy sets it, where it is unset, when imported "
         "(debugpy/_vendored/force_pydevd.py), which ipykernel 6.4 (the dev "
-        "group's floor) does when the notebook tests start a kernel"
+        "group's floor) does when the notebook tests start a kernel",
+        ("debugpy._vendored.force_pydevd",),
     ),
-    "OMP_NUM_THREADS": (
+    "OMP_NUM_THREADS": Allowed(
         "Lightning's DDP launchers set it, where it is unset, at the first "
         "launch in a process, with torch's thread count "
         "(lightning_fabric/utilities/distributed.py, "
-        "_set_num_threads_if_needed)"
+        "_set_num_threads_if_needed)",
+        ("pytorch_lightning.strategies.launchers.subprocess_script",),
     ),
 }
 
 #: OmegaConf resolvers a test may leave registered or replaced, each with
 #: the reason.
-RESOLVERS_ALLOWED: dict[str, str] = {
-    name: (
+RESOLVERS_ALLOWED: dict[str, Allowed] = {
+    name: Allowed(
         "Hydra's `setup_globals` (hydra/core/utils.py) registers it, with "
-        "replace=True, at every launch and every job"
+        "replace=True, at every launch and every job",
+        ("hydra.core.utils",),
     )
     for name in ("hydra", "now", "python_version")
 }
@@ -100,18 +125,19 @@ RESOLVERS_ALLOWED: dict[str, str] = {
 #: PyYAML table entries, as ``(table, repr(key))``, that a test may leave
 #: added (and only that) on any class that sees the table, each with the
 #: reason.
-YAML_ADDED_ALLOWED: dict[tuple[str, str], str] = {
-    ("yaml_representers", "<class 'nbformat.notebooknode.NotebookNode'>"): (
+YAML_ADDED_ALLOWED: dict[tuple[str, str], Allowed] = {
+    ("yaml_representers", "<class 'nbformat.notebooknode.NotebookNode'>"): Allowed(
         "jupytext adds it to SafeRepresenter when imported "
         "(jupytext/header.py, jupytext/myst.py), which mkdocs-jupyter does "
-        "when mkdocs loads the docs' config (tests/test_llms_full.py)"
+        "when mkdocs loads the docs' config (tests/test_llms_full.py)",
+        ("jupytext",),
     ),
 }
 
 #: The ConfigStore groups under which a test may leave a config added, or
 #: replaced by an equal one, each with the reason.
-CONFIG_GROUPS_ALLOWED: dict[str, str] = {
-    "hydra/": (
+CONFIG_GROUPS_ALLOWED: dict[str, Allowed] = {
+    "hydra/": Allowed(
         "Hydra imports its own configs and every Hydra plugin (mushin's "
         "mushin_submitit launchers, the test sweeper in tests/plugins "
         "among them) the first time a process needs them, and each module "
@@ -119,9 +145,26 @@ CONFIG_GROUPS_ALLOWED: dict[str, str] = {
         "scan executes each plugin module again even when it is imported "
         "already (hydra/core/plugins.py, _scan_all_plugins), so a config "
         "that a plain import stored is stored again, equal, at the "
-        "process's first launch"
+        "process's first launch",
+        ("hydra.core.plugins",),
     ),
 }
+
+
+def _registries() -> dict[str, dict[Any, Allowed]]:
+    """Each registry by the name its allowances are recorded under."""
+    return {
+        "os.environ": ENVIRON_ALLOWED,
+        "os.environ (set where unset)": ENVIRON_SET_ALLOWED,
+        "OmegaConf resolvers": RESOLVERS_ALLOWED,
+        "PyYAML tables": YAML_ADDED_ALLOWED,
+        "ConfigStore": CONFIG_GROUPS_ALLOWED,
+    }
+
+
+#: The allowances that excused a change in this process, as
+#: ``(registry, key)``.
+FIRED: set[tuple[str, Any]] = set()
 
 
 def _flatten(tree: dict, prefix: tuple[str, ...] = ()) -> Iterator[tuple]:
@@ -228,24 +271,38 @@ _BY_VALUE = {
 _MISSING = object()
 
 
-def _allowed(facet: str, key: Any, before: Any, after: Any) -> str | None:
-    """Why the change of ``key`` in ``facet`` is not a leak, or None."""
+def _allowance(facet: str, key: Any, before: Any, after: Any) -> tuple | None:
+    """The allowance, as ``(registry, key)``, that excuses the change of
+    ``key`` in ``facet``, or None."""
     if facet == "os.environ":
         if before is _MISSING and key in ENVIRON_SET_ALLOWED:
-            return ENVIRON_SET_ALLOWED[key]
-        return ENVIRON_ALLOWED.get(key)
-    if facet == "OmegaConf resolvers":
-        return RESOLVERS_ALLOWED.get(key)
+            return ("os.environ (set where unset)", key)
+        if key in ENVIRON_ALLOWED:
+            return ("os.environ", key)
+    if facet == "OmegaConf resolvers" and key in RESOLVERS_ALLOWED:
+        return (facet, key)
     if facet == "PyYAML tables" and before is _MISSING:
         _, table, entry = key
-        return YAML_ADDED_ALLOWED.get((table, repr(entry)))
+        if (table, repr(entry)) in YAML_ADDED_ALLOWED:
+            return (facet, (table, repr(entry)))
     if facet == "ConfigStore" and after is not _MISSING:
         if before is _MISSING or before == after:
             path = "/".join(key)
-            for group, reason in CONFIG_GROUPS_ALLOWED.items():
+            for group in CONFIG_GROUPS_ALLOWED:
                 if path.startswith(group):
-                    return reason
+                    return (facet, group)
     return None
+
+
+def _allowed(facet: str, key: Any, before: Any, after: Any) -> str | None:
+    """Why the change of ``key`` in ``facet`` is not a leak, or None; the
+    allowance that says so is recorded as fired."""
+    found = _allowance(facet, key, before, after)
+    if found is None:
+        return None
+    FIRED.add(found)
+    registry, name = found
+    return _registries()[registry][name].reason
 
 
 def leaks(before: dict, after: dict) -> list[tuple[str, Any, Any, Any]]:
@@ -360,3 +417,116 @@ def _no_global_state_leaks() -> Iterator[None]:
             "try/finally). The guard has restored it for the tests that follow.",
             pytrace=False,
         )
+
+
+# --- the staleness check (--check-allowances) --------------------------------
+
+#: What the allowances could add, as it stood when the session started.
+_START: dict[str, set] = {}
+#: The judgements of the xdist workers, gathered by the controller.
+_WORKERS: list[dict[str, list[str]]] = []
+#: The stale allowances this run found, for the terminal summary.
+_STALE: list[str] = []
+
+
+def _present() -> dict[str, set]:
+    """What each kind of allowance could add, as it stands, read without
+    importing anything that is not imported yet."""
+    present: dict[str, set] = {"os.environ": set(os.environ)}
+    base = sys.modules.get("omegaconf.basecontainer")
+    present["OmegaConf resolvers"] = (
+        set() if base is None else set(base.BaseContainer._resolvers)
+    )
+    present["PyYAML tables"] = (
+        {(table, repr(entry)) for _, table, entry in _yaml_tables()}
+        if "yaml" in sys.modules
+        else set()
+    )
+    store = None
+    if "hydra.core.config_store" in sys.modules:
+        store = _instance(sys.modules["hydra.core.config_store"].ConfigStore)
+    present["ConfigStore"] = (
+        set() if store is None else {"/".join(p) for p, _ in _flatten(store.repo)}
+    )
+    return present
+
+
+def _judged() -> dict[str, list[str]]:
+    """The allowances this process can judge (one of their modules was
+    imported, and what they allow was not there before the session), and
+    those of them that are live: they excused a change (`FIRED`), or what
+    they allow appeared during the session, while collecting tests too,
+    which no test's snapshot sees."""
+    end = _present()
+    applicable, live = [], []
+    for registry, entries in _registries().items():
+        facet = "os.environ" if registry.startswith("os.environ") else registry
+        before, after = _START.get(facet, set()), end[facet]
+        for key, allowed in entries.items():
+            if not any(module in sys.modules for module in allowed.setters):
+                continue
+            if registry == "ConfigStore":
+                appeared = any(path.startswith(key) for path in after - before)
+            elif registry == "os.environ":  # changed by pytest at every test
+                appeared = False
+            elif key in before:
+                continue
+            else:
+                appeared = key in after
+            name = f"{registry}: {key}"
+            applicable.append(name)
+            if (registry, key) in FIRED or appeared:
+                live.append(name)
+    return {"applicable": applicable, "live": live}
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--check-allowances",
+        action="store_true",
+        default=False,
+        help="fail the run on a leak-guard allowance (tests/_global_state.py) "
+        "whose module was imported but whose change never happened",
+    )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    _START.update(_present())
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    """pytest-xdist's controller: a worker's judgement."""
+    judged = getattr(node, "workeroutput", {}).get("mushin_allowances")
+    if judged is not None:
+        _WORKERS.append(judged)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    config = session.config
+    if not config.getoption("check_allowances"):
+        return
+    judged = _judged()
+    if hasattr(config, "workerinput"):  # an xdist worker: the controller judges
+        config.workeroutput["mushin_allowances"] = judged
+        return
+    if config.pluginmanager.getplugin("dsession") is not None:
+        # The xdist controller runs no test: only its workers' records count.
+        judged = {
+            part: [name for worker in _WORKERS for name in worker[part]]
+            for part in ("applicable", "live")
+        }
+    _STALE[:] = sorted(set(judged["applicable"]) - set(judged["live"]))
+    if _STALE and session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter: Any) -> None:
+    if _STALE:
+        terminalreporter.section("stale leak-guard allowances", sep="=", red=True)
+        terminalreporter.line(
+            "Their module was imported, but nothing they allow happened: "
+            "remove each from tests/_global_state.py."
+        )
+        for name in _STALE:
+            terminalreporter.line(f"  {name}")

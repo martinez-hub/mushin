@@ -40,6 +40,8 @@ SECTION = re.compile(r"^_{3,} (.+?) _{3,}$")
 #: pytest's short summary of a failing test (``-rfE``, its default), with
 #: the test's name.
 SUMMARY = re.compile(r"^(?:FAILED|ERROR) \S*?::(\S+)")
+#: The leak guard's section naming its stale allowances (--check-allowances).
+STALE_SECTION = re.compile(r"^=+ stale leak-guard allowances =+$")
 #: pytest's last line: ``==== 2 failed, 10 passed in 3.21s ====``.
 FINISHED = re.compile(r"^=+ .* in [\d.]+s\b.*=+$")
 
@@ -59,6 +61,21 @@ def reproduce_failures(log: str) -> list[str]:
         for decorator in REPRODUCE_FAILURE.findall(line):
             found.setdefault(decorator, test)
     return [f"{test}: {decorator}" for decorator, test in found.items()]
+
+
+def stale_allowances(log: str) -> list[str]:
+    """The allowances the leak guard's section of the log names as stale."""
+    lines = log.splitlines()
+    for i, line in enumerate(lines):
+        if STALE_SECTION.match(line):
+            named = []
+            for entry in lines[i + 1 :]:
+                if entry.startswith("="):
+                    break
+                if entry.startswith("  "):
+                    named.append(entry.strip())
+            return named
+    return []
 
 
 def report(
@@ -96,6 +113,18 @@ def report(
     if log is not None:
         failing = [line for line in log.splitlines() if SUMMARY.match(line)]
         lines += ["", "Failing tests:", "", "```", *(failing or ["(none)"]), "```"]
+        stale = stale_allowances(log)
+        if stale:
+            lines += [
+                "",
+                "Stale leak-guard allowances: their module was imported, but "
+                "their change never happened; remove them from "
+                "tests/_global_state.py:",
+                "",
+                "```",
+                *stale,
+                "```",
+            ]
         blobs = reproduce_failures(log)
         if blobs:
             lines += ["", "`@reproduce_failure` lines, by test:", "", "```"]
