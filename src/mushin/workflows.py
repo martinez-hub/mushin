@@ -4018,9 +4018,10 @@ class BaseWorkflow:
             task = loaded.hydra.overrides.task
             raw = _raw_override_texts(task)
             # Only a sweep with an interpolated override, and only a workflow
-            # that keeps its cells, reads its coordinates from them (#353).
+            # that keeps its cells (one that judges their records), reads its
+            # coordinates from them (#353).
             if not any(_holds_interpolation(t) for t in raw) or not hasattr(
-                self, "_cell_record"
+                self, "_judged"
             ):
                 output = self._parse_overrides(_override_texts(task, loaded))
             else:
@@ -5514,6 +5515,7 @@ class BaseWorkflow:
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
         self._job_metrics_by_index = None
+        self._job_keys_by_index = None
         self._awaiting_collect = False
 
         # Run a Multirun over epsilons
@@ -5867,11 +5869,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     # Job-aligned metrics from `load_metrics` (None = failed/skipped cell), so
     # `to_xarray` can rebuild the combo map with holes NaN-filled.
     _job_metrics_by_index: list[Any] | None = None
+    # For a loaded workflow, the grid key of each job dir's cell (by index),
+    # as `_record_cells_without_result` took it from the dir's judged record
+    # (`_judged`): `to_xarray` keys the loaded metrics by it.
+    _job_keys_by_index: dict[int, str] | None = None
     # Per job dir (job-num order), the run its hydra.yaml names when
     # `load_from_dir` found its status record older than that file, else
     # None: a record of another run there is not the cell's
-    # (`_cell_record`, #355).
+    # (`_judged`, #355).
     _run_stamps: list[str | None] | None = None
+    # The run a loaded sweep's multirun.yaml names (None: none, or a
+    # workflow that ran here), by which `_judged` takes each record.
+    _latest_run_id: str | None = None
     output_subdir: str | None = None
 
     # List of all the dirs that the multirun writes to; sorted by job-num
@@ -6410,6 +6419,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # The stamps belong to the dirs a load found: reset with them, here,
         # not before a launch that may raise and leave the loaded dirs.
         self._run_stamps = None
+        self._latest_run_id = None
 
         for job in self.jobs:
             _hydra_cfg = job.hydra_cfg
@@ -6693,14 +6703,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def _judged(self, i: int):
         """How job dir ``i``'s status record is taken, read now, by the one
-        judgement every reader of a sweep takes (`_sweep_io.judge_record`):
-        whether it stands for the dir's cell (not when it is older than the
-        dir's hydra.yaml and another run's: the job died before its first
-        record, #355), and whether the cell is keyed by the record's combo
-        (a record of a run beside another run's snapshot: the driver
-        recorded a job that ended before its runner started, and could not
-        write this run's snapshot). A workflow that ran in-process judges
-        none: its jobs wrote these records."""
+        judgement every reader of a sweep takes (`_sweep_io.judge_record`,
+        with the run the sweep's multirun.yaml names): whether it stands for
+        the dir's cell (not when it is another run's than the dir's
+        hydra.yaml names, and older than that file or beside the latest
+        run's: the job died before its first record, #355), and whether the
+        cell is keyed by the record's combo (the latest run's record beside
+        another run's snapshot: the driver recorded a job that ended before
+        its runner started, and could not write this run's snapshot). A
+        workflow that ran in-process judges none: its jobs wrote these
+        records."""
         from ._sweep_io import judge_record
 
         dirs = self.multirun_working_dirs or ()
@@ -6712,13 +6724,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if loaded and self.output_subdir is not None
             else None
         )
-        return judge_record(dir_, snapshot)
-
-    def _cell_record(self, i: int) -> tuple[dict | None, bool]:
-        """Job dir ``i``'s status record, read now, and whether it is another
-        run's than the one its hydra.yaml names (`_judged`)."""
-        judged = self._judged(i)
-        return judged.record, not judged.stands
+        return judge_record(dir_, snapshot, latest_run=self._latest_run_id)
 
     def _job_choices(self, i: int) -> dict | None:
         """``runtime.choices`` for job ``i``, when jobs align with cfgs.
@@ -6787,7 +6793,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
         self._job_metrics_by_index = None
+        self._job_keys_by_index = None
         self._run_stamps = None
+        self._latest_run_id = None
         # Unset until the job directories and their configs are read:
         # `to_xarray` and `load_metrics` reload when it is None, so a load that
         # fails partway is retried, not half-reused.
@@ -6804,11 +6812,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # a dir of its own, which a reload keyed by combo would take for the
         # latest run's, where the run itself, `show` and the export give the
         # latest run's value.
+        latest_run = hydra_run_stamp(multirun_cfg)
         job_dirs = latest_run_dirs(
             self.working_dir,
             [x.parent for x in self.working_dir.glob(f"**/*/{self.output_subdir}")],
             output_subdir=self.output_subdir,
-            run_id=hydra_run_stamp(multirun_cfg),
+            run_id=latest_run,
         )
         if not job_dirs:
             if self.output_subdir is None:
@@ -6874,6 +6883,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self.multirun_working_dirs = job_dirs
         self._loaded_job_choices = _sort_x_by_k(list(_choices), _job_nums)
         self._run_stamps = stamps
+        self._latest_run_id = latest_run
         self.cfgs = cfgs
 
         if metrics_filename is not None:
@@ -6913,7 +6923,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             for combo in itertools.product(*values)
         ]
 
-    def _record_cells_without_result(self, job_metrics: list[Any] | None) -> None:
+    def _record_cells_without_result(
+        self, job_metrics: list[Any] | None, judged: list | None = None
+    ) -> None:
         """Rebuild `failures` and `skipped` for a sweep loaded from disk.
 
         `.run()` records them as it collects each job, and `to_xarray` turns them
@@ -6929,6 +6941,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         A job dir without a status sidecar (from before sidecars) takes its
         status from the sweep manifest when the manifest lists that dir, and
         otherwise counts as completed, as `load_metrics` would load it.
+
+        ``judged`` is each dir's `_judged`, as `load_metrics` took it when it
+        loaded the metrics (read here when None). The key each dir's cell
+        takes is kept for `to_xarray`, which keys the loaded metrics by it:
+        one judgement of each record, read once, decides both which cell a
+        dir holds and whose metrics it gives.
         """
         from ._resume import STATUS_FILE
         from ._sweep_io import MANIFEST_FILE, Manifest, combo_key
@@ -6948,12 +6966,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             no_sidecar_counts = True
         else:
             no_sidecar_counts = False
-        for i, (dir_, cfg, metrics) in enumerate(
-            zip(self.multirun_working_dirs, self.cfgs, job_metrics, strict=True)
+        if judged is None:
+            judged = [self._judged(i) for i in range(len(self.cfgs))]
+        self._job_keys_by_index = {}
+        for i, (dir_, cfg, metrics, judgement) in enumerate(
+            zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
         ):
-            judged = self._judged(i)
-            sidecar, another_runs = judged.record, not judged.stands
-            stale = judged.keyed_by_record
+            sidecar, another_runs = judgement.record, not judgement.stands
+            stale = judgement.keyed_by_record
             try:
                 if stale:
                     # This run's record beside an earlier run's snapshot, of
@@ -6969,6 +6989,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     job_key = combo_key(self._job_combo(grid_combo, i))
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
                 continue  # other axes; its grid cell then counts as without result
+            self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353).
             job_keys[key] = job_key
             if another_runs:
@@ -7087,6 +7108,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._resume import wrote_no_metrics
         from ._sweep_io import METRICS_FILE
 
+        # Each record judged once (`_judged`), for loading its metrics here
+        # and for keying the cell they belong to.
+        judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
         job_metrics: list[Any] = []
         for i, dir_ in enumerate(self.multirun_working_dirs):
             # A cell recorded 'failed' or 'skipped' (fail-soft, `sample=`, or an
@@ -7096,8 +7120,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # its (expected) missing files. A cell still 'running' or 'pending'
             # (a sweep reloaded mid-run, or killed mid-cell) has no result yet
             # either; `_record_cells_without_result` records it as not run. So
-            # has a cell whose record is another run's (`_cell_record`).
-            record, another_runs = self._cell_record(i)
+            # has a cell whose record is another run's (`_judged`).
+            record, another_runs = judged[i].record, not judged[i].stands
             status = (record or {}).get("status")
             if another_runs or status in (
                 "failed",
@@ -7151,7 +7175,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # and drop data cached from an earlier load so `to_xarray` rebuilds
             # it from these metrics and the two agree.
             self._metrics_by_combo = {}
-            self._record_cells_without_result(job_metrics)
+            self._record_cells_without_result(job_metrics, judged)
 
         return self.metrics
 
@@ -7291,15 +7315,24 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if not self._metrics_by_combo and self.cfgs:
             n_jobs = len(self.cfgs)
             aligned = getattr(self, "_job_metrics_by_index", None)
+            # A loaded sweep's cell keys, as its records were judged
+            # (`_record_cells_without_result`): a dir keyed by its record
+            # gives its metrics to the record's cell, not to the cell its
+            # snapshot's config names, which that judgement lists as not run.
+            keys = getattr(self, "_job_keys_by_index", None) or {}
             if aligned is not None and len(aligned) == n_jobs:
                 for i, (cfg, per_job) in enumerate(
                     zip(self.cfgs, aligned, strict=True)
                 ):
                     if per_job:
-                        combo = self._combo_of_cfg(
-                            cfg, choices=self._job_choices(i), i=i
-                        )
-                        self._metrics_by_combo[combo_key(combo)] = per_job
+                        key = keys.get(i)
+                        if key is None:
+                            key = combo_key(
+                                self._combo_of_cfg(
+                                    cfg, choices=self._job_choices(i), i=i
+                                )
+                            )
+                        self._metrics_by_combo[key] = per_job
             elif all(len(col) == n_jobs for col in self.metrics.values()):
                 for i, cfg in enumerate(self.cfgs):
                     per_job = {k: col[i] for k, col in self.metrics.items()}

@@ -244,7 +244,7 @@ def _scan(
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
         # one its record names, even beside another run's snapshot.
-        judged = judge_record(d, snapshot_of(d))
+        judged = judge_record(d, snapshot_of(d), latest_run=latest.run_id)
         s = judged.record
         if s is None or not isinstance(s.get("combo"), dict):
             continue
@@ -253,8 +253,10 @@ def _scan(
             records.append({**fields, "combo": s["combo"], "dir": d})
         if d not in ours:
             continue  # an earlier run's cell, or one of no run named
-        if not judged.stands:
+        if not judged.stands and not judged.late:
             continue  # its job died before its first record: an earlier run's
+        # A late record of an earlier run (`judge_record`) is listed as that
+        # run's row (`SweepProgress.earlier`), never as the latest run's.
         status_mtime = 0.0
         if mtimes:
             try:

@@ -449,18 +449,72 @@ def _two_grids(draw):
     return draw(grid), draw(grid), draw(st.sets(st.integers(0, n - 1), min_size=1))
 
 
+def _newer_than(path: Path, files: list[Path]) -> None:
+    """Give ``files`` a time a second after ``path``'s, as a copy that does
+    not keep file times (``cp -r``) can, when it copies them after it."""
+    t = path.stat().st_mtime_ns + 10**9
+    for f in files:
+        os.utime(f, ns=(t, t))
+
+
+def test_a_dir_keyed_by_its_record_gives_that_cell_its_metrics(tmp_path):
+    """The latest run's completed record beside an earlier run's Hydra
+    snapshot (a config of another cell), the record the newer: the dir holds
+    the cell its record names, by the one judgement every reader takes
+    (`judge_record`), so a reload gives that cell the dir's metrics, as
+    `show` lists it, and counts it run, never NaN and run at once.
+
+    Regression: unreleased (R09): the reload counted the record's cell as
+    run, but keyed the dir's metrics by the snapshot's config, so the cell
+    read NaN while the sweep read complete."""
+    import mushin
+
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step([1, 2], {1: "ok", 2: "ok"}))
+    earlier = wd.parent / f"{wd.name}-hydra"
+    shutil.copytree(wd / "1" / ".hydra", earlier)
+    _launch(wd, _Step([3, 4], {3: "ok", 4: "ok"}))
+    shutil.rmtree(wd / "1" / ".hydra")
+    shutil.copytree(earlier, wd / "1" / ".hydra")
+    _newer_than(wd / "1" / ".hydra" / "hydra.yaml", [wd / "1" / STATUS_FILE])
+
+    back = _Planned().load_from_dir(wd, METRICS_FILE)
+    got = _seen(back, [3, 4])
+    assert got["values"] == {3: _value(3), 4: _value(4)}, got
+    assert got["skipped"] == set() and got["failed"] == set() and got["complete"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rows = mushin.show(wd).rows
+    assert {r["x"]: r["v"] for r in rows} == {3: _value(3), 4: _value(4)}
+
+
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
-@given(case=_two_grids())
-@example(case=([1], [2], {0}))  # another cell's record and metrics
-@example(case=([1, 2], [1, 2], {1}))  # the same cell's, from an earlier run
-def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, case):
+@given(case=_two_grids(), copied=st.booleans())
+@example(case=([1], [2], {0}), copied=False)  # another cell's record and metrics
+@example(case=([1, 2], [1, 2], {1}), copied=False)  # the same cell's, earlier
+@example(case=([1, 2], [3, 4], {1}), copied=True)  # R09
+@example(case=([1, 2], [1, 2], {1}), copied=True)
+def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
+    tmp_path, case, copied
+):
     """In a working_dir a second sweep reused, a cell whose job died after
     Hydra wrote its snapshot and before the cell recorded anything (the
-    earlier sweep's record and metrics still there, older than the snapshot)
-    reloads as NaN and not run, while every other cell keeps its result.
+    earlier sweep's record and metrics still there, older than the
+    snapshot, or newer, as a copy of the sweep that did not keep file
+    times leaves them) reloads as NaN and not run, while every other cell
+    keeps its result; `show` lists the same cells of the latest run, with
+    the same values, and the earlier record, when it is the newer, as a row
+    of the run it names (as it lists a late job's record), never the latest
+    run's.
 
     Regression: 0.20.0 (a839f9f, #362): the reload took the earlier sweep's
-    record and metrics as the dead cell's, keyed under its config."""
+    record and metrics as the dead cell's, keyed under its config.
+    Regression: unreleased (R09): copied without file times, the reload
+    gave the dead cell the earlier record's metrics, and when that record
+    was another cell's listed the dead cell as not run in the same breath,
+    while `show` listed the earlier sweep's cell as the latest run's."""
+    import mushin
+
     first, second, dead = case
     n = len(first)
     wd = _fresh(tmp_path)
@@ -477,7 +531,8 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, c
             (d / name).unlink(missing_ok=True)
         for name, content in earlier[i].items():
             (d / name).write_bytes(content)
-        _older_than(d / ".hydra" / "hydra.yaml", [d / n_ for n_ in earlier[i]])
+        age = _newer_than if copied else _older_than
+        age(d / ".hydra" / "hydra.yaml", [d / n_ for n_ in earlier[i]])
     _older_than(wd / "0" / ".hydra" / "hydra.yaml", [wd / MANIFEST_FILE])
 
     back = _Planned().load_from_dir(wd, METRICS_FILE)
@@ -489,6 +544,16 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, c
         else:
             assert got["values"][x] == _value(x), (i, x, got)
     assert got["failed"] == set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        shown = mushin.show(wd)
+    late = [first[i] for i in dead] if copied else []
+    assert sorted((r["x"], r["v"]) for r in shown.rows) == sorted(
+        [(x, _value(x)) for i, x in enumerate(second) if i not in dead]
+        + [(x, _value(x)) for x in late]
+    )
+    assert shown.progress.earlier == len(late)
+    assert shown.progress.completed == len(second) - len(dead)
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
