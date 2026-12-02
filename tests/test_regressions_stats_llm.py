@@ -735,6 +735,29 @@ _REVIEWED = [
     ("score: 0.8 ~\n0.9", "not one number"),
     ("score: 0.8.\n- 2 issues", 0.8),
     ("score: 0.8 (8/10)", 0.8),
+    # Round 8d: a scale stated with a range other than 0 to 1, named
+    # anywhere in the reply, refuses its bare-number score; a score that
+    # carries its scale, a 0-1 scale and the bare word are read.
+    ("On a 1-10 scale, score: 1", "names a scale other than 0 to 1"),
+    ("I rate on a 1-10 scale.\nscore: 1", "names a scale other than 0 to 1"),
+    ("On a 1-10 scale, score: 8/10", 0.8),
+    ("the scale of the issue is small. score: 0.3", 0.3),
+    ("on a 0-1 scale, score: 0.7", 0.7),
+    ("On a 1-5 Likert scale, score: 1", "names a scale other than 0 to 1"),
+    ("On a 10-point scale:\n\nscore: 1", "names a scale other than 0 to 1"),
+    ("On a scale of 10, score: 1", "names a scale other than 0 to 1"),
+    ("score: 0.3\nscale: 10", "names a scale other than 0 to 1"),
+    ("0.7\nI used a 1-10 scale", "names a scale other than 0 to 1"),
+    ("On a 0-1 scale and a 1-10 scale, score: 0.5", "names a scale other than 0 to 1"),
+    ("On a scale from 1 to 10, score: 80%", 0.8),
+    ("Scale: 1-10. Score: 8 out of 10", 0.8),
+    ("yes\nOn a 1-10 scale I'd say high", 1.0),
+    ("score: 0.6\nThis would scale 10x", 0.6),
+    ("score: 0.3\n2 large scale issues", 0.3),
+    ("score: 0.3\n[0, 1] scale used", 0.3),
+    ("score: 0.3 (0..1 rating scale)", 0.3),
+    # A numbered list, wrapped or not, is not a score of 1.
+    ("1) The answer is right", "ambiguous"),
 ]
 
 
@@ -779,10 +802,57 @@ def test_a_reply_with_many_scores_on_one_line_parses_in_linear_time():
     searched for from each number to the line's end, which took time
     quadratic in a reply's length: 16,000 labels on one line took about
     a minute, and take well under a second."""
-    reply = "score: 0.5, " * 16_000
-    start = time.perf_counter()
-    assert parse_score(reply) == 0.5
-    assert time.perf_counter() - start < 10
+    for reply in (
+        "score: 0.5, " * 16_000,
+        "score: 0.5 (on a 0-1 scale), " * 16_000,  # a scale beside each
+        "On a 1-10 scale, score: 8/10. " * 16_000,  # another scale's range
+    ):
+        start = time.perf_counter()
+        assert parse_score(reply) in (0.5, 0.8)
+        assert time.perf_counter() - start < 10
+
+
+# Scales a reply may name, with the range they state: 0 to 1, or another.
+_OTHER_SCALES = ["On a 1-10 scale,", "I rate on a scale of 10.\n", "(1 to 5 scale)"]
+_OTHER_SCALES += ["Using a 10-point scale:\n", "scale: 1-100;", "on a 1-5 Likert scale"]
+_UNIT_SCALES = ["On a 0-1 scale,", "on a scale of 0 to 1:\n", "[0, 1] scale."]
+
+
+def _carries_its_scale(text: str) -> bool:
+    """Whether a written score is a fraction or a percent."""
+    return any(
+        mark in text
+        for mark in ("/", "\uff0f", "%", "\uff05", "percent", "per cent", "out of")
+    )
+
+
+@settings(deadline=None)
+@given(
+    written=_in_any_script(),
+    scale=st.sampled_from(_OTHER_SCALES + _UNIT_SCALES),
+    after=st.booleans(),
+)
+@example(written=(Fraction(1), "1", True), scale="On a 1-10 scale,", after=False)
+@example(written=(Fraction(4, 5), "8/10", False), scale="On a 1-10 scale,", after=False)
+@example(written=(Fraction(7, 10), "0.7", False), scale="On a 0-1 scale,", after=False)
+def test_a_bare_score_is_refused_in_a_reply_that_names_another_scale(
+    written, scale, after
+):
+    """A reply that names, on any line, before or after its score, a scale
+    stated with a range other than 0 to 1 has its score refused when that
+    score is a bare number; a score that carries its scale (a fraction, `out
+    of`, a percent) is read exactly, and so is any score beside a 0-1 scale.
+
+    Regression: round 8d. "On a 1-10 scale, score: 1" read 1.0, the top of
+    a 0-1 scale: only a scale named after the number on its line refused
+    it."""
+    value, text, _ = written
+    reply = f"score: {text}\n{scale}" if after else f"{scale} score: {text}"
+    if scale in _OTHER_SCALES and not _carries_its_scale(text):
+        with pytest.raises(ValueError, match="scale other than 0 to 1"):
+            parse_score(reply)
+    else:
+        assert parse_score(reply) == float(value)
 
 
 # Text after a label that states no number.

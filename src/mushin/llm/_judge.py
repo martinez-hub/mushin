@@ -110,24 +110,34 @@ _LINE_END = rf"(?:[.!*_`)\]>\"'\u201d\u2019\u00bb]|{_BLANK})*(?:\n|\Z)"
 _LIST_ON = re.compile(rf"{_LISTED}(?:{_LISTED}|{_LINE_END})")
 # A number followed by `of` and a number ("1 of 5" may be a rank, "80% of
 # 10" a share: of what?), or by `out of` and no number it reads ("1 out of
-# ten"), is not a score; nor is one, neither a fraction nor a percent,
-# followed on its line by the word `scale` ("1 on a 1-10 scale", "7 on a
-# scale of 10"), unless that scale is 0 to 1 ("0.8 (on a 0-1 scale)", as the
-# default template asks for `score: <0-1>`): this cannot read another one.
+# ten"), is not a score. Nor is one that is neither a fraction nor a percent
+# when the word `scale` follows it on its line ("1 on a 1-10 scale", "7 on
+# a scale of 10"), or when the reply names, anywhere, a scale with a stated
+# range ("On a 1-10 scale, score: 1"), unless that scale is 0 to 1 ("0.8
+# (on a 0-1 scale)", as the default template asks for `score: <0-1>`): this
+# cannot read another one. A score that carries its scale ("8/10", "8 out
+# of 10", "80%") is read whatever scale the reply names, and the word alone
+# ("the scale of the problem") names none.
 _OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*of(?![^\W\d_]){_THEN_NUMBER}")
 _OUT_OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*out{_BLANK}+of(?![^\W\d_])")
 _SCALE = re.compile(r"\bscale\b")
-# A range of exactly 0 to 1 before `scale` ("a 0-1 scale", "a [0, 1]
-# scale", "a 0 to 1 point scale") or after it ("a scale of 0 to 1", "scale:
-# 0-1", "a scale from 0 to 1"); its ends are checked to be 0 and 1.
-_RANGE = (
-    rf"(?:[\[(]{_BLANK}*)?(?P<lo>\d+(?:[.{_POINTS}]\d+)?){_BLANK}*"
-    rf"(?:[{_DASHES}]|to|and|,|\.\.){_BLANK}*(?P<hi>\d+(?:[.{_POINTS}]\d+)?)"
-    rf"(?:{_BLANK}*[\])])?"
-)
-_UNIT_BEFORE = re.compile(rf"{_RANGE}{_BLANK}*(?:-?{_BLANK}*point{_BLANK}*)?\Z")
-_UNIT_AFTER = re.compile(
-    rf"scale{_BLANK}*(?:(?:of|from|between)(?![^\W_])|:)?{_BLANK}*{_RANGE}"
+# The numbers a scale is stated with, before `scale` or after it: a range
+# ("a 1-10 scale", "a 1 to 10 scale", "a [0, 1] scale", "a scale from 1 to
+# 10", "scale 1-10"), or its top where a word says it is one ("a 10-point
+# scale", "a scale of 10", "scale: 10"). A number alone beside the word
+# ("would scale 10x", "2 scale issues") states none. A range of exactly 0
+# to 1 (its ends are checked by value) is the scale a score is read on.
+_NUM = rf"\d+(?:[.{_POINTS}]\d+)?"
+_TO = rf"{_BLANK}*(?:[{_DASHES}]|to|and|,|\.\.){_BLANK}*"
+_RANGED = rf"(?:[\[(]{_BLANK}*)?(?P<lo>{_NUM}){_TO}(?P<hi>{_NUM})(?:{_BLANK}*[\])])?"
+_TOPPED = rf"(?P<lo>{_NUM})(?:{_TO}(?P<hi>{_NUM}))?"
+_SCALE_KINDS = "point|rating|likert|grading|scoring"  # "a 1-5 Likert scale"
+_KIND = rf"-?{_BLANK}*(?:{_SCALE_KINDS}){_BLANK}*"
+_STATED = (
+    re.compile(rf"{_RANGED}{_BLANK}*(?:{_KIND})?\Z"),  # searched up to `scale`
+    re.compile(rf"{_TOPPED}{_BLANK}*{_KIND}\Z"),
+    re.compile(rf"scale{_BLANK}*:?{_BLANK}*{_RANGED}"),  # matched at `scale`
+    re.compile(rf"scale{_BLANK}*(?:(?:of|from|between)(?![^\W_])|:){_BLANK}*{_TOPPED}"),
 )
 # What may follow a leading bare integer that is the whole reply, its
 # closing wrapper aside: blanks, Markdown marks, and a full stop or an
@@ -193,24 +203,34 @@ def _ends(lo: str, hi: str) -> bool:
 
 
 class _Scales:
-    """Where `scale` is in a reply, other than as a 0-1 scale, and where its
-    line breaks are, found once: whether such a scale follows a number on
-    its line is then a lookup, where searching the rest of the line from
-    each number made a reply with many on one line take time quadratic in
-    its length."""
+    """Where `scale` is in a reply, other than as a 0-1 scale, whether the
+    reply states another scale's range, and where its line breaks are,
+    found once: whether such a scale follows a number on its line is then a
+    lookup, where searching the rest of the line from each number made a
+    reply with many on one line take time quadratic in its length."""
 
-    __slots__ = ("breaks", "words")
+    __slots__ = ("breaks", "ranged", "words")
 
     def __init__(self, text: str) -> None:
-        self.words = []
+        self.words: list[int] = []  # `scale`, not stated as 0 to 1
+        self.ranged = False  # a scale stated with numbers other than 0 to 1
         for word in _SCALE.finditer(text):
             k = word.start()
-            before = _UNIT_BEFORE.search(text, max(0, k - 40), k)
-            after = _UNIT_AFTER.match(text, k)
-            if not any(
-                m is not None and _ends(m["lo"], m["hi"]) for m in (before, after)
-            ):
-                self.words.append(k)
+            before, kind, after, word_after = _STATED
+            stated = [
+                m
+                for m in (
+                    before.search(text, max(0, k - 60), k),
+                    kind.search(text, max(0, k - 60), k),
+                    after.match(text, k),
+                    word_after.match(text, k),
+                )
+                if m is not None
+            ]
+            if any(m["hi"] is not None and _ends(m["lo"], m["hi"]) for m in stated):
+                continue  # a 0-1 scale
+            self.words.append(k)
+            self.ranged = self.ranged or bool(stated)
         self.breaks = [m.start() for m in re.finditer("\n", text)]
 
     def follows(self, j: int) -> bool:
@@ -236,6 +256,8 @@ def _refused(text: str, m: re.Match, j: int, scales: _Scales) -> str:
     plain = m.group(0) == m["num"]  # neither a fraction nor a percent
     if plain and scales.follows(j):
         return "a number on a scale other than 0 to 1"
+    if plain and scales.ranged:
+        return "a bare number in a reply that names a scale other than 0 to 1"
     return ""
 
 
@@ -417,9 +439,13 @@ def parse_score(reply: str) -> float:
     A number followed by ``of`` and a number (``1 of 5``, ``80% of 10``), or
     by ``out of`` and no number this reads (``1 out of ten``), is refused;
     so is one that is neither a fraction nor a percent when its line goes
-    on to say ``scale``, unless that scale is 0 to 1 (``0.8 (on a 0-1
-    scale)`` reads 0.8, ``1 on a 1-10 scale`` is refused): this cannot
-    read another scale.
+    on to say ``scale``, or when the reply names anywhere, on any line,
+    before or after it, a scale stated with numbers (``On a 1-10 scale,
+    score: 1``, ``a scale of 10``, ``a 10-point scale``), unless that scale
+    is 0 to 1 (``0.8 (on a 0-1 scale)`` reads 0.8, ``1 on a 1-10 scale`` is
+    refused): this cannot read another scale. A score that carries its own
+    (``8/10``, ``8 out of 10``, ``80%``) is read whatever scale the reply
+    names, and the word alone (``the scale of the issue``) names none.
 
     Every ``score:`` (or ``score =``, ``score：``, ``score is:``) whose
     ``score`` has no letter or digit on either side (``final_score:``, not
@@ -539,7 +565,9 @@ def llm_judge(
     score raises ValueError rather than guessing: a number that runs on
     into more of one, or that a second number follows (`0,8`, `0.5.3`,
     `0.8 - 0.9`, `1 000`, `0.5, 0.6`, `0.5 x 2`), one on a scale it cannot
-    read (`1 of 5`, `1 on a 1-10 scale`; a 0-1 scale is read), a `score:`
+    read (`1 of 5`, `1 on a 1-10 scale`, a bare `score: 1` in a reply that
+    names a 1-10 scale anywhere; a 0-1 scale, and a score written as `8/10`
+    or `80%`, are read), a `score:`
     followed by no number and no other label that states one (`score:
     high`), or a leading bare integer followed by text (`"0 issues
     found"`)."""

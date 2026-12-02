@@ -399,10 +399,15 @@ being scored in part or guessed at:
 - a number followed by `of` and a number (`1 of 5`, perhaps a rank, or
   `80% of 10`), or by `out of` and no number (`1 out of ten`: number words are
   not read);
-- a number that is neither a fraction nor a percent on a line that goes on to
-  name a scale other than 0 to 1 (`1 on a 1-10 scale`): write it as `N/M` or
-  `N out of M`. A 0-1 scale is read (`0.8 (on a 0-1 scale)`,
-  `0.8 on a scale of 0 to 1`), as the prompt asks for `score: <0-1>`;
+- a number that is neither a fraction nor a percent, on a line that goes on
+  to say `scale` (`1 on a 1-10 scale`), or in a reply that names, on any line,
+  before or after the score, a scale stated with numbers other than 0 to 1
+  (`On a 1-10 scale, score: 1`, `a scale of 10`, `a 10-point scale`): write it
+  as `N/M` or `N out of M`, which is read whatever scale the reply names
+  (`On a 1-10 scale, score: 8/10` reads 0.8). A 0-1 scale is read
+  (`0.8 (on a 0-1 scale)`, `on a 0-1 scale, score: 0.7`), as the prompt asks
+  for `score: <0-1>`, and the word alone names no scale
+  (`the scale of the issue is small. score: 0.3` reads 0.3);
 - a `score:` followed by no number (`score: high`, `score: N/A`) when no other
   label states one: the reply used the label, so its leading `yes`/`no` is
   not read in its place;
