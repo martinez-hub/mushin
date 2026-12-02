@@ -498,7 +498,14 @@ Code written against hydra-zen's pieces keeps working in this release:
 
 Hydra configures logging for each sweep and its jobs: its `[HYDRA]` lines on
 the console, and a log file in each job's directory (`hydra.job_logging`;
-`run(with_log_configuration=False)` leaves logging alone). Once `run()`
+`run(with_log_configuration=False)` leaves logging alone). Each job's log
+files (every file handler of `hydra.job_logging`, a rotating one of your own
+included) are written in UTF-8 whatever the locale, a character the encoding
+cannot write escaped rather than the line dropped; where Windows' code page
+was used, a line holding an emoji (as Lightning's tips print) or most
+non-Latin text was lost with a `--- Logging error ---` message. A handler
+whose config names its `encoding` keeps it
+(`overrides=["hydra.job_logging.handlers.file.encoding=cp1252"]`). Once `run()`
 returns, your process's logging is as you set it, in a script or in a Hydra
 app, and your handlers stay open through the sweep, so a log file opened in
 mode `"w"` (`logging.basicConfig(filename=..., filemode="w")`) keeps getting

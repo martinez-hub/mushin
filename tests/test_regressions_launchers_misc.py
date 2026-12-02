@@ -1421,3 +1421,157 @@ def test_a_sweep_leaves_alone_every_logger_its_config_does_not_configure(
         assert lines.count("the library's line") == 2
         for i in range(3):
             assert lines.count(f"the script's line after sweep {i}") == 1
+
+
+#: A script run under a locale whose encoding is not UTF-8 (ASCII, as `C`
+#: gives, standing in for Windows' code page), its console in UTF-8. Its
+#: task logs `é` and, unless told not to, an emoji, as Lightning's tips do.
+#: It runs a sweep per case, with that case's overrides, and reports the
+#: locale's encoding.
+_JOB_LOG_SCRIPT = """
+import json, locale, logging, os, sys
+
+from mushin import multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+
+class W(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, emoji):
+        log = logging.getLogger("task")
+        log.info("accent \\u00e9")
+        if emoji:
+            log.info("tip \\U0001f4a1")
+        return dict(v=float(x))
+
+
+try:
+    # Hydra 1.4 builds a logging config's handler classes under the
+    # caller's execution whitelist (one outside its own, unchecked, warns);
+    # the launch carries it into each job.
+    from hydra.utils import execution_whitelist
+except ImportError:  # Hydra 1.3 has none
+    import contextlib
+
+    def execution_whitelist(*targets):
+        return contextlib.nullcontext()
+
+
+out = sys.argv[1]
+cases = json.loads(os.environ["CASES"])
+launcher = json.loads(os.environ["LAUNCHER"])
+for name, (overrides, emoji) in cases.items():
+    with execution_whitelist("logging.handlers.RotatingFileHandler"):
+        W().run(
+            x=multirun([1, 2]),
+            emoji=emoji,
+            working_dir=os.path.join(out, name),
+            overrides=overrides,
+            **launcher,
+        )
+print("REPORT:" + json.dumps({"locale": locale.getpreferredencoding(False)}))
+"""
+
+#: Each case's overrides, and whether its task logs the emoji.
+_JOB_LOG_CASES = {
+    # Hydra's default job logging: its `file` handler names no encoding.
+    "default": ([], True),
+    # The user's own encoding, which stays.
+    "latin-1": (["+hydra.job_logging.handlers.file.encoding=latin-1"], False),
+    # No file handler at all: nothing to set, and none is made.
+    "no file": (
+        [
+            "~hydra.job_logging.handlers.file",
+            "hydra.job_logging.root.handlers=[console]",
+        ],
+        True,
+    ),
+    # A rotating handler of the user's own, named otherwise.
+    "rotating": (
+        [
+            "+hydra.job_logging.handlers.rot={class:logging.handlers.RotatingFileHandler,filename:rot.log,maxBytes:1000000}",
+            "hydra.job_logging.root.handlers=[console,file,rot]",
+        ],
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_each_cells_job_log_is_written_in_utf8_whatever_the_locale(tmp_path, launcher):
+    """Under a locale whose encoding is not UTF-8, and under each launcher,
+    a task's `é` and emoji reach its cell's job log (Hydra's `file`
+    handler, and a rotating handler of the user's own named otherwise),
+    written in UTF-8, with no "--- Logging error ---"; a handler whose
+    config names its encoding (`latin-1`) keeps it, and gets no `errors`;
+    and a job logging config with no file handler is left as it is, no
+    handler added to it.
+
+    Regression: unreleased (found on Windows CI): Hydra's job log file
+    handler opens its file in the locale's encoding (cp1252) with strict
+    errors, so a line holding a character it lacks, such as Lightning's
+    tip emoji, was dropped with a "--- Logging error ---" message."""
+    import os
+    import subprocess
+    import sys
+
+    import yaml
+
+    script = tmp_path / "a_script.py"
+    script.write_text(_JOB_LOG_SCRIPT, encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("LC_")},
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONUTF8": "0",
+        "PYTHONIOENCODING": "utf-8",
+        "CASES": json.dumps(_JOB_LOG_CASES),
+        "LAUNCHER": json.dumps(launcher),
+    }
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8=0", str(script), str(out)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (report,) = [
+        json.loads(x[len("REPORT:") :])
+        for x in done.stdout.splitlines()
+        if x.startswith("REPORT:")
+    ]
+    # The case only stands where the locale's encoding lacks the emoji.
+    assert report["locale"].replace("-", "").lower() != "utf8", report
+    assert "Logging error" not in done.stdout + done.stderr
+    for name in _JOB_LOG_CASES:
+        for num in range(2):
+            cell = out / name / str(num)
+            hydra_cfg = yaml.safe_load(
+                (cell / ".hydra" / "hydra.yaml").read_text(encoding="utf-8")
+            )["hydra"]
+            handlers = hydra_cfg["job_logging"]["handlers"]
+            log = cell / "mushin_workflow.log"
+            if name == "latin-1":
+                assert handlers["file"]["encoding"] == "latin-1"
+                assert "errors" not in handlers["file"]
+                assert "accent \u00e9".encode("latin-1") in log.read_bytes()
+            elif name == "no file":
+                assert set(handlers) == {"console"}
+                assert not log.exists()
+                assert not any(
+                    ".encoding=" in text or ".errors=" in text
+                    for text in hydra_cfg["overrides"]["hydra"]
+                )
+            else:
+                files = {"file": log, "rot": cell / "rot.log"}
+                for handler in ("file", "rot") if name == "rotating" else ("file",):
+                    assert handlers[handler]["encoding"] == "utf-8"
+                    assert handlers[handler]["errors"] == "backslashreplace"
+                    written = files[handler].read_text(encoding="utf-8")
+                    assert "accent \u00e9" in written, handler
+                    assert "tip \U0001f4a1" in written, handler
