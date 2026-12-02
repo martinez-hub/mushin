@@ -821,7 +821,7 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        with _sweep_logging(hydra, launch_logging):
+        with _noting_loggers(hydra, launch_logging):
             jobs = hydra.multirun(
                 config_name=config_name,
                 task_function=task_function,
@@ -886,10 +886,10 @@ def sweep_dir(
     is written under. Hydra sets each job's from that job's own overrides,
     so it is read off the sweep's, as Hydra parses them
     (``hydra.overrides.task``), not listed: each swept key's whole value
-    (a dict-valued parameter's too, its shape taken from the values swept
-    and the default, so ``${opt.lr}`` is each job's), the node a swept
-    config group fills and its ``hydra.runtime.choices`` entry, the swept
-    entries of ``hydra.overrides.task`` (``seed=<mark>``), and what Hydra
+    (a dict-valued parameter's too, one mark in its place, so that
+    ``${opt.lr}`` fails on it), the node a swept config group fills and
+    its ``hydra.runtime.choices`` entry, the swept entries of
+    ``hydra.overrides.task`` (``seed=<mark>``), and what Hydra
     leaves unset (``???``) here and sets in each job (``hydra.job.num``,
     ``hydra.runtime.output_dir``). Hydra 1.3 writes
     ``hydra.job.override_dirname`` from the overrides as it composes (1.4
@@ -1045,11 +1045,13 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     """What each job of the sweep composed as ``cfg`` sets from its own
     overrides, given the sweep's swept overrides as Hydra parses them, each
     with the shape its value takes (`_shape`): the key of each swept
-    parameter (its whole value, shaped as the values swept and its default
-    are), and for a swept config group the node it fills (its package, or
-    its path; shaped as its default option is, where ``cfg`` composed one)
-    and its ``hydra.runtime.choices`` entry. ``loader`` is Hydra's config
-    loader, which knows the groups."""
+    parameter, whose whole value, a dict's too, is one mark (shaped as the
+    values swept, the mark of a dict would change with them: a grid
+    extended, or reordered by ``shuffle()``, and a hash of it named another
+    dir), and for a swept config group the node it fills (its package, or
+    its path; shaped as its default option is, where ``cfg`` composed one,
+    which the config fixes) and its ``hydra.runtime.choices`` entry.
+    ``loader`` is Hydra's config loader, which knows the groups."""
     from omegaconf import OmegaConf
 
     def default(key: str) -> Any:
@@ -1075,7 +1077,7 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
                 continue
             keys.append((node, _shape([default(node)])))
         else:
-            keys.append((name, _shape([default(name), *override.sweep_iterator()])))
+            keys.append((name, None))
     return keys
 
 
@@ -1105,28 +1107,26 @@ def _unset_keys(node: Any, key: str) -> Iterator[str]:
 
 
 @contextlib.contextmanager
-def _sweep_logging(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
-    """``hydra`` (the Hydra `initialized` made), as ``Hydra.multirun``
-    composes the sweep's config, noting in ``noted`` what that config's
-    logging configures (`LaunchLogging.note`), for `_callers_logging` to
-    undo once the launch is over, and writing each job's log files in
-    UTF-8 (`_job_logs_in_utf8`).
+def _noting_loggers(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
+    """``hydra`` (the Hydra `initialized` made) noting in ``noted``, as
+    ``Hydra.multirun`` composes the sweep's config, what that config's
+    logging configures (`LaunchLogging.note`), for
+    `_callers_logging` to leave as new loggers once the launch is over.
 
-    Done on the config ``multirun`` composes, through its own
-    ``compose_config``, rather than on one composed a second time, which
-    would cost each run() about as much again (and repeat what composing
-    warns). The attribute that does it lasts only until that call: a
-    launcher that sends Hydra's state to its jobs (joblib's) then sends
-    this Hydra as it was made. A Hydra whose multirun composed some other
-    way would do neither; tests/test_regressions_launchers_misc.py fails
-    on it."""
+    Read off the config ``multirun`` composes, through its own
+    ``compose_config``, rather than composed a second time, which would
+    cost each run() about as much again (and repeat what composing warns).
+    The attribute that does it lasts only until that call: a launcher that
+    sends Hydra's state to its jobs (joblib's) then sends this Hydra as it
+    was made. A Hydra whose multirun composed some other way would note
+    nothing, and leave such a logger as the launch set it;
+    tests/test_regressions_launchers_misc.py fails on it."""
     compose = hydra.compose_config
 
     def compose_noting(*args: Any, **kwargs: Any) -> Any:
         vars(hydra).pop("compose_config", None)
         cfg = compose(*args, **kwargs)
         noted.note(cfg)
-        _job_logs_in_utf8(cfg)
         return cfg
 
     hydra.compose_config = compose_noting
@@ -1134,96 +1134,6 @@ def _sweep_logging(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
         yield
     finally:
         vars(hydra).pop("compose_config", None)
-
-
-def _job_logs_in_utf8(cfg: Any) -> None:
-    """Each log file the jobs of the sweep composed as ``cfg`` write
-    (``hydra.job_logging``'s handlers whose class is ``logging.FileHandler``
-    or a subclass, rotating ones included), set to UTF-8 where its config
-    names no ``encoding``, with ``errors: backslashreplace`` where it names
-    no ``errors``.
-
-    A ``FileHandler`` given no encoding opens its file in the locale's:
-    on Windows its code page (cp1252), with strict errors, so a line
-    holding a character the code page lacks (an emoji, as Lightning's tips
-    print, or most non-Latin text) was dropped from the job's log (Hydra's
-    default ``<job_name>.log``) with a "--- Logging error ---" message.
-    A handler that names an encoding, one built by a factory (``()``, whose
-    arguments are its own), one whose class takes no such argument or
-    cannot be imported, and a config that is not given to ``dictConfig``
-    (``root`` null: ``hydra/job_logging=none``) are left as they are.
-
-    Each job composes its config anew from the sweep's Hydra overrides
-    (``load_sweep_config``, on every launcher, mushin's own included), not
-    from this config, so the settings are added there, as ``++`` overrides,
-    and to this config, whose ``multirun.yaml`` then says the same."""
-    import importlib
-    import inspect
-    import logging
-    import re
-
-    from omegaconf import OmegaConf, read_write
-
-    try:
-        if OmegaConf.select(cfg, "hydra.job_logging.root") is None:
-            return
-        handlers = OmegaConf.select(cfg, "hydra.job_logging.handlers")
-    except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
-        return
-    if not OmegaConf.is_dict(handlers):
-        return
-    added = []
-    for name in handlers:
-        if not isinstance(name, str):
-            continue
-        try:
-            handler = OmegaConf.select(cfg, f"hydra.job_logging.handlers.{name}")
-        except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
-            continue
-        if not (
-            re.fullmatch(r"[A-Za-z_][\w-]*", name)
-            and OmegaConf.is_dict(handler)
-            and "encoding" not in handler
-        ):
-            continue
-        try:
-            # As `dictConfig` resolves it: a module path, then attributes.
-            parts = str(handler["class"]).split(".")
-            found = importlib.import_module(parts[0])
-            for i, part in enumerate(parts[1:], start=1):
-                try:
-                    found = getattr(found, part)
-                except AttributeError:
-                    found = importlib.import_module(".".join(parts[: i + 1]))
-            params = inspect.signature(found).parameters
-        except Exception:  # noqa: BLE001 - dictConfig reports a class it cannot build
-            continue
-        if not (isinstance(found, type) and issubclass(found, logging.FileHandler)):
-            continue
-        takes = {
-            key
-            for key in ("encoding", "errors")
-            if key in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
-        }
-        values = {"encoding": "utf-8", "errors": "backslashreplace"}
-        for key in sorted(takes):
-            if key == "errors" and "errors" in handler:
-                continue
-            added.append((name, key, values[key]))
-    if not added:
-        return
-    with read_write(cfg.hydra):
-        for name, key, value in added:
-            OmegaConf.update(
-                cfg,
-                f"hydra.job_logging.handlers.{name}.{key}",
-                value,
-                merge=False,
-                force_add=True,
-            )
-            cfg.hydra.overrides.hydra.append(
-                f"++hydra.job_logging.handlers.{name}.{key}='{value}'"
-            )
 
 
 class LaunchLogging:
