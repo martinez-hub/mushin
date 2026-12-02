@@ -35,6 +35,8 @@ import hypothesis.strategies as st
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, assume, example, given, settings
+from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import MissingMandatoryValue
 
 from mushin import hydra_list, multirun
 from mushin.workflows import MultiRunMetricsWorkflow
@@ -354,6 +356,9 @@ def _with_zen_cfg(names: list[str], defaults: list[bool], at: int):
     at=st.integers(0, 3),
 )
 @example(names=["xyz"], defaults=[False, False, False], at=1)
+# CI's Hydra pre-release job drew it: the task's `items` got the bound
+# method `DictConfig.items` for its value (every such name: below).
+@example(names=["items"], defaults=[False, False, False], at=0)
 def test_a_task_taking_zen_cfg_runs_and_receives_the_config(
     tmp_path, names, defaults, at
 ):
@@ -414,6 +419,133 @@ def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
     else:
         with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
             run()
+
+
+# --- a task parameter named like one of DictConfig's methods ------------------------
+
+#: The names a DictConfig answers attribute access with before its keys: its
+#: public methods (`items`, `keys`, `get`, ...).
+_DICTCONFIG_METHODS = sorted(
+    name for name in dir(DictConfig) if not name.startswith("_")
+)
+
+#: How the task's parameter gets its value: swept or fixed by run(), onto a
+#: config that lacks the key (an override `+name=...`) or holds it
+#: (`name=...`); from the config alone, a value or `???`; or from neither,
+#: the parameter's default standing in, or none.
+_WAYS = {
+    "swept": [1, 2],
+    "config swept": [1, 2],
+    "fixed": [7],
+    "config fixed": [7],
+    "config": [5],
+    "config ???": None,
+    "default": [9],
+    "unprovided": None,
+}
+
+
+def _taking(name: str, has_default: bool):
+    """A workflow whose task takes ``name`` (with the default 9, or none)
+    and ``other``, and keeps the value it got for ``name`` in its cell's
+    dir."""
+
+    def task(**kwargs):
+        Path("seen.pkl").write_bytes(pickle.dumps(kwargs[name]))
+        return dict(v=0.0)
+
+    default = 9 if has_default else inspect.Parameter.empty
+    task.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default),
+            inspect.Parameter("other", inspect.Parameter.KEYWORD_ONLY),
+        ]
+    )
+    return type("W", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+
+
+@settings(**_TMP, max_examples=25)  # each example runs a sweep
+@given(
+    name=st.sampled_from(_DICTCONFIG_METHODS),
+    way=st.sampled_from(sorted(_WAYS)),
+    kind=st.sampled_from(["DictConfig", "dict"]),
+)
+@example(name="items", way="swept", kind="DictConfig")
+@example(name="keys", way="config fixed", kind="dict")
+@example(name="get", way="config ???", kind="DictConfig")
+@example(name="values", way="default", kind="dict")
+@example(name="pop", way="unprovided", kind="DictConfig")
+def test_a_task_parameter_named_like_a_dictconfig_method_gets_its_value(
+    tmp_path, name, way, kind
+):
+    """A task parameter named like a method of OmegaConf's DictConfig, run
+    over a config given as a DictConfig or a dict, gets its value in each
+    cell whichever way it is provided: swept or fixed by run() over a
+    config that lacks the key or holds it, from the config alone, or its
+    default; a `???` in the config fails the cell with
+    MissingMandatoryValue naming it, and a parameter nothing provides is
+    refused before launch, as for a parameter of any other name.
+    Regression: every release: zen read the job's config by attribute,
+    which finds the class's method first, so the task got the DictConfig's
+    bound method (a `???` passed unnoticed); and run() decided its override's
+    `+` by attribute too, so it wrote `items=...` onto a DictConfig lacking
+    `items`, and `+keys=...` onto a dict holding `keys` (any key of a dict),
+    each of which Hydra refuses."""
+    held = {"config swept": 0, "config fixed": 0, "config": 5, "config ???": "???"}
+    fields = {"other": 0, **({name: held[way]} if way in held else {})}
+    cfg = OmegaConf.create(fields) if kind == "DictConfig" else fields
+    passed = {
+        "swept": multirun([1, 2]),
+        "config swept": multirun([1, 2]),
+        "fixed": 7,
+        "config fixed": 7,
+    }
+    wd = _fresh(tmp_path) / "s"
+    run = lambda: _taking(name, has_default=way == "default")(cfg).run(  # noqa: E731
+        **({name: passed[way]} if way in passed else {}), working_dir=str(wd)
+    )
+    if way == "unprovided":
+        with pytest.raises(ValueError, match=rf"requires parameter\(s\) '{name}'"):
+            run()
+        assert not wd.exists()
+    elif way == "config ???":
+        with pytest.raises(MissingMandatoryValue, match=f"value: {name}\n"):
+            run()
+    else:
+        run()
+        assert [_seen(wd, job) for job in range(len(_WAYS[way]))] == _WAYS[way]
+
+
+@given(
+    name=st.sampled_from(_DICTCONFIG_METHODS),
+    held=st.sampled_from(["absent", "value", "None", "???", "interpolation"]),
+    kind=st.sampled_from(["dict", "DictConfig", "a struct DictConfig"]),
+)
+@example(name="items", held="absent", kind="DictConfig")
+@example(name="items", held="value", kind="dict")
+def test_an_override_is_appended_exactly_when_the_config_lacks_its_key(
+    name, held, kind
+):
+    """run() writes an override of a top-level key with Hydra's `+` (append)
+    exactly when the config it runs on lacks the key or holds None there:
+    Hydra refuses to append onto a key that holds a value, and to override
+    one the config lacks. Decided by the config's keys, for a key named like
+    a method of DictConfig too; a `???` or an interpolation is held and not
+    read (reading raises for each, and for an interpolation of a key that
+    only another override adds). Regression: every release: decided by
+    attribute, the method stood for the key in a DictConfig, and a dict's
+    keys were never found."""
+    from mushin.workflows import _cfg_missing_or_none
+
+    fields = {"other": 1}
+    if held != "absent":
+        values = {"value": 1, "None": None, "???": "???", "interpolation": "${nope}"}
+        fields[name] = values[held]
+    cfg = fields
+    if kind != "dict":
+        cfg = OmegaConf.create(fields)
+        OmegaConf.set_struct(cfg, kind == "a struct DictConfig")
+    assert _cfg_missing_or_none(cfg, name) is (held in ("absent", "None"))
 
 
 @pytest.mark.parametrize(

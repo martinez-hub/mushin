@@ -586,8 +586,21 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     must be resolved as a config *path*, not a literal attribute: a plain
     ``hasattr(cfg, "model.width")`` is always False, which would wrongly
     ``+``-append onto an existing nested field and make Hydra raise.
+
+    A top-level key of a mapping (a ``DictConfig``, a dict) is looked up
+    among its keys, which are not its attributes: ``hasattr`` missed every
+    key of a dict (``+x=...`` onto the ``x`` it holds, which Hydra refuses
+    to append), and found a ``DictConfig``'s own method for a key named
+    like one (``items``, ``keys``, ``get``, ...) that it lacks (``items=...``,
+    which Hydra refuses to override). A key holding ``???`` or an
+    interpolation counts as present and not None without being read, as
+    on a dataclass config, whose class attribute holds that text: a
+    present key needs no ``+``, and reading would raise for a ``???``, and
+    for an interpolation of a key that only another override adds.
     """
     if "." not in key:
+        if isinstance(cfg, Mapping):
+            return key not in cfg.keys() or _holds_none(cfg, key)
         return not hasattr(cfg, key) or getattr(cfg, key) is None
     from omegaconf import OmegaConf
 
@@ -598,6 +611,19 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     except Exception:  # noqa: BLE001 - unresolvable path -> treat as append
         return True
     return val is _missing or val is None
+
+
+def _holds_none(cfg: Mapping, key: str) -> bool:
+    """Whether the mapping ``cfg`` holds None at its key ``key``, as
+    written: a ``DictConfig``'s ``???`` or interpolation is not None, and
+    is not read (`_cfg_missing_or_none`)."""
+    from omegaconf import OmegaConf
+
+    if OmegaConf.is_config(cfg) and (
+        OmegaConf.is_missing(cfg, key) or OmegaConf.is_interpolation(cfg, key)
+    ):
+        return False
+    return cfg[key] is None
 
 
 def _format_dry_run(summary: Mapping[str, Any]) -> str:
@@ -4842,8 +4868,11 @@ class BaseWorkflow:
             place, then calls the task with the config fields its
             signature names, each config among them instantiated. Unlike
             hydra-zen's, it hands the task an escaped interpolation
-            (``\\${x}``) as the text ``${x}``. hydra-zen's ``zen`` may
-            still be passed. Specify `None` for no wrapper to be applied.
+            (``\\${x}``) as the text ``${x}``, and a parameter named like
+            one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
+            ...) the config's value, not that method. hydra-zen's ``zen``
+            may still be passed. Specify `None` for no wrapper to be
+            applied.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
@@ -8088,8 +8117,11 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             place, then calls the task with the config fields its
             signature names, each config among them instantiated. Unlike
             hydra-zen's, it hands the task an escaped interpolation
-            (``\\${x}``) as the text ``${x}``. hydra-zen's ``zen`` may
-            still be passed. Specify `None` for no wrapper to be applied.
+            (``\\${x}``) as the text ``${x}``, and a parameter named like
+            one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
+            ...) the config's value, not that method. hydra-zen's ``zen``
+            may still be passed. Specify `None` for no wrapper to be
+            applied.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
