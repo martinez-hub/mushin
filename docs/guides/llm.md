@@ -363,8 +363,10 @@ result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
 The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
-reads every `score: X` the reply states (they must agree), else a leading
-`yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
+reads every score the reply states, in every form it states one (a `score: X`
+label, a JSON object's `score`, a `<score>X</score>` element, a `### Score`
+heading), and reads the reply when they all agree; else a leading `yes`/`no`,
+else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
 `8/10`, `8 out of 10`, `8 (out of 10)`, `80%` or `80 percent`, and must lie in
 [0, 1]. Its digits may be any script's decimal digits (`０.８`, `٠.٨`), a
 fullwidth full stop or an Arabic decimal separator between two of them is a
@@ -376,11 +378,11 @@ brackets (`score: "0.8"`, `score: “0.8”`, `score: «0.8»`, `score: (0.8)`,
 (`**Score:** 0.8`, `` score: `0.8` ``, `**(0.8)**`), the label's colon or
 equals sign may be fullwidth (`score：0.8`), and a label may follow an
 underscore (`final_score: 0.8`) but not a letter or digit (`subscore:` is not
-a label). A label may name its scale before the colon: `Score (0-1): 0.75`
-reads 0.75, `Score out of 10: 7` reads 0.7, and another range
-(`Score (1-10): 7`) refuses a bare number, as a scale named elsewhere does,
-unless another label states a 0-1 score: a judge that echoes its raw score
-and then states the 0-1 one (`Score (1-10): 8` then `Score: 0.8`) reads 0.8.
+a label). An equation whose sides read equal states one score
+(`Score: 8/10 = 0.8` reads 0.8); one whose sides differ is refused. A label may
+name its scale before the colon: `Score (0-1): 0.75` reads 0.75,
+`Score out of 10: 7` reads 0.7, and another range (`Score (1-10): 7`) is a
+scale the reply names, as below.
 A Markdown heading `### Score` is read by the number on the next line; a bare
 integer there is read only when it ends its clause (`1`, `1.`,
 `1 - fully correct`), since `1 issue found` is a count.
@@ -400,16 +402,38 @@ followed by `Accuracy score 1, style score 0.6`, the verdict or the labelled
 score is the reply's, and `score 0.8 because it is good` is refused;
 `a high score` states none.
 
-A reply that opens with a JSON object with a top-level `score` key, as a
-JSON-mode judge writes it (in a code fence or not), is read by that value, a
-number or text read as above, and its other keys (its reasons) and any prose
-after it are not read: `{"score": 0.7, "reason": "..."}` reads 0.7. A reply
-with one `<score>...</score>` element is read by its content. A `score:` label
-elsewhere in such a reply must state the same score, or the reply is refused,
-and so is a JSON object that states its `score` key twice. Any line break, a
-Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line as
-`\n` does; a JSON reply is read as written first, since a JSON string may
-hold a Unicode line separator.
+A JSON object anywhere in the reply, as a JSON-mode judge writes it (in a
+code fence or not, before or after prose), states the score of each `score`
+key it holds, in any case (`Score`, `SCORE`, but not `accuracy_score`) and at
+any depth: a number, or a string holding one number. Its other keys (its
+reasons) are not read: `{"score": 0.7, "reason": "A score of 1 would
+need..."}` reads 0.7, and a nested sub-score must agree with it. A
+`<score>...</score>` element states the one number it holds, and is not read
+for labels either. Text that is not valid JSON (`{"score": 0.8,}`, with its
+trailing comma) is read as prose, so its `"score": 0.8` is a label; valid JSON
+is not, so no statement counts twice. Every statement of the reply counts the
+same, wherever it is: a judge that corrects itself (`{"score": 0.4}`, then
+`<score>0.9</score>` or `Overall, the score is 0.9.`) states two scores and is
+refused, as is `{"score": 0.8, "Score": 0.9}`, and so is a JSON object that
+states its `score` key twice. Any line break, a Windows `\r\n`, a lone `\r`
+or a Unicode line separator, ends a line as `\n` does; JSON is read as written
+first, since a JSON string may hold a Unicode line separator. A reply holding
+more malformed JSON than the parser reads (hundreds of objects that fail to
+decode) is refused, and its error says that the JSON decoding budget ran out.
+
+A scale the reply names (on any line, before or after its score, or in a
+label's header), stated with numbers other than 0 to 1 (`a 1-10 scale`,
+`a scale from 1 to 10`, `Score (1-10):`, or its top alone, `a scale of 10` or
+`a 10-point scale`, read as 1 to the top), puts a bare number inside it in
+doubt: such a number may be a score on that scale, not on 0 to 1. It is left
+out when another statement is read (`Score (1-10): 8` then `Score: 0.8` reads
+0.8), and refused alone (`On a 1-10 scale, score: 1`,
+`{"score": 1}` beside `I rated this on a 1-10 scale.`). A number outside the
+range cannot be on that scale and is read (`0.8` beside a 1-10 scale), as is
+a score that carries its scale (`8/10`, `8 out of 10`, `80%`) and any score
+beside a 0-1 scale (`0.8 (on a 0-1 scale)`), as the prompt asks for
+`score: <0-1>`. The word alone names no scale
+(`the scale of the issue is small. score: 0.3` reads 0.3).
 
 A reply it cannot read as exactly one score raises a `ValueError` rather than
 being scored in part or guessed at:
@@ -418,7 +442,7 @@ being scored in part or guessed at:
   followed by a digit (a superscript too: `0.9²`), by punctuation and a digit
   (`0,8`, `0.5.3`, `1:2`), by blanks and a number (`0.5 0.9`, `1 000`), by a
   slash, a range or `to`/`or` and a number (`8 / 10 / 2`, `0.8 - 0.9`,
-  `0.7 to 0.8`), by an operator and a number (`0.5 x 2`, `8/10 = 0.8`), by a
+  `0.7 to 0.8`), by an operator and a number (`0.5 x 2`, `8/10 = 0.9`), by a
   spaced exponent (`0.8 E5`), or by a range mark that ends its line (`0.8 -`
   with `0.9` on the next). A blank is any horizontal whitespace, a no-break
   space included, but not a line break, so a list item may follow the score
@@ -429,20 +453,17 @@ being scored in part or guessed at:
 - a number followed by `of` and a number (`1 of 5`, perhaps a rank, or
   `80% of 10`), or by `out of` and no number (`1 out of ten`: number words are
   not read);
-- a number that is neither a fraction nor a percent, on a line that goes on
-  to say `scale` (`1 on a 1-10 scale`), or in a reply that names, on any line,
-  before or after the score, a scale stated with numbers other than 0 to 1
-  (`On a 1-10 scale, score: 1`, `a scale of 10`, `a 10-point scale`): write it
-  as `N/M` or `N out of M`, which is read whatever scale the reply names
-  (`On a 1-10 scale, score: 8/10` reads 0.8). A 0-1 scale is read
-  (`0.8 (on a 0-1 scale)`, `on a 0-1 scale, score: 0.7`), as the prompt asks
-  for `score: <0-1>`, and the word alone names no scale
-  (`the scale of the issue is small. score: 0.3` reads 0.3);
+- a bare number inside a scale the reply names other than 0 to 1, when no
+  other statement is read (above): write it as `N/M` or `N out of M`, which is
+  read whatever scale the reply names (`On a 1-10 scale, score: 8/10` reads
+  0.8);
 - a `score:` followed by no number (`score: high`, `score: N/A`) when no other
   label states one: the reply used the label, so its leading `yes`/`no` is
   not read in its place;
-- two labelled values that differ
-  (`relevance_score: 0.3, fluency_score: 0.9`);
+- two statements that differ, in whatever forms
+  (`relevance_score: 0.3, fluency_score: 0.9`, `{"score": 0.4}` then
+  `<score>0.9</score>`), and a statement whose number is refused, beside
+  statements that agree or not (`<score>0.8</score>` then `Score: 0.8-0.85`);
 - a leading bare integer followed by text, wrapped or not (`"0 issues found"`,
   `"(1) The answer..."`, more likely a count or a numbered list).
 
