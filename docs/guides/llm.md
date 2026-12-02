@@ -363,15 +363,38 @@ result = compare_llms(systems, data, metric=metric, seeds=range(5))
 The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
 reads every `score: X` the reply states (they must agree), else a leading
 `yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
-`8/10` or `80%`, and must lie in [0, 1]. Markdown emphasis around the label or
-the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``), and a label may
-follow an underscore (`final_score: 0.8`) but not a letter or digit
-(`subscore:` is not a label). A reply it cannot read as exactly one score
-raises a `ValueError` rather than being scored in part: a number that runs on
-into more of one (`0,8`, `0.5.3`, `0.8-0.9`), two labelled values that differ
-(`relevance_score: 0.3, fluency_score: 0.9`), or a leading bare integer
-followed by text (`"0 issues found"`, more likely a count). Pass your own
-`parse=` for another reply format or scale.
+`8/10`, `8 out of 10`, `8 (out of 10)`, `80%` or `80 percent`, and must lie in
+[0, 1]. Its digits may be any script's decimal digits (`０.８`, `٠.٨`), a
+fullwidth full stop between two of them is a point, and a minus sign (`−`) or
+a fullwidth hyphen-minus directly before a digit reads as `-`. It may be
+wrapped once in quotes, parentheses, brackets or angle brackets
+(`score: "0.8"`, `score: (0.8)`, `score: <0.8>`). Markdown emphasis around the
+label or the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``,
+`**(0.8)**`), the label's colon or equals sign may be fullwidth
+(`score：0.8`), and a label may follow an underscore (`final_score: 0.8`) but
+not a letter or digit (`subscore:` is not a label).
+
+A reply it cannot read as exactly one score raises a `ValueError` rather than
+being scored in part or guessed at:
+
+- a number that runs on into more of one: followed by a digit (a superscript
+  too: `0.9²`), by punctuation and a digit (`0,8`, `0.5.3`, `1:2`), by blanks
+  and a number (`0.5 0.9`, `1 000`), or by a slash, a range or `to`/`or` and a
+  number (`8 / 10 / 2`, `0.8 - 0.9`, `0.7 to 0.8`). A blank is any horizontal
+  whitespace, a no-break space included, but not a line break, so a list item
+  may follow the score on the next line;
+- a number that is neither a fraction nor a percent, followed by `of` and a
+  number (`1 of 5`, perhaps a rank) or on its line by the word `scale`
+  (`1 on a 1-10 scale`): write it as `N/M` or `N out of M`;
+- a `score:` followed by no number (`score: high`, `score: N/A`) when no other
+  `score:` states one: the reply used the label, so its leading `yes`/`no` is
+  not read in its place;
+- two labelled values that differ
+  (`relevance_score: 0.3, fluency_score: 0.9`);
+- a leading bare integer followed by text (`"0 issues found"`, more likely a
+  count).
+
+Pass your own `parse=` for another reply format or scale.
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
