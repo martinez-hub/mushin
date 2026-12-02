@@ -412,7 +412,13 @@ one number. Its other keys (its reasons) are not read:
 nested in another key scores a part, and is not read either, so a reply whose
 only `score` is nested (`{"criteria": [{"score": 1}], "overall_score": 0.4}`)
 is refused. Two top-level keys must agree (`{"score": 0.8, "Score": 0.9}` is
-refused), and a JSON object that states its `score` key twice is refused.
+refused), and a JSON object that states its `score` key twice is refused. Its
+keys and strings, at any depth, may name a scale as prose does (below):
+`{"score": 1, "scale": "1-10"}` names a 1-10 scale, as `Scale used: 1-10`
+does, and is refused. The reply is read leniently about line breaks, as
+json's `strict=False` is about control characters: a Unicode line separator,
+a form feed or a vertical tab, between tokens or in a string, is read as a
+space.
 
 Any other `{...}` in a reply, JSON or not, quotes something: the candidate's
 output, the reference, a dict or a code block. It is neither a statement of
@@ -422,12 +428,21 @@ is wrong.` reads 0.0, from its verdict, and a JSON object beside other text
 states nothing, even when the judge wrote it as its own:
 `{"score": 0.4}` then `<score>0.9</score>` reads 0.9, and two JSON objects (a
 judge that corrects itself) are refused, since the reply then states no
-score. A `<score>...</score>` element states the one number it holds,
-wherever it is, and is not read for labels. Every other statement of the
-reply counts the same, wherever it is: `<score>0.4</score>` then
-`Overall, the score is 0.9.` states two scores and is refused. Any line break,
-a Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line as
-`\n` does.
+score. A reply that is one brace block and not JSON quotes nothing, and is
+read as text: `{score: 0.6}` reads 0.6, where `No. Its config is {score: 1}`
+reads 0.0.
+
+A `<score>...</score>` element states the one number it holds when it stands
+alone on its lines: nothing but blanks and Markdown marks shares its first and
+last line (`<score>0.8</score>`, `**<score>0.8</score>**`, or
+`<reasoning>...</reasoning>` then `<score>0.8</score>` on the next line). In a
+line of other text it quotes something, as a `{...}` does:
+`No. The prediction <score>0.9</score> is wrong.` reads 0.0, and a reply of
+one line, `<reasoning>...</reasoning><score>0.8</score>`, is refused. Every
+statement of the reply counts the same, wherever it is: `<score>0.4</score>`
+then `Overall, the score is 0.9.` states two scores and is refused. Any line
+break, a Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line
+as `\n` does.
 
 A scale the reply names (on any line, before or after its score, or in a
 label's header), stated with numbers other than 0 to 1 (`a 1-10 scale`,

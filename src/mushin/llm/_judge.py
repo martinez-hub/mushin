@@ -609,26 +609,33 @@ def parse_score(reply: str) -> float:
     JSON object, whole (in a code fence or not), states the score of its
     top-level ``score`` key, in any case (``Score``, ``SCORE``; not
     ``accuracy_score``): a number, or a string holding one number. Its other
-    values, a ``score`` nested in another key among them, are not read. Any
-    other ``{...}`` in a reply, JSON or not, quotes something (the candidate's
-    output, the reference): it is neither a statement nor read for labels or
-    scales, and a quoted key (``"score": 0.9``) is never a label, so ``No. The
-    prediction {"label": "POSITIVE", "score": 0.99} is wrong.`` reads 0.0, and
-    ``{"score": 0.4}`` then ``<score>0.9</score>`` reads 0.9. A
-    ``<score>...</score>`` element states the one number it holds, wherever it
-    is (not read for labels), and the labels and headings below theirs. The
-    reply is read when every statement agrees (the same value, or the same
-    float) and refused when any two differ, a JSON object with ``score`` and
-    ``Score`` keys that differ among them; a statement whose number is refused
-    refuses the reply, and so does a JSON ``score`` key stated twice. An
-    equation whose sides agree as two statements do states one value (``8/10 =
-    0.8``); one whose sides differ is refused (``5/6 = 0.83``). A scale the
-    reply names other than 0 to 1, anywhere but in a quotation (``a 1-10
-    scale``, ``a scale of 10``, read as 1 to 10, or a label's ``(1-10)``),
-    puts a bare number inside its range in doubt, and the reply is refused,
-    whatever else it states (``Score (1-10): 8`` then ``Score: 0.8``); a
-    number outside the range (``0.8``) is read. Any line break (CR LF, CR,
-    U+2028, ...) ends a line, as a line feed does.
+    values, a ``score`` nested in another key among them, are not read, though
+    its keys and strings may name a scale as prose does (``{"score": 1,
+    "scale": "1-10"}`` is refused). It is read leniently about line breaks, as
+    json's ``strict=False`` is about control characters: a Unicode line
+    separator, a form feed or a vertical tab, between tokens or in a string,
+    is a space. Any other ``{...}`` in a reply, JSON or not, quotes something
+    (the candidate's output, the reference): it is neither a statement nor
+    read for labels or scales, and a quoted key (``"score": 0.9``) is never a
+    label, so ``No. The prediction {"label": "POSITIVE", "score": 0.99} is
+    wrong.`` reads 0.0, and ``{"score": 0.4}`` then ``<score>0.9</score>``
+    reads 0.9; a reply that is one brace block and not JSON is read as text
+    (``{score: 0.6}`` reads 0.6). A ``<score>...</score>`` element states the
+    one number it holds when nothing but blanks and Markdown marks shares its
+    first and last line; in a line of other text it is a quotation (``No. The
+    prediction <score>0.9</score> is wrong.`` reads 0.0). The labels and
+    headings below state theirs. The reply is read when every statement agrees
+    (the same value, or the same float) and refused when any two differ, a
+    JSON object with ``score`` and ``Score`` keys that differ among them; a
+    statement whose number is refused refuses the reply, and so does a JSON
+    ``score`` key stated twice. An equation whose sides agree as two
+    statements do states one value (``8/10 = 0.8``); one whose sides differ is
+    refused (``5/6 = 0.83``). A scale the reply names other than 0 to 1,
+    anywhere but in a quotation (``a 1-10 scale``, ``a scale of 10``, read as
+    1 to 10, or a label's ``(1-10)``), puts a bare number inside its range in
+    doubt, and the reply is refused, whatever else it states (``Score (1-10):
+    8`` then ``Score: 0.8``); a number outside the range (``0.8``) is read.
+    Any line break (CR LF, CR, U+2028, ...) ends a line, as a line feed does.
 
     Every ``score:`` (or ``score =``, ``score：``, ``score is:``) whose
     ``score`` has no letter or digit on either side (``final_score:``, not
@@ -663,10 +670,13 @@ def parse_score(reply: str) -> float:
     #
     # JSON is the judge's own only when it is the whole reply (in a code
     # fence or not): then its top-level `score` is the statement, and
-    # nothing else in it is read. Any other `{...}` in a reply quotes
-    # someone else's (the candidate's output, the reference), and is
-    # neither a statement nor read for labels or scales.
-    found = _json_reply(reply)
+    # nothing else in it is read, though its keys and strings may name a
+    # scale. Any other `{...}` in a reply quotes someone else's (the
+    # candidate's output, the reference), and is neither a statement nor
+    # read for labels or scales; a brace block that is the whole reply and
+    # not JSON (`{score: 0.6}`) quotes nothing, and is read as text.
+    body = _body(reply)
+    found = _json_object(body)
     if found is not None:
         statements = [
             _json_statement(v, reply) for k, v in found.items() if _score_key(k)
@@ -674,13 +684,15 @@ def parse_score(reply: str) -> float:
         if not statements:
             raise _unparsed(reply, " (its JSON object has no top-level `score`)")
         text, unstated = "", []
-        ranges = _Ranges("\n".join(reply.splitlines()).lower())
+        ranges = _Ranges(_json_text(found))
     else:
-        text = _unquoted("\n".join(reply.splitlines())).lower()
+        text = "\n".join(reply.splitlines())
+        if _quotations(body) != [(0, len(body))]:
+            text = _put_out(text, _quotations(text))
+        # `<score>` elements: one alone on its lines states the one number
+        # it holds; one in a line of other text is a quotation.
+        statements, text = _elements(text.lower(), reply)
         ranges = _Ranges(text)
-        # `<score>` elements, their content one number, then out of the text.
-        statements = [_lone(m[1], reply) for m in _XML.finditer(text)]
-        text = _XML.sub("\n", text)
         labelled, unstated = _labels(text, reply, ranges)
         statements += labelled
     if statements:
@@ -787,29 +799,64 @@ _FENCE = re.compile(r"```[^\s`]*\s(.*?)```", re.S)
 _JSON_BREAKS = dict.fromkeys((0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029), " ")
 
 
-def _json_reply(reply: str) -> dict[str, Any] | None:
-    """The reply as a JSON object, when it is one, whole (in a code fence
-    or not); else None. One decode of the whole text: a JSON object inside
-    other text is a quotation (`_unquoted`), so none is looked for there."""
+def _body(reply: str) -> str:
+    """The reply as JSON would be read from it: stripped, out of a code
+    fence, and with the line breaks JSON does not take as whitespace read
+    as spaces. JSON is so read leniently about line breaks, as json's
+    ``strict=False`` is about control characters in strings: a Unicode
+    line separator, a form feed or a vertical tab, between tokens or in a
+    string, is a space (a string's text is not read)."""
     text = reply.strip().translate(_JSON_BREAKS)
     if (fence := _FENCE.fullmatch(text)) is not None:
-        text = fence[1]
-    if not text.lstrip().startswith("{"):
+        text = fence[1].strip()
+    return text
+
+
+def _json_object(body: str) -> dict[str, Any] | None:
+    """``body`` (`_body`) as a JSON object, when it is one, whole; else
+    None. One decode of the whole text: a JSON object inside other text is
+    a quotation (`_quotations`), so none is looked for there."""
+    if not body.startswith("{"):
         return None
     try:
-        found = _DECODER.decode(text)
+        found = _DECODER.decode(body)
     except (ValueError, RecursionError):
         return None
     return found if isinstance(found, dict) else None
 
 
-def _unquoted(text: str) -> str:
-    """``text`` with each ``{...}`` in it (braces counted, so a nested one
-    is part of the outer) put out as a line break: a JSON object, a dict or
-    a code block inside a reply quotes something (the candidate's output,
-    the reference), and what it holds is no statement of the judge's
-    ('No. The prediction {"label": "POSITIVE", "score": 0.99} is wrong.'
-    reads 0.0). A ``{`` never closed quotes nothing."""
+def _json_text(found: dict[str, Any]) -> str:
+    """A JSON reply's keys and values, at any depth, as lines of text
+    (``scale: 1-10``, a key's underscores as spaces, a list of numbers as
+    ``[1, 10]``), lowercased: the text its scales are named in, as a
+    reply's prose names them (``{"score": 1, "scale": "1-10"}`` names a
+    1-10 scale, as ``Scale used: 1-10`` does)."""
+    lines: list[str] = []
+    todo: list[tuple[str, Any]] = [("", found)]
+    while todo:
+        key, item = todo.pop()
+        if isinstance(item, dict):
+            todo += reversed([(k.replace("_", " "), v) for k, v in item.items()])
+        elif (
+            isinstance(item, list)
+            and item
+            and all(type(v) is _JsonNumber for v in item)
+        ):
+            lines.append(f"{key}: [{', '.join(item)}]")
+        elif isinstance(item, list):
+            todo += reversed([(key, v) for v in item])
+        elif isinstance(item, str):  # a string, or a number as written
+            lines.append(f"{key}: {item}")
+    return "\n".join("\n".join(lines).splitlines()).lower()
+
+
+def _quotations(text: str) -> list[tuple[int, int]]:
+    """Where each ``{...}`` in ``text`` is (braces counted, so a nested one
+    is part of the outer): a JSON object, a dict or a code block inside a
+    reply quotes something (the candidate's output, the reference), and
+    what it holds is no statement of the judge's ('No. The prediction
+    {"label": "POSITIVE", "score": 0.99} is wrong.' reads 0.0). A ``{``
+    never closed quotes nothing."""
     spans: list[tuple[int, int]] = []  # the quotations closed so far
     opened: list[int] = []
     for m in re.finditer("[{}]", text):
@@ -820,14 +867,44 @@ def _unquoted(text: str) -> str:
             while spans and spans[-1][0] > at:  # inside this one
                 spans.pop()
             spans.append((at, m.end()))
-    if not spans:
-        return text
+    return spans
+
+
+def _put_out(text: str, spans: list[tuple[int, int]]) -> str:
+    """``text`` with each quotation in ``spans`` put out as a space, not a
+    line break: the text around it stays on its line, so a label with no
+    colon after it ('The output was {"x": 1} score 0.4') stays in its line
+    of prose rather than opening one."""
     kept, done = [], 0
     for at, end in spans:
-        kept += [text[done:at], "\n"]
+        kept += [text[done:at], " "]
         done = end
     kept.append(text[done:])
     return "".join(kept)
+
+
+def _elements(text: str, reply: str) -> tuple[list[_Statement], str]:
+    """The statements of the `<score>` elements in ``text`` that stand
+    alone on their lines (nothing but blanks and Markdown marks shares an
+    element's first and last line), and ``text`` with every element put
+    out. An element in a line of other text quotes something ('No. The
+    prediction <score>0.9</score> is wrong.' reads 0.0), as a JSON object
+    in prose does, and is neither a statement nor read for labels."""
+    lines = _Lines(text)
+    stated: list[_Statement] = []
+    kept, done = [], 0
+    for m in _XML.finditer(text):
+        first, last = lines.line(m.start())[0], lines.line(m.end())[1]
+        alone = _PAD.fullmatch(text, first, m.start()) and _PAD.fullmatch(
+            text, m.end(), last
+        )
+        if alone:
+            stated.append(_lone(m[1], reply))
+        # A quotation goes as a space, as a `{...}` does (`_put_out`).
+        kept += [text[done : m.start()], "\n" if alone else " "]
+        done = m.end()
+    kept.append(text[done:])
+    return stated, "".join(kept)
 
 
 def _score_key(key: str) -> bool:
@@ -993,8 +1070,9 @@ def llm_judge(
     The default `parse` reads every score the reply states, which must all
     agree: the top-level `score` of a reply that is one JSON object, in any
     case (`{"score": 0.7}`, `{"Score": 0.7}`; JSON beside other text is a
-    quotation and is not read), a
-    `<score>X</score>` element, and a `score: X` label (`final_score:`, a
+    quotation and is not read), a `<score>X</score>` element alone on its
+    line (in a line of other text it is a quotation too), and a `score: X`
+    label (`final_score:`, a
     fullwidth `score：`, `Score (0-1): X`, `Score out of 10: X`, a `###
     Score` heading and Markdown emphasis such as `**score:** X` count, and
     so do `score is X`, `score of X` and `score X` alone on their line, as
