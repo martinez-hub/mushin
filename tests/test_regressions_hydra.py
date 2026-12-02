@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import itertools
 import pickle
 import string
@@ -750,8 +751,8 @@ def test_a_working_dir_that_changes_a_per_job_value_is_refused(tmp_path, case):
 
 
 #: A working_dir the same in every job, through a resolver that changes
-#: what it reads, with the dir each names under `runs/` (None for `now`),
-#: and the Hydra it needs.
+#: what it reads, with the dir each names under `runs/` (`now` under a
+#: stopped clock, `_FrozenNow`), and the Hydra it needs.
 _SAME_IN_EVERY_JOB = {
     "hashed idiom": (
         "${mushin_regress_hash:${hydra:job.override_dirname}}",
@@ -766,8 +767,18 @@ _SAME_IN_EVERY_JOB = {
         "1.4",
     ),
     "upper-cased fixed value": ("${mushin_regress_upper:${lr}}", [], "0.5", None),
-    "year": ("${now:%Y}", [], None, None),
+    "year": ("${now:%Y}", [], "1999", None),
 }
+
+
+class _FrozenNow(datetime.datetime):
+    """A clock stopped at noon on 15 June 1999, for Hydra's `now` resolver:
+    a fresh run and its resume then name the same year by construction,
+    whenever the test runs."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls(1999, 6, 15, 12, 0, 0, tzinfo=tz)
 
 
 @pytest.mark.parametrize("case", list(_SAME_IN_EVERY_JOB))
@@ -776,9 +787,9 @@ def test_a_working_dir_that_changes_only_the_sweeps_values_is_one_dir(tmp_path, 
     job (Hydra's idiom leaving out every swept key, hashed; a fixed value,
     upper-cased), or Hydra's `now`, which it caches, resolves the same each
     time: run() accepts it, every cell runs under the one dir, and a resume
-    reuses every cell."""
-    import datetime
-
+    reuses every cell. Hydra's clock is stopped (`_FrozenNow`), so that the
+    run and its resume read the same year."""
+    import hydra.core.utils
     from hydra_zen import make_config
 
     spelling, overrides, name, needs = _SAME_IN_EVERY_JOB[case]
@@ -788,6 +799,9 @@ def test_a_working_dir_that_changes_only_the_sweeps_values_is_one_dir(tmp_path, 
     ran = []
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
         mp.chdir(cwd)
+        # `now` reads `datetime` from Hydra's module when it is called, on
+        # every Hydra (`setup_globals`).
+        mp.setattr(hydra.core.utils, "datetime", _FrozenNow)
         for _ in range(2):
             _COUNTED_LR.clear()
             wf = _CountedLr(make_config(seed=0, lr=0.0))
@@ -800,7 +814,6 @@ def test_a_working_dir_that_changes_only_the_sweeps_values_is_one_dir(tmp_path, 
             )
             ran.append((wf.working_dir, sorted(_COUNTED_LR)))
     (first, cells), (resumed, again) = ran
-    name = name or str(datetime.date.today().year)
     assert first == resumed == (cwd / "runs" / name).resolve()
     assert cells == [(0, 0.5), (1, 0.5), (2, 0.5)]
     assert again == []
