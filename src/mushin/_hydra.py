@@ -888,18 +888,27 @@ def sweep_dir(
     (``hydra.overrides.task``), not listed: each swept key's whole value
     (a dict-valued parameter's too, so ``${opt.lr}`` is each job's), the
     node a swept config group fills and its ``hydra.runtime.choices``
-    entry, and ``hydra.overrides.task`` itself, which is the sweep's spec
-    here and each job's own overrides in its config (Hydra 1.4's
-    ``${hydra_override_dirname:}`` reads it, and 1.3 writes
-    ``hydra.job.override_dirname`` from it); and what Hydra leaves unset
-    (``???``) here and sets in each job (``hydra.job.num``,
-    ``hydra.runtime.output_dir``). Each is replaced, for this resolution
-    only, by an interpolation of a key no config has, so that reading it
-    fails however it is read: Hydra's ``hydra`` resolver selects an unset
-    value as None, and ``${hydra:runtime.output_dir}/s`` resolved to
-    ``None/s``; an ``oc.select`` would take its default; a swept group's
-    default named the dir every cell ran under. A dir whose text holds one
-    of those interpolations, read without resolving it, read one too.
+    entry, and what Hydra leaves unset (``???``) here and sets in each job
+    (``hydra.job.num``, ``hydra.runtime.output_dir``). Each is replaced, for
+    this resolution only, by an interpolation of a key no config has, so
+    that reading it fails however it is read: Hydra's ``hydra`` resolver
+    selects an unset value as None, and ``${hydra:runtime.output_dir}/s``
+    resolved to ``None/s``; an ``oc.select`` would take its default; a
+    swept group's default named the dir every cell ran under.
+
+    The overrides themselves (``hydra.overrides.task``) are the sweep's
+    spec here and each job's own in its config, but only in their swept
+    entries: a dir named by the overrides with every swept key excluded,
+    Hydra's idiom for one dir per sweep, is the same dir in every job. So
+    only the swept entries are marked, their value replaced by a token
+    (``seed=<token>``): Hydra 1.4's ``${hydra_override_dirname:}`` copies
+    an entry's text, unresolved, so a mark there shows as the token in the
+    dir, not as an error. Hydra 1.3 writes ``hydra.job.override_dirname``
+    from them as it composes (1.4 defines it by that resolver): with
+    ``hydra.job.config.override_dirname.exclude_keys`` covering every swept
+    key it holds only the fixed entries, the same in every job; else it is
+    marked. A dir whose text holds a mark, read without resolving it, read
+    one too.
 
     Raises `UnresolvedSweepDir` where the sweep's config cannot resolve it,
     naming what it read that only each job's holds; a compose that fails
@@ -927,13 +936,33 @@ def sweep_dir(
         )
         if hydra_at_least_14() and cfg.hydra.mode is None:
             cfg.hydra.mode = RunMode.MULTIRUN  # as 1.4's multirun sets it
+        from hydra.core.override_parser.overrides_parser import OverridesParser
+
+        task = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
+        swept = [
+            (i, override)
+            for i, override in enumerate(OverridesParser.create().parse_overrides(task))
+            if override.is_sweep_override()
+        ]
         per_job = [
             *_unset_keys(OmegaConf.to_container(cfg.hydra, resolve=False), "hydra"),
-            "hydra.overrides.task",
-            "hydra.job.override_dirname",
-            *_swept_keys(cfg, global_hydra.config_loader()),
+            *_swept_keys(
+                [override for _, override in swept], global_hydra.config_loader()
+            ),
         ]
+        try:
+            excluded = OmegaConf.select(
+                cfg, "hydra.job.config.override_dirname.exclude_keys"
+            )
+        except Exception:  # noqa: BLE001 - excludes nothing it can read
+            excluded = None
+        if not {override.key_or_group for _, override in swept} <= set(excluded or ()):
+            per_job.append("hydra.job.override_dirname")
         marks = {}
+        for i, _ in swept:
+            token = f"mushin_per_job_{uuid.uuid4().hex}"
+            marks[token] = "hydra.overrides.task"
+            cfg.hydra.overrides.task[i] = f"{task[i].partition('=')[0]}={token}"
         for key in per_job:
             mark = f"mushin_per_job_{uuid.uuid4().hex}"
             try:
@@ -957,21 +986,14 @@ def sweep_dir(
         return pinned
 
 
-def _swept_keys(cfg: Any, loader: Any) -> list[str]:
-    """What each job of the sweep composed as ``cfg`` sets from its own
-    overrides, as Hydra parses the sweep's (``hydra.overrides.task``): the
-    key of each swept parameter (its whole value), and for a swept config
-    group the node it fills (its package, or its path) and its
-    ``hydra.runtime.choices`` entry. ``loader`` is Hydra's config loader,
-    which knows the groups."""
-    from hydra.core.override_parser.overrides_parser import OverridesParser
-    from omegaconf import OmegaConf
-
+def _swept_keys(swept: Sequence[Any], loader: Any) -> list[str]:
+    """What each job of a sweep sets from its own overrides, given the
+    sweep's swept overrides as Hydra parses them: the key of each swept
+    parameter (its whole value), and for a swept config group the node it
+    fills (its package, or its path) and its ``hydra.runtime.choices``
+    entry. ``loader`` is Hydra's config loader, which knows the groups."""
     keys = []
-    task = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
-    for override in OverridesParser.create().parse_overrides(task):
-        if not override.is_sweep_override():
-            continue
+    for override in swept:
         name = override.key_or_group
         if loader.get_group_options(name):
             keys.append(f"hydra.runtime.choices.{name}")

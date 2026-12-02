@@ -581,6 +581,98 @@ def test_a_working_dir_reading_a_swept_config_group_is_refused(
     assert list(cwd.iterdir()) == []
 
 
+#: The cells `_CountedLr` ran, by seed and lr.
+_COUNTED_LR: list[tuple[int, float]] = []
+
+
+class _CountedLr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed, lr):
+        _COUNTED_LR.append((seed, lr))
+        return dict(val=float(seed) + lr)
+
+
+#: Hydra's idioms for a dir named by a sweep's overrides with its swept
+#: keys left out, `{}` for those keys: Hydra 1.4's resolver with its
+#: options, and `hydra.job.override_dirname` (1.4 defines it by that
+#: resolver), with Hydra's own option for the keys it leaves out.
+_WITHOUT_SWEPT = {
+    "resolver": ("${{hydra_override_dirname:{{exclude_keys:[{}]}}}}", None),
+    "override_dirname": (
+        "${{hydra:job.override_dirname}}",
+        "hydra.job.config.override_dirname.exclude_keys=[{}]",
+    ),
+}
+
+
+@pytest.mark.parametrize("idiom", list(_WITHOUT_SWEPT))
+def test_a_working_dir_named_by_the_sweeps_fixed_overrides_is_one_dir(tmp_path, idiom):
+    """A working_dir named by the sweep's overrides with every swept key
+    left out (Hydra's idiom for one dir per sweep) is the same dir in every
+    job: run() accepts it, every cell runs under `runs/lr=0.5`, and a resume
+    reuses every cell.
+
+    Regression: unreleased (found in review of 93abe61): every override of
+    the sweep was marked as each job's own, the fixed ones too, so the
+    idiom was refused on Hydra 1.4.
+    """
+    from hydra_zen import make_config
+
+    if idiom == "resolver" and not hydra_at_least_14():
+        pytest.skip("Hydra 1.3 has no `hydra_override_dirname` resolver")
+    spelling, option = _WITHOUT_SWEPT[idiom]
+    cwd = _fresh(tmp_path)
+    sweep = dict(
+        seed=multirun([0, 1, 2]),
+        lr=0.5,
+        working_dir=f"runs/{spelling.format('seed')}",
+        overrides=[option.format("seed")] if option else [],
+        resume=True,
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        ran = []
+        for _ in range(2):
+            _COUNTED_LR.clear()
+            wf = _CountedLr(make_config(seed=0, lr=0.0))
+            wf.run(**sweep)
+            ran.append((wf.working_dir, sorted(_COUNTED_LR)))
+    (first, cells), (resumed, again) = ran
+    assert first == resumed == (cwd / "runs" / "lr=0.5").resolve()
+    assert cells == [(0, 0.5), (1, 0.5), (2, 0.5)]
+    assert again == []
+
+
+@pytest.mark.parametrize("idiom", list(_WITHOUT_SWEPT))
+def test_a_working_dir_named_by_overrides_that_keep_a_swept_key_is_refused(
+    tmp_path, idiom
+):
+    """The same idiom leaving out only some of the swept keys names a dir
+    per job: it is refused before anything is written, naming what it
+    reads."""
+    import re
+
+    if idiom == "resolver" and not hydra_at_least_14():
+        pytest.skip("Hydra 1.3 has no `hydra_override_dirname` resolver")
+    spelling, option = _WITHOUT_SWEPT[idiom]
+    reads = (
+        "`hydra.overrides.task`"
+        if idiom == "resolver"
+        else "`hydra.job.override_dirname`"
+    )
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match=re.escape(f"reads {reads}")):
+            _CountedLr().run(
+                seed=multirun([0, 1]),
+                lr=multirun([0.5, 0.6]),
+                working_dir=f"runs/{spelling.format('seed')}",
+                overrides=[option.format("seed")] if option else [],
+            )
+    assert list(cwd.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     "spelling",
     [
