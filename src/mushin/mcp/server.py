@@ -20,8 +20,7 @@ import torch
 from omegaconf import OmegaConf
 
 from mushin.__main__ import guide_text
-from mushin._hydra import YamlReadError, yaml_data
-from mushin._hydra import load_yaml as load_from_yaml
+from mushin._hydra import YamlReadError, yaml_config, yaml_data
 from mushin._hydra_yaml import load_hydra_record
 from mushin._resume import (
     STATUS_FILE,
@@ -221,26 +220,32 @@ def _read_config(cfg_file: Path) -> tuple[Any, str | None]:
     so Hydra 1.3 writes such a config. Read on 2.4.1, its YAML's own values
     are served instead (`_values_beside_clashing_keys`), as 2.3's config
     is: without those keys, which the reason names."""
+    # Read once (`load_yaml`'s contract): the bytes OmegaConf refuses are
+    # the bytes read as values.
     try:
-        cfg = load_from_yaml(cfg_file)
+        data = cfg_file.read_bytes()
+    except OSError as error:
+        return None, _reason(error)
+    try:
+        cfg = yaml_config(data, cfg_file)
     # A config that cannot be read (half-written, too deep, refused by
     # OmegaConf) must not make the whole experiment unqueryable; its run
     # reports the error in place of a config.
-    except (OSError, YamlReadError) as error:
-        cfg = _values_beside_clashing_keys(cfg_file)
+    except YamlReadError as error:
+        cfg = _values_beside_clashing_keys(data, cfg_file)
         if cfg is None:
             return None, _reason(error)
     return cfg, _clash_reason(cfg)
 
 
-def _values_beside_clashing_keys(cfg_file: Path) -> Any:
+def _values_beside_clashing_keys(data: bytes, cfg_file: Path) -> Any:
     """The values the YAML of a config OmegaConf refused holds
     (`yaml_data`), when the only reason is keys equal only as text: it
     holds such keys, and OmegaConf builds a config from the rest. Else
     None, and the file stays unreadable, for OmegaConf's reason."""
     try:
-        values = yaml_data(cfg_file.read_bytes(), cfg_file)
-    except (OSError, YamlReadError):
+        values = yaml_data(data, cfg_file)
+    except YamlReadError:
         return None
     if _clash_reason(values) is None:
         return None
