@@ -833,16 +833,16 @@ _REVIEWED = [
     ("No. Score 1, if it cited its source.", 0.0),
     (
         '{"score": 0.3}\nA score of 1, though, needs a citation.',
-        0.3,
-    ),  # not main's (refused)
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '```json\n{"score": 0.3, "reason": "partial"}\n```\nA score of 1, by contrast, would need citations.',
-        0.3,
-    ),  # not main's (refused)
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '```json\n{"score": 0.3}\n```\nThe score is 0.3 because it is partial.',
-        0.3,
-    ),  # not main's (refused)
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('```json\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
     ('```\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
     ('```JSON\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
@@ -850,12 +850,12 @@ _REVIEWED = [
     ('{"score": 0.7, "score": 0.1}', "its JSON `score` twice"),
     (
         '{"evaluation": {"score": 0.8}}',
-        0.8,
-    ),  # round 11: a JSON object anywhere, its `score` at any depth
+        "no top-level `score`",
+    ),  # round 12 (J2: the top-level `score` only), as main
     (
         '[{"score": 0.8}]',
-        0.8,
-    ),  # round 11: a JSON object anywhere, its `score` at any depth
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": "0.8"}', 0.8),  # not main's (refused)
     ('{"score": "8/10"}', 0.8),  # not main's (refused)
     (
@@ -873,12 +873,12 @@ _REVIEWED = [
     ('{"score": 8, "max_score": 10}', r"outside \[0, 1\]"),
     (
         'Here is my evaluation:\n{"score": 0.3, "reason": "A score of 1 would require citing the source."}',
-        0.3,
-    ),  # round 11: a JSON object anywhere, its `score` at any depth
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         'Here is my evaluation:\n{"score": 0.3, "reason": "Partially right."}',
-        0.3,
-    ),  # round 11: a JSON object anywhere, its `score` at any depth
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '{\n  "reason": "The answer is incomplete.",\n  "score": 0.3\n}',
         0.3,
@@ -959,9 +959,18 @@ _REVIEWED = [
     ("No.\nThe score of 1, as claimed by the reference, is unjustified.", 0.0),
     ("No. A score of 1? Not without a citation.", 0.0),
     ("8/10\nA score of 1, though, would need the exact date.", 0.8),
-    ("Score (1-10): 8\nScore: 0.8", 0.8),
-    ("Score (1-10): 8\nNormalized score (0-1): 0.8", 0.8),  # not main's (refused)
-    ("Raw score (1-5): 4\nFinal score: 0.75", 0.75),
+    (
+        "Score (1-10): 8\nScore: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Score (1-10): 8\nNormalized score (0-1): 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        "Raw score (1-5): 4\nFinal score: 0.75",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.75
     ("Score: 0.8\n\n(Format: <score>X</score>)", "could not parse"),  # F5: its element
     (
         '{"score": 0.3, "reason": "Partial.\u2028A score of 1, however, needs a citation."}',
@@ -992,7 +1001,10 @@ _REVIEWED = [
     ("Yes. A score of 0, however, would mean the answer is wrong.", 1.0),
     ('```json\n{"score": 0.3, "reason": "x\u2028y"}\n```', 0.3),  # not main's (refused)
     ('{"score": 0.3,\u2028"reason": "x"}', 0.3),  # not main's (refused)
-    ('{"score": 0.3}\nScore: 0.9', "different scores"),  # not main's (0.9)
+    (
+        '{"score": 0.3}\nScore: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.3}\nScore: 0.3', 0.3),
     # Round 11: every reply of the fifth review. One pass reads every
     # statement of a score in every form (a JSON `score` key at any depth,
@@ -1000,21 +1012,37 @@ _REVIEWED = [
     # they agree and refused when they differ (H1); a bare number inside a
     # scale the reply names other than 0 to 1 is refused, and one outside
     # it read (H2, H3); an equation of equal sides states one value (H3).
-    # Where the result is not main's, the comment gives main's.
-    ('{"score": 0.7}\nThe answer is mostly right.', 0.7),  # main: refused
+    # Where the result is not main's, the comment gives main's. Round 12
+    # narrows several (J1-J3); their comments say which.
+    (
+        '{"score": 0.7}\nThe answer is mostly right.',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.7, "reason": "ok"}\n\nScore: 0.7', 0.7),
-    ('{"score": 0.7}\nScore: 0.9', "different scores"),  # main: 0.9
+    (
+        '{"score": 0.7}\nScore: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.7}\nscore = 0.7', 0.7),
     (
         '{"score": 0.7}\n\nNote: a score of 1 would need citations.',
-        0.7,
-    ),  # main: refused
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.7}\nFinal score: 7/10', 0.7),
-    ('{"score": 0.7}\nOn a 1-10 scale, that is score: 7', 0.7),  # main: refused
-    ('{"score": 0.7}\nscore: high', 0.7),  # main: refused
+    (
+        '{"score": 0.7}\nOn a 1-10 scale, that is score: 7',
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        '{"score": 0.7}\nscore: high',
+        "not a number",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": "0.7"}\nThe score: 70%', 0.7),  # main: refused
     ('{"score": 0.7}\nscore: 0.70', 0.7),
-    ('{"score": 0.7}\nScore (1-10): 7', 0.7),  # main: refused
+    (
+        '{"score": 0.7}\nScore (1-10): 7',
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
     ('{"score": 0.7}\nScore out of 10: 7', 0.7),  # main: refused
     ('{"score": 0.7}\nScore (0-1): 0.7', 0.7),  # main: refused
     ('{"score": 0.1}\nScore: 1e-1', 0.1),  # main: 1.0
@@ -1023,22 +1051,43 @@ _REVIEWED = [
         '{"score": 0.3333333333333333}\nScore: 1/3',
         0.3333333333333333,
     ),  # one float: they agree
-    ('{"score": 0.7}\n{"score": 0.9}', "different scores"),
-    ('{"score": 0.7}{"score": 0.9}', "different scores"),
-    ('Here is my evaluation:\n```json\n{"score": 0.7}\n```', 0.7),  # main: refused
+    (
+        '{"score": 0.7}\n{"score": 0.9}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.7}{"score": 0.9}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        'Here is my evaluation:\n```json\n{"score": 0.7}\n```',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         'Here is my evaluation:\n```json\n{"score": 0.7, "reason": "A score of 1 would require citations"}\n```',
-        0.7,
-    ),  # main: refused
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '```json\n{"score": 0.7}\n```\nThe answer is correct but terse.',
-        0.7,
-    ),  # main: refused
-    ('```json\n{"score": 0.7}\n```\nScore: 0.9', "different scores"),  # main: 0.9
-    ('```json\n{"score": 0.7}\n```\n```json\n{"score": 0.9}\n```', "different scores"),
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '```json\n{"score": 0.7}\n```\nScore: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '```json\n{"score": 0.7}\n```\n```json\n{"score": 0.9}\n```',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('```\n{"score": 0.7}\n```', 0.7),  # main: refused
-    ('```json\n{"score": 0.7}\nextra\n```', 0.7),  # main: refused
-    ('```json\n{"score": 0.7}``` trailing', 0.7),  # main: refused
+    (
+        '```json\n{"score": 0.7}\nextra\n```',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '```json\n{"score": 0.7}``` trailing',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"reason": "fine", "score": 0.8}', 0.8),  # main: refused
     (
         '{"score": 0.8, "explanation": "The score is 0.8 because..."}',
@@ -1046,19 +1095,34 @@ _REVIEWED = [
     ),  # main: refused
     (
         '{"score": 0.8}\n\nExplanation: score 0.8 reflects minor errors.',
-        0.8,
-    ),  # main: refused
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.8} Score: 0.8', 0.8),
     # Round 11b: `Score` is the score as `score` is, so these two keys
     # are two statements, and they differ.
     ('{"Score": 0.8}', 0.8),  # main: refused
     ('{"score": 0.8, "Score": 0.9}', "different scores"),
-    ('{"score": 0.8, "details": {"score": 0.1}}', "different scores"),
+    (
+        '{"score": 0.8, "details": {"score": 0.1}}',
+        0.8,
+    ),  # round 12 (J2: the top-level `score` only); main: refused
     ('{"score": 0.8}\n<score>0.8</score>', 0.8),  # main: refused
-    ('{"score": 0.8}\n<score>0.2</score>', "different scores"),
-    ('{"scores": {"score": 0.8}}', 0.8),  # main: refused
-    ('{"score": 0.8}\n\nThe score of 0.8 reflects...', 0.8),  # main: refused
-    ('{"score": 0.8}\n\nScore of 1: perfect', 0.8),  # main: refused
+    (
+        '{"score": 0.8}\n<score>0.2</score>',
+        0.2,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '{"scores": {"score": 0.8}}',
+        "no top-level `score`",
+    ),  # round 12 (J2: the top-level `score` only), as main
+    (
+        '{"score": 0.8}\n\nThe score of 0.8 reflects...',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.8}\n\nScore of 1: perfect',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.8}\n\nscore: 0.8 / 1', 0.8),
     ("score 0.8.", 0.8),  # main: refused
     ("The score is 0.8.", 0.8),  # main: refused
@@ -1173,57 +1237,141 @@ _REVIEWED = [
     ("### Score\n1 \u2013 correct", 1.0),  # main: refused
     ("Score (1-10): 8", "other than 0 to 1"),
     ("Score (1-10): 8\nYes", "other than 0 to 1"),
-    ("Score (1-10): 8\nThe score is 0.8.", 0.8),  # main: refused
-    ("Score (1-10): 8\n<score>0.8</score>", 0.8),  # main: refused
-    ("Score (1-10): 8\nScore (0-1): 0.8", 0.8),  # main: refused
+    (
+        "Score (1-10): 8\nThe score is 0.8.",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        "Score (1-10): 8\n<score>0.8</score>",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        "Score (1-10): 8\nScore (0-1): 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
     ("Score (1-10): 8/10", 0.8),  # main: refused
-    ("Score (1-5): 4\nScore: 0.75", 0.75),
-    ("Score (1-10): 3\nScore: 0.8", 0.8),
-    ("Raw score (1-10): 8\nNormalized score: 0.8", 0.8),
-    ("Score [1-10]: 8\nFinal score: 0.8", 0.8),
-    ("Score (1 to 10): 8\nScore: 0.8", 0.8),
+    (
+        "Score (1-5): 4\nScore: 0.75",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.75
+    (
+        "Score (1-10): 3\nScore: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Raw score (1-10): 8\nNormalized score: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Score [1-10]: 8\nFinal score: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Score (1 to 10): 8\nScore: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
     ("Score (out of 10): 8", 0.8),  # main: refused
     ("Score (out of 10): 8\nScore: 0.8", 0.8),
-    ("Score (0-1): 0.8\nScore (1-10): 8", 0.8),  # main: refused
-    ("Score (1-10): 8\nScore: 0.8\nOn a 1-10 scale.", 0.8),
-    ("On a 1-10 scale:\nScore (1-10): 8\nScore: 0.8", 0.8),
-    ("Score (1-10): 8\nScore: 8/10", 0.8),
-    ("Score (1-10): 8\nscore: 80%", 0.8),  # main: refused
-    ("Score (1-10): 8.5\nScore: 0.85", 0.85),
-    ("Score (1-10): 8\n\nOverall, the score is 0.8.", 0.8),  # main: refused
+    (
+        "Score (0-1): 0.8\nScore (1-10): 8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        "Score (1-10): 8\nScore: 0.8\nOn a 1-10 scale.",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "On a 1-10 scale:\nScore (1-10): 8\nScore: 0.8",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Score (1-10): 8\nScore: 8/10",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.8
+    (
+        "Score (1-10): 8\nscore: 80%",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
+    (
+        "Score (1-10): 8.5\nScore: 0.85",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.85
+    (
+        "Score (1-10): 8\n\nOverall, the score is 0.8.",
+        "other than 0 to 1",
+    ),  # round 12 (J3: a bare number inside a named scale refuses), as main
     ("Score (1-10): eight\nScore: 0.8", 0.8),
     (
         '```json\n{"score": 0.4, "reason": "no citation"}\n```\nWait, I misread: the answer does cite the source.\n```json\n{"score": 0.9, "reason": "cites the source"}\n```',
-        "different scores",
-    ),
-    ('{"score": 0.4}\n\nCorrection: {"score": 0.9}', "different scores"),
-    ('{"score": 0.4}\n\nRevised:\n{"score": 0.9}', "different scores"),
-    ('{"score": 0.4}\n<score>0.9</score>', "different scores"),
-    ('<score>0.9</score>\n{"score": 0.4}', "different scores"),
-    ('{"score": 0.4}\n\nOverall, the score is 0.9.', "different scores"),
-    ('{"score": 0.4}\n\n### Score\n0.9', "different scores"),
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\n\nCorrection: {"score": 0.9}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\n\nRevised:\n{"score": 0.9}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\n<score>0.9</score>',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '<score>0.9</score>\n{"score": 0.4}',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '{"score": 0.4}\n\nOverall, the score is 0.9.',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '{"score": 0.4}\n\n### Score\n0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
     ("<score>0.4</score>\n\nOverall, the score is 0.9.", "different scores"),
     ("<score>0.4</score>\n\n## Score\n0.9", "different scores"),
     ("Score: 0.4\n\nOverall, the score is 0.9.", "different scores"),  # main: 0.4
     ("Score: 0.4\n\n## Score\n0.9", "different scores"),  # main: 0.4
-    ('{"score": 0.4}\n\nScore: 0.9', "different scores"),  # main: 0.9
-    ('{"score": 0.4}\n"score": 0.9', "different scores"),
-    ('{"score": 0.4}\nscore = 0.9', "different scores"),  # main: 0.9
-    ('{"score": 0.4}\n**Final score** 0.9', "different scores"),
-    ('{"score": 0.4}\nFinal score: 0.9', "different scores"),  # main: 0.9
-    ('{"score": 1}\n\nI rated this on a 1-10 scale.', "other than 0 to 1"),
+    (
+        '{"score": 0.4}\n\nScore: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\n"score": 0.9',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\nscore = 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.4}\n**Final score** 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '{"score": 0.4}\nFinal score: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 1}\n\nI rated this on a 1-10 scale.',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '{"score": 1, "reason": "poor"}\nOn a 1-10 scale, this is poor.',
-        "other than 0 to 1",
-    ),
-    ('```json\n{"score": 1}\n```\nScale used: 1-10.', "other than 0 to 1"),
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '```json\n{"score": 1}\n```\nScale used: 1-10.',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ("<score>1</score>\nI used a 1-10 scale.", "other than 0 to 1"),
     ("Score: 1\nI used a 1-10 scale.", "other than 0 to 1"),  # main: 1.0
     ("1\nI used a 1-10 scale.", "ambiguous"),
     (
         '{"score": 0.0, "reason": "<why>"}\n\nMy evaluation:\n{"score": 0.8, "reason": "mostly right"}',
-        "different scores",
-    ),
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         "Score: 0.6\nAfter reconsidering:\n<score>0.8</score>",
         "different scores",
@@ -1247,9 +1395,13 @@ _REVIEWED = [
     ("<score>0.8</score>\n\nScore: 0.8, 0.9", "not one number"),  # main: 0.8
     ("<score>0.5</score>\nScore: 1 of 2 criteria met", "could not parse"),  # main: 1.0
     ("Score: 8/10 = 0.8", 0.8),
-    ('{"score": 0.4}{"score": 0.9}', "different scores"),
+    (
+        '{"score": 0.4}{"score": 0.9}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ("<score>0.4</score><score>0.4</score>", 0.4),  # main: refused
-    # An equation states one value only when its sides read equal.
+    # An equation states one value only when its sides agree, as two
+    # statements do (round 12, J6).
     ("Score: 8/10 = 0.9", "an equation whose sides differ"),
     ("8/10 = 0.9", "an equation whose sides differ"),
     ("<score>0.8</score>\nScore: 8/10 = 0.9", "an equation whose sides differ"),
@@ -1268,30 +1420,248 @@ _REVIEWED = [
     ('{"scores": 0.3, "Score": 0.8}', 0.8),  # main: refused
     ('{"\u017fcore": 0.3, "score": 0.8}', 0.8),  # long s, not ASCII; main: refused
     ('{"result": {"SCORE": 0.4}, "score": 0.4}', 0.4),  # main: refused
-    # In the order the reply writes them.
-    ('{"result": {"SCORE": 0.4}, "score": 0.9}', r"different scores \(0\.4, 0\.9\)"),
-    ('[{"a": {"score": 0.2}}, {"Score": 0.7}]', r"different scores \(0\.2, 0\.7\)"),
-    # Valid JSON is out of the text the labels are read from, so its
-    # `"Score": X` is not read a second time as a label.
-    ('{"Score": 0.4}\n<score>0.9</score>', r"different scores \(0\.4, 0\.9\)"),
-    ('{"score": 0.4}\nScore: 0.9', r"different scores \(0\.4, 0\.9\)"),  # main: 0.9
+    # Only the top-level `score` counts (round 12, J2).
+    (
+        '{"result": {"SCORE": 0.4}, "score": 0.9}',
+        0.9,
+    ),  # round 12 (J2: the top-level `score` only); main: refused
+    (
+        '[{"a": {"score": 0.2}}, {"Score": 0.7}]',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    # Round 12 (J1): a JSON object beside other text is a quotation, neither
+    # a statement nor read for labels.
+    (
+        '{"Score": 0.4}\n<score>0.9</score>',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply); main: refused
+    (
+        '{"score": 0.4}\nScore: 0.9',
+        0.9,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         '{"score": 0.8, "reason": "ok"}\nScore: 0.3',
-        r"different scores \(0\.8, 0\.3\)",
-    ),  # main: 0.3
-    # Text that is not valid JSON is prose: its `"score": X` is a label.
-    ('{"score": 0.8,}', 0.8),  # main: refused
-    ('{"Score": 0.8,}', 0.8),  # main: refused
-    ("{'score': 0.7}", 0.7),  # main: refused
-    ("{score: 0.6}", 0.6),
-    ('{"score": 0.8, "reason": "ok"', 0.8),  # main: refused
-    ('{"score": 0.8, "score": 0.3,}', r"different scores \(0\.8, 0\.3\)"),
+        0.3,
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    # Round 12 (J1): a `{...}` that is not the whole reply is a quotation,
+    # valid JSON or not, and a quoted key is not a label.
+    (
+        '{"score": 0.8,}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"Score": 0.8,}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        "{'score': 0.7}",
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        "{score: 0.6}",
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply); main: 0.6
+    (
+        '{"score": 0.8, "reason": "ok"',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.8, "score": 0.3,}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
     ('{"score": 0.8,}\n<score>0.8</score>', 0.8),  # main: refused
-    ('{"score": 0.8,} {"score": 0.8}', 0.8),  # main: refused
-    ('{"score": 0.8,}\n{"score": 0.3}', "different scores"),
-    # A reply holding more malformed JSON than the parser reads says so.
-    ('{"' * 400, "JSON decoding budget ran out"),
-    ("Score: 0.3\n" + '{"a": [' * 3000, "JSON decoding budget ran out"),  # main: 0.3
+    (
+        '{"score": 0.8,} {"score": 0.8}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    (
+        '{"score": 0.8,}\n{"score": 0.3}',
+        "could not parse",
+    ),  # round 12 (J1: JSON only as the whole reply), as main
+    # Round 12 (J5): no decoding budget: JSON is decoded once, whole.
+    ('{"' * 400, "could not parse"),  # round 12 (J5: no decoding budget), as main
+    (
+        "Score: 0.3\n" + '{"a": [' * 3000,
+        0.3,
+    ),  # round 12 (J5: no decoding budget), as main
+    # Round 12: every judge reply of the sixth review, with main's result
+    # where it differs.
+    # J1: JSON is the judge's own only as the whole reply; any other
+    # `{...}` quotes the candidate or the reference, and is neither a
+    # statement nor read for labels, so each reply reads as on main. A
+    # `<score>` element is read wherever it is, as since round 10.
+    (
+        'No. The prediction {"label": "POSITIVE", "score": 0.9998} is wrong: the reference label is NEGATIVE.',
+        0.0,
+    ),
+    (
+        'No.\n\nThe candidate output:\n```json\n{"label": "POSITIVE", "score": 0.98}\n```\nThe reference label is NEGATIVE, so the prediction is wrong.',
+        0.0,
+    ),
+    (
+        'No. The candidate returned {"player": "Alice", "score": 1}, but the reference says Bob won.',
+        0.0,
+    ),
+    (
+        'No - the model output {"team": "A", "score": 1} does not match the reference {"team": "B", "score": 3}.',
+        0.0,
+    ),
+    ('Yes, the output {"name": "Bob", "score": 3} matches the reference exactly.', 1.0),
+    (
+        'The candidate returned {"player": "Alice", "score": 1}, which matches.\nScore: 0.2',
+        0.2,
+    ),
+    ('Incorrect. Expected {"score": 0} but got {"score": 1}.\nScore: 0', 0.0),
+    (
+        'The candidate\'s JSON is {"student": "Kim", "score": 0.95}. The reference has 0.59, so it is wrong.\n\nno',
+        "could not parse",
+    ),
+    (
+        'Score: 0\nThe classifier output {"label": "POSITIVE", "score": 0.97} does not match the reference.',
+        0.0,
+    ),
+    ('No.\n{"score": 0.9}', 0.0),
+    ('No. The prediction "score": 0.9 is wrong.', 0.0),
+    ("No. The prediction <score>0.9</score> is wrong.", 0.9),  # main: 0.0
+    (
+        "No. The candidate wrote <score>1</score> but the reference requires 2.",
+        1.0,
+    ),  # main: 0.0
+    (
+        "No, the XML has <score>3</score> but the reference says 5.",
+        r"outside \[0, 1\]",
+    ),  # main: 0.0
+    (
+        'Here is my evaluation:\n```json\n{"score": 0.8, "reason": "ok"}\n```',
+        "could not parse",
+    ),
+    ('The answer is mostly right.\n{"score": 0.8}', "could not parse"),
+    (
+        '```json\n{"score": 0.4}\n```\nWait, I misread.\n```json\n{"score": 0.9}\n```',
+        "could not parse",
+    ),
+    ('{"score": "Score: 0.8"}', "not one number"),  # main: 0.8
+    ('<score>{"score": 0.8}</score>', "not one number"),
+    # Braces in prose quote, JSON or not, and what they hold is not read.
+    ("No. The candidate wrote {score: 0.9} in its output.", 0.0),  # main: 0.9
+    ('No. The output was {"xml": "<score>0.9</score>"}.', 0.0),
+    ("Yes. The reference is {score: 3}.", 1.0),  # main: refused
+    ("Score: 0.4\nThe candidate printed {score: 0.9}.", 0.4),
+    ("No. Its config is {\n  score: 1\n}", 0.0),  # main: 1.0
+    # J2: only a whole JSON reply's top-level `score` counts; a nested
+    # one scores a part, and a reply with no other refuses, as on main.
+    (
+        '{"criteria": [{"name": "accuracy", "score": 1}], "overall_score": 0.4}',
+        "no top-level `score`",
+    ),
+    (
+        '{"criteria": [{"name": "accuracy", "score": 1}, {"name": "completeness", "score": 1}], "final_score": 0.6}',
+        "no top-level `score`",
+    ),
+    (
+        '{"accuracy": {"score": 0.9, "comment": "ok"}, "style": {"rating": 0.3}, "overall": 0.6}',
+        "no top-level `score`",
+    ),
+    (
+        '```json\n{"evaluation": [{"criterion": "factual", "score": 0}, {"criterion": "cited", "score": 0}], "total": 0.5}\n```',
+        "no top-level `score`",
+    ),
+    ('{"verdict": "no", "confidence": {"score": 0.9}}', "no top-level `score`"),
+    ("final_score: 0.6", 0.6),
+    ('{"final_score": 0.6}', "no top-level `score`"),
+    ('{"criteria": [{"score": 0.9}], "final_score": 0.6}', "no top-level `score`"),
+    ('{"criteria": [{"score": 0.9}], "final_score": 0.6,}', "could not parse"),
+    ('final_score: 0.6\n{"criteria": [{"score": 0.9}]}', 0.6),
+    ('{"criteria": [{"score": 0.9}], "score": 0.9}', 0.9),  # main: refused
+    ('{"evaluation": {"score": 0.8, "reason": "ok"}}', "no top-level `score`"),
+    # J3: a bare number inside a scale the reply names other than 0 to 1
+    # refuses the reply, whatever else it states.
+    (
+        "All sub-scores are on a 1-10 scale.\nAccuracy score: 9\nClarity score: 7\nOverall score: 8\nConfidence score: 0.6",
+        "other than 0 to 1",
+    ),
+    ("On a 1-10 scale:\nScore: 2\nConfidence score: 0.9", "other than 0 to 1"),
+    ("Score (1-10): 2\nConfidence score: 0.9", "other than 0 to 1"),  # main: 0.9
+    ("On a 1-10 scale:\nScore: 2\n<score>0.9</score>", "other than 0 to 1"),
+    ('On a 1-10 scale, score: 1.\n\n{"score": 0.9}', "other than 0 to 1"),  # main: 1.0
+    (
+        'Score: 1\n\nI used a 1-10 scale.\n\n{"confidence": {"score": 0.3}}',
+        "other than 0 to 1",
+    ),  # main: 1.0
+    ("<score>0.9</score>\nOn a 1-10 scale, score: 2", "other than 0 to 1"),
+    ('{"score": 0.9}\nOn a 1-10 scale, my score: 2', "other than 0 to 1"),
+    ("Score: 2\n<score>0.9</score>", "different scores"),
+    (
+        "Accuracy score: 9\nClarity score: 7\nOverall score: 8\nConfidence score: 0.6",
+        "different scores",
+    ),
+    ("On a 1-10 scale:\nScore: 8\n<score>0.8</score>", "other than 0 to 1"),
+    (
+        "On a 1-10 scale:\nScore: 1\n<score>0.9</score>",
+        "other than 0 to 1",
+    ),  # main: 1.0
+    (
+        "The 1-5 Likert scale is explained well.\nAccuracy score: 1\nClarity score: 0.5\nOverall score: 1",
+        "other than 0 to 1",
+    ),  # main: 1.0
+    (
+        "Accuracy score: 1\nClarity score: 0.5\nOverall score: 1",
+        "different scores",
+    ),  # main: 1.0
+    ('{"score": 1, "scale": "1-10"}', 1.0),  # main: refused
+    ('{"scale": "1-10", "score": 1}', 1.0),  # main: refused
+    ('{"score": 1, "scale": "1 to 10"}', 1.0),  # main: refused
+    ('{"score": 1, "rating_scale": "1-10"}', 1.0),  # main: refused
+    ('{"score": 1, "scale": [1, 10]}', 1.0),  # main: refused
+    ("scale: 1-10\nscore: 1", "other than 0 to 1"),  # main: 1.0
+    ('"scale": "1-10", "score": 1', "could not parse"),
+    ('{"score": 1, "reason": "Poor. On a 1-10 scale."}', "other than 0 to 1"),
+    ('{"score": 1, "reason": "Poor answer (scale 1-10)."}', "other than 0 to 1"),
+    (
+        '{"score": 1, "reason": "Poor answer.", "scale": "1-10 (10 is best)"}',
+        1.0,
+    ),  # main: refused
+    # J5: JSON is decoded once, as the whole reply; braces in prose cost
+    # nothing and refuse nothing.
+    (
+        "Score: 0.8\n"
+        + "The tests pass. " * 80
+        + "\n```go\nvar cases = []struct{\n"
+        + "".join(f'    {{"case{i}", {i}}},\n' for i in range(44))
+        + "}\n```",
+        0.8,
+    ),
+    (
+        "Score: 0.8\n"
+        + "".join(f'{{"id": {i}, "active": True, "tags": None}}\n' for i in range(100)),
+        0.8,
+    ),
+    # J6: an equation's sides agree as two statements do (`_agree`), so
+    # a rounded side differs, and the float of a fraction is the fraction.
+    ("<score>2/3 = 0.6666666666666666</score>", 0.6666666666666666),  # main: refused
+    ("Final score: 2/3 = 0.6666666666666666", 0.6666666666666666),
+    ("Score: 0.6666666666666666 = 2/3", 0.6666666666666666),
+    ("Score: 2/3 = 0.67", "an equation whose sides differ"),  # main: 0.6666666666666666
+    ("Score: 5/6 = 0.83", "an equation whose sides differ"),  # main: 0.8333333333333334
+    (
+        "Final score: 7/9 = 0.78",
+        "an equation whose sides differ",
+    ),  # main: 0.7777777777777778
+    (
+        "Score: 2/3 = 0.667",
+        "an equation whose sides differ",
+    ),  # main: 0.6666666666666666
+    ("Score: 1/3 = 0.3333333333333333", 0.3333333333333333),
+    ("Score: 2/3\n<score>0.6666666666666666</score>", 0.6666666666666666),
+    ("Score: 0.67 (2/3)", 0.67),
+    ("Score: 2/3 \u2248 0.67", 0.6666666666666666),
+    ("Score: 5/6 \u2248 0.83", 0.8333333333333334),
+    ("Score: 0.83 (5/6)", 0.83),
+    (
+        "Score: 4/6 = 0.67\n<score>0.67</score>",
+        "an equation whose sides differ",
+    ),  # main: 0.6666666666666666
+    ("Score: 1/3\nScore: 0.3333333333333333", 0.3333333333333333),
     # A numbered list, wrapped or not, is not a score of 1.
     ("1) The answer is right", "ambiguous"),
     # Round 9 (F1): a label with no colon is one only where it opens the
@@ -1342,8 +1712,8 @@ _REVIEWED = [
     ('{"score": 7}', r"outside \[0, 1\]"),
     (
         '{"result": {"score": 0.7}}',
-        0.7,
-    ),  # round 11: a JSON object anywhere, its `score` at any depth
+        "no top-level `score`",
+    ),  # round 12 (J2: the top-level `score` only), as main
     ("<score>0.8</score>", 0.8),
     ("<SCORE> 8/10 </SCORE>", 0.8),
     (
@@ -1594,6 +1964,16 @@ _LONG_REPLIES = [
     "'{\"a\": [' * (N // 7)",
     "'{' * N",
     "'{x' * (N // 2) + '{\"score\": 0.3}'",
+    # Round 12 (J4): many named ranges and many statements to look up in
+    # them; walking every range for each statement took 35 s.
+    "'Score (1-9): 0.5\\n' * (N // 17)",
+    "'score: 0.5\\na 1-9 scale\\n' * (N // 23)",
+    "''.join(f'a {k}-{k + 8} scale\\nscore: 0.5\\n' for k in range(1, N // 30))",
+    # Quotations: many braces, nested deep or not, and a reply that opens
+    # as JSON and is not.
+    "'{}' * (N // 2) + 'score: 0.5'",
+    "'{' * (N // 2) + '}' * (N // 2) + 'score: 0.5'",
+    "'{\"a\": ' * (N // 6) + '1' + '}' * (N // 6)",
 ]
 
 
@@ -1698,12 +2078,9 @@ def test_a_label_with_no_colon_counts_only_alone_on_its_line(
         assert parse_score(reply) == before
 
 
-# A score stated in each form a reply may use, `{x}` its written value
-# (JSON wants a number or a string), and prose to put between statements.
+# A score stated in each form a reply may use, `{x}` its written value,
+# and prose to put between statements.
 _FORMS = [
-    '{{"score": {json}}}',
-    '```json\n{{"score": {json}, "reason": "A score of 1 would need X."}}\n```',
-    '{{"result": {{"score": {json}}}}}',
     "<score>{x}</score>",
     "Score: {x}",
     "**Final score:** {x}",
@@ -1714,6 +2091,15 @@ _FORMS = [
 ]
 _PROSE_LINES = ["The answer is mostly right.", "Wait, I misread the source.", ""]
 _PROSE_LINES += ["Reasoning: it cites one paper.", "A score of 1 would need more."]
+# JSON the judge quotes (the candidate's output, the reference), `{json}`
+# its `score`: a quotation, never a statement of the judge's.
+_QUOTED = [
+    '{{"label": "POSITIVE", "score": {json}}}',
+    '```json\n{{"score": {json}, "reason": "A score of 1 would need X."}}\n```',
+    'The candidate returned {{"player": "Kim", "score": {json}}}, the reference Bob.',
+    '{{"result": {{"score": {json}}}}}',
+    "{{'score': {json}}}",
+]
 # Written values: each a (value, text, JSON) triple.
 _STATED_VALUES = [
     (Fraction(3, 10), "0.3", "0.3"),
@@ -1723,41 +2109,105 @@ _STATED_VALUES = [
     (Fraction(4, 5), "8/10 = 0.8", '"8/10 = 0.8"'),
     (Fraction(7, 10), "0.70", "0.70"),
 ]
+_QUOTED_VALUES = [json for _, _, json in _STATED_VALUES] + ["3", "0.9998", '"high"']
 
 
 @st.composite
 def _statements(draw):
     """A reply of 1 to 4 score statements in random forms and order, with
-    prose between, and the values they state."""
+    prose and quoted JSON between, and the values they state."""
     n = draw(st.integers(1, 4))
     parts, values = [], []
     for _ in range(n):
-        value, text, as_json = draw(st.sampled_from(_STATED_VALUES))
+        value, text, _ = draw(st.sampled_from(_STATED_VALUES))
         form = draw(st.sampled_from(_FORMS))
         if form.startswith("Score out of") and any(c in text for c in "/%="):
             form = "Score: {x}"  # `out of` takes a bare number
         values.append(value)
-        parts.append(form.format(x=text, json=as_json))
+        parts.append(form.format(x=text))
         parts.append(draw(st.sampled_from(_PROSE_LINES)))
+        if draw(st.booleans()):
+            quoted = draw(st.sampled_from(_QUOTED))
+            parts.append(quoted.format(json=draw(st.sampled_from(_QUOTED_VALUES))))
     lead = draw(st.sampled_from(["", "No.\n", "Yes.\n", "0.2\n"]))
     return lead + "\n".join(parts), values
 
 
 @settings(deadline=None)
 @given(case=_statements())
-@example(case=('{"score": 0.4}\n<score>0.9</score>', [Fraction(2, 5), Fraction(9, 10)]))
+@example(case=('{"score": 0.4}\n<score>0.9</score>', [Fraction(9, 10)]))
 @example(case=("<score>0.8</score>\nScore: 8/10 = 0.8", [Fraction(4, 5)] * 2))
+@example(case=("Score: 0.3\n{'score': 0.9}", [Fraction(3, 10)]))
 def test_a_reply_is_read_when_every_score_it_states_agrees(case):
-    """However a reply states its score, and however often (a JSON object,
-    a `<score>` element, a label, a heading, in any order, with prose and a
-    verdict around them), it is read when every statement agrees and
-    refused when any two differ: one pass reads them all. A leading verdict
-    or number counts only when the reply states none.
+    """However a reply states its score, and however often (a `<score>`
+    element, a label, a heading, in any order, with prose, a verdict and
+    quoted JSON around them), it is read when every statement agrees and
+    refused when any two differ: one pass reads them all. JSON beside other
+    text quotes someone else's output, whatever its `score`, and states
+    nothing. A leading verdict or number counts only when the reply states
+    no score.
 
     Regression: round 11 (H1). A leading JSON object or `<score>` element
     was read and only `score:` labels after it compared, so a judge that
-    corrected itself ('{"score": 0.4}' then '<score>0.9</score>') was read
-    as its retracted score; an agreeing "Score: 8/10 = 0.8" was refused."""
+    corrected itself was read as its retracted score; an agreeing "Score:
+    8/10 = 0.8" was refused. Round 12 (J1): a JSON object the judge quoted
+    ('No. The prediction {"label": "POSITIVE", "score": 0.9998} is wrong.')
+    was read as its score."""
+    reply, values = case
+    if len(set(values)) == 1:
+        assert parse_score(reply) == float(values[0])
+    else:
+        with pytest.raises(ValueError, match="different scores"):
+            parse_score(reply)
+
+
+@st.composite
+def _json_replies(draw):
+    """A reply that is one JSON object, fenced or not: 1 or 2 top-level
+    score keys (`score` in any case), other keys, and nested `score` keys
+    of any value, with the values the top-level keys state."""
+    keys = draw(
+        st.lists(
+            st.sampled_from(["score", "Score", "SCORE"]),
+            min_size=1,
+            max_size=2,
+            unique=True,
+        )
+    )
+    pairs, values = [], []
+    for key in keys:
+        value, _, as_json = draw(st.sampled_from(_STATED_VALUES))
+        pairs.append(f'"{key}": {as_json}')
+        values.append(value)
+    for _ in range(draw(st.integers(0, 2))):
+        nested = draw(st.sampled_from(_QUOTED_VALUES))
+        pairs.append(
+            draw(
+                st.sampled_from(
+                    ['"details": {{"score": {}}}', '"criteria": [{{"score": {}}}]']
+                )
+            ).format(nested)
+        )
+    pairs.append('"reason": "Score: 0.1, a score of 1 would need more."')
+    order = draw(st.permutations(pairs))
+    reply = "{" + ", ".join(order) + "}"
+    fence = draw(
+        st.sampled_from(["{}", "```json\n{}\n```", "```\n{}\n```", "\n  {}  \n"])
+    )
+    return fence.format(reply), values
+
+
+@settings(deadline=None)
+@given(case=_json_replies())
+def test_a_json_reply_is_read_by_its_top_level_score(case):
+    """A reply that is one JSON object (in a code fence or not) is read by
+    its top-level `score` keys, in any case, which must agree; a nested
+    `score` scores a part, and its other values, a `Score:` label among
+    them, are not read.
+
+    Regression: round 12 (J2). A nested sub-score was read as the reply's
+    score ('{"verdict": "no", "confidence": {"score": 0.9}}' read 0.9), and
+    one that differed from the top-level `score` refused the reply."""
     reply, values = case
     if len(set(values)) == 1:
         assert parse_score(reply) == float(values[0])
