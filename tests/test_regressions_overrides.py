@@ -562,6 +562,11 @@ def _typed(value):
     "N01: the advice swept 'INF', which reached the task as inf"
 )
 @example(name="tags", values=["a"], swept=False)
+@example(name="resume", values=[False], swept=False).via(
+    "D1: run() takes resume=False, its default, as no value, and advised "
+    "the template ++resume=..., which handed the task '...'"
+)
+@example(name="sample", values=[None], swept=False)
 def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     tmp_path, name, values, swept
 ):
@@ -570,16 +575,20 @@ def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     unprovided, run() refuses before launch, says the keyword is its own,
     and either advises an override that, pasted into ``overrides=``, hands
     each cell exactly that value (each element of a sweep, in order, of its
-    type), or says it cannot be passed as written.
+    type), or says it cannot be passed as written. That includes a value
+    equal to run()'s default (``resume=False``, ``sample=None``), which
+    run() cannot tell from no value: the override it gives for the default
+    is the one this pastes.
 
     Regression: S03 (unreleased): only ``wait=`` was told the override to
     use; ``sample=multirun([1, 2])`` failed with
     ``TypeError: '<=' not supported between instances of 'multirun' and
     'int'``. N01: the advice for ``wait=`` swept a string Hydra's sweeper
-    retypes.
+    retypes. D1 (unreleased): ``resume=False`` was told
+    ``overrides=["++resume=..."]``, which, pasted, handed the task the
+    string ``'...'``.
     """
     value = multirun(values) if swept else values[0]
-    assume(swept or value is not None)  # None is run()'s default: nothing given
     W = _keeping(name)
     base = _fresh(tmp_path)
     with pytest.raises((TypeError, ValueError)) as refused:
@@ -602,6 +611,57 @@ def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     assert [_typed(v) for v in got] == [
         _typed(v) for v in (values if swept else [value])
     ]
+
+
+#: run()'s own keywords, each with its default.
+_OWN_DEFAULTS = {
+    name: param.default
+    for name, param in inspect.signature(MultiRunMetricsWorkflow.run).parameters.items()
+    if param.kind is inspect.Parameter.KEYWORD_ONLY
+}
+
+
+@pytest.mark.parametrize("name", sorted(_OWN_DEFAULTS))
+def test_a_task_parameter_named_like_an_unpassed_keyword_is_told_no_placeholder(
+    tmp_path, monkeypatch, name
+):
+    """A task parameter named like one of run()'s own keywords, the keyword
+    not passed, is refused with the override's form (``++name=<value>``),
+    which does not paste as an ``overrides=[...]`` list; any ``overrides``
+    list the error gives is labelled with run()'s default for the keyword,
+    since run() cannot tell an explicit default from no value, and pasted
+    hands the task exactly that default. Run for every keyword run() has.
+
+    Regression: D1 (unreleased): the advice was
+    ``overrides=["++resume=..."]``, which looks pasteable and, pasted,
+    handed the task the string ``'...'``."""
+    # The refusal comes before anything is written; `working_dir` is one of
+    # the names, so it is not passed.
+    monkeypatch.chdir(tmp_path)
+    W = _keeping(name)
+    with pytest.raises(ValueError, match=f"`{name}` is run\\(\\)'s own") as refused:
+        W().run(x=multirun([0]))
+    message = str(refused.value)
+    assert f"`++{name}=<value>` in `overrides`" in message, message
+    assert list(tmp_path.iterdir()) == []
+    default = _OWN_DEFAULTS[name]
+    lists = list(re.finditer(r"`overrides=\[(.*?)\]`", message))
+    labelled = [m for m in lists if message[: m.start()].endswith(f"for {default!r}, ")]
+    assert labelled == lists, message
+    assert len(lists) <= 1, message
+    # A default a caller writes as a literal is labelled; a marker
+    # (`wait`'s, the version base's) or the `zen` wrapper is not.
+    literal = type(default) in (type(None), bool, int, float, str)
+    assert bool(lists) is literal, message
+    for advised in lists:
+        wd = tmp_path / "pasted"
+        W().run(
+            x=multirun([0]),
+            overrides=[json.loads(advised.group(1))],
+            working_dir=str(wd),
+        )
+        got = pickle.loads((wd / "0" / "got.pkl").read_bytes())
+        assert _typed(got) == _typed(default)
 
 
 @_SHARED_TMP

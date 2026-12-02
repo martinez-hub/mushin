@@ -4504,9 +4504,40 @@ class BaseWorkflow:
         task's ``name`` instead: the override, as a Python string literal so
         that it pastes as written (JSON's is one, always double-quoted), or
         why no override delivers it as written (`_own_keyword_override`).
-        hydra-zen's markers are taken as mushin's (a sweep, not a list)."""
+        hydra-zen's markers are taken as mushin's (a sweep, not a list).
+
+        For no value (`_NOT_GIVEN`), the override's form, with a placeholder
+        that does not paste as an ``overrides=[...]`` list (pasted, a
+        ``...`` reached the task as the string ``'...'``); then, where
+        run()'s default for ``name`` is a value a caller writes, the exact
+        override for it, labelled with that value: run() takes a value
+        equal to its default as no value (`_own_run_keywords`), so
+        ``resume=False`` meant for the task lands here, and is told the
+        override that hands it False."""
         if value is _NOT_GIVEN:
-            return f'Pass that one as an override: `overrides=["++{name}=..."]`.'
+            way = (
+                f"Pass the task's value as an override, `++{name}=<value>` "
+                "in `overrides`"
+            )
+            # A run() of a subclass's own may not take `name` at all.
+            default = self._own_run_defaults().get(name, _NOT_GIVEN)
+            override = None
+            # Only a default a caller writes as a literal is labelled:
+            # `_own_run_keywords` takes a value equal to it, of its exact
+            # type, as none. `wait`'s default is a marker no caller writes
+            # (run() tells `wait=True` from it), the version base's is a
+            # str subclass no caller writes either, and no override hands
+            # a task the `zen` wrapper.
+            if type(default) in (type(None), bool, int, float, str):
+                override, _ = _own_keyword_override(name, default)
+            if override is None:
+                return f"{way}."
+            return (
+                f"{way}; for {default!r}, "
+                f"`overrides=[{json.dumps(override, ensure_ascii=False)}]` "
+                f"({default!r} is run()'s default for `{name}`, which run() "
+                "cannot tell from no value given)."
+            )
         value = as_mushin_marker(name, value)
         override, why = _own_keyword_override(name, value)
         if override is None:
@@ -4553,18 +4584,26 @@ class BaseWorkflow:
                 raise
             raise _with_advice(error, advice) from error
 
+    def _own_run_defaults(self) -> dict[str, Any]:
+        """run()'s own keywords, for this workflow's run(), each with its
+        default."""
+        import inspect
+
+        return {
+            name: param.default
+            for name, param in inspect.signature(type(self).run).parameters.items()
+            if param.kind is inspect.Parameter.KEYWORD_ONLY
+        }
+
     def _own_run_keywords(self, given: Mapping[str, Any]) -> dict[str, Any]:
         """run()'s own keywords, for this workflow's run(): each name with
         the value the caller passed, or `_NOT_GIVEN` where it passed none
-        (its default stands)."""
-        import inspect
-
+        (its default stands). A value equal to the default, and of its
+        exact type, counts as none: run() has no other way to tell it
+        (`_own_keyword_way` says so where it matters)."""
         values = {}
-        for name, param in inspect.signature(type(self).run).parameters.items():
-            if param.kind is not inspect.Parameter.KEYWORD_ONLY:
-                continue
+        for name, default in self._own_run_defaults().items():
             value = given.get(name, _NOT_GIVEN)
-            default = param.default
             if value is default or (
                 type(value) is type(default) and _same_element(value, default)
             ):
@@ -4694,9 +4733,12 @@ class BaseWorkflow:
 
             These values will be appended to the `overrides` for the Hydra job.
             A task parameter named like one of run()'s own keywords cannot be
-            passed this way: pass it as ``overrides=["++name=..."]``, which
-            run()'s error gives when it refuses such a value, or finds the
-            task's parameter unprovided.
+            passed this way: pass it as an override, ``++name=<value>`` in
+            ``overrides``. run()'s error gives the exact override when it
+            refuses such a value; when it finds the task's parameter
+            unprovided, it gives that form, and the exact override for
+            run()'s default, a value it cannot tell from none given
+            (``resume=False``).
 
         dry_run : bool (default: False)
             Preview the grid (cell count + per-axis values) and return a summary
@@ -6267,11 +6309,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             section. A task parameter named like one of run()'s own
             keywords (``sample``, ``tags``, ``resume``, ...) is not reached
             this way, since ``sample=`` is run()'s: pass it as an override
-            (``overrides=["++sample=..."]``). When run() refuses a value
-            given to such a keyword, or finds the task's parameter of that
-            name unprovided, its error gives the override to pass, or says
-            that none passes the value as written (a swept string Hydra's
-            sweeper would retype, such as ``'INF'``). A task parameter named
+            (``++sample=<value>`` in ``overrides``). When run() refuses a
+            value given to such a keyword, its error gives the override to
+            pass, or says that none passes the value as written (a swept
+            string Hydra's sweeper would retype, such as ``'INF'``). When
+            it finds the task's parameter of that name unprovided, which a
+            value equal to run()'s default also leaves it (``resume=False``,
+            ``sample=None``: run() cannot tell them from no value), its
+            error gives the override's form and the exact override for that
+            default. A task parameter named
             ``hydra``, Hydra's own config node, can be given no value at all:
             run() refuses it before launch (rename the parameter).
         """
