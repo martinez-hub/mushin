@@ -520,16 +520,23 @@ _KINDS = st.sampled_from(
 @example(candidates=[("other-cell", "c")])  # the reported N11 case
 @example(candidates=[("own", "d"), ("own", "c")])  # the older one matches
 @example(candidates=[("own-legacy", "c"), ("own", "c")])  # matching beats legacy
+@example(candidates=[("own", "d"), ("own-legacy", "c")])  # R06: no legacy then
 @example(candidates=[("unresolvable", "c"), ("own", "c")])
 def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, candidates):
     """Whatever records a cell's candidates (newest first) hold, another
     cell's, an unreadable one, none (a sweep from before records), a dir
     that cannot be resolved (a symlink loop), or the cell's own with a
     matching, other or no config fingerprint: the cell reuses the first of
-    its own whose fingerprint matches, else the first of its own with none
+    its own whose fingerprint matches, else, when none of its own has a
+    fingerprint (a sweep from before them), the first of its own with none
     to compare (or a dir with no record, which only its manifest names),
     and otherwise computes; no candidate makes it raise, and none of
-    another cell's result is ever returned for it."""
+    another cell's result is ever returned for it.
+
+    Regression: unreleased (R06): a record without a fingerprint was
+    reused after the cell's record with one was refused, so a resume under
+    a changed config returned the old config's result, with no warning, and
+    stamped it with the new config's fingerprint."""
     import sys
 
     from omegaconf import OmegaConf
@@ -573,7 +580,8 @@ def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, cand
     unchecked = [
         i for i, (k, _) in enumerate(candidates) if k in ("own-legacy", "no-record")
     ]
-    chosen = (matching or unchecked or [None])[0]
+    fingerprinted = any(k == "own" for k, _ in candidates)
+    chosen = (matching or ([] if fingerprinted else unchecked) or [None])[0]
     if chosen is None:
         assert value is _COMPUTE and record is None
     else:

@@ -2654,13 +2654,16 @@ class _TaskRunner:
         completed prior records (`_PriorCells.candidates`, newest first) are
         tried in turn, and the first that is the cell's own
         (`_prior_record`) and passes the guard below is reused: its value
-        and the function that records the reuse in this cell's dir. A
-        record whose fingerprints all match comes before one with none to
-        compare (a sweep from before them), which is reused only when no
-        record matches; of each kind, the newest. None when none is reused
-        (the first refusal is warned about, in the job); `_COMPUTE` for a
-        cell the driver must not judge (strict, a project-code record that
-        lacks a file the prior names).
+        and the function that records the reuse in this cell's dir. The
+        newest record whose fingerprints all match is reused. One with no
+        config fingerprint to compare (a sweep from before them) is reused
+        only when it is all the cell has: when any of the cell's records has
+        one, the sweep is no longer one from before fingerprints, and a
+        result that cannot be checked is not taken over one that was
+        refused (its refusal is warned about, and the cell runs). None when
+        none is reused (the first refusal is warned about, in the job);
+        `_COMPUTE` for a cell the driver must not judge (strict, a
+        project-code record that lacks a file the prior names).
 
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
@@ -2676,12 +2679,16 @@ class _TaskRunner:
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
         unchecked_ones = []  # records with no config fingerprint: legacy
+        # Whether a record of the cell's own has a config fingerprint: then
+        # the legacy ones are not reused (see the docstring).
+        fingerprinted = False
         for where in self.prior_manifest.candidates(key):
             cell_dir = root / where
             prior = self._prior_record(cell_dir, sc)
             if prior is None:
                 continue
             prior_config = prior.get("config_hash")
+            fingerprinted = fingerprinted or prior_config is not None
             prior_code = prior.get("code_hash")
             prior_deps = prior.get("code_deps")
             config_changed = (
@@ -2740,7 +2747,7 @@ class _TaskRunner:
                 continue
             if prior_config is None:
                 # No config fingerprint to compare: a record from before
-                # them, reused only if no record of this cell matches.
+                # them, reused only if no record of this cell has one.
                 unchecked_ones.append((cell_dir, where, prior))
                 continue
             reuse = self._reuse(
@@ -2748,7 +2755,7 @@ class _TaskRunner:
             )
             if reuse is not None:
                 return reuse
-        for cell_dir, where, prior in unchecked_ones:
+        for cell_dir, where, prior in [] if fingerprinted else unchecked_ones:
             reuse = self._reuse(
                 cell_dir, where, prior, sc, chash, deps, cwd, write_status
             )
