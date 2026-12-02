@@ -18,6 +18,7 @@ import copy
 import datetime
 import itertools
 import pickle
+import re
 import string
 import tempfile
 import warnings
@@ -943,8 +944,9 @@ def test_a_resume_reuses_the_cells_of_the_dir_its_working_dir_names(
 #: resolved). Each resolves against the sweep's own config, whatever the
 #: process holds: a resolver whose argument names a key under `hydra`
 #: (`oc.select`, one of the test's own), Hydra's `hydra` resolver, one that
-#: gives another value each time (`now`, to the microsecond), a resolver of
-#: the test's own, an environment variable, and a plain path.
+#: gives another value each time (`now`, on a clock that moves on each
+#: time it is read, `_ticking_clock`), a resolver of the test's own, an
+#: environment variable, and a plain path.
 _SPELLINGS = {
     "oc.select of a hydra key": (
         "${oc.select:hydra.job.name,fallback}/sweep",
@@ -989,6 +991,22 @@ def _test_resolvers(root: Path):
             OmegaConf.clear_resolver(name)
 
 
+def _ticking_clock() -> type[datetime.datetime]:
+    """A clock for Hydra's `now` resolver that reads a second later each
+    time it is read, from noon on 15 June 1999: two resolutions of a
+    `${now:...}` give two dirs by construction, not because the real clock
+    moved (which a coarse clock, or one stepped back, would not)."""
+    ticks = itertools.count(1)
+
+    class TickingNow(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            start = datetime.datetime(1999, 6, 15, 12, 0, 0, tzinfo=tz)
+            return start + datetime.timedelta(seconds=next(ticks))
+
+    return TickingNow
+
+
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "in_an_app"])
 @pytest.mark.parametrize("spelling", list(_SPELLINGS))
 def test_run_reads_the_dir_its_launch_writes_and_a_resume_reuses_it(
@@ -1012,6 +1030,8 @@ def test_run_reads_the_dir_its_launch_writes_and_a_resume_reuses_it(
     written as `mushin_workflow/sweep`: a resume found no cell and re-ran
     them all. And a dir resolved twice (`${now:...}`) is not the same dir.
     """
+    import hydra.core.utils
+
     from mushin import _jobs
 
     cwd = _fresh(tmp_path)
@@ -1032,6 +1052,9 @@ def test_run_reads_the_dir_its_launch_writes_and_a_resume_reuses_it(
         mp.chdir(cwd)
         mp.setenv("MUSHIN_REGRESS_SWEEP_ROOT", str(root))
         mp.setattr(_jobs, "refuse_live_launches", spy)
+        # `now` reads `datetime` from Hydra's module when it is called, on
+        # every Hydra (`setup_globals`).
+        mp.setattr(hydra.core.utils, "datetime", _ticking_clock())
         runs = []
         for _ in range(2):
             _COUNTED.clear()
@@ -1047,8 +1070,11 @@ def test_run_reads_the_dir_its_launch_writes_and_a_resume_reuses_it(
     (first, ran_first), (resumed, ran_resumed) = runs
     assert ran_first == [0, 1, 2]
     if names is None:
-        # Another dir each time: the resume starts afresh, in its own.
+        # Another dir each time (the clock moved on): the resume starts
+        # afresh, in its own, each a time the ticking clock gave.
         assert resumed.working_dir != first.working_dir
+        for wf in (first, resumed):
+            assert re.fullmatch(r"12-0\d-\d\d-000000", wf.working_dir.parent.name)
         assert ran_resumed == [0, 1, 2]
     else:
         assert ran_resumed == []
