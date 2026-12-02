@@ -198,9 +198,10 @@ def _scan(
     from ._sweep_io import (
         DISPLACED_DIR,
         METRICS_FILE,
+        combo_key,
         judge_record,
         latest_run_dirs,
-        read_metrics_sidecar,
+        read_recorded_metrics,
     )
 
     root = Path(root)
@@ -241,6 +242,7 @@ def _scan(
         )
     )
     cells: list[dict] = []
+    refused: list[str] = []
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
         # one its record names, even beside another run's snapshot.
@@ -263,19 +265,39 @@ def _scan(
                 status_mtime = (d / STATUS_FILE).stat().st_mtime
             except FileNotFoundError:  # removed since it was read
                 status_mtime = 0.0
-        m = read_metrics_sidecar(d) or {}
+        status = s.get("status", "pending")
+        # Only the metrics file the record wrote (`metrics_not_recorded`):
+        # beside another one, a completed cell has no result, as a reload,
+        # the MCP server and a resume take it, so it is listed failed.
+        m, why = read_recorded_metrics(d, s)
+        if why is not None:
+            status = "failed"
+            refused.append(f"cell {combo_key(s['combo'])!r}: {why}")
         if not isinstance(m, dict):
             m = {}
         cells.append(
             {
                 "combo": s["combo"],
-                "status": s.get("status", "pending"),
+                "status": status,
                 "metrics": m,
                 "dir": d,
                 "status_mtime": status_mtime,
                 **fields,
                 "job": s["submitit"] if isinstance(s.get("submitit"), dict) else None,
+                "refused": why,
             }
+        )
+    if refused:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"{len(refused)} completed cell(s) of the sweep in {str(root)!r} have "
+            "no result: "
+            + "; ".join(refused[:5])
+            + (" ..." if len(refused) > 5 else "")
+            + ". Each is listed failed, with no metrics, and a resume does not "
+            "reuse that file.",
+            stacklevel=stacklevel,
         )
     return cells, manifest_mtime
 
@@ -512,12 +534,17 @@ class SweepProgress:
         or a ``max_total_seconds`` budget left out as ``skipped``. Once the
         run has finished, they are its manifest's verdicts on every cell of
         its grid, which include a cell whose job died before it recorded
-        anything.
+        anything, except a completed cell whose metrics file is not its
+        record's, which counts failed, as its row says.
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,
-        or a dir of this run whose record a late job of an earlier run wrote
-        after this run's job started there.
+        or a dir of this run that holds an earlier run's record newer than
+        this run's snapshot there. A late job of an earlier run wrote it
+        after this run's job started there, or a copy of the sweep that did
+        not keep its files' times (``cp -r``) made the earlier record of a
+        job that died before its first record look the newer. A record of a
+        mushin from before runs were named counts as an earlier run's.
     finished : bool
         Whether the run ended and wrote its ``mushin_sweep_manifest.json``.
         A run that raised (under the default ``on_error="raise"``, a failed
@@ -616,7 +643,7 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
     that may nest below ``root``, which ``show`` does not read, so none of
     them would be counted."""
     from ._collect import grid_size
-    from ._sweep_io import Manifest
+    from ._sweep_io import Manifest, combo_key
 
     hydra, run_id = latest.hydra, latest.run_id
     if run_id is None or latest.started is None or not isinstance(hydra, dict):
@@ -638,8 +665,15 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
         # before its first record has no record of this run (the dir keeps
         # another run's, or `_scan` drops it), but the manifest names its
         # failure; and the grid needs no parsing.
-        verdicts = [v.get("status") for v in manifest.cells.values()]
-        counts = {s: sum(v == s for v in verdicts) for s in _STATUSES}
+        verdicts = {k: v.get("status") for k, v in manifest.cells.items()}
+        # A cell the run completed whose metrics file is not the one its
+        # record wrote (`_scan`) has no result now: it counts failed, as its
+        # row says.
+        for c in cells:
+            key = combo_key(c["combo"]) if c.get("refused") else None
+            if c.get("run_id") == run_id and verdicts.get(key) == "completed":
+                verdicts[key] = "failed"
+        counts = {s: sum(v == s for v in verdicts.values()) for s in _STATUSES}
         size = len(verdicts)
     else:
         sweeper = hydra.get("sweeper")
@@ -766,6 +800,17 @@ def show(
     A ``multirun.yaml`` that cannot be read is warned about, and names no
     run.
 
+    A completed cell whose metrics file is not the one its record wrote (a
+    write cut short, a file rewritten since) has no result: its row says
+    ``failed``, with no metrics, and a warning names the cell and why, as a
+    reload, the MCP server and a resume take it. And when a resume set aside
+    completed results that no cell dir records completed (under
+    ``root/.mushin/``: a cell whose job ended before it started, recorded
+    failed under ``on_error="nan"``, or one a narrower grid left out whose
+    dir another cell took), a last line gives their count and where they
+    are: a later resume reuses each whose config and code match, so a cell
+    listed ``failed`` may still have its earlier result there.
+
     Parameters
     ----------
     root :
@@ -824,7 +869,32 @@ def show(
     echo(table, relayout=lambda cell: _render(columns, rows, cell))
     if progress is not None:
         echo(str(progress))
+    held = _set_aside_line(root) if root.is_dir() else None
+    if held is not None:
+        echo(held)
     return ShowResult(rows, table, progress)
+
+
+def _set_aside_line(root: Path) -> str | None:
+    """`show`'s line on the completed results a resume set aside in
+    ``root`` that no cell dir records completed (`unclaimed_displaced`), or
+    None when there is none: without it, a cell can be listed failed (its
+    job died before it started, say) while its earlier result, which a
+    later resume reuses, sits out of sight under ``.mushin/``."""
+    from ._sweep_io import DISPLACED_DIR, unclaimed_displaced
+
+    held = unclaimed_displaced(root)
+    n = sum(len(wheres) for wheres in held.values())
+    if not n:
+        return None
+    return (
+        f"{n} completed result{'' if n == 1 else 's'} a resume set aside, of "
+        f"{len(held)} cell{'' if len(held) == 1 else 's'} no dir records "
+        f"completed, {'is' if n == 1 else 'are'} kept in "
+        f"{str(root.joinpath(*DISPLACED_DIR))!r}: a later resume reuses "
+        "each whose config and code match (delete it while no run is under "
+        "way to have those cells computed again)"
+    )
 
 
 def _sortable(v: Any):

@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 import mushin
+from _sweep_files import rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -203,7 +204,7 @@ def test_diff_prints_no_delta_for_an_infinite_metric(tmp_path):
     ).with_name("mushin_metrics.json")
     payload = json.loads(target.read_text())
     payload["acc"] = float("inf")
-    target.write_text(json.dumps(payload))
+    rewrite_metrics(target.parent, json.dumps(payload))
 
     d = mushin.diff(a, b)
     assert "acc" not in next(r for r in d.rows if r["seed"] == 1)["deltas"]

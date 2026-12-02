@@ -75,7 +75,15 @@ pickle the server refuses to load) is still served, without that file, and
 says so: `get_config` gives the run's `config_error` (`config_errors`, by
 job, for all runs), and `describe_experiment` and `get_metrics` list such
 files under `unreadable`, by job, each with the reason, as `get_provenance`
-does for a provenance record it cannot read. `get_failures` reads
+does for a provenance record it cannot read. So is a run whose
+`mushin_metrics.json` is not the file its record wrote (a write cut short,
+or one written over it since), which is not that run's result: it is listed
+under `unreadable` with that reason, and `get_failures` lists its cell as
+failed, with that reason as its `error`, as `mushin.show` does. A run whose
+record is another run's (a copy of the sweep made without its files' times),
+or of another cell than its config (its job ended before its runner
+started), is served without its metrics file, which is not that config's
+result, and `unreadable` says why. `get_failures` reads
 the cells' own records, so a manifest it cannot read leaves out only the
 errors the manifest holds, and says so under `unreadable`.
 
