@@ -77,7 +77,7 @@ _lrs = st.sampled_from([0.1, 0.2, 0.3, None])
     resumes=st.lists(_lrs, min_size=1, max_size=4),
 )
 @example(grid=[1], first=0.1, resumes=[0.2])  # a changed non-swept value
-@example(grid=[1], first=0.1, resumes=[None, 0.1])  # #396's sequence
+@example(grid=[1], first=0.1, resumes=[None, 0.1])  # #396; the failed run kept 0.1
 @example(grid=[1], first=0.1, resumes=[None, 0.2])
 def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     tmp_path, monkeypatch, grid, first, resumes
@@ -86,8 +86,10 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     configs, a completed cell is reused exactly when the config that
     computed it is the resume's, and otherwise runs: under a config that
     cannot be resolved it runs and fails (its task cannot resolve it
-    either), with a warning that it was not reused; the dataset always holds
-    the result of the last config, or NaN where that config failed.
+    either), with a warning that it was not reused, and its earlier result
+    stays set aside, so a later resume under the config that computed it
+    reuses it; the dataset always holds the result of the last config, or
+    NaN where that config failed.
 
     Regression: 0.9.0 (5cb4062, #111): a resume reused a cell whose
     non-swept config had changed, mixing two configs in one dataset.
@@ -98,7 +100,7 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     could not be checked against."""
     monkeypatch.delenv(_UNSET, raising=False)
     wd = str(_fresh(tmp_path))
-    computed: float | None = first  # None: the cells' last run failed
+    computed = first  # the lr of the cells' last result, kept through failures
     _CALLS.clear()
     _quietly(_ByLr().run, x=multirun(grid), lr=first, working_dir=wd)
     for lr in resumes:
@@ -116,9 +118,7 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
         if lr is None:
             assert _CALLS == []  # the cells ran, and failed resolving lr
             assert all(math.isnan(v) for v in _all_values(wf, len(grid)))
-            if computed is not None:
-                assert any("its config could not be resolved" in m for m in said)
-            computed = None
+            assert any("its config could not be resolved" in m for m in said)
             continue
         rerun = lr != computed
         assert _CALLS == ([(x, lr) for x in grid] if rerun else []), (lr, computed)

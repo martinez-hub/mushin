@@ -116,8 +116,13 @@ of a mostly-successful sweep is cheap. That holds wherever the new grid puts
 them: values added in front of an axis, or its values reordered, give each
 completed cell another job dir, so before it launches a resume sets every
 completed cell aside under `working_dir/.mushin/` and reuses each from there.
-The folder goes once the run has saved its manifest; one that a killed or
-failed resume leaves is read by the next.
+Once the run has saved its manifest, what it set aside goes for every cell a
+dir records completed again; the rest stays, as it may be the only copy of a
+result: a cell whose job ended before it started (under `on_error="nan"`) is
+recorded failed in its dir over its earlier result, and a cell a resume leaves
+out of its grid may have its dir taken by another cell. A later resume reuses
+those results from there, and what a killed or failed resume leaves is read by
+the next.
 
 That holds when the cause was outside your code: a full disk, a lost node, a
 flaky download. If the fix is an edit to the task or to a project file its
@@ -144,7 +149,8 @@ If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
 is unset, say), no completed cell can be checked against it, so each runs
 again, with a warning saying so, rather than return a result its config cannot
 be compared with; its task, which cannot resolve that config either, then
-fails.
+fails. Its earlier result stays set aside, so a resume under a config that
+resolves to the one that computed it reuses it.
 
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,

@@ -423,7 +423,9 @@ class Manifest:
         sidecars under ``root/*/`` (each written from inside its own job, so a
         mid-sweep process kill cannot lose completed cells), and the
         completed cells a resume set aside (`displaced_records`), which a
-        resume that was killed or raised may have left there.
+        resume that was killed or raised may have left there, and those a
+        resume that saved its manifest kept as what may be a result's only
+        copy (`clear_displaced`).
 
         Backward compatible: seeds from the legacy end-of-run manifest first,
         so a sweep dir created before per-cell sidecars existed still resumes;
@@ -564,9 +566,16 @@ def set_aside(root, key: str, where: str) -> str:
     the job that takes it reads them to mark the checkpoints there as
     another cell's (#355). The entry also holds the cell's key, for a cell
     from a sweep from before records, which has none to read it from. It is
-    made under a temporary name and renamed into place, replacing the one
-    there for the same record, so an entry a kill cut short is never read
-    (`displaced_records`). Raises ``OSError`` when it cannot be made."""
+    made under a temporary name and renamed into place, so an entry a kill
+    cut short is never read (`displaced_records`).
+
+    An entry holds one record as it was: one already set aside for this
+    cell and dir that holds the same files (left by a resume that was
+    killed, or kept as what may be a result's only copy, `clear_displaced`)
+    is returned as it is, and one that holds other files (the dir was
+    written since) stays beside the new one, never replaced: it may be the
+    only copy of an earlier result of the cell (another config's, which a
+    later resume may match). Raises ``OSError`` when it cannot be made."""
     import hashlib
     import shutil
 
@@ -575,27 +584,56 @@ def set_aside(root, key: str, where: str) -> str:
     source = Path(root) / where
     store = _displaced_root(root)
     # One entry per record set aside: a cell recorded completed in more than
-    # one dir has an entry for each (`Manifest.from_cell_status`).
-    name = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
+    # one dir has an entry for each (`Manifest.from_cell_status`), named by
+    # the cell and the dir, then numbered in the order they were set aside,
+    # so entries of one time sort the same way on every listing, the
+    # earlier first (`_newest_first`).
+    prefix = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
+    files = [f for f in (METRICS_FILE, STATUS_FILE) if (source / f).exists()]
+    numbers = [-1]
+    for entry in sorted(store.glob(f"{prefix}-*")) if store.exists() else ():
+        number = entry.name[len(prefix) + 1 :]
+        if not number.isdigit():
+            continue  # one a kill cut short, under its temporary name
+        if _holds_the_same(entry, source, files):
+            return Path(*DISPLACED_DIR, entry.name).as_posix()
+        numbers.append(int(number))
+    name = f"{prefix}-{max(numbers) + 1:04d}"
     tmp = store / f"{name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp.mkdir(parents=True)
     try:
-        for file in (METRICS_FILE, STATUS_FILE):
-            if not (source / file).exists():
-                continue
+        for file in files:
             try:
                 os.link(source / file, tmp / file)
             except OSError:
                 shutil.copy2(source / file, tmp / file)
         (tmp / _DISPLACED_KEY).write_text(key, encoding="utf-8")
-        entry = store / name
-        if entry.exists():
-            shutil.rmtree(entry)
-        tmp.rename(entry)
+        tmp.rename(store / name)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return Path(*DISPLACED_DIR, name).as_posix()
+
+
+def _holds_the_same(entry: Path, source: Path, files: list[str]) -> bool:
+    """Whether the set-aside ``entry`` holds exactly ``files`` of
+    ``source``, each the same file (a hard link) or the same bytes (a
+    copy)."""
+    import filecmp
+
+    from ._resume import STATUS_FILE
+
+    held = [f for f in (METRICS_FILE, STATUS_FILE) if (entry / f).exists()]
+    if held != files:
+        return False
+    try:
+        return all(
+            os.path.samefile(entry / f, source / f)
+            or filecmp.cmp(entry / f, source / f, shallow=False)
+            for f in files
+        )
+    except OSError:  # one went meanwhile: not known to be the same
+        return False
 
 
 #: The file of a set-aside entry that names its cell's key (`set_aside`).
@@ -639,46 +677,75 @@ def displaced_records(root) -> dict[str, list[str]]:
     return found
 
 
-def remove_displaced(root, where: str) -> bool:
-    """Remove the entry ``where`` (`set_aside`) once its cell was reused:
-    its files are in the cell's dir again. Returns whether it is gone. One
-    that stays is harmless (a resume compares it before reusing it, and a
-    record in a cell dir comes first), and `clear_displaced` removes it
-    with the rest when the run saves its manifest."""
-    import shutil
-
-    entry = Path(root) / where
-    shutil.rmtree(entry, ignore_errors=True)
-    return not entry.exists()
-
-
 def clear_displaced(root) -> None:
-    """Remove every entry a resume set aside in ``root``, once the run has
-    saved its manifest: each cell it reused is recorded in its own dir again,
-    and those it did not reuse were run (a cell that ran under another
-    config) or are no longer this sweep's (the grid left them out). Until
-    then, a resume that raised or was killed leaves them for the next one
-    (`Manifest.from_cell_status`). An entry that cannot be removed is warned
-    about: it stays harmless, but holds copies of results the user may think
-    gone."""
+    """Remove the entries a resume set aside in ``root`` whose cells are
+    recorded completed in a cell dir again, once the run has saved its
+    manifest: each cell the run reused, or ran again (under another config),
+    and each its grid left out whose dir still holds its record. An entry is
+    kept while it may be the only copy of its cell's result: a job that
+    ended before its runner started, under ``on_error="nan"``, is recorded
+    failed over that result in the cell's dir (`_record_dead_cell`), as is a
+    job of several tasks one of which died after the first reused it, and a
+    cell the grid left out may have had its dir taken by another cell's job.
+    A later resume reuses the result from the entry, after comparing its
+    config and code; a later run that records the cell completed in a dir
+    lets it go. Entries are never removed while a run is under way, so every
+    task of a job of several, and every cell, reads the same ones
+    (`_TaskRunner._settle`); until the save, a resume that raised or was
+    killed leaves every entry for the next one (`Manifest.from_cell_status`).
+    An entry that cannot be removed is warned about: it stays harmless, but
+    holds copies of results the user may think gone."""
     import shutil
+
+    from ._resume import read_cell_status
 
     store = _displaced_root(root)
     if not store.exists():
         return
-    shutil.rmtree(store, ignore_errors=True)
-    try:
-        store.parent.rmdir()  # `.mushin`, when nothing else is in it
-    except OSError:
-        pass  # something else is there, or it is gone: either way, done
-    if store.exists():
+    # The cells some dir records completed, as a resume reads the dirs
+    # (`Manifest.from_cell_status`): their results are there.
+    recorded = set()
+    for d in Path(root).iterdir():
+        if d.name == DISPLACED_DIR[0] or not d.is_dir():
+            continue
+        record = read_cell_status(d)
+        if (
+            record is not None
+            and record.get("status") == "completed"
+            and isinstance(record.get("combo"), dict)
+        ):
+            recorded.add(combo_key(record["combo"]))
+    kept = {
+        Path(where).name
+        for key, wheres in displaced_records(root).items()
+        if key not in recorded
+        for where in wheres
+    }
+    if kept:
+        try:
+            entries = list(store.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name not in kept:
+                shutil.rmtree(entry, ignore_errors=True)
+        stays = [e for e in entries if e.name not in kept and e.exists()]
+    else:
+        shutil.rmtree(store, ignore_errors=True)
+        try:
+            store.parent.rmdir()  # `.mushin`, when nothing else is in it
+        except OSError:
+            pass  # something else is there, or it is gone: either way, done
+        stays = [store] if store.exists() else []
+    if stays:
         from ._console import warn_best_effort
 
         warn_best_effort(
-            f"mushin could not remove {str(store)!r}, where a resume set aside "
-            "the completed cells it could reuse; a later resume may still reuse "
-            "those results (after comparing their config and code), so delete "
-            "it if the results should go.",
+            f"mushin could not remove {str(stays[0])!r}"
+            + (f" and {len(stays) - 1} more" if len(stays) > 1 else "")
+            + ", where a resume set aside the completed cells it could reuse; a "
+            "later resume may still reuse those results (after comparing their "
+            "config and code), so delete it if the results should go.",
             stacklevel=3,
         )
 

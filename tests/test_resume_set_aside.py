@@ -132,11 +132,22 @@ def test_an_entry_keeps_the_cell_as_it_was_set_aside(tmp_path, monkeypatch, link
     assert json.loads((entry / METRICS_FILE).read_text()) == {"v": 1.5}
     assert json.loads((entry / STATUS_FILE).read_text())["combo"] == {"x": 1}
     assert displaced_records(root) == {key: [where]}
-    # Set aside again (a later resume): the entry is replaced, not doubled.
-    _cell(root, "0", 1, value=2.5)
-    assert set_aside(root, key, "0") == where
-    assert json.loads((entry / METRICS_FILE).read_text()) == {"v": 2.5}
-    assert len(list(entry.parent.iterdir())) == 1
+    # Set aside again (a later resume) while the dir holds the same files:
+    # the same entry, not a second.
+    d1 = _cell(root, "1", 1, value=1.5)
+    once = set_aside(root, key, "1")
+    assert set_aside(root, key, "1") == once
+    assert len(list(entry.parent.iterdir())) == 2
+    # Once the dir holds another record of the cell, a new entry, beside
+    # the one before, which it never replaces: that may be the only copy of
+    # an earlier result (another config's, which a later resume may match).
+    write_metrics_sidecar(d1, {"v": 2.5})
+    write_cell_status(d1, status="completed", combo={"x": 1}, attempt=1)
+    again = set_aside(root, key, "1")
+    assert again != once
+    assert json.loads((root / again / METRICS_FILE).read_text()) == {"v": 2.5}
+    assert json.loads((root / once / METRICS_FILE).read_text()) == {"v": 1.5}
+    assert sorted(displaced_records(root)[key]) == sorted([where, once, again])
 
 
 def test_only_complete_entries_of_completed_cells_are_read(tmp_path):
@@ -586,3 +597,196 @@ def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, cand
         assert value is _COMPUTE and record is None
     else:
         assert value == {"v": float(chosen)} and record is not None
+
+
+# --------------------------------------------------------------------------
+# A reuse or a cache hit written into a dir that holds another cell's
+# completed record, killed between any two of its writes (R02).
+
+
+class _Killed(BaseException):
+    """A kill, as mushin sees it: nothing catches it."""
+
+
+def _settled(root: Path, cwd: Path, kind: str):
+    """``_settle``'s value and record function for cell x=1, whose result
+    (1.5) is in an entry set aside (``kind`` "reuse"), or is a result its
+    task returned None for ("reuse-none"), or in a ``cache_dir`` ("cache")."""
+    from omegaconf import OmegaConf
+
+    key = combo_key({"x": 1})
+    prior = None
+    if kind.startswith("reuse"):
+        src = root / "src"
+        src.mkdir()
+        if kind == "reuse":
+            digest = write_metrics_sidecar(src, {"v": 1.5})
+            write_cell_status(
+                src,
+                status="completed",
+                combo={"x": 1},
+                attempt=1,
+                config_hash="c",
+                metrics=digest,
+            )
+        else:
+            write_cell_status(
+                src,
+                status="completed",
+                combo={"x": 1},
+                attempt=1,
+                config_hash="c",
+                no_metrics=True,
+            )
+        prior = _PriorCells(str(root), ("x",), {key: set_aside(root, key, "src")})
+    runner = _runner(prior)
+    if kind == "cache":
+        runner.cache_dir, runner.code_hash = str(root / "cache"), "h"
+        write_metrics_sidecar(root / "cache" / runner._cache_key("c", None), {"v": 1.5})
+    return runner._settle(
+        OmegaConf.create({"x": 1}), cwd, {"x": 1}, "c", 0, write_cell_status
+    )
+
+
+@_SETTINGS
+@given(kind=st.sampled_from(["reuse", "reuse-none", "cache"]), nth=st.integers(0, 4))
+@example(kind="reuse", nth=1)  # the reported case: past the metrics file
+@example(kind="reuse-none", nth=0)  # past the removal of the metrics file
+@example(kind="cache", nth=1)
+def test_a_kill_inside_a_reuse_never_leaves_another_cells_record_beside_its_result(
+    tmp_path, monkeypatch, kind, nth
+):
+    """A cell reused from its set-aside entry (with metrics, or a None its
+    task returned) or taken from a `cache_dir`, recorded in a dir that holds
+    another cell's completed record and metrics (the grid moved the cells),
+    killed before any of the writes that record it: the dir's record, when
+    completed, is the reused cell's, or holds the metrics file it names,
+    never one beside another cell's result or with none.
+
+    Regression: unreleased (R02): the reuse wrote the metrics file before
+    the record, so a kill between them left the other cell's completed
+    record beside the reused cell's metrics; the next resume set them aside
+    and reused them as the other cell's result."""
+    from mushin import _sweep_io
+    from mushin._sweep_io import read_metrics_sidecar_written
+
+    root = _fresh(tmp_path)
+    cwd = _cell(root, "1", 2, value=2.5)  # x=2's, completed, with its digest
+    _, _, record = _settled(root, cwd, kind)
+    assert record is not None
+    real, calls = _sweep_io._atomic_write_text, []
+
+    def kill_at_nth(*args, **kwargs):
+        if len(calls) >= nth:
+            raise _Killed
+        calls.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_sweep_io, "_atomic_write_text", kill_at_nth)
+    try:
+        record()
+    except _Killed:
+        pass
+    monkeypatch.undo()
+    held = read_cell_status(cwd)
+    if held["status"] != "completed":
+        return  # 'running': no result for any cell
+    if held["combo"] == {"x": 1}:
+        expected = None if kind == "reuse-none" else {"v": 1.5}
+    else:
+        assert held["combo"] == {"x": 2}, held
+        expected = {"v": 2.5}
+    if expected is None:
+        assert held.get("no_metrics") and not (cwd / METRICS_FILE).exists()
+    else:
+        assert read_metrics_sidecar_written(cwd, held["metrics"]) == expected
+
+
+def test_a_metrics_file_the_record_did_not_write_is_not_reused(tmp_path):
+    """A completed record beside a metrics file other than the one it names
+    (its digest), as a write cut short leaves it, holds no result of its
+    own: a resume does not reuse that file; it reuses the cell's next
+    record, or, with none, runs the cell and says why.
+
+    Regression: unreleased (R02): the reuse read whatever metrics file was
+    beside the record, another cell's result included."""
+    from omegaconf import OmegaConf
+
+    from mushin.workflows import _COMPUTE
+
+    root = _fresh(tmp_path)
+    good, bad = root / "0", root / "1"
+    good.mkdir()
+    write_cell_status(
+        good,
+        status="completed",
+        combo={"x": 1},
+        attempt=1,
+        config_hash="c",
+        metrics=write_metrics_sidecar(good, {"v": 1.25}),
+    )
+    bad.mkdir()
+    write_cell_status(
+        bad,
+        status="completed",
+        combo={"x": 1},
+        attempt=1,
+        config_hash="c",
+        metrics=write_metrics_sidecar(bad, {"v": 1.5}),
+    )
+    write_metrics_sidecar(bad, {"v": 9.5})  # another write's file
+    key = combo_key({"x": 1})
+
+    def settle(candidates):
+        prior = _PriorCells(
+            str(root), ("x",), {key: candidates[0]}, {key: candidates[1:]}
+        )
+        cwd = root / f"new{len(candidates)}"
+        cwd.mkdir()
+        return _runner(prior)._settle(
+            OmegaConf.create({"x": 1}), cwd, {"x": 1}, "c", 0, write_cell_status
+        )[0]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # the next record is reused: no warning
+        assert settle(("1", "0")) == {"v": 1.25}
+    with pytest.warns(UserWarning, match="is not the one the record says"):
+        assert settle(("1",)) is _COMPUTE
+
+
+class _Lr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, lr):
+        _CALLS.append((x, lr))
+        return dict(v=float(lr) + x / 100)
+
+
+def test_a_later_record_of_a_cell_never_replaces_its_set_aside_entry(
+    tmp_path, monkeypatch
+):
+    """A resume killed after its manifest but before it removed what it set
+    aside, under another lr: its cells ran again into their dirs, and their
+    earlier results stay set aside. A later resume under the first lr finds
+    the newer records in the same dirs, sets them aside beside the earlier
+    ones, never over them, and reuses the earlier results.
+
+    Regression: unreleased (R02's sibling): an entry was named by its cell
+    and dir alone, so setting aside the newer record replaced the earlier
+    one, the only copy of the first lr's results, which then ran again."""
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Lr().run(x=multirun([1, 2]), lr=0.1, working_dir=str(wd))
+
+        def killed(*args, **kwargs):
+            raise _Killed
+
+        monkeypatch.setattr(_sweep_io, "clear_displaced", killed)
+        with pytest.raises(_Killed):
+            _Lr().run(x=multirun([1, 2]), lr=0.2, working_dir=str(wd), resume=True)
+        monkeypatch.undo()
+        _CALLS.clear()
+        wf = _Lr()
+        wf.run(x=multirun([1, 2]), lr=0.1, working_dir=str(wd), resume=True)
+    assert _CALLS == []
+    assert wf.to_xarray()["v"].values.tolist() == [0.1 + 1 / 100, 0.1 + 2 / 100]
