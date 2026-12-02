@@ -478,18 +478,16 @@ class _Opt(MultiRunMetricsWorkflow):
 
 @_SWEEP
 @given(
-    spelling=st.sampled_from(
-        ["lr_${opt.lr}", "${oc.select:opt.lr,0}", "${mushin_regress_pick:opt.lr}"]
-    ),
+    spelling=st.sampled_from(["lr_${opt.lr}", "${opt}", "x/${opt.lr}/y"]),
     default=st.booleans(),
 )
 def test_a_working_dir_reading_a_swept_dict_valued_parameter_is_refused(
     tmp_path, spelling, default
 ):
-    """A working_dir that reads into a dict-valued parameter the sweep
-    sweeps (its config holding a default dict, or none), directly, with a
-    fallback, or through a resolver of the caller's own, is refused before
-    anything is written, naming the parameter: each cell has its own dict.
+    """A working_dir that writes out as it is a dict-valued parameter the
+    sweep sweeps, or a field of it (its config holding a default dict, or
+    none), is refused before anything is written, naming the parameter:
+    each cell has its own dict.
 
     Regression: unreleased (found in review of 29dcfb5): a swept key was
     marked as each job's own only where its value in the sweep's config was
@@ -507,6 +505,59 @@ def test_a_working_dir_reading_a_swept_dict_valued_parameter_is_refused(
                 working_dir=f"runs/{spelling}",
             )
     assert list(cwd.iterdir()) == []
+
+
+class _OptSum(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(opt):
+        _COUNTED.append(sum(opt.values()))
+        return dict(val=float(sum(opt.values())))
+
+
+@pytest.mark.parametrize("grid", ["extended", "shuffled"])
+def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(tmp_path, grid):
+    """A working_dir that hashes a dict-valued parameter the sweep sweeps
+    names the same dir whichever values are swept, and in whichever order:
+    a resume over a grid extended by a dict with another key, or one whose
+    order `shuffle()` draws anew each time (in order, then reversed, here),
+    finds the dir of the first run and computes only the cells it lacks.
+
+    Regression: unreleased (found in review of c735119): the parameter's
+    placeholder took the keys of the values swept, in their order, so its
+    hash named another dir when the grid grew or was reordered, and the
+    resume re-ran every cell.
+    """
+    import hydra.core.override_parser.types
+
+    cwd = _fresh(tmp_path)
+    working_dir = "runs/${mushin_regress_hash:${opt}}"
+    if grid == "extended":
+        runs = [
+            dict(opt=multirun([dict(a=1), dict(a=2)])),
+            dict(opt=multirun([dict(a=1), dict(a=2), dict(a=3, b=4)])),
+        ]
+        computed = [[1, 2], [7]]
+    else:
+        runs = [dict(overrides=["+opt=shuffle({b:1},{c:2})"])] * 2
+        computed = [[1, 2], []]
+    dirs = []
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        for i, (sweep, cells) in enumerate(zip(runs, computed, strict=True)):
+            # Hydra's `shuffle()` draws its order with `random.shuffle`:
+            # the first run keeps the order written, the second reverses it.
+            mp.setattr(
+                hydra.core.override_parser.types,
+                "shuffle",
+                list.reverse if i else lambda values: None,
+            )
+            _COUNTED.clear()
+            wf = _OptSum()
+            wf.run(working_dir=working_dir, resume=True, **sweep)
+            assert sorted(_COUNTED) == cells
+            dirs.append(wf.working_dir)
+    assert dirs[0] == dirs[1]
+    assert dirs[0].parent == (cwd / "runs").resolve()
 
 
 def test_a_working_dir_reading_a_dict_that_holds_a_swept_key_is_refused(tmp_path):

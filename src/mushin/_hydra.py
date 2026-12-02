@@ -886,10 +886,10 @@ def sweep_dir(
     is written under. Hydra sets each job's from that job's own overrides,
     so it is read off the sweep's, as Hydra parses them
     (``hydra.overrides.task``), not listed: each swept key's whole value
-    (a dict-valued parameter's too, its shape taken from the values swept
-    and the default, so ``${opt.lr}`` is each job's), the node a swept
-    config group fills and its ``hydra.runtime.choices`` entry, the swept
-    entries of ``hydra.overrides.task`` (``seed=<mark>``), and what Hydra
+    (a dict-valued parameter's too, one mark in its place, so that
+    ``${opt.lr}`` fails on it), the node a swept config group fills and
+    its ``hydra.runtime.choices`` entry, the swept entries of
+    ``hydra.overrides.task`` (``seed=<mark>``), and what Hydra
     leaves unset (``???``) here and sets in each job (``hydra.job.num``,
     ``hydra.runtime.output_dir``). Hydra 1.3 writes
     ``hydra.job.override_dirname`` from the overrides as it composes (1.4
@@ -1045,11 +1045,13 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     """What each job of the sweep composed as ``cfg`` sets from its own
     overrides, given the sweep's swept overrides as Hydra parses them, each
     with the shape its value takes (`_shape`): the key of each swept
-    parameter (its whole value, shaped as the values swept and its default
-    are), and for a swept config group the node it fills (its package, or
-    its path; shaped as its default option is, where ``cfg`` composed one)
-    and its ``hydra.runtime.choices`` entry. ``loader`` is Hydra's config
-    loader, which knows the groups."""
+    parameter, whose whole value, a dict's too, is one mark (shaped as the
+    values swept, the mark of a dict would change with them: a grid
+    extended, or reordered by ``shuffle()``, and a hash of it named another
+    dir), and for a swept config group the node it fills (its package, or
+    its path; shaped as its default option is, where ``cfg`` composed one,
+    which the config fixes) and its ``hydra.runtime.choices`` entry.
+    ``loader`` is Hydra's config loader, which knows the groups."""
     from omegaconf import OmegaConf
 
     def default(key: str) -> Any:
@@ -1075,7 +1077,7 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
                 continue
             keys.append((node, _shape([default(node)])))
         else:
-            keys.append((name, _shape([default(name), *override.sweep_iterator()])))
+            keys.append((name, None))
     return keys
 
 
