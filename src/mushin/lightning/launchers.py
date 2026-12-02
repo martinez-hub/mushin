@@ -450,6 +450,67 @@ def _local_absolute(path: Any) -> Any:
     return path
 
 
+def _child_pythonpath(launch_dir: str, given: str | None) -> str:
+    """The PYTHONPATH of a child rank: the dirs rank 0 imports from beyond
+    its interpreter's own, then the PYTHONPATH rank 0 was given, each entry
+    once.
+
+    The child runs ``python -m`` in the job's output dir, so its own
+    sys.path holds that dir, not rank 0's script dir or what rank 0's task
+    added: a module next to the user's script or notebook, which rank 0
+    imports, could not be imported there, and the child failed before it
+    joined the process group (rank 0 then waits in its rendezvous up to the
+    strategy's ``timeout``). Rank 0's sys.path entries go ahead, but:
+
+    - only the user's import dirs, not those under the interpreter's own
+      prefixes (its stdlib, ``lib-dynload``, a venv) or in its site dirs:
+      the child, the same interpreter, has those anyway, and another Python
+      a rank starts (a tool, an evaluation venv) must not be handed them;
+    - ``""`` (the working dir, as ``python -c``, IPython and a notebook's
+      kernel give it) and a relative entry resolved against ``launch_dir``,
+      the dir the job was launched from (Hydra's ``runtime.cwd``), from
+      which rank 0 imported through them, not the job's output dir that
+      ``run()`` has changed into;
+    - the PYTHONPATH rank 0 was given, split into its entries, each once
+      (rank 0's sys.path holds them already): doubled, a long one (a
+      Bazel bootstrap's, one entry per dependency) passed the system's
+      limit on one variable, and no rank could start (E2BIG).
+
+    An entry holding the separator cannot be passed."""
+    import site
+
+    def where(path: str) -> str:
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+    own = {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix}
+    if hasattr(site, "getsitepackages"):  # not in every virtualenv's `site`
+        own.update(site.getsitepackages())
+    if hasattr(site, "getusersitepackages"):
+        own.add(site.getusersitepackages())
+    roots = [root for root in map(where, own) if os.path.dirname(root) != root]
+
+    def interpreters(path: str) -> bool:
+        path = where(path)
+        return any(path == root or path.startswith(root + os.sep) for root in roots)
+
+    entries = []
+    for path in sys.path:
+        if not isinstance(path, str) or os.pathsep in path:
+            continue
+        if not os.path.isabs(path):
+            path = os.path.normpath(os.path.join(launch_dir, path))
+        if not interpreters(path):
+            entries.append(path)
+    entries += [path for path in (given or "").split(os.pathsep) if path]
+    seen: set[str] = set()
+    kept = []
+    for path in entries:
+        if where(path) not in seen:
+            seen.add(where(path))
+            kept.append(path)
+    return os.pathsep.join(kept)
+
+
 def _subprocess_call(
     local_rank: int,
     global_rank: int,
@@ -473,22 +534,6 @@ def _subprocess_call(
         env_copy[WEIGHTS_ONLY_ENV] = "true" if weights_only else "false"
     env_copy[CHILD_RANK_ENV] = str(global_rank)
     env_copy[RANK_0_PID_ENV] = str(os.getpid())
-    # The child runs `python -m` in the job's output dir, so its own
-    # sys.path holds that dir, not rank 0's script dir or what rank 0's task
-    # added: a module in a file next to the user's script, which rank 0
-    # imports, could not be imported there, and the child failed before it
-    # joined the process group (rank 0 then waits in its rendezvous up to
-    # the strategy's `timeout`). Rank 0's sys.path goes ahead of the child's
-    # PYTHONPATH, so it imports what rank 0 does; "" (the working dir) as
-    # rank 0's, absolute. An entry holding the separator cannot be passed.
-    paths = [
-        os.path.abspath(path)
-        for path in sys.path
-        if isinstance(path, str) and os.pathsep not in path
-    ]
-    if env_copy.get("PYTHONPATH"):
-        paths.append(env_copy["PYTHONPATH"])
-    env_copy["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
     env_copy.pop(STAGE_ENV, None)
     if stage is not None:
         env_copy[STAGE_ENV] = stage
@@ -499,6 +544,9 @@ def _subprocess_call(
     # at the rendezvous. A limit the user set stands.
     env_copy.setdefault(NODE_LIMIT_ENV, str(YAML_READ_NODE_LIMIT))
     hydra_cfg = HydraConfig.get()
+    env_copy["PYTHONPATH"] = _child_pythonpath(
+        hydra_cfg.runtime.cwd or os.getcwd(), env_copy.get("PYTHONPATH")
+    )
     # The job's output directory (== its working directory when chdir is on).
     # Resolved from HydraConfig rather than os.getcwd(): under version_base
     # >= 1.2 Hydra no longer chdirs into the job dir, so the CWD may still be
@@ -837,7 +885,8 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     submitit launcher, where each cell is a process of its own. A rank that
     fails before it joins the process group leaves rank 0 in the group's
     rendezvous until the strategy's `timeout` (rank 0 says so at once); the
-    other ranks get rank 0's `sys.path`, so they import what it imports.
+    other ranks get the dirs rank 0 imports from (beyond its interpreter's
+    own), so they import what it imports.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal

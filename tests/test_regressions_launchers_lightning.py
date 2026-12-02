@@ -625,6 +625,7 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
 
     hydra = mock.MagicMock()
     hydra.runtime.output_dir = "/job"
+    hydra.runtime.cwd = "/launch"
     hydra.output_subdir = None
     with (
         mock.patch.object(L.subprocess, "Popen", popen),
@@ -877,15 +878,21 @@ def test_a_child_that_exits_before_the_group_exists_is_said_at_once(
 
 
 def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
-    """The child ranks `_subprocess_call` starts get rank 0's sys.path ahead
-    of their PYTHONPATH, absolute ("" is rank 0's working dir), and the
-    PYTHONPATH rank 0 was given after it, so that a child, which runs in the
-    job's output dir, imports what rank 0 imports; and rank 0's pid.
+    """The child ranks `_subprocess_call` starts get, ahead of their
+    PYTHONPATH, the dirs rank 0 imports from beyond its interpreter's own:
+    ``""`` and a relative entry resolved against the dir the job was
+    launched from (Hydra's ``runtime.cwd``), not the job dir rank 0 is in;
+    not its stdlib, nor its own or the user's site-packages; then the
+    PYTHONPATH rank 0 was given, split, each entry once. And rank 0's pid.
 
-    Regression: unreleased (found in review): a module in a file next to
-    the user's script could not be imported by a child, which failed before
-    it joined the process group, leaving rank 0 in the rendezvous for the
-    strategy's ``timeout``."""
+    Regression: unreleased (found in review): a module next to the user's
+    script, notebook or ``python -c`` could not be imported by a child,
+    which failed before it joined the process group, leaving rank 0 in the
+    rendezvous for the strategy's ``timeout``; then ``""`` was resolved
+    against the job dir, the interpreter's own dirs were handed on (to any
+    other Python a rank starts), and the given PYTHONPATH was passed twice
+    (past the system's limit on one variable, for a long one)."""
+    import site
     import sys
 
     import mushin.lightning.launchers as L
@@ -895,12 +902,24 @@ def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
     def popen(command, env=None, cwd=None):
         got["env"] = env
 
-    (tmp_path / "rank0").mkdir()
-    monkeypatch.chdir(tmp_path / "rank0")
-    monkeypatch.setattr(sys, "path", ["", "lib", str(tmp_path / "user"), *sys.path])
-    monkeypatch.setenv("PYTHONPATH", "given-path")
+    launch, job, user = tmp_path / "launch", tmp_path / "job", tmp_path / "user"
+    for path in (launch, job, user):
+        path.mkdir()
+    monkeypatch.chdir(job)  # as run() changes into the job's dir
+    interpreters = [
+        os.path.join(sys.base_prefix, "lib", "python3.x"),
+        os.path.join(sys.prefix, "lib", "site-packages"),
+        sys.base_prefix,
+        *site.getsitepackages(),
+        site.getusersitepackages(),
+    ]
+    monkeypatch.setattr(
+        sys, "path", ["", *interpreters[:2], "lib", str(user), *interpreters[2:]]
+    )
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["given", "", str(user), "given"]))
     hydra = mock.MagicMock()
-    hydra.runtime.output_dir = "/job"
+    hydra.runtime.output_dir = str(job)
+    hydra.runtime.cwd = str(launch)
     hydra.output_subdir = None
     with (
         mock.patch.object(L.subprocess, "Popen", popen),
@@ -912,11 +931,92 @@ def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
     ):
         L._subprocess_call(1, 1, testing=False, predicting=False, stage="s1")
     paths = got["env"]["PYTHONPATH"].split(os.pathsep)
-    rank0 = os.getcwd()
-    assert paths[:3] == [rank0, os.path.join(rank0, "lib"), str(tmp_path / "user")]
-    assert paths[-1] == "given-path"
-    assert all(os.path.isabs(path) for path in paths[:-1])
+    assert paths == [str(launch), str(launch / "lib"), str(user), "given"]
     assert got["env"][L.RANK_0_PID_ENV] == str(os.getpid())
+
+
+_FROM_A_PYTHON_C_DRIVER = """
+import json
+import math
+import sys
+from datetime import timedelta
+
+from hydra_zen import builds, make_config
+from pytorch_lightning import Trainer
+
+from mushin import multirun
+from mushin.lightning import HydraDDP
+from mushin.workflows import MultiRunMetricsWorkflow
+
+# As `python -c`, IPython and a notebook's kernel have it: the working dir
+# only as "" (the launch dir), and a relative entry the user added.
+assert sys.path[0] == "", sys.path[:2]
+sys.path.append("lib")
+from usermods_r13 import UserModule
+
+
+class Predicts(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.predict(module)
+        return dict(val=float(seed))
+
+
+trainer = builds(
+    Trainer,
+    accelerator="cpu",
+    devices=2,
+    # Above a loaded rank's start, which the rendezvous waits for within it.
+    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=30)),
+    logger=False,
+    enable_progress_bar=False,
+    enable_checkpointing=False,
+    limit_predict_batches=2,
+    hydra_convert="all",
+)
+wf = Predicts(make_config(trainer=trainer, module=builds(UserModule)))
+wf.run(seed=multirun([1]), working_dir="sweep", on_error="nan")
+val = wf.to_xarray()["val"].values.tolist()
+print("VAL", json.dumps([None if math.isnan(v) else v for v in val]))
+"""
+
+
+def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path):
+    """A module next to a driver run as ``python -c`` (whose sys.path holds
+    the working dir only as ``""``, as IPython and a notebook's kernel do),
+    and one from a relative entry the driver added, import in the child
+    ranks too, though ``run()`` has changed into the job's dir: both resolve
+    against the dir the job was launched from.
+
+    Regression: unreleased (found in review): they resolved against the job
+    dir, the child could not import the module, and the cell failed at the
+    strategy's ``timeout``."""
+    import json
+    import subprocess
+    import sys
+
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "libmods_r13.py").write_text("SCALE = 1\n", encoding="utf-8")
+    (tmp_path / "usermods_r13.py").write_text(
+        "from mushin.testing.lightning import SimpleLightningModule\n\n\n"
+        "class UserModule(SimpleLightningModule):\n"
+        "    def __init__(self):\n"
+        "        import libmods_r13  # through the relative entry\n\n"
+        "        super().__init__()\n",
+        encoding="utf-8",
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", _FROM_A_PYTHON_C_DRIVER],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=900,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
+    assert lines, done.stdout + done.stderr
+    assert json.loads(lines[0][len("VAL ") :]) == [1.0], done.stdout + done.stderr
 
 
 _GROUP_NAME_CONTRACT = """
