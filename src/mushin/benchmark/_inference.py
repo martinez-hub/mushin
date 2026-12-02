@@ -179,9 +179,12 @@ def _as_float64(arr: np.ndarray, where=None) -> np.ndarray:
     with np.errstate(over="ignore"):  # the overflow is refused below instead
         out = arr.astype(np.float64)
     if arr.dtype.kind == "f" and arr.dtype.itemsize > 8:
-        beyond = np.argwhere(np.isinf(out) & np.isfinite(arr))
-        if beyond.size:
-            at = tuple(int(i) for i in beyond[0])
+        beyond = np.isinf(out) & np.isfinite(arr)
+        if beyond.any():
+            # By flat index: np.argwhere of a 0-d array has no columns, so
+            # it found no such value in one.
+            at = np.unravel_index(int(np.argmax(beyond)), beyond.shape)
+            at = tuple(int(i) for i in at)
             why = f"{arr.dtype.type.__name__} too large to convert to float"
             raise OverflowError(why if where is None else where(at, arr[at], why))
     return out
