@@ -81,9 +81,33 @@ def combo_key(combo: dict[str, Any]) -> str:
     return ",".join(f"{_esc(k)}={_esc(_scalar(combo[k]))}" for k in sorted(combo))
 
 
+def type_defines(v: Any, method: str) -> bool:
+    """Whether the type of ``v`` defines ``method`` (numpy's and torch's
+    arrays and scalars define ``item`` and ``tolist``), looked up on the
+    type, never the instance: a mapping that answers attribute access with
+    its keys (an OmegaConf DictConfig, addict, Box, EasyDict) holding a key
+    so named is no array, and calling that key's value raised, or read it
+    as the array's. Never a Mapping."""
+    return not isinstance(v, Mapping) and callable(getattr(type(v), method, None))
+
+
+def array_scalar(v: Any) -> bool:
+    """Whether ``v`` is a 0-d numpy or torch value (its type defines
+    ``item``, and its ``ndim`` is 0), whose ``.item()`` is its Python value
+    (`type_defines`)."""
+    return type_defines(v, "item") and getattr(v, "ndim", None) == 0
+
+
+def array_like(v: Any) -> bool:
+    """Whether ``v``'s type defines ``tolist`` (a numpy array or scalar, a
+    torch tensor, an ``array.array``), whose ``.tolist()`` is its values as
+    Python's (`type_defines`)."""
+    return type_defines(v, "tolist")
+
+
 def _scalar(v: Any) -> Any:
     """Best-effort convert numpy/torch scalars & arrays to JSON-native values."""
-    if hasattr(v, "tolist"):  # numpy scalar/array, torch tensor
+    if array_like(v):  # numpy scalar/array, torch tensor
         return v.tolist()
     if isinstance(v, (list, tuple)):
         return [_scalar(x) for x in v]
@@ -120,9 +144,9 @@ def _json_normalize(
     """
     import math
 
-    if hasattr(v, "item") and getattr(v, "ndim", None) == 0:  # 0-d np/torch scalar
+    if array_scalar(v):  # 0-d np/torch scalar
         v = v.item()
-    elif hasattr(v, "tolist"):  # numpy/torch array
+    elif array_like(v):  # numpy/torch array
         return _json_normalize(v.tolist(), as_text, tag_nan=tag_nan)
     if isinstance(v, Mapping):  # a UserDict or DictConfig too (#369)
         if as_text is not None:

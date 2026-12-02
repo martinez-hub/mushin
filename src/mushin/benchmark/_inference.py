@@ -12,6 +12,7 @@ import numpy as np
 import torch
 from torchmetrics import Metric
 
+from .._sweep_io import type_defines
 from ._aggregate import check_metric_names
 
 PredictFn = Callable[[torch.nn.Module, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
@@ -109,7 +110,10 @@ def _as_float(v) -> float:
             size = len(x)
         elif isinstance(x, torch.Tensor):
             shape, size = tuple(x.shape), x.numel()
-        elif isinstance(getattr(x, "size", None), int) and hasattr(x, "item"):
+        elif type_defines(x, "item") and isinstance(getattr(x, "size", None), int):
+            # By its type (`type_defines`): a mapping that answers attribute
+            # access with its keys (a DictConfig holding `size` and `item`)
+            # is no numpy value, and is refused below as one.
             shape, size = tuple(getattr(x, "shape", ())), x.size
         else:
             break
