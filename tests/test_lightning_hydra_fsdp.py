@@ -32,6 +32,7 @@ def test_hydra_fsdp_configures_reattach_launcher_single_node():
     # runs on GPUs (a device object needs none)
     strat.parallel_devices = [torch.device("cuda", i) for i in range(2)]
     strat.num_nodes = 1
+    strat._timeout = None  # as FSDPStrategy.__init__ sets it, by default
     strat._configure_launcher()
     assert isinstance(strat._launcher, _HydraReattachLauncher)
     # The launcher must receive the correct topology: a swapped num_processes/

@@ -628,6 +628,285 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
     assert got["env"][L.STAGE_ENV] == "s1"
 
 
+def _child_strategy(monkeypatch, port, timeout=None):
+    """A `HydraDDP` strategy as a child rank HydraDDP started holds it:
+    global rank 1 of 2, in stage "the-stage", rank 0's store at ``port``."""
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv(L.CHILD_RANK_ENV, "1")
+    monkeypatch.setenv(L.STAGE_ENV, "the-stage")
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+        **({} if timeout is None else {"timeout": timeout}),
+    )
+    strategy.set_world_ranks()
+    return strategy
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        return free.getsockname()[1]
+
+
+def test_a_child_waits_for_rank_0s_key_before_it_sets_its_own(monkeypatch):
+    """At the closing step a child rank waits for rank 0's key, then sets
+    its own: rank 0 may destroy its group, and the store, once it has seen
+    every child's key, so the child must be done with the store by then.
+
+    Regression: unreleased (found in review): the child set its key first,
+    and a child stalled for a few ms before its wait found the store gone,
+    failing a stage that had ended on every rank, after 40-60 s."""
+    import mushin.lightning.launchers as L
+
+    calls = []
+
+    class _Store:
+        def wait(self, keys, timeout):
+            calls.append(("wait", *keys))
+
+        def set(self, key, value):
+            calls.append(("set", key))
+
+    monkeypatch.setattr(L, "_store_client", lambda environment, timeout: _Store())
+    strategy = _child_strategy(monkeypatch, _free_port())
+    strategy._end_stage_together(None)
+    assert calls == [
+        ("wait", L._stage_end_key("the-stage", 0)),
+        ("set", L._stage_end_key("the-stage", 1)),
+    ]
+    assert strategy._stage_end_set
+
+
+def test_a_child_reports_its_failure_only_before_it_ends_its_stage(monkeypatch):
+    """A child rank's `_ReportStageFailure` connects to rank 0's store with
+    a short timeout, and not at all once this rank has set its key at the
+    closing step: rank 0 has seen it, may have destroyed the store, and
+    learns of a later failure from the rank's exit code.
+
+    Regression: unreleased (found in review): a child whose end hook failed
+    after the closing step tried a gone store for 30 s, twice, and rank 0's
+    reap waited 40-60 s for it, or killed it at its bound."""
+    import types
+
+    import mushin.lightning.launchers as L
+
+    connects = []
+
+    class _Store:
+        def set(self, key, value):
+            pass
+
+    def store_client(environment, timeout):
+        connects.append(timeout)
+        return _Store()
+
+    monkeypatch.setattr(L, "_store_client", store_client)
+    strategy = _child_strategy(monkeypatch, _free_port())
+    trainer = types.SimpleNamespace(strategy=strategy, global_rank=1)
+    L._ReportStageFailure().on_exception(trainer, None, ValueError("bad batch"))
+    assert connects == [L._CONNECT_TIMEOUT]
+    assert L._CONNECT_TIMEOUT.total_seconds() <= 5
+    strategy._stage_end_set = True  # as the closing step sets it
+    L._ReportStageFailure().on_exception(trainer, None, ValueError("end hook"))
+    assert connects == [L._CONNECT_TIMEOUT]
+
+
+def test_a_childs_connect_gives_up_once_rank_0_has_died(monkeypatch):
+    """A child rank connects to rank 0's store, at the closing step, with a
+    short timeout, again while rank 0's process lives (here, until the
+    store is up), and gives up, raising, once that process has died, rather
+    than try for the strategy's ``timeout``.
+
+    Regression: unreleased (found in review): with rank 0 killed, a child
+    that reached the closing step tried its store for twice the strategy's
+    ``timeout`` (about an hour by default), holding its GPU."""
+    import contextlib
+    from datetime import timedelta
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    # Lives, until the store is up.
+    port = _free_port()
+    strategy = _child_strategy(monkeypatch, port, timeout=timedelta(seconds=30))
+    with contextlib.ExitStack() as stack:
+        looks = []
+
+        def lives():
+            if not looks:
+                store = stack.enter_context(_rank_0_store(LightningEnvironment()))
+                store.set(L._stage_end_key("the-stage", 0), "ended")
+                stores.append(store)
+            looks.append(1)
+            return True
+
+        stores = []
+        strategy._rank_0_lives = lives
+        strategy._end_stage_together(None)
+        assert looks  # its first connect failed, and it tried again
+        assert stores[0].check([L._stage_end_key("the-stage", 1)])
+
+    # Dead: its connect fails, and it does not try again.
+    strategy = _child_strategy(monkeypatch, _free_port(), timeout=timedelta(seconds=30))
+    strategy._rank_0_lives = lambda: False
+    with pytest.raises(RuntimeError, match="rank 0's process, which started this"):
+        strategy._end_stage_together(None)
+
+
+def test_a_child_sees_rank_0s_process_die(tmp_path):
+    """The check a child rank makes as it starts (`_rank_0_watch`) says
+    when rank 0's process, which started it, has died: on POSIX its parent
+    pid changes; on Windows, where it does not (and a venv's python.exe is
+    the parent), rank 0's process, by the pid it handed down, has ended."""
+    import subprocess
+    import sys
+    import threading
+
+    import mushin.lightning.launchers as L
+
+    child = (
+        "import os, pathlib, sys, time\n"
+        "import mushin.lightning.launchers as L\n"
+        "lives = L._rank_0_watch()\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "(out / 'pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "(out / 'ready').write_text(str(lives()), encoding='utf-8')\n"
+        "end = time.monotonic() + 120\n"
+        "while lives() and time.monotonic() < end:\n"
+        "    time.sleep(0.1)\n"
+        "(out / 'seen').write_text(str(not lives()), encoding='utf-8')\n"
+    )
+    # Rank 0 ends its own process when told to: killed from here, it could
+    # be a venv's python.exe, the interpreter's parent, on Windows.
+    rank_0 = (
+        "import os, pathlib, subprocess, sys, time\n"
+        f"env = dict(os.environ, {L.RANK_0_PID_ENV}=str(os.getpid()))\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}, sys.argv[1]], env=env)\n"
+        "end = time.monotonic() + 600\n"
+        "while not (pathlib.Path(sys.argv[1]) / 'die').exists():\n"
+        "    time.sleep(0.1)\n"
+        "    if time.monotonic() > end:\n"
+        "        break\n"
+        "os._exit(0)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", rank_0, str(tmp_path)])
+    try:
+        for _ in range(1200):
+            if (tmp_path / "ready").exists() or proc.poll() is not None:
+                break
+            threading.Event().wait(0.1)
+        assert (tmp_path / "ready").read_text(encoding="utf-8") == "True"
+        (tmp_path / "die").write_text("now", encoding="utf-8")
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    try:
+        for _ in range(600):
+            if (tmp_path / "seen").exists():
+                break
+            threading.Event().wait(0.1)
+        assert (tmp_path / "seen").read_text(encoding="utf-8") == "True"
+    finally:
+        if not (tmp_path / "seen").exists():
+            import signal
+
+            os.kill(int((tmp_path / "pid").read_text(encoding="utf-8")), signal.SIGTERM)
+
+
+@pytest.mark.parametrize("group_exists", [False, True], ids=["no-group", "group"])
+def test_a_child_that_exits_before_the_group_exists_is_said_at_once(
+    monkeypatch, group_exists
+):
+    """When mushin's observer sees a child rank exit before rank 0's process
+    group exists, rank 0 says at once that it waits in the group's
+    rendezvous until the strategy's ``timeout``, naming it: nothing can
+    release it from there sooner.
+
+    Regression: unreleased (found in review): rank 0 waited out the
+    `timeout` (30 minutes by default) in silence, where a child failed
+    before it joined the group."""
+    import warnings
+    from datetime import timedelta
+
+    import mushin.lightning.launchers as L
+
+    monkeypatch.setattr(L, "_abort_rank_0_group", lambda: None)
+    monkeypatch.setattr(L.distributed, "is_initialized", lambda: group_exists)
+    failing = _Child(4701, 1, False)
+    failing.returncode = 1
+    launcher = _launcher_with(failing)
+    launcher._timeout = timedelta(minutes=30)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        launcher._record_failure(failing, 1)
+    said = [str(w.message) for w in seen if "rendezvous" in str(w.message)]
+    if group_exists:
+        assert said == []
+    else:
+        assert len(said) == 1
+        assert "rank 1 (pid 4701) exited with code 1 before it joined" in said[0]
+        assert "`timeout` (1800 s)" in said[0]
+
+
+def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
+    """The child ranks `_subprocess_call` starts get rank 0's sys.path ahead
+    of their PYTHONPATH, absolute ("" is rank 0's working dir), and the
+    PYTHONPATH rank 0 was given after it, so that a child, which runs in the
+    job's output dir, imports what rank 0 imports; and rank 0's pid.
+
+    Regression: unreleased (found in review): a module in a file next to
+    the user's script could not be imported by a child, which failed before
+    it joined the process group, leaving rank 0 in the rendezvous for the
+    strategy's ``timeout``."""
+    import sys
+
+    import mushin.lightning.launchers as L
+
+    got = {}
+
+    def popen(command, env=None, cwd=None):
+        got["env"] = env
+
+    (tmp_path / "rank0").mkdir()
+    monkeypatch.chdir(tmp_path / "rank0")
+    monkeypatch.setattr(sys, "path", ["", "lib", str(tmp_path / "user"), *sys.path])
+    monkeypatch.setenv("PYTHONPATH", "given-path")
+    hydra = mock.MagicMock()
+    hydra.runtime.output_dir = "/job"
+    hydra.output_subdir = None
+    with (
+        mock.patch.object(L.subprocess, "Popen", popen),
+        mock.patch.object(L.HydraConfig, "get", lambda: hydra),
+        mock.patch.object(L.Path, "exists", lambda self: True),
+        mock.patch.object(
+            L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}
+        ),
+    ):
+        L._subprocess_call(1, 1, testing=False, predicting=False, stage="s1")
+    paths = got["env"]["PYTHONPATH"].split(os.pathsep)
+    rank0 = os.getcwd()
+    assert paths[:3] == [rank0, os.path.join(rank0, "lib"), str(tmp_path / "user")]
+    assert paths[-1] == "given-path"
+    assert all(os.path.isabs(path) for path in paths[:-1])
+    assert got["env"][L.RANK_0_PID_ENV] == str(os.getpid())
+
+
 class _Running(_Child):
     """A child rank still in its stage: it ends only when killed."""
 
