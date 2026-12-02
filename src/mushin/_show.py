@@ -882,10 +882,11 @@ def show(
         ``ValueError`` (like ``sort=``); repeats are deduplicated.
     sort : str | None
         Column to sort rows by (a swept param, ``"status"``, ``"run"`` when
-        the table has it, a job column, or a metric). Defaults to the swept params in grid order. ``"status"`` is
-        always the cell status: a swept param named ``status`` is shown (and
-        sorted) as ``"status (param)"``, and a metric that shares a swept
-        param's name, or ``status``, as ``"<name> (metric)"``.
+        the table has it, a job column, or a metric). Defaults to the swept
+        params in grid order. ``"status"`` is always the cell status: a
+        swept param named ``status`` is shown (and sorted) as
+        ``"status (param)"``, and a metric that shares a swept param's name,
+        or ``status``, as ``"<name> (metric)"``.
     jobs : bool
         Add the columns ``job`` (the submitit job id), ``host`` (the node
         the job ran on) and ``logs`` (the folder of its logs) after
@@ -899,7 +900,8 @@ def show(
     ShowResult
         ``.rows`` (one dict per row of the table), ``.table`` (the rendered
         string) and ``.progress`` (the latest run's `SweepProgress`, or
-        None); the table and the progress line are also printed. ``.progress`` holds
+        None); the table and the progress line are also printed.
+        ``.progress`` holds
         ``run_id``, ``started`` (UTC), ``cells`` (the grid's, None when
         unknown), the run's ``completed``, ``failed``, ``skipped``,
         ``running`` and ``queued`` cells, ``earlier`` (rows other runs
@@ -1464,11 +1466,11 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
 
     Each sweep's cells are its latest run's, as ``best`` reads them (not a
     row ``show`` lists as another run's). Cells are aligned by their
-    swept-param combination. For each shared cell the
-    delta ``b - a`` is computed for every metric that is a finite scalar in both,
-    and only when the cell is ``completed`` on BOTH sides (a failed/skipped
-    cell may carry a stale sidecar from a prior attempt; its row appears with
-    empty ``deltas``). Cells present in only one sweep are reported separately,
+    swept-param combination. For each shared cell the delta ``b - a`` is
+    computed for every metric that is a finite scalar in both, and only
+    when the cell is ``completed`` on BOTH sides (a failed/skipped cell may
+    carry a stale sidecar from a prior attempt; its row appears with empty
+    ``deltas``). Cells present in only one sweep are reported separately,
     along with a diff of the two runs' environment provenance
     (git/packages/python, and the accelerator when both runs recorded one).
 
