@@ -1306,6 +1306,83 @@ def test_rank_0s_closing_step_fails_on_a_rank_that_did_not_end(monkeypatch, how)
     assert launcher._in_stage == [child]  # not taken back: the stage failed
 
 
+@pytest.mark.parametrize(
+    ("code", "key_after", "ends"),
+    [(0, 0.2, True), (0, 3.0, False), (0, None, False), (1, None, False)],
+    ids=["clean-key-soon", "clean-key-late", "clean-no-key", "error-no-key"],
+)
+def test_rank_0_gives_a_cleanly_exited_childs_key_a_grace(
+    monkeypatch, code, key_after, ends
+):
+    """At the closing step, a child that exited cleanly with its key not yet
+    in the store gets a short grace (`_KEY_GRACE`) for it to land: its key
+    is the last it sends the store, with no reply awaited, so its process
+    can be gone before the store has taken it. A key that lands within the
+    grace ends the stage; one that lands later, or never, fails it, naming
+    the child. A child that exited with an error gets no grace.
+
+    Regression: unreleased (found in review): rank 0 judged the child by
+    one look, and could fail a stage that had ended on every rank where the
+    store had not yet taken the child's key."""
+    import socket
+    import threading
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    # Far apart from the key's delays, so that load decides nothing.
+    monkeypatch.setattr(L, "_KEY_GRACE", 30.0 if ends else 1.0)
+    looked, timers = [], []
+    key_lands = L._key_lands
+
+    def recording_key_lands(store, key):
+        # The child's key lands only once rank 0 has found it exited
+        # without it, ``key_after`` seconds into the grace.
+        looked.append(key)
+        if key_after is not None and not timers:
+            timers.append(threading.Timer(key_after, store.set, (key, "ended")))
+            timers[0].start()
+        return key_lands(store, key)
+
+    monkeypatch.setattr(L, "_key_lands", recording_key_lands)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    environment = LightningEnvironment()
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=environment,
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    child = _Child(4801, None, False)
+    child.returncode = code  # it has exited
+    launcher = _launcher_with(child)
+    key = L._stage_end_key("the-stage", 1)
+    with _rank_0_store(environment):
+        try:
+            if ends:
+                strategy._end_stage_together(launcher)
+                assert launcher._in_stage == []  # taken back: the stage ended
+            else:
+                with pytest.raises(
+                    RuntimeError,
+                    match=rf"rank 1 \(pid 4801\) exited with code {code} before it "
+                    "ended the stage",
+                ):
+                    strategy._end_stage_together(launcher)
+        finally:
+            for timer in timers:
+                timer.join()
+    assert looked == ([] if code else [key])
+
+
 def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
     """A child rank waits for rank 0 at the closing step with no bound, but
     the wait errors at once if rank 0's process, which serves the store,

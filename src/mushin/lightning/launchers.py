@@ -60,6 +60,12 @@ _DESTROY_TIMEOUT = 10.0
 # (`_RankObserver`), and rank 0, at a stage's closing step, at their keys.
 _OBSERVER_PERIOD = 0.5
 _CLOSING_POLL = 0.1
+# How long rank 0, at the closing step, waits for the key of a child that
+# exited cleanly without it there: the key is the last a child sends the
+# store, with no reply awaited (it may not read the store once rank 0 can
+# see its key, `_end_stage_together`), so the store may not have taken it
+# yet when its process has already exited.
+_KEY_GRACE = 2.0
 # A child rank's wait for rank 0 at the stage's closing step: no bound in
 # practice. It errors at once if rank 0's process, which serves the store,
 # dies (its connection closes); one that died before the child connected is
@@ -316,6 +322,16 @@ def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore
         timeout=timeout,
         use_libuv=False,
     )
+
+
+def _key_lands(store: Any, key: str) -> bool:
+    """Whether ``key`` is in ``store`` within `_KEY_GRACE` seconds."""
+    deadline = monotonic() + _KEY_GRACE
+    while not store.check([key]):
+        if monotonic() >= deadline:
+            return False
+        sleep(_CLOSING_POLL)
+    return True
 
 
 def _stage_end_key(stage: str, rank: int) -> str:
@@ -654,9 +670,11 @@ class _HydraReattachMixin:
         one, tried again while that process lives), and a rank 0 that ends
         its stage late (a long rank-zero-only hook) no longer times it out.
         Rank 0 sets its key, then waits for each child's, within the
-        strategy's ``timeout``, and fails the stage at once when one has
-        exited without setting it, or when mushin's observer saw one fail
-        (`_RankObserver`). Named keys,
+        strategy's ``timeout``, and fails the stage when one has exited
+        without setting it (at once for an exit with an error; within
+        `_KEY_GRACE` for a clean one, whose last, unanswered message to the
+        store may not have been taken yet), or when mushin's observer saw
+        one fail (`_RankObserver`). Named keys,
         unlike a barrier, are not completed by another collective (a
         barrier in a failing rank's ``on_exception``)."""
         if ours is not None and not ours._in_stage:
@@ -692,8 +710,15 @@ class _HydraReattachMixin:
                 if store.check([failed[proc]])
             }
             exited = [proc for proc in pending if proc.poll() is not None]
-            # One that set its key just before it exited did end the stage.
-            gone = [proc for proc in exited if not store.check([ended[proc]])]
+            # One that set its key just before it exited did end the stage;
+            # one that exited cleanly gets `_KEY_GRACE` for its key to land,
+            # and one that exited with an error none.
+            gone = [
+                proc
+                for proc in exited
+                if not store.check([ended[proc]])
+                and (proc.returncode != 0 or not _key_lands(store, ended[proc]))
+            ]
             ours._fail_if_a_rank_failed(gone, reported)
             if monotonic() >= deadline:
                 ranks = ", ".join(str(ours._rank_of[proc]) for proc in pending)
@@ -767,8 +792,9 @@ class _HydraReattachMixin:
         until the closing step, and on one's failure kills the others and
         aborts an NCCL group, never rank 0's process: rank 0 fails the stage
         at its next collective, or at the closing step, which also fails at
-        once on a rank that says its stage failed, or exited without ending
-        it. A rank that fails before it joins the process group leaves rank
+        once on a rank that says its stage failed, or exited with an error
+        without ending it (one that exited cleanly gets `_KEY_GRACE` seconds
+        for its key to land). A rank that fails before it joins the process group leaves rank
         0 in the group's rendezvous until the strategy's ``timeout``, which
         nothing cuts short: the observer says so at once. Once every rank
         has passed the closing step, rank 0 takes the ranks back from the
