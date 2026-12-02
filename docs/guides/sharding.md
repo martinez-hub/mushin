@@ -62,7 +62,7 @@ SLURM or torchrun each rank runs the task with a seed of its own
 
 torch broadcasts a module's states only from a GPU (Lightning has FSDP move
 the module to the rank's GPU first). On any device but CUDA, `HydraFSDP`
-refuses a run of more than one rank when the Trainer is built; `HydraDDP`
+refuses a run of more than one rank as its stage starts; `HydraDDP`
 shares rank 0's module states on any device.
 
 ## Rank-launch stagger
@@ -75,11 +75,21 @@ tune or disable it.
 ## When a stage ends
 
 Each child rank runs one stage (`fit`, `validate`, `test` or `predict`) and
-exits. Before the stage returns on rank 0, `HydraDDP`/`HydraFSDP` wait for the
+exits. The stage ends on every rank together: each rank whose stage ended
+waits at a closing barrier for the others to end theirs, since rank 0 can be
+done while another rank is still at work (predict has no collective of its
+own, and its ranks get uneven shares). The stage's end hooks (`on_fit_end`,
+`teardown`) then run on every rank, with the process group whole, so a
+collective in them works as in plain Lightning. A rank that fails before the
+barrier fails the stage, and the job: over gloo rank 0's barrier raises, and
+over NCCL, which can wait out its timeout, Lightning's process observer,
+still watching, stops every rank.
+
+Once the stage has returned on rank 0, `HydraDDP`/`HydraFSDP` wait for the
 ranks they started to exit, up to 60 seconds in all, so that none is left
 behind when the next job of a sweep starts in the same process. A rank still
 running then is killed, with a warning naming the rank and its pid; a rank
-that exits with an error is named in a warning too (its own output says
+that exits with an error then is named in a warning too (its own output says
 why). When the stage fails on rank 0, the other ranks cannot finish it, and
 are killed at once.
 
@@ -88,7 +98,11 @@ are killed at once.
 A stage's `ckpt_path` reaches every rank. `HydraDDP` and `HydraFSDP` resolve
 it on rank 0, as Lightning does for the stage (`"best"` and `"last"` from the
 Trainer's checkpoint callback, a path as given), and the ranks they start
-restore that same file, with the stage's `weights_only`. So
+restore that same file, with the stage's `weights_only`. A relative path,
+given or resolved (under a relative `default_root_dir`), that names a file
+from rank 0's working directory is handed on absolute: the other ranks run
+in the job's output dir, which is not rank 0's working directory where Hydra
+does not change into it. So
 `trainer.fit(module, ckpt_path="last")` resumes every rank from the same
 point, `trainer.test(ckpt_path="best")` after a fit tests the best weights on
 every rank, and FSDP, which restores a checkpoint after it wraps the module,

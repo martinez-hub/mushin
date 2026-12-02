@@ -77,12 +77,17 @@ def test_hydra_fsdp_exported():
 
 def _hydra_fsdp(monkeypatch, path, devices, nodes=1, **kwargs):
     """A HydraFSDP strategy as the Trainer builds it, its launcher configured,
-    on ``path``: "mushin" (it starts the other ranks: no LOCAL_RANK set) or
-    "external" (an external launcher started this rank: LOCAL_RANK set, as
-    torchrun sets it). ``devices`` are this node's."""
+    and set up as its stage starts, up to the process group (which Lightning
+    forms next, and which this leaves out), on ``path``: "mushin" (it starts
+    the other ranks: no LOCAL_RANK set) or "external" (an external launcher
+    started this rank: LOCAL_RANK set, as torchrun sets it). ``devices`` are
+    this node's."""
     from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.strategies import FSDPStrategy
 
     from mushin.lightning import HydraFSDP
+
+    monkeypatch.setattr(FSDPStrategy, "setup_environment", lambda self: None)
 
     for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
         monkeypatch.delenv(name, raising=False)
@@ -92,7 +97,9 @@ def _hydra_fsdp(monkeypatch, path, devices, nodes=1, **kwargs):
         cluster_environment=LightningEnvironment(), parallel_devices=devices, **kwargs
     )
     strategy.num_nodes = nodes
+    strategy.set_world_ranks()  # as the Trainer does, before the launcher
     strategy._configure_launcher()
+    strategy.setup_environment()
     return strategy
 
 
@@ -134,7 +141,7 @@ def test_a_run_of_several_ranks_off_cuda_is_refused(
 ):
     """Off CUDA, where torch will not broadcast a module's states for FSDP
     (it refuses `sync_module_states` for CPU tensors), a HydraFSDP run of more
-    than one rank, over devices or nodes, is refused as the Trainer is built,
+    than one rank, over devices or nodes, is refused as its stage starts,
     saying why and pointing to HydraDDP, rather than shard modules that
     disagree. A run of one rank has nothing to share: it goes on, without
     the flag torch would refuse."""
@@ -150,3 +157,40 @@ def test_a_run_of_several_ranks_off_cuda_is_refused(
     else:
         strategy = _hydra_fsdp(monkeypatch, path, on, nodes)
         assert "sync_module_states" not in strategy.kwargs
+
+
+def test_a_devices_tasks_mismatch_under_torchrun_says_so(monkeypatch):
+    """Rank 1 of a torchrun launch of 2 processes per node whose Trainer says
+    `devices=1` gets mushin's world-size-mismatch error as its stage starts,
+    as HydraDDP's does: the Trainer builds, and HydraFSDP reads this rank's
+    device only once the world size holds.
+
+    Regression: unreleased (found in review): HydraFSDP read it while the
+    Trainer was built, and a rank past the Trainer's devices raised a bare
+    IndexError."""
+    from pytorch_lightning import Trainer
+    from pytorch_lightning.strategies import FSDPStrategy
+
+    from mushin.lightning import HydraFSDP
+
+    monkeypatch.setattr(FSDPStrategy, "setup_environment", lambda self: None)
+    for name, value in dict(
+        RANK="1",
+        LOCAL_RANK="1",
+        WORLD_SIZE="2",
+        LOCAL_WORLD_SIZE="2",
+        GROUP_RANK="0",
+        MASTER_ADDR="127.0.0.1",
+        MASTER_PORT="29599",
+        TORCHELASTIC_RUN_ID="x",
+    ).items():
+        monkeypatch.setenv(name, value)
+    trainer = Trainer(
+        accelerator="cpu",
+        devices=1,
+        strategy=HydraFSDP(),
+        logger=False,
+        enable_progress_bar=False,
+    )
+    with pytest.raises(RuntimeError, match="world size mismatch"):
+        trainer.strategy.setup_environment()

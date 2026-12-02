@@ -494,6 +494,16 @@ def task_restores_checkpoints(cfg: Any):
         "fresh-test": [("test", "fresh", dict(ckpt_path=first), first)],
         # A Trainer of its own that resumes the fit from its first epoch.
         "resume-fit": [("fit", "fresh", dict(ckpt_path=first), first)],
+        # With `default_root_dir="runs"`, relative to this rank's working
+        # directory, which is not the job's output dir the other ranks run
+        # in (these jobs do not chdir): "best" resolves to a relative path,
+        # and a relative one is given.
+        "relative-best": [
+            ("test", "fitted", dict(ckpt_path="best"), saved.best_model_path)
+        ],
+        "relative-path": [
+            ("fit", "fresh", dict(ckpt_path=os.path.relpath(first)), first)
+        ],
     }[cfg.pattern]
     ran = []
     for stage, on, arguments, ckpt in runs:
@@ -520,7 +530,10 @@ def task_restores_checkpoints(cfg: Any):
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
 @pytest.mark.usefixtures("cleandir")
-@pytest.mark.parametrize("pattern", ["evaluate", "fresh-test", "resume-fit"])
+@pytest.mark.parametrize(
+    "pattern",
+    ["evaluate", "fresh-test", "resume-fit", "relative-best", "relative-path"],
+)
 def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
     """A stage given a checkpoint (`ckpt_path` "best", "last" or a path;
     test, validate or predict after a fit, a fresh Trainer's only test, a
@@ -535,7 +548,13 @@ def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
     states covered the weights of an evaluation, but a resumed fit restored
     its loops and optimizers on rank 0 alone: rank 1 ran the epochs rank 0
     had done, waited in a collective rank 0 never joined, and was killed
-    once the stage ended."""
+    once the stage ended.
+
+    A relative path (given, or "best" under a relative `default_root_dir`)
+    names the file it names on rank 0, in a job that does not change into
+    its output dir: rank 0 makes it absolute. Regression: unreleased (found
+    in review): the other ranks, which run in the output dir, could not
+    find it, and rank 0 failed on a closed peer."""
     from pytorch_lightning.callbacks import ModelCheckpoint
 
     from _ddp_tasks import WeightsAtStageStart
@@ -553,6 +572,7 @@ def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
         strategy=builds(HydraDDP),
         logger=False,
         enable_progress_bar=False,
+        default_root_dir="runs" if pattern.startswith("relative") else None,
         callbacks=[
             builds(WeightsAtStageStart),
             builds(ModelCheckpoint, save_top_k=-1, save_last=True),
@@ -579,3 +599,128 @@ def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
             # Both resume where the first epoch's two steps left the fit.
             assert [rank["global_step"] for rank in r["ranks"]] == [2, 2], r
     assert not torch.distributed.is_initialized()
+
+
+def _rank_trainer(callbacks, **trainer):
+    """A two-rank HydraDDP Trainer config with ``callbacks``, whose process
+    group gives up on a collective after 60 s, so that a stage whose ranks
+    do not meet fails a test rather than hang it."""
+    from datetime import timedelta
+
+    return builds(
+        Trainer,
+        accelerator=ACCELERATOR,
+        devices=2,
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=60)),
+        logger=False,
+        enable_progress_bar=False,
+        enable_checkpointing=False,
+        callbacks=callbacks,
+        # A plain list, which Lightning adds its callbacks to (Hydra 1.4
+        # hands a target the config's own containers read-only).
+        hydra_convert="all",
+        **trainer,
+    )
+
+
+def task_predicts(cfg: Any):
+    trainer = instantiate(cfg.trainer)
+    trainer.predict(instantiate(cfg.module))
+    return _child_exit_codes(trainer)
+
+
+def task_fits(cfg: Any):
+    trainer = instantiate(cfg.trainer)
+    trainer.fit(instantiate(cfg.module))
+    return _child_exit_codes(trainer)
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_slower_rank_ends_its_stage_before_it_is_reaped(monkeypatch):
+    """Predict ends with no collective, and its ranks get uneven work: rank
+    1 still predicting when rank 0 is done, longer than the bound on its
+    exit, ends its stage (its `on_predict_end` runs) and exits cleanly. Every
+    rank meets the others at the stage's closing barrier before any is
+    reaped.
+
+    Regression: unreleased (found in review): rank 0 took the end of its
+    own stage for every rank's, and killed rank 1 once the bound passed,
+    with its predictions."""
+    import warnings
+
+    import mushin.lightning.launchers as L
+    from _ddp_tasks import SlowRank1Predict, WriteOnPredictEnd
+
+    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 2.0)
+    Config = make_config(
+        trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
+        module=builds(SlowRank1Predict, delay=6.0),
+    )
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+    done = sorted(p.name for p in _output_dir(job).glob("pred_rank*.done"))
+    assert done == ["pred_rank0.done", "pred_rank1.done"]
+    assert not [w for w in seen if "was killed" in str(w.message)]
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job(monkeypatch):
+    """A rank that fails in its own stage after rank 0 has ended its own
+    fails the stage, and the job: rank 0 waits for it at the stage's closing
+    barrier, which its exit breaks.
+
+    Lightning's observer, which would kill every rank, this process
+    included, should it poll in the moment between rank 1's exit and rank
+    0's error, is kept from running here: the barrier alone must fail it.
+
+    Regression: unreleased (found in review): rank 0 ended the stage on its
+    own, so the failure was a warning, and the job completed."""
+    import mushin.lightning.launchers as L
+    from _ddp_tasks import Rank1FailsLateInPredict, WriteOnPredictEnd
+
+    monkeypatch.setattr(L, "_launch_process_observer", lambda procs: None)
+    Config = make_config(
+        trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
+        module=builds(Rank1FailsLateInPredict),
+    )
+    with pytest.raises(RuntimeError, match="(?i)closed by peer|connection"):
+        launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert not torch.distributed.is_initialized()
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("hook", ["on_fit_end", "teardown"])
+def test_a_stages_end_hooks_run_on_every_rank_in_its_group(monkeypatch, hook):
+    """A collective in a stage's end hooks (an `all_gather` in `on_fit_end`,
+    a barrier in a callback's `teardown(stage)`) runs on every rank, with
+    the group whole: they run after the closing barrier, and rank 0 reaps
+    the others, and destroys the group, only after its stage returns.
+
+    Regression: unreleased (found in review): rank 0 reaped in the
+    strategy's teardown, which Lightning runs before those hooks: rank 1,
+    waiting in the collective, was killed once the bound passed, and rank
+    0's all_gather, on the destroyed group, returned its own value alone."""
+    import mushin.lightning.launchers as L
+    from _ddp_tasks import BarrierOnTeardown, GatherOnFitEnd
+
+    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 3.0)
+    callback = GatherOnFitEnd if hook == "on_fit_end" else BarrierOnTeardown
+    Config = make_config(
+        trainer=_rank_trainer([builds(callback)], max_epochs=1, fast_dev_run=True),
+        module=builds(SimpleLightningModule),
+    )
+    job = launch(Config, task_fits, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+    out = _output_dir(job)
+    if hook == "on_fit_end":
+        for rank in (0, 1):
+            gathered = (out / f"gathered_rank{rank}.txt").read_text()
+            assert gathered == "[[0.0], [1.0]]"
+    else:
+        for rank in (0, 1):
+            assert (out / f"teardown_rank{rank}.done").read_text() == "fit"

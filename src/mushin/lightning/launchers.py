@@ -37,12 +37,13 @@ R = TypeVar("R")
 # teardown leaves them alone.
 _MUSHIN_SET_ENV: set[str] = set()
 
-# How long the rank that started the others waits, once its stage has ended,
+# How long the rank that started the others waits, once its stage has
+# returned (every rank past the stage's closing barrier, its end hooks run),
 # for them to exit before it kills those still running
 # (`_HydraReattachLauncher._reap_children`). A rank it starts runs that one
-# stage and exits, so all it has left is its own teardown and torch's (CUDA's
-# takes seconds); generous, so that a hook of the user's that a rank runs
-# after the stage, which no collective ties to rank 0, is not cut short.
+# stage and exits, so all it has left is its own end hooks, teardown and
+# torch's (CUDA's takes seconds); generous, so that a hook of the user's
+# that no collective ties to rank 0 is not cut short.
 _RANK_EXIT_TIMEOUT = 60.0
 # How long it then waits for a rank it killed to be gone. SIGKILL cannot be
 # caught, but a process blocked in the kernel (a hung driver or file-system
@@ -151,6 +152,11 @@ def _global_rank(node_rank: int, num_processes: int, local_rank: int) -> int:
 # it for an interpolation, where the environment hands it over as written.
 CKPT_PATH_ENV = "MUSHIN_PL_CKPT_PATH"
 WEIGHTS_ONLY_ENV = "MUSHIN_PL_WEIGHTS_ONLY"
+# Set, to its global rank, in the environment of a child rank HydraDDP or
+# HydraFSDP starts: such a rank meets rank 0 at its stage's closing barrier
+# (`_HydraReattachMixin.teardown`), which a rank an external launcher
+# started (torchrun, SLURM, whose LOCAL_RANK it shares) does not.
+CHILD_RANK_ENV = "MUSHIN_PL_CHILD_RANK"
 
 # The `ckpt_path` values Lightning resolves from a Trainer's own state, or
 # (none) by whether a module was passed: as given, a child rank, whose
@@ -186,7 +192,7 @@ def _stage_checkpoint(trainer, function, args, kwargs) -> tuple[Any, bool | None
         isinstance(ckpt_path, str) and ckpt_path in _RESOLVED_ON_RANK_0
     )
     if trainer is None or not special:
-        return ckpt_path, weights_only
+        return _local_absolute(ckpt_path), weights_only
     try:
         select = trainer._checkpoint_connector._select_ckpt_path
     except AttributeError:
@@ -202,7 +208,30 @@ def _stage_checkpoint(trainer, function, args, kwargs) -> tuple[Any, bool | None
         model_provided=given.get("model") is not None,
         model_connected=trainer.lightning_module is not None,
     )
-    return resolved, weights_only
+    return _local_absolute(resolved), weights_only
+
+
+def _local_absolute(path: Any) -> Any:
+    """``path`` made absolute where it is relative and names a file or dir
+    that exists from this rank's working directory; anything else as given.
+
+    The child ranks run in the job's output dir (`_subprocess_call`), which
+    is not this rank's working directory where Hydra does not change into
+    it (version_base 1.2 and later, ``hydra.job.chdir=False``): a relative
+    path, given or resolved (a Trainer's ``default_root_dir="runs"`` makes
+    its "best" one), named another file there, which the child could not
+    find. A path that does not exist here (a URL, a model registry's name,
+    a file that is not there) goes as given: Lightning on this rank reports
+    it."""
+    if path is None:
+        return None
+    try:
+        text = os.fspath(path)
+    except TypeError:
+        return path
+    if isinstance(text, str) and not os.path.isabs(text) and os.path.exists(text):
+        return os.path.abspath(text)
+    return path
 
 
 def _subprocess_call(
@@ -225,6 +254,7 @@ def _subprocess_call(
         env_copy[CKPT_PATH_ENV] = os.fspath(ckpt_path)
     if weights_only is not None:
         env_copy[WEIGHTS_ONLY_ENV] = "true" if weights_only else "false"
+    env_copy[CHILD_RANK_ENV] = str(global_rank)
     # The child reads config.yaml through Hydra's own loader, which on
     # OmegaConf 2.4.1 refuses a file past 10,000 nodes; this rank read it
     # with mushin's limit (`load_yaml`), so a config holding a long list
@@ -346,6 +376,9 @@ class _HydraReattachMixin:
     # Why a later stage on the same Trainer is refused (`HydraFSDP`), or None
     # where each stage starts its own ranks (`HydraDDP`).
     _later_stage_refusal: str | None = None
+    # Whether this rank's current stage left by an exception: Lightning
+    # calls `on_exception` on every rank before it tears the strategy down.
+    _stage_failed: bool = False
 
     def setup_environment(self) -> None:
         _setup_environment()
@@ -356,7 +389,27 @@ class _HydraReattachMixin:
         _validate_external_world_size(
             self.num_nodes, self.num_processes, self.cluster_environment
         )
+        self._before_process_group()
         super().setup_environment()
+
+    def _before_process_group(self) -> None:
+        """What the strategy settles once this rank's place in the world is
+        known to hold (after the external world-size check: a rank past the
+        Trainer's devices has no device of its own) and before the process
+        group forms. Nothing here; `HydraFSDP` decides how ranks share rank
+        0's module."""
+
+    def on_exception(self, exception: BaseException) -> None:
+        self._stage_failed = True
+        super().on_exception(exception)
+
+    def _ends_stage_with_rank_0(self) -> bool:
+        """Whether this rank is on the single-node path, where rank 0
+        started the others (`_HydraReattachLauncher`): rank 0 itself, or a
+        rank it started (`CHILD_RANK_ENV`)."""
+        return isinstance(self.launcher, _HydraReattachLauncher) or (
+            CHILD_RANK_ENV in os.environ
+        )
 
     def _configure_launcher(self) -> None:
         if self.cluster_environment is None:
@@ -370,21 +423,34 @@ class _HydraReattachMixin:
             )
 
     def teardown(self) -> None:
-        """Additional teardown so consecutive Hydra multirun jobs start fresh:
-        the ranks this one launched have exited (or been stopped) and been
-        reaped, and no process group outlives them."""
-        super().teardown()
-        _teardown()
-        # Mushin's launcher is the strategy's only where this rank starts the
-        # others itself: the single-node subprocess path, the one
-        # `_destroy_launched_process_group` acts on. Its ranks are reaped
-        # before the group they ran in is destroyed: on a stage that ended,
-        # they leave it on their own; on one that failed here, they are
-        # stopped while waiting in it, not left to fail on a closed peer.
+        """Additional teardown so consecutive Hydra multirun jobs start fresh.
+
+        On the single-node path, a stage that ended normally ends together:
+        each rank waits here, at a closing barrier, for every other rank to
+        end its stage, before Lightning runs the stage's end hooks
+        (``on_fit_end``, ``teardown(stage)``) with the process group still
+        whole, and rank 0 reaps the ranks it started, and destroys the
+        group, only once its stage function has returned
+        (`_HydraReattachLauncher.launch`). Rank 0 ending its own stage is
+        not the stage's end: a rank with more to predict, or a slower shard,
+        can still be at work. Lightning's observer stays attached through
+        the barrier, so a rank that fails before it reaches it fails the
+        stage rather than end it with a warning. A stage that failed here
+        has no such end: rank 0 kills the ranks it started at once, reaps
+        them, and destroys the group."""
         launcher = self.launcher
-        if isinstance(launcher, _HydraReattachLauncher):
-            launcher._reap_children()
-        _destroy_launched_process_group(self.cluster_environment)
+        ours = launcher if isinstance(launcher, _HydraReattachLauncher) else None
+        failed = self._stage_failed or (ours is not None and ours._stage_failed)
+        try:
+            if not failed and self._ends_stage_with_rank_0():
+                self.barrier("mushin.stage_end")
+            super().teardown()
+            _teardown()
+            if failed and ours is not None:
+                ours._reap_children(at_once=True)
+                _destroy_launched_process_group(self.cluster_environment)
+        finally:
+            self._stage_failed = False
 
 
 class HydraDDP(_HydraReattachMixin, DDPStrategy):
@@ -392,14 +458,18 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
 
     This strategy assumes the Trainer's stages (`fit`, `validate`, `test`,
     `predict`) run in a Hydra job.  On a single node, each stage starts the
-    other ranks anew, from the job's saved config, for that stage alone, and
-    reaps them when it ends; as the stage sets up, Lightning gives them rank
-    0's module states (DDP's wrapper for `fit`, a broadcast for the others),
-    so a task can fit and then test one Trainer, as in plain Lightning. What
+    other ranks anew, from the job's saved config, for that stage alone; as
+    the stage sets up, Lightning gives them rank 0's module states (DDP's
+    wrapper for `fit`, a broadcast for the others), so a task can fit and
+    then test one Trainer, as in plain Lightning. The stage ends on every
+    rank together, at a closing barrier, before its end hooks run, and rank
+    0 reaps the ranks it started once the stage has returned. What
     the module's state dict does not hold (an attribute the task set on rank
     0's module) is not shared: the other ranks build theirs from the config.
     A stage's `ckpt_path` (`"best"`, `"last"`, a path) is resolved on rank 0
-    and restored on every rank, so `fit(ckpt_path=...)` resumes them all.
+    and restored on every rank, so `fit(ckpt_path=...)` resumes them all (a
+    relative path that names a file on rank 0 is handed on absolute: the
+    other ranks run in the job's output dir).
     It requires that Hydra saves a `config.yaml` in the job's
     output directory (``hydra.runtime.output_dir``, under ``hydra.output_subdir``)
     with the following keys/properties set::
@@ -498,8 +568,8 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     with a seed of their own under ``seed_everything_per_rank``), and FSDP
     would otherwise shard those copies as they are, without a word. torch
     broadcasts a module's states only from a GPU, so on any device but CUDA
-    a run of more than one rank raises a ``RuntimeError`` when the Trainer
-    is built; ``HydraDDP`` shares rank 0's module states on any device.
+    a run of more than one rank raises a ``RuntimeError`` as its stage
+    starts; ``HydraDDP`` shares rank 0's module states on any device.
 
     A stage's ``ckpt_path`` (``"best"``, ``"last"``, a path) is resolved on
     rank 0 and restored on every rank: FSDP restores a checkpoint after it
@@ -527,13 +597,14 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
         "SLURM launcher, torchrun), where each rank runs the whole task."
     )
 
-    def _configure_launcher(self) -> None:
-        # Lightning calls this when the Trainer is built, once the devices
-        # are known, on every rank of either launch path: mushin's, where it
-        # starts the other ranks, and an external launcher's (SLURM,
-        # torchrun), where it starts none.
+    def _before_process_group(self) -> None:
+        # Every rank of either launch path runs this as its stage starts:
+        # mushin's, where rank 0 starts the others, and an external
+        # launcher's (SLURM, torchrun). After the world-size check, not when
+        # the Trainer is built: a rank past the Trainer's devices (more
+        # tasks per node than devices) has no root device to read, and the
+        # check says why.
         self._share_rank_0_states()
-        super()._configure_launcher()
 
     def _share_rank_0_states(self) -> None:
         """Have FSDP broadcast rank 0's module states to every rank as it
@@ -552,8 +623,9 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
         (``_check_module_states_for_sync_module_states``), and Lightning
         passes FSDP ``device_id=root_device.index``, which has it move the
         module to that GPU before it broadcasts. Elsewhere a run of more
-        than one rank is refused here, before any rank starts, rather than
-        shard disagreeing modules; one rank has nothing to share."""
+        than one rank is refused here, before the process group forms,
+        rather than shard disagreeing modules; one rank has nothing to
+        share."""
         if self.root_device.type == "cuda":
             self.kwargs.setdefault("sync_module_states", True)
         elif self.num_nodes * self.num_processes > 1:
@@ -644,8 +716,8 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 # Lightning's observer: when a child rank exits with an error
                 # mid-stage, it kills every rank, this one included, rather
                 # than leave this one waiting on the dead child in a
-                # collective. It watches the children until the teardown
-                # takes them back (`_reap_children`).
+                # collective. It watches the children through the stage and
+                # its closing barrier, until they are reaped (`_reap_children`).
                 if _launch_process_observer is not None:
                     _launch_process_observer(self._in_stage)
                 else:
@@ -665,7 +737,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                     "start as many threads as the machine has CPUs",
                 )
 
-            return function(*args, **kwargs)
+            result = function(*args, **kwargs)
         except BaseException:
             # The stage left this rank by an exception (a failed spawn
             # included), so the ranks it started cannot end it: the
@@ -673,18 +745,26 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             # them at once rather than wait for them to exit.
             self._stage_failed = True
             raise
+        # The stage ended on every rank (they met at its closing barrier, in
+        # the strategy's teardown) and its end hooks have run: only now are
+        # the ranks this one started reaped, and their group destroyed.
+        self._reap_children(at_once=False)
+        _destroy_launched_process_group(self.cluster_environment)
+        return result
 
-    def _reap_children(self) -> None:
-        """Wait for the child ranks this launcher started, which end their
-        stage with this rank, so that each has exited and been reaped when
-        the strategy's teardown returns. Nothing else waited on them but
-        Lightning's observer, which polls every 5 s: a child that had exited
-        stayed a zombie until then, the next job of a sweep run in the
-        driver's process started beside it, and a process that ended first
-        warned "subprocess N is still running" (a ResourceWarning).
+    def _reap_children(self, at_once: bool) -> None:
+        """Wait for the child ranks this launcher started, so that each has
+        exited and been reaped when the stage returns on this rank (or, for
+        a stage that failed, when the strategy's teardown does). Nothing
+        else waited on them but Lightning's observer, which polls every 5 s:
+        a child that had exited stayed a zombie until then, the next job of
+        a sweep run in the driver's process started beside it, and a
+        process that ended first warned "subprocess N is still running" (a
+        ResourceWarning).
 
-        After a stage that ended, the children get `_RANK_EXIT_TIMEOUT`
-        seconds in all to exit; after one that failed here, none, since they
+        After a stage that ended (every rank passed its closing barrier and
+        ran its end hooks), the children get `_RANK_EXIT_TIMEOUT` seconds in
+        all to exit; after one that failed (``at_once``), none, since they
         cannot end a stage this rank left. One still running then is killed
         with SIGKILL, as Lightning's observer kills (SIGTERM does not stop a
         rank waiting in a collective), and reaped. Whatever a child did,
@@ -709,7 +789,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             return
         from .._console import warn_best_effort
 
-        failed = self._stage_failed
+        failed = at_once
         deadline = monotonic() + (0.0 if failed else _RANK_EXIT_TIMEOUT)
         for proc in children:
             who = f"HydraDDP/HydraFSDP: rank {self._rank_of[proc]} (pid {proc.pid})"
