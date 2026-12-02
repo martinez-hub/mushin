@@ -38,10 +38,16 @@ settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
 # loaded. derandomize is named anyway, as the point of the run. too_slow
 # is suppressed as the "ci" profile suppresses it, and for the reason the
 # deadline is off: it times the runner as much as the test.
+# max_examples is sized to the two hours the run is meant to take on a
+# 4-core runner (its step stops at 225 minutes). Measured locally: at 500,
+# the Hypothesis tests took 103 CPU-minutes and the rest of the suite about
+# 30, so 1000 should take a little over an hour on 4 cores, leaving room
+# for shrinking a failure and for a slower runner. Check the nightly run's
+# durations before raising it.
 settings.register_profile(
     "nightly",
     parent=settings.get_profile("default"),
-    max_examples=500,
+    max_examples=1000,
     deadline=None,
     derandomize=False,
     print_blob=True,

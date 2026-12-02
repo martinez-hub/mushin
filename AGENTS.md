@@ -67,7 +67,7 @@ CI=true uv run --extra eval --extra detection --extra image --extra audio \
 `CI=true` makes Hypothesis draw what CI drew: under CI it loads its
 derandomized `ci` profile, which `fast` inherits there. The nightly workflow
 also runs the suite in the usual order under the `nightly` Hypothesis profile
-(`tests/conftest.py`: 500 examples per property, a fresh draw each night), on
+(`tests/conftest.py`: 1000 examples per property, a fresh draw each night), on
 Linux with Python 3.11 and the newest, and on Windows; it keeps Hypothesis's
 example database between nights, so a failing example is tried first until it
 is fixed, and its issue lists every `@reproduce_failure(...)` line. Run that

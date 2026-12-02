@@ -10,9 +10,9 @@ name: Nightly
 #   before it. The leak guard (tests/_global_state.py) names the tests that
 #   leave process-global state behind; this finds the rest.
 # - `properties` runs it in the usual order under the `nightly` Hypothesis
-#   profile (tests/conftest.py): 500 examples per property where a PR runs
-#   10, drawn afresh each night where a PR's CI draws the same ones every
-#   time. Hypothesis saves a failing example to its database, which is kept
+#   profile (tests/conftest.py): 1000 examples per property where a PR
+#   runs 10, drawn afresh each night where a PR's CI draws the same ones
+#   every time. Hypothesis saves a failing example to its database, which is kept
 #   between nights (actions/cache), so the example is tried first every
 #   night until it is fixed.
 #
@@ -228,7 +228,7 @@ jobs:
               "3. Fix the test that leaves the state (or the code, if mushin leaks it), not the order.")"
           file properties "$PROPERTIES" nightly-properties \
             "A property fails under the nightly Hypothesis profile" \
-            "The suite ran under the \`nightly\` Hypothesis profile (tests/conftest.py): 500 examples per property and a fresh random draw, where a PR's CI runs 10 fixed ones. A failure here is an input a PR's run has not tried. Hypothesis saved the failing example to its database, which this workflow keeps between nights, so every later night tries it first and fails again until it is fixed." \
+            "The suite ran under the \`nightly\` Hypothesis profile (tests/conftest.py): 1000 examples per property and a fresh random draw, where a PR's CI runs 10 fixed ones. A failure here is an input a PR's run has not tried. Hypothesis saved the failing example to its database, which this workflow keeps between nights, so every later night tries it first and fails again until it is fixed." \
             "$(printf '%s\n' \
               "1. Reproduce: add the test's \`@reproduce_failure\` line below as a decorator (with the Hypothesis version it names), or download the run's \`hypothesis-db-*\` artifact into \`.hypothesis/examples\` and rerun the failing test with \`--hypothesis-profile nightly\`." \
               "2. Fix the code or the property, then add the failing input as an \`@example\` so a PR's run keeps it." \
