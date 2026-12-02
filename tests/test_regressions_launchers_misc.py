@@ -1196,9 +1196,12 @@ def test_the_loggers_a_sweeps_config_configures_are_left_as_new_ones(
 #: of a logger the sweep's config configures, through a handler of its own.
 #: Its task imports a library that configures its own logger with a
 #: `dictConfig` of that logger alone (a named handler, no propagation), the
-#: first time. It runs a sweep twice: the second with Hydra's `disabled`
-#: job logging, which disables every logger that exists. After each run()
-#: it reports its loggers and logs a line through each.
+#: first time, and makes a logger of the sweep's own in each job (as a
+#: library it imports first does), which the next job's logging config can
+#: disable. It runs three sweeps: the second with Hydra's `disabled` job
+#: and Hydra logging, and the third with configs that disable every logger
+#: that exists (`disable_existing_loggers`). After each run() it reports
+#: its loggers and logs a line through each.
 _OWN_HANDLERS_SCRIPT = """
 import json, logging, logging.config, os, sys
 
@@ -1236,8 +1239,9 @@ def lib_import():
 
 class W(MultiRunMetricsWorkflow):
     @staticmethod
-    def task(x):
+    def task(x, sweep):
         lib_import()
+        logging.getLogger(f"late_lib_{sweep}")
         logging.getLogger("task_lib").info("the library's line")
         return dict(v=float(x))
 
@@ -1291,12 +1295,17 @@ sweeps = [
         "+hydra.job_logging.loggers.my_project.level=INFO",
         "+hydra.job_logging.loggers.my_project.handlers=[file]",
     ],
-    ["hydra/job_logging=disabled"],
+    ["hydra/job_logging=disabled", "hydra/hydra_logging=disabled"],
+    [
+        "hydra.job_logging.disable_existing_loggers=true",
+        "hydra.hydra_logging.disable_existing_loggers=true",
+    ],
 ]
 reports = []
 for i, overrides in enumerate(sweeps):
     W().run(
         x=multirun([1, 2]),
+        sweep=i,
         working_dir=os.path.join(out, f"sweep{i}"),
         overrides=overrides,
         **launcher,
@@ -1309,6 +1318,12 @@ for i, overrides in enumerate(sweeps):
                 for name in ids
             ),
             "sub": sub.level,
+            "late": {
+                name: logger.disabled
+                for name, logger in logging.Logger.manager.loggerDict.items()
+                if name.startswith("late_lib_")
+                and isinstance(logger, logging.Logger)
+            },
         }
     )
     for name in loggers:
@@ -1330,15 +1345,19 @@ def test_a_sweep_leaves_alone_every_logger_its_config_does_not_configure(
     `my_project.sub`, a child of a logger the sweep's config configures
     (which `dictConfig` resets): each is on its logger after each run(),
     the same object, and gets the script's lines after it, under each
-    launcher; and no logger stays disabled after a sweep with Hydra's
-    `disabled` job logging, which disables every logger that exists.
+    launcher; and no logger stays disabled after a sweep whose logging
+    config disables every logger that exists (Hydra's `disabled` logging,
+    `disable_existing_loggers`), one a library the task imports first makes
+    in one of its jobs included.
 
     Regression: unreleased (found in review of 29dcfb5): the launch's
     handlers were known by their names, which `dictConfig` gives each, and
     taken off every logger: the script's `app` handler, which a library's
     `dictConfig` had taken out of logging's tables, and the library's own
     handler, made during the run, were taken off and closed, so their
-    lines after run() were lost."""
+    lines after run() were lost. Regression: unreleased (found in review
+    of 93abe61): a logger first made in a job, which the next job's
+    `dictConfig` disabled, stayed disabled for the rest of the process."""
     import os
     import subprocess
     import sys
@@ -1384,14 +1403,21 @@ def test_a_sweep_leaves_alone_every_logger_its_config_does_not_configure(
             assert after["handlers"] == {**own, "shared_lib": [False]}
         assert after["same"]
         assert after["sub"] == logging.INFO
+        assert not any(after["late"].values()), after["late"]
+    if in_process:
+        assert sorted(report["after"][-1]["late"]) == [
+            "late_lib_0",
+            "late_lib_1",
+            "late_lib_2",
+        ]
     for log, name in [("app.log", "my_app"), ("sub.log", "my_project.sub")]:
         lines = (out / log).read_text(encoding="utf-8")
-        for i in range(2):
+        for i in range(3):
             assert lines.count(f"the script's line after sweep {i}") == 1, name
     if in_process:
         lines = (out / "task_lib.log").read_text(encoding="utf-8")
-        # Hydra's `disabled` job logging disables the library's logger in
-        # the second sweep's jobs, as it does every logger.
+        # The second and third sweeps' logging disables the library's
+        # logger in their jobs, as it does every logger.
         assert lines.count("the library's line") == 2
-        for i in range(2):
+        for i in range(3):
             assert lines.count(f"the script's line after sweep {i}") == 1
