@@ -516,8 +516,12 @@ class SweepProgress:
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,
-        or a dir of this run whose record a late job of an earlier run wrote
-        after this run's job started there.
+        or a dir of this run that holds an earlier run's record newer than
+        this run's snapshot there. A late job of an earlier run wrote it
+        after this run's job started there, or a copy of the sweep that did
+        not keep its files' times (``cp -r``) made the earlier record of a
+        job that died before its first record look the newer. A record of a
+        mushin from before runs were named counts as an earlier run's.
     finished : bool
         Whether the run ended and wrote its ``mushin_sweep_manifest.json``.
         A run that raised (under the default ``on_error="raise"``, a failed

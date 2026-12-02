@@ -534,13 +534,15 @@ def test_a_dir_keyed_by_its_record_gives_that_cell_its_metrics(tmp_path):
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
-@given(case=_two_grids(), copied=st.booleans())
-@example(case=([1], [2], {0}), copied=False)  # another cell's record and metrics
-@example(case=([1, 2], [1, 2], {1}), copied=False)  # the same cell's, earlier
-@example(case=([1, 2], [3, 4], {1}), copied=True)  # R09
-@example(case=([1, 2], [1, 2], {1}), copied=True)
+@given(case=_two_grids(), copied=st.booleans(), unnamed=st.booleans())
+@example(case=([1], [2], {0}), copied=False, unnamed=False)  # another cell's
+@example(case=([1, 2], [1, 2], {1}), copied=False, unnamed=False)  # earlier
+@example(case=([1, 2], [3, 4], {1}), copied=True, unnamed=False)  # R09
+@example(case=([1, 2], [1, 2], {1}), copied=True, unnamed=False)
+@example(case=([1, 2], [3, 4], {1}), copied=True, unnamed=True)  # E2
+@example(case=([1, 2], [1, 2], {1}), copied=True, unnamed=True)
 def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
-    tmp_path, case, copied
+    tmp_path, case, copied, unnamed
 ):
     """In a working_dir a second sweep reused, a cell whose job died after
     Hydra wrote its snapshot and before the cell recorded anything (the
@@ -549,21 +551,32 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     times leaves them) reloads as NaN and not run, while every other cell
     keeps its result; `show` lists the same cells of the latest run, with
     the same values, and the earlier record, when it is the newer, as a row
-    of the run it names (as it lists a late job's record), never the latest
-    run's.
+    of another run (as it lists a late job's record), never the latest
+    run's. So too when the earlier sweep's record names no run, as one of a
+    mushin from before runs were named does (``unnamed``): the latest run
+    stamps every record it writes.
 
     Regression: 0.20.0 (a839f9f, #362): the reload took the earlier sweep's
     record and metrics as the dead cell's, keyed under its config.
     Regression: unreleased (R09): copied without file times, the reload
     gave the dead cell the earlier record's metrics, and when that record
     was another cell's listed the dead cell as not run in the same breath,
-    while `show` listed the earlier sweep's cell as the latest run's."""
+    while `show` listed the earlier sweep's cell as the latest run's.
+    Regression: unreleased (E2): the same, for an earlier record that names
+    no run, which was judged by its age alone."""
     import mushin
 
     first, second, dead = case
     n = len(first)
     wd = _fresh(tmp_path)
     _launch(wd, _Step(first, {x: "ok" for x in first}))
+    if unnamed:
+        # The earlier sweep's records as a mushin from before run ids wrote
+        # them: no run named.
+        for i in range(n):
+            record = read_cell_status(wd / str(i))
+            record.pop("run_id", None)
+            (wd / str(i) / STATUS_FILE).write_text(json.dumps(record))
     earlier = {i: _files(wd / str(i)) for i in range(n)}
     manifest = (wd / MANIFEST_FILE).read_bytes()
     _launch(wd, _Step(second, {x: "ok" for x in second}))

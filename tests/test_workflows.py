@@ -2929,30 +2929,36 @@ def test_a_metrics_file_a_cell_wrote_and_lost_still_raises(tmp_path):
     assert "earlier mushin version" not in str(info.value)
 
 
+def _from_before_runs(wd: Path, *, no_flag: str | None = None) -> None:
+    """Make the sweep in ``wd`` one a release before 0.20 wrote: no run
+    named in its multirun.yaml, its snapshots or its records (the three came
+    in one release, and a record that names no run beside a snapshot of the
+    latest run is no record of that run's), and, in dir ``no_flag``, no flag
+    for a task that returned None."""
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(ln for ln in lines if "mushin_run_id" not in ln))
+    for path in wd.glob("*/mushin_cell_status.json"):
+        record = json.loads(path.read_text())
+        record.pop("run_id", None)
+        if path.parent.name == no_flag:
+            del record["no_metrics"]
+        path.write_text(json.dumps(record))
+
+
 def test_a_record_from_before_the_flag_still_raises_with_a_hint(tmp_path):
     """A released version's record says nothing of a task that returned
     None, so it cannot tell that from a lost file: a reload raises, and says
     why."""
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "1" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    for key in ("no_metrics", "run_id"):
-        del record[key]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path, no_flag="1")
     with pytest.raises(FileNotFoundError, match="No files.*earlier mushin version"):
         _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
 
 
 def test_the_earlier_version_hint_is_only_for_the_sidecar(tmp_path):
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "0" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    del record["run_id"]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="fit_metrics.pt") as info:
         _SometimesNone().load_from_dir(
             tmp_path, ["mushin_metrics.json", "fit_metrics.pt"]

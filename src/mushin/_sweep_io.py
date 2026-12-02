@@ -785,12 +785,14 @@ def judge_record(
       job died after Hydra's snapshot and before its first record, so the
       record is an earlier run's, not the dir's cell, which has no record
       (#355). It is False too, whatever the two files' ages, for a record
-      that names another run than ``latest_run`` beside a snapshot that
-      names ``latest_run``: no record of the latest run's cell is there (a
-      late job of an earlier run wrote over it, or a copy that did not keep
-      the files' times, ``cp -r``, made the dead job's earlier record look
-      the newer). Such a record newer than the snapshot is ``late``: `show`
-      lists it as a row of the run it names, never of the latest run;
+      that names another run than ``latest_run``, or none, beside a
+      snapshot that names ``latest_run``: no record of the latest run's
+      cell is there (a late job of an earlier run wrote over it, or a copy
+      that did not keep the files' times, ``cp -r``, made the dead job's
+      earlier record look the newer). A record that names no run is an
+      earlier mushin's, or a hand's: a run that stamps its snapshots stamps
+      every record it writes. Such a record newer than the snapshot is
+      ``late``: `show` lists it as a row of another run than the latest;
     - ``keyed_by_record`` is True when the record stands, names a run and
       the snapshot names another, and the record's run is ``latest_run``
       (any run, when ``latest_run`` is None): only a driver that recorded a
@@ -798,9 +800,9 @@ def judge_record(
       earlier run's snapshot, leaves such a pair, so the cell is the one the
       record names, not the snapshot's config's.
 
-    A snapshot that names no run (from before the stamp) says nothing, nor
-    does a record that names none (one an earlier mushin, or a hand, wrote),
-    beyond its age. The record's age is taken before its content
+    A snapshot that names no run (from before the stamp) says nothing, nor,
+    beside one that names another run than ``latest_run``, does a record
+    that names none, beyond its age. The record's age is taken before its content
     (`record_predates`), so a record replaced in between is judged in its
     newer state; ``record`` is the record, for a caller that has read it."""
     from ._resume import (
@@ -819,9 +821,8 @@ def judge_record(
     if older and record_of_another_run(record, stamp):
         return RecordJudgement(record, False, False)
     run = record.get("run_id")
-    if isinstance(latest_run, str) and stamp == latest_run and isinstance(run, str):
-        if run != latest_run:
-            return RecordJudgement(record, False, False, late=True)
+    if isinstance(latest_run, str) and stamp == latest_run and run != latest_run:
+        return RecordJudgement(record, False, False, late=True)
     keyed = (
         isinstance(record.get("combo"), dict)
         and isinstance(run, str)
