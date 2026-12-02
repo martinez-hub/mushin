@@ -104,9 +104,12 @@ class _PreTaskWaits(MultiRunMetricsWorkflow):
             marks=needs_launchers,
         ),
         pytest.param(
-            {"launcher": "submitit_local", "working_dir": "${hydra:runtime.cwd}/s"},
+            {
+                "launcher": "submitit_local",
+                "working_dir": "${hydra:runtime.output_dir}/s",
+            },
             "working_dir",
-            id="working_dir resolved only in the launch",
+            id="working_dir only each job resolves",
             marks=needs_launchers,
         ),
         pytest.param(

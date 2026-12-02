@@ -1007,3 +1007,183 @@ def test_a_scripts_own_logging_keeps_its_lines_through_run(tmp_path, launcher):
         for num in range(2):
             job_log = out / f"sweep{i}" / str(num) / "mushin_workflow.log"
             assert "the task's line" in job_log.read_text(encoding="utf-8")
+
+
+#: A plain script whose own logging goes to a file of its own (basicConfig)
+#: and which logs through `my_project.sub`, so that `my_project` is only a
+#: placeholder, runs a sweep twice whose config configures `my_project` (a
+#: level, the job's log file, no propagation) and sets it and `hydra` to
+#: DEBUG through `hydra.verbose`. Its task imports a module that adds a
+#: NullHandler to its own logger, as a library does. After each run() it
+#: reports each logger's state and every handler on a logger that is not
+#: its own, and logs a line at INFO and one at DEBUG.
+_CONFIGURED_SCRIPT = """
+import json, logging, os, sys
+
+from mushin import multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+out = sys.argv[1]
+with open(os.path.join(out, "job_lib.py"), "w", encoding="utf-8") as f:
+    f.write("import logging\\n")
+    f.write("logging.getLogger('job_lib').addHandler(logging.NullHandler())\\n")
+sys.path.insert(0, out)
+
+
+class W(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        import job_lib  # noqa: F401
+
+        logging.getLogger("my_project.sub").info("the task's line")
+        return dict(v=float(x))
+
+
+logging.basicConfig(
+    filename=os.path.join(out, "script.log"), filemode="w", level=logging.INFO
+)
+sub = logging.getLogger("my_project.sub")
+own = {id(h) for h in logging.getLogger().handlers}
+manager = logging.Logger.manager
+
+
+def state(name):
+    logger = manager.loggerDict.get(name)
+    if not isinstance(logger, logging.Logger):
+        return type(logger).__name__
+    return {
+        "level": logger.level,
+        "propagate": logger.propagate,
+        "disabled": logger.disabled,
+        "filters": len(logger.filters),
+        "handlers": [type(h).__name__ for h in logger.handlers],
+    }
+
+
+def foreign():
+    loggers = {"root": logging.getLogger(), **manager.loggerDict}
+    return sorted(
+        [name, type(h).__name__, h.get_name()]
+        for name, logger in loggers.items()
+        if isinstance(logger, logging.Logger)
+        for h in logger.handlers
+        if id(h) not in own
+    )
+
+
+launcher = json.loads(os.environ["LAUNCHER"])
+overrides = [
+    "+hydra.job_logging.loggers.my_project.level=INFO",
+    "+hydra.job_logging.loggers.my_project.handlers=[file]",
+    "+hydra.job_logging.loggers.my_project.propagate=false",
+    "hydra.verbose=[my_project,hydra]",
+]
+reports = []
+before = {"sub": sub.getEffectiveLevel(), "my_project": state("my_project")}
+for i in range(2):
+    W().run(
+        x=multirun([1, 2]),
+        working_dir=os.path.join(out, f"sweep{i}"),
+        overrides=overrides,
+        **launcher,
+    )
+    reports.append(
+        {
+            "sub": sub.getEffectiveLevel(),
+            "loggers": {
+                name: state(name)
+                for name in ("my_project", "hydra", "logging_example", "job_lib")
+            },
+            "foreign": foreign(),
+        }
+    )
+    sub.info(f"the script's line after sweep {i}")
+    sub.debug(f"the script's debug line after sweep {i}")
+print("REPORT:" + json.dumps({"before": before, "after": reports}))
+"""
+
+
+@pytest.mark.parametrize("launcher", _LAUNCHERS)
+def test_the_loggers_a_sweeps_config_configures_are_left_as_new_ones(
+    tmp_path, launcher
+):
+    """A script logs to a file of its own through `my_project.sub` (so
+    `my_project` is a placeholder), and runs twice a sweep whose config
+    configures `my_project` (level INFO, the job's log file, no
+    propagation) and sets `my_project` and `hydra` to DEBUG
+    (`hydra.verbose`), under each launcher. After each run(): the loggers
+    the sweep's config names (those two, and `logging_example`, which
+    Hydra's own default sets to DEBUG) are as new loggers are (level NOTSET,
+    propagating, enabled, no filters or handlers); no handler the launch
+    made is left on any logger, the second run() included; `my_project.sub`
+    logs at the script's level, so its INFO lines after each run() land in
+    the script's own log, once, and in no job's log or the console, and
+    its DEBUG lines and Hydra's go nowhere; and the NullHandler a module the
+    task imports adds to its own logger, inside the job, is still there.
+
+    Regression: unreleased (found in review of 2cb33fc): the launch's
+    logging was put back only on the loggers the caller had, so a logger it
+    made from a placeholder (`my_project`, `hydra`) kept the job's log file,
+    its DEBUG level and `propagate=false`: the script's lines after run()
+    went to the last job's log instead of its own, and the next run() took
+    that file handler for the caller's and put it back after its own
+    sweep."""
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "a_script.py"
+    script.write_text(_CONFIGURED_SCRIPT, encoding="utf-8")
+    out = tmp_path / "out"
+    out.mkdir()
+    done = subprocess.run(
+        [sys.executable, str(script), str(out)],
+        cwd=tmp_path,
+        env={**os.environ, "LAUNCHER": json.dumps(launcher)},
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    (report,) = [
+        json.loads(x[len("REPORT:") :])
+        for x in done.stdout.splitlines()
+        if x.startswith("REPORT:")
+    ]
+    import logging
+
+    new = {
+        "level": logging.NOTSET,
+        "propagate": True,
+        "disabled": False,
+        "filters": 0,
+        "handlers": [],
+    }
+    # Hydra's basic launcher, and joblib's with one job, run the jobs in the
+    # script's process; joblib's with two, in others.
+    in_process = launcher.get("launcher_config", {}).get("n_jobs", 1) == 1
+    assert report["before"] == {"sub": logging.INFO, "my_project": "PlaceHolder"}
+    for after in report["after"]:
+        loggers = after["loggers"]
+        for name in ("my_project", "hydra", "logging_example"):
+            assert loggers[name] == new, name
+        assert after["sub"] == logging.INFO
+        if in_process:
+            assert loggers["job_lib"]["handlers"] == ["NullHandler"]
+            assert after["foreign"] == [["job_lib", "NullHandler", None]]
+        else:
+            assert after["foreign"] == []
+    script_log = (out / "script.log").read_text(encoding="utf-8")
+    for i in range(2):
+        assert script_log.count(f"the script's line after sweep {i}") == 1
+    assert "debug line" not in script_log
+    assert "DEBUG" not in script_log
+    assert "the task's line" not in script_log
+    assert "the script's" not in done.stdout + done.stderr
+    for i in range(2):
+        for num in range(2):
+            job_log = out / f"sweep{i}" / str(num) / "mushin_workflow.log"
+            text = job_log.read_text(encoding="utf-8")
+            assert "the script's" not in text
+            if in_process:
+                assert "the task's line" in text

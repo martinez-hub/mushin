@@ -125,6 +125,29 @@ from mushin import multirun, hydra_list
     - **Output directories:** Hydra writes each job's output to a timestamped
       subdirectory. Pass `working_dir=...` to control the root.
 
+## Where a sweep runs
+
+`working_dir=` names the directory every cell of a sweep runs under (Hydra's
+`hydra.sweep.dir`; each cell gets a numbered subdirectory). Without it,
+Hydra's default holds a time stamp, so a resume or `mushin.collect` needs one.
+
+It may hold an interpolation: `${oc.env:SWEEP_ROOT}/exp`,
+`${hydra:job.name}/sweep`, `${now:%Y-%m-%d}`, a resolver of your own.
+`run()` resolves it once, before the launch, against the sweep's own config
+(whatever `HydraConfig` your process holds, inside a Hydra app too), and the
+sweep runs in the directory it names. A resume, the check for a second
+driver on a running sweep, a dry run's summary and the dict `wait=False`
+returns all read that same directory, so a resume through
+`${oc.env:SWEEP_ROOT}/exp` reuses its cells, and a `${now:...}` names one
+directory for the whole sweep.
+
+A `working_dir` that reads what only each job's config holds is refused
+before anything is written, since every cell runs under the one directory:
+`${hydra:runtime.output_dir}`, `${hydra:job.num}`,
+`${hydra:job.override_dirname}`, or a parameter the sweep sweeps. One that
+cannot be resolved (an unset environment variable) is refused too, naming
+why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
+
 ## Sweep-axis support and limits
 
 `to_xarray` assembles a **Cartesian grid**: every sweep axis must be a discrete
@@ -464,9 +487,16 @@ returns, your process's logging is as you set it, in a script or in a Hydra
 app: each logger has its handlers, filters and level back, and your handlers
 stay open through the sweep, so a log file opened in mode `"w"`
 (`logging.basicConfig(filename=..., filemode="w")`) keeps getting its lines.
-Hydra's console handler is not left on your root logger, so a script that
-configures no logging of its own does not print its `logging.info(...)`
-lines after `run()`; call `logging.basicConfig(level=logging.INFO)` for them.
+No handler Hydra made (its console handler, a job's log file) is left on any
+logger, so a script that configures no logging of its own does not print its
+`logging.info(...)` lines after `run()`; call
+`logging.basicConfig(level=logging.INFO)` for them. A logger the sweep's
+config configures (`hydra.job_logging.loggers`, `hydra.hydra_logging.loggers`,
+`hydra.verbose`) that you had not made yourself, such as `my_project` while
+your code logs through `my_project.sub`, is left as a new logger is: level
+`NOTSET`, propagating, with no filters, so `my_project.sub` logs at your
+level and to your handlers again. What the task or a library it imports does
+to a logger of its own (adding a `NullHandler`, say) stays.
 
 ## Inside a Hydra app
 
@@ -497,10 +527,9 @@ things differ:
 - **Hydra callbacks end cleanly.** `run()` launches through Hydra's own
   multirun, which on 1.4 calls a callback's `on_multirun_end` even when a
   cell raises, where 1.3 calls it only when the sweep returns. A
-  `working_dir` that names `${hydra:...}` is refused on every Hydra: it
-  resolves only inside the launch, and `run()` reads the sweep dir before it
-  (to resume, and to refuse a second driver on a running sweep). Pass the
-  dir itself; `${hydra:runtime.cwd}` is `os.getcwd()`.
+  `working_dir` that names `${hydra:...}` resolves the same on both: `run()`
+  resolves it against the sweep's own config before the launch (see
+  [Where a sweep runs](#where-a-sweep-runs)).
 - **Reading a sweep back.** OmegaConf 2.4.1, which Hydra 1.4 requires, by
   default refuses a YAML file of more than 10,000 nodes, which a config
   holding one long fixed list passes. mushin reads its own sweep files with a

@@ -944,6 +944,28 @@ emit(relisted, "buffered")
 emit(unlisted, "buffered")
 with logging._lock:
     logging._handlerList[:0] = taken[:3]
+
+# The launch's handlers are what its `dictConfig`s made: each is named, and
+# so in `logging._handlers` while its configuration lasts. The next one
+# closes it and takes it out of that table, but leaves its name on it, and
+# leaves it on a logger the new configuration does not name.
+logging.getLogger("pkg.sub")
+assert isinstance(logging.Logger.manager.loggerDict["pkg"], logging.PlaceHolder)
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"made": {"class": "logging.NullHandler"}},
+        "loggers": {"pkg": {"handlers": ["made"], "level": "DEBUG"}},
+    }
+)
+pkg = logging.Logger.manager.loggerDict["pkg"]
+assert isinstance(pkg, logging.Logger)
+(made,) = pkg.handlers
+assert made.get_name() == "made" and logging._handlers["made"] is made
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+assert "made" not in logging._handlers
+assert pkg.handlers == [made] and made.get_name() == "made"
 logging.shutdown()
 """
 
@@ -959,8 +981,12 @@ def test_the_stdlib_logging_internals_callers_logging_relies_on(tmp_path):
     one taken out of the list writing; `logging.shutdown()`, which the
     process's exit calls, flushes a MemoryHandler listed again into its
     target, and not one left out, which is why `_callers_logging` lists the
-    caller's handlers again. A Python that changes any of it fails here
-    before a user's log loses a line."""
+    caller's handlers again. And `dictConfig` names each handler it makes,
+    listing it in `logging._handlers` under that name; the next one takes
+    it out of the table and closes it but leaves its name, and leaves it on
+    a logger its own configuration does not name, which is how
+    `_callers_logging` tells the launch's handlers. A Python that changes
+    any of it fails here before a user's log loses a line."""
     done = subprocess.run(
         [sys.executable, "-I", "-c", _LOGGING_CONTRACT, str(tmp_path)],
         capture_output=True,
@@ -1040,16 +1066,20 @@ def test_run_sweeps_through_hydras_own_multirun(tmp_path):
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale_hydra_config"])
-def test_a_working_dir_only_the_launch_resolves_is_refused(
+def test_a_working_dir_resolves_against_the_sweeps_own_config(
     tmp_path, monkeypatch, stale
 ):
-    """run() reads the sweep dir before the launch (to resume, and to refuse a
-    second driver on a running sweep), so a `${hydra:...}`, which only the
-    launch resolves, is refused before anything is written, on every Hydra.
-    Hydra 1.3 failed it in the launch; 1.4's multirun would resolve it, and a
-    resume then re-ran every cell. Refused by its text: a HydraConfig the
-    process still holds (a Hydra app's, or one an earlier launch left) would
-    resolve it to a dir that is not the sweep's."""
+    """run() reads the sweep dir before the launch (to resume, and to refuse
+    a second driver on a running sweep), so it resolves a `working_dir`
+    once, against the config the launch composes, installed as the
+    HydraConfig as Hydra 1.4's multirun installs it, and launches there, on
+    every Hydra: `${hydra:job.name}` names the sweep's job, not that of a
+    HydraConfig the process still holds (a Hydra app's, or one an earlier
+    launch left). `${hydra:runtime.output_dir}`, which only each job's
+    config sets (Hydra's resolver reads it as None in the sweep's), is
+    refused before anything is written. Hydra 1.3 failed a `${hydra:...}`
+    sweep dir in the launch; 1.4's multirun resolves it there, after run()
+    has read it."""
     from hydra import compose
     from hydra.core.config_store import ConfigStore
     from hydra.core.hydra_config import HydraConfig
@@ -1062,7 +1092,11 @@ def test_a_working_dir_only_the_launch_resolves_is_refused(
         ConfigStore.instance().store(name="mushin_test_stale", node={"a": 1})
         from hydra import initialize
 
-        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+        with initialize(
+            config_path=None,
+            job_name="an_app",
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
+        ):
             HydraConfig.instance().set_config(
                 compose("mushin_test_stale", return_hydra_config=True)
             )
@@ -1073,12 +1107,16 @@ def test_a_working_dir_only_the_launch_resolves_is_refused(
             return dict(val=float(seed))
 
     try:
-        with pytest.raises(ValueError, match="resolves only inside the launch"):
-            W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.cwd}/s")
+        with pytest.raises(ValueError, match="`hydra.runtime.output_dir`"):
+            W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.output_dir}/s")
+        assert list(tmp_path.iterdir()) == []
+        wf = W()
+        wf.run(seed=multirun([0, 1]), working_dir="${hydra:job.name}/s")
     finally:
         HydraConfig.instance().cfg = outer
         forget_config("mushin_test_stale")
-    assert list(tmp_path.iterdir()) == []
+    assert wf.working_dir == tmp_path / "mushin_workflow" / "s"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mushin_workflow"]
 
 
 def test_a_working_dir_that_cannot_resolve_is_refused_with_its_reason(
