@@ -228,5 +228,61 @@ def test_a_second_fit_counts_its_own_rounds(tmp_path):
 def test_train_metrics_is_deprecated_and_empty():
     """`train_metrics` was never filled; it reads as empty, with a
     DeprecationWarning, for one release."""
-    with pytest.warns(DeprecationWarning, match="train_metrics is deprecated"):
+    with pytest.warns(DeprecationWarning, match="train_metrics is deprecated") as w:
         assert MetricsCallback().train_metrics == {}
+    assert w[0].filename == __file__  # the warning points at the reader
+
+
+def _deprecated():
+    return pytest.warns(DeprecationWarning, match="train_metrics is deprecated")
+
+
+def test_train_metrics_keeps_working_as_the_attribute_it_was():
+    """Deprecated, `train_metrics` still works for a release as the plain
+    `defaultdict(list)` attribute it was, warning on each read and write.
+
+    Regression: it became a getter-only property returning a fresh `{}`, so
+    assigning it raised AttributeError, `train_metrics["loss"].append(v)`
+    raised KeyError, and a write into what it returned was silently lost."""
+    cb = MetricsCallback()
+    with _deprecated():
+        cb.train_metrics["loss"].append(1.0)
+    with _deprecated():
+        cb.train_metrics["loss"].append(2.0)
+    with _deprecated():
+        assert cb.train_metrics == {"loss": [1.0, 2.0]}
+
+    mine = {"acc": [0.5]}
+    with _deprecated() as w:
+        cb.train_metrics = mine
+    assert w[0].filename == __file__  # the warning points at the writer
+    with _deprecated():
+        assert cb.train_metrics is mine
+    with _deprecated():
+        assert MetricsCallback().train_metrics == {}  # each instance its own
+
+
+@pytest.mark.parametrize("before_super", [False, True])
+def test_a_subclass_that_fills_train_metrics_keeps_working(before_super):
+    """A subclass that keeps its training series in `train_metrics`, set in
+    its `__init__` before or after `super().__init__()`, still constructs and
+    keeps what it writes, warning that the attribute is deprecated."""
+    from collections import defaultdict
+
+    class Mine(MetricsCallback):
+        def __init__(self):
+            if before_super:  # must survive super().__init__()
+                self.train_metrics = defaultdict(list, loss=[0.25])
+            super().__init__()
+            if not before_super:
+                self.train_metrics = defaultdict(list, loss=[0.25])
+
+        def on_train_batch_end(self, *args, **kwargs):
+            self.train_metrics["loss"].append(0.5)
+
+    with _deprecated():
+        cb = Mine()
+    with _deprecated():
+        cb.on_train_batch_end()
+    with _deprecated():
+        assert cb.train_metrics == {"loss": [0.25, 0.5]}

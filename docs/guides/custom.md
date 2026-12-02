@@ -41,7 +41,8 @@ number: a scalar, or a tensor, numpy array, list or tuple holding exactly one
 value, in any shape, which mushin reads with `.item()`. A `compute()` that
 returns a dict of such numbers gives one data variable per key. A value
 holding more than one number, or one that is not a number, raises a
-`TypeError` saying so.
+`TypeError` saying so. Text is not a number here, even text that spells one
+(`"0.5"`, `b"0.5"`): convert it with `float()` in `compute()`.
 
 ### prob_metrics
 

@@ -251,7 +251,12 @@ not from the log order.
 ### Plain callable
 
 A per-example scorer `(output, reference) -> float`. mushin means the
-per-example scores into one value per `(system, seed)`:
+per-example scores into one value per `(system, seed)`. A score is a number (a
+bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
+tensor. Text is not read as a number, even text that spells one: a scorer that
+returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
+it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
+does.
 
 ```python
 def exact_match(output, reference):
@@ -286,6 +291,8 @@ A metric whose `compute()` returns a **dict** (e.g. `SQuAD` → `exact_match`,
 keeps the raw subkeys → `exact_match`, `f1`. A metric value that is a
 **per-example sequence/tensor** (e.g. `BERTScore`'s per-prediction
 `precision`/`recall`/`f1`) is averaged over the examples to a single trial score.
+Each value it holds must be a number, as a plain callable's score must; text,
+`None` or a complex value raises a `TypeError` naming the metric.
 
 !!! warning "Shape `output`/`reference` to the metric"
     mushin passes your raw `output`s and `reference`s straight to
@@ -396,8 +403,8 @@ the metric and re-run without re-calling the systems.
 A line of the cache that cannot be read (a write cut off by a crash, or an
 edit) is skipped, with one warning per file naming it and how many lines it
 skipped, and an input whose output was only on such a line is sent to the
-system again. Under `-W
-error` the warning is logged on the `mushin` logger instead of raised.
+system again. Under `-W error` the warning is logged on the `mushin` logger
+instead of raised.
 
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the
