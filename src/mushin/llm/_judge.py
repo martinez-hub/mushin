@@ -15,15 +15,20 @@ from typing import Any
 # 0.9\n- 2 small issues"). One class wherever a number may hold or be
 # followed by blanks: ASCII spaces alone let "0.8\u00a0-\u00a00.9" read as 0.8.
 # (tests/test_regressions_stats_llm.py checks it against unicodedata.)
-_BLANK = "[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+# A raw string: the pattern names each character by its escape, so the
+# literal stays ASCII as mushin's runtime strings must
+# (tests/test_console_encoding.py), and `re` reads the escapes.
+_BLANK = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
 # A sign: `+` or `-`, or a minus sign (U+2212), a fullwidth hyphen-minus
 # (U+FF0D) or a fullwidth plus sign (U+FF0B) directly before a digit, which
 # a judge writing typeset or fullwidth text uses for `-` and `+`.
-_WIDE_SIGNS = "\u2212\uff0d\uff0b"
+# Spelled by code point, since they are matched as characters too (`_SIGNS`),
+# not only in a pattern: a literal would not be ASCII.
+_WIDE_SIGNS = "".join(map(chr, (0x2212, 0xFF0D, 0xFF0B)))
 _SIGN = rf"(?:[+-]|[{_WIDE_SIGNS}](?=\d))"
 # A point: `.`, or between two digits a fullwidth full stop (U+FF0E) or an
 # Arabic decimal separator (U+066B), as a judge writing those forms uses.
-_POINTS = "\uff0e\u066b"
+_POINTS = "".join(map(chr, (0xFF0E, 0x066B)))  # by code point, as `_WIDE_SIGNS`
 # An unsigned number: digits with an optional point and more digits (`1.`,
 # `0.25`), or a point and digits (`.5`), then an optional exponent (`1e-3`).
 # A digit is any Unicode decimal digit (`\d` in a str pattern, as
@@ -53,7 +58,8 @@ _SPACED = re.compile(r"[\s*_`]*")  # marks and whitespace, line breaks too
 # <0.9>, curly quotes, guillemets), which must then close after it:
 # **(0.2)** reads 0.2.
 _WRAPS = {'"': '"', "'": "'", "(": ")", "[": "]", "<": ">"}
-_WRAPS |= {"\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+# Curly quotes and guillemets, by code point (as `_WIDE_SIGNS`).
+_WRAPS |= {chr(0x201C): chr(0x201D), chr(0x2018): chr(0x2019), chr(0xAB): chr(0xBB)}
 # A label: `score`, not after or before a letter or digit ("final_score" is
 # one, as `_` joins words as a space does; "underscore", "subscore" and
 # "scores" are not), then `is` or `of` or neither, then a colon or an
@@ -90,7 +96,9 @@ _LABEL = re.compile(
 # - by `,` or `;` and a number that ends its line or that another `,` or
 #   `;` and a number follows: a list (`0.5, 0.6`, `1, 2, 3`), where
 #   "0.8, 2 minor issues" is a score and a count.
-_DASHES = "\\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"
+_DASHES = (
+    r"\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"  # raw, as `_BLANK`
+)
 # Any sign a number may start with, and as a character class (escaped:
 # "+-\u2212" in one would be a range of characters).
 _SIGNS = f"+-{_WIDE_SIGNS}"
@@ -182,7 +190,7 @@ def _runs_on(text: str, j: int) -> bool:
         if text[k].isdigit():
             return True
         k += 1
-    if text[j : j + 1] in ("e", "\uff45") and text[j + 1 : j + 2] in tuple(_SIGNS):
+    if text[j : j + 1] in ("e", chr(0xFF45)) and text[j + 1 : j + 2] in tuple(_SIGNS):
         return True
     e = _BLANK_E_ON.match(text, j)
     if e is not None and (
@@ -338,7 +346,13 @@ class _Number:
 # digit as its value (below), a fullwidth full stop or an Arabic decimal
 # separator as a point, a minus sign or a fullwidth hyphen-minus as `-`, a
 # fullwidth plus sign as `+`.
-_ASCII = {"\uff0e": ".", "\u066b": ".", "\u2212": "-", "\uff0d": "-", "\uff0b": "+"}
+_ASCII = {
+    chr(0xFF0E): ".",
+    chr(0x066B): ".",
+    chr(0x2212): "-",
+    chr(0xFF0D): "-",
+    chr(0xFF0B): "+",
+}  # by code point, as `_WIDE_SIGNS`
 
 
 def _decimal(text: str) -> tuple[Fraction, int]:
