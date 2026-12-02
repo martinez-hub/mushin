@@ -31,13 +31,14 @@ from pathlib import Path
 
 import hypothesis.strategies as st
 import pytest
+import yaml
 from hypothesis import HealthCheck, assume, example, given, settings
 
 import mushin
 from mushin import export, multirun
 from mushin._resume import STATUS_FILE, write_cell_status
 from mushin._sweep_io import MANIFEST_FILE, combo_key, write_metrics_sidecar
-from mushin.workflows import MultiRunMetricsWorkflow
+from mushin.workflows import MultiRunMetricsWorkflow, _to_override_element
 
 # Each example builds its own directory under the test's tmp_path, so the
 # function-scoped fixture is shared on purpose.
@@ -86,7 +87,10 @@ def _write_cell(
     by their job numbers, where dirs with one combo and no job number are
     copies of one cell, of which the views read one. ``run`` is ``(the run
     the record names, the run its Hydra snapshot names)``, the record
-    written after the snapshot; None writes neither run nor snapshot."""
+    written after the snapshot; None writes neither run nor snapshot. The
+    snapshot holds the job's own overrides (``hydra.overrides.task``), as
+    Hydra writes them: what keys a dir whose record does not stand (a late
+    one's), so a reader names its cell rather than warning that it cannot."""
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
     # A sweep's job records its number with its config-group choices
@@ -95,7 +99,14 @@ def _write_cell(
     if run is not None:
         (d / ".hydra").mkdir(exist_ok=True)
         snapshot = d / ".hydra" / "hydra.yaml"
-        snapshot.write_text(f"hydra:\n  job:\n    mushin_run_id: {run[1]}\n")
+        # Each value as run() writes it into its override, so any text
+        # parses back as itself; dumped as YAML, so any text is quoted.
+        task = [f"{k}={_to_override_element(v)}" for k, v in combo.items()]
+        hydra = {"job": {"mushin_run_id": run[1]}, "overrides": {"task": task}}
+        snapshot.write_text(
+            yaml.safe_dump({"hydra": hydra}, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
         job["run_id"] = run[0]
     write_cell_status(d, status=status, combo=combo, attempt=1, **job)
     if metrics:
