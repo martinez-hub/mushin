@@ -211,3 +211,49 @@ class FailsInTrainingStep(SimpleLightningModule):
         if self.failing and batch_idx == 1 and self.trainer.global_rank == 1:
             raise RuntimeError("rank 1 failed in its second training step")
         return super().training_step(batch, batch_idx)
+
+
+class SlowClosingWaitInChild(SimpleLightningModule):
+    """In a child rank, the closing step's wait for rank 0's key starts
+    ``delay`` seconds late, as when the child is descheduled (a loaded
+    node, a garbage collector's pause) at the closing step."""
+
+    def __init__(self, delay: float = 0.05):
+        super().__init__()
+        import os
+
+        import mushin.lightning.launchers as L
+
+        if L.CHILD_RANK_ENV not in os.environ:
+            return
+        connect = L._store_client
+
+        class _SlowWait:
+            def __init__(self, store):
+                self._store = store
+
+            def wait(self, *args, **kwargs):
+                time.sleep(delay)
+                return self._store.wait(*args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._store, name)
+
+        L._store_client = lambda environment, timeout: _SlowWait(
+            connect(environment, timeout)
+        )
+
+
+class FailsToBuildInChild(SimpleLightningModule):
+    """Raises as a child rank builds it, before that rank joins the process
+    group (a relative path the child, which runs in the job's output dir,
+    cannot find, say)."""
+
+    def __init__(self):
+        super().__init__()
+        import os
+
+        from mushin.lightning.launchers import CHILD_RANK_ENV
+
+        if CHILD_RANK_ENV in os.environ:
+            raise FileNotFoundError("weights.pt, relative to the child's dir")

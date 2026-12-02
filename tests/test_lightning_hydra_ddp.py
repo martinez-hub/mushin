@@ -686,6 +686,138 @@ def test_a_slower_rank_ends_its_stage_before_it_is_reaped(monkeypatch):
 
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize("delay", [0.05, 0.5])
+def test_a_child_slow_to_its_closing_wait_still_ends_the_stage(delay):
+    """A child rank held up at the closing step (descheduled on a loaded
+    node, a garbage collector's pause) still ends a stage that ended on
+    every rank: it waits for rank 0's key before it sets its own, so rank
+    0, which destroys its group and the store once it has seen every
+    child's key, cannot do so while the child still needs the store.
+
+    Regression: unreleased (found in review): the child set its key first;
+    held up 20 ms or more before its wait, it found the store gone, and the
+    stage was recorded failed after 40-60 s."""
+    from _ddp_tasks import SlowClosingWaitInChild, WriteOnPredictEnd
+
+    Config = make_config(
+        trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
+        module=builds(SlowClosingWaitInChild, delay=delay),
+    )
+    job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+    done = sorted(p.name for p in _output_dir(job).glob("pred_rank*.done"))
+    assert done == ["pred_rank0.done", "pred_rank1.done"]
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_child_rank_imports_a_module_found_on_rank_0s_path(tmp_path, monkeypatch):
+    """A module rank 0 imports from its own sys.path (a file next to the
+    user's script, not installed) is imported by the child ranks too, which
+    run in the job's output dir: they get rank 0's sys.path.
+
+    Regression: unreleased (found in review): the child could not import
+    it, failed before it joined the process group, and rank 0 waited in
+    the rendezvous for the strategy's ``timeout`` (30 minutes by default)."""
+    import importlib
+
+    lib = tmp_path / "userlib"
+    lib.mkdir()
+    (lib / "mushin_r12_user_models.py").write_text(
+        "from mushin.testing.lightning import SimpleLightningModule\n\n\n"
+        "class UserModule(SimpleLightningModule):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(lib))
+    user_module = importlib.import_module("mushin_r12_user_models").UserModule
+    Config = make_config(
+        # Above a loaded rank's start, which the rendezvous waits for within it.
+        trainer=_rank_trainer([], timeout=30, limit_predict_batches=2),
+        module=builds(user_module),
+    )
+    job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+
+
+_FAILS_BEFORE_THE_GROUP = """
+import warnings
+from datetime import timedelta
+
+from hydra_zen import builds, instantiate, launch, make_config
+from pytorch_lightning import Trainer
+
+from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+from mushin.lightning import HydraDDP
+from _ddp_tasks import FailsToBuildInChild
+
+
+def task(cfg):
+    instantiate(cfg.trainer).predict(instantiate(cfg.module))
+
+
+Config = make_config(
+    trainer=builds(
+        Trainer,
+        accelerator="cpu",
+        devices=2,
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=10)),
+        logger=False,
+        enable_progress_bar=False,
+        enable_checkpointing=False,
+        limit_predict_batches=2,
+        hydra_convert="all",
+    ),
+    module=builds(FailsToBuildInChild),
+)
+with warnings.catch_warnings(record=True) as seen:
+    warnings.simplefilter("always")
+    try:
+        launch(Config, task, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    except Exception as exc:
+        print("RAISED", type(exc).__name__)
+for w in seen:
+    if "rendezvous" in str(w.message):
+        print("SAID", str(w.message))
+"""
+
+
+def test_a_child_that_fails_before_the_group_exists_is_said_at_once(tmp_path):
+    """A child rank that fails before it joins the process group (its module
+    fails as it builds) leaves rank 0 in the group's rendezvous until the
+    strategy's ``timeout``, which nothing can cut short: mushin's observer
+    says so, naming the rank and the bound, and the stage then fails.
+
+    It runs in a process of its own: torch names a process group by a count
+    it takes before the rendezvous, so a failed one leaves this process's
+    next group named apart from its ranks', and later DDP tests here would
+    wait out their timeout.
+
+    Regression: unreleased (found in review): rank 0 waited out the
+    `timeout` (30 minutes by default) in silence."""
+    import subprocess
+    import sys
+
+    script = tmp_path / "fails_before_the_group.py"
+    script.write_text(_FAILS_BEFORE_THE_GROUP, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+    )
+    out = done.stdout.splitlines()
+    assert any(line.startswith("RAISED") for line in out), done.stdout + done.stderr
+    said = [line for line in out if line.startswith("SAID")]
+    assert len(said) == 1, done.stdout + done.stderr
+    assert "rank 1 (pid" in said[0] and "`timeout` (10 s)" in said[0]
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
 def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job():
     """A rank that fails in its own stage after rank 0 has ended its own
     fails the stage, and the job: rank 0 waits for it at the stage's closing

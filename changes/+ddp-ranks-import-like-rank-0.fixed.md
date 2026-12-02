@@ -1,0 +1,1 @@
+The ranks `HydraDDP` and `HydraFSDP` start on a single node now import what rank 0 imports: each gets rank 0's `sys.path` ahead of its own `PYTHONPATH`. They run in the job's output dir, so a module in a file next to your script (not installed), which rank 0 imports, could not be imported there, and every rank but rank 0 failed as it built the module the config names.

@@ -79,12 +79,13 @@ exits. The stage ends on every rank together, at a closing step: each rank
 whose stage ended sets a key of its own in the process group's store (which
 rank 0 serves), since rank 0 can be done while another rank is still at work
 (predict has no collective of its own, and its ranks get uneven shares). A
-rank rank 0 started then waits for rank 0's key with no time limit, while
-rank 0's process lives; rank 0 waits for theirs within the strategy's
-`timeout` (Lightning's default is 30 minutes). That `timeout` bounds how far
-behind rank 0 another rank may end its stage, not the other way round: a
-rank 0 that ends late (rank-zero-only work at the end of its stage) times no
-one out. For a long, uneven predict, whose slowest rank may lag by more,
+rank rank 0 started waits for rank 0's key with no time limit, while rank
+0's process lives, then sets its own (rank 0 may close the store once it has
+seen them all); rank 0 sets its key, then waits for theirs within the
+strategy's `timeout` (Lightning's default is 30 minutes). That `timeout`
+bounds how far behind rank 0 another rank may end its stage, not the other
+way round: a rank 0 that ends late (rank-zero-only work at the end of its
+stage) times no one out. For a long, uneven predict, whose slowest rank may lag by more,
 raise it: `builds(HydraDDP, timeout=builds(timedelta, hours=2))`. The
 stage's end hooks (`on_fit_end`, `teardown`) then run on every rank, with
 the process group whole, so a collective in them works as in plain
@@ -111,6 +112,14 @@ Lightning's, which SIGKILLs it.
   abort, a collective rank 0 waits in fails when the rank's process is gone:
   at once over gloo's TCP transport (Linux), at the strategy's `timeout`
   over its libuv one (Windows, macOS).
+- A rank that fails before it joins the process group (it cannot build the
+  module its config names, say) leaves rank 0 in the group's rendezvous,
+  which waits for every rank up to the strategy's `timeout` (30 minutes by
+  default) and which nothing can cut short; mushin says so as soon as the
+  rank exits, naming it and the bound, and the stage fails when the
+  rendezvous times out. The ranks rank 0 starts run in the job's output dir
+  with rank 0's `sys.path` ahead of their own `PYTHONPATH`, so they import
+  what rank 0 imports (a module in a file next to your script, say).
 - A rank that passes the closing step, then exits with an error (a failing
   end hook, a crash at exit), or is still running 60 seconds after the stage
   returned (it is killed): rank 0 names it, by rank and pid, in the error
