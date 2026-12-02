@@ -18,6 +18,8 @@ values (`test_regressions_overrides_interpolation.py`).
 from __future__ import annotations
 
 import ast
+import copy
+import dataclasses
 import difflib
 import inspect
 import json
@@ -30,6 +32,7 @@ import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import hypothesis.strategies as st
 import numpy as np
@@ -546,6 +549,293 @@ def test_an_override_is_appended_exactly_when_the_config_lacks_its_key(
         cfg = OmegaConf.create(fields)
         OmegaConf.set_struct(cfg, kind == "a struct DictConfig")
     assert _cfg_missing_or_none(cfg, name) is (held in ("absent", "None"))
+
+
+# --- a field a dataclass config declares, whatever its default ---------------------
+
+#: What a test sets a declared field to, by type: the two values it sweeps
+#: (the first is the one it fixes), the field's default, and its type.
+_FIELD_VALUES = {
+    "int": (1, 2, 0, int),
+    "float": (0.5, 1.5, 0.25, float),
+    "str": ("a", "b", "z", str),
+    "bool": (True, False, True, bool),
+    "list": ([1, 2], [3], [0], list[int]),
+}
+
+#: Each kind of default a dataclass field can have: a value, a factory, `???`
+#: (OmegaConf's MISSING), None, or none at all (a required field).
+_DEFAULTS = ["plain", "factory", "???", "None", "none"]
+
+
+def _declaring(default: str, of: str, typed: bool, maker: str):
+    """A config declaring ``width`` (its default of the kind ``default``,
+    a value of type ``of``; the field typed so when ``typed``, else
+    ``Any``) and ``other: 0``: a dataclass type, an instance of one, or
+    hydra-zen's ``make_config`` (which makes a list's default a factory,
+    and types every field ``Any``)."""
+    from hydra_zen import make_config
+    from omegaconf import MISSING
+
+    dflt, kind = _FIELD_VALUES[of][2], _FIELD_VALUES[of][3]
+    if maker == "make_config":
+        if default == "none":
+            return make_config("width", other=0)
+        value = {"plain": dflt, "factory": [dflt], "???": MISSING, "None": None}
+        return make_config(width=value[default], other=0)
+    # Keyword-only, so a required field may come before one with a default.
+    if default == "factory":
+        factory = lambda: copy.copy(dflt)  # noqa: E731
+        field = dataclasses.field(default_factory=factory, kw_only=True)
+    elif default == "none":
+        field = dataclasses.field(kw_only=True)
+    else:
+        held = {"plain": dflt, "???": MISSING, "None": None}[default]
+        field = dataclasses.field(default=held, kw_only=True)
+    annotation = (kind | None if default == "None" else kind) if typed else Any
+    Config = dataclasses.make_dataclass(
+        "Config",
+        [
+            ("width", annotation, field),
+            ("other", Any, dataclasses.field(default=0, kw_only=True)),
+        ],
+    )
+    if maker == "instance":
+        return Config(width=MISSING) if default == "none" else Config()
+    return Config
+
+
+def _job_overrides(working_dir: Path, cell_dir: int | str) -> list[str]:
+    """The overrides the job in ``working_dir / cell_dir`` ran with, as its
+    snapshot holds them."""
+    from mushin._sweep_io import job_override_texts
+
+    texts, errors = job_override_texts(working_dir / str(cell_dir) / ".hydra")
+    assert texts is not None, errors
+    return texts
+
+
+@settings(**_TMP, max_examples=25)  # each example runs a sweep
+@given(
+    default=st.sampled_from(_DEFAULTS),
+    of=st.sampled_from(sorted(_FIELD_VALUES)),
+    typed=st.booleans(),
+    swept=st.booleans(),
+    maker=st.sampled_from(["dataclass", "instance", "make_config"]),
+)
+# The reported input: "Could not append to config. An item is already at".
+@example(default="factory", of="str", typed=False, swept=False, maker="make_config")
+@example(default="factory", of="int", typed=True, swept=True, maker="dataclass")
+@example(default="none", of="list", typed=False, swept=False, maker="make_config")
+@example(default="None", of="bool", typed=True, swept=True, maker="instance")
+def test_a_field_the_config_declares_is_overridden_not_appended(
+    tmp_path, default, of, typed, swept, maker
+):
+    """A field a dataclass config declares (a type, an instance, or
+    hydra-zen's `make_config`), swept or fixed by run(), reaches each cell's
+    task as given, whatever its default (a value, a factory, `???`, None,
+    or none), its type, and the value's type; its override is written as
+    one of a key the config holds, `width=...`, but onto None, which is
+    appended as before (`+width=...`; Hydra takes either there).
+    Regression: every release: the `+` was decided by the class's
+    attributes, and a field with a default_factory or no default has none,
+    so `make_config(width=[64, 64])` then `run(width="a")` failed with
+    Hydra's "Could not append to config", and a required field's override
+    was written as one of a key the config lacks."""
+    assume(not (default == "plain" and of == "list" and maker != "make_config"))
+    one, two = _FIELD_VALUES[of][:2]
+    passed = multirun([one, two]) if swept else hydra_list(one) if of == "list" else one
+    wd = _fresh(tmp_path) / "s"
+    _taking("width", has_default=False)(_declaring(default, of, typed, maker)).run(
+        width=passed, working_dir=str(wd)
+    )
+    values = [one, two] if swept else [one]
+    seen = [_seen(wd, job) for job in range(len(values))]
+    assert [(type(v), v) for v in seen] == [(type(v), v) for v in values]
+    for job in range(len(values)):
+        (text,) = [
+            t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("width=")
+        ]
+        assert text.startswith("+") is (default == "None"), text
+
+
+@given(
+    default=st.sampled_from([*_DEFAULTS, "undeclared"]),
+    maker=st.sampled_from(["dataclass", "instance", "make_config"]),
+)
+def test_a_dataclass_config_holds_every_field_it_declares(default, maker):
+    """A dataclass config (a type, an instance, or `make_config`'s) holds
+    every field it declares, whatever its default, for the `+` decision:
+    one is appended only when it is not declared, or holds None.
+    Regression: every release: a field with a default_factory or no default
+    has no class attribute, and was taken for absent."""
+    from mushin.workflows import _cfg_missing_or_none
+
+    if default == "undeclared":
+        cfg = _declaring("plain", "int", False, maker)
+        assert _cfg_missing_or_none(cfg, "depth") is True
+    else:
+        cfg = _declaring(default, "int", False, maker)
+        assert _cfg_missing_or_none(cfg, "width") is (default == "None")
+
+
+class _Killed(BaseException):
+    """A job's process killed: no handler of mushin's or Hydra's catches it,
+    so the sweep stops where it is, as when its driver is killed."""
+
+
+def _appended_by_attribute(monkeypatch):
+    """Make run() decide a top-level override's `+` as it did before it read
+    a dataclass config's fields: by the class's attributes, which a field
+    with a default_factory or no default does not have."""
+    import mushin.workflows as workflows
+
+    real = workflows._cfg_missing_or_none
+
+    def before(cfg, key):
+        if "." not in key and dataclasses.is_dataclass(cfg):
+            return not hasattr(cfg, key) or getattr(cfg, key) is None
+        return real(cfg, key)
+
+    monkeypatch.setattr(workflows, "_cfg_missing_or_none", before)
+
+
+class _Declared:
+    """A sweep over `make_config("depth", widths=[64, 64])` (a field with no
+    default, and one with a default_factory) in ``tmp_path / "s"``, whose
+    task logs each call, fails for `depth=2` while ``fail`` exists, and is
+    killed there while ``kill`` exists; its cells' dirs are named by their
+    job number, or by ``subdir``."""
+
+    def __init__(self, tmp_path, subdir: str | None = None):
+        from hydra_zen import make_config
+
+        self.subdir = subdir
+        self.wd = tmp_path / "s"
+        self.calls = tmp_path / "calls.txt"
+        self.fail = tmp_path / "fail"
+        self.kill = tmp_path / "kill"
+        calls, fail, kill = self.calls, self.fail, self.kill
+
+        def task(depth, widths):
+            with calls.open("a", encoding="utf-8") as f:
+                f.write(f"{depth}\n")
+            if depth == 2 and fail.exists():
+                raise ValueError("depth 2 fails")
+            if depth == 2 and kill.exists():
+                raise _Killed
+            return dict(v=float(depth + sum(widths)))
+
+        self.W = type("W", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+        self.config = make_config("depth", widths=[64, 64])
+
+    def run(self, resume: bool) -> None:
+        self.W(self.config).run(
+            depth=multirun([1, 2, 3]),
+            widths=hydra_list([3, 4]),
+            working_dir=str(self.wd),
+            resume=resume,
+            overrides=[f"hydra.sweep.subdir={self.subdir}"] if self.subdir else [],
+        )
+
+    def overrides(self, cell_dir: int | str) -> set[str]:
+        return set(_job_overrides(self.wd, cell_dir))
+
+    def cell_dirs(self) -> list[str]:
+        return sorted(p.name for p in self.wd.iterdir() if "depth" in p.name)
+
+    def ran(self) -> list[str]:
+        return self.calls.read_text(encoding="utf-8").split()
+
+    def reloaded(self) -> list[float]:
+        back = self.W().load_from_dir(self.wd, "mushin_metrics.json")
+        return back.to_xarray()["v"].values.tolist()
+
+    def statuses(self) -> list[str]:
+        """The statuses of the latest run's cells, as `mushin.show` lists
+        them."""
+        import mushin
+
+        rows = sorted(mushin.show(self.wd).rows, key=lambda row: row["depth"])
+        return [row["status"] for row in rows]
+
+
+#: The overrides of job 2 (`depth=3`) as a sweep over `_Declared`'s config
+#: writes them, with the `+` mushin appended before and without it.
+_APPENDED = {"+depth=3", "+widths=[3,4]"}
+_OVERRIDDEN = {"depth=3", "widths=[3,4]"}
+
+
+@pytest.mark.parametrize("subdir", [None, "${hydra.job.override_dirname}"])
+def test_a_sweep_written_with_appended_declared_fields_resumes_every_cell(
+    tmp_path, monkeypatch, subdir
+):
+    """A sweep mushin wrote before it overrode a declared field without `+`
+    (`+depth=3`, `+widths=[3,4]` for `make_config("depth", widths=[64,
+    64])`) resumes reusing every cell, its dirs then holding the overrides
+    without `+`, and reads back whole, the views listing every cell
+    completed. A resume keys a cell by the combo its record holds and the
+    config it ran, which the `+` does not change; a reload keys a dir no
+    record stands for by its overrides parsed, which drops the `+`. Cell
+    dirs named by their overrides (`override_dirname`) are new dirs for the
+    resume, which reuses each cell from its earlier dir."""
+    sweep = _Declared(tmp_path, subdir)
+    with monkeypatch.context() as patched:
+        _appended_by_attribute(patched)
+        sweep.run(resume=False)
+    earlier = sweep.cell_dirs()
+    last = earlier[-1] if subdir else 2
+    assert sweep.overrides(last) == _APPENDED
+    assert sweep.ran() == ["1", "2", "3"]
+
+    sweep.run(resume=True)
+    assert sweep.ran() == ["1", "2", "3"]  # every cell reused
+    if subdir:
+        assert sweep.cell_dirs() == sorted(
+            [*earlier, *(name.replace("+", "") for name in earlier)]
+        )
+        last = last.replace("+", "")
+    assert sweep.overrides(last) == _OVERRIDDEN
+    assert sweep.reloaded() == [8.0, 9.0, 10.0]
+    assert sweep.statuses() == ["completed"] * 3
+    parse = MultiRunMetricsWorkflow._parse_overrides
+    assert parse(sorted(_APPENDED)) == parse(sorted(_OVERRIDDEN))
+
+
+def test_a_resume_cut_short_across_the_change_mixes_dirs_and_resumes(
+    tmp_path, monkeypatch
+):
+    """A resume with this mushin of a sweep the earlier one wrote (with
+    `+`), killed in its second job, leaves dirs of both: the first rewritten
+    (`depth=1`, reused), the second its own and unfinished, the third as
+    the earlier run left it (`+depth=3`, completed). It reads back as the
+    latest run left it (the third cell is an earlier run's), and the next
+    resume reuses the first and the third, from the earlier run's dir, and
+    runs only the second."""
+    sweep = _Declared(tmp_path)
+    sweep.fail.touch()
+    with monkeypatch.context() as patched:
+        _appended_by_attribute(patched)
+        with pytest.raises(ValueError, match="depth 2 fails"):
+            sweep.run(resume=False)
+    assert sweep.ran() == ["1", "2", "3"]
+    assert sweep.statuses() == ["completed", "failed", "completed"]
+
+    sweep.fail.unlink()
+    sweep.kill.touch()
+    with pytest.raises(_Killed):
+        sweep.run(resume=True)
+    assert sweep.ran() == ["1", "2", "3", "2"]  # the first cell reused
+    assert sweep.overrides(0) == {"depth=1", "widths=[3,4]"}
+    assert sweep.overrides(2) == _APPENDED
+    values = sweep.reloaded()
+    assert values[0] == 8.0 and all(math.isnan(v) for v in values[1:])
+
+    sweep.kill.unlink()
+    sweep.run(resume=True)
+    assert sweep.ran() == ["1", "2", "3", "2", "2"]  # only the second ran
+    assert sweep.reloaded() == [8.0, 9.0, 10.0]
+    assert sweep.statuses() == ["completed"] * 3
 
 
 @pytest.mark.parametrize(
