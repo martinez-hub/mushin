@@ -602,17 +602,17 @@ def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
     assert not torch.distributed.is_initialized()
 
 
-def _rank_trainer(callbacks, **trainer):
+def _rank_trainer(callbacks, timeout=60, **trainer):
     """A two-rank HydraDDP Trainer config with ``callbacks``, whose process
-    group gives up on a collective after 60 s, so that a stage whose ranks
-    do not meet fails a test rather than hang it."""
+    group gives up on a collective after ``timeout`` seconds, so that a
+    stage whose ranks do not meet fails a test rather than hang it."""
     from datetime import timedelta
 
     return builds(
         Trainer,
         accelerator=ACCELERATOR,
         devices=2,
-        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=60)),
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=timeout)),
         logger=False,
         enable_progress_bar=False,
         callbacks=callbacks,
@@ -686,30 +686,25 @@ def test_a_slower_rank_ends_its_stage_before_it_is_reaped(monkeypatch):
 
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job(monkeypatch):
+def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job():
     """A rank that fails in its own stage after rank 0 has ended its own
     fails the stage, and the job: rank 0 waits for it at the stage's closing
-    barrier, which its exit breaks.
-
-    Lightning's observer, which would kill every rank, this process
-    included, should it poll in the moment between rank 1's exit and rank
-    0's error, is kept from running here: the barrier alone must fail it.
+    step, and fails at once on the failure that rank reports (or on its
+    exit), naming it.
 
     Regression: unreleased (found in review): rank 0 ended the stage on its
     own, so the failure was a warning, and the job completed."""
-    import mushin.lightning.launchers as L
     from _ddp_tasks import Rank1FailsLateInPredict, WriteOnPredictEnd
 
-    monkeypatch.setattr(L, "_launch_process_observer", lambda procs: None)
     Config = make_config(
         trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
         module=builds(Rank1FailsLateInPredict),
     )
-    # How gloo reports the dead peer depends on its transport: over TCP
-    # (Linux) the barrier sees the connection close; over libuv (macOS and
-    # Windows builds of torch) the receive waits out the process group's
-    # timeout, which `_rank_trainer` sets, and reports that.
-    with pytest.raises(RuntimeError, match="(?i)closed by peer|connection|timed out"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"rank 1 \(pid \d+\) failed before it ended the stage \(RuntimeError: "
+        r"rank 1 failed late in its predict loop\)",
+    ):
         launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
     assert not torch.distributed.is_initialized()
 
@@ -818,14 +813,16 @@ def test_a_rank_that_ends_uncleanly_after_the_stage_fails_its_cell(
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_a_rank_whose_failure_syncs_on_its_way_out_still_fails_the_stage():
     """Rank 1 fails late in its predict loop, after rank 0 has reached the
-    stage's closing barrier, with Lightning's `OnExceptionCheckpoint`, whose
-    checkpoint ends in a barrier: that barrier completes rank 0's closing
-    one (torch's barriers carry no name), so rank 0 ends its stage. Rank 1's
-    exit with an error still fails the stage, and the job.
+    stage's closing step, with Lightning's `OnExceptionCheckpoint`, whose
+    checkpoint ends in a barrier rank 0 is not in. The closing step is
+    named keys in the c10d store, which no barrier completes, and rank 1
+    says its stage failed before any other callback's `on_exception` runs:
+    rank 0 fails the stage, and the job, at once, rather than wait out the
+    strategy's timeout with rank 1 in that barrier.
 
-    Regression: unreleased (found in review): rank 0 took that barrier for
-    the stage's end on every rank, and the failure was a warning: the job
-    completed."""
+    Regression: unreleased (found in review): the closing step was an
+    anonymous barrier, which that one completed, and the failure was a
+    warning: the job completed."""
     from pytorch_lightning.callbacks import OnExceptionCheckpoint
 
     from _ddp_tasks import Rank1FailsLateInPredict, WriteOnPredictEnd
@@ -838,6 +835,102 @@ def test_a_rank_whose_failure_syncs_on_its_way_out_still_fails_the_stage():
         ),
         module=builds(Rank1FailsLateInPredict),
     )
-    with pytest.raises(RuntimeError, match=r"rank 1 \(pid \d+\) exited with code 1"):
+    with pytest.raises(
+        RuntimeError, match=r"rank 1 \(pid \d+\) failed before it ended the stage"
+    ):
         launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert not torch.distributed.is_initialized()
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_rank_0_that_ends_its_stage_late_does_not_time_the_others_out():
+    """Rank 0 ends its stage well after the strategy's `timeout` past the
+    other ranks (rank-zero-only work in its `on_predict_end`): they wait for
+    it at the closing step with no bound, while rank 0's process lives, and
+    the stage completes.
+
+    Regression: unreleased (found in review): the closing step was a
+    barrier, whose wait the timeout bounded on every rank: rank 1 timed out,
+    exited with an error, and Lightning's observer SIGKILLed rank 0's
+    process, a sweep's driver.
+
+    The `timeout` also bounds the process group's rendezvous, which waits
+    for rank 1 to start (seconds, more on a loaded machine): it is kept
+    well above that, and rank 0's lag above it."""
+    from _ddp_tasks import Rank0LagsAtStageEnd, WriteOnPredictEnd
+
+    Config = make_config(
+        trainer=_rank_trainer(
+            [builds(WriteOnPredictEnd), builds(Rank0LagsAtStageEnd, lag=40.0)],
+            timeout=30,
+            limit_predict_batches=2,
+        ),
+        module=builds(SimpleLightningModule),
+    )
+    job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+    done = sorted(p.name for p in _output_dir(job).glob("pred_rank*.done"))
+    assert done == ["pred_rank0.done", "pred_rank1.done"]
+
+
+class _PredictsOnTwoRanks(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.predict(module)
+        return dict(val=float(seed))
+
+
+def test_a_rank_that_fails_mid_stage_fails_its_cell_and_the_sweep_goes_on(tmp_path):
+    """In a two-cell sweep run in the driver's process, cell 0's rank 1 fails
+    on its first predict batch while rank 0 is busy, with no collective
+    pending. mushin's observer records the failure (it would kill any other
+    child, and abort an NCCL group), and rank 0 fails the stage at the
+    closing step: cell 0 is recorded failed, naming rank 1, and the driver
+    goes on, so cell 1 runs and completes.
+
+    Regression: unreleased (found in review): Lightning's observer, on rank
+    1's exit, SIGKILLed rank 0's process, the driver: nothing recorded, and
+    no later cell run."""
+    from _ddp_tasks import FailsEarlyInPredict
+
+    trainer = _rank_trainer([], limit_predict_batches=2)
+    module = builds(FailsEarlyInPredict, seed="${seed}", failing_seed=0, rank0_busy=8.0)
+    wd = tmp_path / "sweep"
+    wf = _PredictsOnTwoRanks(make_config(trainer=trainer, module=module))
+    with pytest.warns(UserWarning, match="fail"):
+        wf.run(seed=multirun([0, 1]), working_dir=str(wd), on_error="nan")
+    val = wf.to_xarray()["val"].values.tolist()
+    assert np.isnan(val[0]) and val[1] == 1.0
+    failed = Path(wf.multirun_working_dirs[0])
+    error = (failed / "mushin_error.txt").read_text(encoding="utf-8")
+    assert "rank 1 (pid" in error and "first predict batch" in error, error
+    assert not torch.distributed.is_initialized()
+
+
+def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
+    tmp_path,
+):
+    """In a two-cell sweep run in the driver's process, cell 0's rank 1 fails
+    in a training step while rank 0 waits for it in DDP's gradient
+    all-reduce. The collective fails rather than hang: over gloo, once the
+    rank's process is gone (at once over its TCP transport, at the
+    strategy's `timeout` over libuv's, 30 s here), and over NCCL because
+    mushin's observer aborts rank 0's communicators (torch 2.7 and later;
+    the GPU check, as runbook T1 says). Cell 0 is recorded failed, the driver goes
+    on, and cell 1 runs and completes.
+
+    Regression: unreleased (found in review): Lightning's observer SIGKILLed
+    the driver on rank 1's exit."""
+    from _ddp_tasks import FailsInTrainingStep
+
+    # Above a loaded rank's start, which the rendezvous waits for within it.
+    trainer = _rank_trainer([], timeout=30, max_epochs=1, limit_train_batches=3)
+    module = builds(FailsInTrainingStep, seed="${seed}", failing_seed=0)
+    wd = tmp_path / "sweep"
+    wf = _FitsOnTwoRanks(make_config(trainer=trainer, module=module))
+    with pytest.warns(UserWarning, match="fail"):
+        wf.run(seed=multirun([0, 1]), working_dir=str(wd), on_error="nan")
+    val = wf.to_xarray()["val"].values.tolist()
+    assert np.isnan(val[0]) and val[1] == 1.0
     assert not torch.distributed.is_initialized()

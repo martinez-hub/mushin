@@ -6,20 +6,24 @@ import inspect
 import os
 import subprocess
 import sys
+import threading
+import uuid
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, TypeVar
 
 from hydra.core.hydra_config import HydraConfig
 from omegaconf.errors import ConfigAttributeError
-from pytorch_lightning import Trainer
+from pytorch_lightning import Callback, Trainer
 from pytorch_lightning.strategies.ddp import DDPStrategy
 from pytorch_lightning.strategies.fsdp import FSDPStrategy
 from pytorch_lightning.strategies.launchers.subprocess_script import (
     _SubprocessScriptLauncher,
 )
 from torch import distributed
+from torch.distributed.constants import default_pg_timeout
 
 from .._hydra import (
     NODE_LIMIT_ENV,
@@ -38,7 +42,7 @@ R = TypeVar("R")
 _MUSHIN_SET_ENV: set[str] = set()
 
 # How long the rank that started the others waits, once its stage has
-# returned (every rank past the stage's closing barrier, its end hooks run),
+# returned (every rank past the stage's closing step, its end hooks run),
 # for them to exit before it kills those still running
 # (`_HydraReattachLauncher._reap_children`). A rank it starts runs that one
 # stage and exits, so all it has left is its own end hooks, teardown and
@@ -49,6 +53,17 @@ _RANK_EXIT_TIMEOUT = 60.0
 # caught, but a process blocked in the kernel (a hung driver or file-system
 # call) ends only when that call returns, which may be never.
 _KILLED_RANK_TIMEOUT = 5.0
+# How long past the reap rank 0 waits for its process group's destroy, which
+# runs alongside the reap (`_HydraReattachLauncher._reap_children`).
+_DESTROY_TIMEOUT = 10.0
+# How often mushin's observer looks at the ranks rank 0 started
+# (`_RankObserver`), and rank 0, at a stage's closing step, at their keys.
+_OBSERVER_PERIOD = 0.5
+_CLOSING_POLL = 0.1
+# A child rank's wait for rank 0 at the stage's closing step: no bound in
+# practice. It errors at once if rank 0's process, which serves the store,
+# dies (its connection closes).
+_UNBOUNDED = timedelta(days=3650)
 
 
 def _set_env(name: str, value: str) -> None:
@@ -153,10 +168,50 @@ def _global_rank(node_rank: int, num_processes: int, local_rank: int) -> int:
 CKPT_PATH_ENV = "MUSHIN_PL_CKPT_PATH"
 WEIGHTS_ONLY_ENV = "MUSHIN_PL_WEIGHTS_ONLY"
 # Set, to its global rank, in the environment of a child rank HydraDDP or
-# HydraFSDP starts: such a rank meets rank 0 at its stage's closing barrier
-# (`_HydraReattachMixin.teardown`), which a rank an external launcher
+# HydraFSDP starts: such a rank meets rank 0 at its stage's closing step
+# (`_HydraReattachMixin._end_stage_together`), which a rank an external launcher
 # started (torchrun, SLURM, whose LOCAL_RANK it shares) does not.
 CHILD_RANK_ENV = "MUSHIN_PL_CHILD_RANK"
+# Set, to a token of the stage, in the same environment: the stage's keys
+# in the c10d store (`_HydraReattachMixin._end_stage_together`) carry it.
+STAGE_ENV = "MUSHIN_PL_STAGE"
+
+
+def _stage_end_key(stage: str, rank: int) -> str:
+    """The c10d store key a rank sets once it has ended stage ``stage``."""
+    return f"mushin/stage/{stage}/ended/{rank}"
+
+
+def _stage_failed_key(stage: str, rank: int) -> str:
+    """The c10d store key a child rank sets, to its error, when its part of
+    stage ``stage`` fails (`_ReportStageFailure`)."""
+    return f"mushin/stage/{stage}/failed/{rank}"
+
+
+class _ReportStageFailure(Callback):
+    """In a child rank (`_pl_main` puts it first among the Trainer's
+    callbacks): say, under a key in the c10d store, that this rank's stage
+    failed, before any other callback's `on_exception` runs. One of those
+    can wait in a collective rank 0 is not in (Lightning's
+    `OnExceptionCheckpoint` ends in a barrier) until the strategy's
+    ``timeout``: rank 0, at the stage's closing step, sees the key, fails
+    the stage at once, and kills this rank."""
+
+    def on_exception(self, trainer, pl_module, exception) -> None:
+        try:
+            environment = trainer.strategy.cluster_environment
+            store = distributed.TCPStore(
+                host_name=environment.main_address,
+                port=environment.main_port,
+                is_master=False,
+                timeout=timedelta(seconds=30),
+            )
+            stage = os.environ.get(STAGE_ENV, "")
+            error = f"{type(exception).__name__}: {exception}"
+            store.set(_stage_failed_key(stage, trainer.global_rank), error[:500])
+        except Exception:  # noqa: BLE001 - rank 0 learns of it from the exit
+            pass
+
 
 # The `ckpt_path` values Lightning resolves from a Trainer's own state, or
 # (none) by whether a module was passed: as given, a child rank, whose
@@ -242,6 +297,7 @@ def _subprocess_call(
     validating: bool = False,
     ckpt_path: Any = None,
     weights_only: bool | None = None,
+    stage: str | None = None,
 ) -> subprocess.Popen:
     env_copy = os.environ.copy()
     env_copy["LOCAL_RANK"] = f"{local_rank}"
@@ -255,6 +311,9 @@ def _subprocess_call(
     if weights_only is not None:
         env_copy[WEIGHTS_ONLY_ENV] = "true" if weights_only else "false"
     env_copy[CHILD_RANK_ENV] = str(global_rank)
+    env_copy.pop(STAGE_ENV, None)
+    if stage is not None:
+        env_copy[STAGE_ENV] = stage
     # The child reads config.yaml through Hydra's own loader, which on
     # OmegaConf 2.4.1 refuses a file past 10,000 nodes; this rank read it
     # with mushin's limit (`load_yaml`), so a config holding a long list
@@ -325,20 +384,14 @@ def _subprocess_call(
     return subprocess.Popen(command, env=env_copy, cwd=cwd)
 
 
-# Private Lightning helpers mirrored from the base launcher's lifecycle:
-# the observer reaps child ranks if rank 0 dies (no orphaned GPU
-# processes), and the thread cap stops N ranks from each spawning
-# cpu_count() OMP/torch threads. Imported under a guard so that a Lightning
-# release that moves one still imports mushin.lightning; the launcher then
-# warns at launch (`_missing_lifecycle_helper`), and
-# tests/test_lightning_launchers.py fails on that release, so the
-# latest-deps job sees the move.
-try:
-    from pytorch_lightning.strategies.launchers.subprocess_script import (
-        _launch_process_observer,
-    )
-except ImportError:
-    _launch_process_observer = None
+# A private Lightning helper mirrored from the base launcher's lifecycle:
+# the thread cap stops N ranks from each spawning cpu_count() OMP/torch
+# threads. Imported under a guard so that a Lightning release that moves it
+# still imports mushin.lightning; the launcher then warns at launch
+# (`_missing_lifecycle_helper`), and tests/test_lightning_launchers.py fails
+# on that release, so the latest-deps job sees the move. Lightning's process
+# observer is not used: it SIGKILLs this process, the sweep's driver, when a
+# rank fails (`_RankObserver` replaces it).
 try:
     from lightning_fabric.utilities.distributed import (
         _set_num_threads_if_needed,
@@ -403,6 +456,70 @@ class _HydraReattachMixin:
         self._stage_failed = True
         super().on_exception(exception)
 
+    def _end_stage_together(self, ours: "_HydraReattachLauncher | None") -> None:
+        """The stage's closing step on the single-node path: each rank says,
+        under a key of its own in the process group's c10d store (served by
+        rank 0, at the cluster's main address and port, through a public
+        `TCPStore` client), that it has ended the stage. A child rank sets
+        its key, then waits for that of the rank that started it, with no
+        bound: it errors at once if that rank's process, which serves the
+        store, dies, and a rank 0 that ends its stage late (a long
+        rank-zero-only hook) no longer times it out. Rank 0 sets its key,
+        then waits for each child's, within the strategy's ``timeout``, and
+        fails the stage at once when one has exited without setting it, or
+        when mushin's observer saw one fail (`_RankObserver`). Named keys,
+        unlike a barrier, are not completed by another collective (a
+        barrier in a failing rank's ``on_exception``)."""
+        if ours is not None and not ours._in_stage:
+            return  # no rank of this stage to meet (none started, or reaped)
+        environment = self.cluster_environment
+        timeout = self._timeout or default_pg_timeout
+        store = distributed.TCPStore(
+            host_name=environment.main_address,
+            port=environment.main_port,
+            is_master=False,
+            timeout=timeout,
+        )
+        if ours is None:
+            stage = os.environ.get(STAGE_ENV, "")
+            store.set(_stage_end_key(stage, self.global_rank), "ended")
+            launched_by = self.global_rank - self.local_rank
+            store.wait([_stage_end_key(stage, launched_by)], _UNBOUNDED)
+            return
+        store.set(_stage_end_key(ours._stage, self.global_rank), "ended")
+        children = list(ours._in_stage)
+        ended = {
+            proc: _stage_end_key(ours._stage, ours._rank_of[proc]) for proc in children
+        }
+        failed = {
+            proc: _stage_failed_key(ours._stage, ours._rank_of[proc])
+            for proc in children
+        }
+        deadline = monotonic() + timeout.total_seconds()
+        while True:
+            pending = [proc for proc in children if not store.check([ended[proc]])]
+            if not pending:
+                break
+            reported = {
+                proc: store.get(failed[proc]).decode("utf-8", "replace")
+                for proc in pending
+                if store.check([failed[proc]])
+            }
+            exited = [proc for proc in pending if proc.poll() is not None]
+            # One that set its key just before it exited did end the stage.
+            gone = [proc for proc in exited if not store.check([ended[proc]])]
+            ours._fail_if_a_rank_failed(gone, reported)
+            if monotonic() >= deadline:
+                ranks = ", ".join(str(ours._rank_of[proc]) for proc in pending)
+                raise RuntimeError(
+                    f"HydraDDP/HydraFSDP: rank(s) {ranks} had not ended the "
+                    f"stage {timeout.total_seconds():g} s after rank 0 did (the "
+                    "strategy's `timeout`): the stage failed. Raise `timeout` "
+                    "for a stage whose ranks end it that far apart."
+                )
+            ours._failed.wait(_CLOSING_POLL)
+        ours._detach_children()
+
     def _ends_stage_with_rank_0(self) -> bool:
         """Whether this rank is on the single-node path, where rank 0
         started the others (`_HydraReattachLauncher`): rank 0 itself, or a
@@ -426,42 +543,40 @@ class _HydraReattachMixin:
         """Additional teardown so consecutive Hydra multirun jobs start fresh.
 
         On the single-node path, a stage that ended normally ends together:
-        each rank waits here, at a closing barrier, for every other rank to
-        end its stage, before Lightning runs the stage's end hooks
-        (``on_fit_end``, ``teardown(stage)``) with the process group still
-        whole, and rank 0 reaps the ranks it started, and destroys the
-        group, only once its stage function has returned
-        (`_HydraReattachLauncher.launch`). Rank 0 ending its own stage is
-        not the stage's end: a rank with more to predict, or a slower shard,
-        can still be at work. How far behind rank 0 a healthy rank may end
-        its stage is bounded by the strategy's ``timeout`` (Lightning's
-        default is 30 minutes), the process group's for every collective,
-        this barrier's included: raise it for a long, uneven predict.
+        each rank meets the others here, at the closing step
+        (`_end_stage_together`: keys in the c10d store), before Lightning
+        runs the stage's end hooks (``on_fit_end``, ``teardown(stage)``)
+        with the process group still whole, and rank 0 reaps the ranks it
+        started, and destroys the group, only once its stage function has
+        returned (`_HydraReattachLauncher.launch`). Rank 0 ending its own
+        stage is not the stage's end: a rank with more to predict, or a
+        slower shard, can still be at work. Rank 0 waits for the others
+        within the strategy's ``timeout`` (Lightning's default is 30
+        minutes), which so bounds how far behind it another rank may end
+        its stage (raise it for a long, uneven predict); they wait for rank
+        0 with no bound while its process lives.
 
-        Lightning's observer stays attached through the barrier, so a rank
-        that dies before it reaches it stops every rank (over NCCL, whose
-        barrier can wait out its timeout; over gloo, rank 0's barrier
-        raises first). Once the barrier passes, rank 0 takes the ranks it
-        started back from the observer, so how long its own end hooks take
-        decides nothing: a rank that then does not end cleanly (an end hook
-        that fails, a crash at exit, a hang) fails the stage when rank 0
-        reaps it, as does one whose failure an anonymous barrier on its way
-        out (Lightning's ``OnExceptionCheckpoint``) let pass for this one.
-        A stage that failed here has no such end: rank 0 kills the ranks it
-        started at once, reaps them, and destroys the group."""
+        mushin's observer (`_RankObserver`) watches the ranks rank 0 started
+        until the closing step, and on one's failure kills the others and
+        aborts an NCCL group, never rank 0's process: rank 0 fails the stage
+        at its next collective, or at the closing step, which also fails at
+        once on a rank that says its stage failed, or exited without ending
+        it. Once every rank has passed it, rank 0 takes the ranks back from
+        the observer, so how long its own end hooks take decides nothing: a
+        rank that then does not end cleanly (an end hook that fails, a crash
+        at exit, a hang) fails the stage when rank 0 reaps it. A stage that
+        failed here has no such end: rank 0 kills the ranks it started at
+        once, reaps them, and destroys the group."""
         launcher = self.launcher
         ours = launcher if isinstance(launcher, _HydraReattachLauncher) else None
         failed = self._stage_failed or (ours is not None and ours._stage_failed)
         try:
             if not failed and self._ends_stage_with_rank_0():
-                self.barrier("mushin.stage_end")
-                if ours is not None:
-                    ours._detach_children()
+                self._end_stage_together(ours)
             super().teardown()
             _teardown()
             if failed and ours is not None:
                 ours._reap_children(at_once=True)
-                _destroy_launched_process_group(self.cluster_environment)
         finally:
             self._stage_failed = False
 
@@ -475,12 +590,14 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     the stage sets up, Lightning gives them rank 0's module states (DDP's
     wrapper for `fit`, a broadcast for the others), so a task can fit and
     then test one Trainer, as in plain Lightning. The stage ends on every
-    rank together, at a closing barrier, before its end hooks run, and rank
-    0 reaps the ranks it started once the stage has returned: a rank that
+    rank together, at a closing step, before its end hooks run, and rank 0
+    reaps the ranks it started once the stage has returned: a rank that
     does not end cleanly (fails, crashes at exit, does not exit) fails the
-    stage. The strategy's `timeout` (Lightning's default is 30 minutes)
-    bounds how far behind rank 0 a healthy rank may end its stage: raise it
-    for a long, uneven predict, whose ranks get unequal shares. What
+    stage, and no rank's failure kills rank 0's process (a sweep's driver).
+    The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
+    far behind rank 0 another rank may end its stage, not the other way
+    round: raise it for a long, uneven predict, whose ranks get unequal
+    shares. What
     the module's state dict does not hold (an attribute the task set on rank
     0's module) is not shared: the other ranks build theirs from the config.
     A stage's `ckpt_path` (`"best"`, `"last"`, a path) is resolved on rank 0
@@ -591,9 +708,10 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     A stage's ``ckpt_path`` (``"best"``, ``"last"``, a path) is resolved on
     rank 0 and restored on every rank: FSDP restores a checkpoint after it
     wraps the module, through collectives every rank must enter. A stage
-    ends as under ``HydraDDP``: every rank together, at a closing barrier
-    whose wait the strategy's ``timeout`` bounds (Lightning's default is 30
-    minutes), and a rank that does not end cleanly fails it.
+    ends as under ``HydraDDP``: every rank together, at a closing step at
+    which rank 0's wait for the others is bounded by the strategy's
+    ``timeout`` (Lightning's default is 30 minutes), and a rank that does
+    not end cleanly fails it, without killing rank 0's process.
 
     On a single node, a Trainer runs one stage: a second (``fit`` then
     ``test``) raises a ``RuntimeError`` before it starts any rank. After the
@@ -661,6 +779,63 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
             )
 
 
+def _abort_rank_0_group() -> None:
+    """Abort this rank's NCCL communicators, so that a collective it waits
+    in for a rank that has died raises at once instead of waiting out
+    NCCL's timeout. Through the public `ProcessGroup.abort` (torch 2.7 and
+    later); an older torch has no public one, and the collective then
+    fails at NCCL's own timeout. Not over gloo, whose `abort` interrupts
+    nothing pending: there a peer's death fails a collective by itself, at
+    once over gloo's TCP transport (Linux), and at the strategy's
+    ``timeout`` over its libuv one (Windows, macOS)."""
+    if not (distributed.is_available() and distributed.is_initialized()):
+        return
+    if distributed.get_backend() != "nccl":
+        return
+    abort = getattr(distributed.group.WORLD, "abort", None)
+    if abort is not None:
+        abort()
+
+
+class _RankObserver(threading.Thread):
+    """mushin's own observer of the child ranks rank 0 started, in place of
+    Lightning's, which SIGKILLs every rank, rank 0 included, when one exits
+    with an error: in a sweep run in the driver's process (Hydra's basic
+    launcher), the driver, with nothing recorded and no later cell run.
+
+    It watches the children through the stage, until the closing step takes
+    them back (`_HydraReattachLauncher._detach_children`) or they are reaped.
+    When one exits with an error, it records which (`_failure`), kills the
+    others (they cannot end a stage a rank left), aborts rank 0's NCCL
+    communicators (`_abort_rank_0_group`), and wakes rank 0's closing step:
+    rank 0 then fails the stage, at its next collective or at the closing
+    step, and the job is recorded failed while a sweep goes on."""
+
+    def __init__(self, launcher: "_HydraReattachLauncher") -> None:
+        super().__init__(daemon=True, name="mushin-rank-observer")
+        self._launcher = launcher
+        self._stopped = threading.Event()
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def run(self) -> None:
+        while not self._stopped.wait(_OBSERVER_PERIOD):
+            if self.look():
+                return
+
+    def look(self) -> bool:
+        """One look at the children still watched: whether one had failed
+        (and was acted on)."""
+        launcher = self._launcher
+        for proc in list(launcher._in_stage):
+            code = proc.poll()
+            if code:  # None while it runs, 0 for a clean exit
+                launcher._record_failure(proc, code)
+                return True
+        return False
+
+
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
     # The child ranks not yet reaped, in the list handed to Lightning's
     # process observer (`procs` stays whole: Lightning's `kill` and its
@@ -668,12 +843,20 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     # the stage left this rank by an exception.
     _in_stage: list[subprocess.Popen]
     # The child ranks taken back from the observer at the stage's closing
-    # barrier, not yet reaped.
+    # step, not yet reaped.
     _to_reap: list[subprocess.Popen]
     _rank_of: dict[subprocess.Popen, int]
     _stage_failed: bool
     # The strategy's `_later_stage_refusal`.
     _later_stage_refusal: str | None
+    # The stage's token (`STAGE_ENV`), mushin's observer of its children,
+    # the child failure it recorded (rank, pid, exit code), and the event
+    # that wakes the closing step on one.
+    _stage: str
+    _observer: "_RankObserver | None"
+    _failure: tuple[int, int, int] | None
+    _failure_raised: bool
+    _failed: threading.Event
 
     def __init__(
         self, *args: Any, later_stage_refusal: str | None = None, **kwargs: Any
@@ -684,6 +867,11 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         self._rank_of = {}
         self._stage_failed = False
         self._later_stage_refusal = later_stage_refusal
+        self._stage = ""
+        self._observer = None
+        self._failure = None
+        self._failure_raised = False
+        self._failed = threading.Event()
 
     @property
     def is_interactive_compatible(self) -> bool:
@@ -737,19 +925,11 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                     ckpt_path=ckpt_path,
                     weights_only=weights_only,
                 )
-                # Lightning's observer: when a child rank exits with an error
-                # mid-stage, it kills every rank, this one included, rather
-                # than leave this one waiting on the dead child in a
-                # collective. It watches the children through the stage and
-                # its closing barrier, until they are reaped (`_reap_children`).
-                if _launch_process_observer is not None:
-                    _launch_process_observer(self._in_stage)
-                else:
-                    _missing_lifecycle_helper(
-                        "_launch_process_observer",
-                        "the child ranks are not stopped if this rank dies: they "
-                        "can keep running, holding their GPU memory",
-                    )
+                # mushin's observer, not Lightning's (which SIGKILLs this
+                # process, a sweep's driver): it watches the children until
+                # the closing step takes them back or they are reaped.
+                self._observer = _RankObserver(self)
+                self._observer.start()
             # Cap intra-op threads so N ranks don't each spawn cpu_count()
             # thread pools (mirrors the base launcher).
             if _set_num_threads_if_needed is not None:
@@ -769,7 +949,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             # them at once rather than wait for them to exit.
             self._stage_failed = True
             raise
-        # The stage ended on every rank (they met at its closing barrier, in
+        # The stage ended on every rank (they passed its closing step, in
         # the strategy's teardown) and its end hooks have run: only now are
         # the ranks this one started reaped, and their group destroyed. One
         # that did not end cleanly fails the stage (`_reap_children` raises,
@@ -779,33 +959,84 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         except BaseException:
             self._stage_failed = True
             raise
-        finally:
-            _destroy_launched_process_group(self.cluster_environment)
         return result
 
     def _detach_children(self) -> None:
-        """Take the child ranks back from Lightning's observer, once every
-        rank has passed the stage's closing barrier, to be reaped when the
-        stage returns. The observer polls every 5 s and kills every rank,
-        this one included, on a child's non-zero exit: left attached through
-        this rank's end hooks, a child that failed after the barrier had
-        this process (in a sweep, the driver) killed or not by how long
-        those hooks took. It reads the list it was given on each poll, so
-        that list is emptied in place, and it ends at its next poll."""
+        """Take the child ranks back from mushin's observer, once every rank
+        has passed the stage's closing step, to be reaped when the stage
+        returns: a child that does not end cleanly from then on (a failing
+        end hook, a crash at exit) fails the stage at the reap, whatever
+        this rank's own end hooks do meanwhile."""
+        if self._observer is not None:
+            self._observer.stop()
         self._to_reap.extend(self._in_stage)
         self._in_stage.clear()
+
+    def _record_failure(self, proc: subprocess.Popen, code: int) -> None:
+        """A child exited with an error mid-stage (`_RankObserver`): record
+        it, kill the others, abort this rank's NCCL communicators, and wake
+        the closing step."""
+        if self._failure is None:
+            self._failure = (self._rank_of[proc], proc.pid, code)
+        for other in list(self._in_stage):
+            if other is not proc and other.poll() is None:
+                other.kill()
+        try:
+            _abort_rank_0_group()
+        except Exception as exc:  # noqa: BLE001 - the stage fails regardless
+            from .._console import warn_best_effort
+
+            warn_best_effort(
+                "HydraDDP/HydraFSDP: aborting this rank's NCCL communicators "
+                f"after a rank failed raised {type(exc).__name__}: {exc}"
+            )
+        self._failed.set()
+
+    def _fail_if_a_rank_failed(
+        self, gone: list[subprocess.Popen], reported: dict[subprocess.Popen, str]
+    ) -> None:
+        """At the closing step: raise if a child said its stage failed
+        (``reported``, its error, `_ReportStageFailure`), exited without
+        ending the stage (``gone``, with any code: it cannot end it now), or
+        if mushin's observer saw one fail."""
+        if reported:
+            proc, error = next(iter(reported.items()))
+            self._failure_raised = True
+            raise RuntimeError(
+                f"HydraDDP/HydraFSDP: rank {self._rank_of[proc]} (pid {proc.pid}) "
+                f"failed before it ended the stage ({error}): the stage failed. "
+                "Its own output says more."
+            )
+        if gone and self._failure is None:
+            proc = gone[0]
+            self._failure = (self._rank_of[proc], proc.pid, proc.returncode)
+        if self._failure is not None:
+            rank, pid, code = self._failure
+            self._failure_raised = True
+            raise RuntimeError(
+                f"HydraDDP/HydraFSDP: rank {rank} (pid {pid}) exited with code "
+                f"{code} before it ended the stage: the stage failed. Its own "
+                "output says why."
+            )
 
     def _reap_children(self, at_once: bool) -> None:
         """Wait for the child ranks this launcher started, so that each has
         exited and been reaped when the stage returns on this rank (or, for
-        a stage that failed, when the strategy's teardown does). Nothing
-        else waited on them but Lightning's observer, which polls every 5 s:
-        a child that had exited stayed a zombie until then, the next job of
-        a sweep run in the driver's process started beside it, and a
-        process that ended first warned "subprocess N is still running" (a
-        ResourceWarning).
+        a stage that failed, when the strategy's teardown does), and destroy
+        their process group. Nothing else waited on them but Lightning's
+        observer, which polls every 5 s: a child that had exited stayed a
+        zombie until then, the next job of a sweep run in the driver's
+        process started beside it, and a process that ended first warned
+        "subprocess N is still running" (a ResourceWarning).
 
-        After a stage that ended (every rank passed its closing barrier and
+        The group's destroy runs in a thread of its own alongside the reap,
+        then is joined within `_DESTROY_TIMEOUT` past it: over NCCL a child's
+        exit can wait in its own destroy for rank 0's, which waiting for the
+        child first would never start, and destroying first would wait for a
+        child that has not begun its own. A destroy still running then is
+        named as a stuck rank is.
+
+        After a stage that ended (every rank passed its closing step and
         ran its end hooks), the children get `_RANK_EXIT_TIMEOUT` seconds in
         all to exit; after one that failed (``at_once``), none, since they
         cannot end a stage this rank left. One still running then is killed
@@ -820,19 +1051,27 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         its ranks is the expected end, and the failure has its own
         exception: only a rank still running after it was killed, which may
         hold its GPU memory, is named, in a warning (`warn_best_effort`)."""
-        children = self._to_reap + self._in_stage
-        # Taken back from Lightning's observer (those still watched): it
-        # reads the list it was given on each poll, so emptied in place, it
-        # ends at its next. It would take a child killed here for a rank
-        # failing mid-stage, and kill this process: in a sweep run in the
-        # driver's process, the driver.
-        self._to_reap = []
-        self._in_stage.clear()
-        if not children:
-            return
         from .._console import warn_best_effort
 
+        if self._observer is not None:
+            self._observer.stop()
+        children = self._to_reap + self._in_stage
+        self._to_reap = []
+        self._in_stage.clear()
+        destroy = threading.Thread(
+            target=_destroy_launched_process_group,
+            args=(self.cluster_environment,),
+            daemon=True,
+            name="mushin-group-destroy",
+        )
+        destroy.start()
         failed = at_once
+        if failed and self._failure is not None and not self._failure_raised:
+            rank, pid, code = self._failure
+            warn_best_effort(
+                f"HydraDDP/HydraFSDP: rank {rank} (pid {pid}) exited with code "
+                f"{code} during the stage; its own output says why."
+            )
         deadline = monotonic() + (0.0 if failed else _RANK_EXIT_TIMEOUT)
         unclean = []
         for proc in children:
@@ -865,6 +1104,16 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 continue
             if code != 0 and not failed:
                 unclean.append(f"{who} exited with code {code}")
+        destroy.join(_DESTROY_TIMEOUT)
+        if destroy.is_alive():
+            stuck = (
+                "rank 0's process group was still being destroyed "
+                f"{_DESTROY_TIMEOUT:g} s after its ranks were reaped"
+            )
+            if failed:
+                warn_best_effort(f"HydraDDP/HydraFSDP: {stuck}.")
+            else:
+                unclean.append(stuck)
         if unclean:
             raise RuntimeError(
                 "HydraDDP/HydraFSDP: the stage ended on rank 0, but not "
@@ -899,6 +1148,10 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         self._in_stage = []
         self._to_reap = []
         self._rank_of = {}
+        self._stage = uuid.uuid4().hex
+        self._failure = None
+        self._failure_raised = False
+        self._failed = threading.Event()
 
         # DDP Environment variables (tracked so _teardown clears only these)
         _set_env("MASTER_ADDR", self.cluster_environment.main_address)
@@ -918,6 +1171,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 validating,
                 ckpt_path=ckpt_path,
                 weights_only=weights_only,
+                stage=self._stage,
             )
             self.procs.append(proc)
             self._in_stage.append(proc)

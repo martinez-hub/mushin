@@ -19,7 +19,11 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._zen import zen
-from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
+from mushin.lightning.launchers import (
+    CKPT_PATH_ENV,
+    WEIGHTS_ONLY_ENV,
+    _ReportStageFailure,
+)
 
 # A `hydra.main` app in a process of its own: Hydra builds its argument
 # parser, which Python 3.14 refuses on hydra-core 1.3 unpatched, and reads
@@ -45,6 +49,10 @@ def task(
     # and its `weights_only`, from the environment HydraDDP/HydraFSDP started
     # this rank with (`launchers._subprocess_call`): every rank restores the
     # same one.
+    # First among its callbacks, so that rank 0 learns of a failed stage
+    # here even when another callback's `on_exception` then waits in a
+    # collective rank 0 is not in.
+    trainer.callbacks.insert(0, _ReportStageFailure())
     stage = {"ckpt_path": os.environ.get(CKPT_PATH_ENV)}
     if WEIGHTS_ONLY_ENV in os.environ:
         stage["weights_only"] = os.environ[WEIGHTS_ONLY_ENV] == "true"

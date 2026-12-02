@@ -131,10 +131,13 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
     observed = {}
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
+    # mushin's observer, kept from running: what it was given to watch.
     monkeypatch.setattr(
-        L,
-        "_launch_process_observer",
-        lambda procs: observed.update(obs=procs, handed=list(procs)),
+        L._RankObserver,
+        "start",
+        lambda self: observed.update(
+            obs=self._launcher._in_stage, handed=list(self._launcher._in_stage)
+        ),
     )
     monkeypatch.setattr(
         L,
@@ -267,7 +270,7 @@ def test_launch_dispatches_validate_as_validating_not_fit(monkeypatch):
 
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
-    monkeypatch.setattr(L, "_launch_process_observer", lambda procs: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
     monkeypatch.setattr(L, "_set_num_threads_if_needed", lambda num_processes: None)
 
     launcher = L._HydraReattachLauncher(
@@ -453,21 +456,22 @@ def test_subprocess_call_unchanged_when_chdir_is_on(monkeypatch, tmp_path):
     assert Path(captured["cwd"]).resolve() == job_dir
 
 
-def test_the_lifecycle_helpers_import_on_the_installed_lightning():
-    """The launcher mirrors the base launcher's lifecycle through two private
-    Lightning helpers, imported under a guard so that a Lightning that moves
-    one still imports. This fails on such a release (the latest-deps job
-    runs it against the newest), rather than letting child ranks go
-    unreaped and threads uncapped unnoticed."""
+def test_the_lifecycle_helper_imports_on_the_installed_lightning():
+    """The launcher mirrors the base launcher's thread cap through a private
+    Lightning helper, imported under a guard so that a Lightning that moves
+    it still imports. This fails on such a release (the latest-deps job
+    runs it against the newest), rather than letting threads go uncapped
+    unnoticed. (Lightning's process observer is not used: it SIGKILLs the
+    driver when a rank fails; mushin's `_RankObserver` replaces it.)"""
     import mushin.lightning.launchers as L
 
-    assert L._launch_process_observer is not None
     assert L._set_num_threads_if_needed is not None
+    assert not hasattr(L, "_launch_process_observer")
 
 
 def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
-    """When the installed Lightning has neither helper, a launch still runs,
-    and says, once per process for each, what goes without it."""
+    """When the installed Lightning has not the helper, a launch still runs,
+    and says, once per process, what goes without it."""
     import warnings
 
     from lightning_fabric.plugins.environments import LightningEnvironment
@@ -478,7 +482,7 @@ def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: _ExitedRank())
     monkeypatch.setattr(L, "sleep", lambda *_: None)
-    monkeypatch.setattr(L, "_launch_process_observer", None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
     monkeypatch.setattr(L, "_set_num_threads_if_needed", None)
     monkeypatch.setattr(L, "_WARNED_MISSING", set())
     monkeypatch.setattr(L, "_MUSHIN_SET_ENV", set())
@@ -494,9 +498,8 @@ def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
     said = sorted(
         str(w.message) for w in seen if "installed Lightning" in str(w.message)
     )
-    assert len(said) == 2
-    assert "`_launch_process_observer`" in said[0] and "not stopped" in said[0]
-    assert "`_set_num_threads_if_needed`" in said[1] and "not capped" in said[1]
+    assert len(said) == 1
+    assert "`_set_num_threads_if_needed`" in said[0] and "not capped" in said[0]
 
 
 @pytest.mark.parametrize("strategy", ["DDPStrategy", "FSDPStrategy"])
@@ -536,10 +539,9 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
     to exit, then kills it, and the stage fails: the launch raises, naming
     its rank and pid. After one that failed on rank 0, the strategy's
     teardown kills it at once (it cannot end a stage rank 0 left), and says
-    nothing of it (the failure has its own exception). Either way it has been reaped, and Lightning's
-    own observer, which watches the list it was handed, finds nothing there
-    to act on: it would take the kill for a rank failing mid-stage and kill
-    this process, the driver of a sweep run in it, with it.
+    nothing of it (the failure has its own exception). Either way it has
+    been reaped, and mushin's observer, which watches the children still in
+    the stage, finds nothing there to take for a rank failing mid-stage.
 
     What the reap waited is read from the timeout it gave `Popen.wait`, not
     from the wall clock, whose granularity (about 16 ms on Windows) can
@@ -550,9 +552,6 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
 
     import torch
     from lightning_fabric.plugins.environments import LightningEnvironment
-    from lightning_fabric.strategies.launchers.subprocess_script import (
-        _ChildProcessObserver,
-    )
     from pytorch_lightning.accelerators import CPUAccelerator
 
     import mushin.lightning.launchers as L
@@ -578,12 +577,8 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
 
     monkeypatch.setattr(subprocess.Popen, "wait", wait)
     observers = []
-    # Lightning's observer as `_launch_process_observer` builds it, kept from
-    # running: polled by hand below, where its verdict is recorded rather
-    # than carried out on this process.
-    monkeypatch.setattr(
-        _ChildProcessObserver, "start", lambda self: observers.append(self)
-    )
+    # mushin's observer, kept from running: looked through by hand below.
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: observers.append(self))
     monkeypatch.setattr(L, "_subprocess_call", a_rank_that_does_not_exit)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
     bound = 1.0 if stage == "ended" else L._RANK_EXIT_TIMEOUT
@@ -612,10 +607,9 @@ def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
                     strategy.launcher.launch(the_stage, trainer=None)
         (child,) = started
         (observer,) = observers
-        verdicts = []
-        monkeypatch.setattr(observer, "_terminate_all", lambda: verdicts.append(1))
         assert child.returncode is not None  # reaped: rank 0 waited on it
-        assert observer._run() is True and verdicts == []
+        # The killed rank is no failure it acts on: none is left to watch.
+        assert observer.look() is False and strategy.launcher._failure is None
     finally:
         for proc in started:
             if proc.poll() is None:
