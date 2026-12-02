@@ -723,7 +723,9 @@ def _read_traceback(path: Path) -> str:
 
 def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
     """Failed sweep cells: the cells ``mushin.show`` lists as failed (the
-    latest run's, by the run its ``multirun.yaml`` names), each with its
+    latest run's, by the run its ``multirun.yaml`` names: not a row it lists
+    as another run's, a record a late job of an earlier run wrote in a dir
+    of the latest run, which is no cell of it), each with its
     error as the run's manifest records it (when the manifest describes
     that attempt) and its on-disk traceback (``mushin_error.txt``) when
     present. A manifest that cannot be read leaves the errors out, and says
@@ -758,7 +760,7 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
             out["unreadable"] = {MANIFEST_FILE: _reason(error)}
     failures = []
     for cell in cells:
-        if cell["status"] != "failed":
+        if cell["status"] != "failed" or cell["another_run"]:
             continue
         key, where = combo_key(cell["combo"]), cell["dir"]
         entry = entries.get(key, {})

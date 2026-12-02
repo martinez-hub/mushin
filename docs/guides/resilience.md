@@ -88,7 +88,13 @@ manifest instead, and where an earlier sweep's job dirs can then stand in for
 cells the new sweep has not run yet; give each sweep its own `working_dir`
 (resuming it is fine). A cell two dirs hold (a copy of a cell dir) is read
 once, by every reader alike: from the dir the sweep's manifest lists for it,
-else the one with the newest record, with a warning naming the others.
+else the one with the newest record, with a warning naming the others. A
+record an earlier run wrote in a dir of the latest run after that run's job
+started there (a late job of the earlier run, or a copy of the sweep that
+did not keep its files' times) is no result of the latest run: a reload,
+`collect`, the MCP server, `best`, `diff` and the export give that dir none,
+and `mushin.show` lists the record as the earlier run's row, in a `run`
+column it adds to name each row's run.
 
 ## Resume: fill only the failed cells
 

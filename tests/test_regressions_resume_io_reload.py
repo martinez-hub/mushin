@@ -696,7 +696,8 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     keeps its result; `show` lists the same cells of the latest run, with
     the same values, and the earlier record, when it is the newer, as a row
     of another run (as it lists a late job's record), never the latest
-    run's. So too when the earlier sweep's record names no run, as one of a
+    run's, while `best`, `diff` and the export read the latest run's cells
+    alone. So too when the earlier sweep's record names no run, as one of a
     mushin from before runs were named does (``unnamed``): the latest run
     stamps every record it writes.
 
@@ -710,8 +711,10 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     no run, which was judged by its age alone. Regression: unreleased (N-A):
     the MCP server judged the record by its age alone, so a copy without
     file times served the dead cell's config with the earlier record's
-    metrics."""
+    metrics. Regression: unreleased (L4): `best`, `diff` and the export took
+    the newer earlier record for one of the latest run's cells."""
     import mushin
+    from mushin import export
 
     first, second, dead = case
     n = len(first)
@@ -759,14 +762,28 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     )
     assert shown.progress.earlier == len(late)
     assert shown.progress.completed == len(second) - len(dead)
+    # The earlier record is labelled another run's, in a `run` column only
+    # then; `best`, `diff` and the export read the latest run's cells
+    # alone, as a reload does (L4).
+    assert any("run" in r for r in shown.rows) == bool(late)
+    live = {x: _value(x) for i, x in enumerate(second) if i not in dead}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compared = mushin.diff(wd, wd)
+        exported = export.table(wd).splitlines()[1:]
+        try:
+            top = mushin.best(wd, "v").value
+        except ValueError:  # no completed cell
+            top = None
+    assert sorted(r["x"] for r in compared.rows) == sorted(live)
+    assert sorted(exported) == sorted(f"{x},completed,{v}" for x, v in live.items())
+    assert top == (max(live.values()) if live else None)
     # The MCP server serves the same cells of the latest run with the same
     # values, a reload's, and never pairs a dead cell's config with the
     # earlier record beside it.
     served = _mcp_pairs(wd)
     if served is not None:
-        assert served == {
-            (x, _value(x)) for i, x in enumerate(second) if i not in dead
-        }, served
+        assert served == set(live.items()), served
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))

@@ -135,9 +135,12 @@ def _manifest_mtime(root: Path) -> float:
 
 
 def _read_cells(root, *, stacklevel: int = 3) -> list[dict]:
-    """Scan a sweep ``root`` and return one dict per cell:
-    ``{"combo", "status", "metrics", "dir", "status_mtime"}`` (``dir`` is the
-    job dir Path, ``status_mtime`` its status sidecar's mtime, 0.0 if unknown).
+    """Scan a sweep ``root`` and return one dict per cell of its latest
+    run: ``{"combo", "status", "metrics", "dir", "status_mtime"}`` (``dir`` is
+    the job dir Path, ``status_mtime`` its status sidecar's mtime, 0.0 if
+    unknown). Not a row of another run (`_scan`'s ``another_run``): `diff`
+    and `export.table` compare and export the latest run's results, which a
+    record another run wrote in one of its dirs is not.
     Reads the per-cell JSON sidecars, and a cell's ``.hydra/hydra.yaml`` as
     text when its record is older than it: no Hydra/xarray. Raises
     ``FileNotFoundError`` if ``root`` is not a directory.
@@ -160,7 +163,8 @@ def _read_cells(root, *, stacklevel: int = 3) -> list[dict]:
     ``stacklevel`` is a warning's from here (about an unreadable
     ``multirun.yaml``), placing it at the view's caller: `diff` and
     `export.table` call this."""
-    return _scan(root, stacklevel=stacklevel + 1)[0]
+    cells, _ = _scan(root, stacklevel=stacklevel + 1)
+    return [c for c in cells if not c["another_run"]]
 
 
 def _scan(
@@ -178,7 +182,14 @@ def _scan(
     snapshot is read only when it is the newer. ``mtimes`` records every
     cell's ``status_mtime`` (``best(over=)`` reads it); otherwise the field
     is 0.0. Each cell also carries its record's ``run_id``, ``job_num``,
-    ``job_id`` and ``job`` (the ``submitit`` entry naming its job, or None).
+    ``job_id`` and ``job`` (the ``submitit`` entry naming its job, or None),
+    and ``another_run``: True for a record of another run than the latest
+    in a dir of the latest run, newer than its snapshot there
+    (`judge_record`'s ``late``: a late job of an earlier run, or a copy that
+    did not keep the files' times). Such a row is not the latest run's
+    result, which a reload, `collect` and the MCP server give that dir none
+    of: ``show`` lists it as that run's row, while `best`, `diff`,
+    `export.table` and the MCP server's ``get_failures`` leave it out.
 
     ``latest`` is the root's `_Latest`, for a caller that has read it;
     else it is read here, with a warning's ``stacklevel`` from here (`best`
@@ -258,8 +269,9 @@ def _scan(
             continue  # an earlier run's cell, or one of no run named
         if not judged.stands and not judged.late:
             continue  # its job died before its first record: an earlier run's
-        # A late record of an earlier run (`judge_record`) is listed as that
-        # run's row (`SweepProgress.earlier`), never as the latest run's.
+        # A late record of an earlier run (`judge_record`) is that run's row
+        # (`SweepProgress.earlier`), never the latest run's: marked, so
+        # `show` labels it and the readers of results skip it.
         status_mtime = 0.0
         if mtimes:
             try:
@@ -290,6 +302,7 @@ def _scan(
                 **fields,
                 "job": s["submitit"] if isinstance(s.get("submitit"), dict) else None,
                 "refused": why,
+                "another_run": judged.late,
             }
         )
     if refused:
@@ -707,14 +720,16 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
 
 class ShowResult:
     """The result of ``show``: ``rows`` (one dict per cell, keyed by the
-    table's column names: the swept params, ``status``, with ``jobs=True``
-    ``job``, ``host`` and ``logs``, and the metrics) plus a rendered
-    ``table``, and ``progress``, the latest run's `SweepProgress` (None for
-    a directory whose ``multirun.yaml`` names no run). ``str()`` returns the
-    table. ``status`` is the cell status: a swept param of that name is
+    table's column names: the swept params, ``status``, ``run`` when some
+    row is another run's than the latest, with ``jobs=True`` ``job``,
+    ``host`` and ``logs``, and the metrics) plus a rendered ``table``, and
+    ``progress``, the latest run's `SweepProgress` (None for a directory
+    whose ``multirun.yaml`` names no run). ``str()`` returns the table.
+    ``status`` is the cell status: a swept param of that name is
     ``"status (param)"``, and a metric named like a param or ``status`` is
-    ``"<name> (metric)"``; with ``jobs=True`` the same holds for ``job``,
-    ``host`` and ``logs``."""
+    ``"<name> (metric)"``; the same holds for ``run`` when the table has
+    that column, and with ``jobs=True`` for ``job``, ``host`` and
+    ``logs``."""
 
     def __init__(
         self, rows: list[dict], table: str, progress: SweepProgress | None = None
@@ -737,16 +752,22 @@ class ShowResult:
 
 
 def _cell_rows(
-    cells: list[dict], metrics: list[str] | None, *, jobs: bool = False
+    cells: list[dict],
+    metrics: list[str] | None,
+    *,
+    jobs: bool = False,
+    runs: bool = False,
 ) -> tuple[list[str], list[str], list[dict]]:
     """``(param_cols, columns, rows)`` of the cells ``_read_cells`` returns:
     one row per cell, in ``cells`` order, with its swept params, ``status``,
+    with ``runs`` the ``run`` column (`_run_label` of a cell's ``run_id``),
     with ``jobs`` the job columns (from a cell's ``job``, the ``submitit``
     entry of its record), and the metric columns ``metrics`` selects
     (``show`` and ``export.table``). ``param_cols`` are the params' column
-    names. The job columns are reserved only with ``jobs``, so a param or
-    metric named ``host`` keeps its name otherwise, as in an export."""
-    added = ["status", *(_JOB_COLUMNS if jobs else ())]
+    names. The ``run`` and job columns are reserved only with ``runs`` and
+    ``jobs``, so a param or metric named ``run`` or ``host`` keeps its name
+    otherwise, as in an export."""
+    added = ["status", *(["run"] if runs else ()), *(_JOB_COLUMNS if jobs else ())]
     params = _ordered_union([c["combo"] for c in cells])
     # Hydra keys hold no space or parentheses, so params cannot clash with
     # each other or with a renamed column; only the added columns are taken.
@@ -759,6 +780,8 @@ def _cell_rows(
     for c in cells:
         row: dict[str, Any] = {param_col[p]: c["combo"].get(p) for p in params}
         row["status"] = c["status"]
+        if runs:
+            row["run"] = _run_label(c.get("run_id"))
         if jobs:
             job = c.get("job") or {}
             row.update(
@@ -769,6 +792,14 @@ def _cell_rows(
         rows.append(row)
     columns = [*param_cols, *added, *(colname[m] for m in metric_cols)]
     return param_cols, columns, rows
+
+
+def _run_label(run_id: Any) -> Any:
+    """A row's ``run`` value: the first 8 characters of its run's id, as the
+    progress line names a run (`SweepProgress`); None for a record that
+    names no run (a mushin's from before runs were named), and a value a
+    hand wrote that is not text as it is."""
+    return run_id[:8] if isinstance(run_id, str) else run_id
 
 
 def show(
@@ -809,8 +840,18 @@ def show(
     the latest run records a cell in it (a resume records each cell it
     reuses when it reaches it). A cell two dirs hold (a copy of a cell
     dir) has one row, from the dir its manifest lists, else the one with
-    the newest record, and a warning names the others. ``finished`` says
-    whether the run ended and wrote its manifest. A directory whose ``multirun.yaml`` names no run
+    the newest record, and a warning names the others. A dir of the latest
+    run can hold a record another run wrote after this run's job started
+    there (a late job of an earlier run, or a copy of the sweep that did not
+    keep its files' times): ``show`` lists it as that run's row, counted
+    under ``earlier``, while ``best``, ``diff``, ``mushin.export.table``, a
+    reload, ``collect`` and the MCP server give that dir no result. When a
+    row is another run's (such a row, or a ``queued`` row of an earlier
+    run's launch), the table has a ``run`` column after ``status``, naming
+    the run of each row by the first 8 characters of its id, as the
+    progress line does (empty for a record from a mushin before runs were
+    named). ``finished`` says whether the run ended and wrote its manifest.
+    A directory whose ``multirun.yaml`` names no run
     (missing, or from before runs were named) prints no progress line; a
     sweep from before runs were named lists the cells its manifest lists.
     A ``multirun.yaml`` that cannot be read is warned about, and names no
@@ -840,8 +881,8 @@ def show(
         every metric found, discovery order). An unknown name raises
         ``ValueError`` (like ``sort=``); repeats are deduplicated.
     sort : str | None
-        Column to sort rows by (a swept param, ``"status"``, a job column, or
-        a metric). Defaults to the swept params in grid order. ``"status"`` is
+        Column to sort rows by (a swept param, ``"status"``, ``"run"`` when
+        the table has it, a job column, or a metric). Defaults to the swept params in grid order. ``"status"`` is
         always the cell status: a swept param named ``status`` is shown (and
         sorted) as ``"status (param)"``, and a metric that shares a swept
         param's name, or ``status``, as ``"<name> (metric)"``.
@@ -856,9 +897,9 @@ def show(
     Returns
     -------
     ShowResult
-        ``.rows`` (one dict per cell), ``.table`` (the rendered string) and
-        ``.progress`` (the latest run's `SweepProgress`, or None); the table
-        and the progress line are also printed. ``.progress`` holds
+        ``.rows`` (one dict per row of the table), ``.table`` (the rendered
+        string) and ``.progress`` (the latest run's `SweepProgress`, or
+        None); the table and the progress line are also printed. ``.progress`` holds
         ``run_id``, ``started`` (UTC), ``cells`` (the grid's, None when
         unknown), the run's ``completed``, ``failed``, ``skipped``,
         ``running`` and ``queued`` cells, ``earlier`` (rows other runs
@@ -872,7 +913,14 @@ def show(
     queued, replaced = _queued(root, cells, records)
     cells = [c for i, c in enumerate(cells) if i not in replaced] + queued
     progress = _progress(root, cells, latest)
-    param_cols, columns, rows = _cell_rows(cells, metrics, jobs=jobs)
+    # A row another run wrote (`SweepProgress.earlier`: an earlier run's
+    # record in a dir of this run, or a queued cell of its launch) looks
+    # like this run's but for the run it names: a `run` column says whose
+    # each row is. Only then, so the table of a run alone keeps its columns.
+    runs = latest.run_id is not None and any(
+        c.get("run_id") != latest.run_id for c in cells
+    )
+    param_cols, columns, rows = _cell_rows(cells, metrics, jobs=jobs, runs=runs)
     if sort is not None:
         if sort not in columns:
             raise ValueError(
@@ -1220,6 +1268,10 @@ def best(
     with ``over=``, the configuration whose mean ``metric`` over the named
     swept params is best.
 
+    The cells are the latest run's, the ones ``show`` lists as its own: a
+    record another run wrote in one of its dirs (a late job of an earlier
+    run, which ``show`` lists as that run's row) is no result of the sweep.
+
     Parameters
     ----------
     root :
@@ -1267,6 +1319,9 @@ def best(
 
     records: list[dict] | None = None if names is None else []
     cells, manifest_mtime = _scan(root, mtimes=names is not None, records=records)
+    # The latest run's results: a record another run wrote in one of its
+    # dirs (`_scan`) is no result of it, as a reload gives that dir none.
+    cells = [c for c in cells if not c["another_run"]]
     if names is not None:
         _check_swept(names, cells)
     candidates = [c for c in cells if _is_candidate(c, metric)]
@@ -1407,7 +1462,9 @@ class DiffResult:
 def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     """Compare two sweep directories ``a`` and ``b``.
 
-    Cells are aligned by their swept-param combination. For each shared cell the
+    Each sweep's cells are its latest run's, as ``best`` reads them (not a
+    row ``show`` lists as another run's). Cells are aligned by their
+    swept-param combination. For each shared cell the
     delta ``b - a`` is computed for every metric that is a finite scalar in both,
     and only when the cell is ``completed`` on BOTH sides (a failed/skipped
     cell may carry a stale sidecar from a prior attempt; its row appears with

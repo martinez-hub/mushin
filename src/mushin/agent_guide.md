@@ -296,6 +296,11 @@ running, 10 not started; not finished`, and returns it as `.progress`. Go by
 that line, not by counting rows: only the cells this run has reached have
 rows (in a reused `working_dir`, an earlier run's cells are not listed until
 this run reaches each one), and the line counts the cells not started too.
+A row of another run (a record a late job of an earlier run wrote in a dir
+of this run, or a queued cell of an earlier run's launch) comes with a `run`
+column, which names each row's run by the first 8 characters of its id; the
+line counts such rows as from earlier runs, and `best`, `diff`, the export
+and a reload leave a late record out.
 A last line, when there is one, counts the completed results a resume set
 aside under `.mushin/` that no cell directory records: a later resume
 reuses them, so a cell listed `failed` may still have its result there. A

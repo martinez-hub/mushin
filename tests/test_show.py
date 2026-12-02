@@ -161,6 +161,127 @@ def test_offline_tools_list_the_latest_runs_dir_for_a_combo_two_dirs_hold(tmp_pa
     assert ds["acc"].values.tolist() == [0.001]
 
 
+@pytest.mark.parametrize("earlier", ["completed", "failed"])
+def test_a_late_record_of_an_earlier_run_is_its_row_and_no_result(tmp_path, earlier):
+    """An earlier run's job writes its record (completed, or failed) into a
+    dir of the latest run after that run's job started there. `show` lists
+    the record as the earlier run's row, in a `run` column naming each
+    row's run; `best`, `diff`, the export, a reload and the MCP server give
+    the dir no result, and `get_failures` no failure.
+
+    Regression: unreleased (L4): `best`, `diff` and the export took the
+    late record for one of the latest run's cells (`best` returned the
+    earlier run's 140 from the dir of x=2), while a reload, `collect` and
+    the MCP server gave the dir no result; and `show` listed two rows of
+    x=4 that only the progress line's count told apart."""
+    import json
+    import math
+    import warnings
+
+    from mushin import export
+    from mushin._resume import STATUS_FILE, read_cell_status
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures, _get_metrics
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, lr):
+            if lr == 100 and earlier == "failed":
+                raise RuntimeError("boom")
+            return dict(v=x * 10 + lr)
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        W().run(x=multirun([4]), lr=100, working_dir=str(wd), on_error="nan")
+    first = read_cell_status(wd / "0")["run_id"]
+    late = {
+        f.name: f.read_bytes()
+        for f in (wd / "0" / STATUS_FILE, wd / "0" / METRICS_FILE)
+        if f.exists()
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        W().run(x=multirun([2, 4]), lr=0, working_dir=str(wd))
+    latest = read_cell_status(wd / "1")["run_id"]
+    # The first run's job ends now, over the dir the latest run gave x=2.
+    (wd / "0" / METRICS_FILE).unlink()
+    for name, content in late.items():
+        (wd / "0" / name).write_bytes(content)
+    t = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns + 10**9
+    for name in late:
+        os.utime(wd / "0" / name, ns=(t, t))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        shown = mushin.show(wd)
+        best = mushin.best(wd, "v")
+        compared = mushin.diff(wd, wd)
+        table = export.table(wd)
+        ds = W().load_from_dir(wd, METRICS_FILE).to_xarray()
+        failures = _get_failures(wd)
+        served = _get_metrics(wd)
+    theirs = {"x": 4, "status": earlier, "run": first[:8]}
+    theirs["v"] = 140 if earlier == "completed" else None
+    assert sorted(shown.rows, key=lambda r: r["run"] != first[:8]) == [
+        theirs,
+        {"x": 4, "status": "completed", "run": latest[:8], "v": 40},
+    ]
+    header = shown.table.splitlines()[0].split()
+    assert header == ["x", "status", "run", "v"]
+    assert shown.progress.earlier == 1
+    assert (best.value, best.dir) == (40, wd / "1")
+    assert [r["x"] for r in compared.rows] == [4]
+    assert compared.only_in_a == compared.only_in_b == []
+    assert table.splitlines() == ["x,status,v", "4,completed,40"]
+    values = dict(zip(ds["x"].values.tolist(), ds["v"].values.tolist(), strict=True))
+    assert math.isnan(values[2]) and values[4] == 40.0
+    assert failures["count"] == 0
+    assert [run.get("mushin_metrics") for run in served["per_run"]] == [
+        None,
+        {"v": 40},
+    ]
+    if earlier == "completed":  # a failed job wrote no metrics file
+        assert "another run's" in served["unreadable"]["0"][METRICS_FILE]
+    # The record itself is untouched: still the first run's.
+    assert json.loads((wd / "0" / STATUS_FILE).read_text())["run_id"] == first
+
+
+def test_a_param_named_run_moves_aside_for_the_run_column_only(tmp_path):
+    """A swept param named `run` keeps its name in a table of the latest
+    run's rows alone, and is `run (param)` beside the `run` column a row of
+    another run brings."""
+    import shutil
+    import warnings
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(run, k):
+            return dict(v=float(run) + 100.0 * k)
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        W().run(run=multirun([1]), k=0, working_dir=str(wd))
+        saved = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+        W().run(run=multirun([2]), k=1, working_dir=str(wd))
+        assert [r["run"] for r in mushin.show(wd).rows] == [2]
+    for name, content in saved.items():
+        (wd / "0" / name).write_bytes(content)
+    t = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns + 10**9
+    for name in saved:
+        os.utime(wd / "0" / name, ns=(t, t))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        shown = mushin.show(wd, sort="run (param)")
+    assert [(r["run (param)"], r["v"]) for r in shown.rows] == [(1, 1.0)]
+    assert set(shown.rows[0]) == {"run (param)", "status", "run", "v"}
+    shutil.rmtree(wd)
+
+
 def test_show_lists_the_cells_of_a_newer_inflight_sweep(tmp_path):
     """Mid-sweep view of a NEW grid in a reused dir: the cells the new run
     has recorded, the one in flight included, are its rows; the earlier
