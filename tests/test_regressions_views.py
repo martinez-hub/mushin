@@ -1334,6 +1334,10 @@ def test_a_group_sweeps_failed_cell_reads_alike_beside_a_late_record(
     from mushin._sweep_io import METRICS_FILE
 
     cs = ConfigStore.instance()
+    # Stored afresh in each example, which Hypothesis runs several of within
+    # the one test: a name stored again warns on Hydra 1.4 (raises under
+    # HYDRA_DEPRECATION_WARNINGS_AS_ERRORS, and on Hydra 1.5).
+    cs.repo.pop("model", None)
     cs.store(group="model", name="small", node={"width": 4})
     cs.store(group="model", name="big", node={"width": 8})
 
