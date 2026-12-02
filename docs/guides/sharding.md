@@ -122,9 +122,11 @@ Lightning's, which SIGKILLs it.
   a failed rendezvous advances that count without giving it back, and the
   next group would then be named apart from its ranks' and never form, so
   mushin sets the count back. The ranks rank 0 starts run in the job's
-  output dir with rank 0's `sys.path` ahead of their own `PYTHONPATH`, so
-  they import what rank 0 imports (a module in a file next to your script,
-  say).
+  output dir, so they get the dirs rank 0 imports from ahead of their own
+  `PYTHONPATH`, and import what it imports: a module in a file next to your
+  script, notebook or `python -c` (its `""` entry, and a relative one, are
+  taken from the dir you launched the job from), not the interpreter's own
+  stdlib and site-packages dirs, which they have anyway.
 - A rank that passes the closing step, then exits with an error (a failing
   end hook, a crash at exit), or is still running 60 seconds after the stage
   returned (it is killed): rank 0 names it, by rank and pid, in the error
