@@ -216,6 +216,138 @@ def metrics_sidecar_differs(job_dir, digest: Any) -> bool:
     return _digest(text) != digest
 
 
+@dataclass(frozen=True)
+class NotRecorded:
+    """Why the metrics file in a cell dir is not the result of the record
+    beside it (`metrics_not_recorded`): ``why``, the reason each reader
+    words its own message around, and ``refused``. True: the record names
+    another file (its digest), so the cell has no result. False: the record
+    says its task returned None and wrote no file, so the record's own
+    result, none, stands, and the file is only ignored."""
+
+    why: str
+    refused: bool
+
+
+def metrics_not_recorded(
+    cell_dir, record: Any, text: str | None = None
+) -> NotRecorded | None:
+    """Why the metrics file in ``cell_dir`` (``mushin_metrics.json``) is not
+    the result of ``record``, the cell's status record there, or None when
+    nothing says so. The one rule every reader of a cell's result takes
+    (`read_recorded_metrics`, `load_metrics`, the MCP server, a resume's
+    reuse), so none reads such a file as the cell's result:
+
+    - refused: a completed record names the file it wrote (its ``metrics``,
+      the digest `write_metrics_sidecar` returned), and the file there is
+      another, so the cell has no result. A cell's metrics file and its
+      record are written one after the other, so a kill between them (as a
+      ``cache_dir`` hit in 0.21.0 and earlier could leave in a dir that held
+      another cell's record), a copy of part of a dir, or a hand edit can
+      leave another result, or a write cut short, beside a record. A file
+      whose bytes are not UTF-8 text is not one the record wrote;
+    - ignored: a completed record of one writer per attempt (its ``format``,
+      `_resume.RECORD_FORMAT`) says its task returned None, and there is a
+      file: no task of that attempt wrote it, so the cell completed with no
+      metrics, and the file is not its result.
+
+    None for a record that names neither (one from before the fields, a
+    result with a value written as its text, a record that is not
+    completed): such a record is read as it was. So is one that says its
+    task returned None and has no format: in 0.20.0 and 0.21.0 every task of
+    a job of several wrote its own record, so it can stand beside the
+    metrics file its first task wrote, which is the cell's result (#374).
+    None as well when there is no file (a lost file is reported as before),
+    or, for a digest, when it cannot be read for another reason than its
+    bytes (no permission: the reader's own read fails the same way).
+    ``text`` is the file's text, for a caller that has read it; else it is
+    read here. Only mushin's own metrics file is judged: a file a task
+    writes itself (``metrics.pt``) is not the record's to vouch for."""
+    if text is None:
+        return _judge_file(cell_dir, record, *_read_text(cell_dir))
+    return _judge_file(cell_dir, record, text, None)
+
+
+def _read_text(cell_dir) -> tuple[str | None, BaseException | None]:
+    """The text of ``cell_dir``'s metrics file, or the error reading it
+    raised (`ValueError` for bytes that are not UTF-8 text)."""
+    try:
+        return (Path(cell_dir) / METRICS_FILE).read_text(encoding="utf-8"), None
+    except (OSError, ValueError) as error:
+        return None, error
+
+
+def _judge_file(
+    cell_dir, record: Any, text: str | None, error: BaseException | None
+) -> NotRecorded | None:
+    """`metrics_not_recorded`'s rule over the file's ``text``, or, when it
+    could not be read, the ``error`` reading it raised."""
+    from ._resume import record_format, wrote_no_metrics
+
+    if isinstance(error, FileNotFoundError):
+        return None
+    if wrote_no_metrics(record) and (record_format(record) or 0) >= 1:
+        return NotRecorded(_ignored(cell_dir), refused=False)  # whatever it holds
+    if not _names_its_metrics(record):
+        return None
+    if text is None:
+        # Bytes that are not UTF-8 text are no file mushin wrote; another
+        # error leaves it unchecked, and the reader's own read fails alike.
+        if isinstance(error, ValueError):
+            return NotRecorded(_not_recorded(cell_dir), refused=True)
+        return None
+    if _digest(text) == record["metrics"]:
+        return None
+    return NotRecorded(_not_recorded(cell_dir), refused=True)
+
+
+def _names_its_metrics(record: Any) -> bool:
+    """Whether ``record`` is a completed one that names the metrics file it
+    wrote by its digest (`metrics_not_recorded`)."""
+    return (
+        isinstance(record, dict)
+        and record.get("status") == "completed"
+        and isinstance(record.get("metrics"), str)
+    )
+
+
+def _not_recorded(cell_dir) -> str:
+    """`metrics_not_recorded`'s reason for a file it refuses."""
+    return (
+        f"the metrics file beside its record in {str(cell_dir)!r} is not the "
+        "one the record wrote (rewritten since, or a write cut short), so it "
+        "is not the cell's result"
+    )
+
+
+def _ignored(cell_dir) -> str:
+    """`metrics_not_recorded`'s reason for a file it ignores."""
+    return (
+        f"the metrics file beside its record in {str(cell_dir)!r} is not the "
+        "cell's: the record says its task returned None and wrote none, so "
+        "the file is ignored"
+    )
+
+
+def read_recorded_metrics(
+    cell_dir, record: Any
+) -> tuple[dict | None, NotRecorded | None]:
+    """The metrics file of ``cell_dir`` as the result of ``record``, its
+    status record: ``(metrics, None)``, the file as `read_metrics_sidecar`
+    reads it (None when there is none, or it cannot be read or parsed), or
+    ``(None, why)`` when it is not the record's result
+    (`metrics_not_recorded`). The file is read once, so what is checked is
+    what is parsed."""
+    text, error = _read_text(cell_dir)
+    why = _judge_file(cell_dir, record, text, error)
+    if why is not None or text is None:
+        return None, why
+    try:
+        return _restore_nonfinite(json.loads(text)), None
+    except (ValueError, RecursionError):
+        return None, None
+
+
 def _digest(text: str) -> str:
     import hashlib
 
@@ -315,14 +447,18 @@ def _strings(value: Any) -> list[str] | None:
     return None
 
 
-def _cell_entry(value: Any) -> dict | None:
+def _cell_entry(value: Any) -> dict:
     """A manifest's cell entry as mushin writes it (`Manifest.mark`,
-    `Manifest.from_cell_status`), field by field: one that is not a mapping
-    reads as absent (None), and in one that is, a ``dir`` that is not a
+    `Manifest.from_cell_status`), field by field: a ``dir`` that is not a
     non-empty string, a ``status`` or ``error`` that is not a string, and
-    ``others`` that are not non-empty strings each read as absent."""
+    ``others`` that are not non-empty strings each read as absent. An entry
+    that is not a mapping is an entry none of whose fields can be read
+    (``{}``), not an absent one: the manifest still lists its cell, so a
+    reader that scopes a sweep to the cells its manifest lists keeps it, and
+    finds its dir from its own record, as a resume does for a cell with no
+    dir to read."""
     if not isinstance(value, dict):
-        return None
+        return {}
     entry = dict(value)
     for field, fits in (
         ("dir", lambda v: isinstance(v, str) and bool(v)),
@@ -393,11 +529,7 @@ class Manifest:
             # resume would raise for the whole sweep). A cell's entry too.
             cells = d.get("cells")
             cells = (
-                {
-                    k: entry
-                    for k, entry in ((k, _cell_entry(v)) for k, v in cells.items())
-                    if entry is not None
-                }
+                {k: _cell_entry(v) for k, v in cells.items()}
                 if isinstance(cells, dict)
                 else {}
             )
@@ -677,48 +809,66 @@ def displaced_records(root) -> dict[str, list[str]]:
     return found
 
 
-def clear_displaced(root) -> None:
-    """Remove the entries a resume set aside in ``root`` whose cells are
-    recorded completed in a cell dir again, once the run has saved its
-    manifest: each cell the run reused, or ran again (under another config),
-    and each its grid left out whose dir still holds its record. An entry is
-    kept while it may be the only copy of its cell's result: a job that
-    ended before its runner started, under ``on_error="nan"``, is recorded
-    failed over that result in the cell's dir (`_record_dead_cell`), as is a
-    job of several tasks one of which died after the first reused it, and a
-    cell the grid left out may have had its dir taken by another cell's job.
-    A later resume reuses the result from the entry, after comparing its
-    config and code; a later run that records the cell completed in a dir
-    lets it go. Entries are never removed while a run is under way, so every
-    task of a job of several, and every cell, reads the same ones
-    (`_TaskRunner._settle`); until the save, a resume that raised or was
-    killed leaves every entry for the next one (`Manifest.from_cell_status`).
-    An entry that cannot be removed is warned about: it stays harmless, but
-    holds copies of results the user may think gone."""
-    import shutil
-
+def unclaimed_displaced(root) -> dict[str, list[str]]:
+    """``{combo_key: [entry, ...]}`` of the entries a resume set aside in
+    ``root`` (`displaced_records`) whose cell no cell dir records completed
+    with its result, as a resume reads the dirs (`Manifest.from_cell_status`)
+    and every reader takes a result (`metrics_not_recorded`: a completed
+    record beside a metrics file it did not write holds none). Each may be
+    the only copy of its cell's result: `clear_displaced` keeps them, a later
+    resume reuses them, and `show` counts them."""
     from ._resume import read_cell_status
 
-    store = _displaced_root(root)
-    if not store.exists():
-        return
-    # The cells some dir records completed, as a resume reads the dirs
-    # (`Manifest.from_cell_status`): their results are there.
+    held = displaced_records(root)
+    if not held:
+        return held
     recorded = set()
     for d in Path(root).iterdir():
         if d.name == DISPLACED_DIR[0] or not d.is_dir():
             continue
         record = read_cell_status(d)
-        if (
+        if not (
             record is not None
             and record.get("status") == "completed"
             and isinstance(record.get("combo"), dict)
         ):
+            continue
+        not_its = metrics_not_recorded(d, record)
+        if not_its is None or not not_its.refused:  # an ignored file: its result
             recorded.add(combo_key(record["combo"]))
+    return {key: wheres for key, wheres in held.items() if key not in recorded}
+
+
+def clear_displaced(root) -> None:
+    """Remove the entries a resume set aside in ``root`` whose cells are
+    recorded completed in a cell dir again, with their results, once the run
+    has saved its manifest: each cell the run reused, or ran again (under
+    another config), and each its grid left out whose dir still holds its
+    record. An entry is kept while it may be the only copy of its cell's
+    result (`unclaimed_displaced`): a job that ended before its runner
+    started, under ``on_error="nan"``, is recorded failed over that result
+    in the cell's dir (`_record_dead_cell`), as is a job of several tasks one
+    of which died after the first reused it; a cell the grid left out may
+    have had its dir taken by another cell's job; and a completed record
+    beside a metrics file it did not write holds no result. A later resume
+    reuses the result from the entry, after comparing its config and code; a
+    later run that records the cell completed in a dir lets it go. Deleting
+    the entries by hand while no run is under way loses nothing but those
+    results, which a later resume then computes again. Entries are never
+    removed while a run is under way, so every task of a job of several, and
+    every cell, reads the same ones (`_TaskRunner._settle`); until the save,
+    a resume that raised or was killed leaves every entry for the next one
+    (`Manifest.from_cell_status`). An entry that cannot be removed is warned
+    about: it stays harmless, but holds copies of results the user may think
+    gone."""
+    import shutil
+
+    store = _displaced_root(root)
+    if not store.exists():
+        return
     kept = {
         Path(where).name
-        for key, wheres in displaced_records(root).items()
-        if key not in recorded
+        for wheres in unclaimed_displaced(root).values()
         for where in wheres
     }
     if kept:
@@ -785,12 +935,14 @@ def judge_record(
       job died after Hydra's snapshot and before its first record, so the
       record is an earlier run's, not the dir's cell, which has no record
       (#355). It is False too, whatever the two files' ages, for a record
-      that names another run than ``latest_run`` beside a snapshot that
-      names ``latest_run``: no record of the latest run's cell is there (a
-      late job of an earlier run wrote over it, or a copy that did not keep
-      the files' times, ``cp -r``, made the dead job's earlier record look
-      the newer). Such a record newer than the snapshot is ``late``: `show`
-      lists it as a row of the run it names, never of the latest run;
+      that names another run than ``latest_run``, or none, beside a
+      snapshot that names ``latest_run``: no record of the latest run's
+      cell is there (a late job of an earlier run wrote over it, or a copy
+      that did not keep the files' times, ``cp -r``, made the dead job's
+      earlier record look the newer). A record that names no run is an
+      earlier mushin's, or a hand's: a run that stamps its snapshots stamps
+      every record it writes. Such a record newer than the snapshot is
+      ``late``: `show` lists it as a row of another run than the latest;
     - ``keyed_by_record`` is True when the record stands, names a run and
       the snapshot names another, and the record's run is ``latest_run``
       (any run, when ``latest_run`` is None): only a driver that recorded a
@@ -798,9 +950,9 @@ def judge_record(
       earlier run's snapshot, leaves such a pair, so the cell is the one the
       record names, not the snapshot's config's.
 
-    A snapshot that names no run (from before the stamp) says nothing, nor
-    does a record that names none (one an earlier mushin, or a hand, wrote),
-    beyond its age. The record's age is taken before its content
+    A snapshot that names no run (from before the stamp) says nothing, nor,
+    beside one that names another run than ``latest_run``, does a record
+    that names none, beyond its age. The record's age is taken before its content
     (`record_predates`), so a record replaced in between is judged in its
     newer state; ``record`` is the record, for a caller that has read it."""
     from ._resume import (
@@ -819,9 +971,8 @@ def judge_record(
     if older and record_of_another_run(record, stamp):
         return RecordJudgement(record, False, False)
     run = record.get("run_id")
-    if isinstance(latest_run, str) and stamp == latest_run and isinstance(run, str):
-        if run != latest_run:
-            return RecordJudgement(record, False, False, late=True)
+    if isinstance(latest_run, str) and stamp == latest_run and run != latest_run:
+        return RecordJudgement(record, False, False, late=True)
     keyed = (
         isinstance(record.get("combo"), dict)
         and isinstance(run, str)
@@ -858,7 +1009,9 @@ def latest_run_dirs(
       names no run (an earlier mushin's) is not the latest run's.
     - It names none (a sweep from before runs were named): when the sweep
       manifest lists cells, the dirs it lists, each for the combo its record
-      holds (any combo, for a dir with no record, from before records);
+      holds (any combo, for a dir with no record, from before records); a
+      cell it lists with no dir to read (a damaged entry) is in the dir whose
+      record holds its combo;
     - else, when the grid's size can be counted (`_collect.grid_size`), the
       dirs whose job number (their record's ``job_num``, else their
       snapshot's) is below it, and those whose number is unknown;
@@ -926,7 +1079,10 @@ def latest_run_dirs(
             combo = (records[d] or {}).get("combo")
             if isinstance(combo, dict):
                 entry = manifest.get(combo_key(combo))
-                if isinstance(entry, dict) and entry.get("dir") == d.name:
+                # A cell listed with no dir to read (a damaged entry) is
+                # found from its own record: this dir holds it. Leaving it
+                # out would hide a cell the manifest lists.
+                if entry is not None and entry.get("dir", d.name) == d.name:
                     kept.append(d)
             elif records[d] is None and d.name in listed:
                 kept.append(d)

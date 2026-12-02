@@ -2815,9 +2815,10 @@ class _TaskRunner:
         ``cell_dir`` for cell ``sc`` (key ``key``); None when it holds no
         result: no metrics file, and no record that its task returned None;
         or a refusal (a string) when its metrics file is not the one the
-        record says it wrote (its ``metrics``, that file's digest), which is
-        then no result of the record's. ``cwd`` is the cell's dir and
-        ``write_status`` its record's writer, as `_settle` has them.
+        record wrote (`_sweep_io.metrics_not_recorded`, the rule every
+        reader of a result takes), which is then no result of the record's.
+        ``cwd`` is the cell's dir and ``write_status`` its record's writer,
+        as `_settle` has them.
 
         The function that records the reuse writes this cell's 'running'
         record first, as the compute path does, then the metrics file, then
@@ -2828,8 +2829,7 @@ class _TaskRunner:
         from ._resume import merge_project_records, wrote_no_metrics
         from ._sweep_io import (
             METRICS_FILE,
-            read_metrics_sidecar,
-            read_metrics_sidecar_written,
+            read_recorded_metrics,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -2848,23 +2848,29 @@ class _TaskRunner:
             ),
         }
         merged = merge_project_records(prior.get("code_deps"), deps)
-        written = prior.get("metrics")
-        if isinstance(written, str):
-            # Only the file the record names: another one beside it (written
-            # since by something else, or left by a write cut short) may be
-            # another cell's result, or another attempt's.
-            cached = read_metrics_sidecar_written(cell_dir, written)
-            if cached is None and (cell_dir / METRICS_FILE).exists():
-                return (
-                    f"resume: cell {key!r}: the metrics file beside its "
-                    f"record in {str(cell_dir)!r} is not the one the record says "
-                    "it wrote, so it holds no result of the record's; the cell "
-                    "runs instead of being reused."
-                )
-        else:
-            # No digest to check: a record from before the field, or a
-            # result with a value written as its text.
-            cached = read_metrics_sidecar(cell_dir)
+        # Only the file the record wrote: another one beside it (written
+        # since by something else, or left by a write cut short) may be
+        # another cell's result, or another attempt's. A record with no
+        # digest to check (from before the field, or a result with a value
+        # written as its text) is read as it was.
+        cached, not_its = read_recorded_metrics(cell_dir, prior)
+        if not_its is not None and not_its.refused:
+            return (
+                f"resume: cell {key!r}: {not_its.why}; the cell runs instead of "
+                "being reused."
+            )
+        if not_its is not None:
+            # Beside a record of one writer per attempt whose task returned
+            # None: no task of that attempt wrote the file. The cell is
+            # reused with no metrics, and the file is not carried over.
+            from ._console import warn_best_effort
+
+            # warn <- here <- _reuse_prior <- _settle <- __call__ <- its caller
+            warn_best_effort(
+                f"resume: cell {key!r}: {not_its.why}; the cell is reused as "
+                "completed with no metrics.",
+                stacklevel=5,
+            )
 
         def running():
             write_status(cwd, status="running", combo=sc, attempt=1, **kept)
@@ -6024,6 +6030,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     # The run a loaded sweep's multirun.yaml names (None: none, or a
     # workflow that ran here), by which `_judged` takes each record.
     _latest_run_id: str | None = None
+    # Set while `load_metrics` reads a sweep's statuses before its metrics,
+    # so the cells without a result are warned about once, by the latter.
+    _statuses_quietly: bool = False
     output_subdir: str | None = None
 
     # List of all the dirs that the multirun writes to; sorted by job-num
@@ -6920,7 +6929,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
         metrics_filename: str | Sequence[str] | None
             The filename(s) or glob-pattern(s) uses to load the metrics.
-            If `None`, the metrics stored in `self.metrics` is used.
+            If `None`, the metrics stored in `self.metrics` is used. Either
+            way, a completed cell whose ``mushin_metrics.json`` is not the
+            one its record wrote has no result: it is listed in
+            ``failures`` (see `load_metrics`).
 
         Returns
         -------
@@ -7073,7 +7085,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         ]
 
     def _record_cells_without_result(
-        self, job_metrics: list[Any] | None, judged: list | None = None
+        self,
+        job_metrics: list[Any] | None,
+        judged: list | None = None,
+        refused: dict[int, str] | None = None,
     ) -> None:
         """Rebuild `failures` and `skipped` for a sweep loaded from disk.
 
@@ -7096,6 +7111,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         takes is kept for `to_xarray`, which keys the loaded metrics by it:
         one judgement of each record, read once, decides both which cell a
         dir holds and whose metrics it gives.
+
+        ``refused`` maps the index of each dir whose completed record has no
+        result to why (its metrics file is not the one the record wrote,
+        `_cells_without_result`): its cell failed, with that reason. It is
+        found here, with one warning, when None.
         """
         from ._resume import STATUS_FILE
         from ._sweep_io import MANIFEST_FILE, Manifest, combo_key
@@ -7110,6 +7130,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         job_keys: dict[str, str] = {}
         dirs: dict[str, Path] = {}
         failed: set[str] = set()
+        reasons: dict[str, str] = {}
         if job_metrics is None:
             job_metrics = [None] * len(self.cfgs)
             no_sidecar_counts = True
@@ -7117,6 +7138,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             no_sidecar_counts = False
         if judged is None:
             judged = [self._judged(i) for i in range(len(self.cfgs))]
+        if refused is None:
+            # A load of the statuses alone takes a cell's result by the same
+            # rule as one that loads the metrics, so `is_complete` does not
+            # change when they are loaded.
+            refused = self._cells_without_result(judged)
+            if not self._statuses_quietly:
+                # warn <- here <- load_from_dir <- its caller
+                self._warn_not_recorded(refused, judged, stacklevel=3)
         self._job_keys_by_index = {}
         for i, (dir_, cfg, metrics, judgement) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
@@ -7164,6 +7193,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     status = entry.get("status")
                 elif no_sidecar_counts:
                     status = "completed"
+            if i in refused:
+                # Recorded completed beside a metrics file it did not write:
+                # no result, a failed cell, for the reason `load_metrics` gave.
+                dirs[key] = dir_
+                failed.add(key)
+                reasons[key] = refused[i]
+                continue
             # A loaded metrics file (even `{}`) is a result, as `.run()` counts it.
             if metrics is not None or status == "completed":
                 with_result.add(key)
@@ -7194,7 +7230,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 self.failures.append(
                     {
                         "combo": key,
-                        "exception": entry.get("error") if current else None,
+                        "exception": reasons.get(key)
+                        or (entry.get("error") if current else None),
                         "working_dir": wdir,
                     }
                 )
@@ -7208,6 +7245,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         the metrics in `self.metrics`.
 
         `self.metric_load_fn` is used to load each job's metric file(s).
+
+        A cell recorded completed whose ``mushin_metrics.json`` is not the
+        one its record wrote (a write cut short, a file rewritten since: the
+        record holds the file's digest) has no result, whichever files are
+        loaded: it loads as NaN, it is listed in ``failures`` with the
+        reason (in a loaded sweep, as in one that ran in this process), and
+        one warning names every such cell. A ``mushin_metrics.json`` beside
+        a current record (its ``format``) that says its task returned None
+        is not loaded either: no task of that attempt wrote it, so the cell
+        stays completed with no metrics, with one warning; other files the
+        task wrote load as before.
 
         Parameters
         ----------
@@ -7248,19 +7296,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         defaultdict(list, {'a': [1, 2, 3], 'b': [False, False, False]})
         """
         if self.multirun_working_dirs is None:
-            self.load_from_dir(self.working_dir, metrics_filename=None)
+            # Its statuses alone are read first; this load warns, once.
+            self._statuses_quietly = True
+            try:
+                self.load_from_dir(self.working_dir, metrics_filename=None)
+            finally:
+                self._statuses_quietly = False
             assert self.multirun_working_dirs is not None
 
         if isinstance(metrics_filename, str):
             metrics_filename = [metrics_filename]
 
         from ._resume import wrote_no_metrics
-        from ._sweep_io import METRICS_FILE
+        from ._sweep_io import METRICS_FILE, metrics_not_recorded
 
         # Each record judged once (`_judged`), for loading its metrics here
         # and for keying the cell they belong to.
         judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
         job_metrics: list[Any] = []
+        # Why each completed cell that has no result has none, and why a
+        # metrics file beside a record that says its task wrote none is not
+        # read, by job index.
+        refused: dict[int, str] = {}
+        ignored: dict[int, str] = {}
         for i, dir_ in enumerate(self.multirun_working_dirs):
             # A cell recorded 'failed' or 'skipped' (fail-soft, `sample=`, or an
             # exhausted `max_total_seconds` budget) deliberately has no valid
@@ -7280,6 +7338,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             ):
                 job_metrics.append(None)
                 continue
+            # A completed record beside a metrics file it did not write (a
+            # write cut short, a file rewritten since) has no result, by the
+            # rule every reader takes (`metrics_not_recorded`), whichever
+            # files this load reads: the cell loads as NaN, a failed cell.
+            not_its = metrics_not_recorded(dir_, record)
+            if not_its is not None and not_its.refused:
+                refused[i] = not_its.why
+                job_metrics.append(None)
+                continue
+            if not_its is not None:
+                # Beside a record whose task returned None (one writer per
+                # attempt): not its result, and not read; the cell completed
+                # with no metrics. Only mushin's own file: the task's own
+                # files load as before.
+                ignored[i] = not_its.why
             # A completed cell whose task returned None wrote no metrics
             # file, and its record says so (#364): its sidecar is not looked
             # for. Any other missing file still raises: a lost one, a file of
@@ -7287,6 +7360,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             _metrics = {}
             for name in metrics_filename:
                 files = sorted(dir_.glob(name))
+                if i in ignored:
+                    files = [f for f in files if f != dir_ / METRICS_FILE]
                 if (
                     not files
                     and Path(name) == Path(METRICS_FILE)
@@ -7324,9 +7399,95 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # and drop data cached from an earlier load so `to_xarray` rebuilds
             # it from these metrics and the two agree.
             self._metrics_by_combo = {}
-            self._record_cells_without_result(job_metrics, judged)
+            self._record_cells_without_result(job_metrics, judged, refused)
+        else:
+            self._fail_cells_without_result(refused, judged)
+        self._warn_not_recorded(refused, judged)
+        self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
+
+    def _cells_without_result(self, judged: list) -> dict[int, str]:
+        """``{job index: why}`` of the completed cells whose record stands
+        and whose metrics file is not the one it wrote
+        (`_sweep_io.metrics_not_recorded`): they have no result."""
+        from ._sweep_io import metrics_not_recorded
+
+        refused = {}
+        for i, (dir_, judgement) in enumerate(
+            zip(self.multirun_working_dirs or (), judged, strict=True)
+        ):
+            if not judgement.stands:
+                continue
+            not_its = metrics_not_recorded(dir_, judgement.record)
+            if not_its is not None and not_its.refused:
+                refused[i] = not_its.why
+        return refused
+
+    def _warn_not_recorded(
+        self,
+        found: dict[int, str],
+        judged: list,
+        *,
+        ignored: bool = False,
+        stacklevel: int = 2,
+    ) -> None:
+        """The one warning of a load that names each cell in ``found`` (job
+        index: why), whose metrics file is not its record's: so it has no
+        result, or, with ``ignored``, its record says its task returned None
+        and the file is not read. ``stacklevel`` is the warning's from the
+        caller of this method."""
+        if not found:
+            return
+        from ._console import warn_best_effort
+        from ._sweep_io import combo_key
+
+        def cell(i: int) -> str:
+            combo = (judged[i].record or {}).get("combo")
+            return repr(combo_key(combo)) if isinstance(combo, dict) else "?"
+
+        notes = [f"cell {cell(i)}: {why}" for i, why in found.items()]
+        if ignored:
+            head = "have a metrics file their record says they never wrote: "
+            tail = ". Each loads as completed, with no metrics."
+        else:
+            head = "have no result: "
+            tail = ". Each loads as NaN, listed in `failures`."
+        warn_best_effort(
+            f"{len(found)} completed cell(s) of the sweep in "
+            f"{str(self.working_dir)!r} "
+            + head
+            + "; ".join(notes[:5])
+            + (" ..." if len(notes) > 5 else "")
+            + tail,
+            stacklevel=stacklevel + 1,
+        )
+
+    def _fail_cells_without_result(self, refused: dict[int, str], judged) -> None:
+        """For a workflow that ran here, fail each cell in ``refused`` (job
+        index: why its metrics file is not its record's), as a reload of the
+        sweep does: it is listed in ``failures`` with the reason, its value
+        leaves the dataset, and ``is_complete`` turns False (the run's
+        manifest in memory says failed; the file on disk is left alone)."""
+        from ._sweep_io import combo_key
+
+        listed = {f.get("combo") for f in self.failures}
+        for i, why in refused.items():
+            dir_ = self.multirun_working_dirs[i]
+            try:
+                key = combo_key(
+                    self._combo_of_cfg(self.cfgs[i], choices=self._job_choices(i), i=i)
+                )
+            except Exception:  # noqa: BLE001 - a cell mushin cannot key: by its record
+                key = combo_key(judged[i].record["combo"])
+            self._metrics_by_combo.pop(key, None)
+            if key not in listed:
+                self.failures.append(
+                    {"combo": key, "exception": why, "working_dir": str(dir_)}
+                )
+            combo = judged[i].record.get("combo")
+            if self._manifest is not None and isinstance(combo, dict):
+                self._manifest.mark(combo, dir=dir_.name, status="failed", error=why)
 
     @staticmethod
     def _sanitize_coordinate_for_xarray(

@@ -124,6 +124,33 @@ out of its grid may have its dir taken by another cell. A later resume reuses
 those results from there, and what a killed or failed resume leaves is read by
 the next.
 
+`working_dir/.mushin/` holds nothing else: for each result set aside, the
+cell's record and metrics file, as hard links where the filesystem has them
+(so they take no space of their own while the dir keeps the same files), else
+copies. `mushin.show` counts the results kept there that no cell dir records
+completed, in a line after its progress line, since a cell it lists as failed
+may still have its earlier result there. Deleting the folder while no run is
+under way is safe: only those results go, and a later resume computes their
+cells again.
+
+A completed cell's result is the metrics file its record wrote: the record
+holds that file's digest. A different file beside it (a write cut short, or
+one written over it since) is not the cell's result, whoever reads it:
+`load_from_dir` gives the cell NaN and lists it in `failures` with the reason,
+`show`, `best`, `diff` and the export list it as failed with no metrics, the
+MCP server serves its run without the file, and a resume runs the cell again,
+unless it reuses an earlier result set aside for it. A record from a mushin
+before 0.20 (or of a result with a value written as its text) names no
+digest, and its file is read as before. A record now also says its format
+(`"format": 1`: one task writes each cell's record and metrics file), so
+when it says its task returned None, a `mushin_metrics.json` beside it is
+no task's of that attempt: every reader ignores the file, with a warning,
+and the cell stays completed with no metrics. A record with no format
+(0.21.0 and earlier) is read as before, since there every task of a job of
+several wrote its own record, and one whose task returned None can stand
+beside the metrics file the first task wrote. Only `mushin_metrics.json` is
+judged: a file a task writes itself (a `metrics.pt`, say) loads as before.
+
 That holds when the cause was outside your code: a full disk, a lost node, a
 flaky download. If the fix is an edit to the task or to a project file its
 module imports (a helper, a constant), the completed cells were computed by

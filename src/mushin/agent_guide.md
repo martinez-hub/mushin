@@ -296,6 +296,12 @@ running, 10 not started; not finished`, and returns it as `.progress`. Go by
 that line, not by counting rows: only the cells this run has reached have
 rows (in a reused `working_dir`, an earlier run's cells are not listed until
 this run reaches each one), and the line counts the cells not started too.
+A last line, when there is one, counts the completed results a resume set
+aside under `.mushin/` that no cell directory records: a later resume
+reuses them, so a cell listed `failed` may still have its result there. A
+cell whose `mushin_metrics.json` is not the file its record wrote (a write
+cut short) is listed `failed`, with a warning; a resume does not reuse that
+file. One beside a record that says its task returned None is ignored.
 
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells
@@ -343,6 +349,9 @@ runs/compare-v1/
   multirun.yaml                the sweep's overrides
   mushin_sweep_manifest.json   every cell's status, written when the run ends
   mushin_jobs/                 submitit launchers: the jobs a run has not waited on or collected
+  .mushin/                     completed results a resume set aside, kept while no cell
+                               directory records them (safe to delete while no run is
+                               under way: a later resume then computes those cells again)
   0/, 1/, ...                  one directory per cell, holding:
     mushin_cell_status.json    completed, failed, skipped or running
     mushin_metrics.json        the dict the task returned (none if it returned None)

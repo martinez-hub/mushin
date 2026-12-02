@@ -750,7 +750,13 @@ def test_a_metrics_file_the_record_did_not_write_is_not_reused(tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # the next record is reused: no warning
         assert settle(("1", "0")) == {"v": 1.25}
-    with pytest.warns(UserWarning, match="is not the one the record says"):
+    said = (
+        f"resume: cell 'x=1': the metrics file beside its record in {str(bad)!r} "
+        "is not the one the record wrote (rewritten since, or a write cut "
+        "short), so it is not the cell's result; the cell runs instead of "
+        "being reused."
+    )
+    with pytest.warns(UserWarning, match=f"^{re.escape(said)}$"):
         assert settle(("1",)) is _COMPUTE
 
 

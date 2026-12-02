@@ -2674,9 +2674,9 @@ def test_a_cell_that_completes_after_a_load_counts_on_the_next_read(tmp_path):
     run = hydra_run_stamp(load_hydra_record(wd / "0" / ".hydra" / "hydra.yaml"))
     path = wd / "0" / "mushin_cell_status.json"
     record = json.loads(path.read_text())
-    record.update(run_id=run, combo={"x": 3})
+    written = write_metrics_sidecar(wd / "0", {"v": 3.0})
+    record.update(run_id=run, combo={"x": 3}, metrics=written)
     path.write_text(json.dumps(record))
-    write_metrics_sidecar(wd / "0", {"v": 3.0})
     assert wf.load_metrics("mushin_metrics.json") == {"v": [3.0, 4.0]}
 
 
@@ -2929,30 +2929,49 @@ def test_a_metrics_file_a_cell_wrote_and_lost_still_raises(tmp_path):
     assert "earlier mushin version" not in str(info.value)
 
 
+#: The fields a cell's record held in 0.19.0 (`write_cell_status` at that
+#: tag): run ids, snapshot stamps, the `no_metrics` flag, the `metrics`
+#: digest and `job_id` all came in 0.20.0.
+_RECORD_FIELDS_0_19 = (
+    "status",
+    "combo",
+    "attempt",
+    "config_hash",
+    "code_hash",
+    "code_deps",
+    "job_num",
+    "choices",
+    "budget_id",
+)
+
+
+def _from_before_runs(wd: Path) -> None:
+    """Make the sweep in ``wd`` one 0.19.0 wrote: no run named in its
+    multirun.yaml or its snapshots, and records of 0.19.0's fields alone (a
+    record that names no run beside a snapshot of the latest run is no
+    record of that run's)."""
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(ln for ln in lines if "mushin_run_id" not in ln))
+    for path in wd.glob("*/mushin_cell_status.json"):
+        record = json.loads(path.read_text())
+        kept = {k: v for k, v in record.items() if k in _RECORD_FIELDS_0_19}
+        path.write_text(json.dumps(kept))
+
+
 def test_a_record_from_before_the_flag_still_raises_with_a_hint(tmp_path):
     """A released version's record says nothing of a task that returned
     None, so it cannot tell that from a lost file: a reload raises, and says
     why."""
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "1" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    for key in ("no_metrics", "run_id"):
-        del record[key]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="No files.*earlier mushin version"):
         _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
 
 
 def test_the_earlier_version_hint_is_only_for_the_sidecar(tmp_path):
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "0" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    del record["run_id"]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="fit_metrics.pt") as info:
         _SometimesNone().load_from_dir(
             tmp_path, ["mushin_metrics.json", "fit_metrics.pt"]
@@ -2978,11 +2997,18 @@ def test_the_sidecar_may_be_named_as_a_path(tmp_path):
 
 
 def test_a_none_cell_whose_metrics_file_exists_loads_it(tmp_path):
-    """In a job of several tasks, one returning None can write its record
-    over that of the task that wrote the metrics: a file there still loads."""
+    """In a job of several tasks of 0.20.0 or 0.21.0, one returning None
+    could write its record over that of the task that wrote the metrics: a
+    file there still loads. Such a record has no ``format``: a record of
+    one writer per attempt says its task wrote no file, and one beside it
+    is ignored (`tests/test_recorded_metrics.py`)."""
     from mushin._sweep_io import write_metrics_sidecar
 
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
+    path = tmp_path / "1" / "mushin_cell_status.json"
+    record = json.loads(path.read_text())
+    del record["format"]  # as 0.21.0 wrote it
+    path.write_text(json.dumps(record))
     write_metrics_sidecar(tmp_path / "1", {"v": 2.0})
     loaded = _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
     assert loaded.to_xarray()["v"].values.tolist() == [1.0, 2.0]

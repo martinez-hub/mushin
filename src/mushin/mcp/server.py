@@ -26,10 +26,7 @@ from mushin._hydra_yaml import load_hydra_record
 from mushin._resume import (
     STATUS_FILE,
     read_cell_status,
-    record_of_another_run,
-    record_predates,
     sidecar_job_fields,
-    snapshot_run_stamp,
 )
 from mushin._sweep_io import (
     MANIFEST_FILE,
@@ -282,29 +279,116 @@ def _within_root(target: Path, root: Path | None) -> bool:
 
 
 def _metrics_are_its_own(
-    run_dir: Path, hydra_yaml: Path, root: Path | None = None
-) -> bool:
-    """Whether a run dir's ``mushin_metrics.json`` is the result of the job
-    whose ``.hydra/`` snapshot is beside it, as a reload judges it: its
-    record is completed, and is that job's run's, not an earlier run's left
-    when the job died before its first record (#407). A dir with no record
-    (a plain Hydra run, or a sweep from before records) keeps its file.
-    The record and hydra.yaml are read only within ``root`` (resolving
-    symlinks), as `_job_sort_key` reads them: one outside is not read, and
-    the metrics it would vouch for are not served (#409)."""
+    run_dir: Path,
+    hydra_yaml: Path,
+    root: Path | None = None,
+    latest_run: str | None = None,
+    cfg: Any = None,
+) -> tuple[bool, dict | None, str | None, str | None]:
+    """``(serve, record, why, note)``: whether a run dir's
+    ``mushin_metrics.json`` may be served as the result of the job whose
+    ``.hydra/`` snapshot is beside it, as every reader of a sweep judges its
+    record (`judge_record`, with ``latest_run``, the run its sweep dir's
+    multirun.yaml names); the record read; when the file is not served for a
+    reason the run's ``errors`` should give, that reason; and, when it is
+    served beside a config of another run, what the run's ``errors`` say of
+    that config.
+
+    The file is served when the record stands for the snapshot's job and is
+    completed (the caller then checks the file is the one it wrote,
+    `metrics_not_recorded`). A record that does not stand is another run's
+    (an earlier run's job died before its first record, #407, or a late job
+    or a copy that lost its files' times left it beside the latest run's
+    snapshot), and one keyed by its record is of another cell than the
+    snapshot's config (``cfg``, the run's config.yaml as read), unless that
+    config holds the record's cell: neither is paired with a config of
+    another cell (`_config_is_cell`). That config is another run's snapshot,
+    compared on its swept values alone (comparing the rest would need it
+    resolved, which the server does not do), so ``note`` says its other
+    values may not be those that computed the metrics. A dir with no
+    record (a plain Hydra run, or a sweep from before records) keeps its
+    file. The record and hydra.yaml are read only within ``root``
+    (resolving symlinks), as `_job_sort_key` reads them: one outside is not
+    read, and the metrics it would vouch for are not served (#409)."""
+    from mushin._sweep_io import judge_record
+
     if not (
         _within_root(run_dir / STATUS_FILE, root) and _within_root(hydra_yaml, root)
     ):
-        return False
-    record = read_cell_status(run_dir)
+        return False, None, None, None
+    judged = judge_record(run_dir, hydra_yaml, latest_run=latest_run)
+    record = judged.record
     if record is None:
-        return True
+        return True, None, None, None
+    if not judged.stands:
+        return (
+            False,
+            record,
+            "the record beside it is another run's than this run's snapshot, so "
+            "it is not this run's result",
+            None,
+        )
     if record.get("status") != "completed":
-        return False
-    return not (
-        record_predates(run_dir, hydra_yaml)
-        and record_of_another_run(record, snapshot_run_stamp(hydra_yaml))
+        return False, record, None, None
+    if not judged.keyed_by_record:
+        return True, record, None, None
+    if not _config_is_cell(cfg, record.get("combo")):
+        return (
+            False,
+            record,
+            "the record beside it is of another cell than this run's config (its "
+            "job ended before its runner started), so it is not this run's result",
+            None,
+        )
+    from mushin._resume import snapshot_run_stamp
+
+    note = (
+        f"this config is run {snapshot_run_stamp(hydra_yaml)!r}'s snapshot, while "
+        f"the metrics served with it are run {record.get('run_id')!r}'s, of the "
+        "same cell: its values other than the swept ones may differ from the "
+        "config that computed them"
     )
+    return True, record, None, note
+
+
+def _config_is_cell(cfg: Any, combo: Any) -> bool:
+    """Whether a run's config holds the cell ``combo`` (a record's): each of
+    its swept values at its key, as the config is written (an interpolation
+    is not resolved, and a config-group choice is not in the composed
+    config, so either reads as another cell's, and is not paired)."""
+    from mushin._resume import same_cell
+
+    if cfg is None or not isinstance(combo, dict):
+        return False
+    try:
+        node_of = cfg if isinstance(cfg, dict) else OmegaConf.to_container(cfg)
+        values = {}
+        for key in combo:
+            node = node_of
+            for part in str(key).split("."):
+                node = node[part]
+            values[key] = node
+    except Exception:  # noqa: BLE001 - a key the config lacks, or a list root
+        return False
+    return same_cell(combo, values)
+
+
+def _latest_runs(rootp: Path | None):
+    """A function giving the run a sweep dir's multirun.yaml names (None
+    for none, or one outside ``rootp``), each read once."""
+    from mushin._sweep_io import _read_multirun, _run_stamp
+
+    known: dict[Path, str | None] = {}
+
+    def latest(sweep_dir: Path) -> str | None:
+        if sweep_dir not in known:
+            cfg = None
+            if _within_root(sweep_dir / "multirun.yaml", rootp):
+                cfg = _read_multirun(sweep_dir)
+            known[sweep_dir] = None if cfg is None else _run_stamp(cfg)
+        return known[sweep_dir]
+
+    return latest
 
 
 def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
@@ -317,11 +401,16 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 
     A file of a run that cannot be read does not make the experiment
     unqueryable: the run is served without it, and its ``errors`` say which
-    file and why (`_unreadable` serves them). A cell two run dirs of a
-    sweep hold is served once (`_one_per_cell`)."""
+    file and why (`_unreadable` serves them). So is a metrics file that is
+    not the one its run's record wrote (`metrics_not_recorded`: a write cut
+    short, a file rewritten since), which is not the run's result. A cell
+    two run dirs of a sweep hold is served once (`_one_per_cell`)."""
+    from mushin._sweep_io import metrics_not_recorded
+
     if not p.exists():
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
+    latest = _latest_runs(rootp)
     runs: list[Experiment] = []
     for hydra_dir in _one_per_cell(sorted(p.glob("**/.hydra")), rootp):
         run_dir = hydra_dir.parent
@@ -361,19 +450,36 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         # Workflow sweeps store their metrics in a JSON sidecar, not .pt files:
         # pure JSON, so no unpickling is involved.
         sidecar = run_dir / METRICS_FILE
-        if _within_root(sidecar, rootp) and _metrics_are_its_own(
-            run_dir, hydra_dir / "hydra.yaml", rootp
-        ):
+        serve, record, why, note = False, None, None, None
+        if _within_root(sidecar, rootp):
+            serve, record, why, note = _metrics_are_its_own(
+                run_dir, hydra_dir / "hydra.yaml", rootp, latest(run_dir.parent), cfg
+            )
+        if why is not None and sidecar.exists():
+            errors[_name(sidecar, run_dir)] = why
+        if serve:
             try:
-                metrics[sidecar.stem] = _restore_nonfinite(
-                    json.loads(sidecar.read_text(encoding="utf-8"))
-                )
+                text = sidecar.read_text(encoding="utf-8")
+                # Read once: the text checked is the text parsed.
+                not_its = metrics_not_recorded(run_dir, record, text)
+                if not_its is not None:
+                    errors[_name(sidecar, run_dir)] = not_its.why
+                else:
+                    metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
+                    if note is not None:
+                        errors[_name(cfg_file, run_dir)] = note
             except FileNotFoundError:
                 pass  # a run that wrote no metrics file
             # A file that cannot be read, or is not JSON (bytes that are not
-            # UTF-8 included; RecursionError for one nested too deep).
+            # UTF-8 included; RecursionError for one nested too deep). One
+            # its record disowns (bytes that are not text cannot match the
+            # digest it names; a task that returned None wrote no file) says
+            # so instead.
             except (OSError, ValueError, RecursionError) as error:
-                errors[_name(sidecar, run_dir)] = _reason(error)
+                not_its = metrics_not_recorded(run_dir, record)
+                errors[_name(sidecar, run_dir)] = (
+                    _reason(error) if not_its is None else not_its.why
+                )
         ckpts = [
             str(c.resolve())
             for c in run_dir.glob("**/*.ckpt")
@@ -660,7 +766,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         failure = {
             "combo": key,
             "dir": where.name,
-            "error": entry.get("error") if current else None,
+            # A completed cell whose metrics file is not its record's has no
+            # result (`_scan`): its reason, as a reload's `failures` give it.
+            "error": cell.get("refused") or (entry.get("error") if current else None),
         }
         tb = where / "mushin_error.txt"
         if tb.exists() and _within_root(tb, rootp):
