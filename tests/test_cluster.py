@@ -128,6 +128,10 @@ def test_seed_everything_per_rank_persists_seed(monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RANK", "3")
+    # Lightning's seed_everything writes these into os.environ; setting them
+    # through monkeypatch first restores them after the test.
+    monkeypatch.setenv("PL_GLOBAL_SEED", "0")
+    monkeypatch.setenv("PL_SEED_WORKERS", "0")
     from mushin.lightning import seed_everything_per_rank
 
     seed = seed_everything_per_rank(1000)

@@ -193,6 +193,14 @@ dev = [
     "pytest >= 7.0.0",
     "hypothesis>=6.161.6",
     "pytest-xdist >= 3.0",
+    # Shuffles the test order when asked (`--random-order-bucket`, with
+    # `--random-order-seed` to replay one), and only then: one CI test leg
+    # and the nightly workflow run the suite shuffled, to find tests that
+    # pass only after another one. 1.1.1: the first release that works with
+    # `-p no:cacheprovider`, which every suite run passes; 1.1.0 and earlier
+    # read the cache plugin's `--failed-first` option at collection and fail
+    # the run ("no option named 'failedfirst'"), shuffled or not.
+    "pytest-random-order >= 1.1.1",
     "towncrier >= 23.11",
     "matplotlib >= 3.8.4",  # the `viz` extra's floor (explained there)
     "netCDF4 >= 1.7.0",
@@ -239,7 +247,7 @@ mushin = ["py.typed", "agent_guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers (_docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks); tests/plugins: hydra_plugins test sweeper
+pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers and the leak guard (_global_state, _docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks); tests/plugins: hydra_plugins test sweeper
 addopts = "-m 'not real_data'"
 markers = [
     "real_data: end-to-end checks that download a real dataset/model (deselected by default; run with -m real_data)",

@@ -266,7 +266,8 @@ def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
     """A mushin sweep whose task trains with HydraDDP on two ranks: each cell
     completes with both ranks in its process group, rank 1 is started from
     that cell's own saved config, the metrics file is written once, by rank
-    0, and the sweep reloads from its directory as it ran."""
+    0, no process group is left once the sweep returns, and the sweep
+    reloads from its directory as it ran."""
     from _ddp_tasks import RankNamedMetricsCallback
 
     trainer = builds(
@@ -289,6 +290,10 @@ def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
     )
     wf = _TrainsOnTwoRanks(config)
     wf.run(seed=multirun([0, 1]), working_dir=str(wd))
+    # Rank 1 exited with each cell; the group must not outlive it in this
+    # process, the driver's, where a later collective (the torchmetrics sync
+    # in `compare`) failed on the exited peer.
+    assert not torch.distributed.is_initialized()
     ran = wf.to_xarray()
     assert ran["world_size"].values.tolist() == [2.0, 2.0]
     assert ran["val"].values.tolist() == [1.0, 1.0]

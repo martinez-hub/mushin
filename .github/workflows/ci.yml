@@ -112,7 +112,9 @@ jobs:
           - { os: ubuntu-latest, python-version: "3.14" }
           - { os: windows-latest, python-version: "3.14" }
           - { os: macos-latest, python-version: "3.14" }
-          - { os: ubuntu-latest, python-version: "3.15" }
+          # This leg runs the suite in a shuffled order (the "Choose the test
+          # order" step); every other leg keeps the fixed one.
+          - { os: ubuntu-latest, python-version: "3.15", order: shuffled }
           - { os: windows-latest, python-version: "3.15" }
           - { os: macos-latest, python-version: "3.15" }
 
@@ -135,8 +137,30 @@ jobs:
         # here instead. The read without libyaml is tested on every leg by
         # tests/test_no_libyaml.py, which hides libyaml from a subprocess.
         run: uv run --no-sync python -c "import sys, yaml; sys.exit(0 if yaml.__with_libyaml__ else 'PyYAML was built without libyaml')"
+      # One leg shuffles the order of the tests within each test module
+      # (pytest-random-order), so a test that passes only after another one,
+      # or fails after one that leaves state behind, fails here rather than
+      # in the next reordering. The seed comes from the commit under test: a
+      # re-run of the job replays the same order, and each new commit draws
+      # a new one. Serial, like every leg (no xdist), so the order the seed
+      # names is the order the tests ran in. `CI=true` in the reproduce
+      # command: Hypothesis's examples depend on it (under CI it loads its
+      # `ci` profile, derandomized, which `fast` inherits there). The
+      # nightly workflow shuffles across modules too, with a fresh seed.
+      - name: Choose the test order
+        id: order
+        if: matrix.order == 'shuffled'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          seed=$((16#${HEAD_SHA:0:8}))
+          args="--random-order-bucket=module --random-order-seed=$seed"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "Test order: $args (the seed is the first 8 hex digits of $HEAD_SHA)"
+          echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
       - name: Run tests
-        run: uv run --extra eval --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+        run: uv run --extra eval --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
 
   inspect-ai-adapter:
     needs: changes

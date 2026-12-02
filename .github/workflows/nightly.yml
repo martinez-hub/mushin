@@ -1,0 +1,242 @@
+name: Nightly
+
+# Two runs of the suite each night that a pull request cannot afford:
+#
+# - `random-order` runs it once in an order shuffled across all modules
+#   (pytest-random-order's `global` bucket), with a fresh seed each night. A
+#   PR's CI shuffles on one leg only, within each module, with a seed fixed
+#   by its commit, so it tries few orders; this tries a new one every night.
+#   A test that fails here and passes in the usual order depends on what ran
+#   before it. The leak guard (tests/_global_state.py) names the tests that
+#   leave process-global state behind; this finds the rest.
+# - `properties` runs it in the usual order under the `nightly` Hypothesis
+#   profile (tests/conftest.py): 1000 examples per property where a PR
+#   runs 10, drawn afresh each night where a PR's CI draws the same ones
+#   every time. Hypothesis saves a failing example to its database, which is kept
+#   between nights (actions/cache), so the example is tried first every
+#   night until it is fixed.
+#
+# Like latest-deps.yml, neither can block a merge. A failure files an issue,
+# one per kind (the `report` job), or comments on the open one.
+on:
+  schedule:
+    # Daily, at an hour outside the busiest for GitHub's runners.
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# Least privilege: the test jobs only read the repo. The `report` job alone
+# writes, and only issues.
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  random-order:
+    name: random-order (ubuntu-latest, 3.15)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Sync environment (Python 3.15)
+        run: uv sync --extra eval --extra detection --extra image --extra audio --python 3.15
+
+      - name: Choose tonight's seed
+        id: order
+        shell: bash
+        run: |
+          seed=$(uv run --no-sync python -c "import secrets; print(secrets.randbelow(2**32))")
+          args="--random-order-bucket=global --random-order-seed=$seed"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "Test order: $args"
+
+      # Serial: with workers, which test ran after which would depend on
+      # their timing, and the seed would not replay the order. `fast`, as in
+      # a PR: the point is the order, not more examples. CI being set,
+      # Hypothesis draws what a PR's CI draws (its built-in `ci` profile is
+      # the parent of `fast` there), so `CI=true` in the reproduce command.
+      # --check-allowances: the whole suite runs here, so a leak-guard
+      # allowance (tests/_global_state.py) whose module was imported but
+      # whose change never happened is stale, and fails the run.
+      # The step's own timeout, under the job's, leaves time for the report.
+      - name: Run the suite in a shuffled order
+        id: tests
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider --check-allowances ${{ steps.order.outputs.args }} 2>&1 | tee pytest.log
+
+      - name: Write the failure report
+        if: failure()
+        shell: bash
+        env:
+          KIND: random-order
+          LEG: random-order (ubuntu-latest, Python 3.15)
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPRODUCE: CI=true uv run --extra eval --extra detection --extra image --extra audio --python 3.15 pytest tests/ --hypothesis-profile fast -p no:cacheprovider --check-allowances ${{ steps.order.outputs.args }}
+        run: uv run --no-project python scripts/nightly_report.py
+
+      - name: Upload the failure report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-report-random-order
+          path: nightly-report/
+
+  properties:
+    name: properties (${{ matrix.os }}, ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python-version: "3.11" }
+          - { os: ubuntu-latest, python-version: "3.15" }
+          - { os: windows-latest, python-version: "3.15" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Sync environment (Python ${{ matrix.python-version }})
+        run: uv sync --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }}
+
+      # The example database Hypothesis keeps in .hypothesis/examples (the
+      # `nightly` profile's default), from the newest earlier night of this
+      # job, OS and Python. Each night saves its own entry (the key holds
+      # the run), even when the tests fail: that is when it holds something.
+      - name: Restore the Hypothesis example database
+        uses: actions/cache/restore@v6
+        with:
+          path: .hypothesis/examples
+          key: hypothesis-${{ github.job }}-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            hypothesis-${{ github.job }}-${{ runner.os }}-py${{ matrix.python-version }}-
+
+      # The usual order, on every core. No run-wide --hypothesis-seed: with
+      # one, Hypothesis neither reads nor writes its database (hypothesis
+      # core.py gives such a run no database key), and replaying a failing
+      # example until it is fixed is what the database is kept for. Each
+      # failure prints its own @reproduce_failure line instead (print_blob).
+      # --durations=25: xdist spreads tests, not examples, so the slowest
+      # single property bounds the run; one that alone takes over about 30
+      # minutes gets a `max_examples` of its own.
+      # The database's directory is made first, so that a first night with
+      # nothing to save still saves it, empty, rather than warning.
+      - name: Run the suite under the nightly Hypothesis profile
+        id: tests
+        timeout-minutes: 225
+        shell: bash
+        run: |
+          mkdir -p .hypothesis/examples
+          uv run --no-sync pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n auto --durations=25 2>&1 | tee pytest.log
+
+      - name: Save the Hypothesis example database
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: .hypothesis/examples
+          key: hypothesis-${{ github.job }}-${{ runner.os }}-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload the Hypothesis example database
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hypothesis-db-${{ runner.os }}-py${{ matrix.python-version }}
+          path: .hypothesis/examples
+          include-hidden-files: true
+
+      - name: Write the failure report
+        if: failure()
+        shell: bash
+        env:
+          KIND: properties
+          LEG: properties (${{ matrix.os }}, Python ${{ matrix.python-version }})
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPRODUCE: uv run --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n auto --durations=25
+          DATABASE: hypothesis-db-${{ runner.os }}-py${{ matrix.python-version }}
+        run: uv run --no-project python scripts/nightly_report.py
+
+      - name: Upload the failure report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nightly-report-properties-${{ runner.os }}-py${{ matrix.python-version }}
+          path: nightly-report/
+
+  # One job files the issues, after every leg, so that legs failing on the
+  # same night add to one issue instead of racing to open one each. A
+  # scheduled job whose failure shows only in the Actions tab is a job
+  # nobody reads (latest-deps.yml files its issues the same way).
+  report:
+    needs: [random-order, properties]
+    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: nightly-report-*
+          merge-multiple: true
+          path: nightly-report
+
+      - name: File or update an issue per failing kind
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RANDOM_ORDER: ${{ needs.random-order.result }}
+          PROPERTIES: ${{ needs.properties.result }}
+        run: |
+          # $1 the kind (the reports' file prefix), $2 its job's result,
+          # $3 the label, $4 the title, $5 what failing means, $6 triage.
+          file() {
+            [ "$2" = failure ] || return 0
+            shopt -s nullglob
+            local reports=(nightly-report/"$1"--*.md)
+            local details
+            if [ ${#reports[@]} -gt 0 ]; then
+              details=$(cat "${reports[@]}")
+            else
+              details="No leg left a report (one may have failed before its first step): read the run log."
+            fi
+            # An issue or comment body holds at most 65536 characters.
+            details=${details:0:60000}
+            gh label create "$3" --force --color B60205 --description "$4"
+            local existing
+            existing=$(gh issue list --state open --label "$3" \
+              --json number --jq '.[0].number // empty')
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$(printf '%s\n' \
+                "Failed again ($4): $RUN_URL" "" "$details")"
+            else
+              gh issue create --title "$4" --label "$3" --body "$(printf '%s\n' \
+                "The scheduled \`Nightly\` run failed: $RUN_URL" "" \
+                "$5" "" "$details" "" "Triage:" "$6" "" \
+                "This issue is reused while it stays open: a later failing night comments here instead of opening another.")"
+            fi
+          }
+          file random-order "$RANDOM_ORDER" nightly-random-order \
+            "A test fails in a shuffled order" \
+            "The suite ran once in an order shuffled across modules (pytest-random-order, \`--random-order-bucket=global\`), with a fresh seed. A test that passes in the usual order and fails here depends on what ran before it: an earlier test left state behind, or this one relies on another's side effect." \
+            "$(printf '%s\n' \
+              "1. Rerun the reproduce command: the same seed gives the same order." \
+              "2. Find the test that ran before the failing one and changed what it reads (pytest-random-order prints the order with \`-v\`). The leak guard, tests/_global_state.py, already fails any test that leaves the working directory, the environment, Hydra's global state, OmegaConf's resolvers, PyYAML's tables or torch's process group changed; extend it if the state is another process-global kind." \
+              "3. Fix the test that leaves the state (or the code, if mushin leaks it), not the order." \
+              "If no test failed and the log ends with \"stale leak-guard allowances\", remove the entries it names from tests/_global_state.py: their library no longer makes that change.")"
+          file properties "$PROPERTIES" nightly-properties \
+            "A property fails under the nightly Hypothesis profile" \
+            "The suite ran under the \`nightly\` Hypothesis profile (tests/conftest.py): 1000 examples per property and a fresh random draw, where a PR's CI runs 10 fixed ones. A failure here is an input a PR's run has not tried. Hypothesis saved the failing example to its database, which this workflow keeps between nights, so every later night tries it first and fails again until it is fixed." \
+            "$(printf '%s\n' \
+              "1. Reproduce: add the test's \`@reproduce_failure\` line below as a decorator (with the Hypothesis version it names), or download the run's \`hypothesis-db-*\` artifact into \`.hypothesis/examples\` and rerun the failing test with \`--hypothesis-profile nightly\`." \
+              "2. Fix the code or the property, then add the failing input as an \`@example\` so a PR's run keeps it." \
+              "3. A timing failure (a timeout with no failing test) points at a slow property: lower its examples, do not raise the job's timeout.")"

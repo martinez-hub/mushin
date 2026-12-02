@@ -48,6 +48,31 @@ uv run --extra eval pytest tests/test_show.py -k mid_sweep \
     --hypothesis-profile fast -p no:cacheprovider
 ```
 
+The suite also runs shuffled (pytest-random-order). One CI test leg (Linux,
+the newest Python) shuffles the tests within each module, with a seed taken
+from the commit under test, so a re-run replays its order; the nightly
+workflow (`.github/workflows/nightly.yml`) shuffles across modules with a
+fresh seed each night. The leg prints its seed and the whole command in a
+notice; the nightly run puts them in the issue it files. Reproduce a failure
+with that command: the whole suite, serially, with the failing run's extras
+(the order is drawn over every collected test, so one file alone runs in
+another order):
+
+```bash
+CI=true uv run --extra eval --extra detection --extra image --extra audio \
+    pytest tests/ --hypothesis-profile fast -p no:cacheprovider \
+    --random-order-bucket=module --random-order-seed=<seed>
+```
+
+`CI=true` makes Hypothesis draw what CI drew: under CI it loads its
+derandomized `ci` profile, which `fast` inherits there. The nightly workflow
+also runs the suite in the usual order under the `nightly` Hypothesis profile
+(`tests/conftest.py`: 1000 examples per property, a fresh draw each night), on
+Linux with Python 3.11 and the newest, and on Windows; it keeps Hypothesis's
+example database between nights, so a failing example is tried first until it
+is fixed, and its issue lists every `@reproduce_failure(...)` line. Run that
+profile with `--hypothesis-profile nightly -n auto` (pytest-xdist).
+
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
 
@@ -274,6 +299,20 @@ therefore does not cover these, and you should not claim it does.
   fixture; the fixture is not autouse, so the marker alone does nothing (see
   `tests/test_workflows.py`). The benchmark task registry, by contrast, is
   restored after every test automatically.
+- **A test leaves process-global state as it found it.** The leak guard
+  (`tests/_global_state.py`, a plugin `tests/conftest.py` registers) compares
+  the working directory, `os.environ`, `HydraConfig`'s config, whether
+  `GlobalHydra` is initialized, the ConfigStore, OmegaConf's resolvers,
+  PyYAML's loader and dumper tables and torch's default process group
+  after each test, once the test's own fixtures (`monkeypatch` included) are
+  torn down, with what they were before, and fails the test that changed one,
+  naming each change. Put back what a test changes (`monkeypatch`, a fixture's
+  teardown, `try`/`finally`). Its allow-lists hold only what an import or a
+  first use changes once per process, each with its evidence and the modules
+  that make it; they are not for excusing a leak. The nightly shuffled run
+  passes `--check-allowances`, which fails on an allowance whose module was
+  imported but whose change never happened: remove such an entry. A test that leaks makes the suite pass only in the
+  order it happens to run in, which the shuffled runs above then break.
 
 ## Before you push
 

@@ -47,6 +47,26 @@ def _setup_environment() -> None:
         distributed.destroy_process_group()
 
 
+def _destroy_launched_process_group(cluster_environment: Any) -> None:
+    """Destroy the default process group if this rank launched the others
+    (the single-node subprocess path). Those ranks run one stage and exit,
+    so once the stage is over the group's peers are gone, while this
+    process goes on: in a sweep whose launcher runs jobs in the driver's
+    process, it is the driver. Lightning leaves the group in place, and a
+    later collective there (the torchmetrics sync in `compare`) failed on
+    the dead peer ("Connection closed by peer" over gloo).
+    `_setup_environment` destroys a stale group when the next job starts;
+    this does it when the job ends. Under an external
+    launcher (SLURM, torchrun) every rank is a process of its own, which
+    the scheduler ends, and the group is theirs."""
+    if cluster_environment is not None and (
+        cluster_environment.creates_processes_externally
+    ):
+        return
+    if distributed.is_available() and distributed.is_initialized():
+        distributed.destroy_process_group()
+
+
 def _hydra_run_dir_override(cwd) -> str:
     """The ``hydra.run.dir=`` override value for a re-launched rank: quoted as
     Hydra's own writer quotes (``workflows._hydra_quoted``: a dir name may hold
@@ -258,9 +278,11 @@ class _HydraReattachMixin:
             )
 
     def teardown(self) -> None:
-        """Additional teardown so consecutive Hydra multirun jobs start fresh."""
+        """Additional teardown so consecutive Hydra multirun jobs start fresh,
+        and no process group outlives the ranks this one launched."""
         super().teardown()
         _teardown()
+        _destroy_launched_process_group(self.cluster_environment)
 
 
 class HydraDDP(_HydraReattachMixin, DDPStrategy):
