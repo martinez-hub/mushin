@@ -54,6 +54,18 @@ Add an entry to your `claude_desktop_config.json`:
 All tools are read-only. The server never writes files, trains models, or
 launches sweeps.
 
+A metric's key is the path of keys to it, each as written, joined with `.`:
+`fit_metrics.accuracy` for the `accuracy` list of `fit_metrics.pt`, and
+`mushin_metrics.val.acc` for a workflow metric named `val.acc`. `get_metrics`'
+`metrics` filter takes a full key, or a leaf's own key (`val.acc`, not
+`acc`). Two different paths can give one key (`{"a.b": 1}` beside
+`{"a": {"b": 2}}`, or the keys `1` and `"1"`), in one run or across runs;
+such a key names no one metric, so `describe_experiment` and `get_metrics` list
+it under `ambiguous_metric_keys` with its paths, and leave it out of
+`metric_keys`, a filtered `per_run` and `reduced`. An unfiltered `per_run`
+still holds each run's metrics as written. Config keys follow the same rule,
+with `ambiguous_params` beside `swept_params`.
+
 A run whose config or metrics file cannot be read (cut short, damaged, or a
 pickle the server refuses to load) is still served, without that file, and
 says so: `get_config` gives the run's `config_error` (`config_errors`, by

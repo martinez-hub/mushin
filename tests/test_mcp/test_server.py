@@ -1260,3 +1260,91 @@ def test_a_dir_whose_metadata_escapes_the_root_serves_no_metrics(tmp_path, escap
         (run / ".hydra" / "hydra.yaml").symlink_to(outside / "hydra.yaml")
     out = _get_metrics(root / "exp", root=root)
     assert out["per_run"][0].get("mushin_metrics") is None
+
+
+def _pt_runs(base: Path, payloads, configs=None) -> Path:
+    """One run dir per payload, each holding it as ``fit_metrics.pt``."""
+    for i, payload in enumerate(payloads):
+        run = base / str(i)
+        (run / ".hydra").mkdir(parents=True)
+        cfg = {"lr": 0.1 * (i + 1)} if configs is None else configs[i]
+        OmegaConf.save(OmegaConf.create(cfg), run / ".hydra" / "config.yaml")
+        torch.save(payload, run / "fit_metrics.pt")
+    return base
+
+
+@pytest.mark.parametrize(
+    "payloads",
+    [
+        # Keys equal only as strings, in one run (where `_to_jsonable` merges
+        # them) and across two.
+        [{"per_class": {1: 0.5, "1": 0.7}}],
+        [{"per_class": {1: 0.5}}, {"per_class": {"1": 0.7}}],
+    ],
+)
+def test_keys_equal_only_as_strings_are_ambiguous(tmp_path, payloads):
+    """Two paths whose keys read the same as text give one key: it is served
+    under `ambiguous_metric_keys` with both paths, and in no metric key,
+    filtered `per_run` or reduction, where the two would read as one metric.
+
+    Regression: round 2 (D3). `{1: 0.5, "1": 0.7}` was flattened after
+    `_to_jsonable` had merged the two keys, so one value was served as the
+    metric, and the other was lost."""
+    from mushin.mcp.server import _describe_experiment, _get_metrics
+
+    base = _pt_runs(tmp_path / "exp", payloads)
+    paths = [["fit_metrics", "per_class", 1], ["fit_metrics", "per_class", "1"]]
+    described = _describe_experiment(base)
+    assert described["metric_keys"] == []
+    assert described["ambiguous_metric_keys"] == {"fit_metrics.per_class.1": paths}
+    out = _get_metrics(base, metrics=["1", "fit_metrics.per_class.1"], reduce="mean")
+    assert out["per_run"] == [{}] * len(payloads)
+    assert out["reduced"] == {}
+    assert out["ambiguous_metric_keys"] == {"fit_metrics.per_class.1": paths}
+
+
+def test_a_filter_matches_a_full_key_or_a_leafs_own_key(tmp_path):
+    """`metrics` names a leaf by its full key or by its own key, which may
+    hold a dot: "val.acc" picks the leaf written under "val.acc", and "acc",
+    the text after its last dot, picks nothing.
+
+    Regression: round 2 (D3). The filter read the text after a key's last
+    dot as the leaf's name, and `reduce` flattened the filtered keys again,
+    so a key ending in a dot lost it."""
+    from mushin.mcp.server import _get_metrics
+
+    base = _pt_runs(
+        tmp_path / "exp",
+        [{"val.acc": 0.5, "loss.": 2.0}, {"val.acc": 0.7, "loss.": 4.0}],
+    )
+    assert _get_metrics(base, metrics=["acc"])["per_run"] == [{}, {}]
+    out = _get_metrics(base, metrics=["val.acc", "loss."], reduce="mean")
+    assert out["per_run"] == [
+        {"fit_metrics.val.acc": 0.5, "fit_metrics.loss.": 2.0},
+        {"fit_metrics.val.acc": 0.7, "fit_metrics.loss.": 4.0},
+    ]
+    assert out["reduced"] == {
+        "fit_metrics.val.acc": pytest.approx(0.6),
+        "fit_metrics.loss.": pytest.approx(3.0),
+    }
+    out = _get_metrics(base, metrics=["fit_metrics.val.acc"])
+    assert out["per_run"] == [
+        {"fit_metrics.val.acc": 0.5},
+        {"fit_metrics.val.acc": 0.7},
+    ]
+
+
+def test_config_keys_two_paths_give_are_ambiguous_params(tmp_path):
+    """A config key two paths give is listed under `ambiguous_params`, with
+    its paths, rather than as one swept parameter mixing the two values; a
+    key that ends in a dot keeps it."""
+    from mushin.mcp.server import _describe_experiment
+
+    base = _pt_runs(
+        tmp_path / "exp",
+        [{"acc": 0.5}, {"acc": 0.7}],
+        configs=[{"opt.lr": 0.1, "seed.": 0}, {"opt": {"lr": 0.2}, "seed.": 1}],
+    )
+    out = _describe_experiment(base)
+    assert out["ambiguous_params"] == {"opt.lr": [["opt.lr"], ["opt", "lr"]]}
+    assert out["swept_params"] == {"seed.": [0, 1]}

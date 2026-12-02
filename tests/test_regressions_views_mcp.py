@@ -276,13 +276,15 @@ _LEAVES = st.one_of(
     st.text(max_size=5),
     st.booleans(),
 )
+# Keys biased to dots and short names, so that two paths join to one key
+# (`{"a.b": ..}` beside `{"a": {"b": ..}}`), a key ends in a dot, or is one.
+_KEYS = st.text("ab.", min_size=1, max_size=3) | st.text(min_size=1, max_size=5)
 _METRICS = st.dictionaries(
-    st.text(min_size=1, max_size=5),
+    _KEYS,
     st.recursive(
         _LEAVES,
         lambda inner: (
-            st.lists(inner, max_size=3)
-            | st.dictionaries(st.text(min_size=1, max_size=4), inner, max_size=3)
+            st.lists(inner, max_size=3) | st.dictionaries(_KEYS, inner, max_size=3)
         ),
         max_leaves=5,
     ),
@@ -291,14 +293,22 @@ _METRICS = st.dictionaries(
 )
 
 
-def _leaves(value, prefix=""):
-    """The dotted paths of a metrics payload's leaves, as the server lists
-    them in ``metric_keys``."""
+def _paths(value, path=()):
+    """The paths of a metrics payload's leaves: the keys from the top."""
     if isinstance(value, dict):
         for k, v in value.items():
-            yield from _leaves(v, f"{prefix}{k}.")
+            yield from _paths(v, (*path, k))
     else:
-        yield prefix.rstrip(".")
+        yield path, value
+
+
+def _scalar(leaf):
+    """What `reduce` reduces a leaf to: a number, or a list's last number."""
+    if isinstance(leaf, list) and leaf:
+        leaf = leaf[-1]
+    if isinstance(leaf, (int, float)) and not isinstance(leaf, bool):
+        return leaf
+    return None
 
 
 @_SETTINGS
@@ -306,13 +316,28 @@ def _leaves(value, prefix=""):
 # The reported input: a workflow sweep's cells, metrics in its JSON file
 # (78e8386, #109).
 @example(runs=[({"acc": 0.8}, True), ({"acc": 0.9}, True)])
+# A key that ends in a dot, or is one, kept as written: the server stripped
+# the dots ("mushin_metrics.." read "mushin_metrics"), as did this model.
+@example(runs=[({".": 0}, False)])
+@example(runs=[({"a.": 1}, True)])
+@example(runs=[({".": 1}, True)])
+# Two paths that join to one key, in one run and across two.
+@example(runs=[({"a.b": 1, "a": {"b": 2}}, True)])
+@example(runs=[({"a.b": 1}, True), ({"a": {"b": 2}}, True)])
 def test_mcp_serves_a_workflow_sweeps_metrics_file(tmp_path, runs):
     """Whatever metrics a workflow sweep's cells wrote to their JSON metrics
-    file, `get_metrics` serves each run's as written, `describe_experiment`
-    lists every one of their keys, and `show` reads the same values.
+    file, `get_metrics` serves each run's as written, and `show` reads the
+    same values. Each leaf's key is its path joined with '.', nothing
+    stripped: `describe_experiment` lists every key one path gives, and
+    every key two paths give (in one run or across runs) under
+    `ambiguous_metric_keys`, with its paths, and nowhere else; a filtered
+    `per_run` and `reduced` hold the other keys' leaves, by key.
 
     Regression: 0.9.0 (78e8386, #109): the server read only MetricsCallback
-    ``*.pt`` files, so a workflow sweep's runs reported no metrics."""
+    ``*.pt`` files, so a workflow sweep's runs reported no metrics. Round 2
+    (D3): keys were stripped of trailing dots, so `{".": 0}` was listed as
+    "mushin_metrics", and two paths that join to one key were served as one
+    metric."""
     exp = _fresh(tmp_path) / "exp"
     for i, (metrics, recorded) in enumerate(runs):
         d = _job(exp, str(i), {"x": i})
@@ -324,8 +349,38 @@ def test_mcp_serves_a_workflow_sweeps_metrics_file(tmp_path, runs):
             )
     out = _get_metrics(exp)
     assert [run["mushin_metrics"] for run in out["per_run"]] == [m for m, _ in runs]
-    keys = {f"mushin_metrics.{k}" for m, _ in runs for k in _leaves(m)}
-    assert set(_describe_experiment(exp)["metric_keys"]) == keys
+    # The model: each run's leaves as path tuples, grouped by joined key.
+    walks = [list(_paths({"mushin_metrics": m})) for m, _ in runs]
+    by_key: dict[str, set] = {}
+    for walk in walks:
+        for path, _ in walk:
+            by_key.setdefault(".".join(path), set()).add(path)
+    ambiguous = {k: ps for k, ps in by_key.items() if len(ps) > 1}
+    keys = set(by_key) - set(ambiguous)
+    described = _describe_experiment(exp)
+    assert set(described["metric_keys"]) == keys
+    served = described.get("ambiguous_metric_keys", {})
+    assert {k: {tuple(p) for p in ps} for k, ps in served.items()} == ambiguous
+    assert all(len(ps) == len(set(map(tuple, ps))) for ps in served.values())
+    # Filtered by every key one path gives: a leaf is kept when its full key,
+    # or its own key, is one of them, and no ambiguous key's leaf is.
+    wanted = sorted(keys)
+    chosen = [
+        {
+            ".".join(path): leaf
+            for path, leaf in walk
+            if ".".join(path) in keys
+            and (".".join(path) in wanted or path[-1] in wanted)
+        }
+        for walk in walks
+    ]
+    out = _get_metrics(exp, metrics=wanted, reduce="mean")
+    assert out["per_run"] == chosen
+    reduced = {
+        k for run in chosen for k, leaf in run.items() if _scalar(leaf) is not None
+    }
+    assert set(out["reduced"]) == reduced
+    assert out.get("ambiguous_metric_keys", {}) == served
     for row in mushin.show(exp).rows:
         # A metric named like a column `show` has (`x`, `status`) is renamed
         # there (the column tests pin that); the others keep their names.

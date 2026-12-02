@@ -11,6 +11,7 @@ import math
 import pickle
 import statistics
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -148,15 +149,49 @@ def _safe_load_pt(path: Path):
     return _data_only_load(path)
 
 
-def _flatten(value: Any, prefix: str = "") -> dict:
-    """Flatten a nested (already JSON-able) dict into dotted keys."""
-    out: dict[str, Any] = {}
+def _leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+    """Each leaf of a nested payload (a run's metrics, its config) with its
+    path: the keys from the top, as written. A mapping (a dict, a DictConfig)
+    is walked into, and has no leaves when empty; anything else, a list
+    among them, is a leaf."""
+    if OmegaConf.is_dict(value):
+        # resolve=False, as _to_jsonable: never evaluate an interpolation.
+        value = OmegaConf.to_container(value, resolve=False)
     if isinstance(value, dict):
         for k, v in value.items():
-            out.update(_flatten(v, f"{prefix}{k}."))
+            yield from _leaves(v, (*path, k))
     else:
-        out[prefix.rstrip(".")] = value
-    return out
+        yield path, value
+
+
+def _key(path: tuple) -> str:
+    """A leaf's key: its path's keys as ``str()`` gives them, joined with
+    '.', nothing stripped (as `mushin.show` names a column). Two paths can
+    give one key: ``("a.b",)`` and ``("a", "b")``, or ``(1,)`` and
+    ``("1",)``; `_ambiguous` finds those."""
+    return ".".join(str(k) for k in path)
+
+
+def _ambiguous(walks: list[list[tuple[tuple, Any]]]) -> dict[str, list]:
+    """``{key: [path, ...]}`` for each key that two distinct paths give,
+    within one run or across the runs (each walk one run's `_leaves`).
+
+    Such a key names no one leaf, so the tools serve it here rather than
+    under ``metric_keys``, in a filtered ``per_run`` or in ``reduced``,
+    where its values would read as one metric's. Refusing it would let one
+    odd key fail every tool; escaping it would rename every flat key with a
+    dot in it."""
+    paths: dict[str, list[tuple]] = {}
+    for walk in walks:
+        for path, _ in walk:
+            seen = paths.setdefault(_key(path), [])
+            if path not in seen:
+                seen.append(path)
+    return {
+        key: [_to_jsonable(list(path)) for path in found]
+        for key, found in sorted(paths.items())
+        if len(found) > 1
+    }
 
 
 def _job_sort_key(hydra_dir: Path, root: Path | None = None):
@@ -380,13 +415,28 @@ def _unreadable(exps: list[Experiment]) -> dict:
 
 
 def _describe_experiment(path: str | Path, root: str | Path | None = None) -> dict:
-    """Summarize swept params, metric keys, and run/checkpoint counts."""
+    """Summarize swept params, metric keys, and run/checkpoint counts. A key
+    that two distinct paths give (`_ambiguous`) is listed under
+    ``ambiguous_metric_keys`` (``ambiguous_params`` for the config) with
+    those paths, in place of ``metric_keys`` (``swept_params``)."""
     p = _resolve(path, root)
     exps = _load_runs(p, root)
+    metric_walks = [list(_leaves(e.metrics or {})) for e in exps]
+    ambiguous_metrics = _ambiguous(metric_walks)
     metric_keys = sorted(
-        {k for e in exps for k in _flatten(_to_jsonable(e.metrics or {}))}
+        {_key(path) for walk in metric_walks for path, _ in walk}
+        - set(ambiguous_metrics)
     )
-    flats = [_flatten(_to_jsonable(e.cfg)) for e in exps if e.cfg is not None]
+    cfg_walks = [list(_leaves(e.cfg)) for e in exps if e.cfg is not None]
+    ambiguous_params = _ambiguous(cfg_walks)
+    flats = [
+        {
+            _key(path): _to_jsonable(leaf)
+            for path, leaf in walk
+            if _key(path) not in ambiguous_params
+        }
+        for walk in cfg_walks
+    ]
     swept: dict[str, list] = {}
     if flats:
         for k in sorted(set().union(*flats)):
@@ -404,6 +454,10 @@ def _describe_experiment(path: str | Path, root: str | Path | None = None) -> di
         "swept_params": swept,
         "num_checkpoints": [len(e.ckpts) for e in exps],
     }
+    if ambiguous_metrics:
+        out["ambiguous_metric_keys"] = ambiguous_metrics
+    if ambiguous_params:
+        out["ambiguous_params"] = ambiguous_params
     unreadable = _unreadable(exps)
     if unreadable:
         out["unreadable"] = unreadable
@@ -428,20 +482,26 @@ def _as_scalar(value: Any):
     return None
 
 
-def _reduce_metrics(per_run: list[dict], how: str) -> dict:
+def _reduce_metrics(runs: list[list[tuple[tuple, Any]]], how: str) -> dict:
     """Reduce numeric metric leaves across runs by 'mean' or 'std'.
 
-    List-valued leaves (per-epoch sequences from MetricsCallback) are summarized
-    by their final element before reducing across runs.
+    ``runs`` holds each run's leaves as ``(path, leaf)`` (`_leaves`), none of
+    an ambiguous key, so a key names one path in every run: the leaves are
+    grouped by it, never by flattening again. List-valued leaves (per-epoch
+    sequences from MetricsCallback) are summarized by their final element
+    before reducing across runs.
     """
     if how not in {"mean", "std"}:
         raise ValueError(f"unknown reduce '{how}'; use 'mean' or 'std'")
-    flats = [_flatten(r) for r in per_run]
+    by_key: dict[str, list] = {}
+    for walk in runs:
+        for path, leaf in walk:
+            s = _as_scalar(_to_jsonable(leaf))
+            if s is not None:
+                by_key.setdefault(_key(path), []).append(s)
     out: dict[str, float] = {}
-    for k in sorted(set().union(*flats)):
-        vals = [s for f in flats if (s := _as_scalar(f.get(k))) is not None]
-        if not vals:
-            continue
+    for k in sorted(by_key):
+        vals = by_key[k]
         if how == "mean":
             out[k] = sum(vals) / len(vals)
         else:
@@ -457,24 +517,39 @@ def _get_metrics(
 ) -> dict:
     """Return per-run metrics, optionally filtered and reduced across runs.
 
-    ``metrics``, when provided, matches flattened metric leaves by full dotted
-    path (e.g. ``"metrics.accuracy"``) or trailing leaf name (e.g.
-    ``"accuracy"``), not by ``.pt`` filename stems.
+    ``metrics``, when provided, matches a metric leaf by its full key (e.g.
+    ``"fit_metrics.accuracy"``) or by its own key (``"accuracy"``; for a
+    leaf written under the key ``"val.acc"``, that is ``"val.acc"``, not
+    ``"acc"``), not by ``.pt`` filename stems; ``per_run`` then holds each
+    run's matching leaves by full key. A key that two distinct paths give
+    (`_ambiguous`) is left out of a filtered ``per_run`` and of ``reduced``,
+    and listed under ``ambiguous_metric_keys`` with its paths; an
+    unfiltered ``per_run`` holds each run's metrics as written.
     """
     p = _resolve(path, root)
     exps = _load_runs(p, root)
-    per_run = []
+    walks = [list(_leaves(e.metrics or {})) for e in exps]
+    ambiguous = _ambiguous(walks)
     wanted = set(metrics) if metrics is not None else None
-    for e in exps:
-        m = _to_jsonable(e.metrics or {})
-        if wanted is not None:
-            flat = _flatten(m)
-            m = {
-                k: v
-                for k, v in flat.items()
-                if k in wanted or k.rsplit(".", 1)[-1] in wanted
-            }
-        per_run.append(m)
+    chosen = [
+        [
+            (path, leaf)
+            for path, leaf in walk
+            if _key(path) not in ambiguous
+            and (
+                wanted is None
+                or _key(path) in wanted
+                or (bool(path) and str(path[-1]) in wanted)
+            )
+        ]
+        for walk in walks
+    ]
+    if wanted is None:
+        per_run = [_to_jsonable(e.metrics or {}) for e in exps]
+    else:
+        per_run = [
+            {_key(path): _to_jsonable(leaf) for path, leaf in walk} for walk in chosen
+        ]
     # Reduce over the RAW values, but cap what goes into the response:
     # thousand-point per-epoch curves would otherwise flood the caller's
     # context.
@@ -484,7 +559,9 @@ def _get_metrics(
         "per_run": [_cap_sequences(m) for m in per_run],
     }
     if reduce is not None:
-        result["reduced"] = _reduce_metrics(per_run, reduce)
+        result["reduced"] = _reduce_metrics(chosen, reduce)
+    if ambiguous:
+        result["ambiguous_metric_keys"] = ambiguous
     unreadable = _unreadable(exps)
     if unreadable:
         result["unreadable"] = unreadable
@@ -713,8 +790,11 @@ def create_server(root: str | Path | None = None):
 
     @mcp.tool()
     def describe_experiment(path: str) -> dict:
-        """Summarize an experiment: swept params, metric keys, run/ckpt counts,
-        and under `unreadable` any run file that could not be read, with why."""
+        """Summarize an experiment: swept params, metric keys (each leaf's
+        keys joined with '.'), run/ckpt counts, and under `unreadable` any
+        run file that could not be read, with why. A key two different
+        paths give (`{"a.b": 1}` and `{"a": {"b": 2}}`) is listed under
+        `ambiguous_metric_keys` (`ambiguous_params`) with its paths instead."""
         return _describe_experiment(path, rootp)
 
     @mcp.tool()
@@ -724,7 +804,10 @@ def create_server(root: str | Path | None = None):
         reduce: str | None = None,
     ) -> dict:
         """Per-run metrics, optionally reduced ('mean'/'std') across runs; a
-        metrics file that could not be read is listed under `unreadable`."""
+        metrics file that could not be read is listed under `unreadable`.
+        `metrics` keeps the leaves whose full key, or own key, it names. A
+        key under `ambiguous_metric_keys` is left out of a filtered
+        `per_run` and of `reduced`."""
         return _get_metrics(path, metrics, reduce, rootp)
 
     @mcp.tool()
