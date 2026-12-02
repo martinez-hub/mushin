@@ -27,9 +27,11 @@ import types
 import warnings
 from pathlib import Path
 
+import hypothesis
 import pytest
 from hydra.experimental.callback import Callback
 from hydra_zen import make_config, zen
+from hypothesis import strategies as st
 
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
@@ -44,6 +46,8 @@ from mushin._hydra import (
     resolve_version_base,
     store_config,
     version_base_kwargs,
+    yaml_config,
+    yaml_data,
     zen_resolves,
 )
 from mushin._zen import zen as mushin_zen
@@ -1493,6 +1497,96 @@ def test_the_users_node_limit_decides(tmp_path, monkeypatch):
             load_yaml(path)
     else:  # an OmegaConf without the limit reads it, as before
         assert len(load_yaml(path).ws) == 500
+
+
+_YAML_TEXT = st.text(alphabet="abcxyz019 ._-", max_size=8)
+_YAML_VALUES = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | _YAML_TEXT,
+    lambda inner: (
+        st.lists(inner, max_size=3)
+        | st.dictionaries(
+            st.from_regex(r"[a-z][a-z0-9_]{0,4}", fullmatch=True), inner, max_size=3
+        )
+    ),
+    max_leaves=10,
+)
+
+
+# `given` names a version_base in this module's tests.
+@hypothesis.given(
+    config=st.dictionaries(
+        st.from_regex(r"[a-z][a-z0-9_]{0,4}", fullmatch=True), _YAML_VALUES, max_size=4
+    )
+)
+def test_yaml_data_reads_the_values_omegaconf_builds_its_config_from(config):
+    """`yaml_data` parses a file as `OmegaConf.load` does, by OmegaConf's
+    own loader (moved and rewritten in OmegaConf 2.4.1): a config's values,
+    as the config it builds holds them."""
+    from omegaconf import OmegaConf
+
+    text = OmegaConf.to_yaml(OmegaConf.create(config)).encode()
+    built = OmegaConf.to_container(yaml_config(text, "w"), resolve=False)
+    assert yaml_data(text, "w") == built
+
+
+@pytest.mark.parametrize(
+    "text", ["x: 1e-3\n", "x: [1e5, .5, '1', 0x10, true, null]\n", "{a: {b: [c]}}\n"]
+)
+def test_yaml_data_reads_hand_written_yaml_as_omegaconf_does(text):
+    """OmegaConf's loader reads YAML 1.2's floats (``1e-3``), which PyYAML's
+    own reads as text."""
+    from omegaconf import OmegaConf
+
+    built = OmegaConf.to_container(yaml_config(text.encode(), "w"), resolve=False)
+    assert yaml_data(text.encode(), "w") == built
+
+
+def test_yaml_data_keeps_keys_equal_only_as_text():
+    """Which OmegaConf 2.4.1 builds no config from (2.3 does), and the MCP
+    server serves without those keys."""
+    text = b"1: a\n'1': b\nn: [{0: c, '0': d}]\n"
+    assert yaml_data(text, "w") == {1: "a", "1": "b", "n": [{0: "c", "0": "d"}]}
+    if hydra_at_least_14():  # OmegaConf 2.4.1, which hydra-core 1.4 requires
+        with pytest.raises(YamlReadError, match="KeyValidationError"):
+            yaml_config(text, "w")
+
+
+def test_yaml_data_reads_under_mushins_node_limit_or_the_users(monkeypatch):
+    """As `load_yaml` reads: a long list past OmegaConf 2.4.1's default
+    limit, unless the user set one, which then decides."""
+    from omegaconf import OmegaConf
+
+    text = OmegaConf.to_yaml(OmegaConf.create({"ws": list(range(12_000))})).encode()
+    assert len(yaml_data(text, "w")["ws"]) == 12_000
+    monkeypatch.setenv("OMEGACONF_MAX_YAML_EXPANDED_NODES", "100")
+    if _hydra._load_takes_node_limit():
+        with pytest.raises(YamlReadError, match="(?i)node"):
+            yaml_data(text, "w")
+    else:  # an OmegaConf without the limit reads it
+        assert len(yaml_data(text, "w")["ws"]) == 12_000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "just a string\n",
+        "",
+        "a: " + "[" * (YAML_MAX_NESTING + 1) + "]" * (YAML_MAX_NESTING + 1) + "\n",
+        "a: 1\na: 2\n",
+    ],
+    ids=["scalar", "empty", "too deep", "duplicate key"],
+)
+def test_yaml_data_refuses_what_yaml_config_refuses(text):
+    """No mapping or list at the top, YAML nested deeper than OmegaConf can
+    build a config from, and a key given twice, which OmegaConf's loader
+    refuses (PyYAML's keeps the last value)."""
+    for read in (yaml_config, yaml_data):
+        with pytest.raises(YamlReadError):
+            read(text.encode(), "w")
 
 
 def _nested(depth: int) -> str:

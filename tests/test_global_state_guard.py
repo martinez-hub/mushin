@@ -92,7 +92,13 @@ def test_hydra_config_leak():
 def test_global_hydra_leak():
     from hydra import initialize
 
-    initialize(config_path=None, version_base=None)  # never exited
+    from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+
+    # Not version_base=None: Hydra 1.4 deprecates the parameter, an error
+    # under HYDRA_DEPRECATION_WARNINGS_AS_ERRORS (the prerelease leg).
+    initialize(  # never exited
+        config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)
+    )
 
 
 def test_global_hydra_leak_was_put_back():
@@ -263,6 +269,43 @@ def test_hydras_own_resolvers_may_be_registered_and_replaced():
     assert leaks(_snapshot(), other) == [
         ("OmegaConf resolvers", "other", _MISSING, resolver)
     ]
+
+
+def test_the_resolver_allowances_are_those_a_sweep_makes_on_this_hydra(tmp_path):
+    """The resolvers the guard allows are exactly those a sweep registers
+    or replaces on the installed Hydra (Hydra 1.4 registers three that 1.3
+    does not): one this Hydra never registers would be stale, and fail the
+    nightly run's --check-allowances, and one missing would fail every test
+    that sweeps."""
+    from omegaconf.basecontainer import BaseContainer
+
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    class Sweep(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(y=float(x))
+
+    allowed = set(_global_state.RESOLVERS_ALLOWED)
+    table = dict(BaseContainer._resolvers)
+    try:
+        # Unregistered first, so that the sweep registering one is seen
+        # whether or not an earlier test in this process did.
+        for name in allowed:
+            BaseContainer._resolvers.pop(name, None)
+        before = dict(BaseContainer._resolvers)
+        Sweep().run(x=multirun([1, 2]), working_dir=str(tmp_path))
+        after = dict(BaseContainer._resolvers)
+    finally:
+        BaseContainer._resolvers.clear()
+        BaseContainer._resolvers.update(table)
+    changed = {
+        name
+        for name in before.keys() | after.keys()
+        if before.get(name) is not after.get(name)
+    }
+    assert changed == allowed
 
 
 def test_configs_may_be_added_or_stored_again_under_hydra_only():

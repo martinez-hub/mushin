@@ -1778,6 +1778,10 @@ def test_ctrl_c_leaves_the_launch(tmp_path, monkeypatch, mushin_local):
         gate.touch()
         for job in held:
             job.cancel(check=False)
+        # Reaped (`done()` polls each process) before the jobs are dropped: a
+        # job writes its record before its process exits, and a `Popen`
+        # collected while its process runs warns (ResourceWarning).
+        assert _until(lambda: all(job.done() for job in held))
 
 
 def test_cancel_leaves_a_local_launch_to_its_host(tmp_path, monkeypatch, mushin_local):
@@ -1995,6 +1999,16 @@ def left():
         ):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
+    # The launcher holds the `Popen` of each job a detached launch started
+    # here, and polls them only at the next such launch. Until then each
+    # one's return code is unset, whether its process was reaped above or
+    # waits as a zombie (a collect does not reap it), and dropped at the
+    # worker's exit it would warn that its process "is still running" (a
+    # ResourceWarning). Polled as the launcher polls them, each is reaped.
+    launcher = sys.modules.get("hydra_plugins.mushin_submitit.launcher")
+    held = getattr(launcher, "_HELD", None)
+    if held is not None:
+        held[:] = [p for p in held if p.poll() is None]
 
 
 def _detach(sweep, wd: Path, left: list, **run):
@@ -2757,6 +2771,8 @@ def test_another_process_collects_while_the_submitting_one_lives(tmp_path, left)
     finally:
         driver.kill()
         driver.wait()
+        # Its pipe too: one left to the collector warns (ResourceWarning).
+        driver.stdout.close()
     assert ds["v"].values.tolist() == [0.0, 1.0]
     assert _launches(wd) == []
 

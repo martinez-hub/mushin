@@ -20,8 +20,7 @@ import torch
 from omegaconf import OmegaConf
 
 from mushin.__main__ import guide_text
-from mushin._hydra import YamlReadError
-from mushin._hydra import load_yaml as load_from_yaml
+from mushin._hydra import YamlReadError, yaml_config, yaml_data
 from mushin._hydra_yaml import load_hydra_record
 from mushin._resume import (
     STATUS_FILE,
@@ -209,6 +208,69 @@ def _clash_reason(payload: Any) -> str | None:
         "keys equal only as text, which JSON would make one key, are left out "
         f"(each value is still in the file): {where}"
     )[:500]
+
+
+def _read_config(cfg_file: Path) -> tuple[Any, str | None]:
+    """A run's config as read (None when it cannot be), and why it is
+    served without it, or without some of its entries (`_clash_reason`),
+    or None when it is served whole.
+
+    OmegaConf 2.4.1 refuses to build a config whose mapping holds keys
+    equal only as text (``1`` beside ``"1"``), which OmegaConf 2.3 builds,
+    so Hydra 1.3 writes such a config. Read on 2.4.1, its YAML's own values
+    are served instead (`_values_beside_clashing_keys`), as 2.3's config
+    is: without those keys, which the reason names."""
+    # Read once (`load_yaml`'s contract): the bytes OmegaConf refuses are
+    # the bytes read as values.
+    try:
+        data = cfg_file.read_bytes()
+    except OSError as error:
+        return None, _reason(error)
+    try:
+        cfg = yaml_config(data, cfg_file)
+    # A config that cannot be read (half-written, too deep, refused by
+    # OmegaConf) must not make the whole experiment unqueryable; its run
+    # reports the error in place of a config.
+    except YamlReadError as error:
+        cfg = _values_beside_clashing_keys(data, cfg_file)
+        if cfg is None:
+            return None, _reason(error)
+    return cfg, _clash_reason(cfg)
+
+
+def _values_beside_clashing_keys(data: bytes, cfg_file: Path) -> Any:
+    """The values the YAML of a config OmegaConf refused holds
+    (`yaml_data`), when the only reason is keys equal only as text: it
+    holds such keys, and OmegaConf builds a config from the rest. Else
+    None, and the file stays unreadable, for OmegaConf's reason."""
+    try:
+        values = yaml_data(data, cfg_file)
+    except YamlReadError:
+        return None
+    if _clash_reason(values) is None:
+        return None
+    try:
+        OmegaConf.create(_without_clashing_keys(values))
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001 - OmegaConf refuses a config with errors of many types; the file is then unreadable, as it was
+        return None
+    return values
+
+
+def _without_clashing_keys(value: Any) -> Any:
+    """``value`` without the entries of any mapping in it whose keys are
+    equal only as text, the rest as it is (keys keep their types)."""
+    if isinstance(value, dict):
+        texts = [str(k) for k in value]
+        return {
+            k: _without_clashing_keys(v)
+            for k, v in value.items()
+            if texts.count(str(k)) == 1
+        }
+    if isinstance(value, list):
+        return [_without_clashing_keys(v) for v in value]
+    return value
 
 
 def _job_sort_key(hydra_dir: Path, root: Path | None = None):
@@ -418,16 +480,9 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         cfg_file = hydra_dir / "config.yaml"
         cfg = None
         if cfg_file.exists() and _within_root(cfg_file, rootp):
-            try:
-                cfg = load_from_yaml(cfg_file)
-            # A config that cannot be read (half-written, too deep, refused by
-            # OmegaConf) must not make the whole experiment unqueryable; its
-            # run reports the error in place of a config.
-            except (OSError, YamlReadError) as error:
-                errors[_name(cfg_file, run_dir)] = _reason(error)
-            else:
-                if (why := _clash_reason(cfg)) is not None:
-                    errors[_name(cfg_file, run_dir)] = why
+            cfg, why = _read_config(cfg_file)
+            if why is not None:
+                errors[_name(cfg_file, run_dir)] = why
         metrics: dict = {}
         # Only MetricsCallback-style metric files; never model weights (model.pt,
         # state_dict.pt, ...), which the server must not load.

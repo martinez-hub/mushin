@@ -56,6 +56,15 @@ TrainerConfig = builds(
 )
 
 
+def _output_dir(job: JobReturn) -> Path:
+    """The job's output directory, where Hydra saves its config and HydraDDP
+    starts the other ranks: its working directory only where Hydra changes
+    into it, which Hydra 1.3 does without a version_base (its deprecated 1.1
+    default), and no Hydra does with the version_base these tests pass."""
+    assert job.hydra_cfg is not None
+    return Path(job.hydra_cfg.hydra.runtime.output_dir)
+
+
 def task_fn(cfg: Any):
     trainer: Trainer = instantiate(cfg.trainer)
     module = instantiate(cfg.module)
@@ -135,13 +144,14 @@ def test_ddp_with_hydra_output_subdir(subdir):
 
     module = builds(SimpleLightningModule)
     Config = make_config(trainer=TrainerConfig, module=module, devices=2)
-    job = launch(Config, task_fn, overrides)
+    job = launch(
+        Config, task_fn, overrides, **version_base_kwargs(VERSION_BASE_DEFAULT)
+    )
 
     if subdir is None:
         subdir = ".hydra"
 
-    assert isinstance(job.working_dir, str)
-    cfg_file = Path(job.working_dir) / subdir / "config.yaml"
+    cfg_file = _output_dir(job) / subdir / "config.yaml"
     assert cfg_file.exists()
 
 
@@ -154,10 +164,14 @@ def test_ddp_with_hydra_subprocess_runs_correct_mode(testing, predicting):
     overrides = [f"+run_test={testing}", f"+run_predict={predicting}"]
     module = builds(SimpleLightningModule)
     Config = make_config(trainer=TrainerConfig, module=module, devices=2)
-    job = launch(Config, task_fn, overrides=overrides)
+    job = launch(
+        Config,
+        task_fn,
+        overrides=overrides,
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
+    )
 
-    assert isinstance(job.working_dir, str)
-    cfg_file_run = Path(job.working_dir) / ".hydra/config.yaml"
+    cfg_file_run = _output_dir(job) / ".hydra/config.yaml"
     assert cfg_file_run.exists()
     cfg_run = load_from_yaml(cfg_file_run)
 
@@ -166,8 +180,7 @@ def test_ddp_with_hydra_subprocess_runs_correct_mode(testing, predicting):
     assert "run_predict" in cfg_run
     assert cfg_run.run_predict == predicting
 
-    assert isinstance(job.working_dir, str)
-    cfg_file_subprocess = Path(job.working_dir) / ".pl_hydra_rank_1/config.yaml"
+    cfg_file_subprocess = _output_dir(job) / ".pl_hydra_rank_1/config.yaml"
     assert cfg_file_subprocess.exists()
     cfg_subprocess = load_from_yaml(cfg_file_subprocess)
 
@@ -281,6 +294,10 @@ def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
         enable_checkpointing=False,
         enable_progress_bar=False,
         callbacks=[builds(RankNamedMetricsCallback)],
+        # Lightning adds its own callbacks to the list it is given, while
+        # Hydra 1.4 hands a target the config's own containers read-only
+        # (ReadonlyConfigError): a plain list is the Trainer's own.
+        hydra_convert="all",
     )
     wd = tmp_path / "sweep"
     # HydraDDP starts rank 1 from the job's saved config, so `trainer` and
