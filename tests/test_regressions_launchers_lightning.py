@@ -692,16 +692,22 @@ def test_mushins_observer_stops_the_stage_never_this_process(monkeypatch):
 
 @pytest.mark.parametrize(
     ("backend", "public_abort", "aborted"),
-    [("nccl", True, True), ("nccl", False, False), ("gloo", True, False)],
-    ids=["nccl", "nccl-torch-before-2.7", "gloo"],
+    [
+        ("nccl", True, True),
+        ("nccl", False, False),
+        ("gloo", True, False),
+        ("gloo", False, False),
+    ],
+    ids=["nccl", "nccl-torch-before-2.7", "gloo", "gloo-torch-before-2.7"],
 )
 def test_rank_0s_group_is_aborted_over_nccl_only(
     monkeypatch, backend, public_abort, aborted
 ):
     """Aborting rank 0's group (so that a collective it waits in raises at
     once) goes through the public `ProcessGroup.abort`, over NCCL; where the
-    installed torch has none (before 2.7) nothing is called, and over gloo,
-    whose abort interrupts nothing pending, neither."""
+    installed torch has none (before 2.7) nothing is called (no private
+    call), and that is the case rank 0 warns of; over gloo, whose abort
+    interrupts nothing pending, neither, and no warning."""
     import mushin.lightning.launchers as L
 
     calls = []
@@ -711,6 +717,10 @@ def test_rank_0s_group_is_aborted_over_nccl_only(
 
             def abort(self):
                 calls.append("abort")
+        else:
+            # What an older torch has instead: private, and never called.
+            def _shutdown(self):
+                calls.append("_shutdown")
 
     import types
 
@@ -726,7 +736,10 @@ def test_rank_0s_group_is_aborted_over_nccl_only(
         ),
     )
     L._abort_rank_0_group()
-    assert (calls == ["abort"]) is aborted
+    assert calls == (["abort"] if aborted else [])
+    # Rank 0 says, once, that it cannot abort an NCCL group, and only then.
+    expected = backend == "nccl" and not public_abort
+    assert L._nccl_without_public_abort() is expected
 
 
 @pytest.mark.parametrize("how", ["reported", "exited", "observed", "timed-out"])

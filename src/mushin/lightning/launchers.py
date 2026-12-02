@@ -444,6 +444,12 @@ class _HydraReattachMixin:
         )
         self._before_process_group()
         super().setup_environment()
+        # The group is up: on rank 0 of the single-node path, whose observer
+        # aborts an NCCL group when a rank fails, say once if it cannot.
+        if isinstance(self.launcher, _HydraReattachLauncher) and (
+            _nccl_without_public_abort()
+        ):
+            _warn_no_nccl_abort_once()
 
     def _before_process_group(self) -> None:
         """What the strategy settles once this rank's place in the world is
@@ -593,7 +599,12 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     rank together, at a closing step, before its end hooks run, and rank 0
     reaps the ranks it started once the stage has returned: a rank that
     does not end cleanly (fails, crashes at exit, does not exit) fails the
-    stage, and no rank's failure kills rank 0's process (a sweep's driver).
+    stage, and mushin kills rank 0's process (a sweep's driver) for no
+    rank's failure. Over NCCL on a torch before 2.7, which has no public
+    `ProcessGroup.abort`, a rank that fails while rank 0 waits in a
+    collective releases rank 0 only at NCCL's timeout, whose watchdog may
+    end its process (rank 0 says so once): there, run such sweeps under a
+    submitit launcher, where each cell is a process of its own.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal
@@ -711,7 +722,12 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     ends as under ``HydraDDP``: every rank together, at a closing step at
     which rank 0's wait for the others is bounded by the strategy's
     ``timeout`` (Lightning's default is 30 minutes), and a rank that does
-    not end cleanly fails it, without killing rank 0's process.
+    not end cleanly fails it, without killing rank 0's process. Over NCCL
+    on a torch before 2.7, which has no public ``ProcessGroup.abort``, a
+    rank that fails while rank 0 waits in a collective releases rank 0 only
+    at NCCL's timeout, whose watchdog may end its process: there, run such
+    sweeps under a submitit launcher, where each cell is a process of its
+    own.
 
     On a single node, a Trainer runs one stage: a second (``fit`` then
     ``test``) raises a ``RuntimeError`` before it starts any rank. After the
@@ -779,20 +795,66 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
             )
 
 
+def _nccl_group_abort() -> Callable[[], None] | None:
+    """The public abort of this rank's process group when it is an NCCL one:
+    `ProcessGroup.abort` (torch 2.7 and later). None over another backend,
+    with no group, or on an older torch, which has no public one (only
+    private calls: `ProcessGroupNCCL._shutdown`, a 2.6 backend-class
+    `abort`, which mushin does not reach for)."""
+    if not (distributed.is_available() and distributed.is_initialized()):
+        return None
+    if distributed.get_backend() != "nccl":
+        return None
+    return getattr(distributed.group.WORLD, "abort", None)
+
+
+def _nccl_without_public_abort() -> bool:
+    """Whether this rank's process group is an NCCL one that the installed
+    torch gives no public way to abort (before 2.7)."""
+    return (
+        distributed.is_available()
+        and distributed.is_initialized()
+        and distributed.get_backend() == "nccl"
+        and getattr(distributed.group.WORLD, "abort", None) is None
+    )
+
+
+# Whether this process has said that its torch cannot abort an NCCL group.
+_WARNED_NO_NCCL_ABORT = False
+
+
+def _warn_no_nccl_abort_once() -> None:
+    """Say, once per process, what an NCCL group mushin cannot abort means
+    for a rank failing mid-collective, and what lifts it."""
+    global _WARNED_NO_NCCL_ABORT
+    if _WARNED_NO_NCCL_ABORT:
+        return
+    _WARNED_NO_NCCL_ABORT = True
+    from .._console import warn_best_effort
+
+    warn_best_effort(
+        "HydraDDP/HydraFSDP: this torch has no public `ProcessGroup.abort` "
+        "(torch 2.7 and later have one), so when a rank fails while rank 0 "
+        "waits for it in an NCCL collective, rank 0 is released only by "
+        "NCCL's timeout, whose watchdog may end rank 0's process: under a "
+        "launcher that runs jobs in it (Hydra's basic one), the sweep's "
+        "driver. torch 2.7 or later lifts this; on this torch, run such a "
+        "sweep under a submitit launcher, where each cell is a process of "
+        "its own, so that such an end takes one job, not the sweep."
+    )
+
+
 def _abort_rank_0_group() -> None:
     """Abort this rank's NCCL communicators, so that a collective it waits
     in for a rank that has died raises at once instead of waiting out
-    NCCL's timeout. Through the public `ProcessGroup.abort` (torch 2.7 and
-    later); an older torch has no public one, and the collective then
-    fails at NCCL's own timeout. Not over gloo, whose `abort` interrupts
+    NCCL's timeout. Through the public `ProcessGroup.abort` only (torch 2.7
+    and later); an older torch has none, the collective then fails at
+    NCCL's own timeout, and rank 0 said so once as its stage started
+    (`_warn_no_nccl_abort_once`). Not over gloo, whose `abort` interrupts
     nothing pending: there a peer's death fails a collective by itself, at
     once over gloo's TCP transport (Linux), and at the strategy's
     ``timeout`` over its libuv one (Windows, macOS)."""
-    if not (distributed.is_available() and distributed.is_initialized()):
-        return
-    if distributed.get_backend() != "nccl":
-        return
-    abort = getattr(distributed.group.WORLD, "abort", None)
+    abort = _nccl_group_abort()
     if abort is not None:
         abort()
 

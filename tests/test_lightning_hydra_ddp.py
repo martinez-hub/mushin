@@ -934,3 +934,30 @@ def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
     val = wf.to_xarray()["val"].values.tolist()
     assert np.isnan(val[0]) and val[1] == 1.0
     assert not torch.distributed.is_initialized()
+
+
+def test_a_torch_without_a_public_nccl_abort_is_said_once(tmp_path, monkeypatch):
+    """On a torch with no public `ProcessGroup.abort` (before 2.7), over
+    NCCL, rank 0 says once per process, as its first stage starts, that a
+    rank failing while it waits in an NCCL collective is bounded only by
+    NCCL's timeout, and what lifts it: not for each stage, nor each cell of
+    a sweep run in the driver's process. (NCCL is stood in for here: the
+    ranks run over gloo, and the check says its group is NCCL with no
+    abort.)"""
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    monkeypatch.setattr(L, "_nccl_without_public_abort", lambda: True)
+    monkeypatch.setattr(L, "_WARNED_NO_NCCL_ABORT", False)
+    trainer = _rank_trainer([], max_epochs=1, fast_dev_run=True)
+    wf = _FitsOnTwoRanks(
+        make_config(trainer=trainer, module=builds(SimpleLightningModule))
+    )
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        wf.run(seed=multirun([0, 1]), working_dir=str(tmp_path / "sweep"))
+    said = [str(w.message) for w in seen if "ProcessGroup.abort" in str(w.message)]
+    assert len(said) == 1, said
+    assert "torch 2.7" in said[0] and "submitit" in said[0]
+    assert wf.to_xarray()["val"].values.tolist() == [0.0, 1.0]
