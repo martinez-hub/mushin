@@ -460,6 +460,10 @@ def _score_array(name: str, raw) -> np.ndarray:
     out = np.empty(cells.shape, dtype=np.float64)
     for at, x in np.ndenumerate(cells):
         where = f"item {at[0]}" if len(at) == 1 else f"run {at[0]}, item {at[1]}"
+        if isinstance(x, np.ndarray) and x.ndim == 0:
+            # A 0-d array (a 0-d tensor, as _prepared gives it) stays one
+            # object in an object array: it is the score it holds.
+            x = x[()]
         if isinstance(x, (list, tuple, np.ndarray)):
             # numpy nests regular sequences into dimensions; one left as an
             # element means the runs differ in length, or a score is itself

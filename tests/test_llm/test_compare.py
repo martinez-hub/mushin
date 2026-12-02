@@ -880,6 +880,11 @@ _SCORE = st.one_of(
     st.floats(-1e6, 1e6).map(lambda f: (f, f)),
     st.fractions(-1000, 1000, max_denominator=1000).map(lambda q: (float(q), q)),
     st.floats(-1e3, 1e3, width=32).map(lambda f: (f, np.float32(f))),
+    st.floats(-1e3, 1e3, width=32).flatmap(
+        lambda f: st.sampled_from(
+            [torch.tensor(f), torch.tensor(f, dtype=torch.bfloat16), np.array(f)]
+        ).map(lambda x: (float(x), x))
+    ),
     # Numeric text, as a CSV's columns hold it, is read with float().
     st.tuples(st.floats(-1e6, 1e6), st.sampled_from(["str", "np_str", "bytes"])).map(
         lambda fk: (fk[0], _as_text(*fk))
@@ -916,6 +921,11 @@ _SCORE = st.one_of(
 @example(scores=[(TypeError, None), (1.0, 1.0)], form=list)
 # Numeric text, as a CSV holds it, is still read.
 @example(scores=[(0.8, "0.8"), (0.25, b"0.25")], form=list)
+# A 0-d tensor or array, which an object array holds as one object.
+@example(
+    scores=[(0.5, torch.tensor(0.5, dtype=torch.float64)), (0.25, np.array(0.25))],
+    form=list,
+)
 def test_compare_scores_reads_numbers_and_numeric_text_and_refuses_anything_else(
     scores, form
 ):
