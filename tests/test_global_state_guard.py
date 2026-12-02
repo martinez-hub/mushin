@@ -156,9 +156,13 @@ def test_restored_state_passes():
 
 @pytest.fixture
 def leaky_run(pytester):
-    pytester.makeconftest(_CONFTEST)
-    pytester.makepyfile(test_leaky=_LEAKY)
-    return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rE")
+    """The leaky tests, laid out as the suite is: the conftest in `tests/`,
+    below the rootdir. pytest before 8 sets up a rootdir conftest's autouse
+    fixtures before a plugin's, and the suite's conftest is not one."""
+    tests = pytester.mkdir("tests")
+    (tests / "conftest.py").write_text(_CONFTEST, encoding="utf-8")
+    (tests / "test_leaky.py").write_text(_LEAKY, encoding="utf-8")
+    return pytester.runpytest_subprocess("-p", "no:cacheprovider", "-rE", "tests")
 
 
 def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
@@ -171,7 +175,7 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
     errors = {
         line.split("::")[1].split(" ")[0]
         for line in leaky_run.outlines
-        if line.startswith("ERROR test_leaky.py::")
+        if line.startswith("ERROR tests/test_leaky.py::")
     }
     assert errors == {
         "test_environ_leak",

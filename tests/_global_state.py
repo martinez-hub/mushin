@@ -12,10 +12,12 @@ autouse fixture here compares that state after each test with what it was
 before and fails the test that changed it, naming each change.
 
 It is a pytest plugin (``pytest_plugins`` in ``conftest.py``), not a fixture
-of ``conftest.py`` itself: a plugin's autouse fixtures are set up before any
-conftest's or test module's, so this one is torn down after all of them,
-``monkeypatch`` and the other autouse fixtures included, and judges what the
-test leaves once its own fixtures have put back what they changed.
+of ``conftest.py`` itself: a plugin's autouse fixtures are set up before
+those of a conftest below the rootdir (``tests/conftest.py`` is one; pytest
+before 8 would set up a rootdir conftest's first) and of any test module, so
+this one is torn down after all of them, ``monkeypatch`` and the other
+autouse fixtures included, and judges what the test leaves once its own
+fixtures have put back what they changed.
 Importable as ``_global_state`` because pytest puts ``tests/`` on
 ``sys.path`` (``pythonpath`` in ``pyproject.toml``).
 
@@ -71,6 +73,11 @@ ENVIRON_SET_ALLOWED: dict[str, str] = {
         "mkdocs-material sets it when its theme is first imported, so that "
         "its notice prints once (material/templates/__init__.py); the docs "
         "tests load the theme through mkdocs's config"
+    ),
+    "PYDEVD_USE_FRAME_EVAL": (
+        "debugpy sets it, where it is unset, when imported "
+        "(debugpy/_vendored/force_pydevd.py), which ipykernel 6.4 (the dev "
+        "group's floor) does when the notebook tests start a kernel"
     ),
     "OMP_NUM_THREADS": (
         "Lightning's DDP launchers set it, where it is unset, at the first "
