@@ -687,7 +687,11 @@ def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job(monkeypatch
         trainer=_rank_trainer([builds(WriteOnPredictEnd)], limit_predict_batches=2),
         module=builds(Rank1FailsLateInPredict),
     )
-    with pytest.raises(RuntimeError, match="(?i)closed by peer|connection"):
+    # How gloo reports the dead peer depends on its transport: over TCP
+    # (Linux, macOS) the barrier sees the connection close; over libuv
+    # (Windows) the receive waits out the process group's timeout, which
+    # `_rank_trainer` sets, and reports that.
+    with pytest.raises(RuntimeError, match="(?i)closed by peer|connection|timed out"):
         launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
     assert not torch.distributed.is_initialized()
 

@@ -169,7 +169,10 @@ def test_a_fail_soft_cell_keeps_its_whole_traceback(tmp_path, message):
     raw = (wd / "0" / "mushin_error.txt").read_bytes().decode("utf-8")
     # Its first line names the run that wrote it (`split_error_file`).
     run, text = split_error_file(raw)
-    assert run is not None and raw.startswith(f"mushin run: {run}\n")
+    # The file is written as text, so on Windows its lines end in "\r\n".
+    assert (
+        run is not None and raw.partition("\n")[0].rstrip("\r") == f"mushin run: {run}"
+    )
     assert text.startswith("Traceback (most recent call last):")
     assert f"ValueError: {message}" in text
     assert "raise ValueError(_Raising.message)" in text
