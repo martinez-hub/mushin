@@ -679,6 +679,116 @@ def test_a_dataclass_config_holds_every_field_it_declares(default, maker):
         assert _cfg_missing_or_none(cfg, "width") is (default == "None")
 
 
+# --- a key that names a config group -----------------------------------------------
+
+
+def _experiment(model, other: int = 0):
+    """What `builds(_experiment, populate_full_signature=True)` configures:
+    a required `model`, and `other`."""
+
+
+def _primary(kind: str):
+    """A primary config of ``kind`` that has a `model` (a field it declares,
+    a key it holds, or its defaults list's entry) and `other: 0`."""
+    from hydra_zen import builds, make_config
+
+    defaults = {
+        "defaults names it": {"model": "small"},
+        "defaults names it as null": {"model": None},
+        "defaults names it optional": {"optional model": "small"},
+        "defaults names it absolute": {"/model": "small"},
+        "defaults names it at a package": {"model@model": "small"},
+        "defaults overrides it": [{"model": "small"}, {"override /model": "big"}],
+        "defaults loads one of its configs": "model/small",
+        "defaults names a group under it": {"model/encoder": "x"},
+    }
+    if kind in defaults:
+        entries = defaults[kind]
+        entries = entries if isinstance(entries, list) else [entries]
+        return make_config(model=None, other=0, hydra_defaults=["_self_", *entries])
+    return {
+        "a required field": lambda: make_config("model", other=0),
+        "a field with a default_factory": lambda: make_config(
+            model={"width": 2}, other=0
+        ),
+        "a field holding None": lambda: make_config(model=None, other=0),
+        "a required parameter of builds": lambda: builds(
+            _experiment, populate_full_signature=True
+        ),
+        "a dict's key": lambda: {"model": {"width": 1}, "other": 0},
+        "a DictConfig's key": lambda: OmegaConf.create(
+            {"model": {"width": 1}, "other": 0}
+        ),
+        "a dict's defaults name it": lambda: {
+            "defaults": ["_self_", {"model": "small"}],
+            "model": None,
+            "other": 0,
+        },
+    }[kind]()
+
+
+#: Each primary config `_primary` makes, and whether its defaults list names
+#: the group `model`, so that its override is not appended.
+_GROUP_PRIMARIES = {
+    "a required field": False,
+    "a field with a default_factory": False,
+    "a field holding None": False,
+    "a required parameter of builds": False,
+    "a dict's key": False,
+    "a DictConfig's key": False,
+    "a dict's defaults name it": True,
+    "defaults names it": True,
+    "defaults names it as null": True,
+    "defaults names it optional": True,
+    "defaults names it absolute": True,
+    "defaults names it at a package": True,
+    "defaults overrides it": True,
+    # A string entry is a config Hydra loads, not a group's entry: `+`.
+    "defaults loads one of its configs": False,
+    "defaults names a group under it": False,
+}
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("swept", [True, False], ids=["swept", "fixed"])
+@pytest.mark.parametrize("kind", list(_GROUP_PRIMARIES))
+def test_a_config_group_is_swept_or_fixed_over_any_primary(
+    tmp_path, restore_config_group, kind, swept
+):
+    """A key that names a config group (`model`, its options in the
+    ConfigStore) is swept or fixed by run() over a primary config that
+    declares a field of its name (required, a default_factory, None, a
+    required parameter of `builds`), holds it as a dict's or DictConfig's
+    key, or names the group in its defaults list in any of Hydra's forms:
+    each cell's task gets the option's config. Its override appends the
+    group (`+model=...`) unless the defaults list names it, where `+` would
+    add it twice ("appears more than once") and the override replaces its
+    entry. Regression: unreleased (found in review of the field and key
+    look-ups above): a declared field or held key took the `+` away, and
+    Hydra refused the override ("Could not override 'model'. No match in
+    the defaults list"), where main ran it; main also appended onto a
+    defaults list that names the group, and refused a DictConfig's key."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node={"width": 4})
+    store.store(group="model", name="big", node={"width": 8})
+    store.store(group="model/encoder", name="x", node={"depth": 1})
+    wd = _fresh(tmp_path) / "s"
+    passed = multirun(["small", "big"]) if swept else "big"
+    _taking("model", has_default=False)(_primary(kind)).run(
+        model=passed, working_dir=str(wd)
+    )
+    widths = [4, 8] if swept else [8]
+    seen = [_seen(wd, job) for job in range(len(widths))]
+    assert [cell["width"] for cell in seen] == widths
+    for job in range(len(widths)):
+        (text,) = [
+            t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("model=")
+        ]
+        assert text.startswith("+") is not _GROUP_PRIMARIES[kind], text
+
+
 class _Killed(BaseException):
     """A job's process killed: no handler of mushin's or Hydra's catches it,
     so the sweep stops where it is, as when its driver is killed."""
