@@ -458,8 +458,9 @@ def _pinned_working_dir(
 
     Refused, naming why: one that reads what only each job's config holds
     (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
-    parameter or config group, the job's overrides), since every cell is
-    written under the one dir; one the
+    parameter or config group, the job's overrides), however it writes it
+    out (a hash of it too), since every cell is written under the one dir;
+    one the
     sweep's config cannot resolve otherwise (an environment variable may be
     unset); one OmegaConf cannot parse; and one whose dir holds ``${``
     itself, which Hydra would resolve again. A compose that fails raises as

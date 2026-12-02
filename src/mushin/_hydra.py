@@ -28,7 +28,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
 #: Hydra's basic sweeper, as a config's ``hydra.sweeper._target_`` names it.
 #: mushin models the way it writes each job's overrides, and counts its grid.
@@ -900,24 +900,36 @@ def sweep_dir(
     spec here and each job's own in its config, but only in their swept
     entries: a dir named by the overrides with every swept key excluded,
     Hydra's idiom for one dir per sweep, is the same dir in every job. So
-    only the swept entries are marked, their value replaced by a token
-    (``seed=<token>``): Hydra 1.4's ``${hydra_override_dirname:}`` copies
-    an entry's text, unresolved, so a mark there shows as the token in the
-    dir, not as an error. Hydra 1.3 writes ``hydra.job.override_dirname``
-    from them as it composes (1.4 defines it by that resolver): with
+    only the swept entries are marked (``seed=${<mark>}``; Hydra 1.4's
+    ``${hydra_override_dirname:}`` resolves an entry it keeps, and so
+    fails on one). Hydra 1.3 writes ``hydra.job.override_dirname`` from
+    them as it composes (1.4 defines it by that resolver): with
     ``hydra.job.config.override_dirname.exclude_keys`` covering every swept
     key it holds only the fixed entries, the same in every job; else it is
-    marked. A dir whose text holds a mark, read without resolving it, read
-    one too.
+    marked.
+
+    A mark need not fail where it is read: a container written out
+    unresolved shows its text, and a resolver may hash, shorten or re-case
+    it (``${short:${hydra:overrides.task}}``), giving a dir that differs in
+    every job though no mark shows in it. So the dir is resolved twice,
+    with marks made afresh for the second, and one that differs between
+    the two reads what the marks stand for. Whatever reads none of them
+    resolves the same both times: the idiom, and a ``${now:...}``, which
+    Hydra caches in the config. A dir that differs between two resolutions
+    with the same marks (a resolver of the caller's own giving another
+    value each call) is taken as the first gives it, as one without marks
+    would be.
 
     Raises `UnresolvedSweepDir` where the sweep's config cannot resolve it,
     naming what it read that only each job's holds; a compose that fails
     raises as `launch` would."""
+    import secrets
+    import string
     import uuid
 
     from hydra.core.hydra_config import HydraConfig
     from hydra.types import RunMode
-    from omegaconf import OmegaConf
+    from omegaconf import OmegaConf, read_write
 
     with initialized(
         config,
@@ -958,32 +970,87 @@ def sweep_dir(
             excluded = None
         if not {override.key_or_group for _, override in swept} <= set(excluded or ()):
             per_job.append("hydra.job.override_dirname")
-        marks = {}
-        for i, _ in swept:
-            token = f"mushin_per_job_{uuid.uuid4().hex}"
-            marks[token] = "hydra.overrides.task"
-            cfg.hydra.overrides.task[i] = f"{task[i].partition('=')[0]}={token}"
-        for key in per_job:
-            mark = f"mushin_per_job_{uuid.uuid4().hex}"
+        # Where each per-job value sits, and how to mark it there: an
+        # interpolation of a key no config has.
+        sites: list[tuple[str, Callable[[str], None]]] = [
+            (
+                "hydra.overrides.task",
+                functools.partial(_mark_entry, cfg, i, task[i].partition("=")[0] + "="),
+            )
+            for i, _ in swept
+        ]
+        sites += [(key, functools.partial(_mark_key, cfg, key)) for key in per_job]
+        tokens: dict[int, str] = {}
+
+        def mark(which: Iterable[int]) -> None:
+            """Fresh marks at the sites ``which``: random from their first
+            character, so that a resolver keeping only a part of one (a
+            truncation) still keeps a part that differs."""
+            with read_write(cfg), read_write(cfg.hydra):
+                for site in which:
+                    token = secrets.choice(string.ascii_letters) + uuid.uuid4().hex
+                    try:
+                        sites[site][1](f"${{{token}}}")
+                    except Exception:  # noqa: BLE001 - nothing can read it there
+                        continue
+                    tokens[site] = token
+
+        def resolve() -> str:
+            HydraConfig.instance().set_config(cfg)
+            marks = {token: sites[site][0] for site, token in tokens.items()}
             try:
-                # Added where the sweep's config lacks it (a key a `+x=...`
-                # sweep appends), so that a read of it names it too.
-                OmegaConf.update(cfg, key, f"${{{mark}}}", merge=False, force_add=True)
-            except Exception:  # noqa: BLE001 - nothing can read it there
-                continue
-            marks[mark] = key
-        HydraConfig.instance().set_config(cfg)
-        try:
-            pinned = str(cfg.hydra.sweep.dir)
-        except Exception as e:  # OmegaConf's error says why
-            read = [key for mark, key in marks.items() if mark in str(e)]
-            raise UnresolvedSweepDir(str(e), read) from e
-        # A resolver that reads a marked node without resolving it (its
-        # container, unresolved) gives the mark's text instead.
-        read = [key for mark, key in marks.items() if mark in pinned]
-        if read:
-            raise UnresolvedSweepDir(f"it reads {', '.join(read)}", read)
-        return pinned
+                pinned = str(cfg.hydra.sweep.dir)
+            except Exception as e:  # OmegaConf's error says why
+                read = list(dict.fromkeys(k for t, k in marks.items() if t in str(e)))
+                raise UnresolvedSweepDir(str(e), read) from e
+            # A resolver that reads a marked node without resolving it (its
+            # container, unresolved) gives the mark's text instead.
+            read = list(dict.fromkeys(k for t, k in marks.items() if t in pinned))
+            if read:
+                raise UnresolvedSweepDir(f"it reads {', '.join(read)}", read)
+            return pinned
+
+        mark(range(len(sites)))
+        pinned = resolve()
+        if not tokens:
+            return pinned
+        mark(range(len(sites)))
+        again = resolve()
+        if again == pinned or resolve() != again:
+            # The same with other marks; or not the same twice with the same
+            # marks, which then say nothing.
+            return pinned
+        # Which per-job values it reads: each, marked afresh alone, changes
+        # the dir.
+        read = []
+        for key in dict.fromkeys(key for key, _ in sites):
+            mark(site for site, (k, _) in enumerate(sites) if k == key)
+            try:
+                now = resolve()
+            except UnresolvedSweepDir:
+                read.append(key)
+                break
+            if now != again:
+                read.append(key)
+                again = now
+        read = read or list(dict.fromkeys(key for key, _ in sites))
+        raise UnresolvedSweepDir(
+            f"it reads {', '.join(read)}, naming another dir each time", read
+        )
+
+
+def _mark_entry(cfg: Any, i: int, key: str, mark: str) -> None:
+    """``mark`` as the value of entry ``i`` of ``cfg``'s
+    ``hydra.overrides.task``, whose ``key=`` part is ``key``."""
+    cfg.hydra.overrides.task[i] = key + mark
+
+
+def _mark_key(cfg: Any, key: str, mark: str) -> None:
+    """``mark`` at ``key`` of ``cfg``, added where ``cfg`` lacks it (a key a
+    ``+x=...`` sweep appends), so that a read of it names it too."""
+    from omegaconf import OmegaConf
+
+    OmegaConf.update(cfg, key, mark, merge=False, force_add=True)
 
 
 def _swept_keys(swept: Sequence[Any], loader: Any) -> list[str]:
