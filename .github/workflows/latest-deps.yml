@@ -23,6 +23,10 @@ name: Latest dependencies
 # and a Hydra minor release has changed them: 1.4.0rc3 broke 26 tests here,
 # none of which a release-only job could see until 1.4.0 shipped to users. It
 # files its own issue, so a pre-release failure never hides a release one.
+# CI's `hydra-prerelease` job runs the suite on every PR against one of these
+# pre-releases, pinned in its `HYDRA_PRERELEASE` env; this entry chases the
+# newest, so a new pre-release that breaks mushin files an issue here rather
+# than turning every PR red. Moving CI's pin to it is a PR of its own.
 on:
   schedule:
     # Daily. Weekly would be no faster than the Dependabot bump it exists to beat.

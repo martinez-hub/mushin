@@ -151,8 +151,19 @@ therefore does not cover these, and you should not claim it does.
   test there pins, on every CI Python, the `logging` behaviour `_hydra.py`
   relies on to keep a caller's log handlers working through a launch. Read YAML back through
   `_hydra.load_yaml`, not `OmegaConf.load`. The `latest-deps` workflow runs the suite
-  each day against the newest releases and against Hydra's pre-releases, with
-  Hydra's deprecations raised as errors.
+  each day against the newest releases and against Hydra's newest
+  pre-releases, with Hydra's deprecations raised as errors. CI's
+  `hydra-prerelease` job does the same on every PR that touches code,
+  against one pre-release of Hydra, OmegaConf and Hydra's launcher plugins
+  installed over `uv.lock`, so a PR that breaks Hydra's coming release
+  cannot merge. Those versions are pinned in one place, the job's
+  `HYDRA_PRERELEASE` env in `.github/workflows/ci.yml`, so a broken new
+  pre-release turns the daily run red (it files an issue), not every PR.
+  Move the pin in a PR of its own when Hydra publishes a newer pre-release,
+  fixing what it breaks in that PR. A pin the lock is not behind (Hydra's
+  release locked) is not installed: the job then tests the locked versions,
+  still with deprecations as errors, and a notice in its run says the pin
+  is obsolete.
 - **A marker that excuses something says why.** ruff selects `BLE`: a blind
   `except Exception` names what it expects, or carries
   `# noqa: BLE001 - <reason>` where swallowing everything is the policy.
