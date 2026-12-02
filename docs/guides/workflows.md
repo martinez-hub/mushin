@@ -455,6 +455,19 @@ Code written against hydra-zen's pieces keeps working in this release:
   hydra-zen's `HydraZenValidationError`, so an `except` for that one still
   catches it. Catch `ConfigValidationError`, a `ValueError`.
 
+## Your own logging
+
+Hydra configures logging for each sweep and its jobs: its `[HYDRA]` lines on
+the console, and a log file in each job's directory (`hydra.job_logging`;
+`run(with_log_configuration=False)` leaves logging alone). Once `run()`
+returns, your process's logging is as you set it, in a script or in a Hydra
+app: each logger has its handlers, filters and level back, and your handlers
+stay open through the sweep, so a log file opened in mode `"w"`
+(`logging.basicConfig(filename=..., filemode="w")`) keeps getting its lines.
+Hydra's console handler is not left on your root logger, so a script that
+configures no logging of its own does not print its `logging.info(...)`
+lines after `run()`; call `logging.basicConfig(level=logging.INFO)` for them.
+
 ## Inside a Hydra app
 
 `run()` can be called from the body of a `@hydra.main` app, as often as you

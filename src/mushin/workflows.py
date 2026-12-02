@@ -4720,6 +4720,15 @@ class BaseWorkflow:
 
         with_log_configuration : bool (default: True)
             If ``True``, enables the configuration of the logging subsystem from the loaded config.
+            Hydra configures logging for the launch and each job
+            (``hydra.hydra_logging``, ``hydra.job_logging``); once run()
+            returns, the caller's logging is as it was, in a script or a
+            ``@hydra.main`` app alike: each logger's handlers, filters,
+            level, ``propagate`` and ``disabled``, its handlers kept open
+            through the launch, so a log file opened in mode ``"w"``
+            (``logging.basicConfig(filename=..., filemode="w")``) keeps
+            getting its lines. Hydra's own handlers (its console one, a job's
+            log file) are not left on the caller's loggers.
 
         **workflow_overrides: str | int | float | bool | multirun | hydra_list
             These parameters represent the values for configurations to use for the
