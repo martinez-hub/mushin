@@ -89,9 +89,11 @@ run is the latest. A run whose record names another run than its snapshot,
 of the same cell, is served its metrics, and `unreadable` notes under its
 `.hydra/config.yaml` that the config is that other run's: only its swept
 values are known to match, so its other values may differ from those that
-computed the metrics. `get_failures` reads
-the cells' own records, so a manifest it cannot read leaves out only the
-errors the manifest holds, and says so under `unreadable`.
+computed the metrics. That note follows any other reason given for the
+config (keys equal only as text, left out), joined with `; `.
+`get_failures` reads the cells' own records, so a manifest it cannot read
+leaves out only the errors the manifest holds, and says so under
+`unreadable`.
 
 ## Prompt and resource
 

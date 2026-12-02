@@ -467,7 +467,13 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                 else:
                     metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
                     if note is not None:
-                        errors[_name(cfg_file, run_dir)] = note
+                        # After any reason the config already has (keys equal
+                        # only as text, left out): each says something of
+                        # what is served, so neither may hide the other.
+                        name = _name(cfg_file, run_dir)
+                        errors[name] = "; ".join(
+                            why for why in (errors.get(name), note) if why
+                        )
             except FileNotFoundError:
                 pass  # a run that wrote no metrics file
             # A file that cannot be read, or is not JSON (bytes that are not
