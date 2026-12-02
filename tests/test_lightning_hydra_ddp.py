@@ -816,6 +816,80 @@ def test_a_child_that_fails_before_the_group_exists_is_said_at_once(tmp_path):
     assert "rank 1 (pid" in said[0] and "`timeout` (10 s)" in said[0]
 
 
+_A_CELL_AFTER_A_FAILED_RENDEZVOUS = """
+import json
+import math
+from datetime import timedelta
+
+from hydra_zen import builds, make_config
+from pytorch_lightning import Trainer
+
+from mushin import multirun
+from mushin.lightning import HydraDDP
+from mushin.workflows import MultiRunMetricsWorkflow
+from _ddp_tasks import module_cell_0s_child_cannot_import
+
+
+class Predicts(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.predict(module)
+        return dict(val=float(seed))
+
+
+trainer = builds(
+    Trainer,
+    accelerator="cpu",
+    devices=2,
+    # Above a loaded rank's start, which the rendezvous waits for within it.
+    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=30)),
+    logger=False,
+    enable_progress_bar=False,
+    enable_checkpointing=False,
+    limit_predict_batches=2,
+    hydra_convert="all",
+)
+module = builds(module_cell_0s_child_cannot_import, seed="${seed}")
+wf = Predicts(make_config(trainer=trainer, module=module))
+wf.run(seed=multirun([0, 1]), working_dir="sweep", on_error="nan")
+val = wf.to_xarray()["val"].values.tolist()
+print("VAL", json.dumps([None if math.isnan(v) else v for v in val]))
+"""
+
+
+def test_a_cell_after_one_whose_rank_never_joined_runs(tmp_path):
+    """In a two-cell sweep run in the driver's process, cell 0's child rank
+    cannot import its module and fails before it joins the process group:
+    rank 0's rendezvous fails at the strategy's `timeout`, and cell 0 is
+    recorded failed. Cell 1, healthy, then forms its group and completes:
+    torch's count of process groups, which the failed rendezvous advanced,
+    was put back, so rank 0's group is named as its fresh child's is. In a
+    process of its own, as the driver.
+
+    Regression: unreleased (found in review): cell 1's rank 0 named its
+    group apart from its child's, the group never formed, and cell 1, and
+    every later one, failed at the `timeout`."""
+    import json
+    import subprocess
+    import sys
+
+    script = tmp_path / "sweep_after_a_failed_rendezvous.py"
+    script.write_text(_A_CELL_AFTER_A_FAILED_RENDEZVOUS, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=900,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
+    assert lines, done.stdout + done.stderr
+    val = json.loads(lines[0][len("VAL ") :])
+    assert val == [None, 1.0], done.stdout + done.stderr  # cell 0 failed
+
+
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_a_rank_that_fails_after_rank_0_ends_its_stage_fails_the_job():
