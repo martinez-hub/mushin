@@ -1265,12 +1265,19 @@ def test_a_dir_whose_metadata_escapes_the_root_serves_no_metrics(tmp_path, escap
 
 
 def _pt_runs(base: Path, payloads, configs=None) -> Path:
-    """One run dir per payload, each holding it as ``fit_metrics.pt``."""
+    """One run dir per payload, each holding it as ``fit_metrics.pt``, and
+    a config: one of ``configs``, saved by OmegaConf, or written as it is
+    when it is YAML text (OmegaConf 2.4.1 builds no config holding keys
+    equal only as text, which Hydra 1.3 on OmegaConf 2.3 writes)."""
     for i, payload in enumerate(payloads):
         run = base / str(i)
         (run / ".hydra").mkdir(parents=True)
         cfg = {"lr": 0.1 * (i + 1)} if configs is None else configs[i]
-        OmegaConf.save(OmegaConf.create(cfg), run / ".hydra" / "config.yaml")
+        path = run / ".hydra" / "config.yaml"
+        if isinstance(cfg, str):
+            path.write_text(cfg, encoding="utf-8")
+        else:
+            OmegaConf.save(OmegaConf.create(cfg), path)
         torch.save(payload, run / "fit_metrics.pt")
     return base
 
@@ -1320,16 +1327,17 @@ def test_keys_equal_only_as_strings_are_ambiguous(tmp_path, payloads):
 def test_config_keys_equal_only_as_text_are_not_merged(tmp_path):
     """A config whose keys are equal only as text is served without them,
     `config_error` naming them, while `ambiguous_params` keeps their typed
-    paths.
+    paths; on OmegaConf 2.4.1 too, which builds no config from it.
 
     Regression: round 4 (G7). `get_config` served `{1: "a", "1": "b"}` as
-    `{"1": "b"}`, one value under a key that named two."""
+    `{"1": "b"}`, one value under a key that named two. On OmegaConf 2.4.1
+    the whole config was served as unreadable."""
     from mushin.mcp.server import _describe_experiment, _get_config
 
     base = _pt_runs(
         tmp_path / "exp",
         [{"acc": 0.5}, {"acc": 0.7}],
-        configs=[{"lr": 0.1, 1: "a", "1": "b"}, {"lr": 0.2}],
+        configs=["lr: 0.1\n1: a\n'1': b\n", {"lr": 0.2}],
     )
     out = _get_config(base)
     assert out["configs"] == [{"lr": 0.1}, {"lr": 0.2}]
@@ -1392,6 +1400,48 @@ def test_to_jsonable_never_serves_one_value_under_keys_that_name_two(payload):
         assert set(out) == {t for t, ks in texts.items() if len(ks) == 1}
         reported += [ks for ks in texts.values() if len(ks) > 1]
     assert sorted(map(repr, (ks for _, ks in clashes))) == sorted(map(repr, reported))
+
+
+@given(config=st.dictionaries(_CLASHING_KEYS, _PAYLOADS, max_size=4))
+@example(config={1: "a", "1": "b", "lr": 0.1})
+@example(config={"opt": [{0: 1, "0": 2, "a": 3}], True: 1, "True": 2})
+def test_a_config_is_served_without_its_clashing_keys_on_every_omegaconf(
+    tmp_path_factory, config
+):
+    """Whatever keys equal only as text a config.yaml holds, at any depth,
+    `get_config` serves the rest of it, as `_to_jsonable` serves the
+    config, and `config_error` names those keys, on OmegaConf 2.3, which
+    builds a config holding them, and on 2.4.1, which refuses to.
+
+    Regression: round 9. On OmegaConf 2.4.1 such a config was served as
+    unreadable, none of it served."""
+    import yaml
+
+    from mushin.mcp.server import _clash_reason, _get_config
+
+    base = _pt_runs(
+        tmp_path_factory.mktemp("exp"),
+        [{"acc": 0.5}],
+        configs=[yaml.safe_dump(config, sort_keys=False)],
+    )
+    served = _get_config(base, job=0)
+    assert served["config"] == _to_jsonable(config)
+    assert served.get("config_error") == _clash_reason(config)
+
+
+def test_a_config_refused_for_more_than_its_clashing_keys_stays_unreadable(
+    tmp_path,
+):
+    """A config OmegaConf refuses for another reason beside its keys equal
+    only as text is served as unreadable, with OmegaConf's reason."""
+    from mushin.mcp.server import _get_config
+
+    # A null key, which YAML reads and OmegaConf refuses on every version.
+    text = "1: a\n'1': b\nnull: c\n"
+    base = _pt_runs(tmp_path / "exp", [{"acc": 0.5}], configs=[text])
+    served = _get_config(base, job=0)
+    assert served["config"] is None
+    assert "KeyValidationError" in served["config_error"]
 
 
 def test_a_filter_matches_a_full_key_or_a_leafs_own_key(tmp_path):

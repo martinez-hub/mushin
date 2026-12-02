@@ -867,6 +867,60 @@ def yaml_config(data: bytes, where: Any) -> Any:
 
     from omegaconf import OmegaConf
 
+    def build(text: str) -> Any:
+        stream = io.StringIO(text)
+        if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
+            return OmegaConf.load(stream, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
+        return OmegaConf.load(stream)
+
+    return _read_yaml(data, where, build)
+
+
+def yaml_data(data: bytes, where: Any) -> Any:
+    """The values the YAML text ``data`` holds (dicts, lists and scalars),
+    as ``OmegaConf.load`` parses them before it builds a config from them:
+    for a reader that serves a file OmegaConf will not build a config from.
+    OmegaConf 2.4.1 refuses one whose mapping holds keys equal only as text
+    (``1`` beside ``"1"``), which OmegaConf 2.3 builds, so Hydra 1.3 writes
+    such a config (the MCP server serves it without those keys).
+
+    Parsed by OmegaConf's own loader, with `yaml_config`'s checks and node
+    limit, and refused as `yaml_config` refuses: `YamlReadError`, or a
+    ``MemoryError`` as it is."""
+    import io
+
+    import yaml
+
+    return _read_yaml(
+        data,
+        where,
+        lambda text: yaml.load(io.StringIO(text), Loader=_omegaconf_loader()),
+    )
+
+
+def _omegaconf_loader() -> Any:
+    """The YAML loader ``OmegaConf.load`` parses with, as `yaml_config` has
+    it parse: OmegaConf 2.2-2.3's (``omegaconf._utils``, taught pathlib's
+    tags by `patch_yaml_loader_for_paths`), or 2.4.1's (the one
+    ``omegaconf.omegaconf`` imported from ``omegaconf._yaml``) under
+    `YAML_READ_NODE_LIMIT` unless the user set
+    ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which it then reads."""
+    factory = omegaconf_yaml_loader_factory()
+    if factory is not None:
+        return factory()
+    from omegaconf import omegaconf
+
+    if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
+        return omegaconf.get_yaml_loader(max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
+    return omegaconf.get_yaml_loader()
+
+
+def _read_yaml(data: bytes, where: Any, parse: Callable[[str], Any]) -> Any:
+    """``parse`` (`yaml_config`'s, or `yaml_data`'s) of ``data``, decoded as
+    ``OmegaConf.load`` decodes a file, once `yaml_config`'s checks pass;
+    their failures and ``parse``'s errors raised as `YamlReadError`."""
+    import io
+
     patch_yaml_loader_for_paths()
     try:
         # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
@@ -875,12 +929,7 @@ def yaml_config(data: bytes, where: Any) -> Any:
         check_yaml_nesting(text, where)
         top = _not_a_container(text)
         if top is None:
-            stream = io.StringIO(text)
-            if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
-                return OmegaConf.load(
-                    stream, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT
-                )
-            return OmegaConf.load(stream)
+            return parse(text)
     except MemoryError:
         raise
     except Exception as e:
