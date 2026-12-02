@@ -457,7 +457,8 @@ def _pinned_working_dir(
 
     Refused, naming why: one that reads what only each job's config holds
     (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
-    parameter), since every cell is written under the one dir; one the
+    parameter or config group, the job's overrides), since every cell is
+    written under the one dir; one the
     sweep's config cannot resolve otherwise (an environment variable may be
     unset); one OmegaConf cannot parse; and one whose dir holds ``${``
     itself, which Hydra would resolve again. A compose that fails raises as
@@ -506,8 +507,9 @@ def _working_dir_refusal(text: str, error: Any, per_job: Sequence[str] = ()) -> 
             f"holds, but {_WHY_PINNED}. Pass the dir itself, or one the sweep's "
             "config names: `${hydra:runtime.cwd}` is `os.getcwd()`, and "
             "`${hydra:job.name}` the sweep's job name, while "
-            "`${hydra:runtime.output_dir}`, `${hydra:job.num}` and the swept "
-            "parameters are each job's own."
+            "`${hydra:runtime.output_dir}`, `${hydra:job.num}`, the job's "
+            "overrides and the swept parameters and config groups are each "
+            "job's own."
         )
     return (
         f"`working_dir` {text!r} cannot be resolved against the sweep's config "
@@ -4788,8 +4790,9 @@ class BaseWorkflow:
             which a resume, a dry run's summary and ``wait=False`` read too.
             One that reads what only each job's config holds
             (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
-            parameter), or that cannot be resolved, raises a ``ValueError``
-            before anything is written. A run refuses a ``working_dir`` whose
+            parameter or config group, ``${hydra:overrides.task}``), or that
+            cannot be resolved, raises a ``ValueError`` before anything is
+            written. A run refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
@@ -7996,8 +7999,9 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             which a resume, a dry run's summary and ``wait=False`` read too.
             One that reads what only each job's config holds
             (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
-            parameter), or that cannot be resolved, raises a ``ValueError``
-            before anything is written. A run refuses a ``working_dir`` whose
+            parameter or config group, ``${hydra:overrides.task}``), or that
+            cannot be resolved, raises a ``ValueError`` before anything is
+            written. A run refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when

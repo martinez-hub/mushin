@@ -143,10 +143,13 @@ directory for the whole sweep.
 
 A `working_dir` that reads what only each job's config holds is refused
 before anything is written, since every cell runs under the one directory:
-`${hydra:runtime.output_dir}`, `${hydra:job.num}`,
-`${hydra:job.override_dirname}`, or a parameter the sweep sweeps. One that
-cannot be resolved (an unset environment variable) is refused too, naming
-why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
+`${hydra:runtime.output_dir}`, `${hydra:job.num}`, the job's overrides
+(`${hydra:overrides.task}`, `${hydra_override_dirname:}`,
+`${hydra:job.override_dirname}`), a parameter the sweep sweeps (any field of
+it, a dict's too), or a config group it sweeps (its choice,
+`${hydra:runtime.choices.model}`, or a field of the option it fills). One
+that cannot be resolved (an unset environment variable) is refused too,
+naming why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
 
 ## Sweep-axis support and limits
 
