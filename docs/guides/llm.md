@@ -177,7 +177,9 @@ Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
 holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
 complex number, a timedelta or a bytearray, raises a `TypeError` naming the
 system and the item, rather than being read as NaN, a real part, a count of
-units or byte codes.
+units or byte codes. A `np.longdouble` score is read as the nearest float64;
+a finite one past float64's range raises an `OverflowError`, as
+`float(10**400)` does.
 
 ## Using another harness (Inspect AI)
 
@@ -262,7 +264,9 @@ bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
 tensor. Text is not read as a number, even text that spells one: a scorer that
 returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
 it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
-does.
+does. A `np.longdouble` is read as the nearest float64, and a finite number
+past float64's range raises an `OverflowError` rather than scoring as
+infinity.
 
 ```python
 def exact_match(output, reference):

@@ -18,7 +18,7 @@ from mushin.benchmark._aggregate import (
     check_metric_names,
     to_dataset,
 )
-from mushin.benchmark._inference import _as_float
+from mushin.benchmark._inference import _as_float, _as_float64
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _CORRECTIONS,
@@ -83,16 +83,17 @@ class _Whole:
 def _prepared(v):
     """``v`` ready for ``np.asarray(..., dtype=object)``, through lists and
     tuples: each real tensor a float64 numpy array, each bytearray or
-    memoryview a `_Whole`, each numpy datetime or timedelta array a list of
-    its numpy scalars. numpy reads a tensor through ``.numpy()``, which
-    has no bfloat16, so a bf16 tensor anywhere in ``v`` made it raise;
+    memoryview a `_Whole`, each numpy datetime, timedelta or void array a
+    list of its numpy scalars. numpy reads a tensor through ``.numpy()``,
+    which has no bfloat16, so a bf16 tensor anywhere in ``v`` made it raise;
     float64 holds every real dtype's values exactly. A datetime64 or
     timedelta64 array made an object array of plain ints (its count of
-    nanoseconds, say), which would pass for numbers; its scalars keep their
-    type, so `_as_float` refuses them."""
+    nanoseconds, say), which would pass for numbers, and a void array one
+    of bytes, which `compare_scores` would read as text; their scalars keep
+    their type, so `_as_float` refuses them."""
     if isinstance(v, torch.Tensor) and not v.is_complex():
         return v.detach().to("cpu", torch.float64).numpy()
-    if isinstance(v, np.ndarray) and v.dtype.kind in "mM":
+    if isinstance(v, np.ndarray) and v.dtype.kind in "mMV":
         return [_prepared(x) for x in v] if v.ndim else v[()]
     if isinstance(v, (list, tuple)):
         return [_prepared(x) for x in v]
@@ -114,7 +115,9 @@ def _to_scalar(v, name: str) -> float:
     ``None`` as NaN and a bytearray as its byte codes."""
     held = _prepared(v)
     if isinstance(held, np.ndarray) and held.dtype.kind in "biuf":  # bool, int, float
-        arr = held.astype(np.float64)
+        # As _as_float reads one: a longdouble beyond float64's range raises
+        # OverflowError rather than averaging as an infinity.
+        arr = _as_float64(held)
     else:  # anything else element by element
         values = []
         for x in np.asarray(held, dtype=object).reshape(-1):
@@ -440,7 +443,8 @@ def _score_array(name: str, raw) -> np.ndarray:
     ``np.asarray(raw, dtype=float)`` read a bytearray as its byte codes, a
     complex number as its real part, a timedelta64 as its count of units
     and None as NaN. Text ``float()`` cannot read raises ValueError, as it
-    did."""
+    did, and a finite number beyond float64's range (an int, a longdouble)
+    OverflowError, as ``float()`` of such an int does."""
     held = _prepared(raw)
     # A numeric array (bool, int, float) is read as it is.
     fast = isinstance(held, np.ndarray) and held.dtype.kind in "biuf"
@@ -456,7 +460,10 @@ def _score_array(name: str, raw) -> np.ndarray:
             f"(n_runs x n_items), got shape {cells.shape}"
         )
     if fast:
-        return held.astype(np.float64)
+        # As _as_float reads one: a longdouble beyond float64's range raises
+        # OverflowError, not the NaN-or-infinite ValueError below, which
+        # would call a finite score infinite.
+        return _as_float64(held)
     out = np.empty(cells.shape, dtype=np.float64)
     for at, x in np.ndenumerate(cells):
         where = f"item {at[0]}" if len(at) == 1 else f"run {at[0]}, item {at[1]}"
@@ -524,7 +531,10 @@ def compare_scores(
     holds it (``"0.8"``, ``b"0.8"``), which is read with ``float()``. Anything
     else (``None``, a complex number, a datetime or timedelta, a bytearray)
     raises ``TypeError`` naming the system and the item; text ``float()``
-    cannot read, and a NaN or infinite score, raise ``ValueError``.
+    cannot read, and a NaN or infinite score, raise ``ValueError``. A
+    ``np.longdouble`` score is read as the nearest float64; a finite number
+    beyond float64's range (``10**400``, ``np.longdouble("1e400")``) raises
+    ``OverflowError``, as ``float()`` of such an int does.
 
     ``clusters`` names each item's group; the item-level bootstrap then draws
     whole groups, so items of one group are resampled together. Supply it when
