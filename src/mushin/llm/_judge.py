@@ -25,7 +25,7 @@ _TOKEN = (
 # range: a dash (an en or em dash, a minus sign or a hyphen) and a number,
 # spaces or tabs allowed around the dash (`0.8-0.9`, `0.8 – 0.9`), but not a
 # line break, which a list item may follow ("score: 0.9\n- 2 small issues").
-_DASHES = "\\-\u2010\u2011\u2012\u2013\u2014\u2212"
+_DASHES = r"\-\u2010\u2011\u2012\u2013\u2014\u2212"  # for re, which reads \u escapes
 _STOPS = (
     rf"(?![0-9]|[.,/_]\.?[0-9]|e(?:[+-]|\.?[0-9])|[ \t]*[{_DASHES}][ \t]*[+-]?\.?[0-9])"
 )
