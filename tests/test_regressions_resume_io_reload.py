@@ -531,6 +531,28 @@ def test_a_dir_keyed_by_its_record_gives_that_cell_its_metrics(tmp_path):
         warnings.simplefilter("ignore")
         rows = mushin.show(wd).rows
     assert {r["x"]: r["v"] for r in rows} == {3: _value(3), 4: _value(4)}
+    # The MCP server never pairs the snapshot's config (x=2) with the
+    # record's metrics (x=4's): they are different cells.
+    served = _mcp_pairs(wd)
+    if served is not None:
+        assert served == {(3, _value(3))}, served
+
+
+def _mcp_pairs(wd: Path) -> set | None:
+    """The (x, v) pairs the MCP server serves for ``wd``'s runs: each run's
+    config with its metrics (None without the `mcp` extra)."""
+    try:
+        from mushin.mcp import server
+    except ImportError:
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        runs = server._load_runs(wd)
+    return {
+        (int(r.cfg.x), r.metrics["mushin_metrics"]["v"])
+        for r in runs
+        if "mushin_metrics" in r.metrics
+    }
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
@@ -563,7 +585,10 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     was another cell's listed the dead cell as not run in the same breath,
     while `show` listed the earlier sweep's cell as the latest run's.
     Regression: unreleased (E2): the same, for an earlier record that names
-    no run, which was judged by its age alone."""
+    no run, which was judged by its age alone. Regression: unreleased (N-A):
+    the MCP server judged the record by its age alone, so a copy without
+    file times served the dead cell's config with the earlier record's
+    metrics."""
     import mushin
 
     first, second, dead = case
@@ -612,6 +637,14 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
     )
     assert shown.progress.earlier == len(late)
     assert shown.progress.completed == len(second) - len(dead)
+    # The MCP server serves the same cells of the latest run with the same
+    # values, a reload's, and never pairs a dead cell's config with the
+    # earlier record beside it.
+    served = _mcp_pairs(wd)
+    if served is not None:
+        assert served == {
+            (x, _value(x)) for i, x in enumerate(second) if i not in dead
+        }, served
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
