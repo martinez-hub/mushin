@@ -4,6 +4,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from hypothesis import example, given
+from hypothesis import strategies as st
 from omegaconf import OmegaConf
 
 import mushin
@@ -1301,6 +1303,95 @@ def test_keys_equal_only_as_strings_are_ambiguous(tmp_path, payloads):
     assert out["per_run"] == [{}] * len(payloads)
     assert out["reduced"] == {}
     assert out["ambiguous_metric_keys"] == {"fit_metrics.per_class.1": paths}
+    # Unfiltered, a run's metrics are served as written, but for two keys of
+    # one mapping, which JSON cannot key apart: neither is served, and the
+    # run's `unreadable` names the file and the keys.
+    out = _get_metrics(base)
+    if len(payloads) == 1:
+        assert out["per_run"] == [{"fit_metrics": {"per_class": {}}}]
+        why = out["unreadable"]["0"]["fit_metrics.pt"]
+        assert "1, '1' at per_class" in why and "equal only as text" in why
+        assert described["unreadable"] == out["unreadable"]
+    else:
+        assert out["per_run"] == [_to_jsonable({"fit_metrics": p}) for p in payloads]
+        assert "unreadable" not in out
+
+
+def test_config_keys_equal_only_as_text_are_not_merged(tmp_path):
+    """A config whose keys are equal only as text is served without them,
+    `config_error` naming them, while `ambiguous_params` keeps their typed
+    paths.
+
+    Regression: round 4 (G7). `get_config` served `{1: "a", "1": "b"}` as
+    `{"1": "b"}`, one value under a key that named two."""
+    from mushin.mcp.server import _describe_experiment, _get_config
+
+    base = _pt_runs(
+        tmp_path / "exp",
+        [{"acc": 0.5}, {"acc": 0.7}],
+        configs=[{"lr": 0.1, 1: "a", "1": "b"}, {"lr": 0.2}],
+    )
+    out = _get_config(base)
+    assert out["configs"] == [{"lr": 0.1}, {"lr": 0.2}]
+    assert "1, '1' at its top level" in out["config_errors"]["0"]
+    assert set(out["config_errors"]) == {"0"}
+    one = _get_config(base, job=0)
+    assert one["config"] == {"lr": 0.1}
+    assert one["config_error"] == out["config_errors"]["0"]
+    described = _describe_experiment(base)
+    assert described["ambiguous_params"] == {"1": [[1], ["1"]]}
+    assert described["swept_params"] == {"lr": [0.1, 0.2]}
+    assert ".hydra/config.yaml" in described["unreadable"]["0"]
+
+
+# Keys a .pt file or a YAML config can hold, several equal as text.
+_CLASHING_KEYS = st.one_of(
+    st.integers(0, 2), st.sampled_from(["0", "1", "a", "True"]), st.booleans()
+)
+_PAYLOADS = st.recursive(
+    st.integers(),
+    lambda inner: (
+        st.lists(inner, max_size=2) | st.dictionaries(_CLASHING_KEYS, inner, max_size=4)
+    ),
+    max_leaves=8,
+)
+
+
+def _walk_pairs(given, served):
+    """Each (mapping given, mapping served) pair, matched up through lists
+    and the entries served."""
+    if isinstance(given, dict):
+        yield given, served
+        for k, v in given.items():
+            if str(k) in served:
+                yield from _walk_pairs(v, served[str(k)])
+    elif isinstance(given, list):
+        for g, s in zip(given, served, strict=True):
+            yield from _walk_pairs(g, s)
+
+
+@given(payload=_PAYLOADS)
+@example(payload={"per_class": {1: 0.5, "1": 0.7}})
+@example(payload={True: 1, "True": 2, 2: 3})
+@example(payload=[{0: 1, "0": 2}])
+def test_to_jsonable_never_serves_one_value_under_keys_that_name_two(payload):
+    """Whatever keys a payload's mappings hold, `_to_jsonable` serves each
+    entry whose key's text is its own, under that text, and no entry whose
+    key's text another key shares; it reports each such set of keys, once,
+    where it sits.
+
+    Regression: round 4 (G7). `{1: 0.5, "1": 0.7}` was served as
+    `{"1": 0.7}`, the other value lost under a key that named both."""
+    clashes: list = []
+    served = _to_jsonable(payload, clashes)
+    reported = []
+    for mapping, out in _walk_pairs(payload, served):
+        texts: dict = {}
+        for k in mapping:
+            texts.setdefault(str(k), []).append(k)
+        assert set(out) == {t for t, ks in texts.items() if len(ks) == 1}
+        reported += [ks for ks in texts.values() if len(ks) > 1]
+    assert sorted(map(repr, (ks for _, ks in clashes))) == sorted(map(repr, reported))
 
 
 def test_a_filter_matches_a_full_key_or_a_leafs_own_key(tmp_path):

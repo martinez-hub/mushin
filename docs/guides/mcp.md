@@ -63,8 +63,12 @@ A metric's key is the path of keys to it, each as written, joined with `.`:
 such a key names no one metric, so `describe_experiment` and `get_metrics` list
 it under `ambiguous_metric_keys` with its paths, and leave it out of
 `metric_keys`, a filtered `per_run` and `reduced`. An unfiltered `per_run`
-still holds each run's metrics as written. Config keys follow the same rule,
-with `ambiguous_params` beside `swept_params`.
+still holds each run's metrics as written, with one exception: JSON cannot key
+two entries of one mapping whose keys are equal only as text (`1` and `"1"`,
+which a `.pt` file or a YAML config can hold), so neither is served, and the
+run's `unreadable` (`config_error` for a config) names the file, the keys and
+why. Config keys follow the same rule, with `ambiguous_params` beside
+`swept_params`.
 
 A run whose config or metrics file cannot be read (cut short, damaged, or a
 pickle the server refuses to load) is still served, without that file, and

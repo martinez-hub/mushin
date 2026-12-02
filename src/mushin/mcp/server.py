@@ -194,6 +194,26 @@ def _ambiguous(walks: list[list[tuple[tuple, Any]]]) -> dict[str, list]:
     }
 
 
+def _clash_reason(payload: Any) -> str | None:
+    """Why the tools serve ``payload`` (a run's config, or one of its
+    metrics files) without some of its entries, or None when they serve it
+    whole: the keys equal only as text that `_to_jsonable` leaves out, and
+    where. It goes in the run's ``errors`` under the file's name, so
+    ``unreadable`` (``config_error`` for a config) says so."""
+    clashes: list = []
+    _to_jsonable(payload, clashes)
+    if not clashes:
+        return None
+    where = "; ".join(
+        f"{', '.join(map(repr, keys))} at {_key(at) or 'its top level'}"
+        for at, keys in clashes
+    )
+    return (
+        "keys equal only as text, which JSON would make one key, are left out "
+        f"(each value is still in the file): {where}"
+    )[:500]
+
+
 def _job_sort_key(hydra_dir: Path, root: Path | None = None):
     """Order runs by Hydra's recorded job number when available.
 
@@ -316,6 +336,9 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             # run reports the error in place of a config.
             except (OSError, YamlReadError) as error:
                 errors[_name(cfg_file, run_dir)] = _reason(error)
+            else:
+                if (why := _clash_reason(cfg)) is not None:
+                    errors[_name(cfg_file, run_dir)] = why
         metrics: dict = {}
         # Only MetricsCallback-style metric files; never model weights (model.pt,
         # state_dict.pt, ...), which the server must not load.
@@ -330,6 +353,11 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             # damaged zip archive; the run reports it in place of the file.
             except Exception as error:  # noqa: BLE001 - unpickling raises any type; reported
                 errors[_name(f, run_dir)] = _reason(error)
+            else:
+                # A JSON sidecar's keys are text already, so only a .pt
+                # file's can clash.
+                if (why := _clash_reason(metrics[f.stem])) is not None:
+                    errors[_name(f, run_dir)] = why
         # Workflow sweeps store their metrics in a JSON sidecar, not .pt files:
         # pure JSON, so no unpickling is involved.
         sidecar = run_dir / METRICS_FILE
@@ -524,7 +552,9 @@ def _get_metrics(
     run's matching leaves by full key. A key that two distinct paths give
     (`_ambiguous`) is left out of a filtered ``per_run`` and of ``reduced``,
     and listed under ``ambiguous_metric_keys`` with its paths; an
-    unfiltered ``per_run`` holds each run's metrics as written.
+    unfiltered ``per_run`` holds each run's metrics as written, but for
+    keys equal only as text within one mapping, which `_to_jsonable` leaves
+    out and ``unreadable`` names.
     """
     p = _resolve(path, root)
     exps = _load_runs(p, root)
@@ -695,7 +725,9 @@ def _get_config(
     """Return the Hydra config for one run (``job``) or all runs, as written:
     its interpolations are not resolved. A run whose config could not be
     read has None for it, and the reason beside it: ``config_error`` for
-    one run, ``config_errors`` (by job) for all."""
+    one run, ``config_errors`` (by job) for all. A config holding keys equal
+    only as text is served without them, and the reason names them
+    (`_clash_reason`)."""
     p = _resolve(path, root)
     exps = _load_runs(p, root)
     cfgs = [_to_jsonable(e.cfg) for e in exps]
@@ -814,7 +846,8 @@ def create_server(root: str | Path | None = None):
     def get_config(path: str, job: int | None = None) -> dict:
         """Hydra config for one run (job index) or all runs, as written:
         its interpolations are not resolved. A config that could not be read
-        is null, with its reason in `config_error` (`config_errors` by job)."""
+        is null, with its reason in `config_error` (`config_errors` by job);
+        keys equal only as text (1 and "1") are left out, and named there."""
         return _get_config(path, job, rootp)
 
     @mcp.tool()
@@ -865,23 +898,39 @@ def _cap_sequences(obj: Any, limit: int = 200, head: int = 10) -> Any:
     return obj
 
 
-def _to_jsonable(obj: Any) -> Any:
-    """Convert torch/numpy/omegaconf values into JSON-serializable Python."""
+def _to_jsonable(obj: Any, clashes: list | None = None, at: tuple = ()) -> Any:
+    """Convert torch/numpy/omegaconf values into JSON-serializable Python.
+
+    A mapping's keys become text, as JSON's are. Keys equal only as text
+    (``1`` and ``"1"``, which a ``.pt`` file or a YAML config can hold) would
+    become one key holding one of the two values, a wrong answer for the
+    other: neither entry is kept, and each such set of keys is appended to
+    ``clashes`` with ``at``, the path to the mapping (`_clash_reason` reports
+    them for the run's file)."""
     if isinstance(obj, torch.Tensor):
         obj = obj.detach().cpu()
-        return _to_jsonable(obj.item() if obj.ndim == 0 else obj.tolist())
+        return _to_jsonable(obj.item() if obj.ndim == 0 else obj.tolist(), clashes, at)
     if isinstance(obj, np.generic):
-        return _to_jsonable(obj.item())
+        return _to_jsonable(obj.item(), clashes, at)
     if isinstance(obj, np.ndarray):
-        return _to_jsonable(obj.tolist())
+        return _to_jsonable(obj.tolist(), clashes, at)
     if OmegaConf.is_config(obj):
         # resolve=False: never evaluate interpolations (e.g. ${oc.env:SECRET})
         # in the server process — that could leak secrets across the MCP boundary.
-        return _to_jsonable(OmegaConf.to_container(obj, resolve=False))
+        return _to_jsonable(OmegaConf.to_container(obj, resolve=False), clashes, at)
     if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+        by_text: dict[str, list] = {}
+        for k in obj:
+            by_text.setdefault(str(k), []).append(k)
+        if clashes is not None:
+            clashes.extend((at, keys) for keys in by_text.values() if len(keys) > 1)
+        return {
+            str(k): _to_jsonable(v, clashes, (*at, k))
+            for k, v in obj.items()
+            if len(by_text[str(k)]) == 1
+        }
     if isinstance(obj, (list, tuple)):
-        return [_to_jsonable(v) for v in obj]
+        return [_to_jsonable(v, clashes, (*at, i)) for i, v in enumerate(obj)]
     if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
         return obj
     if isinstance(obj, float):
