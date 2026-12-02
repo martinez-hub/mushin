@@ -11,12 +11,14 @@ quantifies over the inputs its bug lived in and pins the reported input with
 from __future__ import annotations
 
 import random
+import re
 import string
 import types
+from fractions import Fraction
 
 import inspect_ai_compare as adapter
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from mushin.llm import compare_llms
@@ -24,11 +26,14 @@ from mushin.llm._judge import parse_score
 
 # --- parse_score --------------------------------------------------------------
 
-# Prose after the number: it starts with a letter (so it cannot extend the
-# number into a decimal or a fraction) and never states a `score:` itself.
+# Prose after the number: it starts with a letter other than `e` (so it
+# cannot extend the number into a decimal, a fraction or an exponent) and
+# never states a `score:` itself.
 _PROSE = st.builds(
     str.__add__,
-    st.text(string.ascii_letters, min_size=1, max_size=1),
+    st.text(
+        string.ascii_letters.replace("e", "").replace("E", ""), min_size=1, max_size=1
+    ),
     st.text(string.printable, max_size=30),
 ).filter(lambda t: "score" not in t.lower())
 _SEPARATOR = st.sampled_from(["", " ", "  ", ", ", ": ", " - ", "\n", "\t"])
@@ -61,6 +66,232 @@ def test_a_leading_bare_integer_is_a_score_only_when_nothing_follows_it(
     else:
         with pytest.raises(ValueError, match=r"outside \[0, 1\]"):
             parse_score(alone)
+
+
+_POINTS = st.integers(0, 6)
+
+
+def _decimal(n: int, k: int, draw) -> str:
+    """``n / 10**k`` written as a decimal, in one of the ways a judge may."""
+    digits = str(n).rjust(k + 1, "0")
+    whole, part = digits[: len(digits) - k], digits[len(digits) - k :]
+    part += "0" * draw(st.integers(0, 2))  # trailing zeros: 0.250
+    if not part:
+        return whole + draw(st.sampled_from(["", ".", ".0"]))
+    if whole == "0" and draw(st.booleans()):
+        return "." + part  # .25
+    return f"{whole}.{part}"
+
+
+@st.composite
+def _written(draw):
+    """``(value, text, bare)``: a value in [0, 1], as a Fraction, written in
+    one of the notations a judge reply may use, and whether that text is a
+    bare integer (which a leading position refuses before prose)."""
+    notation = draw(st.sampled_from(["decimal", "exponent", "scale", "percent"]))
+    k = draw(_POINTS)
+    if notation == "scale":
+        q = draw(st.integers(1, 20))
+        p = draw(st.integers(0, q))
+        c = draw(st.integers(1, 5))  # 8/10 as written, not reduced
+        blank = draw(st.sampled_from(["", " "]))
+        return Fraction(p, q), f"{p * c}{blank}/{blank}{q * c}", False
+    if notation == "percent":
+        n = draw(st.integers(0, 100 * 10**k))
+        blank = draw(st.sampled_from(["", " "]))
+        return Fraction(n, 100 * 10**k), _decimal(n, k, draw) + blank + "%", False
+    n = draw(st.integers(0, 10**k))
+    value = Fraction(n, 10**k)
+    if notation == "exponent":
+        t = draw(st.integers(0, 3))  # the mantissa n / 10**t, times 10**(t - k)
+        exp = t - k
+        sign = "+" if exp >= 0 and draw(st.booleans()) else ""
+        e = draw(st.sampled_from(["e", "E"]))
+        return value, f"{_decimal(n, t, draw)}{e}{sign}{exp}", False
+    text = _decimal(n, k, draw)
+    if draw(st.booleans()):
+        text = ("-" if n == 0 and draw(st.booleans()) else "+") + text  # -0 is 0
+    return value, text, "." not in text.rstrip(".")
+
+
+# Reply shapes around one written score `{x}`: the score stated with a label,
+# or the reply opening with it.
+_LABELLED = [
+    "score: {x}",
+    "Score = {x}",
+    "SCORE:{x}",
+    "score : {x}.",
+    "no, but score: {x}",
+    "The answer is mostly right.\nScore: {x}",
+    "score: {x}, well reasoned",
+    "score: {x} (out of the rubric)",
+]
+_LEADING = ["{x}", " {x} ", "{x}.", "{x}!"]
+_LEADING_PROSE = ["{x} because it is right", "{x}, well reasoned"]
+
+
+@settings(deadline=None)
+@given(
+    written=_written(),
+    shape=st.sampled_from(_LABELLED + _LEADING + _LEADING_PROSE),
+    again=st.one_of(st.none(), _written()),
+)
+# The reported inputs: a comma did not stop the number ("0,8" read 0) and an
+# exponent did ("1e-3" read 1).
+@example(written=(Fraction(1, 1000), "1e-3", False), shape="score: {x}", again=None)
+@example(written=(Fraction(1, 2), ".5", False), shape="{x}", again=None)
+@example(written=(Fraction(1), "1.", True), shape="score: {x}", again=None)
+@example(written=(Fraction(4, 5), "80%", False), shape="{x}", again=None)
+@example(written=(Fraction(0), "-0", True), shape="score: {x}", again=None)
+def test_a_score_in_any_notation_and_reply_shape_parses_back_exactly(
+    written, shape, again
+):
+    """Every value in [0, 1], written in each notation a judge may use (a
+    decimal, an exponent, an N-point scale, a percent) and placed in each
+    reply shape, parses back exactly: the float of the Fraction written. A
+    second `score:` stating the same value, in any notation, agrees with it.
+
+    Regression: round 2 (D2). The number pattern stopped at `e`, so
+    "score: 1e-3" read 1.0, and `.5`-style and percent scores were read in
+    part or not at all."""
+    value, text, bare = written
+    assume(not (bare and shape in _LEADING_PROSE))  # a count, refused (below)
+    reply = shape.format(x=text)
+    if again is not None and shape in _LABELLED:
+        other = again[1] if again[0] == value else text
+        reply += f" Final score: {other}"
+    got = parse_score(reply)
+    assert type(got) is float and got == float(value)
+
+
+# Pieces of a numeric run, joined at random: digits, the characters that may
+# join two numbers into one longer run, signs, and a percent sign.
+_RUN = st.lists(
+    st.sampled_from(
+        ["0", "1", "5", "8", "10", ".5", "0.8", ".", ",", "/", "_", "e"]
+        + ["e-", "e+", "-", "+", "%", "-0.2"]
+    ),
+    min_size=1,
+    max_size=5,
+).map("".join)
+_BEFORE = ["", "score: ", "score=", "the score: ", "verdict: score: ", " "]
+_AFTER = ["", " ", ".", "!", " because", ", fine", "\n", " and score: 0.5"]
+
+# A maximal numeric run, found independently of the parser: numbers (digits
+# with an optional point, or a point and digits) joined by any of `. , / _`,
+# a dash, or an exponent's `e`, with an optional leading sign.
+_ATOM = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
+_MAXIMAL_RUN = re.compile(rf"[+-]?{_ATOM}(?:(?:[.,/_-]|e[+-]?){_ATOM})*")
+_ONE_NUMBER = re.compile(
+    r"(?P<num>[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?)"
+    r"(?:/(?P<den>(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:e[+-]?[0-9]+)?))?"
+)
+
+
+def _exact(number: str) -> Fraction:
+    mantissa, _, exp = number.partition("e")
+    return Fraction(mantissa) * Fraction(10) ** int(exp or 0)
+
+
+def _run_values(text: str) -> set[float]:
+    """The value in [0, 1] of each whole maximal numeric run in ``text``
+    that is one number (a percent sign after it divides it by 100)."""
+    values = set()
+    for run in _MAXIMAL_RUN.finditer(text):
+        # A point that ends it may end the sentence instead ("score: 1e-3.").
+        m = _ONE_NUMBER.fullmatch(run.group(0)) or _ONE_NUMBER.fullmatch(
+            run.group(0).removesuffix(".")
+        )
+        if m is None:
+            continue
+        v = _exact(m["num"])
+        if m["den"] is not None:
+            if _exact(m["den"]) == 0:
+                continue
+            v /= _exact(m["den"])
+        if re.match(r"\s*%", text[run.end() :]):
+            values.add(v / 100)
+        values.add(v)
+    return {float(v) for v in values if 0 <= v <= 1}  # what a score can be
+
+
+@settings(deadline=None)
+@given(
+    before=st.sampled_from(_BEFORE),
+    run=_RUN,
+    after=st.sampled_from(_AFTER),
+)
+@example(before="score: ", run="0,8", after="")
+@example(before="score: ", run="1e-3", after="")
+@example(before="", run="8/10/2", after="")
+@example(before="", run="0.5.3", after="")
+@example(before="score: ", run="0.8-0.9", after="")
+@example(before="", run="1_000", after="")
+@example(before="score: ", run="10,5", after="")
+# A second number that starts with its point, or follows an `e`.
+@example(before="score: ", run="0,.5", after="")
+@example(before="", run=".5..5", after="")
+@example(before="score: ", run="0e.5", after="")
+def test_a_returned_score_is_a_whole_maximal_numeric_run_never_a_prefix(
+    before, run, after
+):
+    """Whatever a reply holds, a score `parse_score` returns is the value of
+    a whole maximal numeric run in it, never of a prefix of one: a number
+    that runs on into more of one (`0,8`, `1e-3`, `8/10/2`, `0.5.3`,
+    `0.8-0.9`, `1_000`) is read whole or refused.
+
+    Regression: round 2 (D2). "score: 0,8" returned 0.0, the value of its
+    prefix "0"; "score: 1e-3" returned 1.0."""
+    reply = before + run + after
+    try:
+        got = parse_score(reply)
+    except ValueError:
+        return
+    assert got in _run_values(reply.strip().lower())
+
+
+@pytest.mark.parametrize(
+    "reply, expected",
+    [
+        ("score: 1e-3", 0.001),
+        ("score: 1E-3", 0.001),
+        ("score: .5", 0.5),
+        ("1.", 1.0),
+        ("score: 80%", 0.8),
+        ("score: 8 / 10", 0.8),
+        ("score: -0", 0.0),
+        ("score: 0.8 and again score: 8/10", 0.8),
+        ("yes, score: 0.2", 0.2),
+        ("yes; underscore: 7", 1.0),  # `underscore:` is not a `score:` label
+        ("score: 1e-999999999", 0.0),  # exact, and 10**-999999999 not computed
+    ],
+)
+def test_parse_score_reads_each_notation(reply, expected):
+    assert parse_score(reply) == expected
+
+
+@pytest.mark.parametrize(
+    "reply, match",
+    [
+        ("score: 0,8", "not one number"),  # the reported input: it read 0.0
+        ("score: 0.5.3", "not one number"),
+        ("score: 8/10/2", "not one number"),
+        ("score: 0.8-0.9", "not one number"),
+        ("score: 0.8 – 0.9", "not one number"),
+        ("score: 1_000", "not one number"),
+        ("score: 1%-2%", "not one number"),  # a range of percents, not 1
+        ("yes, score: 0,8", "not one number"),  # not the verdict instead
+        ("0,8", "could not parse"),
+        ("score: -0.2", r"outside \[0, 1\]"),
+        ("score: 1e999999999", r"outside \[0, 1\]"),
+        ("score: 0.8, final score: 0.9", "different scores"),
+        ("score: 0.8, final score: 0.8000001", "different scores"),
+        ("1. The answer is wrong", "ambiguous"),  # a numbered list, not 1.0
+    ],
+)
+def test_parse_score_refuses_a_number_it_cannot_read_whole(reply, match):
+    with pytest.raises(ValueError, match=match):
+        parse_score(reply)
 
 
 # --- compare_llms: a failing metric -------------------------------------------
