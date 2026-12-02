@@ -421,13 +421,15 @@ def _one_row_per_cell(cells: list[dict], latest: _Latest) -> list[dict]:
     run per cell key: where two of its dirs key one cell (two swept values
     their jobs received as one, which run() refuses, from an earlier
     mushin), the cell is the last of its jobs, as the sweep's manifest lists
-    it and a reload and a run take it. Not on a sweep with an interpolated
-    override, two of whose cells may share a value and stay two by their
-    job numbers (#386); nor a row of another run, which is its own."""
+    it and a reload and a run take it. Only where the sweep's multirun.yaml
+    says what it swept, none of it interpolated: two cells of an
+    interpolated override may share a value and stay two by their job
+    numbers (#386), and without the overrides nothing says which this is.
+    Never a row of another run, which is its own."""
     from ._sweep_io import combo_key
 
-    task = ((latest.hydra or {}).get("overrides") or {}).get("task") or []
-    if any("${" in str(text) for text in task):
+    task = ((latest.hydra or {}).get("overrides") or {}).get("task")
+    if not (isinstance(task, list) and task) or any("${" in str(t) for t in task):
         return cells
     last = {
         combo_key(c["combo"]): i for i, c in enumerate(cells) if not c["another_run"]

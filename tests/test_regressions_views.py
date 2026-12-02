@@ -251,6 +251,15 @@ def _assert_rows_keep_every_value(
 
 @_SETTINGS
 @given(sweep=_sweeps())
+# Two cells of one combo, as an interpolated axis gives them (#386), in a
+# dir whose multirun.yaml does not say what was swept: two rows (round 13).
+@example(
+    sweep=(
+        [({"status": 0}, "completed", {}), ({"status": 0}, "completed", {})],
+        False,
+        None,
+    )
+)
 # The reported inputs: a swept param named `status` (#317), a metric named
 # like a swept param (#147), and a metric already named as the renamed one
 # (`lr` beside `lr (metric)`, the review of #317).
