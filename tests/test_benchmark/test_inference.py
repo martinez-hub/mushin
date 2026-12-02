@@ -1,4 +1,7 @@
 import math
+import signal
+import threading
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -505,7 +508,7 @@ def _metric_value(draw):
     if kind == "bool":
         value = draw(st.booleans())
     elif kind == "int":
-        value = draw(st.integers(-(2**64), 2**64))
+        value = draw(st.one_of(st.integers(-(2**64), 2**64), st.just(10**400)))
     elif kind == "float":
         value = draw(st.floats())  # NaN and the infinities are numbers too
     elif kind == "fraction":
@@ -541,7 +544,12 @@ def _metric_value(draw):
     else:
         value = {"score": 0.5}
     if kind in ("bool", "int", "float", "fraction", "decimal", "numpy"):
-        expected = float(value)
+        try:
+            expected = float(value)
+        except OverflowError:  # an int or Fraction past float64's range
+            expected = OverflowError
+        if kind == "decimal" and value.is_finite() and math.isinf(expected):
+            expected = OverflowError  # float() reads it as inf
     elif kind == "torch":
         expected = float(value.to(torch.float64).reshape(-1)[0])
     else:
@@ -601,6 +609,11 @@ def _same_float(got, expected):
 # which numpy made an object array of those ints.
 @example(case=(None, np.timedelta64(5, "ns")))
 @example(case=(None, np.array([np.datetime64(5, "ns")])))
+# A finite number past float64's range: float() refuses the int, and read the
+# Decimal as inf.
+@example(case=(OverflowError, 10**400))
+@example(case=(OverflowError, Decimal("1e400")))
+@example(case=(float("inf"), Decimal("Infinity")))
 def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
     """One rule for what a metric value holding one value scores, in
     `compare`'s battery and in `compare_llms` (a plain callable's score, and
@@ -613,7 +626,9 @@ def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
     ["0.5"] and np.array(["0.5"]) scored 0.5. compare_llms's torchmetrics
     path read None as NaN and a bytearray as its byte codes, and failed on a
     bfloat16 tensor. Round 2: a datetime64 or timedelta64 in nanoseconds
-    still scored its count of units, as .item() gives it."""
+    still scored its count of units, as .item() gives it. Round 8 (K3): a
+    finite number past float64's range raises OverflowError, as float() of
+    such an int does, where a Decimal one scored inf."""
     from mushin.llm._compare import _to_scalar
 
     expected, value = case
@@ -621,5 +636,313 @@ def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
         if expected is None:
             with pytest.raises(TypeError, match="not a number"):
                 coerce(value)
+        elif expected is OverflowError:
+            with pytest.raises(OverflowError, match="too large"):
+                coerce(value)
         else:
             assert _same_float(coerce(value), expected)
+
+
+# --- Every numpy scalar type, at every entry point ----------------------------
+
+# Every numpy scalar type numpy names: bool, the signed and unsigned ints, the
+# floats (float16 to longdouble), the complex ones (to clongdouble),
+# datetime64 and timedelta64, str_, bytes_, void, and object_, an array of
+# which holds a value of any other.
+_NP_TYPES = sorted(set(np.sctypeDict.values()), key=lambda t: t.__name__)
+# The decimal exponents a longdouble holds as a normal number, which are
+# float64's where it is float64 (Windows, macOS on arm64): past them, numpy
+# warns when it reads one from text.
+_LONG_EXP = int(np.log10(np.finfo(np.longdouble).max))
+# A longdouble past float64's range, where the platform has one (else inf).
+_PAST_FLOAT64 = np.longdouble("1e400" if _LONG_EXP > 400 else "inf")
+
+
+@st.composite
+def _np_scalar(draw, kinds=tuple(t for t in _NP_TYPES if t is not np.object_)):
+    """A scalar of a numpy type, drawn among all the ones it can hold."""
+    t = draw(st.sampled_from(kinds))
+    if t is np.bool_:
+        return t(draw(st.booleans()))
+    if t in (np.datetime64, np.timedelta64):  # timedelta64 is an integer type
+        unit = draw(st.sampled_from(["D", "s", "us", "ns", "ps"]))
+        return t(draw(st.integers(0, 10**5)), unit)
+    if np.issubdtype(t, np.integer):
+        info = np.iinfo(t)
+        return t(draw(st.integers(int(info.min), int(info.max))))
+    if t is np.longdouble:
+        # Up to 19 digits, which a longdouble's mantissa holds where it is
+        # wider than float64, at any exponent it holds: values past float64's
+        # range (1e400) among them, and the NaN and infinities.
+        digits = draw(st.integers(-(10**19), 10**19))
+        exponent = draw(st.integers(-_LONG_EXP + 1, _LONG_EXP - 20))
+        special = st.sampled_from(["nan", "inf", "-inf"])
+        return t(draw(st.one_of(st.just(f"{digits}e{exponent}"), special)))
+    if np.issubdtype(t, np.floating):
+        return t(draw(st.floats(width=np.finfo(t).bits)))
+    if np.issubdtype(t, np.complexfloating):  # an imaginary part of 0 included
+        return t(draw(st.complex_numbers(allow_nan=False, max_magnitude=1e30)))
+    text = draw(st.sampled_from(["0.5", "1", "nan", "-inf", "1e400", "x", ""]))
+    if t is np.str_:
+        return t(text)
+    if t is np.bytes_:
+        return t(text.encode())
+    return t(text.encode() or b"\x00")  # void: raw bytes, whatever they spell
+
+
+@st.composite
+def _numpy_value(draw):
+    """``(scalar, value)``: a numpy scalar of any type, and the value a
+    metric returns holding it: the scalar, or a 0-d or one-element array of
+    its dtype, or an object array holding it as it is (numpy's object_)."""
+    scalar = draw(_np_scalar())
+    held = draw(st.sampled_from(["scalar", "array", "object_"]))
+    if held == "scalar":
+        return scalar, scalar
+    shape = draw(st.sampled_from([(), (1,), (1, 1)]))
+    if held == "array":
+        return scalar, np.full(shape, scalar, dtype=np.asarray(scalar).dtype)
+    boxed = np.empty(shape, dtype=object)
+    boxed.reshape(-1)[0] = scalar
+    return scalar, boxed
+
+
+def _expected(scalar, scores: bool):
+    """What a value holding ``scalar`` reads as: its float, or the type of
+    the error that refuses it. ``scores``: as `compare_scores` reads it,
+    which reads numeric text and refuses a NaN or an infinity."""
+    if isinstance(scalar, (np.str_, np.bytes_)):
+        if not scores:
+            return TypeError  # text is not a number
+        try:
+            value = float(scalar)
+        except ValueError:
+            return ValueError  # text float() does not read
+        text = scalar.decode("ascii") if isinstance(scalar, np.bytes_) else str(scalar)
+        if math.isinf(value) and Decimal(text).is_finite():
+            return OverflowError  # "1e400", a finite number past float64's range
+        return value if math.isfinite(value) else ValueError
+    if isinstance(scalar, (np.datetime64, np.timedelta64)) or not isinstance(
+        scalar, (np.bool_, np.integer, np.floating)
+    ):
+        return TypeError  # a time (timedelta64 is an integer type), complex, void
+    value = float(scalar)
+    if math.isinf(value) and np.isfinite(scalar):
+        return OverflowError  # a longdouble past float64's range
+    if scores and not math.isfinite(value):
+        return ValueError
+    return value
+
+
+class _Hung(BaseException):
+    """Raised into a call that has not returned in time. A BaseException,
+    so that no ``except Exception`` in the code under test catches it."""
+
+
+def _within(seconds: float, call):
+    """``call()``, failing the test if it has not returned in ``seconds``,
+    so a loop that never ends fails it rather than hanging the suite: by
+    SIGALRM where there is one, else in a thread joined with a timeout."""
+    if hasattr(signal, "setitimer") and (
+        threading.current_thread() is threading.main_thread()
+    ):
+
+        def ring(signum, frame):
+            raise _Hung
+
+        old = signal.signal(signal.SIGALRM, ring)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            return call()
+        except _Hung:
+            pytest.fail(f"did not return in {seconds} s")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+    out = {}
+
+    def run():
+        try:
+            out["value"] = call()
+        except BaseException as e:  # noqa: BLE001 - re-raised below
+            out["error"] = e
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        pytest.fail(f"did not return in {seconds} s")
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def _read_by_each_entry_point(value):
+    """``{entry point: float or exception type}``: ``value`` read as a
+    metric value by `compare`'s battery, by `compare_llms` (a plain
+    callable's score, and a torchmetrics metric's value), and by
+    `compare_scores` (one item, and the array as a system's scores)."""
+    import torchmetrics
+
+    from mushin.benchmark._inference import expand_metric_value
+    from mushin.llm import compare_llms, compare_scores
+
+    class Computes(torchmetrics.Metric):
+        def update(self, preds, target):
+            pass
+
+        def compute(self):
+            return value
+
+    def system(inputs, seed):
+        return list(inputs)
+
+    def score_of(result, var="score"):
+        return float(result.data[var].values[0, 0])  # method "a", seed 0
+
+    calls = {
+        "battery": lambda: expand_metric_value("m", value)["m"],
+        "callable": lambda: score_of(
+            compare_llms(
+                {"a": system}, ["q"], lambda o, r: value, seeds=[0], item_bootstrap=0
+            )
+        ),
+        "torchmetrics": lambda: score_of(
+            compare_llms({"a": system}, ["q"], Computes(), seeds=[0], item_bootstrap=0),
+            "computes",
+        ),
+        "scores": lambda: score_of(
+            compare_scores({"a": [value], "b": [0.5]}, item_bootstrap=0)
+        ),
+    }
+    if isinstance(value, np.ndarray) and value.shape == (1,):
+        calls["scores_array"] = lambda: score_of(
+            compare_scores({"a": value, "b": [0.5]}, item_bootstrap=0)
+        )
+    read = {}
+    for entry, call in calls.items():
+        try:
+            read[entry] = _within(10, call)
+        except (TypeError, ValueError, OverflowError) as e:
+            read[entry] = type(e)
+    return read
+
+
+# One system, one seed: compare_methods says so, which is not what is tested.
+# (The mark nearest the function is applied first, so the one above wins.)
+@pytest.mark.filterwarnings("ignore:method .* produced identical scores")
+@pytest.mark.filterwarnings("error")
+@given(case=_numpy_value())
+# The reported values: each never returned.
+@example(case=(np.longdouble(0.5), np.longdouble(0.5)))
+@example(case=(np.longdouble(0.5), np.array([0.5], dtype=np.longdouble)))
+@example(case=(np.clongdouble(0.5), np.clongdouble(0.5)))
+# A longdouble past float64's range, where the platform has one: inf.
+@example(case=(_PAST_FLOAT64, _PAST_FLOAT64))
+@example(case=(_PAST_FLOAT64, np.array([_PAST_FLOAT64])))
+# A void array, whose bytes compare_scores read as text ("1" as 1.0).
+@example(case=(np.void(b"1"), np.array([np.void(b"1")])))
+# Text compare_scores reads: "1e400", which float() reads as inf, and "-inf".
+@example(case=(np.str_("1e400"), np.str_("1e400")))
+@example(case=(np.bytes_(b"1e400"), np.array([b"1e400"])))
+@example(case=(np.str_("-inf"), np.str_("-inf")))
+def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
+    """Whatever numpy scalar a metric value holds (as itself, in a 0-d or
+    one-element array of its dtype, or in an object array), `compare`'s
+    battery, `compare_llms` (a plain callable and a torchmetrics metric) and
+    `compare_scores` each read it as its float, or refuse it with the error
+    their docs give, under -W error and in bounded time: a real number is
+    read (a longdouble as the nearest float64), a finite one past float64's
+    range raises OverflowError (as float(10**400) does), and a complex
+    number (clongdouble too), a time, void and text raise TypeError, but
+    for `compare_scores`, which reads numeric text (OverflowError for
+    "1e400", as for a longdouble) and raises ValueError on other text, a
+    NaN or an infinity.
+
+    Regression: round 8 (K3). `_as_float` read a value's .item() until it
+    returned the value itself; a longdouble's or clongdouble's .item() is a
+    new scalar of its own type, so every entry point looped forever, and
+    clongdouble, once read, would have dropped its imaginary part. A
+    longdouble past float64's range read as inf. `compare_scores` read a
+    void array's bytes as text. Round 8b (B8): it called the text "1e400"
+    NaN or infinite."""
+    scalar, value = case
+    read = _read_by_each_entry_point(value)
+    for entry, got in read.items():
+        want = _expected(scalar, scores=entry.startswith("scores"))
+        if entry == "scores" and np.ndim(value) > 1:
+            # One item that is a (1, 1) array makes the scores 3-D, a shape
+            # compare_scores refuses with ValueError, whatever it holds.
+            want = ValueError
+        if isinstance(want, type):
+            assert got is want, (entry, got)
+        else:
+            assert type(got) is float, (entry, got)
+            assert got == want or (math.isnan(got) and math.isnan(want)), (entry, got)
+
+
+def test_a_container_that_holds_itself_is_refused_not_unwrapped_forever():
+    """A one-element list that holds itself, or two object arrays holding
+    each other, is not a number: unwrapping it never ended."""
+    loop = []
+    loop.append(loop)
+    a, b = np.empty(1, dtype=object), np.empty(1, dtype=object)
+    a[0], b[0] = b, a
+    for value in (loop, a):
+        with pytest.raises(TypeError, match="not a number"):
+            _within(10, lambda: _as_float(value))  # noqa: B023 - called at once
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        "1e400",
+        b"1e400",
+        Decimal("1e400"),
+        10**400,
+        np.longdouble(_PAST_FLOAT64),
+    ],
+    ids=["text", "bytes", "decimal", "int", "longdouble"],
+)
+@pytest.mark.parametrize("held", ["list", "array"])
+def test_a_score_past_float64s_range_is_refused_naming_the_system_and_item(score, held):
+    """`compare_scores` refuses a finite score past float64's range with an
+    OverflowError naming the system and the item, whether it is a number or
+    text float() reads as inf, in a list or in a numpy array of its own
+    dtype; text that spells an infinity keeps its ValueError.
+
+    Regression: round 8b (B8). The text "1e400" was called "NaN or
+    infinite", and a Decimal's or a longdouble array's error named no item."""
+    from mushin.llm import compare_scores
+
+    if isinstance(score, np.longdouble) and not np.isfinite(score):
+        pytest.skip("this platform's longdouble is float64")
+    scores = [0.5, score]
+    if held == "array":
+        scores = np.array(scores, dtype=np.asarray(score).dtype)
+    with pytest.raises(OverflowError, match=r"scores for 'a' hold .* at item 1, "):
+        compare_scores({"a": scores, "b": [0.5, 0.6]}, item_bootstrap=0)
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        compare_scores({"a": [0.5, "-inf"], "b": [0.5, 0.6]}, item_bootstrap=0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [np.array([0.5, _PAST_FLOAT64]), [Decimal("1e400")], [0.5, 10**400]],
+    ids=["longdouble", "decimal", "int"],
+)
+def test_a_torchmetrics_value_past_float64s_range_is_refused_naming_the_metric(
+    value,
+):
+    """`compare_llms` refuses a torchmetrics value past float64's range with
+    an OverflowError naming the metric and the value, as `compare_scores`
+    names the system and the item.
+
+    Regression: round 8b. The error said only "longdouble too large to
+    convert to float", whichever metric computed it."""
+    from mushin.llm._compare import _to_scalar
+
+    if not np.isfinite(_PAST_FLOAT64) and isinstance(value, np.ndarray):
+        pytest.skip("this platform's longdouble is float64")
+    with pytest.raises(OverflowError, match=r"metric 'm' computed .*, which holds"):
+        _to_scalar(value, "m")

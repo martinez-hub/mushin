@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+import numbers
 from collections.abc import Callable, Collection, Iterable
 
 import numpy as np
@@ -54,16 +56,28 @@ def _as_float(v) -> float:
     ``float()`` would read (``"0.5"``, ``b"0.5"``, ``np.str_("0.5")``): a
     metric that returns text has not produced a number (a judge's reply
     nobody parsed, a label), so it is refused rather than scored as whatever
-    the text spells. A complex value is refused, whatever its imaginary part,
-    and so is a numpy datetime or timedelta (``np.timedelta64(5, "ns")``),
-    which is a time, not a score, though ``.item()`` gives its count of units
-    as an int.
+    the text spells. A complex value is refused, whatever its imaginary part
+    (``np.clongdouble`` too), and so is a numpy datetime or timedelta
+    (``np.timedelta64(5, "ns")``), which is a time, not a score, though
+    ``.item()`` gives its count of units as an int.
+
+    A ``np.longdouble`` is read as the nearest float64, as ``float()`` reads
+    it. A finite value beyond float64's range raises ``OverflowError``, as
+    ``float()`` of an int does (``float(10**400)``: "int too large to
+    convert to float"), rather than being read as an infinity: a
+    ``np.longdouble("1e400")`` or a ``Decimal("1e400")``, which ``float()``
+    reads as ``inf``.
 
     (The COCO ``-1.0`` 'not applicable' sentinel is normalized to ``NaN``
     upstream, inside the detection mAP battery (not here) so it is not applied
     to metrics like the IoU variants whose range legitimately includes ``-1``.)
     """
     x, outer = v, ()  # outer: the dims of the one-element containers unwrapped
+    # The containers unwrapped so far, by id: one that holds itself, directly
+    # or through others (a list appended to itself, two object arrays holding
+    # each other), would otherwise be unwrapped forever. Each is kept, so
+    # that no id is freed and reused by a value .item() makes later.
+    seen: dict[int, object] = {}
     while True:
         # A numpy datetime64 or timedelta64 (scalar or array) is refused before
         # .item() below reads it: in units finer than a microsecond, or with no
@@ -71,10 +85,13 @@ def _as_float(v) -> float:
         # then pass for a number.
         if getattr(getattr(x, "dtype", None), "kind", None) in ("m", "M"):
             raise TypeError(_not_a_number(v, x))
+        if id(x) in seen:  # a container that holds itself
+            raise TypeError(_not_a_number(v, x))
         # A torch tensor's size is numel(); a numpy array's or scalar's is an
         # int `.size`.
         if isinstance(x, (list, tuple)):
             if len(x) == 1:
+                seen[id(x)] = x
                 x, outer = x[0], (*outer, 1)
                 continue
             try:  # a regular nesting's full shape, for the message
@@ -99,22 +116,62 @@ def _as_float(v) -> float:
         # ComplexWarning), as float() of a str_, bytes_ or void one parses
         # its text.
         item = x.item()
-        if item is x:  # a value whose .item() is itself
+        seen[id(x)] = x
+        # A scalar is read as it is when its .item() is itself, or a new value
+        # of its own type: numpy's longdouble and clongdouble have no Python
+        # counterpart, so their .item() is a new scalar of their own type,
+        # never x itself, and reading it again would never end. An array's
+        # .item() is read on, even another array (an object array may hold
+        # one); one that holds itself is refused above.
+        if not isinstance(x, np.ndarray) and (item is x or type(item) is type(x)):
             break
         x, outer = item, (*outer, *shape)
     # float() also parses text and the bytes of a buffer, so it is reached
     # only through the numeric protocols, which str, bytes and bytearray do
     # not define. The isinstance check refuses a subclass of them that does
     # (numpy's str_ and bytes_ do, though .item() above has already made
-    # those plain str and bytes).
-    if isinstance(x, (str, bytes, bytearray)) or not (
+    # those plain str and bytes), and a numpy complex scalar: clongdouble,
+    # which .item() leaves as it is, defines __float__, which drops the
+    # imaginary part with only a ComplexWarning.
+    if isinstance(x, (str, bytes, bytearray, np.complexfloating)) or not (
         hasattr(type(x), "__float__") or hasattr(type(x), "__index__")
     ):
         raise TypeError(_not_a_number(v, x))
     try:
-        return float(x)
+        value = float(x)
     except (TypeError, ValueError) as e:
         raise TypeError(_not_a_number(v, x)) from e
+    _check_in_range(x, value)
+    return value
+
+
+def _check_in_range(x, value: float) -> None:
+    """Refuse a finite ``x`` whose float, ``value``, is infinite.
+
+    ``float()`` of an int beyond float64's range raises OverflowError ("int
+    too large to convert to float"), and of a Fraction too, but of a
+    ``np.longdouble`` or a ``Decimal`` it gives an infinity, which would be
+    scored as one. Such a value is refused alike. A value that compares
+    equal to the infinity is one, and is kept."""
+    if math.isinf(value) and isinstance(x, numbers.Number) and x != value:
+        raise OverflowError(f"{type(x).__name__} too large to convert to float")
+
+
+def _as_float64(arr: np.ndarray, where=None) -> np.ndarray:
+    """A real numeric array (bool, int or float) as float64, its values
+    rounded to the nearest float64; a finite value beyond float64's range
+    (a ``np.longdouble`` one) raises OverflowError, as `_as_float` refuses
+    it, rather than becoming an infinity. ``where(at, value, why)``, if
+    given, words the error for the first such value, at index ``at``."""
+    with np.errstate(over="ignore"):  # the overflow is refused below instead
+        out = arr.astype(np.float64)
+    if arr.dtype.kind == "f" and arr.dtype.itemsize > 8:
+        beyond = np.argwhere(np.isinf(out) & np.isfinite(arr))
+        if beyond.size:
+            at = tuple(int(i) for i in beyond[0])
+            why = f"{arr.dtype.type.__name__} too large to convert to float"
+            raise OverflowError(why if where is None else where(at, arr[at], why))
+    return out
 
 
 def _not_a_number(v, x) -> str:
