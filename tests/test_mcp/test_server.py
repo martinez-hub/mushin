@@ -1384,11 +1384,18 @@ def test_a_config_keeps_its_key_clash_reason_beside_the_same_cell_note(tmp_path)
     )
 
     out = _get_config(sweep)
+    metrics = _get_metrics(sweep)
+    if out["config"] is None:
+        # An OmegaConf that refuses such keys (2.4) reads no config: its read
+        # error is the reason, and with no config to compare the record's
+        # cell with, its metrics are not served.
+        assert out["config_error"].startswith("YamlReadError"), out
+        assert metrics["per_run"] == [{}]
+        return
     assert out["config"] == {"lr": 0.1}
     clash, note = out["config_error"].split("; ")
     assert "1, '1' at its top level" in clash and "equal only as text" in clash
     assert "'runA'" in note and "'runB'" in note and "may differ" in note
-    metrics = _get_metrics(sweep)
     assert metrics["per_run"] == [{"mushin_metrics": {"acc": 0.9}}]
     assert metrics["unreadable"] == {"0": {".hydra/config.yaml": out["config_error"]}}
 
