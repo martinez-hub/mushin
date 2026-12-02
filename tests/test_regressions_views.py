@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import csv
 import io
+import itertools
 import json
 import math
 import os
@@ -27,7 +28,7 @@ import re
 import shutil
 import tempfile
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, make_dataclass
 from pathlib import Path
 
 import hypothesis.strategies as st
@@ -1494,6 +1495,235 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(
     assert said["show_others"] == (
         {earlier: ("completed", 0.0)} if damage == "late" else {}
     )
+    assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
+
+
+#: Swept values (strings, and ints on a float field), by field type, and
+#: what each reaches its task as: written bare, as Hydra's choice() and
+#: shuffle() write each job's value (their quotes dropped, the job parses the
+#: text again), and written as a comma list writes it (quoted); then the
+#: field converts it.
+_RECEIVED = {
+    "str": (
+        {"1e3": "1000.0", "1.50": "1.5", "1.5": "1.5", "0x10": "0x10"}
+        | {" 1": " 1", "a": "a"},
+        {x: x for x in ("1e3", "1.50", "1.5", "0x10", " 1", "a")},
+    ),
+    "float": (
+        {"1": 1.0, "2": 2.0, "1e3": 1000.0, "1.0": 1.0, " 1": 1.0, 3: 3.0, 4: 4.0},
+    )
+    * 2,
+    "int": ({" 1": 1, "1": 1, "2": 2},) * 2,
+}
+#: The value (its repr) `_Receiving` tasks fail at, set per example.
+_RECEIVED_FAILS: set = set()
+
+
+def _received_metric(x) -> float:
+    """The metric a `_Receiving` task reports for the value it received."""
+    return float(sum(map(ord, repr(x))))
+
+
+def _receiving(field: str):
+    """A workflow whose task takes ``x`` through a ``field``-typed config."""
+    # Built, not annotated: this module's annotations are text.
+    typ = {"str": str, "float": float, "int": int}[field]
+    config = make_dataclass("Config", [("x", typ, typ())])
+
+    class Receiving(MultiRunMetricsWorkflow):
+        def __init__(self):
+            super().__init__(eval_task_cfg=config)
+
+        @staticmethod
+        def task(x):
+            if repr(x) in _RECEIVED_FAILS:
+                raise RuntimeError(f"boom x={x!r}")
+            return dict(v=_received_metric(x))
+
+    return Receiving
+
+
+_RECEIVING = {field: _receiving(field) for field in _RECEIVED}
+_RECEIVED_CASES = [
+    (field, form, list(xs))
+    for field, (bare, quoted) in _RECEIVED.items()
+    for form in ("shuffle", "choice", "list")
+    for size in (2, 3)
+    for xs in itertools.combinations(
+        sorted(quoted if form == "list" else bare, key=repr), size
+    )
+]
+
+
+def _what_a_run_says(wf, params: list) -> dict:
+    """An in-process (or reloaded) workflow's word on its cells, by combo
+    key: its dataset's values, its failures and skipped cells, and whether
+    it is complete."""
+    ds = wf.to_xarray()
+    values = {}
+    axes = [ds[p].values.tolist() for p in params] if "v" in ds else []
+    for coords in itertools.product(*axes) if axes else ():
+        point = dict(zip(params, coords, strict=True))
+        value = float(ds["v"].sel(point))
+        if value == value:
+            values[combo_key(point)] = value
+    return {
+        "values": values,
+        "failed": sorted(f["combo"] for f in wf.failures),
+        "skipped": sorted(s["combo"] for s in wf.skipped),
+        "complete": wf.is_complete,
+    }
+
+
+@_SETTINGS
+@given(
+    case=st.sampled_from(_RECEIVED_CASES),
+    order=st.randoms(use_true_random=False),
+    fails=st.booleans(),
+)
+# The reported inputs: '1e3' and '1.50' on a str field, '1' and '2' on a
+# float field, ' 1' on an int field, through shuffle() and a comma list.
+@example(case=("str", "shuffle", ["1e3", "a"]), order=None, fails=False)
+@example(case=("str", "list", ["1e3", "a"]), order=None, fails=True)
+@example(case=("str", "choice", ["1.50", "a"]), order=None, fails=True)
+@example(case=("float", "list", ["1", "2"]), order=None, fails=False)
+@example(case=("float", "list", [3, 4]), order=None, fails=True)  # ints, as floats
+@example(case=("float", "shuffle", ["1", "2"]), order=None, fails=True)
+@example(case=("int", "list", [" 1", "2"]), order=None, fails=True)
+@example(case=("int", "shuffle", [" 1", "2"]), order=None, fails=False)
+# Two that reach the task as one value: refused.
+@example(case=("str", "choice", ["1.5", "1.50"]), order=None, fails=False)
+@example(case=("float", "list", ["1", "1.0"]), order=None, fails=False)
+def test_every_reader_names_a_cell_by_the_value_its_job_received(
+    tmp_path, case, order, fails
+):
+    """An undamaged sweep over raw overrides whose element text is not the
+    value its task receives (a bare '1e3' reaches a `str` field as
+    '1000.0', a `float` field takes '1' as 1.0, an `int` field ' 1' as 1):
+    every reader names each cell by the value its job received, with its
+    value: `show`, the export, `diff`, the MCP server's `get_failures`, and
+    the dataset, failures, skipped cells and completeness of the run in
+    process and of its reload. Two values that reach the task as one are
+    refused by run(), before anything is written.
+
+    Regression: unreleased (round 12): the dataset's grid held each element
+    as written, so a cell keyed by its job's value was in no grid cell: its
+    result was dropped (NaN, counted not run), in process and on reload,
+    while `show` listed it completed."""
+    from mushin._sweep_io import METRICS_FILE
+
+    field, form, xs = case
+    xs = list(xs)
+    if order is not None:
+        order.shuffle(xs)
+    bare, quoted = _RECEIVED[field]
+    received = [(quoted if form == "list" else bare)[x] for x in xs]
+    written = ",".join(map(_to_override_element, xs))
+    override = {
+        "shuffle": f"x=shuffle({written})",
+        "choice": f"x=choice({written})",
+        "list": f"x={written}",
+    }[form]
+    workflow = _RECEIVING[field]
+    wd = _fresh(tmp_path) / "s"
+    keys = [combo_key({"x": r}) for r in received]
+    if len(set(keys)) < len(keys):
+        with pytest.raises(ValueError, match="duplicate sweep values"):
+            workflow().run(overrides=[override], working_dir=str(wd))
+        assert not wd.exists()
+        return
+    failing = received[0] if fails else None
+    _RECEIVED_FAILS.clear()
+    _RECEIVED_FAILS.update([repr(failing)] if fails else [])
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = workflow()
+            ran.run(overrides=[override], working_dir=str(wd), on_error="nan")
+            in_process = _what_a_run_says(ran, ["x"])
+            reloaded = _what_a_run_says(
+                workflow().load_from_dir(wd, METRICS_FILE), ["x"]
+            )
+    finally:
+        _RECEIVED_FAILS.clear()
+
+    said = _every_reader(wd, workflow, ["x"])
+    done = {k: _received_metric(r) for k, r in zip(keys, received) if r != failing}
+    failed = [combo_key({"x": failing})] if fails else []
+    assert (
+        in_process
+        == reloaded
+        == {
+            "values": done,
+            "failed": failed,
+            "skipped": [],
+            "complete": not fails,
+        }
+    )
+    assert said["reload"] == done
+    assert sorted(said["reload_failed"]) == sorted(said["mcp"]) == failed
+    assert said["show"] == {
+        **{k: ("completed", v) for k, v in done.items()},
+        **{k: ("failed", None) for k in failed},
+    }
+    assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
+
+
+@pytest.mark.parametrize("damage", ["none", "lost"])
+def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
+    tmp_path, monkeypatch, damage
+):
+    """A sweep an earlier mushin ran, two of whose values reached the task
+    as one (1 and 1.0 on a `float` field, which run() now refuses): one
+    cell, as its jobs, records and manifest name it, in every reader: the
+    dataset, failures, skipped cells and completeness in process and on
+    reload, `show`, the export, `diff` and the MCP server. So too when the
+    cell after them, x=2, failed and its dir lost its record: its job's own
+    overrides name it, the grid's third element, though the grid has two
+    cells.
+
+    Regression: unreleased (round 12): the grid held 1 and 1.0 as two
+    cells, and neither was the one the jobs were keyed by."""
+    import mushin.workflows as workflows
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    # The guard's trigger for numbers off, as before it: the sweep runs.
+    monkeypatch.setattr(workflows, "_equal_numbers", lambda values: False)
+    workflow = _RECEIVING["float"]
+    wd = _fresh(tmp_path) / "s"
+    _RECEIVED_FAILS.clear()
+    _RECEIVED_FAILS.update([repr(2.0)] if damage == "lost" else [])
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            workflow().run(overrides=["x=1,1.0,2"], working_dir=str(wd), on_error="nan")
+    finally:
+        _RECEIVED_FAILS.clear()
+    if damage == "lost":
+        (wd / "2" / STATUS_FILE).unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = _what_a_run_says(workflow().load_from_dir(wd, METRICS_FILE), ["x"])
+    said = _every_reader(wd, workflow, ["x"])
+    done = {"x=1.0": _received_metric(1.0)}
+    failed = ["x=2.0"] if damage == "lost" else []
+    if not failed:
+        done["x=2.0"] = _received_metric(2.0)
+    assert reloaded == {
+        "values": done,
+        "failed": failed,
+        "skipped": [],
+        "complete": not failed,
+    }
+    assert said["reload"] == done
+    assert sorted(said["mcp"]) == failed
+    assert said["show"] == {
+        **{k: ("completed", v) for k, v in done.items()},
+        **{k: ("failed", None) for k in failed},
+    }
     assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
     assert said["diff"] == sorted(said["show"])
 

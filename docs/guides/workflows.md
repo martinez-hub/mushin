@@ -211,6 +211,21 @@ list of values, and every combination is one cell.
   value too, because Hydra's `choice()` takes no null; the error names the
   raw comma sweep that does (`overrides=["+x=null,1"]`). `None` inside a
   swept list or dict runs.
+- **A cell is named by the value its job received.** A typed field converts
+  what it is given (a `float` field takes `multirun([1, 2])` as `1.0` and
+  `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
+  the task as other values still: a raw `choice(...)` or `shuffle(...)`
+  writes each job's value without its quotes (`'1e3'` reaches a `str` field
+  as `"1000.0"`, `'1.50'` as `"1.5"`), and a quoted `'1'` reaches a `float`
+  field as `1.0`, a quoted `' 1'` an `int` field as `1`.
+  Every reader names such a cell by the value its job received, as its record
+  holds it: `to_xarray`'s coordinate, its reload, `show`, the export, `diff`
+  and the MCP server. A value whose cell has not run keeps its written text as
+  its coordinate until it runs. Two values that would reach the task as one,
+  read back alike or as one number a typed field takes (`'1.5'` and `'1.50'`
+  on a `str` field, `1` and `1.0` on a `float` field), are refused before
+  launch, as a repeated value is: they would be one cell. A sweep that ran
+  with two such values reads as that one cell in every reader.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
