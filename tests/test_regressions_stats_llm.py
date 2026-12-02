@@ -888,7 +888,10 @@ _REVIEWED = [
     ("<Score>0.7</Score>", 0.7),  # not main's (refused)
     ('<score value="0.7">0.7</score>', "could not parse"),
     ("<score><value>0.7</value></score>", "could not parse"),
-    ("<score>0.7</score><score>0.7</score>", 0.7),  # round 11: they agree
+    (
+        "<score>0.7</score><score>0.7</score>",
+        "could not parse",
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     ("Score: 0.9\n<score>0.3</score>", "different scores"),  # main read 0.9: two scores
     (
         "Reasoning: a score of 1 would need X.\n<score>0.3</score>",
@@ -971,7 +974,10 @@ _REVIEWED = [
         "Raw score (1-5): 4\nFinal score: 0.75",
         "other than 0 to 1",
     ),  # round 12 (J3: a bare number inside a named scale refuses); main: 0.75
-    ("Score: 0.8\n\n(Format: <score>X</score>)", "could not parse"),  # F5: its element
+    (
+        "Score: 0.8\n\n(Format: <score>X</score>)",
+        0.8,
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     (
         '{"score": 0.3, "reason": "Partial.\u2028A score of 1, however, needs a citation."}',
         0.3,
@@ -1399,7 +1405,10 @@ _REVIEWED = [
         '{"score": 0.4}{"score": 0.9}',
         "could not parse",
     ),  # round 12 (J1: JSON only as the whole reply), as main
-    ("<score>0.4</score><score>0.4</score>", 0.4),  # main: refused
+    (
+        "<score>0.4</score><score>0.4</score>",
+        "could not parse",
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     # An equation states one value only when its sides agree, as two
     # statements do (round 12, J6).
     ("Score: 8/10 = 0.9", "an equation whose sides differ"),
@@ -1459,8 +1468,8 @@ _REVIEWED = [
     ),  # round 12 (J1: JSON only as the whole reply), as main
     (
         "{score: 0.6}",
-        "could not parse",
-    ),  # round 12 (J1: JSON only as the whole reply); main: 0.6
+        0.6,
+    ),  # round 12b: a whole-reply brace block that is not JSON is text, as main
     (
         '{"score": 0.8, "reason": "ok"',
         "could not parse",
@@ -1489,7 +1498,7 @@ _REVIEWED = [
     # J1: JSON is the judge's own only as the whole reply; any other
     # `{...}` quotes the candidate or the reference, and is neither a
     # statement nor read for labels, so each reply reads as on main. A
-    # `<score>` element is read wherever it is, as since round 10.
+    # `<score>` element counts only alone on its lines (round 12b).
     (
         'No. The prediction {"label": "POSITIVE", "score": 0.9998} is wrong: the reference label is NEGATIVE.',
         0.0,
@@ -1522,15 +1531,18 @@ _REVIEWED = [
     ),
     ('No.\n{"score": 0.9}', 0.0),
     ('No. The prediction "score": 0.9 is wrong.', 0.0),
-    ("No. The prediction <score>0.9</score> is wrong.", 0.9),  # main: 0.0
+    (
+        "No. The prediction <score>0.9</score> is wrong.",
+        0.0,
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     (
         "No. The candidate wrote <score>1</score> but the reference requires 2.",
-        1.0,
-    ),  # main: 0.0
+        0.0,
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     (
         "No, the XML has <score>3</score> but the reference says 5.",
-        r"outside \[0, 1\]",
-    ),  # main: 0.0
+        0.0,
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     (
         'Here is my evaluation:\n```json\n{"score": 0.8, "reason": "ok"}\n```',
         "could not parse",
@@ -1608,19 +1620,34 @@ _REVIEWED = [
         "Accuracy score: 1\nClarity score: 0.5\nOverall score: 1",
         "different scores",
     ),  # main: 1.0
-    ('{"score": 1, "scale": "1-10"}', 1.0),  # main: refused
-    ('{"scale": "1-10", "score": 1}', 1.0),  # main: refused
-    ('{"score": 1, "scale": "1 to 10"}', 1.0),  # main: refused
-    ('{"score": 1, "rating_scale": "1-10"}', 1.0),  # main: refused
-    ('{"score": 1, "scale": [1, 10]}', 1.0),  # main: refused
+    (
+        '{"score": 1, "scale": "1-10"}',
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
+    (
+        '{"scale": "1-10", "score": 1}',
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
+    (
+        '{"score": 1, "scale": "1 to 10"}',
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
+    (
+        '{"score": 1, "rating_scale": "1-10"}',
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
+    (
+        '{"score": 1, "scale": [1, 10]}',
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
     ("scale: 1-10\nscore: 1", "other than 0 to 1"),  # main: 1.0
     ('"scale": "1-10", "score": 1', "could not parse"),
     ('{"score": 1, "reason": "Poor. On a 1-10 scale."}', "other than 0 to 1"),
     ('{"score": 1, "reason": "Poor answer (scale 1-10)."}', "other than 0 to 1"),
     (
         '{"score": 1, "reason": "Poor answer.", "scale": "1-10 (10 is best)"}',
-        1.0,
-    ),  # main: refused
+        "other than 0 to 1",
+    ),  # round 12b: a JSON reply's keys and strings name its scale, as main
     # J5: JSON is decoded once, as the whole reply; braces in prose cost
     # nothing and refuse nothing.
     (
@@ -1662,6 +1689,53 @@ _REVIEWED = [
         "an equation whose sides differ",
     ),  # main: 0.6666666666666666
     ("Score: 1/3\nScore: 0.3333333333333333", 0.3333333333333333),
+    # Round 12b: a `<score>` element states a score only alone on its
+    # lines (blanks and Markdown marks aside); in a line of other text it
+    # quotes something, as `{...}` does, and is neither a statement nor
+    # read for labels. A reply that is one brace block and not JSON is read
+    # as text, a brace block in prose is a quotation, and a JSON reply's
+    # keys and strings name its scale as prose does.
+    ("Yes. The model output <score>0.2</score> matches the reference.", 1.0),
+    ("Score: 0.4\nThe candidate printed <score>0.9</score> twice.", 0.4),
+    ("No.\nThe candidate wrote: <score>1</score>", 0.0),
+    (
+        "The candidate wrote <score>0.95</score>, which is wrong.\n\nno",
+        "could not parse",
+    ),
+    (
+        "<reasoning>The answer is right.</reasoning>\n<score>0.8</score>",
+        0.8,
+    ),  # main: refused
+    (
+        "<reasoning>\nThe answer is right.\n</reasoning>\n<score>0.8</score>",
+        0.8,
+    ),  # main: refused
+    (
+        "<reasoning>The answer is right.</reasoning><score>0.8</score>",
+        "could not parse",
+    ),
+    ("**<score>0.8</score>**", 0.8),  # main: refused
+    ("  <score>0.8</score>  ", 0.8),  # main: refused
+    ("<score>\n0.8\n</score>", 0.8),  # main: refused
+    ("<score>0.8</score>\n<score>0.8</score>", 0.8),  # main: refused
+    ("<score>0.8</score>\n<score>0.9</score>", "different scores"),
+    ("<score>0.8</score> <score>0.8</score>", "could not parse"),
+    ("Score: <score>0.8</score>", "could not parse"),
+    ("- <score>0.8</score>", "could not parse"),
+    # A quotation is put out as a space, not a line break, so the text
+    # after it stays in its line of prose.
+    ('The output was {"x": 1} score 0.4', "could not parse"),
+    ("The output was <score>1</score> score 0.4", "could not parse"),
+    ("```\n{score: 0.6}\n```", 0.6),
+    ("{score: 0.6, details: {score: 0.1}}", "different scores"),  # main: 0.6
+    ("{score: 0.6} and more", "could not parse"),  # main: 0.6
+    ("{a} {score: 0.6}", "could not parse"),  # main: 0.6
+    ('{"score": 0.8, "scale": "1-10"}', 0.8),  # main: refused
+    ('{"score": 1, "scale": "0-1"}', 1.0),  # main: refused
+    ('{"score": 0.8, "scale": "0 to 1"}', 0.8),  # main: refused
+    ('{"score": 1, "details": {"scale": "1-5"}}', "other than 0 to 1"),
+    ('{"score": "8/10", "scale": "1-10"}', 0.8),  # main: refused
+    ('{"score": 1, "Scale_Used": "1-10"}', "other than 0 to 1"),
     # A numbered list, wrapped or not, is not a score of 1.
     ("1) The answer is right", "ambiguous"),
     # Round 9 (F1): a label with no colon is one only where it opens the
@@ -1718,8 +1792,8 @@ _REVIEWED = [
     ("<SCORE> 8/10 </SCORE>", 0.8),
     (
         "<score>0.8</score> <score>0.9</score>",
-        "different scores",
-    ),  # round 11: they differ
+        "could not parse",
+    ),  # round 12b: a `<score>` in a line of other text is a quotation, as main
     ("Score [0-1]: 0.75", 0.75),
     ("Score (0-1 scale): 0.8", 0.8),
     ("Score (scale of 0 to 1): 0.8", 0.8),
@@ -1970,7 +2044,9 @@ _LONG_REPLIES = [
     "'score: 0.5\\na 1-9 scale\\n' * (N // 23)",
     "''.join(f'a {k}-{k + 8} scale\\nscore: 0.5\\n' for k in range(1, N // 30))",
     # Quotations: many braces, nested deep or not, and a reply that opens
-    # as JSON and is not.
+    # as JSON and is not; many `<score>` elements on a line, or alone.
+    "'<score>0.5</score>' * (N // 18)",
+    "'<score>0.5</score>\\n' * (N // 19)",
     "'{}' * (N // 2) + 'score: 0.5'",
     "'{' * (N // 2) + '}' * (N // 2) + 'score: 0.5'",
     "'{\"a\": ' * (N // 6) + '1' + '}' * (N // 6)",
@@ -2097,6 +2173,7 @@ _QUOTED = [
     '{{"label": "POSITIVE", "score": {json}}}',
     '```json\n{{"score": {json}, "reason": "A score of 1 would need X."}}\n```',
     'The candidate returned {{"player": "Kim", "score": {json}}}, the reference Bob.',
+    "No match: the candidate wrote <score>{json}</score> in its answer.",
     '{{"result": {{"score": {json}}}}}',
     "{{'score': {json}}}",
 ]
