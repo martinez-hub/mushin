@@ -154,6 +154,10 @@ class _Raising(MultiRunMetricsWorkflow):
 @given(message=_messages)
 @example(message="loss diverged")
 @example(message="déjà vu — ✓")
+# Newlines of its own: Windows' text mode wrote "\r\n" for each "\n"
+# (found on CI's Windows legs; no other platform can show it).
+@example(message="0\n")
+@example(message="line one\r\nline two\rthree")
 def test_a_fail_soft_cell_keeps_its_whole_traceback(tmp_path, message):
     """A cell that fails under `on_error="nan"` leaves `mushin_error.txt` in
     its dir holding the full traceback, the exception's message included,
@@ -169,10 +173,9 @@ def test_a_fail_soft_cell_keeps_its_whole_traceback(tmp_path, message):
     raw = (wd / "0" / "mushin_error.txt").read_bytes().decode("utf-8")
     # Its first line names the run that wrote it (`split_error_file`).
     run, text = split_error_file(raw)
-    # The file is written as text, so on Windows its lines end in "\r\n".
-    assert (
-        run is not None and raw.partition("\n")[0].rstrip("\r") == f"mushin run: {run}"
-    )
+    # Written as it is (newline=""), so "\n" on every platform: Windows' text
+    # mode once made it "\r\n", the message's own newlines included.
+    assert run is not None and raw.startswith(f"mushin run: {run}\n")
     assert text.startswith("Traceback (most recent call last):")
     assert f"ValueError: {message}" in text
     assert "raise ValueError(_Raising.message)" in text

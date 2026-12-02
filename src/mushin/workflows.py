@@ -1817,6 +1817,10 @@ def _record_dead_cell(
                 error_file_text(run_id, f"{dead.summary}\n\n{dead.exception}\n"),
                 encoding="utf-8",
                 errors="backslashreplace",
+                # Written as it is: the same bytes on every platform, and a
+                # message's own "\n" or "\r" kept (text mode wrote "\r\n"
+                # for each "\n" on Windows, the message's included).
+                newline="",
             )
         except Exception as error:  # noqa: BLE001 - the error's text only; warned
             errors.append(error)
@@ -3768,6 +3772,9 @@ class _TaskRunner:
                         ),
                         encoding="utf-8",
                         errors="backslashreplace",
+                        # As it is, on every platform: the message's own
+                        # newlines kept (text mode made each "\r\n" on Windows).
+                        newline="",
                     )
                 except OSError:
                     pass  # a full disk must not break fail-soft itself
