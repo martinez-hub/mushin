@@ -315,6 +315,26 @@ def _strings(value: Any) -> list[str] | None:
     return None
 
 
+def _cell_entry(value: Any) -> dict | None:
+    """A manifest's cell entry as mushin writes it (`Manifest.mark`,
+    `Manifest.from_cell_status`), field by field: one that is not a mapping
+    reads as absent (None), and in one that is, a ``dir`` that is not a
+    non-empty string, a ``status`` or ``error`` that is not a string, and
+    ``others`` that are not non-empty strings each read as absent."""
+    if not isinstance(value, dict):
+        return None
+    entry = dict(value)
+    for field, fits in (
+        ("dir", lambda v: isinstance(v, str) and bool(v)),
+        ("status", lambda v: isinstance(v, str)),
+        ("error", lambda v: isinstance(v, str)),
+        ("others", lambda v: _strings(v) is not None and all(v)),
+    ):
+        if field in entry and not fits(entry[field]):
+            del entry[field]
+    return entry
+
+
 class Manifest:
     """Tracks each requested grid cell's status in <working_dir>/mushin_sweep_manifest.json."""
 
@@ -365,16 +385,22 @@ class Manifest:
             # cells) degrades like a corrupt one instead of crashing callers.
             if not isinstance(d, dict):
                 return cls(root, params)
-            cells = d.get("cells", {})
-            if not isinstance(cells, dict) or not all(
-                isinstance(v, dict) for v in cells.values()
-            ):
-                cells = {}
             # Each field is checked on its own, as mushin writes it: a field
             # of another type (a hand edit, another tool's file) reads as
             # absent, as a damaged file does, rather than reaching a reader
             # that would iterate, hash or `list()` it (a string `tags` read
-            # as its characters).
+            # as its characters), or take a number for a dir's name (a
+            # resume would raise for the whole sweep). A cell's entry too.
+            cells = d.get("cells")
+            cells = (
+                {
+                    k: entry
+                    for k, entry in ((k, _cell_entry(v)) for k, v in cells.items())
+                    if entry is not None
+                }
+                if isinstance(cells, dict)
+                else {}
+            )
             read_params = _strings(d.get("params"))
             return cls(
                 root,
@@ -803,7 +829,7 @@ def latest_run_dirs(
 
     manifest = Manifest.load_or_new(root, []).cells
     if manifest:
-        listed = {str(e.get("dir")) for e in manifest.values()}
+        listed = {e["dir"] for e in manifest.values() if "dir" in e}
         kept = []
         for d in dirs:
             combo = (records[d] or {}).get("combo")
