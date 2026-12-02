@@ -1067,7 +1067,10 @@ def test_replies_of_200k_characters_parse_in_seconds(tmp_path):
         "    start = time.perf_counter()\n"
         "    try: j.parse_score(reply)\n"
         "    except ValueError: pass\n"
-        "    print(round(time.perf_counter() - start, 3))\n"
+        "    print(round(time.perf_counter() - start, 3))\n",
+        # Python reads a script as UTF-8; the replies hold non-ASCII blanks,
+        # which the locale's encoding (cp1252 on Windows) would write otherwise.
+        encoding="utf-8",
     )
     done = subprocess.run(
         [sys.executable, str(script)], capture_output=True, text=True, timeout=120
