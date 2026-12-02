@@ -460,7 +460,7 @@ def initialized(
     config_name: str,
     job_name: str,
     version_base: Any,
-    launch_loggers: dict[str, bool] | None = None,
+    launch_logging: LaunchLogging | None = None,
 ) -> Iterator[Any]:
     """Hydra set up to compose ``config`` as `launch` composes it: stored
     (`_task_config`, `store_config`) under ``config_name``, and Hydra
@@ -468,14 +468,14 @@ def initialized(
     caller passed to ``run()``; `version_base_kwargs`). Yields
     ``GlobalHydra.instance()``. The caller's Hydra state is left as it was
     found, on an error too (`callers_hydra_state`, which takes
-    ``launch_loggers``), so this runs inside a ``@hydra.main`` app as well;
+    ``launch_logging``), so this runs inside a ``@hydra.main`` app as well;
     that includes the ConfigStore's entry under ``config_name``, which holds
     the caller's own config again, or nothing (`_stored`)."""
     from hydra import initialize
     from hydra.core.global_hydra import GlobalHydra
 
     with (
-        callers_hydra_state(launch_loggers),
+        callers_hydra_state(launch_logging),
         _stored(config_name, _task_config(config, to_dictconfig)),
         initialize(
             config_path=None, job_name=job_name, **version_base_kwargs(version_base)
@@ -511,11 +511,11 @@ def _stored(name: str, node: Any) -> Iterator[None]:
 
 @contextlib.contextmanager
 def callers_hydra_state(
-    launch_loggers: dict[str, bool] | None = None,
+    launch_logging: LaunchLogging | None = None,
 ) -> Iterator[None]:
     """Hydra's process-wide state as the caller had it, put back on the way
-    out, whatever happened inside. ``launch_loggers``, which the launch
-    fills while it runs, names the loggers its logging configs configure
+    out, whatever happened inside. ``launch_logging``, which the launch
+    fills while it runs, says what its logging configs configure
     (`_callers_logging`).
 
     Inside a ``@hydra.main`` app, Hydra is initialized (GlobalHydra holds the
@@ -587,7 +587,7 @@ def callers_hydra_state(
     if global_hydra is not None:
         global_hydra.clear()
     try:
-        with _callers_logging({} if launch_loggers is None else launch_loggers):
+        with _callers_logging(launch_logging or LaunchLogging()):
             yield
     finally:
         Singleton._instances = {**Singleton._instances, **instances}
@@ -605,7 +605,7 @@ def callers_hydra_state(
 
 
 @contextlib.contextmanager
-def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
+def _callers_logging(launch_logging: LaunchLogging) -> Iterator[None]:
     """The caller's logging (a script's, a ``@hydra.main`` app's, a test
     runner's), kept working through a launch and put back after it.
 
@@ -632,10 +632,10 @@ def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
     keys (level NOTSET, no handlers, ``propagate`` on), and sets
     ``disabled`` on every other existing logger (to its
     ``disable_existing_loggers``); ``hydra.verbose`` sets its names to
-    DEBUG (``launch_loggers`` maps each name the sweep's config gives to
-    whether a ``dictConfig`` configures it). So:
+    DEBUG (``launch_logging`` notes them, and whether a ``dictConfig``
+    disables the existing loggers). So:
 
-    - The root logger, and each logger ``launch_loggers`` names that the
+    - The root logger, and each logger ``launch_logging`` names that the
       caller had, get back their handlers, filters, level, ``propagate``
       and ``disabled``; one the caller had not made, or had only as a placeholder (``my_project``
       while it logs through ``my_project.sub``), is left as a new logger
@@ -646,7 +646,11 @@ def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
       its handler sent them to the last job's log.
     - Each child of a configured key that the caller had gets back the same.
     - Every other logger the caller had gets back ``disabled`` only: a
-      ``hydra/job_logging=disabled`` disabled each of them for good.
+      ``hydra/job_logging=disabled`` disabled each of them for good. Where
+      a ``dictConfig`` disables the existing loggers, so does one the
+      caller had not made that is disabled now: a logger a library the
+      task imports made in one job (``transformers``' own) was disabled by
+      the next job's ``dictConfig``, and stayed so for the process.
     - The handlers this takes off those loggers (the launch's, and
       whatever other code put there while it ran) are closed where no
       logger holds them any more, as the next ``dictConfig`` would close
@@ -705,13 +709,12 @@ def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
         # those its configs name (made by it, or the caller's), and the
         # caller's children of a `dictConfig`'s keys, which it resets.
         configured = {id(root): root}
-        for name in launch_loggers:
+        loggers = launch_logging.loggers
+        for name in loggers:
             logger = root if name == "root" else manager.loggerDict.get(name)
             if isinstance(logger, logging.Logger):
                 configured[id(logger)] = logger
-        prefixes = tuple(
-            f"{name}." for name, by_config in launch_loggers.items() if by_config
-        )
+        prefixes = tuple(f"{name}." for name, by_config in loggers.items() if by_config)
         if prefixes:
             for name, logger in had.items():
                 if name.startswith(prefixes):
@@ -735,6 +738,14 @@ def _callers_logging(launch_loggers: dict[str, bool]) -> Iterator[None]:
         for logger in had.values():
             if id(logger) not in configured:
                 logger.disabled = state[id(logger)][4]
+        if launch_logging.disables_existing:
+            for name, logger in list(manager.loggerDict.items()):
+                if (
+                    name not in had
+                    and isinstance(logger, logging.Logger)
+                    and id(logger) not in configured
+                ):
+                    logger.disabled = False
         attached = {
             id(handler)
             for logger in [root, *manager.loggerDict.values()]
@@ -798,19 +809,19 @@ def launch(
     )
     # `initialized` leaves the caller's Hydra state as it found it, the
     # jobs' replacement of it included (`callers_hydra_state`), and the
-    # loggers the sweep's config configures as new ones (`launch_loggers`).
-    launch_loggers: dict[str, bool] = {}
+    # loggers the sweep's config configures as new ones (`launch_logging`).
+    launch_logging = LaunchLogging()
     with initialized(
         config,
         to_dictconfig=to_dictconfig,
         config_name=config_name,
         job_name=job_name,
         version_base=version_base,
-        launch_loggers=launch_loggers,
+        launch_logging=launch_logging,
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        with _noting_loggers(hydra, launch_loggers):
+        with _noting_loggers(hydra, launch_logging):
             jobs = hydra.multirun(
                 config_name=config_name,
                 task_function=task_function,
@@ -877,18 +888,27 @@ def sweep_dir(
     (``hydra.overrides.task``), not listed: each swept key's whole value
     (a dict-valued parameter's too, so ``${opt.lr}`` is each job's), the
     node a swept config group fills and its ``hydra.runtime.choices``
-    entry, and ``hydra.overrides.task`` itself, which is the sweep's spec
-    here and each job's own overrides in its config (Hydra 1.4's
-    ``${hydra_override_dirname:}`` reads it, and 1.3 writes
-    ``hydra.job.override_dirname`` from it); and what Hydra leaves unset
-    (``???``) here and sets in each job (``hydra.job.num``,
-    ``hydra.runtime.output_dir``). Each is replaced, for this resolution
-    only, by an interpolation of a key no config has, so that reading it
-    fails however it is read: Hydra's ``hydra`` resolver selects an unset
-    value as None, and ``${hydra:runtime.output_dir}/s`` resolved to
-    ``None/s``; an ``oc.select`` would take its default; a swept group's
-    default named the dir every cell ran under. A dir whose text holds one
-    of those interpolations, read without resolving it, read one too.
+    entry, and what Hydra leaves unset (``???``) here and sets in each job
+    (``hydra.job.num``, ``hydra.runtime.output_dir``). Each is replaced, for
+    this resolution only, by an interpolation of a key no config has, so
+    that reading it fails however it is read: Hydra's ``hydra`` resolver
+    selects an unset value as None, and ``${hydra:runtime.output_dir}/s``
+    resolved to ``None/s``; an ``oc.select`` would take its default; a
+    swept group's default named the dir every cell ran under.
+
+    The overrides themselves (``hydra.overrides.task``) are the sweep's
+    spec here and each job's own in its config, but only in their swept
+    entries: a dir named by the overrides with every swept key excluded,
+    Hydra's idiom for one dir per sweep, is the same dir in every job. So
+    only the swept entries are marked, their value replaced by a token
+    (``seed=<token>``): Hydra 1.4's ``${hydra_override_dirname:}`` copies
+    an entry's text, unresolved, so a mark there shows as the token in the
+    dir, not as an error. Hydra 1.3 writes ``hydra.job.override_dirname``
+    from them as it composes (1.4 defines it by that resolver): with
+    ``hydra.job.config.override_dirname.exclude_keys`` covering every swept
+    key it holds only the fixed entries, the same in every job; else it is
+    marked. A dir whose text holds a mark, read without resolving it, read
+    one too.
 
     Raises `UnresolvedSweepDir` where the sweep's config cannot resolve it,
     naming what it read that only each job's holds; a compose that fails
@@ -916,13 +936,33 @@ def sweep_dir(
         )
         if hydra_at_least_14() and cfg.hydra.mode is None:
             cfg.hydra.mode = RunMode.MULTIRUN  # as 1.4's multirun sets it
+        from hydra.core.override_parser.overrides_parser import OverridesParser
+
+        task = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
+        swept = [
+            (i, override)
+            for i, override in enumerate(OverridesParser.create().parse_overrides(task))
+            if override.is_sweep_override()
+        ]
         per_job = [
             *_unset_keys(OmegaConf.to_container(cfg.hydra, resolve=False), "hydra"),
-            "hydra.overrides.task",
-            "hydra.job.override_dirname",
-            *_swept_keys(cfg, global_hydra.config_loader()),
+            *_swept_keys(
+                [override for _, override in swept], global_hydra.config_loader()
+            ),
         ]
+        try:
+            excluded = OmegaConf.select(
+                cfg, "hydra.job.config.override_dirname.exclude_keys"
+            )
+        except Exception:  # noqa: BLE001 - excludes nothing it can read
+            excluded = None
+        if not {override.key_or_group for _, override in swept} <= set(excluded or ()):
+            per_job.append("hydra.job.override_dirname")
         marks = {}
+        for i, _ in swept:
+            token = f"mushin_per_job_{uuid.uuid4().hex}"
+            marks[token] = "hydra.overrides.task"
+            cfg.hydra.overrides.task[i] = f"{task[i].partition('=')[0]}={token}"
         for key in per_job:
             mark = f"mushin_per_job_{uuid.uuid4().hex}"
             try:
@@ -946,21 +986,14 @@ def sweep_dir(
         return pinned
 
 
-def _swept_keys(cfg: Any, loader: Any) -> list[str]:
-    """What each job of the sweep composed as ``cfg`` sets from its own
-    overrides, as Hydra parses the sweep's (``hydra.overrides.task``): the
-    key of each swept parameter (its whole value), and for a swept config
-    group the node it fills (its package, or its path) and its
-    ``hydra.runtime.choices`` entry. ``loader`` is Hydra's config loader,
-    which knows the groups."""
-    from hydra.core.override_parser.overrides_parser import OverridesParser
-    from omegaconf import OmegaConf
-
+def _swept_keys(swept: Sequence[Any], loader: Any) -> list[str]:
+    """What each job of a sweep sets from its own overrides, given the
+    sweep's swept overrides as Hydra parses them: the key of each swept
+    parameter (its whole value), and for a swept config group the node it
+    fills (its package, or its path) and its ``hydra.runtime.choices``
+    entry. ``loader`` is Hydra's config loader, which knows the groups."""
     keys = []
-    task = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
-    for override in OverridesParser.create().parse_overrides(task):
-        if not override.is_sweep_override():
-            continue
+    for override in swept:
         name = override.key_or_group
         if loader.get_group_options(name):
             keys.append(f"hydra.runtime.choices.{name}")
@@ -988,10 +1021,10 @@ def _unset_keys(node: Any, key: str) -> Iterator[str]:
 
 
 @contextlib.contextmanager
-def _noting_loggers(hydra: Any, names: dict[str, bool]) -> Iterator[None]:
-    """``hydra`` (the Hydra `initialized` made) adding to ``names``, as
-    ``Hydra.multirun`` composes the sweep's config, the loggers that
-    config's logging configures (`_configured_loggers`), for
+def _noting_loggers(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
+    """``hydra`` (the Hydra `initialized` made) noting in ``noted``, as
+    ``Hydra.multirun`` composes the sweep's config, what that config's
+    logging configures (`LaunchLogging.note`), for
     `_callers_logging` to leave as new loggers once the launch is over.
 
     Read off the config ``multirun`` composes, through its own
@@ -1007,8 +1040,7 @@ def _noting_loggers(hydra: Any, names: dict[str, bool]) -> Iterator[None]:
     def compose_noting(*args: Any, **kwargs: Any) -> Any:
         vars(hydra).pop("compose_config", None)
         cfg = compose(*args, **kwargs)
-        for name, by_config in _configured_loggers(cfg).items():
-            names[name] = names.get(name, False) or by_config
+        noted.note(cfg)
         return cfg
 
     hydra.compose_config = compose_noting
@@ -1018,34 +1050,59 @@ def _noting_loggers(hydra: Any, names: dict[str, bool]) -> Iterator[None]:
         vars(hydra).pop("compose_config", None)
 
 
-def _configured_loggers(cfg: Any) -> dict[str, bool]:
-    """The loggers a composed config's logging configures, as Hydra's
-    ``configure_log`` reads them, each mapped to whether a
-    ``logging.config.dictConfig`` configures it: the keys of
-    ``hydra.hydra_logging.loggers`` and ``hydra.job_logging.loggers`` (True),
-    and those ``hydra.verbose`` only sets to DEBUG (False; a name, or a list
-    of them; ``true`` means the root logger, which every launch
-    configures). One that does not resolve configures nothing: Hydra fails
-    on it first."""
-    from omegaconf import OmegaConf
+class LaunchLogging:
+    """What a sweep's logging configures, as Hydra's ``configure_log``
+    reads its composed config (`LaunchLogging.note`), for
+    `_callers_logging` to undo once the launch is over.
 
-    names: dict[str, bool] = {}
-    try:
-        verbose = OmegaConf.select(cfg, "hydra.verbose")
-    except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
-        verbose = None
-    if isinstance(verbose, str):
-        names[verbose] = False
-    elif OmegaConf.is_list(verbose):
-        names.update((str(name), False) for name in verbose)
-    for key in ("hydra.hydra_logging.loggers", "hydra.job_logging.loggers"):
+    ``loggers`` maps each logger the config names to whether a
+    ``logging.config.dictConfig`` configures it: the keys of
+    ``hydra.hydra_logging.loggers`` and ``hydra.job_logging.loggers``
+    (True), and those ``hydra.verbose`` only sets to DEBUG (False; a name,
+    or a list of them; ``true`` means the root logger, which every launch
+    configures). ``disables_existing`` is whether either config, given to
+    ``dictConfig``, disables every logger that exists then: its
+    ``disable_existing_loggers``, True where it names none, as
+    ``dictConfig`` reads it (Hydra's ``disabled`` logging sets it; a
+    config whose ``root`` is null is not given to ``dictConfig``, and an
+    ``incremental`` one disables nothing)."""
+
+    def __init__(self) -> None:
+        self.loggers: dict[str, bool] = {}
+        self.disables_existing = False
+
+    def note(self, cfg: Any) -> None:
+        """Add what the composed config ``cfg`` configures. A value that
+        does not resolve configures nothing: Hydra fails on it first."""
+        from omegaconf import OmegaConf
+
         try:
-            loggers = OmegaConf.select(cfg, key)
+            verbose = OmegaConf.select(cfg, "hydra.verbose")
         except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
-            continue
-        if OmegaConf.is_dict(loggers):
-            names.update((str(name), True) for name in loggers)
-    return names
+            verbose = None
+        if isinstance(verbose, str):
+            self.loggers.setdefault(verbose, False)
+        elif OmegaConf.is_list(verbose):
+            for name in verbose:
+                self.loggers.setdefault(str(name), False)
+        for key in ("hydra.hydra_logging", "hydra.job_logging"):
+            # Each field as `dictConfig` reads it, selected alone: the
+            # handlers' fields read each job's own (its log file's path).
+            try:
+                if OmegaConf.select(cfg, f"{key}.root") is None:
+                    continue
+                loggers = OmegaConf.select(cfg, f"{key}.loggers")
+                incremental = OmegaConf.select(cfg, f"{key}.incremental", default=False)
+                disables = OmegaConf.select(
+                    cfg, f"{key}.disable_existing_loggers", default=True
+                )
+            except Exception:  # noqa: BLE001 - fails Hydra's configure_log first
+                continue
+            if OmegaConf.is_dict(loggers):
+                for name in loggers:
+                    self.loggers[str(name)] = True
+            if disables and not incremental:
+                self.disables_existing = True
 
 
 def omegaconf_yaml_loader_factory() -> Any:

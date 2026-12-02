@@ -151,6 +151,15 @@ it, a dict's too), or a config group it sweeps (its choice,
 that cannot be resolved (an unset environment variable) is refused too,
 naming why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
 
+Hydra's idiom for one directory per sweep, its overrides with every swept
+key left out, is the same in every job, and runs:
+`${hydra_override_dirname:{exclude_keys:[seed]}}` on Hydra 1.4, or
+`${hydra:job.override_dirname}` with
+`hydra.job.config.override_dirname.exclude_keys` naming every swept key
+(`overrides=["hydra.job.config.override_dirname.exclude_keys=[seed]"]`),
+names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`. Leaving out only
+some of the swept keys is refused.
+
 ## Sweep-axis support and limits
 
 `to_xarray` assembles a **Cartesian grid**: every sweep axis must be a discrete
@@ -499,10 +508,11 @@ one, so a script that configures no logging of its own does not print its
 yourself, such as `my_project` while your code logs through `my_project.sub`,
 is left as a new logger is: level `NOTSET`, propagating, with no filters, so
 `my_project.sub` logs at your level and to your handlers again. Any other
-logger is left alone (Hydra's `disabled` job logging disables them all, and
-they are enabled again): a handler you put on one of your own, and one the
-task or a library it imports gives its own logger (a `NullHandler`, a
-`dictConfig` of that logger alone), stays.
+logger is left alone (a logging config that disables every logger that
+exists, as Hydra's `disabled` does, disables them all, and they are enabled
+again, one first made during the sweep too): a handler you put on one of
+your own, and one the task or a library it imports gives its own logger (a
+`NullHandler`, a `dictConfig` of that logger alone), stays.
 
 ## Inside a Hydra app
 
