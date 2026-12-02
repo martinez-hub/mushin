@@ -727,7 +727,7 @@ _REVIEWED = [
     ("Yes, the answer deserves a high score.", 1.0),
     ("yes, score\n0.2", 1.0),  # no colon: the number is not on its line
     ("yes; scored 0.2", 1.0),
-    ("yes, score 1 of 5", "`of` and a number"),
+    ("yes, score 1 of 5", 1.0),  # F1: its number does not end its clause
     ("score: 8/10 of 5", "`of` and a number"),
     ("score: 1 out of ten", "`out of` after it"),
     ("score: 1 (out of ten)", "`out of` after it"),
@@ -758,6 +758,92 @@ _REVIEWED = [
     ("score: 0.3 (0..1 rating scale)", 0.3),
     # A numbered list, wrapped or not, is not a score of 1.
     ("1) The answer is right", "ambiguous"),
+    # Round 9 (F1): a label with no colon is one only where it opens the
+    # reply or a line and its number ends its clause; elsewhere it is prose,
+    # as round 7 read it. The replies of the review, with round 7's result
+    # (where a later ruling reads them otherwise, the comment says so).
+    ("No, the answer does not deserve a score of 1.", 0.0),
+    ("No. A score of 1 would require citing the source.", 0.0),
+    ("No. It falls short of a score of 1.", 0.0),
+    ("No - it would not earn a score of 1.", 0.0),
+    ("Yes. A score of 0 would mean the answer is wrong, which it is not.", 1.0),
+    ("Yes, though a stricter grader might score 0 on style.", 1.0),
+    ("No. Missing the key fact means it cannot score 1.", 0.0),
+    ("No, a perfect score is 1 and this is far from it.", 0.0),
+    ("No. The maximum score is 1; this answer gets nowhere near.", 0.0),
+    ("No. To score 1 the answer must mention Paris.", 0.0),
+    ("0.3\n\nThe answer would need the citation to score 1.", 0.3),
+    ("0.3 - to score 1 the answer needs the citation.", 0.3),
+    ("No. Rubric: score 1 if the answer is correct; it is not.", 0.0),
+    ("0.2 - the answer would only score 1 if it cited the source", 0.2),
+    ("No.\n\nThe answer is wrong. A score of 1 requires the exact date.", 0.0),
+    ("Score: N/A - a score of 1 would require a citation", "not a number"),
+    ("Score: N/A \u2014 a score of 1 would require a citation", "not a number"),
+    (
+        "Per the rubric (score 1 if the answer names Paris, else 0): no.",
+        "could not parse",
+    ),
+    ("Score: 0.8\n\nAccuracy score 1, style score 0.6", 0.8),
+    ("Score: 0.8\n\nScore breakdown:\n- accuracy: 1\n- style: 0.5", 0.8),
+    ("Score: 0.8\nSub-score (accuracy): 1", 0.8),
+    ("Score: 0.75\n\nThe response scored 1 on accuracy.", 0.75),
+    ("The answer is partially correct. I'd score it 0.6.", "could not parse"),
+    ("I give it a score of 0.8 because it misses 1 point.", "could not parse"),
+    ("I'd give a score of 0.8 out of 1.", "could not parse"),
+    ("No. score: n/a", "not a number"),  # L1: a label with no number raises
+    ("My score is 0.8.", 0.8),  # 8b, F1: it opens its line
+    ("score is 0.8 out of 1.0", 0.8),
+    ("yes, a score of 0.2", 0.2),
+    ("Final score 0.9", 0.9),
+    ("**My final score** is 0.7.", 0.7),
+    ("Yes - score 0.4", 0.4),
+    ("yes, score 0.5 0.6", "not one number"),  # a malformed stated score
+    # F5: a JSON object's `score`, one `<score>` element, a header's scale,
+    # a Markdown heading. JSON and XML were refused in round 7; their prose
+    # is now not read.
+    ('{"score": 0.3, "reason": "A score of 1 would require citing the source."}', 0.3),
+    ("<score>0.3</score>\nTo score 1 the answer must cite the source.", 0.3),
+    ('{"score": 0.7}', 0.7),
+    ('{"reason": "ok", "score": 0.7}', 0.7),
+    ('{"score": "0.7"}', 0.7),
+    ('{"score": "8/10"}', 0.8),
+    ('{"score": 1e-3}', 0.001),
+    ('```json\n{"score": 0.6}\n```', 0.6),
+    ('{"score": true}', "not a number"),
+    ('{"score": null}', "not a number"),
+    ('{"score": NaN}', "not a number"),
+    ('{"score": 7}', r"outside \[0, 1\]"),
+    ('{"result": {"score": 0.7}}', "could not parse"),
+    ("<score>0.8</score>", 0.8),
+    ("<SCORE> 8/10 </SCORE>", 0.8),
+    ("<score>0.8</score> <score>0.9</score>", "several <score>"),
+    ("Score (0-1): 0.75", 0.75),
+    ("Score (0 to 1): 0.75", 0.75),
+    ("Score [0-1]: 0.75", 0.75),
+    ("Score (0-1 scale): 0.8", 0.8),
+    ("Score (scale of 0 to 1): 0.8", 0.8),
+    ("Score out of 1: 0.75", 0.75),
+    ("Score (out of 10): 7", 0.7),
+    ("Score out of 10: 7", 0.7),
+    ("Score (out of 10): 7/10", "scale of its own"),
+    ("Score out of 0: 0", "zero denominator"),
+    ("Score (1-10): 7", "other than 0 to 1"),
+    ("Score (1-10): 7/10", 0.7),
+    ("Score (overall): 0.8", "could not parse"),  # names no scale: no label
+    ("### Score\n0.8", 0.8),
+    ("## **Score**\n\n0.8", 0.8),
+    ("### Score\nhigh", "not a number"),
+    # F2: every line break ends a line, so a list or an open range before
+    # "\r\n", "\r", U+2028 and the like is refused as before "\n".
+    ("Score: 0.5, 0.6\r\nReason: two runs", "not one number"),
+    ("Score: 0.5, 0.6\rReason", "not one number"),
+    ("Score: 0.5, 0.6\u2028more", "not one number"),
+    ("Score: 0.5, 0.6\x0bmore", "not one number"),
+    ("Score: 0.5, 0.6\x85more", "not one number"),
+    ("Score: 0.8 \u2013\r\n0.9", "not one number"),
+    ("Score: 0.8 \u2013\r0.9", "not one number"),
+    ("0.5, 0.6\r\nmore", "could not parse"),
+    ("Score: 0.9\r\n- 2 issues", 0.9),
 ]
 
 
@@ -853,6 +939,143 @@ def test_a_bare_score_is_refused_in_a_reply_that_names_another_scale(
             parse_score(reply)
     else:
         assert parse_score(reply) == float(value)
+
+
+# Prose that names a score with no colon, mid-line or before more words: a
+# negated, a hypothetical or a rubric's score, which is not the reply's.
+_PROSE_SCORES = [
+    "{lead} the answer does not deserve a score of {n}.",
+    "{lead} A score of {n} would require citing the source.",
+    "{lead} To score {n} the answer must cite it.",
+    "{lead}\n\nThe answer would need the citation to score {n}.",
+    "{lead} it cannot score {n} without the date.",
+    "{lead} Rubric: score {n} if correct; it is not.",
+    "{lead}\nAccuracy score {n}, style score {n}",
+]
+
+
+@settings(deadline=None)
+@given(
+    lead=st.sampled_from(["No.", "Yes,", "No -", "0.3", "Yes.", "8/10"]),
+    prose=st.sampled_from(_PROSE_SCORES),
+    n=st.sampled_from(["0", "1", "0.5", "8/10", "100%"]),
+)
+@example(lead="No,", prose="{lead} the answer does not deserve a score of {n}.", n="1")
+@example(
+    lead="Yes.", prose="{lead} A score of {n} would require citing the source.", n="0"
+)
+def test_a_score_named_in_prose_is_not_the_replys_score(lead, prose, n):
+    """A `score` with no colon that does not open its line, or whose number
+    does not end its clause, is prose: the reply's verdict or leading number
+    is its score, as round 7 read it.
+
+    Regression: round 9 (F1). Round 8 read every `score`, `score is` or
+    `score of` followed by a number as a label that beat the verdict: "No,
+    the answer does not deserve a score of 1." read 1.0."""
+    reply = prose.format(lead=lead, n=n)
+    verdict = {"no": 0.0, "yes": 1.0}.get(lead.strip("*.,- ").lower())
+    expected = verdict if verdict is not None else parse_score(lead)
+    assert parse_score(reply) == expected
+
+
+# The three patterns whose blank runs were adjacent, as round 8 wrote them
+# (built from the module's own pieces), and the module's rewrites: they
+# accept the same text, in time linear in its length.
+def _round8_patterns():
+    from mushin.llm import _judge as J
+
+    padded = rf"(?:[*_`]|{J._BLANK})*"
+    return {
+        "_OF_ON": re.compile(
+            rf"{padded}[(,]?{J._BLANK}*of(?![^\W\d_]){J._THEN_NUMBER}"
+        ),
+        "_OUT_OF_ON": re.compile(
+            rf"{padded}[(,]?{J._BLANK}*out{J._BLANK}+of(?![^\W\d_])"
+        ),
+        "_STATED[2]": re.compile(rf"scale{J._BLANK}*:?{J._BLANK}*{J._RANGED}"),
+    }
+
+
+_PATTERN_ATOMS = [" ", "\t", "\u00a0", "*", "_", "`", "(", ",", ":", "of", "out"]
+_PATTERN_ATOMS += ["0", "1", "10", "0.5", ".", "-", "to", "scale", "x", "[", "]"]
+_PATTERN_ATOMS += [")", "score", "e", "%", "/", "point", "\u3000", "and", ".."]
+
+
+@settings(deadline=None, max_examples=300)
+@given(
+    text=st.lists(st.sampled_from(_PATTERN_ATOMS), max_size=14).map("".join),
+)
+@example(text="  ( of 1")
+@example(text="scale :  0 - 1")
+@example(text=" , out  of")
+def test_the_rewritten_patterns_accept_what_round_8s_accepted(text):
+    """`_OF_ON`, `_OUT_OF_ON` and `_STATED[2]`, rewritten so that no two
+    blank runs are adjacent, match the same span with the same groups as
+    round 8's patterns at every position of any text.
+
+    Regression: round 9 (F3), the reviewers' differential fuzz."""
+    from mushin.llm import _judge as J
+
+    new = {"_OF_ON": J._OF_ON, "_OUT_OF_ON": J._OUT_OF_ON, "_STATED[2]": J._STATED[2]}
+    for name, old in _round8_patterns().items():
+        for at in range(len(text) + 1):
+            a, b = old.match(text, at), new[name].match(text, at)
+            assert (a is None) == (b is None), (name, text, at)
+            if a is not None:
+                assert a.span() == b.span() and a.groupdict() == b.groupdict()
+
+
+# Replies of 200,000 characters that took the parser minutes: blank runs a
+# pattern split every way, unclosed wrappers and headers, many labels.
+_LONG = 200_000
+_LONG_REPLIES = [
+    "'0.5' + ' ' * N + 'x'",
+    "'score: 0.5 scale' + ' ' * N + 'x'",
+    "'0.5' + '\u00a0' * N + 'x'",
+    "'scale' + '\t' * N + 'x'",
+    "'score: 1' + ' ' * N + 'out' + ' ' * N + 'ofx'",
+    "'scale' + ' ' * N + ':' + ' ' * N + 'x'",
+    "'yes' + ' ' * N + 'foo score 1'",
+    "'score (' * (N // 7)",
+    "'<score>' * (N // 7)",
+    "'score 0.5 ' * (N // 10)",
+    "'score: 0.5, ' * (N // 12)",
+    "'{' + ' ' * N",
+    "'# ' * (N // 2) + 'score'",
+]
+
+
+def test_replies_of_200k_characters_parse_in_seconds(tmp_path):
+    """Each reply, 200,000 characters long, is parsed (or refused) in a few
+    seconds, in a subprocess with a timeout, so a parser that backtracks
+    quadratically fails here rather than hangs the suite.
+
+    Regression: round 9 (F3). "0.5" and 40,000 spaces took 5 s, and 100,000
+    minutes: two adjacent blank runs were split every way."""
+    import subprocess
+    from pathlib import Path
+
+    from mushin.llm import _judge
+
+    script = tmp_path / "long.py"
+    script.write_text(
+        "import importlib.util, sys, time\n"
+        f"spec = importlib.util.spec_from_file_location('j', {str(Path(_judge.__file__))!r})\n"
+        "j = importlib.util.module_from_spec(spec); spec.loader.exec_module(j)\n"
+        f"N = {_LONG}\n"
+        f"for reply in [{', '.join(_LONG_REPLIES)}]:\n"
+        "    start = time.perf_counter()\n"
+        "    try: j.parse_score(reply)\n"
+        "    except ValueError: pass\n"
+        "    print(round(time.perf_counter() - start, 3))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=120
+    )
+    assert done.returncode == 0, done.stderr
+    times = [float(t) for t in done.stdout.split()]
+    assert len(times) == len(_LONG_REPLIES)
+    assert max(times) < 10, dict(zip(_LONG_REPLIES, times, strict=True))
 
 
 # Text after a label that states no number.

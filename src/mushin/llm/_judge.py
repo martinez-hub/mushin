@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bisect
+import json
 import re
 import unicodedata
 from collections.abc import Callable
@@ -34,6 +35,11 @@ _POINTS = "".join(map(chr, (0xFF0E, 0x066B)))  # by code point, as `_WIDE_SIGNS`
 # A digit is any Unicode decimal digit (`\d` in a str pattern, as
 # str.isdecimal: `０.８`, `٠.٨`), read by its value.
 _UNSIGNED = rf"(?:\d+(?:\.\d*|[{_POINTS}]\d+)?|\.\d+)(?:e{_SIGN}?\d+)?"
+_NUM = rf"\d+(?:[.{_POINTS}]\d+)?"  # a number as a scale's end is written
+# The range marks: a hyphen, the dashes, a minus sign, the tildes.
+_DASHES = (
+    r"\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"  # raw, as `_BLANK`
+)
 # A score as a judge writes it: a number, signed or not, then optionally an
 # N-point scale (`8/10`, `8 / 10`, `8 out of 10`, `8 (out of 10)`) or a
 # percent (`80%`, `80 percent`), the slash and the percent sign in their
@@ -65,12 +71,36 @@ _WRAPS |= {chr(0x201C): chr(0x201D), chr(0x2018): chr(0x2019), chr(0xAB): chr(0x
 # "scores" are not), then `is` or `of` or neither, then a colon or an
 # equals sign (fullwidth too) or neither: "score: 0.8", "score = 0.8",
 # "the score is 0.8", "a score of 0.8", "score 0.8". One with a colon or an
-# equals sign is a label whatever follows it; one without is a label only
-# when a number follows it on its line, as "a high score." states none.
+# equals sign is a label whatever follows it, and may name its scale before
+# the colon ("Score (0-1): 0.75", "Score out of 10: 7"); one without is a
+# label only where it opens the reply or a line (`_OPENS`) and its number
+# ends its clause, as "No, the answer does not deserve a score of 1." and
+# "Accuracy score 1, style score 0.6" state no score. The scale's text is
+# bounded, so a reply with many unclosed "score (" stays linear.
 _LABEL = re.compile(
     r"(?<![^\W_])score(?![^\W_])(?:[\s*_`]*(?:is|of)(?![^\W_]))?"
-    r"(?:[\s*_`]*(?P<colon>[:=\uff1a\uff1d]))?"
+    r"(?:(?:[\s*_`]*(?P<scale>\([^()\n]{0,60}\)|\[[^\[\]\n]{0,60}\]"
+    rf"|out{_BLANK}+of{_BLANK}*{_NUM}))?"
+    r"[\s*_`]*(?P<colon>[:=\uff1a\uff1d]))?"
 )
+# What may come before a label with no colon on its line, which it then
+# opens: Markdown marks and blanks, a yes or a no and its punctuation, and
+# `a`, `the`, `my`, `final` or `overall` ("yes, score 0.2", "No; a score
+# of 0.2", "My final score is 0.8"). Each blank run follows a word or a
+# punctuation mark, so a failed match is linear in the line's length.
+_PADDED = rf"(?:[*_`]|{_BLANK})*"
+_OPENS = re.compile(
+    rf"{_PADDED}(?:(?:yes|no)(?![^\W_]){_PADDED}(?:[.,;:!\-\u2013\u2014]+{_PADDED})?)?"
+    rf"(?:(?:a|the|my|final|overall)(?![^\W_]){_PADDED})*"
+)
+# Where the number of such a label ends its clause: at a line's or the
+# reply's end, or at clause punctuation or a dash between blanks ("yes,
+# score 0.2.", "score 0.8 - good"), not before more words ("Yes. A score of
+# 0 would mean the answer is wrong" states none).
+_CLAUSE_END = re.compile(rf"{_PADDED}(?:[.,;:!?]|\n|\Z|[{_DASHES}](?:{_BLANK}|\n|\Z))")
+# A Markdown heading's marks before `score` with nothing else on its line:
+# "### Score" then the number on the next line.
+_HEADING = re.compile(rf"#{{1,6}}{_PADDED}")
 
 # What a number may not run into, since the reply then holds a longer run
 # whose value is not that number, or a second number beside it, and
@@ -96,9 +126,6 @@ _LABEL = re.compile(
 # - by `,` or `;` and a number that ends its line or that another `,` or
 #   `;` and a number follows: a list (`0.5, 0.6`, `1, 2, 3`), where
 #   "0.8, 2 minor issues" is a score and a count.
-_DASHES = (
-    r"\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"  # raw, as `_BLANK`
-)
 # Any sign a number may start with, and as a character class (escaped:
 # "+-\u2212" in one would be a range of characters).
 _SIGNS = f"+-{_WIDE_SIGNS}"
@@ -126,8 +153,12 @@ _LIST_ON = re.compile(rf"{_LISTED}(?:{_LISTED}|{_LINE_END})")
 # cannot read another one. A score that carries its scale ("8/10", "8 out
 # of 10", "80%") is read whatever scale the reply names, and the word alone
 # ("the scale of the problem") names none.
-_OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*of(?![^\W\d_]){_THEN_NUMBER}")
-_OUT_OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*out{_BLANK}+of(?![^\W\d_])")
+# Two blank runs are never adjacent in a pattern here: with only optional
+# items between them, a failed match tries every way of splitting a run of
+# blanks between the two, which took seconds for a reply with a number and
+# 40,000 spaces, and minutes for 100,000.
+_OF_ON = re.compile(rf"{_PADDED}(?:[(,]{_BLANK}*)?of(?![^\W\d_]){_THEN_NUMBER}")
+_OUT_OF_ON = re.compile(rf"{_PADDED}(?:[(,]{_BLANK}*)?out{_BLANK}+of(?![^\W\d_])")
 _SCALE = re.compile(r"\bscale\b")
 # The numbers a scale is stated with, before `scale` or after it: a range
 # ("a 1-10 scale", "a 1 to 10 scale", "a [0, 1] scale", "a scale from 1 to
@@ -135,18 +166,29 @@ _SCALE = re.compile(r"\bscale\b")
 # scale", "a scale of 10", "scale: 10"). A number alone beside the word
 # ("would scale 10x", "2 scale issues") states none. A range of exactly 0
 # to 1 (its ends are checked by value) is the scale a score is read on.
-_NUM = rf"\d+(?:[.{_POINTS}]\d+)?"
 _TO = rf"{_BLANK}*(?:[{_DASHES}]|to|and|,|\.\.){_BLANK}*"
 _RANGED = rf"(?:[\[(]{_BLANK}*)?(?P<lo>{_NUM}){_TO}(?P<hi>{_NUM})(?:{_BLANK}*[\])])?"
 _TOPPED = rf"(?P<lo>{_NUM})(?:{_TO}(?P<hi>{_NUM}))?"
 _SCALE_KINDS = "point|rating|likert|grading|scoring"  # "a 1-5 Likert scale"
-_KIND = rf"-?{_BLANK}*(?:{_SCALE_KINDS}){_BLANK}*"
+_KIND = rf"{_BLANK}*(?:-{_BLANK}*)?(?:{_SCALE_KINDS})"
 _STATED = (
-    re.compile(rf"{_RANGED}{_BLANK}*(?:{_KIND})?\Z"),  # searched up to `scale`
-    re.compile(rf"{_TOPPED}{_BLANK}*{_KIND}\Z"),
-    re.compile(rf"scale{_BLANK}*:?{_BLANK}*{_RANGED}"),  # matched at `scale`
+    re.compile(rf"{_RANGED}(?:{_KIND})?{_BLANK}*\Z"),  # searched up to `scale`
+    re.compile(rf"{_TOPPED}{_KIND}{_BLANK}*\Z"),
+    re.compile(rf"scale{_BLANK}*(?::{_BLANK}*)?{_RANGED}"),  # matched at `scale`
     re.compile(rf"scale{_BLANK}*(?:(?:of|from|between)(?![^\W_])|:){_BLANK}*{_TOPPED}"),
 )
+# A scale a label names before its colon: `(0-1)`, `[0 to 1]`, `(0-1
+# scale)`, `(scale of 0 to 1)`, or `out of M`, in parentheses or not.
+_HEADER_RANGE = re.compile(
+    rf"(?:scale{_BLANK}*(?:(?:of|from|between)(?![^\W_]){_BLANK}*|:{_BLANK}*)?)?"
+    rf"(?P<lo>{_NUM}){_TO}(?P<hi>{_NUM})(?:{_BLANK}+(?:point{_BLANK}+)?scale)?"
+)
+_HEADER_OUT_OF = re.compile(rf"out{_BLANK}+of{_BLANK}*(?P<top>{_NUM})")
+# A reply that is a JSON object (in a Markdown code fence or not), and a
+# `<score>` element; their content is bounded, so a reply of many unclosed
+# `<score>` stays linear.
+_FENCE = re.compile(r"```[^\n`]*\n(.*?)\n?```", re.S)
+_XML = re.compile(r"<score\s*>(.{0,1000}?)</score\s*>", re.S)
 # What may follow a leading bare integer that is the whole reply, its
 # closing wrapper aside: blanks, Markdown marks, and a full stop or an
 # exclamation mark ("1.", "**1**!").
@@ -267,6 +309,37 @@ def _refused(text: str, m: re.Match, j: int, scales: _Scales) -> str:
     if plain and scales.ranged:
         return "a bare number in a reply that names a scale other than 0 to 1"
     return ""
+
+
+def _ends_clause(text: str, at: int) -> bool:
+    """Whether the number at ``at``, after a label with no colon, ends its
+    clause (`_CLAUSE_END`). One that is not one number this reads, or that
+    runs on into another, counts as stated, so the label is read and its
+    number refused rather than skipped for the verdict."""
+    i, close = _opening(text, at)
+    m = _TOKEN.match(text, i)
+    if m is None or _runs_on(text, m.end()):
+        return True
+    end = m.end()
+    if close is not None:
+        end = _PAD.match(text, end).end()
+        if not text.startswith(close, end):
+            return True
+        end += 1
+    return _CLAUSE_END.match(text, end) is not None
+
+
+def _header_scale(scale: str) -> tuple[str, str | None] | None:
+    """What a scale a label names before its colon is: ``("unit", None)`` for
+    0 to 1, ``("other", None)`` for another range, ``("out", M)`` for `out
+    of M`, or None when the parenthesis names no scale ("Score (overall):"
+    or "Sub-score (accuracy):", which are not labels of the reply's score)."""
+    inner = scale[1:-1].strip() if scale[:1] in "([" else scale
+    if m := _HEADER_OUT_OF.fullmatch(inner):
+        return "out", m["top"]
+    if m := _HEADER_RANGE.fullmatch(inner):
+        return ("unit" if _ends(m["lo"], m["hi"]) else "other"), None
+    return None
 
 
 def _scan(text: str, at: int, scales: _Scales) -> tuple[re.Match | None, int, str]:
@@ -461,12 +534,26 @@ def parse_score(reply: str) -> float:
     (``8/10``, ``8 out of 10``, ``80%``) is read whatever scale the reply
     names, and the word alone (``the scale of the issue``) names none.
 
+    A reply that is a JSON object with a top-level ``score`` (in a code
+    fence or not) is read by that value, a number or text read as above,
+    its other keys aside (``{"score": 0.7, "reason": "..."}``); a reply
+    with one ``<score>...</score>`` element is read by its content. Any line
+    break (CR LF, CR, U+2028, ...) ends a line, as a line feed does.
+
     Every ``score:`` (or ``score =``, ``score：``, ``score is:``) whose
     ``score`` has no letter or digit on either side (``final_score:``, not
     ``underscore:`` or ``scores:``) is read, Markdown emphasis around the
-    label aside (``**score:** 0.8``), and so is a ``score``, ``score is`` or
-    ``score of`` followed on its line by a number (``yes, score 0.2``, ``a
-    score of 0.2``): the reply's score is theirs when they agree, and a
+    label aside (``**score:** 0.8``). It may name its scale before the colon:
+    ``Score (0-1): 0.75`` reads 0.75, ``Score out of 10: 7`` reads 0.7, and
+    another range (``Score (1-10): 7``) refuses a bare number. A Markdown
+    heading ``### Score`` is read by the number on the next line. A
+    ``score``, ``score is`` or ``score of`` with no colon is read only where
+    it opens the reply or a line, after at most a yes/no and ``a``, ``the``,
+    ``my``, ``final`` or ``overall`` (``yes, score 0.2``, ``a score of
+    0.2``, ``My score is 0.8.``), and only when its number ends its clause:
+    elsewhere it is prose (``No, it does not deserve a score of 1.``,
+    ``Yes. A score of 0 would mean...``, ``Accuracy score 1``), not the
+    reply's score. The reply's score is the labels' when they agree, and a
     reply whose stated scores differ, or with a label whose number is
     refused, raises ValueError. A ``score:`` followed by no number
     (``score: high``) is skipped when another label states one, and
@@ -479,29 +566,118 @@ def parse_score(reply: str) -> float:
     is refused as more likely a count than a score. Anything else raises
     ValueError.
     """
-    text = reply.strip().lower()
+    # Every line break read as "\n" (CR LF, CR, U+2028, ...), once and before
+    # anything reads the reply: a list or an open range ended by "\r\n" was
+    # not seen to end its line.
+    text = "\n".join(reply.splitlines()).strip()
+    score = _json_score(text)
+    if score is not _NOT_JSON:
+        return _json_value(score, reply)
+    text = text.lower()
+    elements = _XML.findall(text)
+    if len(elements) > 1:
+        raise _unparsed(reply, " (it holds several <score> elements)")
+    if elements:
+        return _parse(elements[0].strip(), reply)
+    return _parse(text, reply)
+
+
+class _JsonNumber(str):
+    """A number in a JSON reply, as written, read exactly by the grammar
+    rather than through a float."""
+
+
+_NOT_JSON = object()
+
+
+def _json_score(text: str):
+    """The top-level `score` of a reply that is a JSON object (in a code
+    fence or not), or ``_NOT_JSON``: a JSON-mode judge's other keys (its
+    reasons) are not read, so "A score of 1 would require..." in one is not
+    its score."""
+    if (fence := _FENCE.fullmatch(text)) is not None:
+        text = fence[1].strip()
+    if not text.startswith("{"):
+        return _NOT_JSON
+    try:
+        reply = json.loads(
+            text,
+            parse_int=_JsonNumber,
+            parse_float=_JsonNumber,
+            parse_constant=_JsonNumber,  # NaN and the infinities, refused below
+        )
+    except (ValueError, RecursionError):
+        return _NOT_JSON
+    if not isinstance(reply, dict) or "score" not in reply:
+        return _NOT_JSON
+    return reply["score"]
+
+
+def _json_value(score, reply: str) -> float:
+    """A JSON reply's `score`: a number, or text the grammar reads."""
+    if isinstance(score, _JsonNumber):
+        m = _TOKEN.fullmatch(score.lower())
+        if m is None:
+            raise _unparsed(reply, f" (its JSON `score` is {score}, not a number)")
+        return _in_range(_read(m, reply), reply)
+    if isinstance(score, str):
+        return _parse("\n".join(score.splitlines()).strip().lower(), reply)
+    raise _unparsed(
+        reply, f" (its JSON `score` is {json.dumps(score)[:40]}, not a number)"
+    )
+
+
+def _parse(text: str, reply: str) -> float:
+    """`parse_score` of ``text``, the reply (or its `score` element or JSON
+    text) with its line breaks read as "\n", stripped and in lower case."""
     scales = _Scales(text)
     stated: list[_Number] = []
     unstated: list[re.Match] = []  # labels followed by no number
     for label in _LABEL.finditer(text):
+        header = None  # a scale the label names: ("unit"|"other"|"out", M)
         if label["colon"] is not None:  # a label whatever follows it
+            if label["scale"] is not None:
+                header = _header_scale(label["scale"])
+                if header is None:  # "Sub-score (accuracy):" names no scale
+                    continue
+            colon = True
             at = _SPACED.match(text, label.end()).end()
         elif "\n" in label.group(0):
             continue
-        else:  # a label only if a number follows on its line
-            at = _PAD.match(text, label.end()).end()
+        else:
+            line = text.rfind("\n", 0, label.start()) + 1
+            rest = _PAD.match(text, label.end()).end()
+            if _HEADING.fullmatch(text, line, label.start()) and (
+                rest == len(text) or text[rest] == "\n"
+            ):  # "### Score", its number on the next line
+                colon = True
+                at = _SPACED.match(text, label.end()).end()
+            elif label.start() - line <= 80 and _OPENS.fullmatch(
+                text, line, label.start()
+            ):  # "yes, score 0.2", "My score is 0.8."
+                colon = False
+                at = rest
+            else:  # in prose: "the answer would need a citation to score 1"
+                continue
         if not _starts_number(text, _opening(text, at)[0]):
-            if label["colon"] is not None:
+            if colon:
                 unstated.append(label)
             continue
+        if not colon and not _ends_clause(text, at):
+            continue  # "Yes. A score of 0 would mean ..."
         m, _, why = _scan(text, at, scales)
+        if not why and header is not None:
+            why = _under_header(m, header)
         if why:
             raise _unparsed(
                 reply,
                 f" (its `{label.group(0).strip()}` is followed by "
                 f"{text[at : at + 20]!r}, {why})",
             )
-        stated.append(_read(m, reply))
+        number = _read(m, reply)
+        if header is not None and header[0] == "out":
+            number = _out_of(number, header[1], reply)
+        stated.append(number)
     if stated:
         first = stated[0]
         if not all(first.same(n) for n in stated[1:]):
@@ -548,6 +724,29 @@ def parse_score(reply: str) -> float:
     return _in_range(_read(m, reply), reply)
 
 
+def _under_header(m: re.Match, header: tuple[str, str | None]) -> str:
+    """Why the number ``m`` is refused under the scale its label names, or
+    ``""``: under `out of M` only a bare number, which is divided by M, and
+    under a range other than 0 to 1 only a fraction or a percent, which
+    carries its own scale (as `_refused`'s scale rule)."""
+    plain = m.group(0) == m["num"]
+    if header[0] == "out" and not plain:
+        return "a number with a scale of its own under a header that gives one"
+    if header[0] == "other" and plain:
+        return "a bare number under a header's scale other than 0 to 1"
+    return ""
+
+
+def _out_of(number: _Number, top: str, reply: str) -> _Number:
+    """``number`` divided by ``top``, as `out of M` in a label's header."""
+    q, e = _decimal(top)
+    if q == 0:
+        raise ValueError(
+            f"judge returned a zero denominator: out of {top} (reply: {reply!r})"
+        )
+    return _Number(f"{number.text} out of {top}", number.q / q, number.e - e)
+
+
 def default_template(rubric: str, output: Any, reference: Any) -> str:
     ref = "" if reference is None else f"\nReference answer:\n{reference}\n"
     return (
@@ -568,10 +767,13 @@ def llm_judge(
     (a user-supplied, provider-agnostic `judge(prompt, seed) -> reply`) to score
     each output against `rubric`, parsing the reply to a float.
 
-    The default `parse` reads a `score: X` the reply states (every one, which
-    must agree; `final_score:`, a fullwidth `score：`, `score is X`, `score
-    of X`, `score X` and Markdown emphasis such as `**score:** X` count),
-    else a leading `yes`/`no` (1 or 0), else a leading number. `X` may be a
+    The default `parse` reads a JSON object's `score` (`{"score": 0.7}`) or
+    a `<score>X</score>` element, else a `score: X` the reply states (every
+    one, which must agree; `final_score:`, a fullwidth `score：`, `Score
+    (0-1): X`, `Score out of 10: X`, a `### Score` heading and Markdown
+    emphasis such as `**score:** X` count, and so do `score is X`, `score of
+    X` and `score X` where they open a line and `X` ends the clause), else
+    a leading `yes`/`no` (1 or 0), else a leading number. `X` may be a
     decimal (`0.8`, `.5`), an exponent (`1e-3`), an N-point scale (`8/10`,
     `8 out of 10`) or a percent (`80%`), in any script's decimal digits,
     wrapped once in quotes or brackets (`"0.8"`, `“0.8”`, `(0.8)`,

@@ -696,12 +696,23 @@ def _numpy_value(draw):
     metric returns holding it: the scalar, or a 0-d or one-element array of
     its dtype, or an object array holding it as it is (numpy's object_)."""
     scalar = draw(_np_scalar())
-    held = draw(st.sampled_from(["scalar", "array", "object_"]))
+    held = draw(st.sampled_from(["scalar", "array", "object_", "masked", "structured"]))
     if held == "scalar":
         return scalar, scalar
     shape = draw(st.sampled_from([(), (1,), (1, 1)]))
+    dtype = np.asarray(scalar).dtype
     if held == "array":
-        return scalar, np.full(shape, scalar, dtype=np.asarray(scalar).dtype)
+        return scalar, np.full(shape, scalar, dtype=dtype)
+    if held == "masked" and dtype.kind in "biuf":
+        # A masked element has no value: it reads as NaN (np.ma.masked
+        # stands for it). An unmasked one is the scalar.
+        masked = draw(st.booleans())
+        value = np.ma.masked_array(np.full(shape, scalar, dtype=dtype), mask=masked)
+        return (np.ma.masked if masked else scalar), value
+    if held == "structured":
+        # A record of one field of the scalar's dtype, never a number.
+        record = np.array([(scalar,)], dtype=[("field", dtype)])
+        return record[0], draw(st.sampled_from([record, record[0]]))
     boxed = np.empty(shape, dtype=object)
     boxed.reshape(-1)[0] = scalar
     return scalar, boxed
@@ -711,6 +722,8 @@ def _expected(scalar, scores: bool):
     """What a value holding ``scalar`` reads as: its float, or the type of
     the error that refuses it. ``scores``: as `compare_scores` reads it,
     which reads numeric text and refuses a NaN or an infinity."""
+    if scalar is np.ma.masked:  # a masked element: NaN, which compare_scores refuses
+        return ValueError if scores else float("nan")
     if isinstance(scalar, (np.str_, np.bytes_)):
         if not scores:
             return TypeError  # text is not a number
@@ -842,6 +855,23 @@ def _read_by_each_entry_point(value):
 @example(case=(_PAST_FLOAT64, np.array([_PAST_FLOAT64])))
 # A void array, whose bytes compare_scores read as text ("1" as 1.0).
 @example(case=(np.void(b"1"), np.array([np.void(b"1")])))
+# A masked element (round 9, F4), which read as the data under its mask (0.0
+# for np.ma.masked), and a record with a time field (F6), read as its count.
+@example(case=(np.ma.masked, np.ma.masked))
+@example(case=(np.ma.masked, np.ma.masked_array([0.5], mask=[True])))
+@example(case=(np.ma.masked, np.ma.masked_invalid([np.nan, np.nan]).mean()))
+@example(
+    case=(
+        np.array([(np.timedelta64(5, "ns"),)], dtype=[("t", "m8[ns]")])[0],
+        np.array([(np.timedelta64(5, "ns"),)], dtype=[("t", "m8[ns]")]),
+    )
+)
+@example(
+    case=(
+        np.array([(0.5,)], dtype=[("x", "f8")])[0],
+        np.array([(0.5,)], dtype=[("x", "f8")])[0],
+    )
+)
 # Text compare_scores reads: "1e400", which float() reads as inf, and "-inf".
 @example(case=(np.str_("1e400"), np.str_("1e400")))
 @example(case=(np.bytes_(b"1e400"), np.array([b"1e400"])))
@@ -865,7 +895,9 @@ def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
     clongdouble, once read, would have dropped its imaginary part. A
     longdouble past float64's range read as inf. `compare_scores` read a
     void array's bytes as text. Round 8b (B8): it called the text "1e400"
-    NaN or infinite."""
+    NaN or infinite. Round 9 (F4): a masked element read as the data under
+    its mask (np.ma.masked as 0.0), and compare_scores left one out of its
+    system's mean; (F6) a record with a time field read as its count."""
     scalar, value = case
     read = _read_by_each_entry_point(value)
     for entry, got in read.items():
