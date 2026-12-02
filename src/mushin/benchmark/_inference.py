@@ -59,7 +59,9 @@ def _as_float(v) -> float:
     the text spells. A complex value is refused, whatever its imaginary part
     (``np.clongdouble`` too), and so is a numpy datetime or timedelta
     (``np.timedelta64(5, "ns")``), which is a time, not a score, though
-    ``.item()`` gives its count of units as an int.
+    ``.item()`` gives its count of units as an int, and so is a structured
+    value (a record of named fields). A masked value (``np.ma.masked``, a
+    masked element of a ``MaskedArray``) has none, and reads as NaN.
 
     A ``np.longdouble`` is read as the nearest float64, as ``float()`` reads
     it. A finite value beyond float64's range raises ``OverflowError``, as
@@ -84,6 +86,12 @@ def _as_float(v) -> float:
         # unit, .item() gives a plain int, the count of units, which would
         # then pass for a number.
         if getattr(getattr(x, "dtype", None), "kind", None) in ("m", "M"):
+            raise TypeError(_not_a_number(v, x))
+        # A structured value (a record of named fields) is not a number,
+        # whatever its fields: .item() gives a tuple, whose one element the
+        # unwrapping below would read, a time field's count of units among
+        # them.
+        if getattr(getattr(x, "dtype", None), "names", None):
             raise TypeError(_not_a_number(v, x))
         if id(x) in seen:  # a container that holds itself
             raise TypeError(_not_a_number(v, x))
@@ -110,6 +118,11 @@ def _as_float(v) -> float:
                 f"metric produced a non-scalar value of shape {(*outer, *shape)}; "
                 "battery metrics must return scalar values per key"
             )
+        # A masked element has no value: NaN, as float() of it gives (with a
+        # warning). Its .item() is the data under the mask, 0.0 for
+        # np.ma.masked, the mean of an array with no valid element.
+        if isinstance(x, np.ma.MaskedArray) and np.ma.getmaskarray(x).any():
+            return float("nan")
         # Read again what it held: an object array's .item() gives the value
         # as it was put in, a list or a numpy scalar among them, and float()
         # of a numpy complex scalar drops its imaginary part (with only a

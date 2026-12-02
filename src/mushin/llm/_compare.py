@@ -90,9 +90,19 @@ def _prepared(v):
     timedelta64 array made an object array of plain ints (its count of
     nanoseconds, say), which would pass for numbers, and a void array one
     of bytes, which `compare_scores` would read as text; their scalars keep
-    their type, so `_as_float` refuses them."""
+    their type, so `_as_float` refuses them (a structured one too). A masked
+    element has no value: a real masked array becomes its values with NaN
+    under the mask, as `_as_float` reads a masked element, where astype and
+    a masked mean dropped it (so one system's mean left an item out) or the
+    data under the mask was read."""
     if isinstance(v, torch.Tensor) and not v.is_complex():
         return v.detach().to("cpu", torch.float64).numpy()
+    if isinstance(v, np.ma.MaskedArray):
+        if v.dtype.kind in "biuf":  # bool, int, float: NaN under the mask
+            return v.astype(np.promote_types(v.dtype, np.float16)).filled(np.nan)
+        if v.ndim == 0:
+            return np.nan if np.ma.getmaskarray(v) else _prepared(v.data[()])
+        return [_prepared(v[i]) for i in range(len(v))]  # np.ma.masked: NaN
     if isinstance(v, np.ndarray) and v.dtype.kind in "mMV":
         return [_prepared(x) for x in v] if v.ndim else v[()]
     if isinstance(v, (list, tuple)):
@@ -573,7 +583,10 @@ def compare_scores(
     beyond float64's range (``10**400``, ``np.longdouble("1e400")``,
     ``Decimal("1e400")``, or the text ``"1e400"``) raises ``OverflowError``
     naming the system and the item, as ``float()`` of such an int raises
-    one, rather than being read as infinite.
+    one, rather than being read as infinite. A masked element (of a numpy
+    ``MaskedArray``) has no value: it reads as NaN, and is refused, rather
+    than left out of its system's mean, which would break the pairing of
+    items across systems.
 
     ``clusters`` names each item's group; the item-level bootstrap then draws
     whole groups, so items of one group are resampled together. Supply it when
