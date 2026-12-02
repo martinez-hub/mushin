@@ -98,7 +98,8 @@ def test_global_rank_computation():
 def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatch):
     """The launcher must own its children like PL's base class: track Popen
     handles in self.procs (so kill()/signal forwarding work) and start the
-    process observer (so children are reaped if rank 0 dies)."""
+    process observer over them (so every rank stops if one dies mid-stage).
+    The observer gets a list of its own, which the teardown takes back."""
     import mushin.lightning.launchers as L
 
     fake_procs = []
@@ -131,7 +132,7 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
 
     assert result == "ran"
     assert launcher.procs == fake_procs and len(launcher.procs) == 2
-    assert observed["obs"] is launcher.procs
+    assert observed["obs"] == launcher.procs
     assert observed["threads"] == 3
 
 
@@ -502,3 +503,99 @@ def test_lightnings_strategies_still_take_a_launcher_from_the_hook(
     cls._configure_launcher(instance)  # Lightning's own hook, not mushin's
     assert instance._launcher is not None
     assert instance.launcher is instance._launcher
+
+
+@pytest.mark.parametrize("stage", ["ended", "failed"])
+def test_a_rank_that_does_not_exit_is_killed_and_reaped_by_the_teardown(
+    monkeypatch, stage
+):
+    """A child rank still running when the strategy tears down after its
+    stage is not waited on for ever. After a stage that ended, it is killed
+    once the bound has passed, with a warning naming its rank and pid; after
+    one that failed on rank 0, at once (it cannot end a stage rank 0 left),
+    and without one (the failure has its own exception). Either way it has
+    been reaped when the teardown returns, and Lightning's own observer,
+    which watches the list it was handed, finds nothing there to act on: it
+    would take the kill for a rank failing mid-stage and kill this process,
+    the driver of a sweep run in it, with it."""
+    import signal
+    import subprocess
+    import time
+    import warnings
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from lightning_fabric.strategies.launchers.subprocess_script import (
+        _ChildProcessObserver,
+    )
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    started = []
+
+    def a_rank_that_does_not_exit(*args, **kwargs):
+        started.append(
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        )
+        return started[-1]
+
+    observers = []
+    # Lightning's observer as `_launch_process_observer` builds it, kept from
+    # running: polled by hand below, where its verdict is recorded rather
+    # than carried out on this process.
+    monkeypatch.setattr(
+        _ChildProcessObserver, "start", lambda self: observers.append(self)
+    )
+    monkeypatch.setattr(L, "_subprocess_call", a_rank_that_does_not_exit)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    bound = 1.0 if stage == "ended" else L._RANK_EXIT_TIMEOUT
+    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", bound)
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    strategy._configure_launcher()
+
+    def the_stage():
+        if stage == "failed":
+            raise ValueError("the stage failed on rank 0")
+        return "ran"
+
+    try:
+        if stage == "failed":
+            with pytest.raises(ValueError, match="failed on rank 0"):
+                strategy.launcher.launch(the_stage, trainer=None)
+        else:
+            assert strategy.launcher.launch(the_stage, trainer=None) == "ran"
+        (child,) = started
+        (observer,) = observers
+        verdicts = []
+        monkeypatch.setattr(observer, "_terminate_all", lambda: verdicts.append(1))
+        began = time.monotonic()
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            strategy.teardown()
+        took = time.monotonic() - began
+        assert child.returncode is not None  # reaped: the teardown waited on it
+        assert observer._run() is True and verdicts == []
+    finally:
+        for proc in started:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    if sys.platform != "win32":
+        assert child.returncode == -signal.SIGKILL
+    said = [str(w.message) for w in seen if "HydraDDP" in str(w.message)]
+    if stage == "ended":
+        assert bound <= took < bound + L._KILLED_RANK_TIMEOUT
+        assert len(said) == 1
+        assert f"rank 1 (pid {child.pid}) was killed" in said[0]
+        assert f"{bound:g} s after the stage" in said[0]
+    else:
+        assert said == []
+        assert took < L._KILLED_RANK_TIMEOUT  # not the bound: at once

@@ -54,6 +54,17 @@ avoids dataloader startup contention). For short jobs in large sweeps that
 per-cell tax adds up; set `MUSHIN_DDP_LAUNCH_DELAY=0` (any float works) to
 tune or disable it.
 
+## When a stage ends
+
+Each child rank runs one stage (`fit`, `validate`, `test` or `predict`) and
+exits. Before the stage returns on rank 0, `HydraDDP`/`HydraFSDP` wait for the
+ranks they started to exit, up to 60 seconds in all, so that none is left
+behind when the next job of a sweep starts in the same process. A rank still
+running then is killed, with a warning naming the rank and its pid; a rank
+that exits with an error is named in a warning too (its own output says
+why). When the stage fails on rank 0, the other ranks cannot finish it, and
+are killed at once.
+
 ## DeepSpeed
 
 DeepSpeed ZeRO is the same idea; you would wrap `DeepSpeedStrategy` the same way.

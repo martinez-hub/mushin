@@ -65,6 +65,12 @@ def _output_dir(job: JobReturn) -> Path:
     return Path(job.hydra_cfg.hydra.runtime.output_dir)
 
 
+def _child_exit_codes(trainer: Trainer) -> list[int | None]:
+    """The exit code each child rank's `Popen` holds when the stage returns
+    on rank 0: None for one that nothing has reaped."""
+    return [proc.returncode for proc in trainer.strategy.launcher.procs]
+
+
 def task_fn(cfg: Any):
     trainer: Trainer = instantiate(cfg.trainer)
     module = instantiate(cfg.module)
@@ -74,6 +80,7 @@ def task_fn(cfg: Any):
         trainer.predict(module)
     else:
         trainer.fit(module)
+    return _child_exit_codes(trainer)
 
 
 def task_fn_with_datamodule(cfg: Any):
@@ -191,6 +198,12 @@ def test_ddp_with_hydra_subprocess_runs_correct_mode(testing, predicting):
     assert cfg_subprocess.pl_predicting == predicting
     assert cfg_subprocess.pl_predicting == cfg_run.run_predict
 
+    # Whichever stage it ran, rank 1 has exited cleanly and been reaped when
+    # the stage returns on rank 0. Nothing but Lightning's observer, which
+    # polls every 5 s, waited on it: it stayed a zombie until then, and a
+    # process that ended first warned that it was "still running".
+    assert job.return_value == [0]
+
 
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.filterwarnings("ignore:The dataloader")
@@ -272,15 +285,18 @@ class _TrainsOnTwoRanks(MultiRunMetricsWorkflow):
         return dict(
             val=float(trainer.callback_metrics["val_number_metric"]),
             world_size=float(trainer.world_size),
+            ranks_reaped=float(_child_exit_codes(trainer) == [0]),
         )
 
 
 def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
     """A mushin sweep whose task trains with HydraDDP on two ranks: each cell
     completes with both ranks in its process group, rank 1 is started from
-    that cell's own saved config, the metrics file is written once, by rank
-    0, no process group is left once the sweep returns, and the sweep
-    reloads from its directory as it ran."""
+    that cell's own saved config and has exited and been reaped when the
+    cell's fit returns (the next cell starts in this process, the driver's),
+    the metrics file is written once, by rank 0, no process group is left
+    once the sweep returns, and the sweep reloads from its directory as it
+    ran."""
     from _ddp_tasks import RankNamedMetricsCallback
 
     trainer = builds(
@@ -313,6 +329,7 @@ def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
     assert not torch.distributed.is_initialized()
     ran = wf.to_xarray()
     assert ran["world_size"].values.tolist() == [2.0, 2.0]
+    assert ran["ranks_reaped"].values.tolist() == [1.0, 1.0]
     assert ran["val"].values.tolist() == [1.0, 1.0]
     for job in wf.multirun_working_dirs:
         job = Path(job)
