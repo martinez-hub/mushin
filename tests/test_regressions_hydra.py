@@ -468,6 +468,157 @@ def test_a_working_dir_reading_a_swept_parameter_is_refused(
     assert list(cwd.iterdir()) == []
 
 
+class _Opt(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(opt):
+        return dict(val=float(opt["lr"]))
+
+
+@_SWEEP
+@given(
+    spelling=st.sampled_from(
+        ["lr_${opt.lr}", "${oc.select:opt.lr,0}", "${mushin_regress_pick:opt.lr}"]
+    ),
+    default=st.booleans(),
+)
+def test_a_working_dir_reading_a_swept_dict_valued_parameter_is_refused(
+    tmp_path, spelling, default
+):
+    """A working_dir that reads into a dict-valued parameter the sweep
+    sweeps (its config holding a default dict, or none), directly, with a
+    fallback, or through a resolver of the caller's own, is refused before
+    anything is written, naming the parameter: each cell has its own dict.
+
+    Regression: unreleased (found in review of 29dcfb5): a swept key was
+    marked as each job's own only where its value in the sweep's config was
+    not a dict, so `${opt.lr}` read the default's `lr` and every cell ran
+    under `lr_0`, a value neither cell had.
+    """
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
+            _Opt(make_config(opt=dict(lr=0)) if default else None).run(
+                opt=multirun([dict(lr=1), dict(lr=2)]),
+                working_dir=f"runs/{spelling}",
+            )
+    assert list(cwd.iterdir()) == []
+
+
+def test_a_working_dir_reading_a_dict_that_holds_a_swept_key_is_refused(tmp_path):
+    """A working_dir that reads a dict a swept key sits in (`${opt}`, with
+    `opt.lr` swept), which OmegaConf writes out without resolving it, is
+    refused naming the swept key, before anything is written."""
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `opt.lr`, which only each job's"):
+            _Opt(make_config(opt=dict(lr=0))).run(
+                overrides=["opt.lr=1,2"], working_dir="runs/${opt}"
+            )
+    assert list(cwd.iterdir()) == []
+
+
+class _Model(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(mushin_regress_model=None):
+        return dict(width=float(mushin_regress_model["width"]))
+
+
+@pytest.mark.config_group("mushin_regress_model")
+@pytest.mark.parametrize(
+    "spelling, reads",
+    [
+        (
+            "${hydra:runtime.choices.mushin_regress_model}",
+            "hydra.runtime.choices.mushin_regress_model",
+        ),
+        ("${mushin_regress_model.width}", "mushin_regress_model"),
+        ("${oc.select:mushin_regress_model.width,0}", "mushin_regress_model"),
+    ],
+)
+@pytest.mark.parametrize("swept", ["raw override", "multirun"])
+def test_a_working_dir_reading_a_swept_config_group_is_refused(
+    tmp_path, restore_config_group, spelling, reads, swept
+):
+    """A working_dir that reads a config group the sweep sweeps, its
+    choice (`hydra.runtime.choices`) or a field of the option it fills,
+    whether swept as Hydra's own override over a group the config's
+    defaults list chooses or as `multirun` (written `+group=`, the config
+    choosing none), is refused before anything is written, naming what it
+    reads: each cell has its own option.
+
+    Regression: unreleased (found in review of 29dcfb5): a swept group was
+    never marked as each job's own, so every cell ran under the dir its
+    default named (`small`, `4`), or `None` where the config chose none.
+    """
+    from hydra.core.config_store import ConfigStore
+    from hydra_zen import make_config
+
+    store = ConfigStore.instance()
+    store.store(group="mushin_regress_model", name="small", node={"width": 4})
+    store.store(group="mushin_regress_model", name="big", node={"width": 8})
+    cwd = _fresh(tmp_path)
+    if swept == "raw override":
+        workflow = _Model(
+            make_config(
+                defaults=["_self_", {"mushin_regress_model": "small"}],
+                mushin_regress_model=None,
+            )
+        )
+        sweep = {"overrides": ["mushin_regress_model=small,big"]}
+    else:
+        workflow = _Model(make_config(mushin_regress_model=None))
+        sweep = {"mushin_regress_model": multirun(["small", "big"])}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match=f"reads `{reads}`, which only each"):
+            workflow.run(working_dir=f"runs/{spelling}", **sweep)
+    assert list(cwd.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "${hydra:overrides.task}",
+        "${hydra_override_dirname:}",
+        "${hydra:job.override_dirname}",
+    ],
+)
+def test_a_working_dir_reading_the_jobs_overrides_is_refused(tmp_path, spelling):
+    """A working_dir that reads each job's overrides (`hydra.overrides.task`,
+    which Hydra 1.4's `${hydra_override_dirname:}` reads too, or
+    `hydra.job.override_dirname`) is refused before anything is written:
+    in the sweep's config they hold the sweep's spec, `+seed=choice(0,1)`.
+    On Hydra 1.3, which has no `hydra_override_dirname` resolver, that
+    spelling cannot be resolved at all.
+
+    Regression: unreleased (found in review of 29dcfb5): only
+    `hydra.job.override_dirname` was marked as each job's own, so on Hydra
+    1.4 `${hydra_override_dirname:}` (which that key's deprecation
+    recommends) and `${hydra:overrides.task}` named the dir after the
+    sweep's spec, and every cell ran in `+seed=choice(0,1)`.
+    """
+    import re
+
+    cwd = _fresh(tmp_path)
+    if spelling == "${hydra_override_dirname:}" and not hydra_at_least_14():
+        why = "cannot be resolved against the sweep's config"
+    elif spelling == "${hydra:job.override_dirname}":
+        why = "reads `hydra.job.override_dirname`"
+    else:
+        why = "reads `hydra.overrides.task`"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match=re.escape(why)):
+            _Seed().run(seed=multirun([0, 1]), working_dir=f"runs/{spelling}")
+    assert list(cwd.iterdir()) == []
+
+
 @_SWEEP
 @given(
     name=st.text(string.ascii_uppercase, min_size=1, max_size=6),

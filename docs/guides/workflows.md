@@ -143,10 +143,13 @@ directory for the whole sweep.
 
 A `working_dir` that reads what only each job's config holds is refused
 before anything is written, since every cell runs under the one directory:
-`${hydra:runtime.output_dir}`, `${hydra:job.num}`,
-`${hydra:job.override_dirname}`, or a parameter the sweep sweeps. One that
-cannot be resolved (an unset environment variable) is refused too, naming
-why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
+`${hydra:runtime.output_dir}`, `${hydra:job.num}`, the job's overrides
+(`${hydra:overrides.task}`, `${hydra_override_dirname:}`,
+`${hydra:job.override_dirname}`), a parameter the sweep sweeps (any field of
+it, a dict's too), or a config group it sweeps (its choice,
+`${hydra:runtime.choices.model}`, or a field of the option it fills). One
+that cannot be resolved (an unset environment variable) is refused too,
+naming why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
 
 ## Sweep-axis support and limits
 
@@ -484,19 +487,22 @@ Hydra configures logging for each sweep and its jobs: its `[HYDRA]` lines on
 the console, and a log file in each job's directory (`hydra.job_logging`;
 `run(with_log_configuration=False)` leaves logging alone). Once `run()`
 returns, your process's logging is as you set it, in a script or in a Hydra
-app: each logger has its handlers, filters and level back, and your handlers
-stay open through the sweep, so a log file opened in mode `"w"`
-(`logging.basicConfig(filename=..., filemode="w")`) keeps getting its lines.
-No handler Hydra made (its console handler, a job's log file) is left on any
-logger, so a script that configures no logging of its own does not print its
+app, and your handlers stay open through the sweep, so a log file opened in
+mode `"w"` (`logging.basicConfig(filename=..., filemode="w")`) keeps getting
+its lines. Hydra's logging configures the root logger and the loggers its
+config names (`hydra.job_logging.loggers`, `hydra.hydra_logging.loggers`,
+`hydra.verbose`): each gets back the handlers, filters and level it had, and
+no handler Hydra made (its console handler, a job's log file) is left on
+one, so a script that configures no logging of its own does not print its
 `logging.info(...)` lines after `run()`; call
-`logging.basicConfig(level=logging.INFO)` for them. A logger the sweep's
-config configures (`hydra.job_logging.loggers`, `hydra.hydra_logging.loggers`,
-`hydra.verbose`) that you had not made yourself, such as `my_project` while
-your code logs through `my_project.sub`, is left as a new logger is: level
-`NOTSET`, propagating, with no filters, so `my_project.sub` logs at your
-level and to your handlers again. What the task or a library it imports does
-to a logger of its own (adding a `NullHandler`, say) stays.
+`logging.basicConfig(level=logging.INFO)` for them. One you had not made
+yourself, such as `my_project` while your code logs through `my_project.sub`,
+is left as a new logger is: level `NOTSET`, propagating, with no filters, so
+`my_project.sub` logs at your level and to your handlers again. Any other
+logger is left alone (Hydra's `disabled` job logging disables them all, and
+they are enabled again): a handler you put on one of your own, and one the
+task or a library it imports gives its own logger (a `NullHandler`, a
+`dictConfig` of that logger alone), stays.
 
 ## Inside a Hydra app
 
