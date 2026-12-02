@@ -147,8 +147,11 @@ before anything is written, since every cell runs under the one directory:
 (`${hydra:overrides.task}`, `${hydra_override_dirname:}`,
 `${hydra:job.override_dirname}`), a parameter the sweep sweeps (any field of
 it, a dict's too), or a config group it sweeps (its choice,
-`${hydra:runtime.choices.model}`, or a field of the option it fills). One
-that cannot be resolved (an unset environment variable) is refused too,
+`${hydra:runtime.choices.model}`, or a field of the option it fills), and
+so is one that writes any of these out changed (hashed or cut short to keep
+a long name short, upper-cased): `run()` resolves the directory twice, with
+different stand-ins for each job's values, and refuses one that changes.
+One that cannot be resolved (an unset environment variable) is refused too,
 naming why. `${hydra:runtime.cwd}` is the directory `run()` is called in.
 
 Hydra's idiom for one directory per sweep, its overrides with every swept
@@ -157,8 +160,9 @@ key left out, is the same in every job, and runs:
 `${hydra:job.override_dirname}` with
 `hydra.job.config.override_dirname.exclude_keys` naming every swept key
 (`overrides=["hydra.job.config.override_dirname.exclude_keys=[seed]"]`),
-names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`. Leaving out only
-some of the swept keys is refused.
+names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`, and a hash of it
+names one directory too. Leaving out only some of the swept keys is
+refused.
 
 ## Sweep-axis support and limits
 

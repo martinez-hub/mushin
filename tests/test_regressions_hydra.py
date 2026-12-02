@@ -581,6 +581,14 @@ def test_a_working_dir_reading_a_swept_config_group_is_refused(
     assert list(cwd.iterdir()) == []
 
 
+def hashlib_md5(text: str) -> str:
+    """The first 8 hex digits of ``text``'s MD5, as `mushin_regress_hash`
+    writes it."""
+    import hashlib
+
+    return hashlib.md5(text.encode()).hexdigest()[:8]
+
+
 #: The cells `_CountedLr` ran, by seed and lr.
 _COUNTED_LR: list[tuple[int, float]] = []
 
@@ -671,6 +679,131 @@ def test_a_working_dir_named_by_overrides_that_keep_a_swept_key_is_refused(
                 overrides=[option.format("seed")] if option else [],
             )
     assert list(cwd.iterdir()) == []
+
+
+#: A working_dir that writes out each job's overrides, or a swept key,
+#: changed (hashed, cut short, upper-cased: no mark shows in it), with what
+#: it reads, and the Hydra it needs (None for either).
+_CHANGED_PER_JOB = {
+    "hashed overrides": (
+        "${mushin_regress_hash:${hydra:overrides.task}}",
+        "hydra.overrides.task",
+        None,
+    ),
+    "cut overrides": (
+        "${mushin_regress_cut:${hydra:overrides.task}}",
+        "hydra.overrides.task",
+        None,
+    ),
+    "upper-cased overrides": (
+        "${mushin_regress_upper:${hydra:overrides.task}}",
+        "hydra.overrides.task",
+        None,
+    ),
+    "hashed swept key": ("${mushin_regress_hash:${seed}}", "seed", None),
+    "upper-cased override dirname": (
+        "${mushin_regress_upper:${hydra:job.override_dirname}}",
+        "hydra.job.override_dirname",
+        None,
+    ),
+    "element resolver": (
+        "${hydra_override_dirname:{element_resolver:mushin_regress_hash}}",
+        "hydra.overrides.task",
+        "1.4",
+    ),
+    "hashed resolver": (
+        "${mushin_regress_hash:${hydra_override_dirname:}}",
+        "hydra.overrides.task",
+        "1.4",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_CHANGED_PER_JOB))
+def test_a_working_dir_that_changes_a_per_job_value_is_refused(tmp_path, case):
+    """A working_dir that writes out what only each job's config holds
+    changed (hashed, cut short, upper-cased, through a resolver of the
+    caller's own or Hydra 1.4's `element_resolver`), so that no mark shows
+    in it, is refused before anything is written, naming what it reads:
+    each job names another dir with it.
+
+    Regression: unreleased (found in review of 36bbdc8): the swept entries
+    of the overrides were marked with text, found only where it showed in
+    the dir, so such a dir was accepted, pinned to another dir on each
+    call, and a resume re-ran every cell.
+    """
+    import re
+
+    from hydra_zen import make_config
+
+    spelling, reads, needs = _CHANGED_PER_JOB[case]
+    if needs == "1.4" and not hydra_at_least_14():
+        pytest.skip("Hydra 1.3 has no `hydra_override_dirname` resolver")
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match=re.escape(f"reads `{reads}`")):
+            _CountedLr(make_config(seed=0, lr=0.0)).run(
+                seed=multirun([0, 1]), lr=0.5, working_dir=f"runs/{spelling}"
+            )
+    assert list(cwd.iterdir()) == []
+
+
+#: A working_dir the same in every job, through a resolver that changes
+#: what it reads, with the dir each names under `runs/` (None for `now`),
+#: and the Hydra it needs.
+_SAME_IN_EVERY_JOB = {
+    "hashed idiom": (
+        "${mushin_regress_hash:${hydra:job.override_dirname}}",
+        ["hydra.job.config.override_dirname.exclude_keys=[seed]"],
+        hashlib_md5("lr=0.5"),
+        None,
+    ),
+    "hashed resolver idiom": (
+        "${mushin_regress_hash:${hydra_override_dirname:{exclude_keys:[seed]}}}",
+        [],
+        hashlib_md5("lr=0.5"),
+        "1.4",
+    ),
+    "upper-cased fixed value": ("${mushin_regress_upper:${lr}}", [], "0.5", None),
+    "year": ("${now:%Y}", [], None, None),
+}
+
+
+@pytest.mark.parametrize("case", list(_SAME_IN_EVERY_JOB))
+def test_a_working_dir_that_changes_only_the_sweeps_values_is_one_dir(tmp_path, case):
+    """A working_dir that writes out changed only what is the same in every
+    job (Hydra's idiom leaving out every swept key, hashed; a fixed value,
+    upper-cased), or Hydra's `now`, which it caches, resolves the same each
+    time: run() accepts it, every cell runs under the one dir, and a resume
+    reuses every cell."""
+    import datetime
+
+    from hydra_zen import make_config
+
+    spelling, overrides, name, needs = _SAME_IN_EVERY_JOB[case]
+    if needs == "1.4" and not hydra_at_least_14():
+        pytest.skip("Hydra 1.3 has no `hydra_override_dirname` resolver")
+    cwd = _fresh(tmp_path)
+    ran = []
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        for _ in range(2):
+            _COUNTED_LR.clear()
+            wf = _CountedLr(make_config(seed=0, lr=0.0))
+            wf.run(
+                seed=multirun([0, 1, 2]),
+                lr=0.5,
+                working_dir=f"runs/{spelling}",
+                overrides=overrides,
+                resume=True,
+            )
+            ran.append((wf.working_dir, sorted(_COUNTED_LR)))
+    (first, cells), (resumed, again) = ran
+    name = name or str(datetime.date.today().year)
+    assert first == resumed == (cwd / "runs" / name).resolve()
+    assert cells == [(0, 0.5), (1, 0.5), (2, 0.5)]
+    assert again == []
 
 
 @pytest.mark.parametrize(
@@ -820,18 +953,27 @@ _SPELLINGS = {
 @contextlib.contextmanager
 def _test_resolvers(root: Path):
     """The test's own resolvers, registered while it runs: one giving
-    ``root``, and one reading a key of the config it resolves in."""
+    ``root``, one reading a key of the config it resolves in, and three
+    that write a value out changed, as a user's resolver shortening a long
+    dir name does: hashed, cut to its first 16 characters, upper-cased."""
+    import hashlib
+
     from omegaconf import OmegaConf
 
-    OmegaConf.register_new_resolver("mushin_regress_root", lambda: str(root))
-    OmegaConf.register_new_resolver(
-        "mushin_regress_pick", lambda key, _root_: OmegaConf.select(_root_, key)
-    )
+    resolvers = {
+        "mushin_regress_root": lambda: str(root),
+        "mushin_regress_pick": lambda key, _root_: OmegaConf.select(_root_, key),
+        "mushin_regress_hash": lambda v: hashlib.md5(str(v).encode()).hexdigest()[:8],
+        "mushin_regress_cut": lambda v: str(v)[:16],
+        "mushin_regress_upper": lambda v: str(v).upper(),
+    }
+    for name, resolver in resolvers.items():
+        OmegaConf.register_new_resolver(name, resolver)
     try:
         yield
     finally:
-        OmegaConf.clear_resolver("mushin_regress_root")
-        OmegaConf.clear_resolver("mushin_regress_pick")
+        for name in resolvers:
+            OmegaConf.clear_resolver(name)
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "in_an_app"])
