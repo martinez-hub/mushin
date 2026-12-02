@@ -809,16 +809,15 @@ def _traceback_is_the_failures(
     - A file that names its run: that run is the failure's (the run its
       record names, or, for a cell only the ``manifest`` calls failed, the
       manifest's run).
-    - An older file (mushin 0.21 and earlier wrote no run line): the
-      manifest is the failure's run's word (beside a failed record,
-      `manifest_is_runs`; for a cell only the manifest calls failed,
-      ``dated``). Run ids first: beside a failed record, when the record and
-      the manifest both name a run (0.21), their match decides, so a copy
-      that did not keep the files' times keeps the traceback. Otherwise
-      (either unnamed, a 0.20 manifest or a record of 0.19 or earlier; or
-      no record, which alone would say whose the file is) the file must
-      also date between the cell's snapshot (the row's ``snapshot_mtime``)
-      and the manifest."""
+    - An older file (mushin 0.21 and earlier wrote no run line), by its
+      age alone: the manifest is the failure's run's word (beside a failed
+      record, `manifest_is_runs`; for a cell only the manifest calls failed,
+      ``dated``), and the file dates between the cell's snapshot (the row's
+      ``snapshot_mtime``) and the manifest. The record's and the manifest's
+      run ids say nothing of the file, which names none: a resume does not
+      remove an earlier run's error file, so beside a later failure of the
+      same cell it is that earlier run's. A copy that did not keep the
+      files' times hides it, saying so."""
     if run is not None:
         if cell["by_manifest"]:
             ours = manifest.run_id
@@ -830,9 +829,6 @@ def _traceback_is_the_failures(
         words = manifest_is_runs(
             manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
         )
-    named = isinstance(cell["run_id"], str) and isinstance(manifest.run_id, str)
-    if named and not cell["by_manifest"]:
-        return bool(words)
     after = cell["snapshot_mtime"] or cell["status_mtime"]  # no snapshot: its record
     return bool(words) and 0 < after <= written <= manifest_mtime
 
@@ -913,6 +909,14 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
                     cell, run, written, manifest, manifest_mtime
                 ):
                     failure["traceback"] = text[:4000]
+                elif run is None:
+                    failure["traceback_error"] = (
+                        "the mushin_error.txt beside it names no run (mushin "
+                        "0.21.0 or earlier wrote it) and does not date between "
+                        "the cell's snapshot and the run's manifest: it is another "
+                        "run's, or a copy did not keep the files' times, so it "
+                        "cannot be shown to be this failure's run's and is not shown"
+                    )
                 else:
                     failure["traceback_error"] = (
                         "the mushin_error.txt beside it is another run's (a late "

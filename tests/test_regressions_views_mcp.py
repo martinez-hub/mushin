@@ -19,6 +19,7 @@ import json
 import os
 import string
 import tempfile
+import warnings
 from pathlib import Path
 
 import hypothesis.strategies as st
@@ -282,6 +283,108 @@ def test_mcp_never_judges_a_runs_metrics_by_files_outside_its_root(
     if snapshot_out:
         (run / ".hydra" / "hydra.yaml").symlink_to(snapshot)
     assert _served(root / "exp", root=root) == set()
+
+
+class _FailsAt2(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        if x == 2:
+            raise RuntimeError("boom")
+        return dict(v=float(x))
+
+
+def _lost_failed_cell(wd: Path) -> Path:
+    """A sweep in ``wd`` whose failed cell x=2 (dir 0) lost its record, so
+    only its snapshot's overrides say which cell its dir ran. Its snapshot
+    dir."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _FailsAt2().run(x=mushin.multirun([2, 5]), working_dir=str(wd), on_error="nan")
+    (wd / "0" / STATUS_FILE).unlink()
+    return wd / "0" / ".hydra"
+
+
+def test_get_failures_reads_no_overrides_file_out_of_its_root(tmp_path):
+    """A cell dir's ``.hydra/overrides.yaml`` that is a symlink out of the
+    MCP server's ``--root`` is not read, though it is the one file that says
+    which cell the dir ran: under the root, the dir names no cell, so its
+    failure is not listed, and the warning says the file is outside the
+    root. Without a root, the file is read and the failure listed.
+
+    Regression: unreleased (round 12, J12): round 11 read the file with no
+    `--root` check, and quoted what it held in the warning."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    outside.mkdir()
+    snapshot = _lost_failed_cell(root / "s")
+    hydra = snapshot / "hydra.yaml"
+    # Not the snapshot's other list of the job's overrides either.
+    text = hydra.read_text(encoding="utf-8")
+    hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+    (outside / "overrides.yaml").write_bytes((snapshot / "overrides.yaml").read_bytes())
+    (snapshot / "overrides.yaml").unlink()
+    (snapshot / "overrides.yaml").symlink_to(outside / "overrides.yaml")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        under_root = _get_failures(root / "s", root=root)["failures"]
+    assert under_root == []
+    (said,) = [str(w.message) for w in caught if "names no cell" in str(w.message)]
+    assert "overrides.yaml: OSError: outside the root" in said
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        unconfined = _get_failures(root / "s")["failures"]
+    assert [(f["combo"], f["error"]) for f in unconfined] == [
+        ("x=2", "RuntimeError('boom')")
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs to make here")
+def test_every_reader_reads_past_an_overrides_file_that_is_a_fifo(tmp_path):
+    """A cell dir's ``.hydra/overrides.yaml`` that is a FIFO (or any file
+    that is not a regular one) is not read, as one that cannot be: every
+    reader returns, and keys the dir by the same list in its ``hydra.yaml``,
+    so its failure is listed failed by the reload, `show` and the MCP
+    server's `get_failures` under its ``--root``.
+
+    Regression: unreleased (round 12, J12): round 11 opened the file, so
+    each reader blocked forever, waiting for a writer."""
+    import threading
+
+    wd = tmp_path / "s"
+    snapshot = _lost_failed_cell(wd)
+    fifo = snapshot / "overrides.yaml"
+    fifo.unlink()
+    os.mkfifo(fifo)
+    readers = {
+        "reload": lambda: [
+            f["combo"]
+            for f in _FailsAt2().load_from_dir(wd, "mushin_metrics.json").failures
+        ],
+        "show": lambda: [
+            f"x={r['x']}" for r in mushin.show(wd).rows if r["status"] == "failed"
+        ],
+        "get_failures": lambda: [
+            f["combo"] for f in _get_failures(wd, root=tmp_path)["failures"]
+        ],
+    }
+    for name, read in readers.items():
+        out: dict = {}
+
+        def call(read=read, out=out):
+            out["failed"] = read()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reader = threading.Thread(target=call, daemon=True)
+            reader.start()
+            reader.join(60)
+            if reader.is_alive():
+                # Blocked opening the FIFO: a writer that opens and closes it
+                # ends that read, so the test fails rather than hangs.
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                reader.join(60)
+                pytest.fail(f"{name} blocked reading the FIFO {fifo}")
+        assert out["failed"] == ["x=2"], name
 
 
 # --- Every run of an experiment stays queryable --------------------------------

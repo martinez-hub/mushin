@@ -921,17 +921,21 @@ def test_a_completed_dir_from_before_records_whose_snapshot_cannot_say_has_no_re
     assert [s["combo"] for s in loaded.skipped] == ["x=5"]
 
 
-@pytest.mark.parametrize("layout", ["0.20", "0.21, copied"])
-def test_get_failures_shows_an_older_traceback_by_run_ids_first(tmp_path, layout):
-    """A failed cell's traceback from before the run line: as 0.20 left it
-    (its manifest names no run), it is the failure's by its age; as 0.21
-    left it (its record and manifest name one run), by those run ids,
-    whatever times a copy that did not keep them gave the files.
+@pytest.mark.parametrize("layout", ["0.20", "0.21", "0.21, copied"])
+def test_get_failures_dates_an_older_traceback_by_its_age_alone(tmp_path, layout):
+    """A failed cell's traceback from before the run line, as 0.20 left it
+    (its manifest names no run) or as 0.21 did (its record and manifest
+    name one run), is the failure's by its age alone: shown as written, as
+    it dates between the cell's snapshot and the manifest. A copy that did
+    not keep the files' times leaves it undated: it is not shown, and
+    `traceback_error` says why, though the manifest's error stays.
 
-    Regression: unreleased (round 11, H8): the 0.21 copy's traceback was
-    dated by its file times, which the copy had changed, and hidden as
-    another run's beside the manifest's error, which the run ids gave."""
+    Regression: unreleased (round 12, J13): round 11 took the record's and
+    the manifest's run ids as the file's, which names none, so an earlier
+    run's file beside a later failure was shown (see
+    `test_get_failures_hides_an_earlier_runs_unnamed_traceback`)."""
     from _sweep_files import as_mushin_0_21, copied_without_times
+    from mushin.mcp.server import _get_failures
 
     wd = tmp_path / "s"
     _sweep(wd, [2, 5], 0, fail=[2])
@@ -939,10 +943,51 @@ def test_get_failures_shows_an_older_traceback_by_run_ids_first(tmp_path, layout
         as_mushin_0_20(wd)
     else:
         as_mushin_0_21(wd)
+    if layout.endswith("copied"):
         copied_without_times(wd)
     said = _what_readers_say(wd)
     assert said["mcp"] == [("x=2", "0", "RuntimeError('boom x=2 k=0')")]
-    assert said["tracebacks"] == {"x=2": "RuntimeError: boom x=2 k=0"}
+    shown = not layout.endswith("copied")
+    assert said["tracebacks"] == {
+        "x=2": "RuntimeError: boom x=2 k=0" if shown else None
+    }
+    if not shown:
+        (failure,) = _get_failures(wd)["failures"]
+        assert "names no run" in failure["traceback_error"]
+
+
+def test_get_failures_hides_an_earlier_runs_unnamed_traceback(tmp_path):
+    """As mushin 0.21 left a sweep (records and manifest name their run, an
+    error file names none): x=2 failed in dir 0 in a first run, and a
+    resume completed it, which leaves the first run's error file there. The
+    resumed cell's metrics file is then not the one its record wrote, so
+    `get_failures` lists it failed (its record and the manifest name one
+    run). The first run's traceback is not shown as that failure's: it
+    names no run, and it dates before the cell's snapshot.
+
+    Regression: unreleased (round 12, J13): round 11 showed it as the
+    failure's, since the record and the manifest named one run."""
+    import json
+    import warnings
+
+    from _sweep_files import as_mushin_0_21
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5], 0, fail=[2])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Failing().run(x=multirun([2, 5]), k=0, working_dir=str(wd), resume=True)
+    (wd / "0" / METRICS_FILE).write_text(json.dumps({"v": 99.0}), encoding="utf-8")
+    as_mushin_0_21(wd)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        (failure,) = _get_failures(wd)["failures"]
+    assert failure["combo"] == "x=2" and "is not the one" in failure["error"]
+    assert "traceback" not in failure
+    assert "names no run" in failure["traceback_error"]
 
 
 def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):

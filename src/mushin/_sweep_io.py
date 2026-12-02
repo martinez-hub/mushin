@@ -1038,7 +1038,9 @@ def judge_record(
     return RecordJudgement(record, True, keyed)
 
 
-def job_override_texts(snapshot_dir) -> tuple[list[str] | None, list]:
+def job_override_texts(
+    snapshot_dir, within: Callable[[Path], bool] | None = None
+) -> tuple[list[str] | None, list]:
     """The overrides a job's Hydra snapshot (``snapshot_dir``, its
     ``<output_subdir>``) says it ran with, as written, and why not: its
     ``overrides.yaml``, else the same list in its ``hydra.yaml``
@@ -1046,7 +1048,12 @@ def job_override_texts(snapshot_dir) -> tuple[list[str] | None, list]:
     takes. ``(None, errors)``, one per file, when neither gives one: the
     snapshot does not say which cell the dir ran. The one reading of a dir
     no record of which stands that a reload keys its cell by and the views
-    list it by, so a dir whose snapshot cannot say names no cell in any."""
+    list it by, so a dir whose snapshot cannot say names no cell in any.
+
+    A file is read only when it is a regular file, and, given ``within``
+    (the MCP server's ``--root``), only when ``within`` takes it: one that
+    is not, or that a symlink leads out of the root, is not read, as one
+    that cannot be."""
     from hydra.core.override_parser.overrides_parser import OverridesParser
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
@@ -1056,13 +1063,24 @@ def job_override_texts(snapshot_dir) -> tuple[list[str] | None, list]:
 
     snapshot_dir = Path(snapshot_dir)
 
+    def readable(path: Path) -> Path:
+        # A FIFO would block the read forever and a device (/dev/zero) never
+        # end it; a file a symlink leads out of --root is not the server's to
+        # read, nor to quote in a warning.
+        # The reason first: a warning quotes only the start of an error.
+        if within is not None and not within(path):
+            raise OSError(f"outside the root it is read within: {str(path)!r}")
+        if path.exists() and not path.is_file():
+            raise OSError(f"not a regular file: {str(path)!r}")
+        return path
+
     def from_overrides_yaml():
         return OmegaConf.to_container(
-            load_yaml(snapshot_dir / "overrides.yaml"), resolve=False
+            load_yaml(readable(snapshot_dir / "overrides.yaml")), resolve=False
         )
 
     def from_hydra_yaml():
-        record = load_hydra_record(snapshot_dir / "hydra.yaml")
+        record = load_hydra_record(readable(snapshot_dir / "hydra.yaml"))
         if not isinstance(record, dict):
             record = OmegaConf.to_container(record, resolve=False)
         return record["hydra"]["overrides"]["task"]
