@@ -467,26 +467,30 @@ def test_mcp_lists_the_failed_cells_show_lists_whatever_the_manifest(
     shown = [r["x"] for r in mushin.show(exp).rows if r["status"] == "failed"]
     cells = payload.get("cells") if isinstance(payload, dict) else None
     cells = cells if isinstance(cells, dict) else {}
-    usable = all(isinstance(e, dict) for e in cells.values())
-    # With no run named (hand-written cells), a usable manifest scopes the
-    # dir to the cells it lists in their dirs (`latest_run_dirs`); any other
-    # scopes nothing.
+    # A cell entry that is not an object reads as absent alone, and so does
+    # each field of an entry that is not of the type mushin writes
+    # (`_sweep_io._cell_entry`).
+    cells = {k: e for k, e in cells.items() if isinstance(e, dict)}
+
+    def field(entry, name):
+        value = entry.get(name)
+        return value if isinstance(value, str) and (value or name != "dir") else None
+
+    # With no run named (hand-written cells), a manifest that lists cells
+    # scopes the dir to the cells it lists in their dirs (`latest_run_dirs`);
+    # one that lists none scopes nothing.
     listed = [
         i
         for i, _ in enumerate(statuses)
-        if not (usable and cells)
-        or (
-            isinstance(cells.get(f"x={i}"), dict)
-            and cells[f"x={i}"].get("dir") == str(i)
-        )
+        if not cells or field(cells.get(f"x={i}", {}), "dir") == str(i)
     ]
     assert sorted(shown) == [i for i in listed if statuses[i] == "failed"]
     assert out["count"] == len(shown)
     for f, x in zip(out["failures"], sorted(shown), strict=True):
         assert (f["combo"], f["dir"], f["traceback"]) == (f"x={x}", str(x), f"boom {x}")
-        entry = cells.get(f"x={x}") if usable else None
-        names_it = isinstance(entry, dict) and entry.get("dir") == str(x)
-        assert f["error"] == (entry.get("error") if names_it else None)
+        entry = cells.get(f"x={x}", {})
+        names_it = field(entry, "dir") == str(x)
+        assert f["error"] == (field(entry, "error") if names_it else None)
     assert ("unreadable" in out) == (text == "{not json")
 
 
