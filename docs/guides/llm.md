@@ -178,8 +178,10 @@ holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
 complex number, a timedelta or a bytearray, raises a `TypeError` naming the
 system and the item, rather than being read as NaN, a real part, a count of
 units or byte codes. A `np.longdouble` score is read as the nearest float64;
-a finite one past float64's range raises an `OverflowError`, as
-`float(10**400)` does.
+a finite one past float64's range raises an `OverflowError` naming the system
+and the item, as `float(10**400)` raises one, and so does text `float()` reads
+as infinite though it spells a finite number (`"1e400"`); text that spells an
+infinity (`"inf"`) is refused with NaN, as before.
 
 ## Using another harness (Inspect AI)
 
@@ -365,34 +367,49 @@ reads every `score: X` the reply states (they must agree), else a leading
 `yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
 `8/10`, `8 out of 10`, `8 (out of 10)`, `80%` or `80 percent`, and must lie in
 [0, 1]. Its digits may be any script's decimal digits (`０.８`, `٠.٨`), a
-fullwidth full stop between two of them is a point, and a minus sign (`−`) or
-a fullwidth hyphen-minus directly before a digit reads as `-`. It may be
-wrapped once in quotes, parentheses, brackets or angle brackets
-(`score: "0.8"`, `score: (0.8)`, `score: <0.8>`). Markdown emphasis around the
-label or the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``,
-`**(0.8)**`), the label's colon or equals sign may be fullwidth
-(`score：0.8`), and a label may follow an underscore (`final_score: 0.8`) but
-not a letter or digit (`subscore:` is not a label).
+fullwidth full stop or an Arabic decimal separator between two of them is a
+point (`٠٫٨`), and a minus sign (`−`), a fullwidth hyphen-minus or a fullwidth
+plus sign directly before a digit reads as `-` or `+`. It may be wrapped once
+in quotes (straight or curly), guillemets, parentheses, brackets or angle
+brackets (`score: "0.8"`, `score: “0.8”`, `score: «0.8»`, `score: (0.8)`,
+`score: <0.8>`). Markdown emphasis around the label or the number is skipped
+(`**Score:** 0.8`, `` score: `0.8` ``, `**(0.8)**`), the label's colon or
+equals sign may be fullwidth (`score：0.8`), and a label may follow an
+underscore (`final_score: 0.8`) but not a letter or digit (`subscore:` is not
+a label). A `score` with no colon, or followed by `is` or `of`, is a label too
+when a number follows it on its line (`yes, score 0.2`, `the score is 0.8`,
+`a score of 0.2`), so a hedged reply's number is read rather than its verdict;
+`a high score` states none and is not one.
 
 A reply it cannot read as exactly one score raises a `ValueError` rather than
 being scored in part or guessed at:
 
-- a number that runs on into more of one: followed by a digit (a superscript
-  too: `0.9²`), by punctuation and a digit (`0,8`, `0.5.3`, `1:2`), by blanks
-  and a number (`0.5 0.9`, `1 000`), or by a slash, a range or `to`/`or` and a
-  number (`8 / 10 / 2`, `0.8 - 0.9`, `0.7 to 0.8`). A blank is any horizontal
-  whitespace, a no-break space included, but not a line break, so a list item
-  may follow the score on the next line;
-- a number that is neither a fraction nor a percent, followed by `of` and a
-  number (`1 of 5`, perhaps a rank) or on its line by the word `scale`
-  (`1 on a 1-10 scale`): write it as `N/M` or `N out of M`;
+- a number that runs on into more of one, or that a second number follows:
+  followed by a digit (a superscript too: `0.9²`), by punctuation and a digit
+  (`0,8`, `0.5.3`, `1:2`), by blanks and a number (`0.5 0.9`, `1 000`), by a
+  slash, a range or `to`/`or` and a number (`8 / 10 / 2`, `0.8 - 0.9`,
+  `0.7 to 0.8`), by an operator and a number (`0.5 x 2`, `8/10 = 0.8`), by a
+  spaced exponent (`0.8 E5`), or by a range mark that ends its line (`0.8 -`
+  with `0.9` on the next). A blank is any horizontal whitespace, a no-break
+  space included, but not a line break, so a list item may follow the score
+  on the next line (`0.9` then `- 2 issues`);
+- a list: a number followed by `,` or `;` and a number that ends the line or
+  starts another such pair (`0.5, 0.6`, `1, 2, 3`). `0.8, 2 minor issues`
+  reads 0.8;
+- a number followed by `of` and a number (`1 of 5`, perhaps a rank, or
+  `80% of 10`), or by `out of` and no number (`1 out of ten`: number words are
+  not read);
+- a number that is neither a fraction nor a percent on a line that goes on to
+  name a scale other than 0 to 1 (`1 on a 1-10 scale`): write it as `N/M` or
+  `N out of M`. A 0-1 scale is read (`0.8 (on a 0-1 scale)`,
+  `0.8 on a scale of 0 to 1`), as the prompt asks for `score: <0-1>`;
 - a `score:` followed by no number (`score: high`, `score: N/A`) when no other
-  `score:` states one: the reply used the label, so its leading `yes`/`no` is
+  label states one: the reply used the label, so its leading `yes`/`no` is
   not read in its place;
 - two labelled values that differ
   (`relevance_score: 0.3, fluency_score: 0.9`);
-- a leading bare integer followed by text (`"0 issues found"`, more likely a
-  count).
+- a leading bare integer followed by text, wrapped or not (`"0 issues found"`,
+  `"(1) The answer..."`, more likely a count or a numbered list).
 
 Pass your own `parse=` for another reply format or scale.
 

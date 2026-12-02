@@ -718,6 +718,9 @@ def _expected(scalar, scores: bool):
             value = float(scalar)
         except ValueError:
             return ValueError  # text float() does not read
+        text = scalar.decode("ascii") if isinstance(scalar, np.bytes_) else str(scalar)
+        if math.isinf(value) and Decimal(text).is_finite():
+            return OverflowError  # "1e400", a finite number past float64's range
         return value if math.isfinite(value) else ValueError
     if isinstance(scalar, (np.datetime64, np.timedelta64)) or not isinstance(
         scalar, (np.bool_, np.integer, np.floating)
@@ -839,6 +842,10 @@ def _read_by_each_entry_point(value):
 @example(case=(_PAST_FLOAT64, np.array([_PAST_FLOAT64])))
 # A void array, whose bytes compare_scores read as text ("1" as 1.0).
 @example(case=(np.void(b"1"), np.array([np.void(b"1")])))
+# Text compare_scores reads: "1e400", which float() reads as inf, and "-inf".
+@example(case=(np.str_("1e400"), np.str_("1e400")))
+@example(case=(np.bytes_(b"1e400"), np.array([b"1e400"])))
+@example(case=(np.str_("-inf"), np.str_("-inf")))
 def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
     """Whatever numpy scalar a metric value holds (as itself, in a 0-d or
     one-element array of its dtype, or in an object array), `compare`'s
@@ -848,15 +855,17 @@ def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
     read (a longdouble as the nearest float64), a finite one past float64's
     range raises OverflowError (as float(10**400) does), and a complex
     number (clongdouble too), a time, void and text raise TypeError, but
-    for `compare_scores`, which reads numeric text and raises ValueError on
-    other text, a NaN or an infinity.
+    for `compare_scores`, which reads numeric text (OverflowError for
+    "1e400", as for a longdouble) and raises ValueError on other text, a
+    NaN or an infinity.
 
     Regression: round 8 (K3). `_as_float` read a value's .item() until it
     returned the value itself; a longdouble's or clongdouble's .item() is a
     new scalar of its own type, so every entry point looped forever, and
     clongdouble, once read, would have dropped its imaginary part. A
     longdouble past float64's range read as inf. `compare_scores` read a
-    void array's bytes as text."""
+    void array's bytes as text. Round 8b (B8): it called the text "1e400"
+    NaN or infinite."""
     scalar, value = case
     read = _read_by_each_entry_point(value)
     for entry, got in read.items():
@@ -882,3 +891,58 @@ def test_a_container_that_holds_itself_is_refused_not_unwrapped_forever():
     for value in (loop, a):
         with pytest.raises(TypeError, match="not a number"):
             _within(10, lambda: _as_float(value))  # noqa: B023 - called at once
+
+
+@pytest.mark.parametrize(
+    "score",
+    [
+        "1e400",
+        b"1e400",
+        Decimal("1e400"),
+        10**400,
+        np.longdouble(_PAST_FLOAT64),
+    ],
+    ids=["text", "bytes", "decimal", "int", "longdouble"],
+)
+@pytest.mark.parametrize("held", ["list", "array"])
+def test_a_score_past_float64s_range_is_refused_naming_the_system_and_item(score, held):
+    """`compare_scores` refuses a finite score past float64's range with an
+    OverflowError naming the system and the item, whether it is a number or
+    text float() reads as inf, in a list or in a numpy array of its own
+    dtype; text that spells an infinity keeps its ValueError.
+
+    Regression: round 8b (B8). The text "1e400" was called "NaN or
+    infinite", and a Decimal's or a longdouble array's error named no item."""
+    from mushin.llm import compare_scores
+
+    if isinstance(score, np.longdouble) and not np.isfinite(score):
+        pytest.skip("this platform's longdouble is float64")
+    scores = [0.5, score]
+    if held == "array":
+        scores = np.array(scores, dtype=np.asarray(score).dtype)
+    with pytest.raises(OverflowError, match=r"scores for 'a' hold .* at item 1, "):
+        compare_scores({"a": scores, "b": [0.5, 0.6]}, item_bootstrap=0)
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        compare_scores({"a": [0.5, "-inf"], "b": [0.5, 0.6]}, item_bootstrap=0)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [np.array([0.5, _PAST_FLOAT64]), [Decimal("1e400")], [0.5, 10**400]],
+    ids=["longdouble", "decimal", "int"],
+)
+def test_a_torchmetrics_value_past_float64s_range_is_refused_naming_the_metric(
+    value,
+):
+    """`compare_llms` refuses a torchmetrics value past float64's range with
+    an OverflowError naming the metric and the value, as `compare_scores`
+    names the system and the item.
+
+    Regression: round 8b. The error said only "longdouble too large to
+    convert to float", whichever metric computed it."""
+    from mushin.llm._compare import _to_scalar
+
+    if not np.isfinite(_PAST_FLOAT64) and isinstance(value, np.ndarray):
+        pytest.skip("this platform's longdouble is float64")
+    with pytest.raises(OverflowError, match=r"metric 'm' computed .*, which holds"):
+        _to_scalar(value, "m")

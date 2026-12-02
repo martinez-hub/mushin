@@ -157,19 +157,20 @@ def _check_in_range(x, value: float) -> None:
         raise OverflowError(f"{type(x).__name__} too large to convert to float")
 
 
-def _as_float64(arr: np.ndarray) -> np.ndarray:
+def _as_float64(arr: np.ndarray, where=None) -> np.ndarray:
     """A real numeric array (bool, int or float) as float64, its values
     rounded to the nearest float64; a finite value beyond float64's range
     (a ``np.longdouble`` one) raises OverflowError, as `_as_float` refuses
-    it, rather than becoming an infinity."""
+    it, rather than becoming an infinity. ``where(at, value, why)``, if
+    given, words the error for the first such value, at index ``at``."""
     with np.errstate(over="ignore"):  # the overflow is refused below instead
         out = arr.astype(np.float64)
     if arr.dtype.kind == "f" and arr.dtype.itemsize > 8:
-        beyond = np.isinf(out) & np.isfinite(arr)
-        if beyond.any():
-            raise OverflowError(
-                f"{arr.dtype.type.__name__} too large to convert to float"
-            )
+        beyond = np.argwhere(np.isinf(out) & np.isfinite(arr))
+        if beyond.size:
+            at = tuple(int(i) for i in beyond[0])
+            why = f"{arr.dtype.type.__name__} too large to convert to float"
+            raise OverflowError(why if where is None else where(at, arr[at], why))
     return out
 
 

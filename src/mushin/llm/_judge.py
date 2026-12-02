@@ -16,17 +16,19 @@ from typing import Any
 # followed by blanks: ASCII spaces alone let "0.8\u00a0-\u00a00.9" read as 0.8.
 # (tests/test_regressions_stats_llm.py checks it against unicodedata.)
 _BLANK = "[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
-# A sign: `+` or `-`, or a minus sign (U+2212) or a fullwidth hyphen-minus
-# (U+FF0D) directly before a digit, which a judge writing typeset or
-# fullwidth text uses for `-`.
-_MINUS = "\u2212\uff0d"
-_SIGN = rf"(?:[+-]|[{_MINUS}](?=\d))"
+# A sign: `+` or `-`, or a minus sign (U+2212), a fullwidth hyphen-minus
+# (U+FF0D) or a fullwidth plus sign (U+FF0B) directly before a digit, which
+# a judge writing typeset or fullwidth text uses for `-` and `+`.
+_WIDE_SIGNS = "\u2212\uff0d\uff0b"
+_SIGN = rf"(?:[+-]|[{_WIDE_SIGNS}](?=\d))"
+# A point: `.`, or between two digits a fullwidth full stop (U+FF0E) or an
+# Arabic decimal separator (U+066B), as a judge writing those forms uses.
+_POINTS = "\uff0e\u066b"
 # An unsigned number: digits with an optional point and more digits (`1.`,
 # `0.25`), or a point and digits (`.5`), then an optional exponent (`1e-3`).
 # A digit is any Unicode decimal digit (`\d` in a str pattern, as
-# str.isdecimal: `０.８`, `٠.٨`), read by its value; a fullwidth full stop
-# (U+FF0E) is a point between two of them (`０．８`), as `.` is.
-_UNSIGNED = rf"(?:\d+(?:\.\d*|\uff0e\d+)?|\.\d+)(?:e{_SIGN}?\d+)?"
+# str.isdecimal: `０.８`, `٠.٨`), read by its value.
+_UNSIGNED = rf"(?:\d+(?:\.\d*|[{_POINTS}]\d+)?|\.\d+)(?:e{_SIGN}?\d+)?"
 # A score as a judge writes it: a number, signed or not, then optionally an
 # N-point scale (`8/10`, `8 / 10`, `8 out of 10`, `8 (out of 10)`) or a
 # percent (`80%`, `80 percent`), the slash and the percent sign in their
@@ -46,13 +48,23 @@ _TOKEN = re.compile(
 # without them.
 _MARKS = re.compile("[*_`]*")
 _PAD = re.compile(rf"(?:[*_`]|{_BLANK})*")  # marks and blanks
+_SPACED = re.compile(r"[\s*_`]*")  # marks and whitespace, line breaks too
 # A number may be wrapped once in one of these pairs ("0.9", (0.2), [0.3],
-# <0.9>), which must then close after it: **(0.2)** reads 0.2.
+# <0.9>, curly quotes, guillemets), which must then close after it:
+# **(0.2)** reads 0.2.
 _WRAPS = {'"': '"', "'": "'", "(": ")", "[": "]", "<": ">"}
-# A `score:` (or `score =`, a fullwidth colon or equals sign too) label, its
-# `score` not after a letter or digit: "final_score:" is one (`_` joins
-# words as a space does), "underscore:" and "subscore:" are not.
-_LABEL = re.compile(r"(?<![^\W_])score[\s*_`]*[:=\uff1a\uff1d][\s*_`]*")
+_WRAPS |= {"\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+# A label: `score`, not after or before a letter or digit ("final_score" is
+# one, as `_` joins words as a space does; "underscore", "subscore" and
+# "scores" are not), then `is` or `of` or neither, then a colon or an
+# equals sign (fullwidth too) or neither: "score: 0.8", "score = 0.8",
+# "the score is 0.8", "a score of 0.8", "score 0.8". One with a colon or an
+# equals sign is a label whatever follows it; one without is a label only
+# when a number follows it on its line, as "a high score." states none.
+_LABEL = re.compile(
+    r"(?<![^\W_])score(?![^\W_])(?:[\s*_`]*(?:is|of)(?![^\W_]))?"
+    r"(?:[\s*_`]*(?P<colon>[:=\uff1a\uff1d]))?"
+)
 
 # What a number may not run into, since the reply then holds a longer run
 # whose value is not that number, or a second number beside it, and
@@ -61,38 +73,66 @@ _LABEL = re.compile(r"(?<![^\W_])score[\s*_`]*[:=\uff1a\uff1d][\s*_`]*")
 # neither 0.9 nor 0.92). A number is refused when it is followed
 #
 # - by characters other than whitespace and then a digit, which join it to
-#   more of one: `0.5.3`, `0,8`, `8/10/2`, `1_000`, `1:2`, `0·8`, `٠٫٨`,
-#   `0x1`, `0.8-0.9`, and `.5..5`, whose second number starts with its point;
-# - by an `e` and a sign (`1e-`), an exponent it does not read;
+#   more of one: `0.5.3`, `0,8`, `8/10/2`, `1_000`, `1:2`, `0·8`, `0x1`,
+#   `0.8-0.9`, and `.5..5`, whose second number starts with its point;
+# - by an `e` and a sign (`1e-`), or blanks, an `e` and a sign or a number
+#   (`0.8 E5`), an exponent it does not read;
 # - by blanks and a number: two numbers (`0.5 0.9`), or digits grouped by
 #   blanks (`1 000`);
-# - by a slash, a range mark (a dash or a tilde), the word `to` or `or`, or
-#   `out of` (after a fraction or a percent, which the token did not read
-#   it with), and a number, blanks around it or not: `8 / 10 / 2`,
-#   `0.8 – 0.9`, `0.8 ~ 0.9`, `0.7 to 0.8`, `4/5 out of 10`, but not across
-#   a line break.
+# - by a slash, a range mark (a dash or a tilde), or the word `to` or `or`,
+#   and a number, blanks around it or not: `8 / 10 / 2`, `0.8 – 0.9`,
+#   `0.8 ~ 0.9`, `0.7 to 0.8`;
+# - by an operator (`x`, `×`, `*`, `+`, `=`) and a number: `0.5 x 2`,
+#   `8/10 = 0.8`;
+# - by a range mark that ends its line (`0.8 –` and `0.9` on the next): a
+#   line break ends a number, but a dash before it leaves the range open,
+#   where a list item after it ("0.9\n- 2 issues") does not;
+# - by `,` or `;` and a number that ends its line or that another `,` or
+#   `;` and a number follows: a list (`0.5, 0.6`, `1, 2, 3`), where
+#   "0.8, 2 minor issues" is a score and a count.
 _DASHES = "\\-\u2010\u2011\u2012\u2013\u2014\u2212\uff0d~\u301c\uff5e"
-# Any sign a number may start with, a fullwidth plus sign too, and as a
-# character class (escaped: "+-\u2212" in one would be a range of characters).
-_SIGNS = f"+-{_MINUS}\uff0b"
+# Any sign a number may start with, and as a character class (escaped:
+# "+-\u2212" in one would be a range of characters).
+_SIGNS = f"+-{_WIDE_SIGNS}"
 _ANY_SIGN = f"[{re.escape(_SIGNS)}]"
-_THEN_NUMBER = rf"{_BLANK}*{_ANY_SIGN}?[.\uff0e]?"  # then a digit, checked apart
-_BLANKS_ON = re.compile(rf"{_BLANK}+{_ANY_SIGN}?[.\uff0e]?")
+_THEN_NUMBER = rf"{_BLANK}*{_ANY_SIGN}?[.{_POINTS}]?"  # then a digit, checked apart
+# Blanks, Markdown marks around them aside ("**0.8** 2"), and a sign or a point.
+_BLANKS_ON = re.compile(rf"(?:[*_`]|{_BLANK})*{_BLANK}[*_`]*{_ANY_SIGN}?[.{_POINTS}]?")
+_BLANK_E_ON = re.compile(rf"{_BLANK}+[e\uff45]")
 _JOINED_ON = re.compile(
-    rf"(?:[*_`]|{_BLANK})*(?:[/\uff0f{_DASHES}]|(?<={_BLANK})(?:to|or)(?={_BLANK})"
-    rf"|\(?{_BLANK}*out{_BLANK}+of){_THEN_NUMBER}"
+    rf"(?:[*_`]|{_BLANK})*(?:[/\uff0f{_DASHES}]|(?<={_BLANK})(?:to|or)(?={_BLANK}))"
+    rf"{_THEN_NUMBER}"
 )
-# A number that is neither a fraction nor a percent, followed by `of` and a
-# number ("1 of 5" may be a rank: of what?), or on its line by the word
-# `scale` ("1 on a 1-10 scale", "7 on a scale of 10"), is on a scale this
-# cannot know: refused, rather than read as the top of a 0-1 one.
-_OF_ON = re.compile(
-    rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*(?:out{_BLANK}+)?of{_THEN_NUMBER}"
-)
+_OPERATOR_ON = re.compile(rf"{_BLANK}*[x\u00d7*+=]{_THEN_NUMBER}")
+_OPEN_RANGE = re.compile(rf"(?:[*_`]|{_BLANK})*[{_DASHES}]{_BLANK}*(?:\n|\Z)")
+_LISTED = rf"{_BLANK}*[,;]{_BLANK}*{_ANY_SIGN}?{_UNSIGNED}(?:{_BLANK}*[%\uff05])?"
+_LINE_END = rf"(?:[.!*_`)\]>\"'\u201d\u2019\u00bb]|{_BLANK})*(?:\n|\Z)"
+_LIST_ON = re.compile(rf"{_LISTED}(?:{_LISTED}|{_LINE_END})")
+# A number followed by `of` and a number ("1 of 5" may be a rank, "80% of
+# 10" a share: of what?), or by `out of` and no number it reads ("1 out of
+# ten"), is not a score; nor is one, neither a fraction nor a percent,
+# followed on its line by the word `scale` ("1 on a 1-10 scale", "7 on a
+# scale of 10"), unless that scale is 0 to 1 ("0.8 (on a 0-1 scale)", as the
+# default template asks for `score: <0-1>`): this cannot read another one.
+_OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*of(?![^\W\d_]){_THEN_NUMBER}")
+_OUT_OF_ON = re.compile(rf"(?:[*_`]|{_BLANK})*[(,]?{_BLANK}*out{_BLANK}+of(?![^\W\d_])")
 _SCALE = re.compile(r"\bscale\b")
-# What may follow a leading number that is the whole reply: blanks, Markdown
-# marks, a closing wrapper and a full stop or exclamation mark ("1.", "(1)").
-_TRAILER = re.compile(rf"(?:[.!*_`)\]>\"']|{_BLANK})*")
+# A range of exactly 0 to 1 before `scale` ("a 0-1 scale", "a [0, 1]
+# scale", "a 0 to 1 point scale") or after it ("a scale of 0 to 1", "scale:
+# 0-1", "a scale from 0 to 1"); its ends are checked to be 0 and 1.
+_RANGE = (
+    rf"(?:[\[(]{_BLANK}*)?(?P<lo>\d+(?:[.{_POINTS}]\d+)?){_BLANK}*"
+    rf"(?:[{_DASHES}]|to|and|,|\.\.){_BLANK}*(?P<hi>\d+(?:[.{_POINTS}]\d+)?)"
+    rf"(?:{_BLANK}*[\])])?"
+)
+_UNIT_BEFORE = re.compile(rf"{_RANGE}{_BLANK}*(?:-?{_BLANK}*point{_BLANK}*)?\Z")
+_UNIT_AFTER = re.compile(
+    rf"scale{_BLANK}*(?:(?:of|from|between)(?![^\W_])|:)?{_BLANK}*{_RANGE}"
+)
+# What may follow a leading bare integer that is the whole reply, its
+# closing wrapper aside: blanks, Markdown marks, and a full stop or an
+# exclamation mark ("1.", "**1**!").
+_TRAILER = re.compile(rf"(?:[.!*_`]|{_BLANK})*")
 
 
 def _digit_at(text: str, i: int) -> bool:
@@ -105,12 +145,28 @@ def _starts_number(text: str, i: int) -> bool:
     number, which must then read as one; a label followed by anything else
     ("score: high") states none."""
     i += text[i : i + 1] in tuple(_SIGNS)
-    i += text[i : i + 1] in (".", "\uff0e")
+    i += text[i : i + 1] in (".", *_POINTS)
     return _digit_at(text, i)
 
 
+def _opening(text: str, at: int) -> tuple[int, str | None]:
+    """Where a number written at ``at`` starts, past Markdown marks and an
+    opening wrapper, and the wrapper's closing character (or None)."""
+    i = _MARKS.match(text, at).end()
+    close = _WRAPS.get(text[i : i + 1])
+    if close is not None:
+        i = _PAD.match(text, i + 1).end()
+    return i, close
+
+
+def _then_digit(pattern: re.Pattern, text: str, j: int) -> bool:
+    m = pattern.match(text, j)
+    return m is not None and _digit_at(text, m.end())
+
+
 def _runs_on(text: str, j: int) -> bool:
-    """Whether the number that ends at ``j`` runs on into more of one."""
+    """Whether the number that ends at ``j`` runs on into more of one, or a
+    second number follows it (the list above)."""
     k = j  # characters other than whitespace, one of them a digit
     while k < len(text) and not text[k].isspace():
         if text[k].isdigit():
@@ -118,26 +174,47 @@ def _runs_on(text: str, j: int) -> bool:
         k += 1
     if text[j : j + 1] in ("e", "\uff45") and text[j + 1 : j + 2] in tuple(_SIGNS):
         return True
-    return any(
-        (m := on.match(text, j)) is not None and _digit_at(text, m.end())
-        for on in (_BLANKS_ON, _JOINED_ON)
+    e = _BLANK_E_ON.match(text, j)
+    if e is not None and (
+        text[e.end() : e.end() + 1] in tuple(_SIGNS) or _starts_number(text, e.end())
+    ):
+        return True
+    return (
+        any(_then_digit(on, text, j) for on in (_BLANKS_ON, _JOINED_ON, _OPERATOR_ON))
+        or _OPEN_RANGE.match(text, j) is not None
+        or _LIST_ON.match(text, j) is not None
     )
 
 
+def _ends(lo: str, hi: str) -> bool:
+    """Whether a range written ``lo`` to ``hi`` is exactly 0 to 1."""
+    (low, _), (high, e) = _decimal(lo), _decimal(hi)
+    return low == 0 and high * Fraction(10) ** e == 1
+
+
 class _Scales:
-    """Where `scale` (`_SCALE`) and the line breaks are in a reply, found
-    once: whether the word follows a number on its line is then a lookup,
-    where searching the rest of the line from each number made a reply
-    with many on one line take time quadratic in its length."""
+    """Where `scale` is in a reply, other than as a 0-1 scale, and where its
+    line breaks are, found once: whether such a scale follows a number on
+    its line is then a lookup, where searching the rest of the line from
+    each number made a reply with many on one line take time quadratic in
+    its length."""
 
     __slots__ = ("breaks", "words")
 
     def __init__(self, text: str) -> None:
-        self.words = [m.start() for m in _SCALE.finditer(text)]
+        self.words = []
+        for word in _SCALE.finditer(text):
+            k = word.start()
+            before = _UNIT_BEFORE.search(text, max(0, k - 40), k)
+            after = _UNIT_AFTER.match(text, k)
+            if not any(
+                m is not None and _ends(m["lo"], m["hi"]) for m in (before, after)
+            ):
+                self.words.append(k)
         self.breaks = [m.start() for m in re.finditer("\n", text)]
 
     def follows(self, j: int) -> bool:
-        """Whether `scale` is on the line after ``j``."""
+        """Whether a scale other than 0 to 1 is on the line after ``j``."""
         k = bisect.bisect_left(self.words, j)
         if k == len(self.words):
             return False
@@ -145,38 +222,43 @@ class _Scales:
         return b == len(self.breaks) or self.words[k] < self.breaks[b]
 
 
-def _on_a_scale(text: str, j: int, scales: _Scales) -> bool:
-    """Whether the number that ends at ``j`` is followed by `of` and a
-    number (`_OF_ON`), or on its line by `scale`."""
-    m = _OF_ON.match(text, j)
-    return (m is not None and _digit_at(text, m.end())) or scales.follows(j)
+def _refused(text: str, m: re.Match, j: int, scales: _Scales) -> str:
+    """Why the number ``m``, which ends (with its wrapper, if any) at
+    ``j``, is not one score this reads; ``""`` when it is."""
+    if _runs_on(text, j):
+        return "not one number"
+    if _then_digit(_OF_ON, text, j):
+        return (
+            "a number with `of` and a number after it: a rank or a share, not a score"
+        )
+    if _OUT_OF_ON.match(text, j):
+        return "a number with `out of` after it and no number this reads"
+    plain = m.group(0) == m["num"]  # neither a fraction nor a percent
+    if plain and scales.follows(j):
+        return "a number on a scale other than 0 to 1"
+    return ""
 
 
 def _scan(text: str, at: int, scales: _Scales) -> tuple[re.Match | None, int, str]:
     """Read the number at ``at``: Markdown marks, an opening wrapper, the
     number, its closing wrapper. Returns ``(token, end, why)``: the token,
     where the number and its wrapper end, and, when it is not one number
-    this reads, ``why`` (else ``""``)."""
-    i = _MARKS.match(text, at).end()
-    close = _WRAPS.get(text[i : i + 1])
-    if close is not None:
-        i = _PAD.match(text, i + 1).end()
+    this reads, ``why`` (else ``""``). A wrapped number is checked after
+    its closing wrapper too: "(0.8) 0.9" is two numbers."""
+    i, close = _opening(text, at)
     m = _TOKEN.match(text, i)
-    if m is None or _runs_on(text, m.end()):
-        return m, i, "not one number"
+    if m is None:
+        return None, i, "not one number"
+    if why := _refused(text, m, m.end(), scales):
+        return m, m.end(), why
     end = m.end()
     if close is not None:
         end = _PAD.match(text, end).end()
         if not text.startswith(close, end):
             return m, end, f"not one number closed by {close!r}"
         end += 1
-    plain = m["den"] is None and m["out"] is None and m["paren"] is None
-    if (
-        plain
-        and m["pct"] is None
-        and (_on_a_scale(text, m.end(), scales) or _on_a_scale(text, end, scales))
-    ):
-        return m, end, "a number on a scale it does not give as a fraction"
+        if why := _refused(text, m, end, scales):
+            return m, end, why
     return m, end, ""
 
 
@@ -231,9 +313,10 @@ class _Number:
 
 
 # How a number's characters other than ASCII ones read: a Unicode decimal
-# digit as its value (below), a fullwidth full stop as a point, a minus sign
-# or a fullwidth hyphen-minus as `-`.
-_ASCII = {"\uff0e": ".", "\u2212": "-", "\uff0d": "-"}
+# digit as its value (below), a fullwidth full stop or an Arabic decimal
+# separator as a point, a minus sign or a fullwidth hyphen-minus as `-`, a
+# fullwidth plus sign as `+`.
+_ASCII = {"\uff0e": ".", "\u066b": ".", "\u2212": "-", "\uff0d": "-", "\uff0b": "+"}
 
 
 def _decimal(text: str) -> tuple[Fraction, int]:
@@ -298,62 +381,78 @@ def _unparsed(reply: str, why: str = "") -> ValueError:
 
 def parse_score(reply: str) -> float:
     """Extract a [0, 1] score from a judge reply: a ``score: X`` (or
-    ``score = X``), a yes/no verdict, or a leading number.
+    ``score = X``, ``score is X``, ``score of X``, ``score X``), a yes/no
+    verdict, or a leading number.
 
     A number is digits with an optional point (``0.8``, ``.5``, ``1.``), an
     optional sign and an optional exponent (``1e-3``), then optionally an
     N-point scale (``8/10``, ``8 out of 10``, ``8 (out of 10)``) or a
     percent (``80%``, ``80 percent``), each divided out. A digit is any
-    Unicode decimal digit (``０.８``, ``٠.٨``), a fullwidth full stop
-    between two is a point, and a minus sign (U+2212) or a fullwidth
-    hyphen-minus directly before a digit is ``-``; the slash and the
-    percent sign may be fullwidth too.
-    The number may be wrapped once in quotes, parentheses, brackets or
-    angle brackets (``"0.8"``, ``(0.8)``, ``<0.8>``), and in Markdown
-    emphasis or code marks (``**(0.8)**``, ```0.8```). It is read exactly,
-    then must lie in [0, 1], or this raises ValueError; ``-0`` reads as 0.
+    Unicode decimal digit (``０.８``, ``٠.٨``); a fullwidth full stop or an
+    Arabic decimal separator between two is a point (``٠٫٨``); a minus sign
+    (U+2212), a fullwidth hyphen-minus or a fullwidth plus sign directly
+    before a digit is ``-`` or ``+``; the slash and the percent sign may be
+    fullwidth too. The number may be wrapped once in quotes (straight or
+    curly), guillemets, parentheses, brackets or angle brackets (``"0.8"``,
+    ``“0.8”``, ``«0.8»``, ``(0.8)``, ``<0.8>``), and in Markdown emphasis or
+    code marks (``**(0.8)**``, ```0.8```), and is then checked after its
+    closing wrapper as before it. It is read exactly, then must lie in
+    [0, 1], or this raises ValueError; ``-0`` reads as 0.
 
     A number that runs on into more of one, or that a second number
     follows, is refused rather than read in part: one followed by a digit
     (any character ``str.isdigit()`` calls one, so ``0.9²`` is refused), by
     other characters than whitespace and a digit (``0.5.3``, ``0,8``,
-    ``8/10/2``, ``1_000``, ``1:2``, ``0x1``), by an ``e`` and a sign, by
-    blanks and a number (``0.5 0.9``, ``1 000``), or by a slash, a range
-    mark (a dash or a tilde), ``to``, ``or`` or ``out of`` and a number,
-    blanks around it or not (``8 / 10 / 2``, ``0.8 – 0.9``, ``0.7 to
-    0.8``). A blank is Unicode horizontal whitespace (a space, a tab, a
+    ``8/10/2``, ``1_000``, ``1:2``, ``0x1``), by an ``e`` and a sign, or
+    blanks, an ``e`` and a sign or a digit (``0.8 E5``), by blanks and a
+    number (``0.5 0.9``, ``1 000``), by a slash, a range mark (a dash or a
+    tilde), ``to`` or ``or`` and a number, blanks around it or not
+    (``8 / 10 / 2``, ``0.8 – 0.9``, ``0.7 to 0.8``), by an operator (``x``,
+    ``×``, ``*``, ``+``, ``=``) and a number (``0.5 x 2``, ``8/10 = 0.8``),
+    by a range mark that ends its line (``0.8 –`` with ``0.9`` on the next),
+    or by ``,`` or ``;`` and a number that ends its line or that another
+    such pair follows (``0.5, 0.6``, ``1, 2, 3``; "0.8, 2 minor issues"
+    reads 0.8). A blank is Unicode horizontal whitespace (a space, a tab, a
     no-break space, ...), never a line break, which a list item may follow.
-    A number that is neither a fraction nor a percent is refused when
-    ``of`` and a number follow it (``1 of 5`` may be a rank) or when its
-    line goes on to say ``scale`` (``1 on a 1-10 scale``): its scale is not
-    one this can read.
+    A number followed by ``of`` and a number (``1 of 5``, ``80% of 10``), or
+    by ``out of`` and no number this reads (``1 out of ten``), is refused;
+    so is one that is neither a fraction nor a percent when its line goes
+    on to say ``scale``, unless that scale is 0 to 1 (``0.8 (on a 0-1
+    scale)`` reads 0.8, ``1 on a 1-10 scale`` is refused): this cannot
+    read another scale.
 
-    Every ``score:`` (or ``score =``, ``score：``) whose ``score`` follows
-    no letter or digit (``final_score:``, not ``underscore:``) is read,
-    Markdown emphasis around the label aside (``**score:** 0.8``): the
-    reply's score is theirs when they agree, and a reply whose stated
-    scores differ, or with a ``score:`` whose number is refused, raises
-    ValueError. A ``score:`` followed by no number (``score: high``) is
-    skipped when another states one, and otherwise the reply raises
-    ValueError: it used the label and gave no score this can read. An
-    explicit ``score:`` wins over a leading yes/no, so a hedged reply such
-    as ``"no, but score: 0.9"`` uses the stated number rather than the
-    verdict. Without one, a leading ``yes``/``no`` is 1 or 0, then a
-    leading number is the score; a leading bare integer followed by text
-    (``"0 issues found"``) is refused as more likely a count than a score.
-    Anything else raises ValueError.
+    Every ``score:`` (or ``score =``, ``score：``, ``score is:``) whose
+    ``score`` has no letter or digit on either side (``final_score:``, not
+    ``underscore:`` or ``scores:``) is read, Markdown emphasis around the
+    label aside (``**score:** 0.8``), and so is a ``score``, ``score is`` or
+    ``score of`` followed on its line by a number (``yes, score 0.2``, ``a
+    score of 0.2``): the reply's score is theirs when they agree, and a
+    reply whose stated scores differ, or with a label whose number is
+    refused, raises ValueError. A ``score:`` followed by no number
+    (``score: high``) is skipped when another label states one, and
+    otherwise the reply raises ValueError: it used the label and gave no
+    score this can read. An explicit label wins over a leading yes/no, so
+    a hedged reply such as ``"no, but score: 0.9"`` uses the stated number
+    rather than the verdict. Without one, a leading ``yes``/``no`` is 1 or
+    0, then a leading number is the score; a leading bare integer followed
+    by text, wrapped or not (``"0 issues found"``, ``"(1) The answer..."``),
+    is refused as more likely a count than a score. Anything else raises
+    ValueError.
     """
     text = reply.strip().lower()
     scales = _Scales(text)
     stated: list[_Number] = []
     unstated: list[re.Match] = []  # labels followed by no number
     for label in _LABEL.finditer(text):
-        at = label.end()
-        i = _MARKS.match(text, at).end()
-        if text[i : i + 1] in _WRAPS:
-            i = _PAD.match(text, i + 1).end()
-        if not _starts_number(text, i):
-            unstated.append(label)
+        if label["colon"] is not None:  # a label whatever follows it
+            at = _SPACED.match(text, label.end()).end()
+        elif "\n" in label.group(0):
+            continue
+        else:  # a label only if a number follows on its line
+            at = _PAD.match(text, label.end()).end()
+        if not _starts_number(text, _opening(text, at)[0]):
+            if label["colon"] is not None:
+                unstated.append(label)
             continue
         m, _, why = _scan(text, at, scales)
         if why:
@@ -386,16 +485,21 @@ def parse_score(reply: str) -> float:
     m, end, why = _scan(text, 0, scales)  # "**0.8**" and "(0.8)" too
     if m is None:
         raise _unparsed(reply)
+    close = _opening(text, 0)[1]
     # A leading bare integer followed by prose is far more likely a count
     # ("0 issues found...", "3 reasons...", "1. The answer...") than a score;
     # scoring it would be silently, maximally wrong. Only a decimal, an
     # exponent, a fraction, a percent, or a reply that IS the number is
-    # unambiguous. Checked first: "1 of 5" is a count before it is a rank.
+    # unambiguous, wrapped or not: "(1) The answer..." is a numbered list.
+    # Checked first: "1 of 5" is a count before it is a rank.
     is_bare_int = (
         m.group(0) == m["num"]
         and re.fullmatch(rf"{_SIGN}?\d+\.?", m["num"]) is not None
     )
-    if is_bare_int and not _TRAILER.fullmatch(text, m.end()):
+    k = _PAD.match(text, m.end()).end()
+    if close is not None and text.startswith(close, k):
+        k += 1
+    if is_bare_int and not _TRAILER.fullmatch(text, k):
         raise _unparsed(
             reply, " (a leading bare integer with trailing text is ambiguous)"
         )
@@ -425,18 +529,20 @@ def llm_judge(
     each output against `rubric`, parsing the reply to a float.
 
     The default `parse` reads a `score: X` the reply states (every one, which
-    must agree; `final_score:`, a fullwidth `score：` and Markdown emphasis
-    such as `**score:** X` count), else a leading `yes`/`no` (1 or 0), else
-    a leading number. `X` may be a decimal (`0.8`, `.5`), an exponent
-    (`1e-3`), an N-point scale (`8/10`, `8 out of 10`) or a percent (`80%`),
-    in any script's decimal digits, wrapped once in quotes or brackets
-    (`"0.8"`, `(0.8)`, `**(0.8)**`), and must lie in [0, 1]. A reply it
-    cannot read as one score raises ValueError rather than guessing: a
-    number that runs on into more of one (`0,8`, `0.5.3`, `0.8 - 0.9`,
-    `1 000`), one on a scale it cannot read (`1 of 5`, `1 on a 1-10
-    scale`), a `score:` followed by no number and no other `score:` that
-    states one (`score: high`), or a leading bare integer followed by text
-    (`"0 issues found"`)."""
+    must agree; `final_score:`, a fullwidth `score：`, `score is X`, `score
+    of X`, `score X` and Markdown emphasis such as `**score:** X` count),
+    else a leading `yes`/`no` (1 or 0), else a leading number. `X` may be a
+    decimal (`0.8`, `.5`), an exponent (`1e-3`), an N-point scale (`8/10`,
+    `8 out of 10`) or a percent (`80%`), in any script's decimal digits,
+    wrapped once in quotes or brackets (`"0.8"`, `“0.8”`, `(0.8)`,
+    `**(0.8)**`), and must lie in [0, 1]. A reply it cannot read as one
+    score raises ValueError rather than guessing: a number that runs on
+    into more of one, or that a second number follows (`0,8`, `0.5.3`,
+    `0.8 - 0.9`, `1 000`, `0.5, 0.6`, `0.5 x 2`), one on a scale it cannot
+    read (`1 of 5`, `1 on a 1-10 scale`; a 0-1 scale is read), a `score:`
+    followed by no number and no other label that states one (`score:
+    high`), or a leading bare integer followed by text (`"0 issues
+    found"`)."""
 
     def metric(output: Any, reference: Any, seed: int = seed) -> float:
         # `seed` defaults to the llm_judge seed; compare_llms overrides it with the

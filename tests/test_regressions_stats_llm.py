@@ -138,8 +138,9 @@ _ZEROS = ["0", "\uff10", "\u0660", "\u0966"]
 def _in_any_script(draw):
     """`_written`, as a judge writing in another script or in fullwidth
     forms may write it: its digits in one script, a point between two
-    digits as a fullwidth full stop, a minus sign before a digit as U+2212
-    or a fullwidth hyphen-minus."""
+    digits as a fullwidth full stop or an Arabic decimal separator, a minus
+    sign before a digit as U+2212 or a fullwidth hyphen-minus, a plus sign
+    as a fullwidth one."""
     value, text, bare = draw(_written())
     zero = ord(draw(st.sampled_from(_ZEROS)))
     out = [chr(zero + int(c)) if c in "0123456789" else c for c in text]
@@ -147,10 +148,12 @@ def _in_any_script(draw):
         between = (
             0 < i < len(text) - 1 and text[i - 1].isdigit() and text[i + 1].isdigit()
         )
-        if c == "." and between and draw(st.booleans()):
-            out[i] = "\uff0e"
+        if c == "." and between:
+            out[i] = draw(st.sampled_from([".", "\uff0e", "\u066b"]))
         elif c == "-" and text[i + 1 : i + 2].isdigit():
             out[i] = draw(st.sampled_from(["-", "\u2212", "\uff0d"]))
+        elif c == "+" and text[i + 1 : i + 2].isdigit():
+            out[i] = draw(st.sampled_from(["+", "\uff0b"]))
     return value, "".join(out), bare
 
 
@@ -164,7 +167,9 @@ _LABELLED = [
     "no, but score: {x}",
     "The answer is mostly right.\nScore: {x}",
     "score: {x}, well reasoned",
-    "score: {x} (out of the rubric)",
+    "score: {x} (by the rubric)",
+    "score: {x} (on a 0-1 scale)",
+    "score: {x} on a scale of 0 to 1.",
     # Markdown emphasis around the label or the number, and a label whose
     # `score` follows an underscore.
     "**Score:** {x}",
@@ -186,8 +191,17 @@ _LABELLED = [
     # A label that states no number, beside one that does.
     "Before my score: let me think. Score: {x}",
     "score: high, score: {x}",
+    # Curly quotes and guillemets; a label with `is`, `of` or no colon.
+    "score: \u201c{x}\u201d",
+    "score: \u2018{x}\u2019",
+    "score: \u00ab{x}\u00bb",
+    "yes, score {x}",
+    "The score is {x}.",
+    "No; a score of {x}",
+    "**Score** {x}, well reasoned",
 ]
 _LEADING = ["{x}", " {x} ", "{x}.", "{x}!", "**{x}**", "`{x}`.", "({x})", '"{x}"']
+_LEADING += ["\u201c{x}\u201d", "**({x})**"]
 _LEADING_PROSE = ["{x} because it is right", "{x}, well reasoned"]
 
 
@@ -248,12 +262,15 @@ _PIECES += ["\uff10", "\uff15", "\u0668", "\u096e", "\u00b2", "\uff0e", "\u2212"
 _PIECES += ["\uff0d", "\uff0f", "\uff05", ":", "\u00b7", "\u066b", "~", "x"]
 _PIECES += [" ", "\t", "\u00a0", "\u202f", "\u3000", " / ", " - ", " \u2013 "]
 _PIECES += [" to ", " or ", " out of ", " (out of ", ")", " of ", " percent"]
+_PIECES += ["\uff0b", ", ", "; ", " x ", " = ", " e", "\n", " -\n"]
 _RUN = st.lists(st.sampled_from(_PIECES), min_size=1, max_size=6).map("".join)
 _BEFORE = ["", "score: ", "score=", "the score: ", "verdict: score: ", " "]
 _BEFORE += ["**score:** ", "final_score: ", "**", "score\uff1a", "yes, score: "]
 _BEFORE += ['score: "', "score: (", "no. score: [", "score: <", "(", "**("]
+_BEFORE += ["the score is ", "a score of ", "score: \u201c", "\u00ab"]
 _AFTER = ["", " ", ".", "!", " because", ", fine", "\n", " and score: 0.5", "**"]
-_AFTER += ['"', ")", "]", ">", ")**", "\nmore", "\u00a0fine"]
+_AFTER += ['"', ")", "]", ">", ")**", "\nmore", "\u00a0fine", "\u201d", "\u00bb"]
+_AFTER += [" (on a 0-1 scale)", " on a 1-10 scale", ", 2 issues"]
 
 # A maximal numeric run, found independently of the parser, by the rules its
 # docs give: numbers (digits with an optional point, or a point and digits,
@@ -264,8 +281,9 @@ _AFTER += ['"', ")", "]", ">", ")**", "\nmore", "\u00a0fine"]
 # one, which str.isdigit() calls a digit too.
 _D = "[\\d\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]"
 _B = "[ \t\u00a0\u202f\u3000]"  # the blanks the pieces hold
-_S = "[-+\u2212\uff0d]"  # the signs they hold
-_ATOM = rf"{_S}?(?:{_D}+(?:[.\uff0e]{_D}*)?|[.\uff0e]{_D}+)"
+_S = "[-+\u2212\uff0d\uff0b]"  # the signs they hold
+_P = "[.\uff0e\u066b]"  # the points
+_ATOM = rf"{_S}?(?:{_D}+(?:{_P}{_D}*)?|{_P}{_D}+)"
 _JOIN = (
     rf"(?:\S*|{_B}+|{_B}*[/\uff0f\-\u2013~]{_B}*|{_B}+(?:to|or|out{_B}+of){_B}+"
     rf"|{_B}*\({_B}*out{_B}+of{_B}*)"
@@ -274,7 +292,7 @@ _MAXIMAL_RUN = re.compile(rf"{_ATOM}(?:{_JOIN}{_ATOM})*")
 # One number, which a parser may read: a sign, decimal digits (str.isdecimal)
 # with a point, an exponent, then a fraction or `out of` (whose closing
 # parenthesis follows the run).
-_UNSIGNED = r"(?:\d+(?:[.\uff0e]\d*)?|[.\uff0e]\d+)(?:e[-+\u2212\uff0d]?\d+)?"
+_UNSIGNED = rf"(?:\d+(?:{_P}\d*)?|{_P}\d+)(?:e{_S}?\d+)?"
 _ONE_NUMBER = re.compile(
     rf"(?P<num>{_S}?{_UNSIGNED})"
     rf"(?:(?:{_B}*[/\uff0f]{_B}*|{_B}+out{_B}+of{_B}*|{_B}*\({_B}*out{_B}+of{_B}*)"
@@ -286,7 +304,8 @@ def _exact(number: str) -> Fraction:
     number = "".join(
         str(unicodedata.decimal(c)) if c.isdecimal() else c for c in number
     )
-    number = number.replace("\uff0e", ".").translate({0x2212: "-", 0xFF0D: "-"})
+    number = number.translate({0xFF0E: ".", 0x066B: ".", 0x2212: "-", 0xFF0D: "-"})
+    number = number.replace("\uff0b", "+")
     mantissa, _, exp = number.partition("e")
     return Fraction(mantissa) * Fraction(10) ** int(exp or 0)
 
@@ -298,7 +317,7 @@ def _run_values(text: str) -> set[float]:
     for run in _MAXIMAL_RUN.finditer(text):
         # A point that ends it may end the sentence instead ("score: 1e-3.").
         m = _ONE_NUMBER.fullmatch(run.group(0)) or _ONE_NUMBER.fullmatch(
-            run.group(0).rstrip(".\uff0e")
+            run.group(0).rstrip(".\uff0e\u066b")
         )
         if m is None:
             continue
@@ -457,10 +476,10 @@ _REVIEWED = [
     ("score: 4/5 stars", 0.8),
     ("score: 0.5 e", 0.5),
     ("score: 0.5e", 0.5),
-    ("score: 0.5 x 2", 0.5),
-    ("score: 1, 2, 3", 1.0),
+    ("score: 0.5 x 2", "not one number"),  # 8b: an operator
+    ("score: 1, 2, 3", "not one number"),  # 8b: a list
     ("score: 0.5,", 0.5),
-    ("score: 0.5, 0.6", 0.5),
+    ("score: 0.5, 0.6", "not one number"),  # 8b: a list
     ("score: 0.8 \xb1 0.1", 0.8),
     ("score: 0.8+0.1", "not one number"),
     ("score: 0.8 +0.1", "not one number"),
@@ -479,19 +498,19 @@ _REVIEWED = [
     ("score: 0.5'6", "not one number"),
     ("score: 0.5:6", "not one number"),
     ("score: 1:2", "not one number"),
-    ("score: 8 of 10", "on a scale"),
+    ("score: 8 of 10", "`of` and a number"),
     ("score: 8/10.", 0.8),
     ("score: 8 /10", 0.8),
     ("score: 8/ 10", 0.8),
     ("score: 0.8\tthe answer", 0.8),
     ("score: 0.8\xa0-\xa00.9", "not one number"),
-    ("score: 0.8 \u2013\n0.9", 0.8),
+    ("score: 0.8 \u2013\n0.9", "not one number"),  # 8b: open range
     ("score: 0.8\u2009\u2013\u20090.9", "not one number"),
     ("score: 0.8\u3000-\u30000.9", "not one number"),
     ("score: 0.8~0.9", "not one number"),
     ("score: 0.8 ~ 0.9", "not one number"),
     ("score: 0.8..0.9", "not one number"),
-    ("score: 0.8 / 1.0 = 0.8", 0.8),
+    ("score: 0.8 / 1.0 = 0.8", "not one number"),  # 8b: `=`
     ("score: 1/0", "zero denominator"),
     ("score: 0/0", "zero denominator"),
     ("score: 0/5", 0.0),
@@ -508,7 +527,7 @@ _REVIEWED = [
     ("score: 0.8%", 0.008),
     ("scores: 0.8", "could not parse"),
     ("score s: 0.8", "could not parse"),
-    ("the score is 0.8", "could not parse"),
+    ("the score is 0.8", 0.8),  # 8b: `is`
     ("score - 0.8", "could not parse"),
     ("score -> 0.8", "could not parse"),
     ("Score:0.8/1.0", 0.8),
@@ -518,7 +537,7 @@ _REVIEWED = [
     ("score: \u2158", "not a number"),
     ("score: \xbd", "not a number"),
     ("score: 0\xb78", "not one number"),
-    ("score: 0\u066b8", "not one number"),
+    ("score: 0\u066b8", 0.8),  # 8b: the point
     ("score: 0.8 \uff05", 0.008),
     ("score: 80 %", 0.8),
     ("score: 80 percent", 0.8),
@@ -528,9 +547,9 @@ _REVIEWED = [
     ("score: 0.8 and score: 0.9", "different scores"),
     ("score: 0.8, final score: 0.8", 0.8),
     ("score: high, score: 0.4", 0.4),
-    ("score: 0.8 E5", 0.8),
+    ("score: 0.8 E5", "not one number"),  # 8b: an exponent
     ("score: 0.8E-5", 8e-06),
-    ("score: 0.8 e-5", 0.8),
+    ("score: 0.8 e-5", "not one number"),
     ("score: 1e0", 1.0),
     ("0.8", 0.8),
     ("0.8 because...", 0.8),
@@ -545,7 +564,7 @@ _REVIEWED = [
     ("1!", 1.0),
     ("1 out of 1", 1.0),
     ("yes", 1.0),
-    ("yes, score 0.2", 1.0),
+    ("yes, score 0.2", 0.2),  # 8b: a label
     ("no. score: 0.9", 0.9),
     ("Yes but no", 1.0),
     ("**0.8**", 0.8),
@@ -561,11 +580,11 @@ _REVIEWED = [
     ("\u22120.5", r"outside \[0, 1\]"),
     ("score: \u22120.5", r"outside \[0, 1\]"),
     ("score: \u20100.5", "not a number"),
-    ("score: 0.5\u2013", 0.5),
-    ("score: 0.5-", 0.5),
-    ("score: 0.5 -", 0.5),
-    ("score: 0.5 - ", 0.5),
-    ("score: 0.5 -\n0.9", 0.5),
+    ("score: 0.5\u2013", "not one number"),
+    ("score: 0.5-", "not one number"),
+    ("score: 0.5 -", "not one number"),
+    ("score: 0.5 - ", "not one number"),
+    ("score: 0.5 -\n0.9", "not one number"),
     ("score: 0.5/", 0.5),
     ("score: 0.5 /", 0.5),
     ("score: 0.5 / 2x", 0.25),
@@ -628,7 +647,7 @@ _REVIEWED = [
     ("no. score: <0-1>", "not one number"),
     ("score\uff1d0.4", 0.4),
     ("score: \uff10\uff0e\uff18", 0.8),
-    ("score: \u0660\u066b\u0668", "not one number"),
+    ("score: \u0660\u066b\u0668", 0.8),
     ("score: \uff0d0", 0.0),
     ("score: (0.8", "not one number"),
     ("score: (0.8]", "not one number"),
@@ -643,15 +662,79 @@ _REVIEWED = [
     # that is not a fraction or a percent is refused.
     ("score: 1 out of 10", 0.1),
     ("score: 1 (out of 10)", 0.1),
-    ("score: 1 of 5", "on a scale"),
-    ("score: 1 on a 1-10 scale", "on a scale"),
-    ("score: 7 on a scale of 10", "on a scale"),
+    ("score: 1 of 5", "`of` and a number"),
+    ("score: 1 on a 1-10 scale", "other than 0 to 1"),
+    ("score: 7 on a scale of 10", "other than 0 to 1"),
     ("score: 1 out of 0", "zero denominator"),
     ("1 (out of 10)", 0.1),
     ("score: 8/10 on a 1-10 scale", 0.8),
-    ("score: 80% of 10", 0.8),
-    ("score: (1) of 5", "on a scale"),
-    ("score: 4/5 out of 10", "not one number"),
+    ("score: 80% of 10", "`of` and a number"),  # 8b
+    ("score: (1) of 5", "`of` and a number"),
+    ("score: 4/5 out of 10", "`out of` after it"),
+    # Round 8b (round8b_answer.md). A9: a scale of exactly 0 to 1 is read.
+    ("score: 0.8 (on a 0-1 scale)", 0.8),
+    ("score: 0.8 on a scale of 0 to 1", 0.8),
+    ("score: 0.8 on a [0, 1] scale", 0.8),
+    ("score: 1 on a 0.0-1.0 scale", 1.0),
+    ("score: 0.8 (scale: 0-1)", 0.8),
+    ("score: 0.8 on a scale from 0 to 1", 0.8),
+    ("score: 0.8 on a scale", "other than 0 to 1"),
+    ("score: 0.8 on a 0-100 scale", "other than 0 to 1"),
+    ("score: 0.8 (on a 0-1 scale; 8 on a 1-10 scale)", "other than 0 to 1"),
+    # A6, A10: a wrapped number passes the same stops and the bare
+    # integer rule as one that is not.
+    ("(1) The answer is right", "ambiguous"),
+    ("(1)", 1.0),
+    ("**(1)**", 1.0),
+    ("1)", "ambiguous"),
+    ("(0.8) because", 0.8),
+    ("(0.8) 0.9", "not one number"),
+    ("score: (0.8) 0.9", "not one number"),
+    # A11: curly quotes and guillemets wrap; U+066B is a point between
+    # digits; a fullwidth plus sign is a sign.
+    ("score: \u201c0.8\u201d", 0.8),
+    ("score: \u20180.8\u2019", 0.8),
+    ("score: \u00ab0.8\u00bb", 0.8),
+    ("\u201c0.8\u201d", 0.8),
+    ('score: \u201c0.8"', "not one number closed by"),
+    ("no. score: \u0660\u066b\u0669", 0.9),
+    ("score: \u0660\u066b\u0668\u066b\u0663", "not one number"),
+    ("score: \u066b5", "not one number"),
+    ("score: \uff0b0.5", 0.5),
+    ("\uff0b1", 1.0),
+    # B: a list, an operator, a spaced exponent, a label with `is`, `of`
+    # or no colon, `of` after a fraction or percent, an unread `out
+    # of`, and a range left open at the end of the line.
+    ("score: 0.8, 2 minor issues", 0.8),
+    ("score: 0.8, 2, maybe", 0.8),
+    ("score: 0.8; 0.9", "not one number"),
+    ("score: 0.8, 0.9.", "not one number"),
+    ("score: (0.5, 0.6)", "not one number"),
+    ("score: 1, 2, 3 issues", "not one number"),
+    ("score: 0.5 \u00d7 2", "not one number"),
+    ("score: 0.5 * 2", "not one number"),
+    ("score: 0.5 + 0.1", "not one number"),
+    ("score: 8/10 = 0.8", "not one number"),
+    ("score: 0.5 x", 0.5),
+    ("score: 0.8 xyz 2", 0.8),
+    ("score: **0.8** 2 issues", "not one number"),
+    ("score: **0.8**\n2 issues", 0.8),
+    ("score: 0.8 e", 0.8),
+    ("yes, a score of 0.2", 0.2),
+    ("yes, score is 0.2", 0.2),
+    ("Final score is: 0.8", 0.8),
+    ("**Score** 0.8", 0.8),
+    ("Yes, the answer deserves a high score.", 1.0),
+    ("yes, score\n0.2", 1.0),  # no colon: the number is not on its line
+    ("yes; scored 0.2", 1.0),
+    ("yes, score 1 of 5", "`of` and a number"),
+    ("score: 8/10 of 5", "`of` and a number"),
+    ("score: 1 out of ten", "`out of` after it"),
+    ("score: 1 (out of ten)", "`out of` after it"),
+    ("score: 0.8 (out of the rubric)", "`out of` after it"),
+    ("score: 0.8 ~\n0.9", "not one number"),
+    ("score: 0.8.\n- 2 issues", 0.8),
+    ("score: 0.8 (8/10)", 0.8),
 ]
 
 
@@ -662,7 +745,10 @@ def test_parse_score_reads_or_refuses_each_reviewed_reply(reply, expected):
     was skipped and the leading verdict read ('no. score: "0.9"' read 0.0);
     a range with no-break spaces or a chained scale with blanks read as its
     first number ('score: 8 / 10 / 2' read 0.8); 'score: 1 out of 10' read
-    as 1.0."""
+    as 1.0. Round 8b: a list ('score: 0.5, 0.6'), an operator ('0.5 x 2'),
+    a spaced exponent ('0.8 E5'), `80% of 10`, `1 out of ten` and a dash
+    ending the line read as the first number; 'yes, score 0.2' read the
+    verdict; '0.8 (on a 0-1 scale)' was refused."""
     if isinstance(expected, float):
         got = parse_score(reply)
         assert type(got) is float and got == expected
