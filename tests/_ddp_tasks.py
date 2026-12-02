@@ -11,6 +11,12 @@ name (the test puts tests/ on the ranks' PYTHONPATH).
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import torch
+from pytorch_lightning import Callback
+from pytorch_lightning.trainer.states import TrainerFn
+
 from mushin.lightning import MetricsCallback
 
 
@@ -28,3 +34,31 @@ class RankNamedMetricsCallback(MetricsCallback):
 
     def _get_filename(self, stage):
         return self.save_dir / f"{stage}_rank{self._writer}_{self.filename}"
+
+
+class WeightsAtStageStart(Callback):
+    """Saves this rank's module weights as each stage starts, once the
+    strategy has set the module up (DDP's wrapper for fit, Lightning's
+    broadcast of rank 0's module states for the other stages), as
+    ``weights_rank{global rank}.pt`` in the job's dir. Each stage overwrites
+    the file, so a test compares the ranks' files after each stage."""
+
+    def _save(self, trainer, pl_module):
+        from hydra.core.hydra_config import HydraConfig
+
+        job_dir = Path(HydraConfig.get().runtime.output_dir)
+        weights = [p.detach().cpu().clone() for p in pl_module.parameters()]
+        torch.save(weights, job_dir / f"weights_rank{trainer.global_rank}.pt")
+
+    def on_train_start(self, trainer, pl_module):
+        self._save(trainer, pl_module)
+
+    def on_validation_start(self, trainer, pl_module):
+        if trainer.state.fn == TrainerFn.VALIDATING:  # not fit's own loop
+            self._save(trainer, pl_module)
+
+    def on_test_start(self, trainer, pl_module):
+        self._save(trainer, pl_module)
+
+    def on_predict_start(self, trainer, pl_module):
+        self._save(trainer, pl_module)

@@ -17,7 +17,9 @@ import contextlib
 import math
 import os
 import string
+import subprocess
 import tempfile
+import warnings
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
@@ -44,17 +46,20 @@ def _fresh(tmp_path) -> Path:
 
 
 @contextlib.contextmanager
-def _launched_children(delay=None):
+def _launched_children(delay=None, child=None):
     """Patch the launcher module so `launch` spawns nothing: each child's
     `_subprocess_call` arguments, the sleeps between them, the process
-    observer's and the thread cap's arguments are recorded. The environment
-    (which `_call_children_scripts` exports into) is restored after."""
+    observer's and the thread cap's arguments are recorded. ``child(local)``
+    makes the stand-in for a child's Popen (a bare object by default). The
+    environment (which `_call_children_scripts` exports into) is restored
+    after."""
     import mushin.lightning.launchers as L
 
     seen = {"children": [], "sleeps": [], "observed": [], "threads": []}
 
     def subprocess_call(local_rank, global_rank, testing, predicting, validating):
-        proc = object()  # stands in for the child's Popen
+        # stands in for the child's Popen
+        proc = object() if child is None else child(local_rank)
         seen["children"].append(
             dict(
                 local=local_rank,
@@ -177,9 +182,10 @@ def test_every_child_rank_runs_the_entry_point_rank_0_runs(entry, devices, nodes
 def test_the_launcher_owns_every_child_rank_it_starts(devices, nodes, node_rank, delay):
     """On any number of devices and nodes, the launcher keeps a handle on
     each child rank it starts (local ranks 1 to devices - 1, with their
-    global ranks), hands that same list to Lightning's process observer,
-    which reaps them if rank 0 dies, caps each rank's thread pool for that
-    many processes, and staggers the children by one fixed delay.
+    global ranks), hands those same children to Lightning's process
+    observer, which stops every rank if one dies mid-stage, caps each rank's
+    thread pool for that many processes, and staggers the children by one
+    fixed delay.
 
     Regression: 0.9.0 (78e8386, #109): `self.procs` stayed empty and no
     observer ran, so a crash of rank 0 orphaned its children holding GPU
@@ -207,9 +213,174 @@ def test_the_launcher_owns_every_child_rank_it_starts(devices, nodes, node_rank,
         node_rank * devices + local for local in range(1, devices)
     ]
     assert launcher.procs == [c["proc"] for c in children]
-    assert len(seen["observed"]) == 1 and seen["observed"][0] is launcher.procs
+    assert len(seen["observed"]) == 1 and seen["observed"][0] == launcher.procs
     assert seen["threads"] == [devices]
     assert seen["sleeps"] == [expected_delay] * (devices - 1)
+
+
+class _Child:
+    """A child rank's `Popen`: waited on, it exits with ``code``, or never on
+    its own (None); a kill ends it (SIGKILL's -9), unless it is ``stuck`` (a
+    process blocked in the kernel). Records each wait's timeout."""
+
+    def __init__(self, pid, code, stuck):
+        self.pid, self.code, self.stuck = pid, code, stuck
+        self.returncode = None
+        self.waits = []
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.returncode is None and self.code is not None:
+            self.returncode = self.code
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("rank", timeout)
+        return self.returncode
+
+    def kill(self):
+        if self.returncode is None and not self.stuck:
+            self.code = -9
+
+
+# How a child rank ends once the stage is over: exits with a code of its own,
+# or does not exit, and then is killed, or is stuck past a kill.
+_ENDINGS = st.one_of(
+    st.integers(min_value=-15, max_value=3).map(lambda code: ("exits", code)),
+    st.sampled_from([("hangs", False), ("hangs", True)]),
+)
+
+
+@settings(deadline=None)
+@given(endings=st.lists(_ENDINGS, min_size=1, max_size=6), failed=st.booleans())
+@example(endings=[("exits", 0)], failed=False)  # the reported case
+@example(endings=[("hangs", False)], failed=False)
+@example(endings=[("exits", 1), ("hangs", False)], failed=True)
+def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
+    """However the child ranks end once rank 0's stage is over (each exits
+    with any code, or does not exit, killable or not), and whether the stage
+    ended or failed on rank 0, the strategy's teardown leaves each one that
+    can be stopped reaped (its exit code on its Popen; one that would not
+    exit, killed), waits no longer than the bound after a stage that ended
+    and not at all after one that failed, takes the children back from
+    Lightning's observer, which then finds nothing to act on, and warns,
+    naming rank and pid, of exactly the ranks that a stage that ended left
+    killed or exited with an error, and of any rank still running after it
+    was killed.
+
+    Regression: unreleased (found in review): nothing but Lightning's
+    observer, which polls every 5 s, waited on a child rank (since 0.9.0,
+    78e8386, #109; nothing at all before), so one that had exited stayed a
+    zombie until then, and warned that it was "still running" (a
+    ResourceWarning) if the process ended first."""
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from lightning_fabric.strategies.launchers.subprocess_script import (
+        _ChildProcessObserver,
+    )
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    children = {}
+
+    def child(local):
+        kind, value = endings[local - 1]
+        code, stuck = (value, False) if kind == "exits" else (None, value)
+        children[local] = _Child(4000 + local, code, stuck)
+        return children[local]
+
+    def stage():
+        if failed:
+            raise ValueError("the stage failed on rank 0")
+
+    with _launched_children(child=child) as seen:
+        strategy = HydraDDP(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[torch.device("cpu")] * (len(endings) + 1),
+        )
+        strategy._configure_launcher()
+        with pytest.raises(ValueError) if failed else contextlib.nullcontext():
+            strategy.launcher.launch(stage, trainer=None)
+        with warnings.catch_warnings(record=True) as said:
+            warnings.simplefilter("always")
+            strategy.teardown()
+    (watched,) = seen["observed"]
+    verdicts = []
+    observer = _ChildProcessObserver(main_pid=os.getpid(), child_processes=watched)
+    observer._terminate_all = lambda: verdicts.append(1)
+    assert observer._run() is True and verdicts == []
+
+    named = set()
+    for local, proc in children.items():
+        kind, value = endings[local - 1]
+        if kind == "exits":
+            assert proc.returncode == value
+        elif not value:
+            assert proc.returncode == -9  # killed, then reaped
+        first = proc.waits[0]
+        assert (first == 0) if failed else (0 < first <= L._RANK_EXIT_TIMEOUT)
+        stuck = kind == "hangs" and value
+        if stuck or (not failed and proc.returncode != 0):
+            named.add(f"rank {local} (pid {proc.pid})")
+    warned = [str(w.message) for w in said if "HydraDDP" in str(w.message)]
+    assert len(warned) == len(named)
+    assert all(sum(name in m for m in warned) == 1 for name in named)
+
+
+@settings(deadline=None)
+@given(
+    entries=st.lists(st.sampled_from(_ENTRY_POINTS), min_size=1, max_size=4),
+    devices=st.integers(min_value=2, max_value=4),
+    fsdp=st.booleans(),
+)
+@example(entries=["fit", "test"], devices=2, fsdp=False)  # the reported case
+@example(entries=["fit", "validate"], devices=2, fsdp=True)
+def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
+    """Under `HydraDDP`, each stage a task runs on one Trainer, in any
+    sequence of fit, validate, test and predict, starts its own child ranks,
+    which run that stage's entry point, and its teardown reaps them before
+    the next stage starts others. Under `HydraFSDP`, whose ranks would get
+    none of rank 0's module states, the first stage does, and a later one
+    raises, saying what to do, before it starts any rank.
+
+    Regression: unreleased (found in review): a second stage on one Trainer
+    raised Lightning's "The launcher can only create subprocesses once.",
+    under either strategy."""
+    import itertools
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    from mushin.lightning import HydraDDP, HydraFSDP
+
+    pids = itertools.count(5000)
+    with _launched_children(child=lambda local: _Child(next(pids), 0, False)) as seen:
+        strategy = (HydraFSDP if fsdp else HydraDDP)(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[torch.device("cpu")] * devices,
+        )
+        strategy._configure_launcher()
+        for n, entry in enumerate(entries):
+            before = len(seen["children"])
+            if fsdp and n:
+                with pytest.raises(RuntimeError, match="HydraFSDP runs one stage"):
+                    strategy.launcher.launch(_impl(entry), trainer=None)
+                strategy.teardown()  # as Lightning tears down a failed stage
+                assert len(seen["children"]) == before  # no rank started
+                break
+            assert strategy.launcher.launch(_impl(entry), trainer=None) == entry
+            strategy.teardown()
+            started = seen["children"][before:]
+            assert len(started) == devices - 1
+            assert all(_child_runs(child) == [entry] for child in started)
+            assert strategy.launcher.procs == [child["proc"] for child in started]
+            assert all(child["proc"].returncode == 0 for child in started)
 
 
 @given(

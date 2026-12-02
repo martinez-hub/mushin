@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, TypeVar
 
 from hydra.core.hydra_config import HydraConfig
@@ -35,6 +35,18 @@ R = TypeVar("R")
 # launcher (SLURM/torchrun) these are scheduler-owned and mushin sets none, so
 # teardown leaves them alone.
 _MUSHIN_SET_ENV: set[str] = set()
+
+# How long the rank that started the others waits, once its stage has ended,
+# for them to exit before it kills those still running
+# (`_HydraReattachLauncher._reap_children`). A rank it starts runs that one
+# stage and exits, so all it has left is its own teardown and torch's (CUDA's
+# takes seconds); generous, so that a hook of the user's that a rank runs
+# after the stage, which no collective ties to rank 0, is not cut short.
+_RANK_EXIT_TIMEOUT = 60.0
+# How long it then waits for a rank it killed to be gone. SIGKILL cannot be
+# caught, but a process blocked in the kernel (a hung driver or file-system
+# call) ends only when that call returns, which may be never.
+_KILLED_RANK_TIMEOUT = 5.0
 
 
 def _set_env(name: str, value: str) -> None:
@@ -258,6 +270,10 @@ class _HydraReattachMixin:
     consecutive multirun jobs start clean without stomping scheduler-owned vars.
     """
 
+    # Why a later stage on the same Trainer is refused (`HydraFSDP`), or None
+    # where each stage starts its own ranks (`HydraDDP`).
+    _later_stage_refusal: str | None = None
+
     def setup_environment(self) -> None:
         _setup_environment()
         # Validate BEFORE super().setup_environment(): that is where Lightning
@@ -274,22 +290,42 @@ class _HydraReattachMixin:
             raise TypeError(f"{type(self).__name__}.cluster_environment is None")
         if not self.cluster_environment.creates_processes_externally:
             self._launcher = _HydraReattachLauncher(
-                self.cluster_environment, self.num_processes, self.num_nodes
+                self.cluster_environment,
+                self.num_processes,
+                self.num_nodes,
+                later_stage_refusal=self._later_stage_refusal,
             )
 
     def teardown(self) -> None:
-        """Additional teardown so consecutive Hydra multirun jobs start fresh,
-        and no process group outlives the ranks this one launched."""
+        """Additional teardown so consecutive Hydra multirun jobs start fresh:
+        the ranks this one launched have exited (or been stopped) and been
+        reaped, and no process group outlives them."""
         super().teardown()
         _teardown()
+        # Mushin's launcher is the strategy's only where this rank starts the
+        # others itself: the single-node subprocess path, the one
+        # `_destroy_launched_process_group` acts on. Its ranks are reaped
+        # before the group they ran in is destroyed: on a stage that ended,
+        # they leave it on their own; on one that failed here, they are
+        # stopped while waiting in it, not left to fail on a closed peer.
+        launcher = self.launcher
+        if isinstance(launcher, _HydraReattachLauncher):
+            launcher._reap_children()
         _destroy_launched_process_group(self.cluster_environment)
 
 
 class HydraDDP(_HydraReattachMixin, DDPStrategy):
     """DDP Strategy that supports Hydra run and multirun jobs.
 
-    This strategy assumes a PyTorch Lightning `Trainer.fit` or `Trainer.test` has been configured
-    to execute via Hydra.  It requires that Hydra saves a `config.yaml` in the job's
+    This strategy assumes the Trainer's stages (`fit`, `validate`, `test`,
+    `predict`) run in a Hydra job.  On a single node, each stage starts the
+    other ranks anew, from the job's saved config, for that stage alone, and
+    reaps them when it ends; as the stage sets up, Lightning gives them rank
+    0's module states (DDP's wrapper for `fit`, a broadcast for the others),
+    so a task can fit and then test one Trainer, as in plain Lightning. What
+    the module's state dict does not hold (an attribute the task set on rank
+    0's module) is not shared: the other ranks build theirs from the config.
+    It requires that Hydra saves a `config.yaml` in the job's
     output directory (``hydra.runtime.output_dir``, under ``hydra.output_subdir``)
     with the following keys/properties set::
 
@@ -378,10 +414,50 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     keys) in the job's output dir: the same contract as ``HydraDDP``.
     Configure it with hydra-zen, e.g. ``strategy=builds(HydraFSDP)`` on a
     ``builds(pl.Trainer, ...)`` config.
+
+    On a single node, a Trainer runs one stage: a second (``fit`` then
+    ``test``) raises a ``RuntimeError`` before it starts any rank. The ranks
+    it would start anew from the config get no module states from rank 0
+    (Lightning's FSDP, unlike its DDP, does not broadcast them), so each
+    would shard weights of its own, not those the first stage trained. Run
+    each stage in a job of its own, with a module config that builds the
+    weights that stage needs (loading the checkpoint a fit saved), or start
+    every rank yourself (SLURM, torchrun), where each runs the whole task.
     """
+
+    _later_stage_refusal = (
+        "HydraFSDP starts the other ranks of a single-node job anew for each "
+        "stage, from the job's saved config, and Lightning's FSDP, unlike its "
+        "DDP, gives them none of rank 0's module states: they would shard "
+        "weights of their own, not those this Trainer's earlier stage left. "
+        "A Trainer under HydraFSDP runs one stage, so no rank was started for "
+        "this one. Run each stage in a job of its own, with a module config "
+        "that builds the weights that stage needs (loading the checkpoint a "
+        "fit saved), or start every rank yourself (submitit's SLURM launcher, "
+        "torchrun), where each rank runs the whole task."
+    )
 
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
+    # The child ranks not yet reaped, in the list handed to Lightning's
+    # process observer (`procs` stays whole: Lightning's `kill` and its
+    # once-only spawn check read it); each child's global rank; and whether
+    # the stage left this rank by an exception.
+    _in_stage: list[subprocess.Popen]
+    _rank_of: dict[subprocess.Popen, int]
+    _stage_failed: bool
+    # The strategy's `_later_stage_refusal`.
+    _later_stage_refusal: str | None
+
+    def __init__(
+        self, *args: Any, later_stage_refusal: str | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._in_stage = []
+        self._rank_of = {}
+        self._stage_failed = False
+        self._later_stage_refusal = later_stage_refusal
+
     @property
     def is_interactive_compatible(self) -> bool:
         return True
@@ -415,47 +491,140 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         ReturnType
         """
         del trainer  # unused
-        if not self.cluster_environment.creates_processes_externally:
-            # Map PL's per-entry-point impl name to the child-rank mode. A
-            # missing branch (validate) must NOT fall through to fit, or the
-            # child ranks train while rank 0 validates -> collective hang.
-            testing = function.__name__ == "_test_impl"
-            predicting = function.__name__ == "_predict_impl"
-            validating = function.__name__ == "_validate_impl"
-            self._call_children_scripts(
-                testing=testing, predicting=predicting, validating=validating
-            )
-            # Reap child ranks if this (rank 0) process dies, instead of
-            # leaving them orphaned holding GPU memory.
-            if _launch_process_observer is not None:
-                _launch_process_observer(self.procs)
+        self._stage_failed = False
+        try:
+            if not self.cluster_environment.creates_processes_externally:
+                # Map PL's per-entry-point impl name to the child-rank mode. A
+                # missing branch (validate) must NOT fall through to fit, or the
+                # child ranks train while rank 0 validates -> collective hang.
+                testing = function.__name__ == "_test_impl"
+                predicting = function.__name__ == "_predict_impl"
+                validating = function.__name__ == "_validate_impl"
+                self._call_children_scripts(
+                    testing=testing, predicting=predicting, validating=validating
+                )
+                # Lightning's observer: when a child rank exits with an error
+                # mid-stage, it kills every rank, this one included, rather
+                # than leave this one waiting on the dead child in a
+                # collective. It watches the children until the teardown
+                # takes them back (`_reap_children`).
+                if _launch_process_observer is not None:
+                    _launch_process_observer(self._in_stage)
+                else:
+                    _missing_lifecycle_helper(
+                        "_launch_process_observer",
+                        "the child ranks are not stopped if this rank dies: they "
+                        "can keep running, holding their GPU memory",
+                    )
+            # Cap intra-op threads so N ranks don't each spawn cpu_count()
+            # thread pools (mirrors the base launcher).
+            if _set_num_threads_if_needed is not None:
+                _set_num_threads_if_needed(num_processes=self.num_processes)
             else:
                 _missing_lifecycle_helper(
-                    "_launch_process_observer",
-                    "the child ranks are not stopped if this rank dies: they "
-                    "can keep running, holding their GPU memory",
+                    "_set_num_threads_if_needed",
+                    "each rank's thread pools are not capped: every rank can "
+                    "start as many threads as the machine has CPUs",
                 )
-        # Cap intra-op threads so N ranks don't each spawn cpu_count()
-        # thread pools (mirrors the base launcher).
-        if _set_num_threads_if_needed is not None:
-            _set_num_threads_if_needed(num_processes=self.num_processes)
-        else:
-            _missing_lifecycle_helper(
-                "_set_num_threads_if_needed",
-                "each rank's thread pools are not capped: every rank can start "
-                "as many threads as the machine has CPUs",
-            )
 
-        return function(*args, **kwargs)
+            return function(*args, **kwargs)
+        except BaseException:
+            # The stage left this rank by an exception (a failed spawn
+            # included), so the ranks it started cannot end it: the
+            # strategy's teardown, which Lightning runs after this, stops
+            # them at once rather than wait for them to exit.
+            self._stage_failed = True
+            raise
+
+    def _reap_children(self) -> None:
+        """Wait for the child ranks this launcher started, which end their
+        stage with this rank, so that each has exited and been reaped when
+        the strategy's teardown returns. Nothing else waited on them but
+        Lightning's observer, which polls every 5 s: a child that had exited
+        stayed a zombie until then, the next job of a sweep run in the
+        driver's process started beside it, and a process that ended first
+        warned "subprocess N is still running" (a ResourceWarning).
+
+        After a stage that ended, the children get `_RANK_EXIT_TIMEOUT`
+        seconds in all to exit; after one that failed here, none, since they
+        cannot end a stage this rank left. One still running then is killed
+        with SIGKILL, as Lightning's observer kills (SIGTERM does not stop a
+        rank waiting in a collective), and reaped. Whatever a child did,
+        this only warns, through `warn_best_effort`, as mushin does of work
+        that goes on regardless: the stage's outcome here is decided, so a
+        rank that would not exit is no reason to fail a job whose results
+        are complete, nor to replace the exception of one that failed. After
+        a stage that ended, the warning names each rank killed or exited
+        with an error, by rank and pid; after one that failed, killing its
+        ranks is the expected end, and the failure has its own exception.
+        Either way it names a rank still running after it was killed, which
+        may hold its GPU memory until it ends."""
+        children = list(self._in_stage)
+        # Taken back from Lightning's observer first: it reads the list it
+        # was given on each poll, so emptied, it ends at its next. Its role
+        # ends with the stage (no collective is left to wait in), and it
+        # would take a child killed here, or one that exited with an error
+        # after the stage, for a rank failing mid-stage, and kill this
+        # process: in a sweep run in the driver's process, the driver.
+        self._in_stage.clear()
+        if not children:
+            return
+        from .._console import warn_best_effort
+
+        failed = self._stage_failed
+        deadline = monotonic() + (0.0 if failed else _RANK_EXIT_TIMEOUT)
+        for proc in children:
+            who = f"HydraDDP/HydraFSDP: rank {self._rank_of[proc]} (pid {proc.pid})"
+            try:
+                code = proc.wait(timeout=max(0.0, deadline - monotonic()))
+            except subprocess.TimeoutExpired:
+                why = (
+                    "the stage it was started for failed"
+                    if failed
+                    else f"it had not exited {_RANK_EXIT_TIMEOUT:g} s after the "
+                    "stage it was started for ended"
+                )
+                proc.kill()
+                try:
+                    proc.wait(timeout=_KILLED_RANK_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    warn_best_effort(
+                        f"{who} was killed ({why}), and had still not exited "
+                        f"{_KILLED_RANK_TIMEOUT:g} s later: it may hold its GPU "
+                        "memory until it does."
+                    )
+                    continue
+                if not failed:
+                    warn_best_effort(
+                        f"{who} was killed: {why}. Its own output may say what held it."
+                    )
+                continue
+            if code != 0 and not failed:
+                warn_best_effort(
+                    f"{who} exited with code {code} after the stage it was "
+                    "started for; its own output says why."
+                )
 
     def _call_children_scripts(
         self, testing: bool, predicting: bool, validating: bool = False
     ):
+        # A child rank runs one stage and exits (`_pl_main`), so each stage
+        # on this Trainer starts its own: those of an earlier one were reaped
+        # by its teardown, and their handles go (Lightning's launcher, whose
+        # children run the whole script, starts them once and refuses more).
+        # One not reaped (`_in_stage`) is left for Lightning's check below.
+        if self.procs and not self._in_stage:
+            if self._later_stage_refusal is not None:
+                raise RuntimeError(self._later_stage_refusal)
+            self.procs = []
         # bookkeeping of spawned processes
         self._check_can_spawn_children()
         # Track the children like the base class: kill()/signal forwarding
-        # iterate self.procs, and the process observer watches it.
+        # iterate self.procs. The process observer watches `_in_stage`, the
+        # same children, until the teardown reaps them.
         self.procs = []
+        self._in_stage = []
+        self._rank_of = {}
 
         # DDP Environment variables (tracked so _teardown clears only these)
         _set_env("MASTER_ADDR", self.cluster_environment.main_address)
@@ -466,14 +635,11 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
 
         node_rank = self.cluster_environment.node_rank()
         for local_rank in range(1, self.num_processes):
-            proc = _subprocess_call(
-                local_rank,
-                _global_rank(node_rank, self.num_processes, local_rank),
-                testing,
-                predicting,
-                validating,
-            )
+            rank = _global_rank(node_rank, self.num_processes, local_rank)
+            proc = _subprocess_call(local_rank, rank, testing, predicting, validating)
             self.procs.append(proc)
+            self._in_stage.append(proc)
+            self._rank_of[proc] = rank
 
             # Stagger rank startup (dataloader contention); tunable
             # via MUSHIN_DDP_LAUNCH_DELAY -- the old random 1-5s per rank
