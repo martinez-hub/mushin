@@ -120,13 +120,16 @@ def _latest_run(root: Path, stacklevel: int) -> _Latest:
     )
 
 
-def _manifest_mtime(root: Path) -> float:
+def _manifest_mtime(root: Path, manifest=None) -> float:
     """The mtime of the sweep's manifest, or 0.0 when none is usable
     (missing, corrupt, wrong shape, no cells): ``best(over=)`` then cannot
-    take the sweep as finished."""
+    take the sweep as finished. ``manifest`` is the manifest as
+    `Manifest.load_or_new` reads it, for a caller that has read it."""
     from ._sweep_io import MANIFEST_FILE, Manifest
 
-    if not Manifest.load_or_new(root, []).cells:
+    if manifest is None:
+        manifest = Manifest.load_or_new(root, [])
+    if not manifest.cells:
         return 0.0
     try:
         return (root / MANIFEST_FILE).stat().st_mtime
@@ -155,10 +158,13 @@ def _read_cells(root, *, stacklevel: int = 3) -> list[dict]:
     dir of hand-written cells with neither is not scoped: every cell in it
     is listed. A dir of the latest
     run whose record is older than its Hydra snapshot and another run's
-    (`record_of_another_run`: its job died before its first record) is left
-    out too, as a cell that wrote nothing; and a cell two dirs hold (a copy
-    of a cell dir) is listed once, from the dir every reader reads for it
-    (`mushin._sweep_io.one_dir_per_cell`), with a warning.
+    (`record_of_another_run`: its job died before its first record) gives
+    its record no row, as a cell that wrote nothing; but when the run's
+    manifest calls the dir's cell failed (`run_failed_cell`), as a reload
+    then lists it, the cell is a failed row (`_failed_by_manifest`), and so
+    is it beside a late record of an earlier run. A cell two dirs hold (a
+    copy of a cell dir) is listed once, from the dir every reader reads for
+    it (`mushin._sweep_io.one_dir_per_cell`), with a warning.
 
     ``stacklevel`` is a warning's from here (about an unreadable
     ``multirun.yaml``), placing it at the view's caller: `diff` and
@@ -208,11 +214,14 @@ def _scan(
     from ._resume import STATUS_FILE
     from ._sweep_io import (
         DISPLACED_DIR,
+        MANIFEST_FILE,
         METRICS_FILE,
+        Manifest,
         combo_key,
         judge_record,
         latest_run_dirs,
         read_recorded_metrics,
+        run_failed_cell,
     )
 
     root = Path(root)
@@ -220,7 +229,13 @@ def _scan(
         raise FileNotFoundError(f"sweep directory not found: {root}")
     if latest is None:
         latest = _latest_run(root, stacklevel + 1)
-    manifest_mtime = _manifest_mtime(root)
+    # Read once, for its time and for the cells only it calls failed; not
+    # through a symlink out of ``within``, as no other file is.
+    if within is None or within(root / MANIFEST_FILE):
+        manifest = Manifest.load_or_new(root, [])
+    else:
+        manifest = Manifest(root, [])
+    manifest_mtime = _manifest_mtime(root, manifest)
 
     def snapshot_of(d: Path) -> Path | None:
         sub = latest.output_subdir
@@ -260,13 +275,25 @@ def _scan(
         # one its record names, even beside another run's snapshot.
         judged = judge_record(d, snapshot_of(d), latest_run=latest.run_id)
         s = judged.record
-        if s is None or not isinstance(s.get("combo"), dict):
-            continue
-        fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
-        if records is not None:
+        has_cell = isinstance(s, dict) and isinstance(s.get("combo"), dict)
+        if has_cell and records is not None:
+            fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
             records.append({**fields, "combo": s["combo"], "dir": d})
         if d not in ours:
             continue  # an earlier run's cell, or one of no run named
+        if not judged.stands:
+            # No record of the dir's cell stands: its job died after Hydra's
+            # snapshot and before its first record, or a late job of an
+            # earlier run wrote over it. The run's manifest may call the
+            # cell failed, as a reload takes it (`run_failed_cell`): then it
+            # is a failed row of the latest run, beside a late record's own
+            # row.
+            verdict = run_failed_cell(manifest.cells, d, snapshot_of(d), manifest_mtime)
+            if verdict is not None:
+                cells.append(_failed_by_manifest(d, verdict[0], latest, mtimes, within))
+        if not has_cell:
+            continue
+        fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
         if not judged.stands and not judged.late:
             continue  # its job died before its first record: an earlier run's
         # A late record of an earlier run (`judge_record`) is that run's row
@@ -329,6 +356,114 @@ def _scan(
             stacklevel=stacklevel,
         )
     return cells, manifest_mtime
+
+
+def _combo_of_key(key: str) -> dict[str, str]:
+    """The combo a manifest's ``key`` (`combo_key`) names, each value as its
+    text, which is all a key keeps of it: ``combo_key`` of the result is
+    ``key`` again, so it keys and aligns as the cell does."""
+    import re
+
+    def text(part: str) -> str:
+        # `_esc`'s escapes, undone in one pass, so none is undone twice.
+        codes = {"25": "%", "3D": "=", "2C": ","}
+        return re.sub(r"%(25|3D|2C)", lambda m: codes[m.group(1)], part)
+
+    combo: dict[str, str] = {}
+    for part in key.split(",") if key else ():
+        name, _, value = part.partition("=")
+        combo[text(name)] = text(value)
+    return combo
+
+
+def _snapshot_combo(d: Path, sub: str, key: str, within=None) -> dict:
+    """The combo of the cell the manifest's ``key`` names in dir ``d``,
+    which holds no record of it (`_failed_by_manifest`): its swept values
+    as its Hydra snapshot (``d/<sub>/config.yaml``, and ``hydra.yaml``'s
+    config-group choices) writes them, unresolved, when they key as
+    ``key`` does, so they are the cell's own values, as typed as a record's;
+    else (a swept value written as an interpolation, a file that cannot be
+    read or lies outside ``within``) the key's text (`_combo_of_key`)."""
+    from omegaconf import OmegaConf
+
+    from ._hydra import YamlReadError, load_yaml
+    from ._hydra_yaml import hydra_choices, load_hydra_record
+    from ._sweep_io import combo_key
+
+    text = _combo_of_key(key)
+    config = d / sub / "config.yaml"
+    if within is not None and not within(config):
+        return text
+    try:
+        cfg = load_yaml(config)
+        tree = OmegaConf.to_container(cfg, resolve=False)
+    except (OSError, YamlReadError, ValueError):
+        return text
+    if not isinstance(tree, dict):
+        return text
+
+    def value(name: str) -> Any:
+        # A literal flat key first, then a nested path, as a run reads a
+        # swept value (`workflows._read_swept_value`).
+        if name in tree:
+            return tree[name]
+        node: Any = tree
+        for part in name.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        return node
+
+    combo = {name: value(name) for name in text}
+    if any(isinstance(v, dict) for v in combo.values()):
+        # A config-group axis keys by its chosen option, which hydra.yaml
+        # records (`runtime.choices`), not by the composed sub-config.
+        try:
+            record = load_hydra_record(d / sub / "hydra.yaml")
+            hydra = record.get("hydra") if isinstance(record, dict) else record.hydra
+            choices = hydra_choices(hydra) or {}
+        except Exception:  # noqa: BLE001 - no choices to read: the key's text
+            return text
+        combo = {
+            n: (choices.get(n) if isinstance(v, dict) else v) for n, v in combo.items()
+        }
+    try:
+        same = combo_key(combo) == key
+    except Exception:  # noqa: BLE001 - a value whose str() raises keys nothing
+        same = False
+    return combo if same else text
+
+
+def _failed_by_manifest(d: Path, key: str, latest: _Latest, mtimes: bool, within):
+    """The row of the latest run's cell that dir ``d`` held, which the
+    run's manifest calls failed under ``key`` and no record of which stands
+    there (`run_failed_cell`): ``failed``, with no metrics, its combo from
+    the dir's snapshot (`_snapshot_combo`), and ``status_mtime`` the
+    snapshot's (with ``mtimes``), the run's last word on the cell there,
+    which the manifest is not older than: `get_failures` then gives the row
+    the manifest's error, as it does a failed record's that the manifest is
+    not older than."""
+    status_mtime = 0.0
+    if mtimes:
+        try:
+            status_mtime = (
+                (d / str(latest.output_subdir) / "hydra.yaml").stat().st_mtime
+            )
+        except OSError:  # removed since it was read
+            status_mtime = 0.0
+    return {
+        "combo": _snapshot_combo(d, str(latest.output_subdir), key, within),
+        "status": "failed",
+        "metrics": {},
+        "dir": d,
+        "status_mtime": status_mtime,
+        "run_id": latest.run_id,
+        "job_num": None,
+        "job_id": None,
+        "job": None,
+        "refused": None,
+        "another_run": False,
+    }
 
 
 def _loose_key(combo: dict) -> str:
@@ -850,7 +985,16 @@ def show(
     run's launch), the table has a ``run`` column after ``status``, naming
     the run of each row by the first 8 characters of its id, as the
     progress line does (empty for a record from a mushin before runs were
-    named). ``finished`` says whether the run ended and wrote its manifest.
+    named). A cell of the latest run that no record of it stands for (its
+    job died after Hydra's snapshot and before its first record, or a late
+    record of an earlier run took its dir), which the run's manifest calls
+    failed, is a ``failed`` row, as a reload lists it, here and in ``diff``,
+    the export and the MCP server's ``get_failures``. Its swept values are
+    its Hydra snapshot's (its ``.hydra/config.yaml`` and the config-group
+    choices in its ``hydra.yaml``), or, when those do not give the cell the
+    manifest names (a swept value written as an interpolation), the text
+    of the manifest's key for it, so they are strings.
+    ``finished`` says whether the run ended and wrote its manifest.
     A directory whose ``multirun.yaml`` names no run
     (missing, or from before runs were named) prints no progress line; a
     sweep from before runs were named lists the cells its manifest lists.

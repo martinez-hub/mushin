@@ -760,12 +760,9 @@ def _held(wd: Path, late) -> tuple[Path, dict] | None:
 def _write_late(wd: Path, held) -> tuple | None:
     """Write ``held`` (`_held`, taken before the latest run) back in its
     dir, after the latest run's snapshot there: what a job of the earlier
-    run that ended late writes. Only over a record of the latest run that
-    is not failed: a failed cell's dir that holds another run's record is
-    one a reload takes the manifest's verdict for, as for a job that died
-    before its first record (#363), and the late record changes no cell
-    then. Returns ``(x of the cell whose result the dir held, the row show
-    then lists)``, or None when nothing was written."""
+    run that ended late writes, over a record of the latest run (completed,
+    failed, or running). Returns ``(x of the cell whose record the dir
+    held, the row show then lists)``, or None when nothing was written."""
     from mushin._hydra import load_yaml
     from mushin._hydra_yaml import hydra_run_stamp
     from mushin._resume import read_cell_status, snapshot_run_stamp
@@ -781,7 +778,6 @@ def _write_late(wd: Path, held) -> tuple | None:
         snapshot.is_file()
         and snapshot_run_stamp(snapshot) == latest
         and record.get("run_id") == latest
-        and record.get("status") != "failed"
     ):
         return None
     earlier = json.loads(files[STATUS_FILE])
@@ -816,8 +812,11 @@ def _write_late(wd: Path, held) -> tuple | None:
     ]
 )
 # A late job of the first run writes its record of x=1 (101.0) in the dir
-# the second run gave x=2 (L4), and one of a killed run's dir over a resume.
+# the second run gave x=2 (L4), over its result or its failure (which only
+# its manifest then states, round 8c), and one of a killed run's dir over a
+# resume.
 @example(steps=[_step([1, 2], 1), _step([2, 1], 0, late=0)])
+@example(steps=[_step([1, 2], 1), _step([2, 1], 0, end="fail", at=0, late=0)])
 @example(
     steps=[
         _step([0, 1], 0, end="kill", at=1),
@@ -1024,37 +1023,46 @@ def _a_job_died(base: Path, templates: Path, later: str, dead, *, run_id, manife
 # The reported input (#363): the first cell's job died, in a dir an earlier
 # sweep of other cells left.
 @example(later="other", dead=["0"], run_id=True, manifest=False)
-def test_views_leave_out_a_cell_whose_job_died_before_its_record(
+@example(later="same", dead=["1"], run_id=True, manifest=True)  # round 8c
+def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
     tmp_path, _templates, later, dead, run_id, manifest
 ):
     """In a directory a later sweep reused, a cell whose job died after
-    Hydra's snapshot and before it recorded anything is left out of `show`,
-    `best`, `diff` and the CSV export, which list the later sweep's other
-    cells with its values, as `load_from_dir` does (it counts the dead cell
-    as not run, or failed where its run's manifest says so), whatever the
-    earlier sweep's cells and whichever jobs died.
+    Hydra's snapshot and before it recorded anything has no row of the
+    earlier sweep's record in `show`, `best`, `diff` or the CSV export,
+    which list the later sweep's other cells with its values, as
+    `load_from_dir` does; where the later sweep's manifest says the cell
+    failed, every one of them, and the MCP server's `get_failures`, lists it
+    failed, as the reload does, with the manifest's error; else none lists
+    it. Whatever the earlier sweep's cells and whichever jobs died.
 
     Regression: 0.20.0 (#363): the views listed the earlier sweep's record
-    and metrics for such a cell, as if this run's."""
+    and metrics for such a cell, as if this run's. Regression: unreleased
+    (round 8c): the views and `get_failures` left out a cell the reload
+    listed failed by its manifest."""
+    from mushin.mcp.server import _get_failures
+
     wd = _a_job_died(
         _fresh(tmp_path), _templates, later, dead, run_id=run_id, manifest=manifest
     )
     grid = [4, 5, 6] if later == "other" else [1, 2, 3]
     died = {grid[int(name)] for name in dead}
     live = {x: x + 100.0 for x in grid if x not in died}
+    other = {x: "failed" for x in died} if manifest else {}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a reload of failed cells warns
-        _assert_views_list(wd, live, grid)
+        _assert_views_list(wd, live, grid, other)
         # Beside the later sweep, the dead cells are the only difference.
         compared = mushin.diff(wd, _templates / later)
-    assert compared.only_in_a == []
-    assert compared.only_in_b == [{"x": x} for x in sorted(died)]
-    assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
-    if manifest:
         loaded = _Grid().load_from_dir(wd, "mushin_metrics.json")
-        assert sorted(f["combo"] for f in loaded.failures) == sorted(
-            f"x={x}" for x in died
-        )
+        failures = _get_failures(wd)["failures"]
+    assert compared.only_in_a == []
+    gone = [] if manifest else [{"x": x} for x in sorted(died)]
+    assert compared.only_in_b == gone
+    assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
+    expected = sorted((f"x={x}", "died") for x in died) if manifest else []
+    assert sorted((f["combo"], f["exception"]) for f in loaded.failures) == expected
+    assert sorted((f["combo"], f["error"]) for f in failures) == expected
 
 
 def _readers(root: Path) -> dict:

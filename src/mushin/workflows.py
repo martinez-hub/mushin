@@ -7118,7 +7118,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         found here, with one warning, when None.
         """
         from ._resume import STATUS_FILE
-        from ._sweep_io import MANIFEST_FILE, Manifest, combo_key
+        from ._sweep_io import MANIFEST_FILE, Manifest, combo_key, run_failed_cell
 
         try:
             manifest_cells = Manifest.load_or_new(self.working_dir, []).cells
@@ -7130,6 +7130,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         job_keys: dict[str, str] = {}
         dirs: dict[str, Path] = {}
         failed: set[str] = set()
+        # The failed cells only the manifest calls failed (`run_failed_cell`):
+        # no record of theirs stands to date the manifest's error by.
+        by_manifest: set[str] = set()
         reasons: dict[str, str] = {}
         if job_metrics is None:
             job_metrics = [None] * len(self.cfgs)
@@ -7170,20 +7173,23 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353).
             job_keys[key] = job_key
+            snapshot = (
+                None
+                if self.output_subdir is None
+                else dir_ / f"{self.output_subdir}/hydra.yaml"
+            )
             if another_runs:
-                # Its job died before its first record. The manifest knows
-                # how it ended when this run wrote it, after Hydra's snapshot
-                # (an earlier run's would call the earlier cell completed);
-                # in the same tick of a coarse clock counts as after.
-                entry = manifest_cells.get(job_key, {})
-                snapshot = dir_ / f"{self.output_subdir}/hydra.yaml"
-                ours = manifest_mtime >= _mtime(snapshot)
-                if (
-                    ours
-                    and entry.get("dir") == dir_.name
-                    and (entry.get("status") == "failed")
-                ):
+                # Its job died before its first record, or a late job of an
+                # earlier run wrote over it. The manifest knows how it ended
+                # when this run wrote it, after Hydra's snapshot (an earlier
+                # run's would call the earlier cell completed): the rule the
+                # views and the MCP server take too (`run_failed_cell`).
+                verdict = run_failed_cell(
+                    manifest_cells, dir_, snapshot, manifest_mtime, key=job_key
+                )
+                if verdict is not None:
                     failed.add(key)
+                    by_manifest.add(key)
                 dirs[key] = dir_
                 continue
             status = (sidecar or {}).get("status")
@@ -7221,9 +7227,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if key in failed:
                 # The manifest's error text, if it describes this attempt: it
                 # lists this dir, and was written after the cell's status (a
-                # resume killed before its own manifest leaves the old one).
+                # resume killed before its own manifest leaves the old one),
+                # or, for a cell only the manifest calls failed, after its
+                # snapshot, as `run_failed_cell` found: a late record of an
+                # earlier run there is newer than the manifest, and is not
+                # the cell's status.
                 entry = manifest_cells.get(job_keys.get(key, key), {})
-                current = (
+                current = key in by_manifest or (
                     entry.get("dir") == dir_.name
                     and _mtime(dir_ / STATUS_FILE) <= manifest_mtime
                 )

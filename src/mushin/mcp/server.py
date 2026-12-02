@@ -725,7 +725,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
     """Failed sweep cells: the cells ``mushin.show`` lists as failed (the
     latest run's, by the run its ``multirun.yaml`` names: not a row it lists
     as another run's, a record a late job of an earlier run wrote in a dir
-    of the latest run, which is no cell of it), each with its
+    of the latest run, which is no cell of it; but a cell of the latest run
+    that no record of it stands for, which its manifest calls failed, as a
+    reload takes it), each with its
     error as the run's manifest records it (when the manifest describes
     that attempt) and its on-disk traceback (``mushin_error.txt``) when
     present. A manifest that cannot be read leaves the errors out, and says
@@ -766,7 +768,10 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         entry = entries.get(key, {})
         # The manifest's error, if it describes this attempt: it lists this
         # dir, and was written after the cell's record (as a reload reads
-        # it; a run killed before its own manifest leaves an earlier one).
+        # it; a run killed before its own manifest leaves an earlier one),
+        # or, for a cell only the manifest calls failed (no record of it
+        # stands), after its snapshot, whose time is the row's
+        # (`_failed_by_manifest`), as `run_failed_cell` found.
         current = (
             entry.get("dir") == where.name
             and 0 < cell["status_mtime"] <= manifest_mtime

@@ -989,6 +989,50 @@ def judge_record(
     return RecordJudgement(record, True, keyed)
 
 
+def run_failed_cell(
+    cells: dict,
+    cell_dir,
+    snapshot: Path | None,
+    manifest_mtime: float,
+    *,
+    key: str | None = None,
+) -> tuple[str, dict] | None:
+    """The sweep manifest's verdict that ``cell_dir`` holds a failed cell of
+    the run whose Hydra ``snapshot`` (``<dir>/<output_subdir>/hydra.yaml``;
+    None when the run writes none) is there, for a dir with no record of
+    that cell that stands (`judge_record`): its job died after Hydra's
+    snapshot and before its first record, or a late job of an earlier run
+    wrote over its record. The one rule a reload, `show` and its siblings,
+    and the MCP server's ``get_failures`` take, so each lists the cell
+    failed, or none does.
+
+    ``(key, entry)`` of the manifest's entry (``cells``, as
+    `Manifest.load_or_new` reads them, of a file written at
+    ``manifest_mtime``) when it is the one entry that names this dir, it
+    says failed, and the manifest is not older than the snapshot: the run
+    that wrote the snapshot wrote the manifest after it (a run that raises,
+    or is killed, writes none, and an earlier run's is older). ``key``, for
+    a caller that knows the dir's cell (a reload, from its config), must be
+    that entry's. None otherwise: no verdict on the cell, which has not run
+    as far as anything recorded says."""
+    if snapshot is None:
+        return None
+    name = Path(cell_dir).name
+    # Only the entry that names the dir: a damaged manifest that gives one
+    # dir to two cells says nothing of either.
+    named = [(k, e) for k, e in cells.items() if e.get("dir") == name]
+    if len(named) != 1:
+        return None
+    found, entry = named[0]
+    if (key is not None and key != found) or entry.get("status") != "failed":
+        return None
+    try:
+        written = Path(snapshot).stat().st_mtime
+    except OSError:  # no snapshot to date it by: not shown to be this run's
+        return None
+    return (found, entry) if manifest_mtime >= written else None
+
+
 def latest_run_dirs(
     root,
     dirs,

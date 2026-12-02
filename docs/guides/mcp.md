@@ -93,7 +93,10 @@ computed the metrics. That note follows any other reason given for the
 config (keys equal only as text, left out), joined with `; `.
 `get_failures` reads the cells' own records, so a manifest it cannot read
 leaves out only the errors the manifest holds, and says so under
-`unreadable`.
+`unreadable`. A cell of the latest run that no record of it stands for (its
+job died before recording anything, or a late job of an earlier run wrote
+over its record) is listed when the run's manifest says it failed, with the
+manifest's error, as `mushin.show` and a reload list it.
 
 ## Prompt and resource
 

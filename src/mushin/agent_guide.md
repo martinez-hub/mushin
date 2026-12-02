@@ -300,7 +300,9 @@ A row of another run (a record a late job of an earlier run wrote in a dir
 of this run, or a queued cell of an earlier run's launch) comes with a `run`
 column, which names each row's run by the first 8 characters of its id; the
 line counts such rows as from earlier runs, and `best`, `diff`, the export
-and a reload leave a late record out.
+and a reload leave a late record out. A cell whose record is missing (its
+job died before recording anything, or a late record took its dir) is still
+a `failed` row when the run's manifest says it failed.
 A last line, when there is one, counts the completed results a resume set
 aside under `.mushin/` that no cell directory records: a later resume
 reuses them, so a cell listed `failed` may still have its result there. A
