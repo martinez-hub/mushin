@@ -198,7 +198,6 @@ _LABELLED = [
     "yes, score {x}",
     "The score is {x}.",
     "No; a score of {x}",
-    "**Score** {x}, well reasoned",
 ]
 _LEADING = ["{x}", " {x} ", "{x}.", "{x}!", "**{x}**", "`{x}`.", "({x})", '"{x}"']
 _LEADING += ["\u201c{x}\u201d", "**({x})**"]
@@ -756,14 +755,224 @@ _REVIEWED = [
     ("score: 0.3\n2 large scale issues", 0.3),
     ("score: 0.3\n[0, 1] scale used", 0.3),
     ("score: 0.3 (0..1 rating scale)", 0.3),
+    # Round 10: every reply of the fourth review. A label with no colon
+    # counts only alone on its line (G1), with main's result for every
+    # prose reply; a heading's bare integer before more words is a count
+    # (G2); JSON is read as written first (G3), and prose after it is not
+    # read, a `score:` there must agree, as beside a `<score>` element, and a
+    # JSON `score` key stated twice is refused; a label on another scale is
+    # skipped beside a 0-1 one (G6). Where the result is not main's, the
+    # comment gives main's: the readings rulings F5, G1 and G6 add.
+    ("Overall, the score is 0.8.", 0.8),  # not main's (refused)
+    ("My final score: 0.7", 0.7),
+    ("Final score 0.9", 0.9),  # not main's (refused)
+    ("Final score: 0.9", 0.9),
+    ("Overall score: 0.9", 0.9),
+    ("Overall score 0.9", 0.9),  # not main's (refused)
+    ("The final score is 0.9.", 0.9),  # not main's (refused)
+    ("I would give this a score of 0.8.", "could not parse"),
+    ("I give it a score of 0.8.", "could not parse"),
+    ("Score 0.8", 0.8),  # not main's (refused)
+    ("score 0.8 because it is good", "could not parse"),
+    ("The score is 0.8 because it is good.", "could not parse"),
+    ("The score is 0.8 since", "could not parse"),
+    ("Final answer: score 0.8", "could not parse"),
+    ("Verdict: score of 0.8", "could not parse"),
+    ("- Score: 0.8", 0.8),
+    ("- score 0.8", "could not parse"),
+    ("1. score 0.8", "ambiguous"),
+    ("> score 0.8", "could not parse"),
+    ("Overall the score is 0.8", 0.8),  # not main's (refused)
+    ("In summary, the score is 0.8.", 0.8),  # not main's (refused)
+    ("Therefore, the score is 0.8.", "could not parse"),
+    ("So the score is 0.8.", "could not parse"),
+    ("Thus score: 0.8", 0.8),
+    ("Score is 0.8 out of 1.", 0.8),  # not main's (refused)
+    ("score is 8/10 overall", "could not parse"),
+    ("The score is 0.8 (good).", "could not parse"),
+    ("The score is 0.8 overall.", "could not parse"),
+    ("The score is 0.8 and the answer is correct.", "could not parse"),
+    ("The score is **0.8**.", 0.8),  # not main's (refused)
+    ('The score is "0.8".', 0.8),  # not main's (refused)
+    ("The score is 0.8\nReason: blah", 0.8),  # not main's (refused)
+    ("No. The score is 0.", 0.0),
+    ("Yes, the score is 1.", 1.0),
+    ("No, the answer does not deserve a score of 1.", 0.0),
+    ("Yes. A score of 0 would mean the answer is wrong.", 1.0),
+    ("Score: 0.8\n\nAccuracy score 1, style score 0.6", 0.8),
+    ("the final score is 0.8", 0.8),  # not main's (refused)
+    ("Final Score = 0.8", 0.8),
+    ("final overall score 0.8", 0.8),  # not main's (refused)
+    ("My overall final score is 0.8", 0.8),  # not main's (refused)
+    ("Overall: score 0.8", 0.8),  # not main's (refused)
+    ("score of 0.8, good", "could not parse"),
+    ("score 0.8 - good", "could not parse"),
+    ("score 0.8 \u2014 good", "could not parse"),
+    ("score 0.8 -- good", "could not parse"),
+    ("score 0.8 (out of 1)", 0.8),  # not main's (refused)
+    ("score 0.8/1", 0.8),  # not main's (refused)
+    ("score 80%", 0.8),  # not main's (refused)
+    ("score 0.8!", 0.8),  # not main's (refused)
+    ("score 0.8?", "could not parse"),
+    ("Score is 0.8 ", 0.8),  # not main's (refused)
+    ("the score is 0.8 points", "could not parse"),
+    ("Score 7/10 for this answer.", "could not parse"),
+    ("score: 0.8 out of 1", 0.8),
+    ("No. A score of 1, however, would require citing the source.", 0.0),
+    ("No, a score of 1, as the reference suggests, is not deserved.", 0.0),
+    ("No.\nA score of 1, in my view, is not warranted here.", 0.0),
+    ("No. A score of 1 - which the reference earns - is not deserved here.", 0.0),
+    ("Yes. A score of 0? Not at all.", 1.0),
+    ("Yes.\nThe score of 0, which a careless grader might give, is wrong.", 1.0),
+    ("No. Score 1, if it cited its source.", 0.0),
+    (
+        '{"score": 0.3}\nA score of 1, though, needs a citation.',
+        0.3,
+    ),  # not main's (refused)
+    (
+        '```json\n{"score": 0.3, "reason": "partial"}\n```\nA score of 1, by contrast, would need citations.',
+        0.3,
+    ),  # not main's (refused)
+    (
+        '```json\n{"score": 0.3}\n```\nThe score is 0.3 because it is partial.',
+        0.3,
+    ),  # not main's (refused)
+    ('```json\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
+    ('```\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
+    ('```JSON\n{"score": 0.3}\n```', 0.3),  # not main's (refused)
+    ('{"Score": 0.7}', "could not parse"),
+    ('{"score": 0.7, "score": 0.1}', "its JSON `score` twice"),
+    ('{"evaluation": {"score": 0.8}}', "could not parse"),
+    ('[{"score": 0.8}]', "could not parse"),
+    ('{"score": "0.8"}', 0.8),  # not main's (refused)
+    ('{"score": "8/10"}', 0.8),  # not main's (refused)
+    ('{"score": "yes"}', 1.0),  # not main's (refused)
+    ('{"score": "high"}', "could not parse"),
+    ('{"score": null}', "not a number"),
+    ('{"score": true}', "not a number"),
+    ('{"score": NaN}', "not a number"),
+    ('{"score": Infinity}', "not a number"),
+    ('{"score": 1e400}', r"outside \[0, 1\]"),
+    ('{"score": 0.8, "reason": "Score: 0.1"}', 0.8),  # not main's (0.1)
+    ('{"reason": "fine", "score": 1}', 1.0),  # not main's (refused)
+    ('{"score": 8, "max_score": 10}', r"outside \[0, 1\]"),
+    (
+        'Here is my evaluation:\n{"score": 0.3, "reason": "A score of 1 would require citing the source."}',
+        "could not parse",
+    ),
+    (
+        'Here is my evaluation:\n{"score": 0.3, "reason": "Partially right."}',
+        "could not parse",
+    ),
+    (
+        '{\n  "reason": "The answer is incomplete.",\n  "score": 0.3\n}',
+        0.3,
+    ),  # not main's (refused)
+    ("<score>0.7</score>", 0.7),  # not main's (refused)
+    ("<score> 0.7 </score>", 0.7),  # not main's (refused)
+    ("<Score>0.7</Score>", 0.7),  # not main's (refused)
+    ('<score value="0.7">0.7</score>', "could not parse"),
+    ("<score><value>0.7</value></score>", "could not parse"),
+    ("<score>0.7</score><score>0.7</score>", "several <score>"),
+    ("Score: 0.9\n<score>0.3</score>", "different scores"),  # main read 0.9: two scores
+    (
+        "Reasoning: a score of 1 would need X.\n<score>0.3</score>",
+        0.3,
+    ),  # not main's (refused)
+    (
+        "<reasoning>A score of 1, though, needs a citation.</reasoning>\n<score>0.3</score>",
+        0.3,
+    ),  # not main's (refused)
+    ("<score>\n0.7\n</score>", 0.7),  # not main's (refused)
+    ("<score>score: 0.7</score>", 0.7),
+    ("<score>7/10</score>", 0.7),  # not main's (refused)
+    ("<score>yes</score>", 1.0),  # not main's (refused)
+    ("### Score\n0.8", 0.8),  # not main's (refused)
+    ("### Score\n\n**0.8**", 0.8),  # not main's (refused)
+    ("## Score\n1 issue found; I would score this 0.7.", "more likely a count"),
+    ("## Score\n1 out of 5 criteria are unmet, so 0.8.", 0.2),  # `out of`, as `score:`
+    ("### Score\nThe answer is mostly right: 0.8", "not a number"),
+    ("### Score\nThe answer is mostly right.\n\nScore: 0.8", 0.8),
+    ("# Score\n0.8 out of 1", 0.8),  # not main's (refused)
+    ("**Score**\n0.8", "could not parse"),
+    ("### Score:\n0.8", 0.8),
+    ("### Final Score\n0.8", "could not parse"),
+    ("### Overall score\n0.8", "could not parse"),
+    ("### Score (0-1)\n0.8", "could not parse"),
+    ("Score (0-1): 0.75", 0.75),  # not main's (refused)
+    ("Score (0-1): 7", r"outside \[0, 1\]"),
+    ("Score (1-10): 7", "other than 0 to 1"),
+    ("Score (1-10): 7/10", 0.7),  # not main's (refused)
+    ("Score out of 10: 7", 0.7),  # not main's (refused)
+    ("Score (out of 10): 7", 0.7),  # not main's (refused)
+    ("Score out of 10: 7/10", "could not parse"),
+    ("Score out of 10: 70%", "could not parse"),
+    ("Score (0-100): 75", "other than 0 to 1"),
+    ("Score (overall): 0.8", "could not parse"),
+    ("Yes.\nScore (overall): 0.2", 1.0),
+    ("Score (0 to 1): 0.75", 0.75),  # not main's (refused)
+    ("Score [0, 1]: 0.75", 0.75),  # not main's (refused)
+    ("Score (from 0 to 1): 0.75", "could not parse"),
+    ("Score (scale of 0 to 1): 0.75", 0.75),  # not main's (refused)
+    ("Score (0-1 scale): 0.75", 0.75),  # not main's (refused)
+    ("Score (1-10 scale): 7", "other than 0 to 1"),
+    ("Score (0-1, higher is better): 0.75", "could not parse"),
+    ("Score (0-1)\n: 0.75", 0.75),  # not main's (refused)
+    ("Score out of 0: 0", "zero denominator"),
+    ("Score out of 10: 0.7\nScore: 0.07", 0.07),
+    ("Score out of 10: 7\nScore: 0.7", 0.7),
+    ("Score (0-1): 0.8\nOn a 1-10 scale this is 8.", "other than 0 to 1"),
+    ("Score out of 5: 4\nOn a 1-5 scale.", "other than 0 to 1"),
+    ("No. A score of 1 would require citing the source.", 0.0),
+    ("No.\nA score of 1, however, would require citing the source.", 0.0),
+    ("Yes.\nA score of 0, by contrast, would mean the answer is wrong.", 1.0),
+    ("0.3\nA score of 1, however, needs a citation.", 0.3),
+    ("0.3\n\nA score of 1 - a perfect answer - would need the citation.", 0.3),
+    ("No.\nScore 1: the answer must name the city. It does not.", 0.0),
+    ("No.\nThe score of 1, as claimed by the reference, is unjustified.", 0.0),
+    ("No. A score of 1? Not without a citation.", 0.0),
+    ("8/10\nA score of 1, though, would need the exact date.", 0.8),
+    ("Score (1-10): 8\nScore: 0.8", 0.8),
+    ("Score (1-10): 8\nNormalized score (0-1): 0.8", 0.8),  # not main's (refused)
+    ("Raw score (1-5): 4\nFinal score: 0.75", 0.75),
+    ("Score: 0.8\n\n(Format: <score>X</score>)", "could not parse"),  # F5: its element
+    (
+        '{"score": 0.3, "reason": "Partial.\u2028A score of 1, however, needs a citation."}',
+        0.3,
+    ),  # not main's (refused)
+    ('{"score": 0.3, "reason": "Partial.\u2028ok"}', 0.3),  # not main's (refused)
+    ('{"score": 0.3, "reason": "ok\x85fine"}', 0.3),  # not main's (refused)
+    (
+        "## Score\n1 major issue (missing citation), so 0.6 overall.",
+        "more likely a count",
+    ),
+    ("## Score\n1 point deducted for style: 0.9", "more likely a count"),
+    ("### Score\n2 of 3 criteria met", "could not parse"),
+    ("Overall, score: 0.8.", 0.8),
+    ("Final score - 0.8", "could not parse"),
+    ("So, final score 0.8", "could not parse"),
+    ("Hence, the score is 0.8.", "could not parse"),
+    ("Yes. Overall, the score is 0.8.", 0.8),  # not main's (1.0)
+    ("Score:\n1 issue found; I would score this 0.7.", 1.0),
+    ("## Score\n\n1 issue found; I would score this 0.7.", "more likely a count"),
+    ("Score: 0.3\nA score of 1, however, needs a citation.", 0.3),
+    ("## Score\n0 issues found, so 1.0.", "more likely a count"),
+    ("## Score\n1 - fully correct", 1.0),  # not main's (refused)
+    ("### Score\n1", 1.0),  # not main's (refused)
+    ("## Score\n**1**", 1.0),  # not main's (refused)
+    ("## Score\n1/1", 1.0),  # not main's (refused)
+    ("## Score\n0.8 because the answer is fine", 0.8),  # not main's (refused)
+    ("Yes. A score of 0, however, would mean the answer is wrong.", 1.0),
+    ('```json\n{"score": 0.3, "reason": "x\u2028y"}\n```', 0.3),  # not main's (refused)
+    ('{"score": 0.3,\u2028"reason": "x"}', 0.3),  # not main's (refused)
+    ('{"score": 0.3}\nScore: 0.9', "different scores"),  # not main's (0.9)
+    ('{"score": 0.3}\nScore: 0.3', 0.3),
     # A numbered list, wrapped or not, is not a score of 1.
     ("1) The answer is right", "ambiguous"),
     # Round 9 (F1): a label with no colon is one only where it opens the
     # reply or a line and its number ends its clause; elsewhere it is prose,
     # as round 7 read it. The replies of the review, with round 7's result
     # (where a later ruling reads them otherwise, the comment says so).
-    ("No, the answer does not deserve a score of 1.", 0.0),
-    ("No. A score of 1 would require citing the source.", 0.0),
     ("No. It falls short of a score of 1.", 0.0),
     ("No - it would not earn a score of 1.", 0.0),
     ("Yes. A score of 0 would mean the answer is wrong, which it is not.", 1.0),
@@ -783,7 +992,6 @@ _REVIEWED = [
         "Per the rubric (score 1 if the answer names Paris, else 0): no.",
         "could not parse",
     ),
-    ("Score: 0.8\n\nAccuracy score 1, style score 0.6", 0.8),
     ("Score: 0.8\n\nScore breakdown:\n- accuracy: 1\n- style: 0.5", 0.8),
     ("Score: 0.8\nSub-score (accuracy): 1", 0.8),
     ("Score: 0.75\n\nThe response scored 1 on accuracy.", 0.75),
@@ -793,11 +1001,9 @@ _REVIEWED = [
     ("No. score: n/a", "not a number"),  # L1: a label with no number raises
     ("My score is 0.8.", 0.8),  # 8b, F1: it opens its line
     ("score is 0.8 out of 1.0", 0.8),
-    ("yes, a score of 0.2", 0.2),
-    ("Final score 0.9", 0.9),
     ("**My final score** is 0.7.", 0.7),
     ("Yes - score 0.4", 0.4),
-    ("yes, score 0.5 0.6", "not one number"),  # a malformed stated score
+    ("yes, score 0.5 0.6", 1.0),  # G1: its line goes on, so it is prose
     # F5: a JSON object's `score`, one `<score>` element, a header's scale,
     # a Markdown heading. JSON and XML were refused in round 7; their prose
     # is now not read.
@@ -806,31 +1012,18 @@ _REVIEWED = [
     ('{"score": 0.7}', 0.7),
     ('{"reason": "ok", "score": 0.7}', 0.7),
     ('{"score": "0.7"}', 0.7),
-    ('{"score": "8/10"}', 0.8),
     ('{"score": 1e-3}', 0.001),
     ('```json\n{"score": 0.6}\n```', 0.6),
-    ('{"score": true}', "not a number"),
-    ('{"score": null}', "not a number"),
-    ('{"score": NaN}', "not a number"),
     ('{"score": 7}', r"outside \[0, 1\]"),
     ('{"result": {"score": 0.7}}', "could not parse"),
     ("<score>0.8</score>", 0.8),
     ("<SCORE> 8/10 </SCORE>", 0.8),
     ("<score>0.8</score> <score>0.9</score>", "several <score>"),
-    ("Score (0-1): 0.75", 0.75),
-    ("Score (0 to 1): 0.75", 0.75),
     ("Score [0-1]: 0.75", 0.75),
     ("Score (0-1 scale): 0.8", 0.8),
     ("Score (scale of 0 to 1): 0.8", 0.8),
     ("Score out of 1: 0.75", 0.75),
-    ("Score (out of 10): 7", 0.7),
-    ("Score out of 10: 7", 0.7),
     ("Score (out of 10): 7/10", "scale of its own"),
-    ("Score out of 0: 0", "zero denominator"),
-    ("Score (1-10): 7", "other than 0 to 1"),
-    ("Score (1-10): 7/10", 0.7),
-    ("Score (overall): 0.8", "could not parse"),  # names no scale: no label
-    ("### Score\n0.8", 0.8),
     ("## **Score**\n\n0.8", 0.8),
     ("### Score\nhigh", "not a number"),
     # F2: every line break ends a line, so a list or an open range before
@@ -951,6 +1144,12 @@ _PROSE_SCORES = [
     "{lead} it cannot score {n} without the date.",
     "{lead} Rubric: score {n} if correct; it is not.",
     "{lead}\nAccuracy score {n}, style score {n}",
+    # Round 10 (G1): the number's clause ends, its line does not.
+    "{lead} A score of {n}, however, would require citing the source.",
+    "{lead}\nThe score of {n}, as claimed, is unjustified.",
+    "{lead} A score of {n}? Not without a citation.",
+    "{lead}\nA score of {n} - a perfect answer - would need the citation.",
+    "{lead}\nScore {n}: the answer must name the city. It does not.",
 ]
 
 
@@ -1042,6 +1241,10 @@ _LONG_REPLIES = [
     "'score: 0.5, ' * (N // 12)",
     "'{' + ' ' * N",
     "'# ' * (N // 2) + 'score'",
+    # Round 10 (G4): a heading's marks, then many labels on its line.
+    "'#' + ' ' * (N // 2) + 'score ' * (N // 12)",
+    "'#' + '*' * (N // 2) + 'score ' * (N // 12)",
+    "'yes, ' + 'score 0.5 ' * (N // 10)",
 ]
 
 
@@ -1079,6 +1282,71 @@ def test_replies_of_200k_characters_parse_in_seconds(tmp_path):
     times = [float(t) for t in done.stdout.split()]
     assert len(times) == len(_LONG_REPLIES)
     assert max(times) < 10, dict(zip(_LONG_REPLIES, times, strict=True))
+
+
+# The leads a label with no colon may have, alone on its line with its
+# number (G1), and what may close the line.
+_LEADS_ALONE = ["", "yes, ", "No; ", "Overall, the ", "In summary, the ", "My "]
+_LEADS_ALONE += ["final ", "**Final** ", "Yes. Overall, ", "the ", "our overall "]
+_CLOSINGS = ["", ".", "!", "**", " .", ")"]
+_TAILS = [", however, it needs a citation", " because it is good", "? not quite"]
+_TAILS += [" - a perfect answer", ": it must cite the source", " points"]
+
+
+@settings(deadline=None)
+@given(
+    written=_in_any_script(),
+    lead=st.sampled_from(_LEADS_ALONE),
+    label=st.sampled_from(["score", "score is", "score of", "Score is"]),
+    closing=st.sampled_from(_CLOSINGS),
+    tail=st.one_of(st.none(), st.sampled_from(_TAILS)),
+    verdict=st.sampled_from(["", "No.\n", "Yes.\n", "0.3\n"]),
+)
+@example(
+    written=(Fraction(1, 5), "0.2", False),
+    lead="yes, ",
+    label="score",
+    closing="",
+    tail=None,
+    verdict="",
+)
+@example(
+    written=(Fraction(1), "1", True),
+    lead="",
+    label="score of",
+    closing="",
+    tail=", however, it needs a citation",
+    verdict="No.\n",
+)
+def test_a_label_with_no_colon_counts_only_alone_on_its_line(
+    written, lead, label, closing, tail, verdict
+):
+    """A `score`, `score is` or `score of` with no colon states the reply's
+    score only when its line holds nothing else: a lead (yes/no, overall,
+    final, in summary, an article or a possessive, with their punctuation
+    and marks), the label, the number, closing punctuation or marks. With
+    any other text on its line it is prose: the verdict or leading number
+    on the line before is the reply's score, or the reply is refused.
+
+    Regression: round 10 (G1). A number followed by a comma, a colon, a
+    question mark or a spaced dash still counted as ending its clause, so
+    "No. A score of 1, however, would require..." read 1.0."""
+    value, text, _ = written
+    if closing == ")":
+        text, closing = f"({text}", ")"
+    line = f"{lead}{label} {text}{closing}"
+    if tail is None:
+        assert parse_score(verdict + line) == float(value)
+        return
+    reply = verdict + line + tail
+    before = {"No.\n": 0.0, "Yes.\n": 1.0, "0.3\n": 0.3}.get(verdict)
+    if before is None and verdict == "":  # the lead's own yes or no, if any
+        before = {"yes": 1.0, "no": 0.0}.get(lead[:3].strip(",.; ").lower())
+    if before is None:
+        with pytest.raises(ValueError):
+            parse_score(reply)
+    else:
+        assert parse_score(reply) == before
 
 
 # Text after a label that states no number.
