@@ -109,6 +109,12 @@ def _axis(values, min_size=1, max_size=3):
 )
 @example(others=["x"], at=1, dry_run=True)
 @example(others=[], at=0, dry_run=False)
+# Beside 0 and 'false', which Hydra reads as equal numbers, so the duplicate
+# guard composes the config, where '???' reads as None, as 'null' does.
+@example(others=[0, "false", "null"], at=0, dry_run=False)
+# Beside two values that reach the task as one (both 1.5): '???' is named
+# first, whatever else the axis holds.
+@example(others=["1.5", "1.50"], at=2, dry_run=True)
 def test_a_swept_missing_marker_is_refused_before_anything_is_written(
     tmp_path, others, at, dry_run
 ):
@@ -116,13 +122,33 @@ def test_a_swept_missing_marker_is_refused_before_anything_is_written(
     its dry run refuse it with a ValueError naming the key, and write nothing.
     Regression: 0.21.0 (f9da33e, #435): OmegaConf read a swept '???' as a
     missing value, so its cell ran with the key unset and the run raised a
-    KeyError after launching; a dry run previewed it as if it would run."""
+    KeyError after launching; a dry run previewed it as if it would run.
+    Unreleased (round 12): the guard on values that reach the task as one
+    ran first, and refused '???' beside 'null' as a duplicate (both None)."""
     axis = [*others]
     axis.insert(min(at, len(axis)), "???")
     wd = _fresh(tmp_path) / "s"
     with pytest.raises(ValueError, match=r"`a` sweeps the string '\?\?\?'"):
         _Echo().run(a=multirun(axis), working_dir=str(wd), dry_run=dry_run)
     assert not wd.exists()
+
+
+def test_a_missing_marker_is_no_value_the_duplicate_guard_compares(tmp_path):
+    """A raw sweep's '???', which run() leaves to Hydra, is not compared by
+    the guard on values that reach the task as one: in the config Hydra
+    composes it reads as no value (None), as 'null' does, but it is
+    OmegaConf's marker of a missing value, not a value two cells share.
+    Regression: unreleased (round 12): the guard refused it as a duplicate
+    of 'null'."""
+    wd = _fresh(tmp_path) / "s"
+    try:
+        _Echo().run(
+            overrides=["+a=choice('???',0,'false','null')"],
+            working_dir=str(wd),
+            dry_run=True,
+        )
+    except ValueError as error:
+        assert "duplicate sweep values" not in str(error)
 
 
 def _advised_overrides(message: str) -> list[str]:
@@ -1320,6 +1346,10 @@ def test_a_string_reaches_the_task_as_written(tmp_path, fixed, swept):
 )
 @example(axis=["a,b", "c=d", "e f"])
 @example(axis=[0.5])
+# 'null' reaches the task as None, which keys as 'None' does: refused as a
+# string that would not reach the task as written, before the guard on
+# values that reach it as one names the two (round 12).
+@example(axis=["null", "None"])
 def test_a_multirun_previews_as_exactly_its_values(axis):
     """A multirun of any distinct numbers and strings previews as one axis
     holding exactly its values, a one-value multirun included, unless run()

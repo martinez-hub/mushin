@@ -5616,83 +5616,6 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
-        # The same guard by the value each element reaches the task as, which
-        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
-        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
-        # field as '1.5', and a typed field takes its own way what it is given
-        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
-        # cell's result would be lost. Read as run() reads a swept string: its
-        # job's text read back (`_job_read`), then what the field makes of it
-        # (`_job_value`) in the config Hydra composes for the sweep, under the
-        # basic sweeper, which writes the jobs so. Composed only for an axis
-        # two values of which read back alike, or that holds two that Hydra's
-        # parser reads, bare, as one number (1 and 1.0, '1' and ' 1'), which a
-        # typed field takes as one: a sweep of strings Hydra keeps, and a `str`
-        # field (which keys a value by its text, as `combo_key` does), stop
-        # at the parser (#319). An axis holding an interpolation,
-        # which each job resolves for itself, or a value its job cannot parse
-        # or its field does not take (which fail in their jobs), is left as is.
-        reached = {
-            k: [_job_read(text) for text in texts]
-            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
-            if k in axes
-        }
-        suspects = {
-            k: reads
-            for k, reads in reached.items()
-            if not any(
-                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
-                for r in reads
-            )
-            and (
-                len({combo_key({k: r}) for r in reads}) < len(reads)
-                or _equal_numbers(
-                    [_job_read(r) if isinstance(r, str) else r for r in reads]
-                )
-            )
-        }
-        if suspects:
-            try:
-                master, groups, swept_groups = _composed_for_launch(
-                    self.eval_task_cfg,
-                    launch_overrides,
-                    list(suspects),
-                    to_dictconfig=to_dictconfig,
-                    config_name=config_name,
-                    job_name=job_name,
-                    version_base=version_base,
-                )
-            except Exception as e:
-                # It fails where `launch` would, and says so as launch does.
-                amended = _with_launcher_hint(e, launcher)
-                if amended is not None:
-                    raise amended from e
-                raise
-            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
-                suspects = {}
-        for k, reads in suspects.items():
-            # A config group's override names an option, and a key under a
-            # swept group takes each job's option's type: as read back.
-            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
-                job_cfg = copy.deepcopy(master)
-                reads = [_job_value(job_cfg, k, r) for r in reads]
-            if any(r is _NOT_TAKEN for r in reads):
-                continue
-            keys = [combo_key({k: r}) for r in reads]
-            if len(set(keys)) == len(keys):
-                continue
-            dupes = sorted(
-                f"{item!r} (as {r!r})"
-                for item, r, kk in zip(axes[k], reads, keys, strict=True)
-                if keys.count(kk) > 1
-            )
-            raise ValueError(
-                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
-                "reaches the task as the same value, so a repeated axis value "
-                "collapses to a single cell. Use distinct values, or add a "
-                "separate axis (e.g. seed) for repeat trials."
-            )
-
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
         # reached the task as that value, and one Hydra cannot write unquoted
@@ -5849,6 +5772,95 @@ class BaseWorkflow:
                 misread.append((name, key, written, targets, found))
         if misread:
             raise ValueError(_swept_strings_refusal(misread))
+
+        # The same guard by the value each element reaches the task as, which
+        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
+        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
+        # field as '1.5', and a typed field takes its own way what it is given
+        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
+        # cell's result would be lost. Read as run() reads a swept string: its
+        # job's text read back (`_job_read`), then what the field makes of it
+        # (`_job_value`) in the config Hydra composes for the sweep, under the
+        # basic sweeper, which writes the jobs so. Composed only for an axis
+        # two values of which read back alike, or that holds two that Hydra's
+        # parser reads, bare, as one number (1 and 1.0, '1' and ' 1'), which a
+        # typed field takes as one: a sweep of strings Hydra keeps, and a `str`
+        # field (which keys a value by its text, as `combo_key` does), stop
+        # at the parser (#319). An axis holding an interpolation,
+        # which each job resolves for itself, or a value its job cannot parse
+        # or its field does not take (which fail in their jobs), is left as is.
+        # After run()'s refusals of a swept '???' and of a swept string that
+        # would not reach the task as written, whose messages say more (a
+        # 'null' beside 'None' reaches the task as None, which keys as
+        # 'None'); and never comparing a '???', OmegaConf's marker of a
+        # missing value, which a config reads as no value (None), not a value
+        # two cells could share.
+        reached = {
+            k: [
+                (item, read)
+                for item, read in zip(axes[k], map(_job_read, texts), strict=True)
+                if not (isinstance(read, str) and read == "???")
+            ]
+            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
+            if k in axes and len(texts) == len(axes[k])
+        }
+        suspects = {
+            k: pairs
+            for k, pairs in reached.items()
+            if not any(
+                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
+                for _, r in pairs
+            )
+            and (
+                len({combo_key({k: r}) for _, r in pairs}) < len(pairs)
+                or _equal_numbers(
+                    [_job_read(r) if isinstance(r, str) else r for _, r in pairs]
+                )
+            )
+        }
+        if suspects:
+            try:
+                master, groups, swept_groups = _composed_for_launch(
+                    self.eval_task_cfg,
+                    launch_overrides,
+                    list(suspects),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except Exception as e:
+                # It fails where `launch` would, and says so as launch does.
+                amended = _with_launcher_hint(e, launcher)
+                if amended is not None:
+                    raise amended from e
+                raise
+            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
+                suspects = {}
+        for k, pairs in suspects.items():
+            elements = [item for item, _ in pairs]
+            reads = [r for _, r in pairs]
+            # A config group's override names an option, and a key under a
+            # swept group takes each job's option's type: as read back.
+            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
+                job_cfg = copy.deepcopy(master)
+                reads = [_job_value(job_cfg, k, r) for r in reads]
+            if any(r is _NOT_TAKEN for r in reads):
+                continue
+            keys = [combo_key({k: r}) for r in reads]
+            if len(set(keys)) == len(keys):
+                continue
+            dupes = sorted(
+                f"{item!r} (as {r!r})"
+                for item, r, kk in zip(elements, reads, keys, strict=True)
+                if keys.count(kk) > 1
+            )
+            raise ValueError(
+                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
+                "reaches the task as the same value, so a repeated axis value "
+                "collapses to a single cell. Use distinct values, or add a "
+                "separate axis (e.g. seed) for repeat trials."
+            )
 
         # run() reads the sweep dir before the launch: to resume from its
         # cells, to refuse a second driver on a sweep whose submitit jobs
