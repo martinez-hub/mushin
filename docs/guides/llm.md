@@ -359,11 +359,15 @@ result = compare_llms(systems, data, metric=metric, seeds=range(5))
 The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
 reads every `score: X` the reply states (they must agree), else a leading
 `yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
-`8/10` or `80%`, and must lie in [0, 1]. A reply it cannot read as exactly one
-score raises a `ValueError` rather than being scored in part: a number that
-runs on into more of one (`0,8`, `0.5.3`, `0.8-0.9`), two `score:` values that
-differ, or a leading bare integer followed by text (`"0 issues found"`, more
-likely a count). Pass your own `parse` for another reply format or scale.
+`8/10` or `80%`, and must lie in [0, 1]. Markdown emphasis around the label or
+the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``), and a label may
+follow an underscore (`final_score: 0.8`) but not a letter or digit
+(`subscore:` is not a label). A reply it cannot read as exactly one score
+raises a `ValueError` rather than being scored in part: a number that runs on
+into more of one (`0,8`, `0.5.3`, `0.8-0.9`), two labelled values that differ
+(`relevance_score: 0.3, fluency_score: 0.9`), or a leading bare integer
+followed by text (`"0 issues found"`, more likely a count). Pass your own
+`parse=` for another reply format or scale.
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 

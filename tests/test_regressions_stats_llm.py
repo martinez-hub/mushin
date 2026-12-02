@@ -125,8 +125,16 @@ _LABELLED = [
     "The answer is mostly right.\nScore: {x}",
     "score: {x}, well reasoned",
     "score: {x} (out of the rubric)",
+    # Markdown emphasis around the label or the number, and a label whose
+    # `score` follows an underscore.
+    "**Score:** {x}",
+    "score: **{x}**",
+    "__score__ = `{x}`",
+    "*Score*: *{x}*.",
+    "final_score: {x}",
+    "**Final_Score**: {x}",
 ]
-_LEADING = ["{x}", " {x} ", "{x}.", "{x}!"]
+_LEADING = ["{x}", " {x} ", "{x}.", "{x}!", "**{x}**", "`{x}`."]
 _LEADING_PROSE = ["{x} because it is right", "{x}, well reasoned"]
 
 
@@ -152,8 +160,9 @@ def test_a_score_in_any_notation_and_reply_shape_parses_back_exactly(
     second `score:` stating the same value, in any notation, agrees with it.
 
     Regression: round 2 (D2). The number pattern stopped at `e`, so
-    "score: 1e-3" read 1.0, and `.5`-style and percent scores were read in
-    part or not at all."""
+    "score: 1e-3" read 1.0, and percent scores were refused or read as the
+    percent. Round 4 (G8): a label or number in Markdown emphasis
+    ("**score:** 0.8"), or a `final_score:` label, was not read."""
     value, text, bare = written
     assume(not (bare and shape in _LEADING_PROSE))  # a count, refused (below)
     reply = shape.format(x=text)
@@ -175,7 +184,8 @@ _RUN = st.lists(
     max_size=5,
 ).map("".join)
 _BEFORE = ["", "score: ", "score=", "the score: ", "verdict: score: ", " "]
-_AFTER = ["", " ", ".", "!", " because", ", fine", "\n", " and score: 0.5"]
+_BEFORE += ["**score:** ", "final_score: ", "**"]
+_AFTER = ["", " ", ".", "!", " because", ", fine", "\n", " and score: 0.5", "**"]
 
 # A maximal numeric run, found independently of the parser: numbers (digits
 # with an optional point, or a point and digits) joined by any of `. , / _`,
@@ -264,6 +274,12 @@ def test_a_returned_score_is_a_whole_maximal_numeric_run_never_a_prefix(
         ("yes, score: 0.2", 0.2),
         ("score: 0.9\n- 2 small issues", 0.9),  # a list item, not a range
         ("yes; underscore: 7", 1.0),  # `underscore:` is not a `score:` label
+        ("yes; subscore: 7", 1.0),  # nor `subscore:`
+        ("final_score: 0.8", 0.8),  # `_` joins words, as a space does
+        ("**Score:** 0.8", 0.8),  # Markdown emphasis around the label
+        ("score: **0.8**", 0.8),  # and around the number
+        ("__score__: `0.8`", 0.8),
+        ("**1**", 1.0),
         ("score: 1e-999999999", 0.0),  # exact, and 10**-999999999 not computed
     ],
 )
@@ -288,6 +304,12 @@ def test_parse_score_reads_each_notation(reply, expected):
         ("score: 0.8, final score: 0.9", "different scores"),
         ("score: 0.8, final score: 0.8000001", "different scores"),
         ("1. The answer is wrong", "ambiguous"),  # a numbered list, not 1.0
+        # Labelled scores that differ, `x_score:` ones too.
+        ("relevance_score: 0.3, fluency_score: 0.9", "different scores"),
+        ("score: 0.3, final_score: 0.9", "different scores"),
+        # A reply it cannot read says how to read it.
+        ("hmm, maybe?", r"`parse=`"),
+        ("subscore: 0.5", r"`parse=`"),
     ],
 )
 def test_parse_score_refuses_a_number_it_cannot_read_whole(reply, match):

@@ -30,8 +30,14 @@ _STOPS = (
     rf"(?![0-9]|[.,/_]\.?[0-9]|e(?:[+-]|\.?[0-9])|[ \t]*[{_DASHES}][ \t]*[+-]?\.?[0-9])"
 )
 _SCORE = re.compile(_TOKEN + _STOPS)
-# A `score:` (or `score =`) label; `\b`, so "underscore: 5" is not one.
-_LABEL = re.compile(r"\bscore\s*[:=]\s*")
+# Markdown emphasis a judge may put around a label or a number ("**score:**
+# 0.8", "score: `0.8`"): none of `*`, `_` or a backtick can be part of a
+# number, so skipping them changes no reply that parses without them.
+_MARKS = "[*_`]*"
+# A `score:` (or `score =`) label, its `score` not after a letter or digit:
+# "final_score:" is one (`_` joins words as a space does), "underscore:" and
+# "subscore:" are not.
+_LABEL = re.compile(r"(?<![^\W_])score[\s*_`]*[:=][\s*_`]*")
 # What follows a label that is meant as a number, which must then read as
 # one; a label followed by a word ("the score: high") states no number.
 _NUMERIC = re.compile(r"[+-]?\.?[0-9]")
@@ -135,6 +141,14 @@ def _in_range(n: _Number, reply: str) -> float:
     return score
 
 
+def _unparsed(reply: str, why: str = "") -> ValueError:
+    return ValueError(
+        f"could not parse a score from judge reply: {reply!r}{why}. Have the "
+        "judge reply `score: <0-1>`, or pass llm_judge a `parse=` that reads "
+        "its replies."
+    )
+
+
 def parse_score(reply: str) -> float:
     """Extract a [0, 1] score from a judge reply: a ``score: X`` (or
     ``score = X``), a yes/no verdict, or a leading number.
@@ -148,9 +162,11 @@ def parse_score(reply: str) -> float:
     ``/`` or ``_`` and a number (``0.5.3``, ``0,8``, ``8/10/2``, ``1_000``),
     by an ``e`` and a sign or a number, or by a range (``0.8-0.9``).
 
-    Every ``score:`` (or ``score =``) whose ``score`` starts a word (not
-    ``underscore:``) and that states a number is read: the reply's score is
-    theirs when they agree, and a reply whose stated scores differ, or with a
+    Every ``score:`` (or ``score =``) whose ``score`` follows no letter or
+    digit (``final_score:``, not ``underscore:``) and that states a number is
+    read, Markdown emphasis around the label or the number aside
+    (``**score:** 0.8``, ``score: *0.8*``): the reply's score is theirs when
+    they agree, and a reply whose stated scores differ, or with a
     ``score:`` whose number is refused, raises ValueError. An explicit
     ``score:`` wins over a leading yes/no, so a hedged reply such as ``"no,
     but score: 0.9"`` uses the stated number rather than the verdict.
@@ -167,10 +183,10 @@ def parse_score(reply: str) -> float:
             continue
         m = _SCORE.match(text, at)
         if m is None:
-            raise ValueError(
-                f"could not parse a score from judge reply: {reply!r} (its "
-                f"`{label.group(0).strip()}` is followed by "
-                f"{text[at : at + 20]!r}, not one number)"
+            raise _unparsed(
+                reply,
+                f" (its `{label.group(0).strip()}` is followed by "
+                f"{text[at : at + 20]!r}, not one number)",
             )
         stated.append(_read(m, reply))
     if stated:
@@ -184,9 +200,9 @@ def parse_score(reply: str) -> float:
     yn = re.match(r"(yes|no)\b", text)  # whole word: "nope"/"yesterday" don't match
     if yn:
         return 1.0 if yn.group(1) == "yes" else 0.0
-    m = _SCORE.match(text)
+    m = _SCORE.match(text, re.match(_MARKS, text).end())  # "**0.8**" too
     if not m:
-        raise ValueError(f"could not parse a score from judge reply: {reply!r}")
+        raise _unparsed(reply)
     # A leading bare integer followed by prose is far more likely a count
     # ("0 issues found...", "3 reasons...", "1. The answer...") than a score;
     # scoring it would be silently, maximally wrong. Only a decimal, an
@@ -197,11 +213,9 @@ def parse_score(reply: str) -> float:
         and m["pct"] is None
         and re.fullmatch(r"[+-]?[0-9]+\.?", m["num"]) is not None
     )
-    if is_bare_int and text[m.end() :].strip(" .!"):
-        raise ValueError(
-            f"could not parse a score from judge reply: {reply!r} (a "
-            "leading bare integer with trailing text is ambiguous; have "
-            "the judge reply `score: <0-1>`)"
+    if is_bare_int and text[m.end() :].strip(" .!*_`"):
+        raise _unparsed(
+            reply, " (a leading bare integer with trailing text is ambiguous)"
         )
     return _in_range(_read(m, reply), reply)
 
@@ -227,7 +241,8 @@ def llm_judge(
     each output against `rubric`, parsing the reply to a float.
 
     The default `parse` reads a `score: X` the reply states (every one, which
-    must agree), else a leading `yes`/`no` (1 or 0), else a leading number.
+    must agree; `final_score:` and Markdown emphasis such as `**score:** X`
+    count), else a leading `yes`/`no` (1 or 0), else a leading number.
     `X` may be a decimal (`0.8`, `.5`), an exponent (`1e-3`), an N-point
     scale (`8/10`) or a percent (`80%`), and must lie in [0, 1]. A reply it
     cannot read as one score raises ValueError, such as a number that runs
