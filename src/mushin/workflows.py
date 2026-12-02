@@ -987,9 +987,13 @@ class _PriorCells:
         from, every completed cell set aside first (`_sweep_io.set_aside`),
         so the resume reads each from its own entry: no job of the resume
         reads a reused result from a dir another job of it writes, whatever
-        order they run in and wherever the grid moved the cell. A cell that
-        cannot be set aside is not reused (it runs again), with a warning:
-        its dir may be rewritten before its job reads it."""
+        order they run in and wherever the grid moved the cell. No entry
+        goes while the run is under way (`_sweep_io.clear_displaced`, once
+        it has saved its manifest), so every task of a job of several, and
+        every cell that reads one, decides from the same entries whenever it
+        starts. A cell that cannot be set aside is not reused (it runs
+        again), with a warning: its dir may be rewritten before its job
+        reads it."""
         from ._console import warn_best_effort
         from ._sweep_io import Manifest, is_displaced, set_aside
 
@@ -998,13 +1002,16 @@ class _PriorCells:
         for key in list(prior.completed):
             kept = []
             for where in prior.candidates(key):
-                if is_displaced(where):
+                if not is_displaced(where):
+                    try:
+                        where = set_aside(root, key, where)
+                    except OSError as error:
+                        failed.append((key, error))
+                        continue
+                # A dir whose record an earlier resume set aside, and which
+                # holds it still, gives that entry again: once is enough.
+                if where not in kept:
                     kept.append(where)
-                    continue
-                try:
-                    kept.append(set_aside(root, key, where))
-                except OSError as error:
-                    failed.append((key, error))
             prior.others.pop(key, None)
             if not kept:
                 del prior.completed[key]
@@ -2161,17 +2168,6 @@ def _error_line(error: BaseException) -> str:
     return f"{type(error).__name__}: {lines[0]}" if lines else type(error).__name__
 
 
-def _done_with_prior(root: str, where: str) -> None:
-    """After a resume reused a cell from ``where`` (relative to sweep root
-    ``root``): an entry the resume set aside goes, its files being in the
-    cell's own dir again (`_sweep_io.remove_displaced`; one that stays is
-    removed with the rest when the run saves its manifest)."""
-    from ._sweep_io import is_displaced, remove_displaced
-
-    if is_displaced(where):
-        remove_displaced(root, where)
-
-
 class _TaskRunner:
     """Picklable per-cell dispatch. Collapses the old closure chain
     (_task_calls / _instrument_task / _fail_soft / _resume_short_circuit) into one
@@ -2651,6 +2647,11 @@ class _TaskRunner:
                 combo = self._combo(cfg, self.swept_names)
 
                 def cache_hit(cached=cached, combo=combo):
+                    # 'running' first, as for a reuse (`_reuse`): the dir may
+                    # hold another cell's completed record, which a kill
+                    # between the two files must not leave beside this
+                    # cell's result.
+                    write_status(cwd, status="running", combo=combo, attempt=1)
                     written = write_metrics_sidecar(cwd, cached)
                     write_status(
                         cwd,
@@ -2661,6 +2662,7 @@ class _TaskRunner:
                         metrics=written,
                         # Computed by another cell's job, not this one's.
                         submitit=None,
+                        reused="cache",
                     )
 
                 return cached, deps, cache_hit
@@ -2672,13 +2674,16 @@ class _TaskRunner:
         completed prior records (`_PriorCells.candidates`, newest first) are
         tried in turn, and the first that is the cell's own
         (`_prior_record`) and passes the guard below is reused: its value
-        and the function that records the reuse in this cell's dir. A
-        record whose fingerprints all match comes before one with none to
-        compare (a sweep from before them), which is reused only when no
-        record matches; of each kind, the newest. None when none is reused
-        (the first refusal is warned about, in the job); `_COMPUTE` for a
-        cell the driver must not judge (strict, a project-code record that
-        lacks a file the prior names).
+        and the function that records the reuse in this cell's dir. The
+        newest record whose fingerprints all match is reused. One with no
+        config fingerprint to compare (a sweep from before them) is reused
+        only when it is all the cell has: when any of the cell's records has
+        one, the sweep is no longer one from before fingerprints, and a
+        result that cannot be checked is not taken over one that was
+        refused (its refusal is warned about, and the cell runs). None when
+        none is reused (the first refusal is warned about, in the job);
+        `_COMPUTE` for a cell the driver must not judge (strict, a
+        project-code record that lacks a file the prior names).
 
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
@@ -2694,12 +2699,16 @@ class _TaskRunner:
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
         unchecked_ones = []  # records with no config fingerprint: legacy
+        # Whether a record of the cell's own has a config fingerprint: then
+        # the legacy ones are not reused (see the docstring).
+        fingerprinted = False
         for where in self.prior_manifest.candidates(key):
             cell_dir = root / where
             prior = self._prior_record(cell_dir, sc)
             if prior is None:
                 continue
             prior_config = prior.get("config_hash")
+            fingerprinted = fingerprinted or prior_config is not None
             prior_code = prior.get("code_hash")
             prior_deps = prior.get("code_deps")
             config_changed = (
@@ -2758,35 +2767,49 @@ class _TaskRunner:
                 continue
             if prior_config is None:
                 # No config fingerprint to compare: a record from before
-                # them, reused only if no record of this cell matches.
-                unchecked_ones.append((cell_dir, where, prior))
+                # them, reused only if no record of this cell has one.
+                unchecked_ones.append((cell_dir, prior))
                 continue
             reuse = self._reuse(
-                cell_dir, where, prior, sc, chash, deps, cwd, write_status
+                cell_dir, key, prior, sc, chash, deps, cwd, write_status
             )
-            if reuse is not None:
+            if isinstance(reuse, str):
+                refusal = refusal or reuse
+            elif reuse is not None:
                 return reuse
-        for cell_dir, where, prior in unchecked_ones:
+        for cell_dir, prior in [] if fingerprinted else unchecked_ones:
             reuse = self._reuse(
-                cell_dir, where, prior, sc, chash, deps, cwd, write_status
+                cell_dir, key, prior, sc, chash, deps, cwd, write_status
             )
-            if reuse is not None:
+            if isinstance(reuse, str):
+                refusal = refusal or reuse
+            elif reuse is not None:
                 return reuse
         if refusal is not None:
             # warn <- here <- _settle <- __call__ <- its caller
             warnings.warn(refusal, UserWarning, stacklevel=4)
         return None
 
-    def _reuse(self, cell_dir, where, prior, sc, chash, deps, cwd, write_status):
+    def _reuse(self, cell_dir, key, prior, sc, chash, deps, cwd, write_status):
         """``(value, record)`` reusing the completed ``prior`` record in
-        ``cell_dir`` (``where`` under the sweep root) for cell ``sc``, or
-        None when it holds no result: no metrics file, and no record that
-        its task returned None. ``cwd`` is the cell's dir and
-        ``write_status`` its record's writer, as `_settle` has them."""
+        ``cell_dir`` for cell ``sc`` (key ``key``); None when it holds no
+        result: no metrics file, and no record that its task returned None;
+        or a refusal (a string) when its metrics file is not the one the
+        record says it wrote (its ``metrics``, that file's digest), which is
+        then no result of the record's. ``cwd`` is the cell's dir and
+        ``write_status`` its record's writer, as `_settle` has them.
+
+        The function that records the reuse writes this cell's 'running'
+        record first, as the compute path does, then the metrics file, then
+        the completed record: ``cwd`` may hold another cell's completed
+        record (the grid moved the cells), and a kill between the two files
+        must not leave it beside this cell's result, which the next resume
+        would then reuse for that cell."""
         from ._resume import merge_project_records, wrote_no_metrics
         from ._sweep_io import (
             METRICS_FILE,
             read_metrics_sidecar,
+            read_metrics_sidecar_written,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -2804,9 +2827,28 @@ class _TaskRunner:
                 self.code_hash if self.code_hash is not None else prior.get("code_hash")
             ),
         }
-        root = self.prior_manifest.root
         merged = merge_project_records(prior.get("code_deps"), deps)
-        cached = read_metrics_sidecar(cell_dir)
+        written = prior.get("metrics")
+        if isinstance(written, str):
+            # Only the file the record names: another one beside it (written
+            # since by something else, or left by a write cut short) may be
+            # another cell's result, or another attempt's.
+            cached = read_metrics_sidecar_written(cell_dir, written)
+            if cached is None and (cell_dir / METRICS_FILE).exists():
+                return (
+                    f"resume: cell {key!r}: the metrics file beside its "
+                    f"record in {str(cell_dir)!r} is not the one the record says "
+                    "it wrote, so it holds no result of the record's; the cell "
+                    "runs instead of being reused."
+                )
+        else:
+            # No digest to check: a record from before the field, or a
+            # result with a value written as its text.
+            cached = read_metrics_sidecar(cell_dir)
+
+        def running():
+            write_status(cwd, status="running", combo=sc, attempt=1, **kept)
+
         if cached is not None:
             # Refresh THIS job dir so its metrics/status match the config
             # Hydra just wrote here: a reused cell's dir is another (or an
@@ -2815,6 +2857,7 @@ class _TaskRunner:
             # manifest and an offline load_from_dir would mis-key.
 
             def reused():
+                running()
                 written = write_metrics_sidecar(cwd, cached)
                 # Keep the reused cell's prior record (see
                 # merge_project_records): writing this run's keys would
@@ -2832,8 +2875,8 @@ class _TaskRunner:
                     # The job that computed it, whose log holds that
                     # computation (#345).
                     submitit=prior.get("submitit"),
+                    reused="resume",
                 )
-                _done_with_prior(root, where)
 
             return cached, reused
         if wrote_no_metrics(prior):
@@ -2843,6 +2886,7 @@ class _TaskRunner:
             # not its result.
 
             def reused_none():
+                running()
                 remove_sidecar(cwd / METRICS_FILE)
                 write_status(
                     cwd,
@@ -2853,8 +2897,8 @@ class _TaskRunner:
                     no_metrics=True,
                     **kept,
                     submitit=prior.get("submitit"),
+                    reused="resume",
                 )
-                _done_with_prior(root, where)
 
             return None, reused_none
         return None
@@ -3107,11 +3151,15 @@ class _TaskRunner:
         """Remove the ``cache_dir`` entry a completed ``record`` of this run
         wrote, keyed from the record (a failed record keeps no project-code
         record); return what could not be removed (the entry's file, or the
-        cache dir when the key cannot be taken)."""
+        cache dir when the key cannot be taken). A record of a result the
+        attempt took rather than computed (its ``reused``: a resume's earlier
+        record, or a cache entry another run wrote) wrote no entry, and the
+        one its key names is another computation's, which the failure of
+        this job says nothing of: it stays."""
         from ._sweep_io import METRICS_FILE, remove_sidecar
 
         # A runner built without one (a stand-in) has no cache to clean.
-        if not getattr(self, "cache_dir", None):
+        if not getattr(self, "cache_dir", None) or record.get("reused") is not None:
             return []
         try:
             key = self._cache_key(record.get("config_hash"), record.get("code_deps"))
@@ -3201,8 +3249,9 @@ class _TaskRunner:
 
         Otherwise, over a 'running' record, none, or any record another
         run left (an earlier end of this cell, or another cell's in a reused
-        dir: a resume submits a cell only when such a record cannot stand
-        for it), the job died before its runner recorded an end, and
+        dir; a result a resume could have reused stays set aside for a
+        later one, `_sweep_io.clear_displaced`), the job died before its
+        runner recorded an end, and
         `_record_dead_cell` records this run's attempt over it, with the
         attempt and fingerprints the run launched (`_launched_attempt`),
         whatever the job got to write first; a job that wrote no record of
@@ -3286,11 +3335,13 @@ class _TaskRunner:
         # value the run failed (#406).
         unkept = own and status == "completed"
         # A record another run left (a resume's dir, or a reused one): this
-        # run's attempt replaces it, whatever it says. A resume submits a cell
-        # only when that record cannot stand for it (another cell's, a
-        # failure, a result under another config, or one set aside before
-        # the launch), so a reload, `show` and a later resume must see this
-        # run's failure, not that record beside this run's snapshot.
+        # run's attempt replaces it, whatever it says, so a reload, `show`
+        # and the manifest see this run's failure, not that record beside
+        # this run's snapshot. A result there is not lost: a resume set every
+        # completed cell aside before the launch, the cells whose jobs decide
+        # whether to reuse them included (a config that reads the
+        # environment), and they stay for a later resume while no dir
+        # records the cell completed (`_sweep_io.clear_displaced`).
         this_run = self.run_id is not None and prior.get("run_id") == self.run_id
         if status in (None, "running") or unkept or not this_run:
             _record_dead_cell(
@@ -4036,9 +4087,10 @@ class BaseWorkflow:
             task = loaded.hydra.overrides.task
             raw = _raw_override_texts(task)
             # Only a sweep with an interpolated override, and only a workflow
-            # that keeps its cells, reads its coordinates from them (#353).
+            # that keeps its cells (one that judges their records), reads its
+            # coordinates from them (#353).
             if not any(_holds_interpolation(t) for t in raw) or not hasattr(
-                self, "_cell_record"
+                self, "_judged"
             ):
                 output = self._parse_overrides(_override_texts(task, loaded))
             else:
@@ -5534,6 +5586,7 @@ class BaseWorkflow:
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
         self._job_metrics_by_index = None
+        self._job_keys_by_index = None
         self._awaiting_collect = False
 
         # Run a Multirun over epsilons
@@ -5887,11 +5940,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     # Job-aligned metrics from `load_metrics` (None = failed/skipped cell), so
     # `to_xarray` can rebuild the combo map with holes NaN-filled.
     _job_metrics_by_index: list[Any] | None = None
+    # For a loaded workflow, the grid key of each job dir's cell (by index),
+    # as `_record_cells_without_result` took it from the dir's judged record
+    # (`_judged`): `to_xarray` keys the loaded metrics by it.
+    _job_keys_by_index: dict[int, str] | None = None
     # Per job dir (job-num order), the run its hydra.yaml names when
     # `load_from_dir` found its status record older than that file, else
     # None: a record of another run there is not the cell's
-    # (`_cell_record`, #355).
+    # (`_judged`, #355).
     _run_stamps: list[str | None] | None = None
+    # The run a loaded sweep's multirun.yaml names (None: none, or a
+    # workflow that ran here), by which `_judged` takes each record.
+    _latest_run_id: str | None = None
     output_subdir: str | None = None
 
     # List of all the dirs that the multirun writes to; sorted by job-num
@@ -6430,6 +6490,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # The stamps belong to the dirs a load found: reset with them, here,
         # not before a launch that may raise and leave the loaded dirs.
         self._run_stamps = None
+        self._latest_run_id = None
 
         for job in self.jobs:
             _hydra_cfg = job.hydra_cfg
@@ -6547,8 +6608,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         manifest.interpolated = getattr(self, "_interpolated_decision", None)
         manifest.save()
         self._manifest = manifest
-        # The run is recorded: the completed cells a resume set aside are
-        # each in its own dir again, or no longer this sweep's.
+        # The run is recorded: the completed cells a resume set aside that a
+        # dir records completed again go; those that may be the only copy of
+        # their result (a dead job's failure recorded over it, a dir another
+        # cell took) stay for a later resume.
         from ._sweep_io import clear_displaced
 
         clear_displaced(self.working_dir)
@@ -6713,14 +6776,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def _judged(self, i: int):
         """How job dir ``i``'s status record is taken, read now, by the one
-        judgement every reader of a sweep takes (`_sweep_io.judge_record`):
-        whether it stands for the dir's cell (not when it is older than the
-        dir's hydra.yaml and another run's: the job died before its first
-        record, #355), and whether the cell is keyed by the record's combo
-        (a record of a run beside another run's snapshot: the driver
-        recorded a job that ended before its runner started, and could not
-        write this run's snapshot). A workflow that ran in-process judges
-        none: its jobs wrote these records."""
+        judgement every reader of a sweep takes (`_sweep_io.judge_record`,
+        with the run the sweep's multirun.yaml names): whether it stands for
+        the dir's cell (not when it is another run's than the dir's
+        hydra.yaml names, and older than that file or beside the latest
+        run's: the job died before its first record, #355), and whether the
+        cell is keyed by the record's combo (the latest run's record beside
+        another run's snapshot: the driver recorded a job that ended before
+        its runner started, and could not write this run's snapshot). A
+        workflow that ran in-process judges none: its jobs wrote these
+        records."""
         from ._sweep_io import judge_record
 
         dirs = self.multirun_working_dirs or ()
@@ -6732,13 +6797,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if loaded and self.output_subdir is not None
             else None
         )
-        return judge_record(dir_, snapshot)
-
-    def _cell_record(self, i: int) -> tuple[dict | None, bool]:
-        """Job dir ``i``'s status record, read now, and whether it is another
-        run's than the one its hydra.yaml names (`_judged`)."""
-        judged = self._judged(i)
-        return judged.record, not judged.stands
+        return judge_record(dir_, snapshot, latest_run=self._latest_run_id)
 
     def _job_choices(self, i: int) -> dict | None:
         """``runtime.choices`` for job ``i``, when jobs align with cfgs.
@@ -6807,7 +6866,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._target_dir_multirun_overrides = None
         self._loaded_job_choices = None
         self._job_metrics_by_index = None
+        self._job_keys_by_index = None
         self._run_stamps = None
+        self._latest_run_id = None
         # Unset until the job directories and their configs are read:
         # `to_xarray` and `load_metrics` reload when it is None, so a load that
         # fails partway is retried, not half-reused.
@@ -6824,11 +6885,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # a dir of its own, which a reload keyed by combo would take for the
         # latest run's, where the run itself, `show` and the export give the
         # latest run's value.
+        latest_run = hydra_run_stamp(multirun_cfg)
         job_dirs = latest_run_dirs(
             self.working_dir,
             [x.parent for x in self.working_dir.glob(f"**/*/{self.output_subdir}")],
             output_subdir=self.output_subdir,
-            run_id=hydra_run_stamp(multirun_cfg),
+            run_id=latest_run,
         )
         if not job_dirs:
             if self.output_subdir is None:
@@ -6894,6 +6956,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self.multirun_working_dirs = job_dirs
         self._loaded_job_choices = _sort_x_by_k(list(_choices), _job_nums)
         self._run_stamps = stamps
+        self._latest_run_id = latest_run
         self.cfgs = cfgs
 
         if metrics_filename is not None:
@@ -6933,7 +6996,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             for combo in itertools.product(*values)
         ]
 
-    def _record_cells_without_result(self, job_metrics: list[Any] | None) -> None:
+    def _record_cells_without_result(
+        self, job_metrics: list[Any] | None, judged: list | None = None
+    ) -> None:
         """Rebuild `failures` and `skipped` for a sweep loaded from disk.
 
         `.run()` records them as it collects each job, and `to_xarray` turns them
@@ -6949,6 +7014,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         A job dir without a status sidecar (from before sidecars) takes its
         status from the sweep manifest when the manifest lists that dir, and
         otherwise counts as completed, as `load_metrics` would load it.
+
+        ``judged`` is each dir's `_judged`, as `load_metrics` took it when it
+        loaded the metrics (read here when None). The key each dir's cell
+        takes is kept for `to_xarray`, which keys the loaded metrics by it:
+        one judgement of each record, read once, decides both which cell a
+        dir holds and whose metrics it gives.
         """
         from ._resume import STATUS_FILE
         from ._sweep_io import MANIFEST_FILE, Manifest, combo_key
@@ -6968,12 +7039,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             no_sidecar_counts = True
         else:
             no_sidecar_counts = False
-        for i, (dir_, cfg, metrics) in enumerate(
-            zip(self.multirun_working_dirs, self.cfgs, job_metrics, strict=True)
+        if judged is None:
+            judged = [self._judged(i) for i in range(len(self.cfgs))]
+        self._job_keys_by_index = {}
+        for i, (dir_, cfg, metrics, judgement) in enumerate(
+            zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
         ):
-            judged = self._judged(i)
-            sidecar, another_runs = judged.record, not judged.stands
-            stale = judged.keyed_by_record
+            sidecar, another_runs = judgement.record, not judgement.stands
+            stale = judgement.keyed_by_record
             try:
                 if stale:
                     # This run's record beside an earlier run's snapshot, of
@@ -6989,6 +7062,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     job_key = combo_key(self._job_combo(grid_combo, i))
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
                 continue  # other axes; its grid cell then counts as without result
+            self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353).
             job_keys[key] = job_key
             if another_runs:
@@ -7107,6 +7181,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._resume import wrote_no_metrics
         from ._sweep_io import METRICS_FILE
 
+        # Each record judged once (`_judged`), for loading its metrics here
+        # and for keying the cell they belong to.
+        judged = [self._judged(i) for i in range(len(self.multirun_working_dirs))]
         job_metrics: list[Any] = []
         for i, dir_ in enumerate(self.multirun_working_dirs):
             # A cell recorded 'failed' or 'skipped' (fail-soft, `sample=`, or an
@@ -7116,8 +7193,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # its (expected) missing files. A cell still 'running' or 'pending'
             # (a sweep reloaded mid-run, or killed mid-cell) has no result yet
             # either; `_record_cells_without_result` records it as not run. So
-            # has a cell whose record is another run's (`_cell_record`).
-            record, another_runs = self._cell_record(i)
+            # has a cell whose record is another run's (`_judged`).
+            record, another_runs = judged[i].record, not judged[i].stands
             status = (record or {}).get("status")
             if another_runs or status in (
                 "failed",
@@ -7171,7 +7248,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # and drop data cached from an earlier load so `to_xarray` rebuilds
             # it from these metrics and the two agree.
             self._metrics_by_combo = {}
-            self._record_cells_without_result(job_metrics)
+            self._record_cells_without_result(job_metrics, judged)
 
         return self.metrics
 
@@ -7311,15 +7388,24 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if not self._metrics_by_combo and self.cfgs:
             n_jobs = len(self.cfgs)
             aligned = getattr(self, "_job_metrics_by_index", None)
+            # A loaded sweep's cell keys, as its records were judged
+            # (`_record_cells_without_result`): a dir keyed by its record
+            # gives its metrics to the record's cell, not to the cell its
+            # snapshot's config names, which that judgement lists as not run.
+            keys = getattr(self, "_job_keys_by_index", None) or {}
             if aligned is not None and len(aligned) == n_jobs:
                 for i, (cfg, per_job) in enumerate(
                     zip(self.cfgs, aligned, strict=True)
                 ):
                     if per_job:
-                        combo = self._combo_of_cfg(
-                            cfg, choices=self._job_choices(i), i=i
-                        )
-                        self._metrics_by_combo[combo_key(combo)] = per_job
+                        key = keys.get(i)
+                        if key is None:
+                            key = combo_key(
+                                self._combo_of_cfg(
+                                    cfg, choices=self._job_choices(i), i=i
+                                )
+                            )
+                        self._metrics_by_combo[key] = per_job
             elif all(len(col) == n_jobs for col in self.metrics.values()):
                 for i, cfg in enumerate(self.cfgs):
                     per_job = {k: col[i] for k, col in self.metrics.items()}

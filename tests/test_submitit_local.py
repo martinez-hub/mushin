@@ -723,6 +723,122 @@ def test_a_resume_runs_again_a_cell_whose_dead_job_the_run_could_not_keep(tmp_pa
     assert len(_job_dirs(wd)) == submitted + 1
 
 
+@pytest.mark.parametrize("delay", [None, "3"], ids=["together", "rank-1-later"])
+def test_every_task_of_a_job_reuses_the_cell_the_job_settles(
+    tmp_path, monkeypatch, delay
+):
+    """A completed cell whose config reads the environment, resumed on jobs
+    of two tasks: the driver leaves the reuse to the job, and each task
+    reuses the cell from what the resume set aside, whichever starts first
+    and however much later the other (as on another node), so the cell
+    stays completed with its result, and nothing set aside stays once the
+    run has saved its manifest.
+
+    Regression: unreleased (R01): the first task removed the set-aside entry
+    once it had recorded the reuse, so a task that reached the cell after it
+    found none, went on to compute, and failed taking the first task's reuse
+    record for its attempt's; the run then failed the cell and deleted its
+    result."""
+    wd = tmp_path / "s"
+    sweep = dict(seed=multirun([1]), p="${oc.env:HOME}", working_dir=str(wd))
+    first = tasks.record_pid_with.run(**sweep)
+    if delay is not None:
+        monkeypatch.setenv("MUSHIN_TEST_RANK1_DELAY", delay)
+    again = tasks.record_pid_with.run(
+        resume=True,
+        on_error="nan",
+        launcher="submitit_local",
+        launcher_config={"timeout_min": 1, "tasks_per_node": 2},
+        **sweep,
+    )
+    assert tasks.record_pid_with.workflow.failures == []
+    assert again["pid"].values.tolist() == first["pid"].values.tolist()
+    assert _status(wd / "0") == "completed"
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(wd, "mushin_metrics.json")
+    assert reloaded.to_xarray()["pid"].values.tolist() == first["pid"].values.tolist()
+    assert not (wd / ".mushin").exists()
+
+
+@pytest.mark.parametrize("taken", ["cache", "resume"])
+def test_a_job_that_fails_a_cell_it_took_leaves_where_it_took_it_from(
+    tmp_path, monkeypatch, taken
+):
+    """A job of two tasks takes its cell's result rather than computing it
+    (a `cache_dir` entry another run wrote, or a resume's earlier record),
+    and its second task dies on the way: the run fails the cell, so its dir
+    says failed and holds no metrics (#406), but the cache entry, which
+    this job did not write, stays, and so does a resume's earlier result,
+    set aside: a later run takes either again, computing nothing.
+
+    Regression: unreleased (a sibling of R01): the failed job's first task's
+    record was taken for a result it computed, so the cache entry its key
+    names, another run's, was deleted with it."""
+    cache = tmp_path / "cache"
+    wd = tmp_path / ("b" if taken == "cache" else "a")
+    sweep = dict(seed=multirun([1]), p="${oc.env:HOME}", cache_dir=str(cache))
+    tasks.record_pid_with.run(working_dir=str(tmp_path / "a"), **sweep)
+    monkeypatch.setenv("MUSHIN_TEST_RANK1_DIES", "1")
+    with pytest.warns(UserWarning, match=r"failed: \['seed=1'\]"):
+        tasks.record_pid_with.run(
+            working_dir=str(wd),
+            resume=taken == "resume",
+            on_error="nan",
+            launcher="submitit_local",
+            launcher_config={"timeout_min": 1, "tasks_per_node": 2},
+            **sweep,
+        )
+    assert _status(wd / "0") == "failed"
+    assert not (wd / "0" / "mushin_metrics.json").exists()
+    assert len(list(cache.glob("*/mushin_metrics.json"))) == 1
+    monkeypatch.delenv("MUSHIN_TEST_RANK1_DIES")
+    tasks.record_pid_with.run(working_dir=str(wd), resume=True, **sweep)
+    record = json.loads((wd / "0" / "mushin_cell_status.json").read_text())
+    assert record["status"] == "completed" and record["reused"] == taken
+
+
+def test_a_resume_whose_jobs_die_before_they_start_keeps_what_it_could_reuse(
+    tmp_path, monkeypatch
+):
+    """A resume under ``on_error="nan"`` whose jobs end before their runners
+    start (a pending job cancelled, a node lost) for completed cells whose
+    config reads the environment, which the driver leaves to the jobs: the
+    run fails the cells, and their dirs, `show` and a reload say so, but
+    the results the resume could have reused stay set aside, through a
+    resume that leaves one of the cells out of its grid too, so a resume of
+    them all reuses them, computing nothing.
+
+    Regression: unreleased (R03): the dead job's record replaced the cell's
+    earlier result in its dir, and the manifest save then removed what the
+    resume had set aside, the only copy left: every completed result of the
+    sweep was gone, and the next resume computed them all again."""
+    wd = tmp_path / "s"
+    sweep = dict(
+        seed=multirun([0, 1]),
+        p="${oc.env:HOME}",
+        working_dir=str(wd),
+        overrides=[tasks.DIE_BEFORE_START],
+        **LOCAL,
+    )
+    first = tasks.record_pid_with.run(**sweep)
+    monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "0,1")
+    with pytest.warns(UserWarning, match="2 run"):
+        tasks.record_pid_with.run(resume=True, on_error="nan", **sweep)
+    assert [_status(wd / n) for n in "01"] == ["failed", "failed"]
+    assert {r["status"] for r in mushin.show(wd).rows} == {"failed"}
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(wd, "mushin_metrics.json")
+    assert sorted(f["combo"] for f in reloaded.failures) == ["seed=0", "seed=1"]
+
+    monkeypatch.delenv("MUSHIN_TEST_DIE_BEFORE_START")
+    narrower = tasks.record_pid_with.run(
+        resume=True, **{**sweep, "seed": multirun([0])}
+    )
+    assert narrower["pid"].values.tolist() == first["pid"].values.tolist()[:1]
+    again = tasks.record_pid_with.run(resume=True, **sweep)
+    assert again["pid"].values.tolist() == first["pid"].values.tolist()  # reused
+    assert again["v"].values.tolist() == [0.0, 1.0]
+    assert not (wd / ".mushin").exists()
+
+
 def test_each_jobs_snapshot_names_the_run_its_record_does(tmp_path):
     """#355: a reload tells a record an earlier run left from this run's by
     the run its job's hydra.yaml names."""

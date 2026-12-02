@@ -18,6 +18,7 @@ import math
 import os
 import tempfile
 import types
+import warnings
 from collections import UserDict
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
@@ -29,7 +30,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from omegaconf import ListConfig, OmegaConf
 
-from mushin import _sweep_io
+from mushin import _sweep_io, multirun
 from mushin._resume import (
     STATUS_FILE,
     ResumeContext,
@@ -457,6 +458,61 @@ def test_a_manifest_with_a_field_of_another_type_degrades_like_a_damaged_one(
 
     completed = _PriorCells.from_manifest(Manifest.from_cell_status(root, ["x"]))
     assert completed.completed == {combo_key({"x": 0}): "0"}
+
+
+class _Halves(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(v=x + 0.5)
+
+
+@_SETTINGS
+@given(
+    entry=st.fixed_dictionaries(
+        {"dir": _json_values, "status": _json_values},
+        optional={"others": _json_values, "error": _json_values},
+    )
+)
+@example(entry={"dir": 7, "status": "completed"})  # the reported case
+@example(entry={"dir": "0", "status": "completed", "others": "01"})
+@example(entry={"dir": "", "status": "completed"})
+def test_a_manifest_cell_entry_of_another_type_degrades_like_a_damaged_one(
+    tmp_path, entry
+):
+    """A manifest's cell entry whose fields hold any JSON (a hand edit,
+    another tool's file) reads field by field as mushin writes them: each
+    field of another type reads as absent alone; a resume of the sweep
+    under ``on_error="nan"`` then never raises over it, and the other cells'
+    entries stand.
+
+    Regression: unreleased (R15): a cell entry whose ``dir`` was a number
+    made the resume raise TypeError for the whole sweep, before any job
+    ran."""
+    root = _fresh(tmp_path)
+    _Halves().run(x=multirun([1, 2]), working_dir=str(root))
+    for d in ("0", "1"):  # a sweep from before records: its manifest says
+        (root / d / STATUS_FILE).unlink()
+    manifest = json.loads((root / MANIFEST_FILE).read_text())
+    manifest["cells"]["x=1"] = entry
+    (root / MANIFEST_FILE).write_text(json.dumps(manifest))
+
+    loaded = Manifest.load_or_new(root, ["x"]).cells
+    for v in loaded.values():
+        assert isinstance(v.get("dir", "-"), str) and v.get("dir", "-")
+        assert isinstance(v.get("status", ""), str)
+        assert isinstance(v.get("error", ""), str)
+        others = v.get("others", [])
+        assert isinstance(others, list) and all(isinstance(o, str) for o in others)
+    for field, value in entry.items():  # what fits is read as written
+        if field in loaded["x=1"]:
+            assert loaded["x=1"][field] == value
+    assert loaded["x=2"] == manifest["cells"]["x=2"]  # the others stand
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wf = _Halves()
+        wf.run(x=multirun([1, 2]), working_dir=str(root), resume=True, on_error="nan")
+    assert wf.to_xarray()["v"].values.tolist() == [1.5, 2.5]
 
 
 @_SETTINGS

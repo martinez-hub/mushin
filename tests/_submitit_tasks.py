@@ -21,9 +21,34 @@ from omegaconf import OmegaConf
 import mushin
 from mushin.workflows import MultiRunMetricsWorkflow
 
+# In a job of several tasks, the second (global rank 1) starts this many
+# seconds after the first when `MUSHIN_TEST_RANK1_DELAY` says so, as the tasks
+# of a multi-node job do: here, on import, which a task does when it
+# unpickles its task from this module, before mushin's runner starts.
+if os.environ.get("SUBMITIT_LOCAL_GLOBALID") == "1" and os.environ.get(
+    "MUSHIN_TEST_RANK1_DELAY"
+):
+    import time
+
+    time.sleep(float(os.environ["MUSHIN_TEST_RANK1_DELAY"]))
+# ... or dies there, before its runner starts, when `MUSHIN_TEST_RANK1_DIES`
+# is set, as a task on a lost node does: the first task runs on alone.
+if os.environ.get("SUBMITIT_LOCAL_GLOBALID") == "1" and os.environ.get(
+    "MUSHIN_TEST_RANK1_DIES"
+):
+    os._exit(9)
+
 
 @mushin.sweep
 def record_pid(seed):
+    return dict(v=float(seed), pid=float(os.getpid()))
+
+
+@mushin.sweep
+def record_pid_with(seed, p):
+    """`record_pid` with a parameter a test sets to an interpolation that
+    reads the environment (`${oc.env:HOME}`), which mushin's submitit
+    driver leaves to each cell's job to settle."""
     return dict(v=float(seed), pid=float(os.getpid()))
 
 

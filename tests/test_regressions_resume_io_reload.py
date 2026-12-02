@@ -101,9 +101,13 @@ class _Cell:
 @dataclass
 class _Model:
     """The sweep as the docs describe it. Every sweep has the same number of
-    cells, so each run rewrites every cell dir (dir i holds job i's cell)."""
+    cells, so each run rewrites every cell dir (dir i holds job i's cell).
+    ``held`` are the results a resume set aside that no dir records
+    completed any more (another cell's job took the dir): a later resume
+    reuses them too."""
 
     dirs: list[_Cell] = field(default_factory=list)
+    held: dict[int, _Cell] = field(default_factory=dict)
 
     def run(self, step: _Step) -> list[int]:
         """Apply ``step``; return the cells whose task it calls, in order."""
@@ -114,13 +118,12 @@ class _Model:
             # so a later resume can tell which cells were left out.
             rng = random.Random(f"{n}:{step.sample}:0")
             sampled = set(rng.sample(range(n), step.sample))
-        # A resume reuses each cell its prior run completed, wherever the
-        # resume's grid puts it.
-        completed = (
-            {c.x: c for c in self.dirs if c.status == "completed"}
-            if step.resume
-            else {}
-        )
+        # A resume sets aside, and reuses, each cell its prior run
+        # completed, wherever the resume's grid puts it, and each an earlier
+        # resume set aside that no dir has recorded completed since.
+        if step.resume:
+            self.held.update({c.x: c for c in self.dirs if c.status == "completed"})
+        completed = dict(self.held) if step.resume else {}
         calls, started, new = [], False, []
         for i, x in enumerate(step.grid):
             if sampled is not None and i not in sampled:
@@ -141,6 +144,12 @@ class _Model:
                     value = None if outcome == "none" else _value(x)
                     new.append(_Cell(x, "completed", value))
         self.dirs = new
+        # What was set aside goes once a dir records its cell completed.
+        self.held = {
+            x: c
+            for x, c in self.held.items()
+            if not any(d.x == x and d.status == "completed" for d in new)
+        }
         return calls
 
 
@@ -292,6 +301,14 @@ def _check_dirs(wd: Path, model: _Model) -> None:
 @example(  # #254: a reloaded sweep reports its failed and skipped cells
     steps=[_Step([1, 2, 3], {1: "ok", 2: "fail", 3: "ok"}, budget=True)]
 )
+@example(  # a resume leaves cells out, whose dirs other cells take; a later
+    # resume brings them back, and reuses what the first set aside (R03)
+    steps=[
+        _Step([1, 2], {1: "ok", 2: "ok"}),
+        _Step([3, 4], {3: "ok", 4: "fail"}, resume=True),
+        _Step([4, 1], {4: "ok", 1: "fail"}, resume=True),
+    ]
+)
 def test_a_reload_gives_what_the_run_gave_over_any_sequence_of_sweeps(tmp_path, steps):
     """Over any sequence of sweeps of one grid size into one working_dir
     (fresh runs and resumes, cells that complete, return None or fail, cells
@@ -299,6 +316,9 @@ def test_a_reload_gives_what_the_run_gave_over_any_sequence_of_sweeps(tmp_path, 
     cells it must compute, its cell dirs each describe their own cell, and
     its dataset, failures, skipped cells and completeness equal the model's;
     so does a reload of the directory with `load_from_dir`.
+
+    A resume never loses a completed result: one it set aside stays until a
+    dir records its cell completed again.
 
     Regression: 0.20.0 (f88fe4f, #360): an earlier sweep's metrics stayed in
     a cell whose task returned None, and a reload took them. Regression:
@@ -359,12 +379,24 @@ def test_a_resume_reuses_every_completed_cell_wherever_the_grid_moves_it(
 
 
 # Where a resume can be killed while it has completed cells set aside: in a
-# job of its own (one that computes), while the driver sets them aside, after
-# a job reused a cell but before its set-aside entry went, and after the run
-# saved its manifest but before the entries went.
-_KILL_POINTS = st.sampled_from(
-    ["job", "set_aside", "remove_displaced", "clear_displaced"]
-)
+# job of its own (one that computes), while the driver sets them aside,
+# before any file write of the run (a record, a metrics file, the manifest:
+# between a reused cell's metrics file and its record, say), and after the
+# run saved its manifest but before the entries went. `_atomic_write_text`
+# is the one function every record, metrics file and manifest is written by.
+_KILL_POINTS = st.sampled_from(["job", "set_aside", "write", "clear_displaced"])
+_KILLED_AT = {"set_aside": "set_aside", "write": "_atomic_write_text"}
+
+
+def _completed_on_disk(wd: Path, x: int) -> bool:
+    """Whether a cell dir of ``wd`` holds a completed record of cell x."""
+    return any(
+        (record := read_cell_status(d)) is not None
+        and record.get("status") == "completed"
+        and record.get("combo") == {"x": x}
+        for d in wd.iterdir()
+        if d.name.isdigit()
+    )
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 10))
@@ -373,18 +405,29 @@ _KILL_POINTS = st.sampled_from(
     added=st.lists(st.sampled_from(range(10, 13)), min_size=1, max_size=2, unique=True),
     order=st.randoms(use_true_random=False),
     point=_KILL_POINTS,
-    nth=st.integers(0, 2),
+    nth=st.integers(0, 16),
 )
 @example(grid=[1, 2], added=[10], order=random.Random(0), point="job", nth=0)
+# R02: x=1 moves into dir 1, which holds x=2's record; the resume is killed
+# between the files of x=1's reuse there (its grid stays [10, 1, 2]).
+@example(grid=[1, 2], added=[10], order=random.Random(5), point="write", nth=4)
+@example(grid=[1, 2], added=[10], order=random.Random(5), point="write", nth=5)
 def test_a_resume_killed_with_cells_set_aside_loses_none_of_them(
     tmp_path, monkeypatch, grid, added, order, point, nth
 ):
     """A resume that moves completed cells in the grid, killed at any point
-    while it holds them set aside (in a job, while setting them aside, after
-    reusing one, or after saving its manifest), loses none of them: the next
-    resume of the same grid runs only the added cells that did not complete
-    before the kill, gives every cell its own result, and leaves nothing set
-    aside once it has saved its manifest."""
+    while it holds them set aside (in a job, while setting them aside,
+    before any of its file writes, or after saving its manifest), loses none
+    of them and gives none another's result: the next resume of the same
+    grid runs only the added cells that did not complete before the kill,
+    gives every cell its own result, and leaves nothing set aside once it
+    has saved its manifest.
+
+    Regression: unreleased (R02): a kill between a reused cell's metrics
+    file and its record, in a dir that held another cell's completed record,
+    left that record beside the reused cell's metrics; the next resume set
+    them aside over the other cell's good entry, and reused them as that
+    cell's result, for that run and every reload after it."""
     from mushin import _sweep_io
 
     wd = _fresh(tmp_path)
@@ -392,12 +435,13 @@ def test_a_resume_killed_with_cells_set_aside_loses_none_of_them(
     resumed = [*added, *grid]
     order.shuffle(resumed)
     plan = {x: "ok" for x in resumed}
-    calls_before = 0  # set_aside/remove_displaced calls before the kill
+    calls_before = 0  # calls of the killed function before the kill
     if point == "job":
         killed = [x for x in resumed if x in added][min(nth, len(added) - 1)]
         plan[killed] = "kill"
     else:
-        real = getattr(_sweep_io, point)
+        name = _KILLED_AT.get(point, point)
+        real = getattr(_sweep_io, name)
 
         def kill_at_nth(*args, **kwargs):
             nonlocal calls_before
@@ -406,14 +450,15 @@ def test_a_resume_killed_with_cells_set_aside_loses_none_of_them(
             calls_before += 1
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(_sweep_io, point, kill_at_nth)
+        monkeypatch.setattr(_sweep_io, name, kill_at_nth)
     killed_run = _Step(resumed, plan, resume=True)
     try:
         _launch(wd, killed_run)
     except _Killed:
         pass
     monkeypatch.undo()
-    done = [x for x in _CALLS if plan[x] == "ok"]  # computed before the kill
+    # The added cells the killed run completed, as its dirs record them.
+    done = [x for x in added if _completed_on_disk(wd, x)]
 
     _launch(wd, _Step(resumed, {x: "ok" for x in resumed}, resume=True))
     assert sorted(_CALLS) == sorted(x for x in added if x not in done)
@@ -449,18 +494,72 @@ def _two_grids(draw):
     return draw(grid), draw(grid), draw(st.sets(st.integers(0, n - 1), min_size=1))
 
 
+def _newer_than(path: Path, files: list[Path]) -> None:
+    """Give ``files`` a time a second after ``path``'s, as a copy that does
+    not keep file times (``cp -r``) can, when it copies them after it."""
+    t = path.stat().st_mtime_ns + 10**9
+    for f in files:
+        os.utime(f, ns=(t, t))
+
+
+def test_a_dir_keyed_by_its_record_gives_that_cell_its_metrics(tmp_path):
+    """The latest run's completed record beside an earlier run's Hydra
+    snapshot (a config of another cell), the record the newer: the dir holds
+    the cell its record names, by the one judgement every reader takes
+    (`judge_record`), so a reload gives that cell the dir's metrics, as
+    `show` lists it, and counts it run, never NaN and run at once.
+
+    Regression: unreleased (R09): the reload counted the record's cell as
+    run, but keyed the dir's metrics by the snapshot's config, so the cell
+    read NaN while the sweep read complete."""
+    import mushin
+
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step([1, 2], {1: "ok", 2: "ok"}))
+    earlier = wd.parent / f"{wd.name}-hydra"
+    shutil.copytree(wd / "1" / ".hydra", earlier)
+    _launch(wd, _Step([3, 4], {3: "ok", 4: "ok"}))
+    shutil.rmtree(wd / "1" / ".hydra")
+    shutil.copytree(earlier, wd / "1" / ".hydra")
+    _newer_than(wd / "1" / ".hydra" / "hydra.yaml", [wd / "1" / STATUS_FILE])
+
+    back = _Planned().load_from_dir(wd, METRICS_FILE)
+    got = _seen(back, [3, 4])
+    assert got["values"] == {3: _value(3), 4: _value(4)}, got
+    assert got["skipped"] == set() and got["failed"] == set() and got["complete"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rows = mushin.show(wd).rows
+    assert {r["x"]: r["v"] for r in rows} == {3: _value(3), 4: _value(4)}
+
+
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))
-@given(case=_two_grids())
-@example(case=([1], [2], {0}))  # another cell's record and metrics
-@example(case=([1, 2], [1, 2], {1}))  # the same cell's, from an earlier run
-def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, case):
+@given(case=_two_grids(), copied=st.booleans())
+@example(case=([1], [2], {0}), copied=False)  # another cell's record and metrics
+@example(case=([1, 2], [1, 2], {1}), copied=False)  # the same cell's, earlier
+@example(case=([1, 2], [3, 4], {1}), copied=True)  # R09
+@example(case=([1, 2], [1, 2], {1}), copied=True)
+def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(
+    tmp_path, case, copied
+):
     """In a working_dir a second sweep reused, a cell whose job died after
     Hydra wrote its snapshot and before the cell recorded anything (the
-    earlier sweep's record and metrics still there, older than the snapshot)
-    reloads as NaN and not run, while every other cell keeps its result.
+    earlier sweep's record and metrics still there, older than the
+    snapshot, or newer, as a copy of the sweep that did not keep file
+    times leaves them) reloads as NaN and not run, while every other cell
+    keeps its result; `show` lists the same cells of the latest run, with
+    the same values, and the earlier record, when it is the newer, as a row
+    of the run it names (as it lists a late job's record), never the latest
+    run's.
 
     Regression: 0.20.0 (a839f9f, #362): the reload took the earlier sweep's
-    record and metrics as the dead cell's, keyed under its config."""
+    record and metrics as the dead cell's, keyed under its config.
+    Regression: unreleased (R09): copied without file times, the reload
+    gave the dead cell the earlier record's metrics, and when that record
+    was another cell's listed the dead cell as not run in the same breath,
+    while `show` listed the earlier sweep's cell as the latest run's."""
+    import mushin
+
     first, second, dead = case
     n = len(first)
     wd = _fresh(tmp_path)
@@ -477,7 +576,8 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, c
             (d / name).unlink(missing_ok=True)
         for name, content in earlier[i].items():
             (d / name).write_bytes(content)
-        _older_than(d / ".hydra" / "hydra.yaml", [d / n_ for n_ in earlier[i]])
+        age = _newer_than if copied else _older_than
+        age(d / ".hydra" / "hydra.yaml", [d / n_ for n_ in earlier[i]])
     _older_than(wd / "0" / ".hydra" / "hydra.yaml", [wd / MANIFEST_FILE])
 
     back = _Planned().load_from_dir(wd, METRICS_FILE)
@@ -489,6 +589,16 @@ def test_a_cell_whose_job_died_after_its_snapshot_reloads_as_not_run(tmp_path, c
         else:
             assert got["values"][x] == _value(x), (i, x, got)
     assert got["failed"] == set()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        shown = mushin.show(wd)
+    late = [first[i] for i in dead] if copied else []
+    assert sorted((r["x"], r["v"]) for r in shown.rows) == sorted(
+        [(x, _value(x)) for i, x in enumerate(second) if i not in dead]
+        + [(x, _value(x)) for x in late]
+    )
+    assert shown.progress.earlier == len(late)
+    assert shown.progress.completed == len(second) - len(dead)
 
 
 @settings(_SETTINGS, max_examples=min(settings.default.max_examples, 25))

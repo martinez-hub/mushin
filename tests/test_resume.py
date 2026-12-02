@@ -623,6 +623,62 @@ def test_a_resume_whose_config_cannot_be_resolved_runs_the_cell(
         assert float(wf.to_xarray()["v"].squeeze()) == 0.2
 
 
+@pytest.mark.parametrize("then", ["changed", "unresolved"])
+def test_a_record_without_fingerprints_is_not_reused_over_a_refused_one(
+    tmp_path, monkeypatch, then
+):
+    """A sweep from before fingerprints, resumed by a mushin that records
+    them on a narrower grid (its cell is reused into another dir, under the
+    resume's fingerprint), then resumed under another lr, or one that cannot
+    be resolved: the cell's fingerprinted record is refused, and its older
+    record without fingerprints, which cannot be checked, is not reused in
+    its place. The cell runs (or fails, when its config cannot be
+    resolved), and the refusal is warned about.
+
+    Regression: unreleased (R06): the record without fingerprints was
+    reused, in silence, and stamped with the new lr's fingerprint, so every
+    later resume under that lr kept the old lr's result; and a config that
+    cannot be resolved was reused rather than run (the rule of
+    `test_a_resume_whose_config_cannot_be_resolved_runs_the_cell`)."""
+    import warnings
+
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    monkeypatch.delenv("MUSHIN_TEST_UNSET_VAR", raising=False)
+    calls = []
+
+    class T(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, lr):
+            calls.append((x, lr))
+            return dict(v=x * lr)
+
+    wd = str(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        T().run(x=multirun([1, 2, 3, 4]), lr=1.0, working_dir=wd)
+        for record in tmp_path.glob(f"*/{STATUS_FILE}"):  # before fingerprints
+            data = json.loads(record.read_text())
+            for key in ("config_hash", "code_hash", "code_deps"):
+                data.pop(key, None)
+            record.write_text(json.dumps(data))
+        T().run(x=multirun([4]), lr=1.0, working_dir=wd, resume=True)
+    assert calls == [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)]  # x=4 reused
+    lr = 2.0 if then == "changed" else "${oc.env:MUSHIN_TEST_UNSET_VAR}"
+    wf = T()
+    with pytest.warns(UserWarning) as caught:
+        wf.run(x=multirun([4]), lr=lr, working_dir=wd, resume=True, on_error="nan")
+    said = " ".join(str(w.message) for w in caught)
+    if then == "changed":
+        assert "completed under a different config" in said, said
+        assert calls[-1] == (4, 2.0)
+        assert wf.to_xarray()["v"].values.tolist() == [8.0]
+    else:
+        assert "its config could not be resolved" in said, said
+        assert len(calls) == 4 and not wf.is_complete
+
+
 def test_a_resume_reuses_a_completed_cell_that_returned_none(tmp_path):
     """#373: a cell whose task returned None wrote no metrics file, and its
     record says so (#364): a resume reuses it rather than running it again.

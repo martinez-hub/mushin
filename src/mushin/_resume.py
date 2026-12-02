@@ -78,6 +78,7 @@ def write_cell_status(
     restart: int = 0,
     is_resume: bool | None = None,
     last_ckpt: str | None = None,
+    reused: str | None = None,
 ) -> None:
     """Atomically write this cell's status sidecar into its own dir.
 
@@ -119,7 +120,13 @@ def write_cell_status(
     requeue keeps the job's id). ``is_resume`` and ``last_ckpt`` (the
     checkpoint's path, relative to the cell's dir) are the resume context the
     attempt's first task decided, which the job's other tasks adopt
-    (`build_resume_context`)."""
+    (`build_resume_context`).
+
+    ``reused``, for a completed cell whose result this attempt took rather
+    than computed, says where from: ``"resume"`` (an earlier record of the
+    cell) or ``"cache"`` (a ``cache_dir`` entry). A job that fails such a
+    cell (a task of several died) then leaves that result where it was:
+    this attempt did not write the cache entry (`_TaskRunner._remove_cache_entry`)."""
 
     payload: dict[str, Any] = {
         "status": status,
@@ -154,6 +161,8 @@ def write_cell_status(
         payload["is_resume"] = bool(is_resume)
     if last_ckpt is not None:
         payload["last_ckpt"] = last_ckpt
+    if reused in ("resume", "cache"):
+        payload["reused"] = reused
     # A record that replaces another cell's marks the checkpoints that cell
     # left in the dir; this cell is never handed one of them, and its later
     # records carry the mark (#355). So does one of this cell under another
