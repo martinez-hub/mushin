@@ -2929,21 +2929,34 @@ def test_a_metrics_file_a_cell_wrote_and_lost_still_raises(tmp_path):
     assert "earlier mushin version" not in str(info.value)
 
 
-def _from_before_runs(wd: Path, *, no_flag: str | None = None) -> None:
-    """Make the sweep in ``wd`` one a release before 0.20 wrote: no run
-    named in its multirun.yaml, its snapshots or its records (the three came
-    in one release, and a record that names no run beside a snapshot of the
-    latest run is no record of that run's), and, in dir ``no_flag``, no flag
-    for a task that returned None."""
+#: The fields a cell's record held in 0.19.0 (`write_cell_status` at that
+#: tag): run ids, snapshot stamps, the `no_metrics` flag, the `metrics`
+#: digest and `job_id` all came in 0.20.0.
+_RECORD_FIELDS_0_19 = (
+    "status",
+    "combo",
+    "attempt",
+    "config_hash",
+    "code_hash",
+    "code_deps",
+    "job_num",
+    "choices",
+    "budget_id",
+)
+
+
+def _from_before_runs(wd: Path) -> None:
+    """Make the sweep in ``wd`` one 0.19.0 wrote: no run named in its
+    multirun.yaml or its snapshots, and records of 0.19.0's fields alone (a
+    record that names no run beside a snapshot of the latest run is no
+    record of that run's)."""
     for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
         lines = path.read_text().splitlines(keepends=True)
         path.write_text("".join(ln for ln in lines if "mushin_run_id" not in ln))
     for path in wd.glob("*/mushin_cell_status.json"):
         record = json.loads(path.read_text())
-        record.pop("run_id", None)
-        if path.parent.name == no_flag:
-            del record["no_metrics"]
-        path.write_text(json.dumps(record))
+        kept = {k: v for k, v in record.items() if k in _RECORD_FIELDS_0_19}
+        path.write_text(json.dumps(kept))
 
 
 def test_a_record_from_before_the_flag_still_raises_with_a_hint(tmp_path):
@@ -2951,7 +2964,7 @@ def test_a_record_from_before_the_flag_still_raises_with_a_hint(tmp_path):
     None, so it cannot tell that from a lost file: a reload raises, and says
     why."""
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    _from_before_runs(tmp_path, no_flag="1")
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="No files.*earlier mushin version"):
         _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
 
