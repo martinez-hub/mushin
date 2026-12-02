@@ -1,6 +1,7 @@
 import math
 import signal
 import threading
+import warnings
 from decimal import Decimal
 
 import numpy as np
@@ -703,16 +704,26 @@ def _numpy_value(draw):
     dtype = np.asarray(scalar).dtype
     if held == "array":
         return scalar, np.full(shape, scalar, dtype=dtype)
-    if held == "masked" and dtype.kind in "biuf":
+    if held == "masked" and dtype.kind in "biufmM":
         # A masked element has no value: it reads as NaN (np.ma.masked
-        # stands for it). An unmasked one is the scalar.
+        # stands for it). An unmasked one is the scalar, and a time is no
+        # number, masked or not.
         masked = draw(st.booleans())
         value = np.ma.masked_array(np.full(shape, scalar, dtype=dtype), mask=masked)
-        return (np.ma.masked if masked else scalar), value
+        return (np.ma.masked if masked and dtype.kind in "biuf" else scalar), value
     if held == "structured":
-        # A record of one field of the scalar's dtype, never a number.
+        # A record of one field of the scalar's dtype, never a number, masked
+        # or not.
         record = np.array([(scalar,)], dtype=[("field", dtype)])
-        return record[0], draw(st.sampled_from([record, record[0]]))
+        masked = draw(st.sampled_from([None, False, True]))
+        with warnings.catch_warnings():
+            # numpy's default fill value for a float16 field, 1e20, overflows
+            # it as numpy builds a masked record's fill value.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if masked is not None:
+                record = np.ma.masked_array(record, mask=[(masked,)])
+            value = draw(st.sampled_from([record, record[0]]))
+        return np.ma.getdata(record)[0], value
     boxed = np.empty(shape, dtype=object)
     boxed.reshape(-1)[0] = scalar
     return scalar, boxed
@@ -853,6 +864,8 @@ def _read_by_each_entry_point(value):
 # A longdouble past float64's range, where the platform has one: inf.
 @example(case=(_PAST_FLOAT64, _PAST_FLOAT64))
 @example(case=(_PAST_FLOAT64, np.array([_PAST_FLOAT64])))
+# A 0-d one, which the torchmetrics path read as inf (round 10).
+@example(case=(_PAST_FLOAT64, np.array(_PAST_FLOAT64)))
 # A void array, whose bytes compare_scores read as text ("1" as 1.0).
 @example(case=(np.void(b"1"), np.array([np.void(b"1")])))
 # A masked element (round 9, F4), which read as the data under its mask (0.0
@@ -870,6 +883,20 @@ def _read_by_each_entry_point(value):
     case=(
         np.array([(0.5,)], dtype=[("x", "f8")])[0],
         np.array([(0.5,)], dtype=[("x", "f8")])[0],
+    )
+)
+# A masked time or record (round 10, G5), which compare_scores and the
+# torchmetrics path read as NaN where _as_float refuses it.
+@example(
+    case=(
+        np.timedelta64(5, "ns"),
+        np.ma.masked_array(np.array([5], dtype="m8[ns]"), mask=[True]),
+    )
+)
+@example(
+    case=(
+        np.array([(1.0,)], dtype=[("a", "f8")])[0],
+        np.ma.masked_array(np.array([(1.0,)], dtype=[("a", "f8")]), mask=[(True,)]),
     )
 )
 # Text compare_scores reads: "1e400", which float() reads as inf, and "-inf".
@@ -897,7 +924,8 @@ def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
     void array's bytes as text. Round 8b (B8): it called the text "1e400"
     NaN or infinite. Round 9 (F4): a masked element read as the data under
     its mask (np.ma.masked as 0.0), and compare_scores left one out of its
-    system's mean; (F6) a record with a time field read as its count."""
+    system's mean; (F6) a record with a time field read as its count. Round
+    10 (G5): a masked time or record read as NaN but in _as_float."""
     scalar, value = case
     read = _read_by_each_entry_point(value)
     for entry, got in read.items():

@@ -97,6 +97,10 @@ def _prepared(v):
     data under the mask was read."""
     if isinstance(v, torch.Tensor) and not v.is_complex():
         return v.detach().to("cpu", torch.float64).numpy()
+    if isinstance(v, np.ma.MaskedArray) and (v.dtype.kind in "mM" or v.dtype.names):
+        # A time or a record is no number, masked or not: its data's
+        # scalars, which `_as_float` refuses, as it refuses the masked value.
+        return _prepared(v.data)
     if isinstance(v, np.ma.MaskedArray):
         if v.dtype.kind in "biuf":  # bool, int, float: NaN under the mask
             return v.astype(np.promote_types(v.dtype, np.float16)).filled(np.nan)

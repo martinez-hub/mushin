@@ -378,26 +378,38 @@ equals sign may be fullwidth (`score：0.8`), and a label may follow an
 underscore (`final_score: 0.8`) but not a letter or digit (`subscore:` is not
 a label). A label may name its scale before the colon: `Score (0-1): 0.75`
 reads 0.75, `Score out of 10: 7` reads 0.7, and another range
-(`Score (1-10): 7`) refuses a bare number, as a scale named elsewhere does. A
-Markdown heading `### Score` is read by the number on the next line.
+(`Score (1-10): 7`) refuses a bare number, as a scale named elsewhere does,
+unless another label states a 0-1 score: a judge that echoes its raw score
+and then states the 0-1 one (`Score (1-10): 8` then `Score: 0.8`) reads 0.8.
+A Markdown heading `### Score` is read by the number on the next line; a bare
+integer there is read only when it ends its clause (`1`, `1.`,
+`1 - fully correct`), since `1 issue found` is a count.
 
-A `score` with no colon, or followed by `is` or `of`, is a label too where it
-opens the reply or a line, after at most a `yes`/`no` and `a`, `the`, `my`,
-`final` or `overall` (`yes, score 0.2`, `the score is 0.8`, `a score of 0.2`,
-`My score is 0.8.`), and its number ends its clause, so a hedged reply's
-number is read rather than its verdict. Anywhere else it is prose and is not
-read: in `No, the answer does not deserve a score of 1.`,
-`Yes. A score of 0 would mean the answer is wrong.` and
-`Score: 0.8` followed by `Accuracy score 1, style score 0.6`, the verdict or
-the labelled score is the reply's; `a high score` states none.
+A `score` with no colon, or followed by `is` or `of`, is a label too when its
+line states nothing else: an optional lead, the label, the number, and then
+only closing punctuation or Markdown marks. The lead is any of `yes`, `no`,
+`overall`, `final`, `in summary`, an article (`a`, `an`, `the`) or a
+possessive (`my`, `our`, `your`, `his`, `her`, `its`, `their`), each with its
+punctuation and marks: `yes, score 0.2`, `the score is 0.8`,
+`Overall, the score is 0.8.` and `My final score is 0.8.` read, so a hedged
+reply's number is read rather than its verdict. With any other text on its
+line it is prose and is not read: in
+`No, the answer does not deserve a score of 1.`,
+`No. A score of 1, however, would require a citation.` and `Score: 0.8`
+followed by `Accuracy score 1, style score 0.6`, the verdict or the labelled
+score is the reply's, and `score 0.8 because it is good` is refused;
+`a high score` states none.
 
-A reply that is a JSON object with a top-level `score` key, as a JSON-mode
-judge writes it (in a code fence or not), is read by that value, a number or
-text read as above, and its other keys (its reasons) are not read:
-`{"score": 0.7, "reason": "..."}` reads 0.7. A reply with one
-`<score>...</score>` element is read by its content. Any line break, a
+A reply that opens with a JSON object with a top-level `score` key, as a
+JSON-mode judge writes it (in a code fence or not), is read by that value, a
+number or text read as above, and its other keys (its reasons) and any prose
+after it are not read: `{"score": 0.7, "reason": "..."}` reads 0.7. A reply
+with one `<score>...</score>` element is read by its content. A `score:` label
+elsewhere in such a reply must state the same score, or the reply is refused,
+and so is a JSON object that states its `score` key twice. Any line break, a
 Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line as
-`\n` does.
+`\n` does; a JSON reply is read as written first, since a JSON string may
+hold a Unicode line separator.
 
 A reply it cannot read as exactly one score raises a `ValueError` rather than
 being scored in part or guessed at:
