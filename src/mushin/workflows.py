@@ -733,6 +733,26 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
     return override, None
 
 
+def _written_as_literal(value: Any) -> bool:
+    """Whether ``value`` is built only of None, bool, int, float, str, list,
+    tuple and dict (each of that exact type, a dict's keys included): a
+    value a caller can write in code, so one equal to a run() keyword's
+    default, of its type, that run() takes as no value
+    (`BaseWorkflow._own_run_keywords`). A subclass's own ``run(tags=())``
+    has such a default too; a marker object, or a ``str`` subclass, does
+    not."""
+    if type(value) in (type(None), bool, int, float, str):
+        return True
+    if type(value) in (list, tuple):
+        return all(_written_as_literal(item) for item in value)
+    if type(value) is dict:
+        return all(
+            _written_as_literal(key) and _written_as_literal(item)
+            for key, item in value.items()
+        )
+    return False
+
+
 def _plain_value(item: Any) -> Any:
     """``item`` as a job reads it back when run() writes it
     (`_to_override_element`): a NumPy scalar as its Python scalar, an array,
@@ -4522,13 +4542,14 @@ class BaseWorkflow:
             # A run() of a subclass's own may not take `name` at all.
             default = self._own_run_defaults().get(name, _NOT_GIVEN)
             override = None
-            # Only a default a caller writes as a literal is labelled:
-            # `_own_run_keywords` takes a value equal to it, of its exact
-            # type, as none. `wait`'s default is a marker no caller writes
-            # (run() tells `wait=True` from it), the version base's is a
-            # str subclass no caller writes either, and no override hands
-            # a task the `zen` wrapper.
-            if type(default) in (type(None), bool, int, float, str):
+            # Labelled only where the ambiguity is: `_own_run_keywords`
+            # takes a caller's value equal to the default, of its exact
+            # type, as none, so a default a caller can write (a literal,
+            # `_written_as_literal`) that an override delivers. `wait`'s
+            # default is a marker no caller writes (run() tells `wait=True`
+            # from it), the version base's a str subclass no caller writes
+            # either, and no override hands a task the `zen` wrapper.
+            if _written_as_literal(default):
                 override, _ = _own_keyword_override(name, default)
             if override is None:
                 return f"{way}."
