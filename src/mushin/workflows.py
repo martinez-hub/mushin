@@ -4519,27 +4519,35 @@ class BaseWorkflow:
         """Job ``i``'s own overrides, parsed (`_cell_overrides`), and why
         not: ``(None, [one error per file])`` when its snapshot does not say
         them (`_sweep_io.job_override_texts`)."""
-        from ._sweep_io import job_override_texts
-
-        jobs = getattr(self, "jobs", None)
-        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
-            return self._parse_overrides(list(jobs[i].overrides)), []
-        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
-        texts, errors = job_override_texts(snapshot)
+        texts, errors = self._cell_override_texts(i)
         if texts is None:
             return None, errors
         return self._parse_overrides(texts), []
 
+    def _cell_override_texts(self, i: int) -> tuple[list[str] | None, list]:
+        """Job ``i``'s own overrides as its sweeper wrote them, and why not
+        (`_read_cell_overrides`): in a run, its JobReturn's; on a reload, its
+        snapshot's (`_sweep_io.job_override_texts`)."""
+        from ._sweep_io import job_override_texts
+
+        jobs = getattr(self, "jobs", None)
+        if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
+            return list(jobs[i].overrides), []
+        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
+        return job_override_texts(snapshot)
+
     def _own_grid_keys(self, judged: list) -> dict[int, str | None]:
         """``{job index: grid key}`` of each job dir no record of which
         stands (``judged``, each dir's `_judged`): the cell its job's own
-        overrides name in its snapshot (`_read_cell_overrides`), each swept
-        value matched to the element the sweep's override wrote, so the key
-        holds under any order its sweeper ran the jobs in (``shuffle()``) and
-        on an axis each job resolved for itself (#353). None for a dir whose
-        snapshot does not say, or names no cell of the grid: it names no
-        cell, never one guessed from its position or its config, and a
-        warning names each such dir as unreadable."""
+        overrides name in its snapshot (`_cell_override_texts`), each swept
+        override matched, as text, to the one the sweeper wrote for an
+        element (`_written_job_texts`), so the key holds under any order its
+        sweeper ran the jobs in (``shuffle()``), on an axis each job resolved
+        for itself (#353), and for a swept string its job reads back as
+        another type (``'2017'`` as 2017, which a ``str`` field takes back).
+        None for a dir whose snapshot does not say, or names no cell of the
+        grid: it names no cell, never one guessed from its position or its
+        config, and a warning names each such dir as unreadable."""
         from ._console import warn_best_effort
         from ._sweep_io import combo_key
 
@@ -4552,7 +4560,7 @@ class BaseWorkflow:
         if not wanted:
             return {}
         names = self._swept_param_names()
-        written = self._written_axes()
+        written = self._written_job_texts()
         coords = {
             n: self._sanitize_coordinate_for_xarray(self.multirun_task_overrides[n])
             for n in names
@@ -4560,10 +4568,13 @@ class BaseWorkflow:
         keys: dict[int, str | None] = {}
         unread: list[str] = []
         for i in wanted:
-            own, errors = self._read_cell_overrides(i)
+            own, errors = self._cell_override_texts(i)
             combo: dict | None = {} if own is not None else None
             for n in names if own is not None else ():
-                j = _index_of(written.get(n, []), own.get(n, _MISSING_SWEPT))
+                # The one element whose job text the job ran with; none, or
+                # two that wrote one text, name no cell.
+                hits = [j for j, text in enumerate(written.get(n, [])) if text in own]
+                j = hits[0] if len(hits) == 1 else None
                 if j is None or j >= len(coords[n]):
                     combo = None
                     break
@@ -4589,14 +4600,28 @@ class BaseWorkflow:
             )
         return keys
 
-    def _written_axes(self) -> dict[str, list]:
-        """``{swept name: its elements as the sweep's override wrote them}``,
-        in the grid's order (`_parse_overrides` reads a ``shuffle()`` sweep's
-        elements as written), their interpolations unresolved: what a job's
-        own override is matched against (`_own_grid_keys`)."""
+    def _written_job_texts(self) -> dict[str, list[str]]:
+        """``{swept name: the override its sweeper wrote for each element}``,
+        in the grid's order: what a job's own override is matched against
+        (`_own_grid_keys`), as text. Hydra's own reading of the sweep's
+        override, as its basic sweeper takes it (``key=`` and each element's
+        text from ``sweep_string_iterator``), its interpolations unresolved,
+        so the match never asks what type a job read its value back as.
+        Unshuffled: ``shuffle()`` only reorders the jobs, and the grid's
+        coordinates follow the order the elements were written in
+        (`_parse_overrides`)."""
         loaded = load_from_yaml(self.working_dir / "multirun.yaml")
-        parsed = self._parse_overrides(_raw_override_texts(loaded.hydra.overrides.task))
-        return {n: list(v) for n, v in parsed.items() if isinstance(v, multirun)}
+        texts: dict[str, list[str]] = {}
+        for raw in _raw_override_texts(loaded.hydra.overrides.task):
+            override = _override_parser().parse_overrides([raw])[0]
+            sweep = override.value()
+            if not isinstance(sweep, (ChoiceSweep, RangeSweep)):
+                continue  # not swept, or no grid axis (`_parse_overrides`)
+            sweep.shuffle = False  # this parse's own object: none else sees it
+            key = override.get_key_element()
+            name = key.split("+")[-1]
+            texts[name] = [f"{key}={t}" for t in override.sweep_string_iterator()]
+        return texts
 
     def _interpolated_names(self) -> dict[str, list]:
         """{swept name: the element of each of this run's cells} for the

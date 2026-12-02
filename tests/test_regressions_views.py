@@ -27,6 +27,7 @@ import re
 import shutil
 import tempfile
 import warnings
+from dataclasses import dataclass
 from pathlib import Path
 
 import hypothesis.strategies as st
@@ -1253,6 +1254,9 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
             for f in failures
             if "traceback" in f
         },
+        "mcp_hidden": {
+            f["combo"]: f["traceback_error"] for f in failures if "traceback_error" in f
+        },
     }
 
 
@@ -1261,12 +1265,13 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     zs=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     as_=st.lists(st.integers(1, 3), min_size=1, max_size=2, unique=True),
     fails=st.sets(st.tuples(st.integers(1, 3), st.integers(1, 3)), max_size=2),
-    layout=st.sampled_from(["before records", "0.20", "0.21, copied"]),
+    layout=st.sampled_from(["before records", "0.20", "0.21", "0.21, copied"]),
 )
-# F18: one failed, one completed; G10: as 0.20 left them; H8: as 0.21 left
-# them, copied without its files' times.
+# F18: one failed, one completed; G10: as 0.20 left them; H8, J13: as 0.21
+# left them, as written and copied without its files' times.
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="before records")
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.20")
+@example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.21")
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.21, copied")
 def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     tmp_path, zs, as_, fails, layout
@@ -1274,21 +1279,21 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     """A sweep as an earlier mushin left it: from before cell records (no
     records, no run named anywhere), as 0.20 did (records and snapshots
     name their run, the manifest none), or as 0.21 did (all name their
-    run), copied without its files' times; either way its error files have
-    no line naming their run. Every reader takes each cell alike, as a reload
-    reads it: `show`, the export and `diff` list the completed cells with
-    the reload's values and the failed ones failed, as the reload and the
-    MCP server's `get_failures` do, with the manifest's error and the
-    cell's own traceback (it dates between its snapshot and the manifest);
-    and the views keep the grid's column order (z, a).
+    run), as written or copied without its files' times; either way its
+    error files have no line naming their run. Every reader takes each cell
+    alike, as a reload reads it: `show`, the export and `diff` list the
+    completed cells with the reload's values and the failed ones failed, as
+    the reload and the MCP server's `get_failures` do, with the manifest's
+    error and the cell's own traceback, by its age alone (it dates between
+    its snapshot and the manifest, which a copy that lost the times no
+    longer shows: then no traceback is shown, saying why); and the views
+    keep the grid's column order (z, a).
 
     Regression: unreleased (round 9, F18): the views listed only the failed
     cells of a sweep from before records, which only the manifest's failure
     rule reached; (F19) a row only the manifest gives had its combo in the
     key's (alphabetical) order; (round 10, G10) a 0.20 sweep's failed
-    records had their tracebacks hidden as another run's; (round 11, H8) so
-    had a 0.21 sweep's, copied without its times, though the record and the
-    manifest name one run."""
+    records had their tracebacks hidden as another run's."""
     from _sweep_files import (
         as_before_records,
         as_mushin_0_20,
@@ -1313,6 +1318,7 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
         as_mushin_0_20(wd)
     else:
         as_mushin_0_21(wd)
+    if layout.endswith("copied"):
         copied_without_times(wd)
 
     said = _every_reader(wd, _Pair, ["z", "a"])
@@ -1327,10 +1333,16 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     assert set(said["reload_failed"]) == failed
     assert said["mcp"] == said["reload_failed"]
     assert all(e and e.startswith("RuntimeError('boom") for e in said["mcp"].values())
+    # An error file names no run here: it is the failure's by its age alone,
+    # which a copy that lost the files' times leaves undated (J13).
+    copied = layout.endswith("copied")
     assert said["mcp_tracebacks"] == {
         k: f"RuntimeError: {e[len('RuntimeError(') + 1 : -2]}"
         for k, e in said["mcp"].items()
+        if not copied
     }
+    assert set(said["mcp_hidden"]) == (set(said["mcp"]) if copied else set())
+    assert all("names no run" in why for why in said["mcp_hidden"].values())
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
         **{k: ("failed", None) for k in failed},
@@ -1343,6 +1355,20 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
 
 #: The x `_Shuffled`'s task fails at, set per example.
 _SHUFFLED_FAILS: set = set()
+#: Strings a `str` field sweeps that Hydra's choice() and shuffle() write
+#: bare, so each job's override reads back as another type, which the field
+#: takes back as the string ("1" as 1, "True" as True), beside one that
+#: reads back as itself; and two that do not reach the task as written
+#: ("1e3" as "1000.0"; "null" fails in its job), which run() refuses. "0" is
+#: what an earlier run swept, in the `late` layout.
+_STRINGS = ("0", "1", "1.0", "True", "a1", "1e3", "null")
+_REFUSED = ("1e3", "null")
+
+
+def _shuffled_value(x) -> float:
+    """The metric `_Shuffled`'s task reports for ``x``: its own number, or,
+    for a string, one of its own."""
+    return float(x) if isinstance(x, int) else float(_STRINGS.index(x))
 
 
 class _Shuffled(MultiRunMetricsWorkflow):
@@ -1350,35 +1376,73 @@ class _Shuffled(MultiRunMetricsWorkflow):
     def task(x):
         if x in _SHUFFLED_FAILS:
             raise RuntimeError(f"boom x={x}")
-        return dict(v=float(x))
+        return dict(v=_shuffled_value(x))
+
+
+@dataclass
+class _StrX:
+    x: str = "z"
+
+
+class _ShuffledStr(_Shuffled):
+    """`_Shuffled` over a ``str`` field, which takes back as a string a
+    swept value its job read as a number or a bool."""
+
+    def __init__(self):
+        super().__init__(eval_task_cfg=_StrX)
 
 
 @_SETTINGS
 @given(
-    xs=st.lists(st.integers(1, 9), min_size=2, max_size=4, unique=True),
+    xs=st.one_of(
+        st.lists(st.integers(1, 9), min_size=2, max_size=4, unique=True),
+        st.lists(st.sampled_from(_STRINGS[1:]), min_size=2, max_size=4, unique=True),
+    ),
     pick=st.integers(0, 3),
     damage=st.sampled_from(["none", "lost", "late", "before records"]),
+    shuffled=st.booleans(),
 )
-@example(xs=[1, 2, 3], pick=0, damage="lost")  # the reported inputs
-@example(xs=[1, 2, 3], pick=0, damage="before records")
-@example(xs=[1, 2, 3], pick=0, damage="late")
-def test_a_shuffled_sweep_reads_alike_in_every_reader(tmp_path, xs, pick, damage):
+@example(xs=[1, 2, 3], pick=0, damage="lost", shuffled=True)  # the reported inputs
+@example(xs=[1, 2, 3], pick=0, damage="before records", shuffled=True)
+@example(xs=[1, 2, 3], pick=0, damage="late", shuffled=True)
+# J11's: a str field swept with strings its jobs read back as numbers.
+@example(xs=["1", "1.0", "a1"], pick=1, damage="lost", shuffled=False)
+@example(xs=["1", "True", "a1"], pick=2, damage="before records", shuffled=False)
+@example(xs=["1", "True"], pick=0, damage="late", shuffled=True)
+@example(xs=["1", "1e3", "null"], pick=0, damage="none", shuffled=False)
+def test_a_shuffled_sweep_reads_alike_in_every_reader(
+    tmp_path, xs, pick, damage, shuffled
+):
     """A sweep over `shuffle(...)`, which Hydra's basic sweeper runs in a
-    random order, so its job numbers are no grid positions. One cell fails;
-    its dir then loses its record, or a late job of an earlier run writes
-    its own there, or the whole sweep is laid out as a mushin from before
+    random order, so its job numbers are no grid positions, or over run()'s
+    own `multirun`; of ints, or of strings on a ``str`` field that its jobs
+    read back as numbers or bools (Hydra's choice() and shuffle() write
+    them bare), which the field takes back as strings. One cell fails; its
+    dir then loses its record, or a late job of an earlier run writes its
+    own there, or the whole sweep is laid out as a mushin from before
     records left it. Every reader reads each dir as the cell its job's own
     overrides name: the reload's values and failures (with the manifest's
     error) are the cells' own, as `show`, the export, `diff` and the MCP
-    server's `get_failures` list them.
+    server's `get_failures` list them. A string that would not reach the
+    task as written, run() refuses.
 
     Regression: unreleased (round 11, H7): the reload keyed a dir with no
     record that stands by its job number as a grid position, so the failed
     cell was lost, and a sweep from before records read its values onto
-    other cells."""
+    other cells. (Round 12, J11): it matched a job's override to its
+    element by the type the job read it back as, so a string read back as
+    a number named no cell: the failed cell was lost, and a sweep from
+    before records lost every result."""
     from _sweep_files import as_before_records
     from mushin._sweep_io import METRICS_FILE
 
+    strings = isinstance(xs[0], str)
+    workflow = _ShuffledStr if strings else _Shuffled
+    if strings and set(xs) & set(_REFUSED):
+        with pytest.raises(ValueError, match="would not reach the task") as refused:
+            workflow().run(x=multirun(xs), working_dir=str(_fresh(tmp_path)))
+        assert all(repr(x) in str(refused.value) for x in set(xs) & set(_REFUSED))
+        return
     failing = xs[pick % len(xs)]
     wd = _fresh(tmp_path) / "s"
     _SHUFFLED_FAILS.clear()
@@ -1387,15 +1451,18 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(tmp_path, xs, pick, damage
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if damage == "late":
-                _Shuffled().run(x=multirun([0]), working_dir=str(wd))
+                workflow().run(x=multirun(["0" if strings else 0]), working_dir=str(wd))
                 held = {
                     n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)
                 }
-            _Shuffled().run(
-                overrides=[f"+x=shuffle({','.join(map(str, xs))})"],
-                working_dir=str(wd),
-                on_error="nan",
-            )
+            if shuffled:
+                # A key of the str field's config, else one added to none.
+                key = "x" if strings else "+x"
+                written = ",".join(map(_to_override_element, xs))
+                overrides = [f"{key}=shuffle({written})"]
+                workflow().run(overrides=overrides, working_dir=str(wd), on_error="nan")
+            else:
+                workflow().run(x=multirun(xs), working_dir=str(wd), on_error="nan")
     finally:
         _SHUFFLED_FAILS.clear()
     (cell,) = [
@@ -1414,17 +1481,18 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(tmp_path, xs, pick, damage
     elif damage == "before records":
         as_before_records(wd)
 
-    said = _every_reader(wd, _Shuffled, ["x"])
+    said = _every_reader(wd, workflow, ["x"])
     error = f"RuntimeError('boom x={failing}')"
-    done = {f"x={x}": float(x) for x in xs if x != failing}
+    done = {combo_key({"x": x}): _shuffled_value(x) for x in xs if x != failing}
     assert said["reload"] == done
-    assert said["reload_failed"] == said["mcp"] == {f"x={failing}": error}
+    assert said["reload_failed"] == said["mcp"] == {combo_key({"x": failing}): error}
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
-        f"x={failing}": ("failed", None),
+        combo_key({"x": failing}): ("failed", None),
     }
+    earlier = combo_key({"x": "0" if strings else 0})
     assert said["show_others"] == (
-        {"x=0": ("completed", 0.0)} if damage == "late" else {}
+        {earlier: ("completed", 0.0)} if damage == "late" else {}
     )
     assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
     assert said["diff"] == sorted(said["show"])

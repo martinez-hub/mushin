@@ -296,11 +296,11 @@ def _scan(
             # it. One that cannot names no cell in any reader: no row the
             # manifest gives, and its grid cell is not run. A dir with no
             # snapshot at all is no job's, as a reload finds them: nothing
-            # to warn of.
+            # to warn of. Its files are read within --root, as the dir's own.
             if not (d / sub).is_dir():
                 names_none = True
             else:
-                texts, why = job_override_texts(d / sub)
+                texts, why = job_override_texts(d / sub, within=within)
                 if texts is None:
                     names_none = True
                     unnamed.append(
