@@ -23,9 +23,12 @@ _TOKEN = (
 # number (`0.5.3`, `0,8`, `8/10/2`, `1_000`, and `.5..5`, whose second number
 # starts with its point), an `e` and a sign or a number (`1e-`, `0e.5`), or a
 # range: a dash (an en or em dash, a minus sign or a hyphen) and a number,
-# blanks allowed around the dash (`0.8-0.9`, `0.8 – 0.9`).
+# spaces or tabs allowed around the dash (`0.8-0.9`, `0.8 – 0.9`), but not a
+# line break, which a list item may follow ("score: 0.9\n- 2 small issues").
 _DASHES = "\\-\u2010\u2011\u2012\u2013\u2014\u2212"
-_STOPS = rf"(?![0-9]|[.,/_]\.?[0-9]|e(?:[+-]|\.?[0-9])|\s*[{_DASHES}]\s*[+-]?\.?[0-9])"
+_STOPS = (
+    rf"(?![0-9]|[.,/_]\.?[0-9]|e(?:[+-]|\.?[0-9])|[ \t]*[{_DASHES}][ \t]*[+-]?\.?[0-9])"
+)
 _SCORE = re.compile(_TOKEN + _STOPS)
 # A `score:` (or `score =`) label; `\b`, so "underscore: 5" is not one.
 _LABEL = re.compile(r"\bscore\s*[:=]\s*")

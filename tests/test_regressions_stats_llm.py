@@ -262,6 +262,7 @@ def test_a_returned_score_is_a_whole_maximal_numeric_run_never_a_prefix(
         ("score: -0", 0.0),
         ("score: 0.8 and again score: 8/10", 0.8),
         ("yes, score: 0.2", 0.2),
+        ("score: 0.9\n- 2 small issues", 0.9),  # a list item, not a range
         ("yes; underscore: 7", 1.0),  # `underscore:` is not a `score:` label
         ("score: 1e-999999999", 0.0),  # exact, and 10**-999999999 not computed
     ],
