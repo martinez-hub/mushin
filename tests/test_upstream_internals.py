@@ -1,15 +1,15 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen,
-submitit, Lightning and the standard library's `logging`, and the helpers in
-`mushin._hydra` that keep it working across their releases.
+submitit, Lightning, torch and the standard library's `logging`, and the
+helpers in `mushin._hydra` that keep it working across their releases.
 
 `src/mushin/_hydra.py` holds those uses where it can. The few that stay
 elsewhere are listed in `ALLOWED`, each with the reason, and the scan below
 fails on any use not listed and on a listed one that is gone, so the next
-upstream release has one list to check. Lightning's stay in
+upstream release has one list to check. Lightning's and torch's stay in
 `mushin.lightning`: `_hydra.py` is imported by `import mushin`, which must not
-load Lightning.
+load either.
 """
 
 from __future__ import annotations
@@ -73,6 +73,12 @@ UPSTREAM = (
 #: and the like, which mushin's objects may use for theirs.
 STDLIB = ("logging",)
 
+#: Packages scanned by resolution alone too, as ``logging`` is: torch's
+#: classes define private fields under names too common to flag off any
+#: object (``_timeout``, ``_world``), so a use is found only by what a name
+#: resolves to (``distributed_c10d._world``).
+BY_RESOLUTION = STDLIB + ("torch",)
+
 #: Each upstream internal used outside `mushin._hydra`, by file, and why it
 #: stays there.
 ALLOWED: dict[str, dict[str, str]] = {
@@ -125,6 +131,16 @@ ALLOWED: dict[str, dict[str, str]] = {
         "overrides to choose how its ranks start; the reattach mixin sets "
         "its own there (tests/test_lightning_launchers.py fails when DDP's "
         "or FSDP's strategy stops having either).",
+        "torch.distributed.distributed_c10d._world": "torch's count of the "
+        "process groups a process has named (`_world.group_count`), which "
+        "`init_process_group` advances before its rendezvous and does not "
+        "give back when the rendezvous fails: read before rank 0's group "
+        "forms, and set back when it did not, or the process's next group (a "
+        "sweep's next cell) is named apart from its ranks' and never forms. "
+        "Reached under a guard that warns where it is gone; torch has no "
+        "public way to reset it "
+        "(tests/test_regressions_launchers_lightning.py pins the leak, and "
+        "fails once torch gives the count back itself).",
         **dict.fromkeys(
             ("._checkpoint_connector", "._select_ckpt_path"),
             "Lightning's resolution of a stage's `ckpt_path` (\"best\", "
@@ -145,7 +161,9 @@ ALLOWED: dict[str, dict[str, str]] = {
 
 
 def _is_upstream(module: str) -> bool:
-    return any(module == u or module.startswith(f"{u}.") for u in UPSTREAM + STDLIB)
+    return any(
+        module == u or module.startswith(f"{u}.") for u in UPSTREAM + BY_RESOLUTION
+    )
 
 
 def _private(dotted: str) -> bool:
@@ -563,6 +581,38 @@ def test_the_scan_finds_a_logging_internal_however_it_is_reached(tmp_path):
         "logging.getLogger()._cache",
         "logging._StderrHandler",
     }
+
+
+def test_the_scan_finds_a_torch_internal_by_resolution_alone(tmp_path):
+    """torch joins the scan as ``logging`` does: a private name found by
+    what it resolves to (an import, an attribute chain, a ``getattr``), and
+    a private attribute read off any other object left alone."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import torch
+            from torch import distributed
+            from torch.distributed import distributed_c10d
+            from torch.distributed.distributed_c10d import _get_default_group
+
+            distributed_c10d._world.group_count
+            getattr(distributed_c10d, "_world", None)
+            distributed.distributed_c10d._store_based_barrier
+            torch._C
+            distributed.is_initialized()
+            strategy._timeout
+            self._world
+            """
+        )
+    )
+    assert _private_uses(probe, _foreign_private_names()) == {
+        "torch.distributed.distributed_c10d._world",
+        "torch.distributed.distributed_c10d._get_default_group",
+        "torch.distributed.distributed_c10d._store_based_barrier",
+        "torch._C",
+    }
+    assert "torch" not in UPSTREAM and _is_upstream("torch.distributed")
 
 
 def test_logging_is_scanned_by_resolution_alone():

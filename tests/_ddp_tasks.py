@@ -257,3 +257,17 @@ class FailsToBuildInChild(SimpleLightningModule):
 
         if CHILD_RANK_ENV in os.environ:
             raise FileNotFoundError("weights.pt, relative to the child's dir")
+
+
+def module_cell_0s_child_cannot_import(seed: int) -> SimpleLightningModule:
+    """The cell's module, built by name on every rank. In the child ranks of
+    the cell whose ``seed`` is 0 it imports a module that is not there, as
+    a child that cannot import the user's module does: that child fails
+    before it joins the process group."""
+    import os
+
+    from mushin.lightning.launchers import CHILD_RANK_ENV
+
+    if seed == 0 and CHILD_RANK_ENV in os.environ:
+        import mushin_tests_no_such_user_module  # noqa: F401
+    return SimpleLightningModule()

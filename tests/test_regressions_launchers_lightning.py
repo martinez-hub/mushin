@@ -569,6 +569,7 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
     the whole task. And `_subprocess_call` marks the ranks it starts, with
     the stage they run."""
     import socket
+    from datetime import timedelta
 
     import torch
     from lightning_fabric.plugins.environments import LightningEnvironment
@@ -597,14 +598,24 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
         strategy.set_world_ranks()  # global rank 1, started by rank 0
         strategy._configure_launcher()
         assert strategy.launcher is None
+        closing_step, met = strategy._end_stage_together, []
+
+        def end_stage_together(ours):
+            met.append(ours)
+            closing_step(ours)
+
+        strategy._end_stage_together = end_stage_together
         with _rank_0_store(environment) as store:
             store.set(L._stage_end_key("the-stage", 0), "ended")  # rank 0's
             if fails:
                 strategy.on_exception(ValueError("this rank's stage failed"))
             strategy.teardown()
-            met = store.check([L._stage_end_key("the-stage", 1)])
+            if met:
+                # Its key is the last it sends the store, with no reply
+                # awaited (rank 0 polls for it): wait for it to land.
+                store.wait([L._stage_end_key("the-stage", 1)], timedelta(seconds=30))
         L._MUSHIN_SET_ENV.clear()
-    assert met is meets
+    assert met == ([None] if meets else [])
 
     # The marks, in the environment of a rank `_subprocess_call` starts.
     got = {}
@@ -758,7 +769,8 @@ def test_a_childs_connect_gives_up_once_rank_0_has_died(monkeypatch):
         strategy._rank_0_lives = lives
         strategy._end_stage_together(None)
         assert looks  # its first connect failed, and it tried again
-        assert stores[0].check([L._stage_end_key("the-stage", 1)])
+        # Its key is the last it sends, with no reply awaited: it lands.
+        stores[0].wait([L._stage_end_key("the-stage", 1)], timedelta(seconds=30))
 
     # Dead: its connect fails, and it does not try again.
     strategy = _child_strategy(monkeypatch, _free_port(), timeout=timedelta(seconds=30))
@@ -905,6 +917,224 @@ def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
     assert paths[-1] == "given-path"
     assert all(os.path.isabs(path) for path in paths[:-1])
     assert got["env"][L.RANK_0_PID_ENV] == str(os.getpid())
+
+
+_GROUP_NAME_CONTRACT = """
+import os
+import socket
+import subprocess
+import sys
+from datetime import timedelta
+
+import torch
+import torch.distributed as dist
+
+import mushin.lightning.launchers as L
+
+
+def free_port():
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        return str(free.getsockname()[1])
+
+
+os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=free_port())
+before = L._group_count()
+try:  # rank 1 never joins
+    dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=3))
+except Exception as exc:
+    print("RAISED", type(exc).__name__, flush=True)
+print("FORMED", dist.is_initialized(), flush=True)
+print("LEAKED", L._group_count() - before, flush=True)
+if sys.argv[1] == "put-back":
+    L._put_back_group_count(before)
+os.environ["MASTER_PORT"] = free_port()
+rank_1 = subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import torch, torch.distributed as dist; from datetime import timedelta; "
+        "dist.init_process_group('gloo', rank=1, world_size=2, "
+        "timeout=timedelta(seconds=30)); t = torch.ones(1); dist.all_reduce(t); "
+        "dist.destroy_process_group()",
+    ]
+)
+dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=30))
+total = torch.ones(1)
+dist.all_reduce(total)
+print("SUM", total.item(), flush=True)
+dist.destroy_process_group()
+print("RANK 1", rank_1.wait(timeout=60), flush=True)
+"""
+
+
+@pytest.mark.parametrize("put_back", [True, False], ids=["put-back", "left"])
+def test_torch_leaks_a_group_name_on_a_failed_rendezvous(tmp_path, put_back):
+    """The contract mushin's group-count reset rests on, over gloo, in a
+    process of its own: a rendezvous that fails (rank 1 never joins) forms
+    no group but advances torch's count of process groups by one, so the
+    process's next group is named apart from a fresh rank's and does not
+    form (``left``: rank 0's next init fails at its timeout); with the count
+    put back (`_put_back_group_count`), the next group, with a fresh
+    process as rank 1, forms and reduces.
+
+    When torch gives the count back itself, ``LEAKED 1`` fails here (in the
+    latest-deps job first), and the reset can go."""
+    import subprocess
+    import sys
+
+    script = tmp_path / "group_name_contract.py"
+    script.write_text(_GROUP_NAME_CONTRACT, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, str(script), "put-back" if put_back else "left"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+    )
+    out = [line for line in done.stdout.splitlines() if line[:1].isupper()]
+    assert out[:3] == ["RAISED DistStoreError", "FORMED False", "LEAKED 1"], (
+        done.stdout + done.stderr
+    )
+    if put_back:
+        assert out[3:] == ["SUM 2.0", "RANK 1 0"], done.stdout + done.stderr
+    else:
+        assert "SUM 2.0" not in out, done.stdout
+
+
+@pytest.mark.parametrize(
+    ("formed", "readable"),
+    [(False, True), (True, True), (False, False)],
+    ids=["no-group", "group-formed", "count-unreadable"],
+)
+def test_a_failed_rendezvous_puts_torchs_group_count_back(
+    monkeypatch, formed, readable
+):
+    """When rank 0's process group fails to form (its rendezvous raises),
+    the strategy's `setup_environment` sets torch's count of process groups
+    back to what it was, and re-raises; not where a group exists (torch
+    named it, and destroys it as it should). Where the installed torch has
+    no count where mushin reads it, rank 0 says so once and goes on.
+
+    Regression: unreleased (found in review): a sweep run in the driver's
+    process whose cell's rank never joined failed every later cell at the
+    strategy's `timeout`, its group named apart from its ranks'."""
+    import warnings
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+    from pytorch_lightning.strategies import DDPStrategy
+    from torch.distributed import DistStoreError, distributed_c10d
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    monkeypatch.setattr(distributed_c10d._world, "group_count", 5)
+    monkeypatch.setattr(L, "_WARNED_NO_GROUP_COUNT", False)
+    group = {"formed": False}
+    monkeypatch.setattr(L.distributed, "is_initialized", lambda: group["formed"])
+    if not readable:
+        monkeypatch.setattr(L, "_group_count", lambda: None)
+
+    def rendezvous_fails(self):
+        distributed_c10d._world.group_count += 1  # as init_process_group does
+        group["formed"] = formed
+        raise DistStoreError("Timed out after 3 seconds waiting for clients.")
+
+    monkeypatch.setattr(DDPStrategy, "setup_environment", rendezvous_fails)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            group["formed"] = False
+            with pytest.raises(DistStoreError, match="waiting for clients"):
+                strategy.setup_environment()
+    said = [str(w.message) for w in seen if "count of process groups" in str(w.message)]
+    if not readable:
+        assert len(said) == 1  # once, however many failures
+        assert distributed_c10d._world.group_count == 7
+    elif formed:
+        assert said == [] and distributed_c10d._world.group_count == 7
+    else:
+        assert said == [] and distributed_c10d._world.group_count == 5
+
+
+def test_a_child_on_windows_watches_rank_0s_process_through_kernel32(monkeypatch):
+    """On Windows a child rank watches rank 0's own process, by the pid
+    rank 0 handed down, through kernel32 by ctypes: `OpenProcess` with
+    `SYNCHRONIZE`, `WaitForSingleObject(handle, 0)` polled (rank 0 lives
+    while it times out; a wait that fails counts as an end, or a child
+    could try a store it cannot reach for ever), `CloseHandle` once the
+    watch is collected, each
+    with its types declared so a 64-bit handle goes through whole. Only the
+    plumbing runs here (kernel32 is stood in for); CI's Windows legs run
+    the real thing (`test_a_child_sees_rank_0s_process_die`)."""
+    import ctypes
+    import gc
+    from ctypes import wintypes
+
+    import mushin.lightning.launchers as L
+
+    handle = 0x7FFF_DEAD_BEEF  # past 32 bits: a C int would cut it
+    calls, kernels, waited = [], [], {"result": 0x102}  # WAIT_TIMEOUT
+
+    class _Function:
+        def __init__(self, name, result):
+            self.name, self.result = name, result
+            self.argtypes = self.restype = None
+
+        def __call__(self, *args):
+            calls.append((self.name, *args))
+            return self.result(*args)
+
+    class _Kernel32:
+        def __init__(self, name, use_last_error=False):
+            assert name == "kernel32"
+            opened = handle if not kernels else None  # the second: gone
+            self.OpenProcess = _Function("OpenProcess", lambda *a: opened)
+            self.WaitForSingleObject = _Function(
+                "WaitForSingleObject", lambda *a: waited["result"]
+            )
+            self.CloseHandle = _Function("CloseHandle", lambda *a: 1)
+            kernels.append(self)
+
+    monkeypatch.setattr(L.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "WinDLL", _Kernel32, raising=False)
+    monkeypatch.setenv(L.RANK_0_PID_ENV, "4242")
+    lives = L._rank_0_watch()
+    (kernel32,) = kernels
+    assert kernel32.OpenProcess.argtypes == (
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    )
+    assert kernel32.OpenProcess.restype is wintypes.HANDLE
+    assert kernel32.WaitForSingleObject.argtypes == (wintypes.HANDLE, wintypes.DWORD)
+    assert kernel32.WaitForSingleObject.restype is wintypes.DWORD
+    assert kernel32.CloseHandle.argtypes == (wintypes.HANDLE,)
+    assert calls == [("OpenProcess", 0x00100000, False, 4242)]
+    assert lives() is True
+    waited["result"] = 0xFFFFFFFF  # WAIT_FAILED: it cannot be watched
+    assert lives() is False
+    waited["result"] = 0  # WAIT_OBJECT_0: rank 0's process has ended
+    assert lives() is False
+    assert calls[1:] == [("WaitForSingleObject", handle, 0)] * 3
+    del lives
+    gc.collect()
+    assert calls[-1] == ("CloseHandle", handle)
+
+    # A rank 0 already gone: no handle, so it has ended.
+    calls.clear()
+    assert L._rank_0_watch()() is False
+    assert calls == [("OpenProcess", 0x00100000, False, 4242)]
 
 
 class _Running(_Child):
@@ -1074,6 +1304,83 @@ def test_rank_0s_closing_step_fails_on_a_rank_that_did_not_end(monkeypatch, how)
             strategy._end_stage_together(launcher)
         assert store.check([L._stage_end_key("the-stage", 0)])  # rank 0's key
     assert launcher._in_stage == [child]  # not taken back: the stage failed
+
+
+@pytest.mark.parametrize(
+    ("code", "key_after", "ends"),
+    [(0, 0.2, True), (0, 3.0, False), (0, None, False), (1, None, False)],
+    ids=["clean-key-soon", "clean-key-late", "clean-no-key", "error-no-key"],
+)
+def test_rank_0_gives_a_cleanly_exited_childs_key_a_grace(
+    monkeypatch, code, key_after, ends
+):
+    """At the closing step, a child that exited cleanly with its key not yet
+    in the store gets a short grace (`_KEY_GRACE`) for it to land: its key
+    is the last it sends the store, with no reply awaited, so its process
+    can be gone before the store has taken it. A key that lands within the
+    grace ends the stage; one that lands later, or never, fails it, naming
+    the child. A child that exited with an error gets no grace.
+
+    Regression: unreleased (found in review): rank 0 judged the child by
+    one look, and could fail a stage that had ended on every rank where the
+    store had not yet taken the child's key."""
+    import socket
+    import threading
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    # Far apart from the key's delays, so that load decides nothing.
+    monkeypatch.setattr(L, "_KEY_GRACE", 30.0 if ends else 1.0)
+    looked, timers = [], []
+    key_lands = L._key_lands
+
+    def recording_key_lands(store, key):
+        # The child's key lands only once rank 0 has found it exited
+        # without it, ``key_after`` seconds into the grace.
+        looked.append(key)
+        if key_after is not None and not timers:
+            timers.append(threading.Timer(key_after, store.set, (key, "ended")))
+            timers[0].start()
+        return key_lands(store, key)
+
+    monkeypatch.setattr(L, "_key_lands", recording_key_lands)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    environment = LightningEnvironment()
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=environment,
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    child = _Child(4801, None, False)
+    child.returncode = code  # it has exited
+    launcher = _launcher_with(child)
+    key = L._stage_end_key("the-stage", 1)
+    with _rank_0_store(environment):
+        try:
+            if ends:
+                strategy._end_stage_together(launcher)
+                assert launcher._in_stage == []  # taken back: the stage ended
+            else:
+                with pytest.raises(
+                    RuntimeError,
+                    match=rf"rank 1 \(pid 4801\) exited with code {code} before it "
+                    "ended the stage",
+                ):
+                    strategy._end_stage_together(launcher)
+        finally:
+            for timer in timers:
+                timer.join()
+    assert looked == ([] if code else [key])
 
 
 def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
@@ -1254,6 +1561,7 @@ def test_the_closing_step_opens_its_store_as_a_build_without_libuv_can(
     HydraDDP or HydraFSDP run failed with "use_libuv was requested but
     PyTorch was built without libuv support"."""
     import socket
+    from datetime import timedelta
     from unittest import mock
 
     import torch
@@ -1312,7 +1620,8 @@ def test_the_closing_step_opens_its_store_as_a_build_without_libuv_can(
         child.set_world_ranks()
         store.set(L._stage_end_key("a-child-stage", 0), "ended")
         child._end_stage_together(None)
-        assert store.check([L._stage_end_key("a-child-stage", 1)])
+        # Its key is the last it sends, with no reply awaited: it lands.
+        store.wait([L._stage_end_key("a-child-stage", 1)], timedelta(seconds=30))
 
         # A child's report that its stage failed.
         trainer = mock.MagicMock()
@@ -1320,8 +1629,7 @@ def test_the_closing_step_opens_its_store_as_a_build_without_libuv_can(
         trainer.global_rank = 1
         L._ReportStageFailure().on_exception(trainer, None, ValueError("bad batch"))
         key = L._stage_failed_key("a-child-stage", 1)
-        assert store.check([key])
-        assert store.get(key).decode() == "ValueError: bad batch"
+        assert store.get(key).decode() == "ValueError: bad batch"  # waits for it
 
 
 @pytest.mark.parametrize(

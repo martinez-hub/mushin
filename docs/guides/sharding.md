@@ -117,9 +117,14 @@ Lightning's, which SIGKILLs it.
   which waits for every rank up to the strategy's `timeout` (30 minutes by
   default) and which nothing can cut short; mushin says so as soon as the
   rank exits, naming it and the bound, and the stage fails when the
-  rendezvous times out. The ranks rank 0 starts run in the job's output dir
-  with rank 0's `sys.path` ahead of their own `PYTHONPATH`, so they import
-  what rank 0 imports (a module in a file next to your script, say).
+  rendezvous times out. A later job in the same process (a sweep's next
+  cell) forms its group as usual: torch counts the process groups it names,
+  a failed rendezvous advances that count without giving it back, and the
+  next group would then be named apart from its ranks' and never form, so
+  mushin sets the count back. The ranks rank 0 starts run in the job's
+  output dir with rank 0's `sys.path` ahead of their own `PYTHONPATH`, so
+  they import what rank 0 imports (a module in a file next to your script,
+  say).
 - A rank that passes the closing step, then exits with an error (a failing
   end hook, a crash at exit), or is still running 60 seconds after the stage
   returned (it is killed): rank 0 names it, by rank and pid, in the error

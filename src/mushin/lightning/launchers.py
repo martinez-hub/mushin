@@ -60,6 +60,12 @@ _DESTROY_TIMEOUT = 10.0
 # (`_RankObserver`), and rank 0, at a stage's closing step, at their keys.
 _OBSERVER_PERIOD = 0.5
 _CLOSING_POLL = 0.1
+# How long rank 0, at the closing step, waits for the key of a child that
+# exited cleanly without it there: the key is the last a child sends the
+# store, with no reply awaited (it may not read the store once rank 0 can
+# see its key, `_end_stage_together`), so the store may not have taken it
+# yet when its process has already exited.
+_KEY_GRACE = 2.0
 # A child rank's wait for rank 0 at the stage's closing step: no bound in
 # practice. It errors at once if rank 0's process, which serves the store,
 # dies (its connection closes); one that died before the child connected is
@@ -198,20 +204,102 @@ def _rank_0_watch() -> Callable[[], bool]:
     subreaper), so ``os.getppid()`` changes. On Windows it never changes
     (the pid may even be reused), and a venv's ``python.exe`` starts the
     interpreter as a child of its own, so the parent is not rank 0: rank
-    0's process, by the pid it gave (`RANK_0_PID_ENV`), is watched through
-    a handle opened now, which keeps that pid from being reused, as
-    `multiprocessing` watches a parent."""
+    0's own process, by the pid it gave (`RANK_0_PID_ENV`), is watched
+    (`_windows_process_watch`)."""
     if sys.platform != "win32":
         parent = os.getppid()
         return lambda: os.getppid() == parent
-    import _winapi
+    return _windows_process_watch(int(os.environ.get(RANK_0_PID_ENV) or os.getppid()))
 
-    pid = int(os.environ.get(RANK_0_PID_ENV) or os.getppid())
-    try:
-        handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
-    except OSError:  # rank 0's process is already gone
+
+# kernel32's access right to wait on a process, and what a wait that has not
+# seen the process end returns.
+_SYNCHRONIZE = 0x00100000
+_WAIT_TIMEOUT = 0x00000102
+
+
+def _windows_process_watch(pid: int) -> Callable[[], bool]:
+    """Whether process ``pid`` still runs, on Windows, through kernel32 (a
+    public API, by ctypes): a handle to the process, opened now with
+    ``OpenProcess(SYNCHRONIZE, False, pid)``, which keeps the pid from being
+    reused while it is held; ``WaitForSingleObject(handle, 0)``, which
+    returns at once, polled; ``CloseHandle`` once the watch is collected.
+    Each function's argument and return types are declared (``HANDLE``,
+    ``DWORD``): ctypes' default, a C int, would cut a 64-bit handle. A
+    process already gone (no handle) has ended, and so has one whose wait
+    fails (``WAIT_FAILED``): a child cannot watch it, and would otherwise
+    try a store it cannot reach for ever."""
+    import ctypes
+    import weakref
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(_SYNCHRONIZE, False, pid)
+    if not handle:
         return lambda: False
-    return lambda: _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_OBJECT_0
+
+    def lives() -> bool:
+        return kernel32.WaitForSingleObject(handle, 0) == _WAIT_TIMEOUT
+
+    weakref.finalize(lives, kernel32.CloseHandle, handle)
+    return lives
+
+
+# torch names each process group from a count it keeps, which
+# `init_process_group` advances before its rendezvous and does not give back
+# when the rendezvous fails (a rank that never joined): this process's next
+# group (a sweep's next job, run in the driver's process) then took the next
+# name, while the ranks it started, fresh processes, took the first, so the
+# group never formed, and every later job failed at the strategy's
+# `timeout`. mushin puts the count back (in the strategies'
+# `setup_environment`), through these helpers alone: the count is torch's
+# private `distributed_c10d._world.group_count`, listed with why in
+# tests/test_upstream_internals.py. A contract test pins torch's behavior
+# (`test_torch_leaks_a_group_name_on_a_failed_rendezvous`), and fails once
+# torch gives the count back itself, when this can go.
+_WARNED_NO_GROUP_COUNT = False
+
+
+def _group_count() -> int | None:
+    """torch's count of the process groups this process has named, or None
+    where the installed torch keeps none where mushin reads it."""
+    from torch.distributed import distributed_c10d
+
+    count = getattr(getattr(distributed_c10d, "_world", None), "group_count", None)
+    return count if isinstance(count, int) else None
+
+
+def _put_back_group_count(count: int | None) -> None:
+    """Once a rendezvous failed and formed no group: set torch's count of
+    process groups back to ``count``, read before it (`_group_count`); where
+    the installed torch has none to read or set, say so once instead."""
+    global _WARNED_NO_GROUP_COUNT
+    if count is not None and _group_count() is not None:
+        from torch.distributed import distributed_c10d
+
+        distributed_c10d._world.group_count = count
+        return
+    if _WARNED_NO_GROUP_COUNT:
+        return
+    _WARNED_NO_GROUP_COUNT = True
+    from .._console import warn_best_effort
+
+    warn_best_effort(
+        "HydraDDP/HydraFSDP: this rank's process group did not form, and the "
+        "installed torch keeps its count of process groups where mushin "
+        "cannot set it back (`torch.distributed.distributed_c10d._world"
+        ".group_count`): a later HydraDDP or HydraFSDP job in this process (a "
+        "sweep's next cell, run in it) may not form its group either, and "
+        "fail at the strategy's `timeout`. Run such a sweep under a submitit "
+        "launcher, where each cell is a process of its own; please report the "
+        "torch version to mushin."
+    )
 
 
 def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore":
@@ -234,6 +322,16 @@ def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore
         timeout=timeout,
         use_libuv=False,
     )
+
+
+def _key_lands(store: Any, key: str) -> bool:
+    """Whether ``key`` is in ``store`` within `_KEY_GRACE` seconds."""
+    deadline = monotonic() + _KEY_GRACE
+    while not store.check([key]):
+        if monotonic() >= deadline:
+            return False
+        sleep(_CLOSING_POLL)
+    return True
 
 
 def _stage_end_key(stage: str, rank: int) -> str:
@@ -530,7 +628,16 @@ class _HydraReattachMixin:
             self.num_nodes, self.num_processes, self.cluster_environment
         )
         self._before_process_group()
-        super().setup_environment()
+        count = _group_count()
+        try:
+            super().setup_environment()
+        except BaseException:
+            # A rendezvous that failed (a rank that never joined) formed no
+            # group but left torch's count of them advanced: put it back,
+            # or this process's next group is named apart from its ranks'.
+            if not (distributed.is_available() and distributed.is_initialized()):
+                _put_back_group_count(count)
+            raise
         # The group is up: on rank 0 of the single-node path, whose observer
         # aborts an NCCL group when a rank fails, say once if it cannot.
         if isinstance(self.launcher, _HydraReattachLauncher) and (
@@ -563,9 +670,11 @@ class _HydraReattachMixin:
         one, tried again while that process lives), and a rank 0 that ends
         its stage late (a long rank-zero-only hook) no longer times it out.
         Rank 0 sets its key, then waits for each child's, within the
-        strategy's ``timeout``, and fails the stage at once when one has
-        exited without setting it, or when mushin's observer saw one fail
-        (`_RankObserver`). Named keys,
+        strategy's ``timeout``, and fails the stage when one has exited
+        without setting it (at once for an exit with an error; within
+        `_KEY_GRACE` for a clean one, whose last, unanswered message to the
+        store may not have been taken yet), or when mushin's observer saw
+        one fail (`_RankObserver`). Named keys,
         unlike a barrier, are not completed by another collective (a
         barrier in a failing rank's ``on_exception``)."""
         if ours is not None and not ours._in_stage:
@@ -601,8 +710,15 @@ class _HydraReattachMixin:
                 if store.check([failed[proc]])
             }
             exited = [proc for proc in pending if proc.poll() is not None]
-            # One that set its key just before it exited did end the stage.
-            gone = [proc for proc in exited if not store.check([ended[proc]])]
+            # One that set its key just before it exited did end the stage;
+            # one that exited cleanly gets `_KEY_GRACE` for its key to land,
+            # and one that exited with an error none.
+            gone = [
+                proc
+                for proc in exited
+                if not store.check([ended[proc]])
+                and (proc.returncode != 0 or not _key_lands(store, ended[proc]))
+            ]
             ours._fail_if_a_rank_failed(gone, reported)
             if monotonic() >= deadline:
                 ranks = ", ".join(str(ours._rank_of[proc]) for proc in pending)
@@ -676,8 +792,9 @@ class _HydraReattachMixin:
         until the closing step, and on one's failure kills the others and
         aborts an NCCL group, never rank 0's process: rank 0 fails the stage
         at its next collective, or at the closing step, which also fails at
-        once on a rank that says its stage failed, or exited without ending
-        it. A rank that fails before it joins the process group leaves rank
+        once on a rank that says its stage failed, or exited with an error
+        without ending it (one that exited cleanly gets `_KEY_GRACE` seconds
+        for its key to land). A rank that fails before it joins the process group leaves rank
         0 in the group's rendezvous until the strategy's ``timeout``, which
         nothing cuts short: the observer says so at once. Once every rank
         has passed the closing step, rank 0 takes the ranks back from the
