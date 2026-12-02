@@ -621,6 +621,68 @@ _OWN_DEFAULTS = {
 }
 
 
+def _literal(value) -> bool:
+    """Whether a caller can write ``value`` in code: None, bool, int, float,
+    str, and lists, tuples and dicts of them, each of that exact type."""
+    if type(value) in (type(None), bool, int, float, str):
+        return True
+    if type(value) in (list, tuple):
+        return all(map(_literal, value))
+    if type(value) is dict:
+        return all(_literal(k) and _literal(v) for k, v in value.items())
+    return False
+
+
+def _as_a_job_reads(value):
+    """``value`` as a job reads it back: a tuple as a list (Hydra has no
+    tuples), a config as its container."""
+    from omegaconf import OmegaConf
+
+    if OmegaConf.is_config(value):
+        value = OmegaConf.to_container(value)
+    if isinstance(value, (list, tuple)):
+        return [_as_a_job_reads(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _as_a_job_reads(v) for k, v in value.items()}
+    return value
+
+
+def _check_unpassed_advice(W, name, default, tmp_path) -> None:
+    """``W().run()``, its keyword ``name`` (default ``default``) not passed
+    and its task taking a ``name`` too, is refused with the override's form,
+    which does not paste as an ``overrides=[...]`` list; any ``overrides``
+    list the error gives is labelled with ``default``, and is given exactly
+    where the default is one a caller writes (`_literal`) and an override
+    delivers; pasted, it hands the task that default."""
+    from mushin.workflows import _own_keyword_override
+
+    # The refusal comes before anything is written; `working_dir` is one of
+    # the names, so it is not passed.
+    with pytest.raises(ValueError, match=f"`{name}` is run\\(\\)'s own") as refused:
+        W().run(x=multirun([0]))
+    message = str(refused.value)
+    assert f"`++{name}=<value>` in `overrides`" in message, message
+    assert list(tmp_path.iterdir()) == []
+    lists = list(re.finditer(r"`overrides=\[(.*?)\]`", message))
+    labelled = [m for m in lists if message[: m.start()].endswith(f"for {default!r}, ")]
+    assert labelled == lists, message
+    assert len(lists) <= 1, message
+    # Labelled where run() cannot tell the default from a caller's equal
+    # value; a marker (`wait`'s, the version base's) is no caller's value,
+    # and no override delivers the `zen` wrapper.
+    deliverable = _literal(default) and _own_keyword_override(name, default)[0]
+    assert bool(lists) is bool(deliverable), message
+    for advised in lists:
+        wd = tmp_path / "pasted"
+        W().run(
+            x=multirun([0]),
+            overrides=[json.loads(advised.group(1))],
+            working_dir=str(wd),
+        )
+        got = pickle.loads((wd / "0" / "got.pkl").read_bytes())
+        assert _typed(_as_a_job_reads(got)) == _typed(_as_a_job_reads(default))
+
+
 @pytest.mark.parametrize("name", sorted(_OWN_DEFAULTS))
 def test_a_task_parameter_named_like_an_unpassed_keyword_is_told_no_placeholder(
     tmp_path, monkeypatch, name
@@ -635,33 +697,49 @@ def test_a_task_parameter_named_like_an_unpassed_keyword_is_told_no_placeholder(
     Regression: D1 (unreleased): the advice was
     ``overrides=["++resume=..."]``, which looks pasteable and, pasted,
     handed the task the string ``'...'``."""
-    # The refusal comes before anything is written; `working_dir` is one of
-    # the names, so it is not passed.
     monkeypatch.chdir(tmp_path)
-    W = _keeping(name)
-    with pytest.raises(ValueError, match=f"`{name}` is run\\(\\)'s own") as refused:
-        W().run(x=multirun([0]))
-    message = str(refused.value)
-    assert f"`++{name}=<value>` in `overrides`" in message, message
-    assert list(tmp_path.iterdir()) == []
-    default = _OWN_DEFAULTS[name]
-    lists = list(re.finditer(r"`overrides=\[(.*?)\]`", message))
-    labelled = [m for m in lists if message[: m.start()].endswith(f"for {default!r}, ")]
-    assert labelled == lists, message
-    assert len(lists) <= 1, message
-    # A default a caller writes as a literal is labelled; a marker
-    # (`wait`'s, the version base's) or the `zen` wrapper is not.
-    literal = type(default) in (type(None), bool, int, float, str)
-    assert bool(lists) is literal, message
-    for advised in lists:
-        wd = tmp_path / "pasted"
-        W().run(
-            x=multirun([0]),
-            overrides=[json.loads(advised.group(1))],
-            working_dir=str(wd),
-        )
-        got = pickle.loads((wd / "0" / "got.pkl").read_bytes())
-        assert _typed(got) == _typed(default)
+    _check_unpassed_advice(_keeping(name), name, _OWN_DEFAULTS[name], tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name, default",
+    [
+        pytest.param("tags", (), id="tags=()"),
+        pytest.param("tags", ("a", "b"), id="tags=('a','b')"),
+        pytest.param("extras", [None, True, "s", 2.5], id="extras=list"),
+        pytest.param("extras", {"k": [1, 2.5], "n": None}, id="extras=dict"),
+    ],
+)
+def test_a_subclass_run_default_of_a_literal_container_is_labelled(
+    tmp_path, monkeypatch, name, default
+):
+    """A subclass's own run() may give a keyword a default of a list, tuple
+    or dict (``run(tags=())``, passed on to run()'s ``tags``, or a keyword
+    of its own): run() cannot tell a caller's equal value from it either,
+    so the not-given advice gives that default's override, labelled, and,
+    pasted, it hands the task the default as a job reads it (a tuple as a
+    list). Regression: found in review of the D1 fix (unreleased): only a
+    default of None, bool, int, float or str was labelled."""
+    monkeypatch.chdir(tmp_path)
+    keeping = _keeping(name)
+    forwards = name in _OWN_DEFAULTS
+
+    def run(self, **kwargs):
+        if forwards:
+            kwargs.setdefault(name, default)  # the default object itself
+        else:
+            kwargs.pop(name, None)
+        return keeping.run(self, **kwargs)
+
+    run.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default),
+            inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+        ]
+    )
+    W = type("OwnDefault", (keeping,), {"run": run})
+    _check_unpassed_advice(W, name, default, tmp_path)
 
 
 @_SHARED_TMP
