@@ -538,6 +538,45 @@ def test_a_dir_keyed_by_its_record_gives_that_cell_its_metrics(tmp_path):
         assert served == {(3, _value(3))}, served
 
 
+def test_the_mcp_server_says_whose_config_a_dir_keyed_by_its_record_pairs(
+    tmp_path,
+):
+    """The latest run's completed record of a cell beside an earlier run's
+    snapshot of the same cell (a driver that could not replace it): the MCP
+    server pairs that config with the record's metrics, as `show` lists the
+    cell, and its `errors` say, under the config, that the config is the
+    earlier run's snapshot, compared with the record on the swept values
+    alone, so its other values may differ.
+
+    Regression: unreleased (J1): the pairing was served without saying so."""
+    try:
+        from mushin.mcp import server
+    except ImportError:
+        pytest.skip("the `mcp` extra is not installed")
+    from mushin._resume import snapshot_run_stamp
+
+    wd = _fresh(tmp_path)
+    _launch(wd, _Step([1, 2], {1: "ok", 2: "ok"}))
+    earlier = wd.parent / f"{wd.name}-hydra"
+    shutil.copytree(wd / "1" / ".hydra", earlier)
+    _launch(wd, _Step([1, 2], {1: "ok", 2: "ok"}))
+    latest = read_cell_status(wd / "1")["run_id"]
+    shutil.rmtree(wd / "1" / ".hydra")
+    shutil.copytree(earlier, wd / "1" / ".hydra")
+    _newer_than(wd / "1" / ".hydra" / "hydra.yaml", [wd / "1" / STATUS_FILE])
+    stamp = snapshot_run_stamp(wd / "1" / ".hydra" / "hydra.yaml")
+    assert stamp is not None and stamp != latest
+
+    assert _mcp_pairs(wd) == {(1, _value(1)), (2, _value(2))}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        runs = {int(r.cfg.x): r for r in server._load_runs(wd)}
+    note = runs[2].errors[".hydra/config.yaml"]
+    assert repr(stamp) in note and repr(latest) in note, note
+    assert "may differ" in note
+    assert ".hydra/config.yaml" not in runs[1].errors
+
+
 def _mcp_pairs(wd: Path) -> set | None:
     """The (x, v) pairs the MCP server serves for ``wd``'s runs: each run's
     config with its metrics (None without the `mcp` extra)."""

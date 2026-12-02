@@ -284,13 +284,15 @@ def _metrics_are_its_own(
     root: Path | None = None,
     latest_run: str | None = None,
     cfg: Any = None,
-) -> tuple[bool, dict | None, str | None]:
-    """``(serve, record, why)``: whether a run dir's ``mushin_metrics.json``
-    may be served as the result of the job whose ``.hydra/`` snapshot is
-    beside it, as every reader of a sweep judges its record (`judge_record`,
-    with ``latest_run``, the run its sweep dir's multirun.yaml names); the
-    record read; and, when the file is not served for a reason the run's
-    ``errors`` should give, that reason.
+) -> tuple[bool, dict | None, str | None, str | None]:
+    """``(serve, record, why, note)``: whether a run dir's
+    ``mushin_metrics.json`` may be served as the result of the job whose
+    ``.hydra/`` snapshot is beside it, as every reader of a sweep judges its
+    record (`judge_record`, with ``latest_run``, the run its sweep dir's
+    multirun.yaml names); the record read; when the file is not served for a
+    reason the run's ``errors`` should give, that reason; and, when it is
+    served beside a config of another run, what the run's ``errors`` say of
+    that config.
 
     The file is served when the record stands for the snapshot's job and is
     completed (the caller then checks the file is the one it wrote,
@@ -300,7 +302,10 @@ def _metrics_are_its_own(
     snapshot), and one keyed by its record is of another cell than the
     snapshot's config (``cfg``, the run's config.yaml as read), unless that
     config holds the record's cell: neither is paired with a config of
-    another cell (`_config_is_cell`). A dir with no
+    another cell (`_config_is_cell`). That config is another run's snapshot,
+    compared on its swept values alone (comparing the rest would need it
+    resolved, which the server does not do), so ``note`` says its other
+    values may not be those that computed the metrics. A dir with no
     record (a plain Hydra run, or a sweep from before records) keeps its
     file. The record and hydra.yaml are read only within ``root``
     (resolving symlinks), as `_job_sort_key` reads them: one outside is not
@@ -310,28 +315,40 @@ def _metrics_are_its_own(
     if not (
         _within_root(run_dir / STATUS_FILE, root) and _within_root(hydra_yaml, root)
     ):
-        return False, None, None
+        return False, None, None, None
     judged = judge_record(run_dir, hydra_yaml, latest_run=latest_run)
     record = judged.record
     if record is None:
-        return True, None, None
+        return True, None, None, None
     if not judged.stands:
         return (
             False,
             record,
             "the record beside it is another run's than this run's snapshot, so "
             "it is not this run's result",
+            None,
         )
     if record.get("status") != "completed":
-        return False, record, None
-    if judged.keyed_by_record and not _config_is_cell(cfg, record.get("combo")):
+        return False, record, None, None
+    if not judged.keyed_by_record:
+        return True, record, None, None
+    if not _config_is_cell(cfg, record.get("combo")):
         return (
             False,
             record,
             "the record beside it is of another cell than this run's config (its "
             "job ended before its runner started), so it is not this run's result",
+            None,
         )
-    return True, record, None
+    from mushin._resume import snapshot_run_stamp
+
+    note = (
+        f"this config is run {snapshot_run_stamp(hydra_yaml)!r}'s snapshot, while "
+        f"the metrics served with it are run {record.get('run_id')!r}'s, of the "
+        "same cell: its values other than the swept ones may differ from the "
+        "config that computed them"
+    )
+    return True, record, None, note
 
 
 def _config_is_cell(cfg: Any, combo: Any) -> bool:
@@ -433,9 +450,9 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         # Workflow sweeps store their metrics in a JSON sidecar, not .pt files:
         # pure JSON, so no unpickling is involved.
         sidecar = run_dir / METRICS_FILE
-        serve, record, why = False, None, None
+        serve, record, why, note = False, None, None, None
         if _within_root(sidecar, rootp):
-            serve, record, why = _metrics_are_its_own(
+            serve, record, why, note = _metrics_are_its_own(
                 run_dir, hydra_dir / "hydra.yaml", rootp, latest(run_dir.parent), cfg
             )
         if why is not None and sidecar.exists():
@@ -449,6 +466,8 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                     errors[_name(sidecar, run_dir)] = not_its.why
                 else:
                     metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
+                    if note is not None:
+                        errors[_name(cfg_file, run_dir)] = note
             except FileNotFoundError:
                 pass  # a run that wrote no metrics file
             # A file that cannot be read, or is not JSON (bytes that are not
