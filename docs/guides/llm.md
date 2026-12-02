@@ -362,135 +362,105 @@ metric = llm_judge(my_judge, rubric="Is this answer factually correct?")
 result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
-The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
-reads every score the reply states, in every form it states one (a `score: X`
-label, a `<score>X</score>` element, a `### Score` heading, or the `score` of
-a reply that is one JSON object), and reads the reply when they all agree;
-else a leading `yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
-`8/10`, `8 out of 10`, `8 (out of 10)`, `80%` or `80 percent`, and must lie in
-[0, 1]. Its digits may be any script's decimal digits (`０.８`, `٠.٨`), a
-fullwidth full stop or an Arabic decimal separator between two of them is a
-point (`٠٫٨`), and a minus sign (`−`), a fullwidth hyphen-minus or a fullwidth
-plus sign directly before a digit reads as `-` or `+`. It may be wrapped once
-in quotes (straight or curly), guillemets, parentheses, brackets or angle
-brackets (`score: "0.8"`, `score: “0.8”`, `score: «0.8»`, `score: (0.8)`,
-`score: <0.8>`). Markdown emphasis around the label or the number is skipped
-(`**Score:** 0.8`, `` score: `0.8` ``, `**(0.8)**`), the label's colon or
-equals sign may be fullwidth (`score：0.8`), and a label may follow an
-underscore (`final_score: 0.8`) but not a letter or digit (`subscore:` is not
-a label). An equation whose sides agree states one score
-(`Score: 8/10 = 0.8` reads 0.8, as does `Score: 1/3 = 0.3333333333333333`,
-whose sides are the same float); one whose sides differ is refused, a rounded
-side among them (`Score: 5/6 = 0.83`: write `5/6` alone). A label may
-name its scale before the colon: `Score (0-1): 0.75` reads 0.75,
-`Score out of 10: 7` reads 0.7, and another range (`Score (1-10): 7`) is a
-scale the reply names, as below.
-A Markdown heading `### Score` is read by the number on the next line; a bare
-integer there is read only when it ends its clause (`1`, `1.`,
-`1 - fully correct`), since `1 issue found` is a count.
+The default template asks the judge to "Reply with `yes` or `no`, or
+`score: <a number from 0 to 1>`. A reply that also mentions a score in another
+form is refused unless every mention states the score that was read." The
+default `parse` reads the reply by a
+small, fixed grammar. The reply is stripped and its line breaks (`\r\n`, `\r`,
+a Unicode line separator) read as `\n`; then the first of these rules that
+applies decides:
 
-A `score` with no colon, or followed by `is` or `of`, is a label too when its
-line states nothing else: an optional lead, the label, the number, and then
-only closing punctuation or Markdown marks. The lead is any of `yes`, `no`,
-`overall`, `final`, `in summary`, an article (`a`, `an`, `the`) or a
-possessive (`my`, `our`, `your`, `his`, `her`, `its`, `their`), each with its
-punctuation and marks: `yes, score 0.2`, `the score is 0.8`,
-`Overall, the score is 0.8.` and `My final score is 0.8.` read, so a hedged
-reply's number is read rather than its verdict. With any other text on its
-line it is prose and is not read: in
-`No, the answer does not deserve a score of 1.`,
-`No. A score of 1, however, would require a citation.` and `Score: 0.8`
-followed by `Accuracy score 1, style score 0.6`, the verdict or the labelled
-score is the reply's, and `score 0.8 because it is good` is refused;
-`a high score` states none.
+1. **JSON.** The whole reply, optionally in one code fence (three backticks,
+   or three backticks and `json`, on the line before it, and three on the line
+   after), is one JSON object (read as `json.loads` with `strict=False` does). A top-level key equal to `score` ignoring case
+   (`Score`, `SCORE`; not `accuracy_score`, nor a `score` nested in another
+   key) holds a JSON number, or a string the number grammar below reads whole
+   (`"8/10"`): that is the score. Two such keys must agree. Any other
+   JSON-object reply is refused: one with no such key, one that states its
+   `score` key twice, one whose `score` is not one number.
+2. **Labels.** A label is `score` not preceded by a letter or digit
+   (`final_score:` counts; `subscore:` does not), then optional `*`, `_` or
+   `` ` `` marks and blanks, then `:`, `=`, or their fullwidth forms `：`, `＝`
+   (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8`). Its value, after
+   whitespace, is a number by the grammar, optionally wrapped once in `()`,
+   `[]`, quotes (straight or curly) or the same run of marks on both sides
+   (`score: (0.8)`, `score: "0.8"`, `score: **0.8**`). A label counts only
+   outside braces: inside them (`No. The candidate wrote {score: 0.9}.`,
+   `{score: 0.6}`) it is a mention (below). Braces are counted outside
+   backtick code spans and fences, and an escaped one (`\{`, `\}`) is not
+   counted, so a stray brace in code (`` `function f() {` ``) or in LaTeX
+   leaves the labels after it read; an unclosed `{` elsewhere makes every
+   label after it a mention. If any label's value is
+   not one readable number, the reply is refused (`score: high`,
+   `**Score:** 0.8`, whose `**` closes nothing). If all labels agree (the same
+   value, or the same float: `1/3` and `0.3333333333333333`), that is the
+   score; labels that differ are refused.
+3. **Verdict.** The first word, after optional marks, is `yes` or `no`, a
+   whole word: 1.0 or 0.0, whatever follows (`No. A score of 1 would need a
+   citation.` reads 0.0).
+4. **Leading number.** The reply opens with a number by the grammar: that is
+   the score (`0.8 because it is mostly right`). A bare integer followed by
+   more text is refused as more likely a count (`0 issues found`,
+   `1. The answer...`).
+5. **Anything else is refused**, with a message that gives these formats.
 
-A reply that is one JSON object, whole, as a JSON-mode judge writes it (in a
-code fence or not), states the score of its top-level `score` key, in any case
-(`Score`, `SCORE`, but not `accuracy_score`): a number, or a string holding
-one number. Its other keys (its reasons) are not read:
-`{"score": 0.7, "reason": "A score of 1 would need..."}` reads 0.7. A `score`
-nested in another key scores a part, and is not read either, so a reply whose
-only `score` is nested (`{"criteria": [{"score": 1}], "overall_score": 0.4}`)
-is refused. Two top-level keys must agree (`{"score": 0.8, "Score": 0.9}` is
-refused), and a JSON object that states its `score` key twice is refused. Its
-keys and strings, at any depth, may name a scale as prose does (below):
-`{"score": 1, "scale": "1-10"}` names a 1-10 scale, as `Scale used: 1-10`
-does, and is refused. The reply is read leniently about line breaks, as
-json's `strict=False` is about control characters: a Unicode line separator,
-a form feed or a vertical tab, between tokens or in a string, is read as a
-space.
+A **number** is an optional sign (`+`, `-`, `−`), digits with an optional
+point or a point then digits (`0.8`, `.5`, `1.`; any script's decimal digits,
+`０.８`, `٠.٨`), and an optional exponent (`1e-3`), then optionally `/N`, `%`
+or `out of N`, blanks allowed around each (`8/10`, `8 / 10`, `80%`,
+`80 percent`, `8 out of 10`), which is divided out. It is read exactly, never
+in part: it is refused when it runs on, that is when it is followed
 
-Any other `{...}` in a reply, JSON or not, quotes something: the candidate's
-output, the reference, a dict or a code block. It is neither a statement of
-the judge's nor read for labels or scales, and a quoted key (`"score": 0.9`)
-is never a label. So `No. The prediction {"label": "POSITIVE", "score": 0.99}
-is wrong.` reads 0.0, from its verdict, and a JSON object beside other text
-states nothing, even when the judge wrote it as its own:
-`{"score": 0.4}` then `<score>0.9</score>` reads 0.9, and two JSON objects (a
-judge that corrects itself) are refused, since the reply then states no
-score. A reply that is one brace block and not JSON quotes nothing, and is
-read as text: `{score: 0.6}` reads 0.6, where `No. Its config is {score: 1}`
-reads 0.0.
+- by characters other than whitespace and then a digit (`0,8`, `0.5.3`,
+  `8/10/2`, `1_000`, a superscript: `0.9²`);
+- by an `e` and a sign or a digit, blanks before it or not (`1e-`, `0.8 E5`);
+- by blanks and a number (`0.5 0.9`, `1 000`);
+- by a range: a dash, `to` or `or` and a number (`0.8 - 0.9`, `0.7 to 0.8`),
+  or a dash that ends its line (`0.8 -` with `0.9` on the next). A list item
+  on the next line is not a range (`0.9` then `- 2 issues`);
+- by a list: `,` or `;` and a number that ends its line or that another such
+  pair follows (`0.5, 0.6`; `0.8, 2 minor issues` reads 0.8);
+- by an operator (`x`, `×`, `*`, `+`, `=`) and a number (`0.5 x 2`,
+  `8/10 = 0.8`: write `8/10`);
+- by `of` and a number (`1 of 5`, perhaps a rank), or by `out of` and no
+  number it reads (`1 out of ten`).
 
-A `<score>...</score>` element states the one number it holds when it stands
-alone on its lines: nothing but blanks and Markdown marks shares its first and
-last line (`<score>0.8</score>`, `**<score>0.8</score>**`, or
-`<reasoning>...</reasoning>` then `<score>0.8</score>` on the next line). In a
-line of other text it quotes something, as a `{...}` does:
-`No. The prediction <score>0.9</score> is wrong.` reads 0.0, and a reply of
-one line, `<reasoning>...</reasoning><score>0.8</score>`, is refused. Every
-statement of the reply counts the same, wherever it is: `<score>0.4</score>`
-then `Overall, the score is 0.9.` states two scores and is refused. Any line
-break, a Windows `\r\n`, a lone `\r` or a Unicode line separator, ends a line
-as `\n` does.
+The score must lie in [0, 1].
 
-A scale the reply names (on any line, before or after its score, or in a
-label's header), stated with numbers other than 0 to 1 (`a 1-10 scale`,
-`a scale from 1 to 10`, `Score (1-10):`, or its top alone, `a scale of 10` or
-`a 10-point scale`, read as 1 to the top), puts a bare number inside it in
-doubt: such a number may be a score on that scale, not on 0 to 1, so the
-reply is refused, whatever else it states (`On a 1-10 scale, score: 1`;
-`Score (1-10): 8` then `Score: 0.8`; `{"score": 1, "reason": "Poor on a 1-10
-scale."}`). A number outside the
-range cannot be on that scale and is read (`0.8` beside a 1-10 scale), as is
-a score that carries its scale (`8/10`, `8 out of 10`, `80%`) and any score
-beside a 0-1 scale (`0.8 (on a 0-1 scale)`), as the prompt asks for
-`score: <0-1>`. The word alone names no scale
-(`the scale of the issue is small. score: 0.3` reads 0.3).
+The **scale rule**: a reply that names a range other than 0 to 1 (`a 1-10
+scale`, `a 1 to 10 scale`, `a scale of 10` or `a 10-point scale`, read as 1 to
+10, `a scale from 1 to 10`, `scale: 1-10`, `Scale used: 1-10`, or before a
+label's colon, `Score (1-10):`; a JSON key or string counts, as in
+`{"score": 1, "scale": "1-10"}`) may give its score on that scale. A score
+with no `/N`, `%` or `out of N` that lies inside that range is refused
+(`On a 1-10 scale, score: 1`). One outside it is read (`0.8` beside a 1-10
+scale), as is one that carries its scale (`On a 1-10 scale, score: 8/10` reads
+0.8) and any score beside a 0-1 scale.
 
-A reply it cannot read as exactly one score raises a `ValueError` rather than
-being scored in part or guessed at:
+Nothing else is read, but a score the reply mentions in another form must
+not contradict the score read. A reply that also mentions a score in another
+form is refused unless every mention states the score that was read. A
+**mention** is:
 
-- a number that runs on into more of one, or that a second number follows:
-  followed by a digit (a superscript too: `0.9²`), by punctuation and a digit
-  (`0,8`, `0.5.3`, `1:2`), by blanks and a number (`0.5 0.9`, `1 000`), by a
-  slash, a range or `to`/`or` and a number (`8 / 10 / 2`, `0.8 - 0.9`,
-  `0.7 to 0.8`), by an operator and a number (`0.5 x 2`, `8/10 = 0.9`), by a
-  spaced exponent (`0.8 E5`), or by a range mark that ends its line (`0.8 -`
-  with `0.9` on the next). A blank is any horizontal whitespace, a no-break
-  space included, but not a line break, so a list item may follow the score
-  on the next line (`0.9` then `- 2 issues`);
-- a list: a number followed by `,` or `;` and a number that ends the line or
-  starts another such pair (`0.5, 0.6`, `1, 2, 3`). `0.8, 2 minor issues`
-  reads 0.8;
-- a number followed by `of` and a number (`1 of 5`, perhaps a rank, or
-  `80% of 10`), or by `out of` and no number (`1 out of ten`: number words are
-  not read);
-- a bare number inside a scale the reply names other than 0 to 1, beside
-  any other statement or none (above): write it as `N/M` or `N out of M`,
-  which is read whatever scale the reply names (`On a 1-10 scale, score: 8/10`
-  reads 0.8);
-- a `score:` followed by no number (`score: high`, `score: N/A`) when no other
-  label states one: the reply used the label, so its leading `yes`/`no` is
-  not read in its place;
-- two statements that differ, in whatever forms
-  (`relevance_score: 0.3, fluency_score: 0.9`, `<score>0.4</score>` then
-  `Overall, the score is 0.9.`), and a statement whose number is refused, beside
-  statements that agree or not (`<score>0.8</score>` then `Score: 0.8-0.85`);
-- a leading bare integer followed by text, wrapped or not (`"0 issues found"`,
-  `"(1) The answer..."`, more likely a count or a numbered list).
+- the word `score` (not preceded by a letter or digit) with a number after it
+  on its line, not as a label: `score 0.9`, `a score of 1`, `the score is
+  0.8`, `Score (1-10): 2`;
+- a `<score>...</score>` element;
+- a Markdown heading that ends in `score` (`### Score`) over a line that
+  opens with a number;
+- a label inside braces.
 
-Pass your own `parse=` for another reply format or scale.
+A mention's number is read by the same grammar, and one that does not read
+(the `1-10` of `Score (1-10): 2`, a run-on number) counts as a different
+score. A reply read by its verdict (rule 3) or its leading number (rule 4) is
+refused beside any mention: `Yes, score 0.2`, `Yes.` over `### Score` and `0`,
+and `No. A score of 1 would need a citation.` are refused. A reply read by its
+labels is refused beside a mention that states another score
+(`Score: 0.4` then `Overall, the score is 0.9.`, or `<score>0.9</score>`), and
+read beside one that states the same (`Score: 0.8` then `the score is 0.8.`
+reads 0.8). A whole JSON reply (rule 1) is not checked. A judge prompted with
+the default template should reply in one of the forms above; pass your own
+`parse=` for another reply format or scale.
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
