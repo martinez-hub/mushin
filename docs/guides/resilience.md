@@ -42,7 +42,10 @@ ds.attrs["mushin_failures"]  # JSON list: ["method=mlp,seed=3"]
 To debug a failed cell, look inside its `working_dir`: mushin writes the full
 stack trace to `mushin_error.txt` there (the one-line `exception` above is just
 the repr), alongside Hydra's own `.hydra/` config snapshot and job log for that
-cell. When the cell's submitit job (`submitit_slurm` or `submitit_local`) ended
+cell. The file's first line names the run that wrote it (`mushin run: <id>`),
+so a reader can tell it from one a late job of another run wrote there: the
+MCP server's `get_failures` shows a traceback only when it is the failure's
+run's, and otherwise says it is another run's. When the cell's submitit job (`submitit_slurm` or `submitit_local`) ended
 without returning, the file starts with a one-line summary naming the job's
 log, then holds submitit's message: for a job killed out of memory, say, the
 job's error output (its start and end, when it is long); for one that could
@@ -101,7 +104,11 @@ the manifest's error, `show`, `diff`, the export, and the MCP server's
 Hydra wrote its snapshot and before the cell recorded anything, whether its
 dir kept an earlier run's record or holds none (a SLURM job killed before
 mushin's runner started); when the manifest says nothing of it (the run was
-killed too), every reader counts it not run. Such a
+killed too), every reader counts it not run, the MCP server included,
+which serves no metrics file of that dir. A manifest is the run's word when
+it names the run the dir's snapshot names; only one or the other from
+before runs were named is dated by its time, which a copy that lost its
+files' times (`cp -r`) or a coarse clock can blur. Such a
 row's swept values come from the cell's Hydra snapshot, or are text when
 the snapshot does not give them as the manifest names the cell (a swept
 value written as an interpolation).

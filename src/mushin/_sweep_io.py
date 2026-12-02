@@ -17,6 +17,31 @@ from typing import Any
 
 METRICS_FILE = "mushin_metrics.json"
 MANIFEST_FILE = "mushin_sweep_manifest.json"
+#: A failed cell's error text (under ``on_error="nan"``), its first line
+#: naming the run that wrote it (`error_file_text`).
+ERROR_FILE = "mushin_error.txt"
+_ERROR_RUN = "mushin run: "
+
+
+def error_file_text(run_id: str | None, text: str) -> str:
+    """What a run writes to a cell's `ERROR_FILE`: a first line naming the
+    run (``run_id``; none for a runner from before runs were named), then
+    ``text``. A late job of another run can write the file into a dir the
+    run took, so only the file's own word says whose error it holds
+    (`split_error_file`)."""
+    return text if run_id is None else f"{_ERROR_RUN}{run_id}\n{text}"
+
+
+def split_error_file(text: str) -> tuple[str | None, str]:
+    """``(run, error)`` of an `ERROR_FILE`'s text: the run its first line
+    names (`error_file_text`), and the error after it; ``(None, text)`` for
+    a file from before the line was written."""
+    first, sep, rest = text.partition("\n")
+    if sep and first.startswith(_ERROR_RUN):
+        run = first[len(_ERROR_RUN) :].strip()
+        if run:
+            return run, rest
+    return None, text
 
 
 def decode_legacy(
@@ -989,11 +1014,65 @@ def judge_record(
     return RecordJudgement(record, True, keyed)
 
 
+def manifest_entry_of(
+    cells: dict, cell_dir, *, key: str | None = None
+) -> tuple[str, dict] | None:
+    """``(key, entry)`` of the one entry of a sweep manifest's ``cells`` (as
+    `Manifest.load_or_new` reads them) that names ``cell_dir`` as its dir;
+    ``key``, for a caller that knows the dir's cell (a reload, from its
+    config), must be that entry's. None when no entry names the dir, or
+    several do: a damaged manifest that gives one dir to two cells says
+    nothing of either."""
+    name = Path(cell_dir).name
+    named = [(k, e) for k, e in cells.items() if e.get("dir") == name]
+    if len(named) != 1 or (key is not None and key != named[0][0]):
+        return None
+    return named[0]
+
+
+def manifest_is_runs(
+    manifest_run: str | None, manifest_mtime: float, run: Any, written: float
+) -> bool:
+    """Whether a sweep manifest (written by run ``manifest_run``, at
+    ``manifest_mtime``) is the word of run ``run`` on a cell whose file that
+    run wrote at ``written`` (a record, or a Hydra snapshot): the same run
+    when both are named. Only when either names no run (from before runs
+    were named) is it told by age: not older than that file, as a run
+    writes its manifest last (one that raises, or is killed, writes none).
+    By age alone, a copy that did not keep the files' times (``cp -r``), or
+    a coarse clock, makes an earlier run's manifest look a later run's."""
+    if isinstance(manifest_run, str) and isinstance(run, str):
+        return manifest_run == run
+    return 0 < written <= manifest_mtime
+
+
+def manifest_is_snapshots(
+    manifest_run: str | None, manifest_mtime: float, snapshot: Path
+) -> bool:
+    """Whether a sweep manifest (written by run ``manifest_run``, at
+    ``manifest_mtime``) is the word of the run whose Hydra ``snapshot`` is in
+    a cell dir: the run it names is the one the snapshot names. Only when
+    either names no run (from before runs were named) is it told by age: not
+    older than the snapshot, as the run that wrote the snapshot writes its
+    manifest after it (one that raises, or is killed, writes none). By age
+    alone, a copy that did not keep the files' times (``cp -r``), or a
+    coarse clock, makes an earlier run's manifest look this run's."""
+    from ._resume import snapshot_run_stamp
+
+    try:
+        written = Path(snapshot).stat().st_mtime
+    except OSError:  # no snapshot to date it by: not shown to be this run's
+        return False
+    return manifest_is_runs(
+        manifest_run, manifest_mtime, snapshot_run_stamp(snapshot), written
+    )
+
+
 def run_failed_cell(
-    cells: dict,
+    manifest: Manifest,
+    manifest_mtime: float,
     cell_dir,
     snapshot: Path | None,
-    manifest_mtime: float,
     *,
     key: str | None = None,
 ) -> tuple[str, dict] | None:
@@ -1006,31 +1085,82 @@ def run_failed_cell(
     and the MCP server's ``get_failures`` take, so each lists the cell
     failed, or none does.
 
-    ``(key, entry)`` of the manifest's entry (``cells``, as
-    `Manifest.load_or_new` reads them, of a file written at
-    ``manifest_mtime``) when it is the one entry that names this dir, it
-    says failed, and the manifest is not older than the snapshot: the run
-    that wrote the snapshot wrote the manifest after it (a run that raises,
-    or is killed, writes none, and an earlier run's is older). ``key``, for
-    a caller that knows the dir's cell (a reload, from its config), must be
-    that entry's. None otherwise: no verdict on the cell, which has not run
-    as far as anything recorded says."""
+    ``(key, entry)`` of the ``manifest``'s entry (written at
+    ``manifest_mtime``) when it is the one entry that names this dir
+    (`manifest_entry_of`; ``key``, for a caller that knows the dir's cell,
+    must be that entry's), it says failed, and the manifest is that run's
+    word (`manifest_is_snapshots`). None otherwise: no verdict on the cell,
+    which has not run as far as anything recorded says."""
     if snapshot is None:
         return None
-    name = Path(cell_dir).name
-    # Only the entry that names the dir: a damaged manifest that gives one
-    # dir to two cells says nothing of either.
-    named = [(k, e) for k, e in cells.items() if e.get("dir") == name]
-    if len(named) != 1:
+    found = manifest_entry_of(manifest.cells, cell_dir, key=key)
+    if found is None or found[1].get("status") != "failed":
         return None
-    found, entry = named[0]
-    if (key is not None and key != found) or entry.get("status") != "failed":
+    return (
+        found
+        if manifest_is_snapshots(manifest.run_id, manifest_mtime, snapshot)
+        else None
+    )
+
+
+@dataclass(frozen=True)
+class Recordless:
+    """How every reader takes a cell dir with no status record that reads
+    (`read_without_record`): ``status`` (``"failed"``, ``"not run"``, or the
+    status a manifest of a sweep from before records gives the dir), the
+    manifest's ``key`` and ``entry`` for the dir (None for ``not run``), and
+    ``dated``: the manifest is the word of the run whose snapshot is in the
+    dir (`manifest_is_snapshots`), so its error describes that attempt."""
+
+    status: str
+    key: str | None = None
+    entry: dict | None = None
+    dated: bool = False
+
+
+def read_without_record(
+    manifest: Manifest,
+    manifest_mtime: float,
+    cell_dir,
+    snapshot: Path | None,
+    *,
+    key: str | None = None,
+) -> Recordless | None:
+    """The one reading of a cell dir with no status record that reads,
+    which a reload (`load_from_dir`), `show` and its siblings and the MCP
+    server's ``get_failures`` take, so they agree on it:
+
+    - its run's manifest calls its cell failed (`run_failed_cell`): failed;
+    - else, its Hydra ``snapshot`` names a run, which records every cell it
+      runs: its job died after Hydra's snapshot and before its first
+      record, and nothing says how it ended: ``not run``;
+    - else it is a cell of a sweep from before records, whose manifest
+      entry naming the dir (`manifest_entry_of`; ``key`` as there) gives its
+      status, as a reload has always read it.
+
+    None when there is no snapshot to tell by (``hydra.output_subdir=null``),
+    or a dir of a sweep from before records that no manifest entry names: a
+    reload reads it as a completed cell (its metrics file is its result),
+    and a view has no combo to list it by."""
+    from ._resume import snapshot_run_stamp
+
+    if snapshot is None:
         return None
-    try:
-        written = Path(snapshot).stat().st_mtime
-    except OSError:  # no snapshot to date it by: not shown to be this run's
+    failed = run_failed_cell(manifest, manifest_mtime, cell_dir, snapshot, key=key)
+    if failed is not None:
+        return Recordless("failed", failed[0], failed[1], dated=True)
+    if snapshot_run_stamp(snapshot) is not None:
+        return Recordless("not run")
+    found = manifest_entry_of(manifest.cells, cell_dir, key=key)
+    if found is None:
         return None
-    return (found, entry) if manifest_mtime >= written else None
+    status = found[1].get("status")
+    return Recordless(
+        status if isinstance(status, str) else "pending",
+        found[0],
+        found[1],
+        dated=manifest_is_snapshots(manifest.run_id, manifest_mtime, snapshot),
+    )
 
 
 def latest_run_dirs(

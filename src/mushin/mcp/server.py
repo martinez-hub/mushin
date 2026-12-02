@@ -28,12 +28,14 @@ from mushin._resume import (
     sidecar_job_fields,
 )
 from mushin._sweep_io import (
+    ERROR_FILE,
     MANIFEST_FILE,
     METRICS_FILE,
     Manifest,
     _restore_nonfinite,
     combo_key,
     decode_legacy,
+    manifest_is_runs,
 )
 from mushin._utils import Experiment
 
@@ -381,6 +383,22 @@ def _metrics_are_its_own(
     judged = judge_record(run_dir, hydra_yaml, latest_run=latest_run)
     record = judged.record
     if record is None:
+        from mushin._resume import snapshot_run_stamp
+
+        if snapshot_run_stamp(hydra_yaml) is not None:
+            # A run that names itself records every cell it runs: no record
+            # beside its snapshot is a job that died before its first one (or
+            # a record lost since), which a reload counts as not run
+            # (`_sweep_io.read_without_record`). Only a plain Hydra run, or a
+            # sweep from before records, keeps its file without one.
+            return (
+                False,
+                None,
+                "no record of this run's cell is beside it (its job died before "
+                "its first record, or the record was lost or cannot be read), "
+                "so it is not this run's result",
+                None,
+            )
         return True, None, None, None
     if not judged.stands:
         return (
@@ -765,15 +783,47 @@ def _get_metrics(
     return result
 
 
-def _read_traceback(path: Path) -> str:
-    """A cell's ``mushin_error.txt``. Runs now write it in UTF-8 on every
+def _read_traceback(path: Path) -> tuple[str | None, str]:
+    """A cell's ``mushin_error.txt``, as ``(run, traceback)``: the run its
+    first line names (`split_error_file`; None in a file from before the
+    line was written), and the rest. Runs now write it in UTF-8 on every
     platform; earlier releases wrote it in the machine's locale encoding
     (cp1252 on Western Windows), where an accented path is not valid UTF-8.
     ``decode_legacy`` tries both, the locale's being the right guess when the
     run and this server share a machine; "replace" keeps whatever is left
     readable rather than failing the tool."""
+    from mushin._sweep_io import split_error_file
 
-    return decode_legacy(path.read_bytes(), errors="replace")
+    return split_error_file(decode_legacy(path.read_bytes(), errors="replace"))
+
+
+def _traceback_is_the_failures(
+    cell: dict, run: str | None, written: float, manifest, manifest_mtime: float
+) -> bool:
+    """Whether a cell's ``mushin_error.txt`` (naming ``run``, None in a file
+    from before it named one, written at ``written``) is the traceback of
+    the failure `get_failures` lists for ``cell`` (a `_scan` row), not
+    another run's: a late job of an earlier run writes its own into a dir
+    the latest run took.
+
+    - A file that names its run: that run is the failure's (the run its
+      record names, or, for a cell only the ``manifest`` calls failed, the
+      manifest's run).
+    - An older file, beside a failed record: the record's run is the
+      manifest's (both name none, from before runs were named, counts so).
+    - An older file, for a cell only the manifest calls failed: the
+      manifest is the snapshot's run's, and the file dates between the
+      snapshot (the row's ``status_mtime``) and the manifest."""
+    if cell["by_manifest"]:
+        if run is not None:
+            want = (
+                manifest.run_id if isinstance(manifest.run_id, str) else cell["run_id"]
+            )
+            return run == want
+        return cell["dated"] and 0 < cell["status_mtime"] <= written <= manifest_mtime
+    if run is not None:
+        return run == cell["run_id"]
+    return cell["run_id"] == manifest.run_id
 
 
 def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
@@ -803,10 +853,10 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         p, mtimes=True, within=lambda f: _within_root(f, rootp)
     )
     out: dict = {"path": str(p)}
-    entries: dict = {}
+    manifest = Manifest(p, [])
     mf = p / MANIFEST_FILE
     if _within_root(mf, rootp):
-        entries = Manifest.load_or_new(p, []).cells
+        manifest = Manifest.load_or_new(p, [])
         try:
             json.loads(mf.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -820,17 +870,19 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         if cell["status"] != "failed" or cell["another_run"]:
             continue
         key, where = combo_key(cell["combo"]), cell["dir"]
-        entry = entries.get(key, {})
-        # The manifest's error, if it describes this attempt: it lists this
-        # dir, and was written after the cell's record (as a reload reads
-        # it; a run killed before its own manifest leaves an earlier one),
-        # or, for a cell only the manifest calls failed (no record of it
-        # stands), after its snapshot, whose time is the row's
-        # (`_failed_by_manifest`), as `run_failed_cell` found.
-        current = (
-            entry.get("dir") == where.name
-            and 0 < cell["status_mtime"] <= manifest_mtime
-        )
+        entry = manifest.cells.get(key, {})
+        # The manifest's error, if it describes this attempt, as a reload
+        # takes it: it lists this dir, and is the run's whose record says
+        # failed (`manifest_is_runs`: a run killed before its own manifest
+        # leaves an earlier one), or, for a cell only the manifest calls
+        # failed (no record of it stands), the run's whose snapshot is there
+        # (``dated``, `_show._manifest_row`).
+        if cell["by_manifest"]:
+            current = cell["dated"]
+        else:
+            current = entry.get("dir") == where.name and manifest_is_runs(
+                manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
+            )
         failure = {
             "combo": key,
             "dir": where.name,
@@ -838,12 +890,24 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
             # result (`_scan`): its reason, as a reload's `failures` give it.
             "error": cell.get("refused") or (entry.get("error") if current else None),
         }
-        tb = where / "mushin_error.txt"
+        tb = where / ERROR_FILE
         if tb.exists() and _within_root(tb, rootp):
             try:
-                failure["traceback"] = _read_traceback(tb)[:4000]
+                run, text = _read_traceback(tb)
+                written = tb.stat().st_mtime
             except OSError as error:
                 failure["traceback_error"] = _reason(error)
+            else:
+                if _traceback_is_the_failures(
+                    cell, run, written, manifest, manifest_mtime
+                ):
+                    failure["traceback"] = text[:4000]
+                else:
+                    failure["traceback_error"] = (
+                        "the mushin_error.txt beside it is another run's (a late "
+                        "job of another run wrote it), or cannot be shown to be "
+                        "this failure's run's, so it is not shown"
+                    )
         failures.append(failure)
     out.update(count=len(failures), failures=failures)
     return out

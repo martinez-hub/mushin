@@ -323,10 +323,18 @@ def sidecar_job_fields(cell_dir, hydra_yaml=None) -> tuple[int, dict] | None:
     return sidecar_state(cell_dir, hydra_yaml)[0]
 
 
-def sidecar_state(cell_dir, hydra_yaml=None) -> tuple[tuple[int, dict] | None, bool]:
-    """``sidecar_job_fields``, and whether the sidecar is older than
-    ``hydra_yaml``: a record a later job's snapshot came after, which
-    `record_of_another_run` then judges by the run that snapshot names."""
+def sidecar_state(
+    cell_dir, hydra_yaml=None, *, latest_run: str | None = None
+) -> tuple[tuple[int, dict] | None, bool]:
+    """``sidecar_job_fields``, and whether the sidecar gives way to
+    ``hydra_yaml``: it is older (a record a later job's snapshot came
+    after, which `record_of_another_run` then judges by the run that
+    snapshot names), or, with ``latest_run`` (the run the sweep's
+    multirun.yaml names), it does not stand beside it (`judge_record`: a
+    late record of another run, newer than the latest run's snapshot). A
+    record that does not stand is not the dir's cell's, so it keys nothing:
+    the job number and config-group choices are the snapshot's, as every
+    view takes them."""
     if hydra_yaml is not None:
         # The sidecar's age is taken before its content: a sidecar replaced in
         # between is then read in its newer state, and only its age is
@@ -346,6 +354,18 @@ def sidecar_state(cell_dir, hydra_yaml=None) -> tuple[tuple[int, dict] | None, b
     status = read_cell_status(cell_dir)
     if status is None:
         return None, False
+    if (
+        latest_run is not None
+        and hydra_yaml is not None
+        and status.get("run_id") != latest_run
+    ):
+        # Only a record of another run than the latest can fail to stand
+        # (`judge_record`), so the latest run's records are not judged again.
+        from ._sweep_io import judge_record
+
+        judged = judge_record(cell_dir, Path(hydra_yaml), status, latest_run=latest_run)
+        if not judged.stands:
+            return None, True
     num = status.get("job_num")
     choices = status.get("choices")
     return ((num, choices) if _records_job_fields(num, choices) else None), False

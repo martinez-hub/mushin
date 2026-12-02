@@ -11,7 +11,7 @@ import sys
 import pytest
 
 import mushin
-from _sweep_files import rewrite_metrics
+from _sweep_files import as_before_records, rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -296,11 +296,13 @@ def _put_back(d, files: dict, ns: int) -> None:
         os.utime(d / name, ns=(ns, ns))
 
 
-def _what_readers_say(wd, workflow=_Failing) -> dict:
+def _what_readers_say(wd, workflow=_Failing, metrics=("v",)) -> dict:
     """Each reader's word on the latest run's failed cells, by combo key,
     and on every cell it lists: `show`'s rows of the latest run (combo,
     status), the reload's failures (with its error), the MCP server's
-    `get_failures` (dir, error), the export's rows and `diff`'s cells."""
+    `get_failures` (dir, error; and ``tracebacks``, each failure's last
+    traceback line, or None where it gives none), the export's rows and
+    `diff`'s cells. ``metrics`` are the task's metric names."""
     import warnings
 
     from mushin import export
@@ -314,9 +316,10 @@ def _what_readers_say(wd, workflow=_Failing) -> dict:
         failures = _get_failures(wd)["failures"]
         table = export.table(wd).splitlines()
         compared = mushin.diff(wd, wd)
-    latest = shown.progress.run_id[:8]
+    latest = None if shown.progress is None else shown.progress.run_id[:8]
     own = [r for r in shown.rows if r.get("run", latest) == latest]
-    params = [k for k in shown.rows[0] if k not in ("status", "run", "v")]
+    added = ("status", "run", *metrics)
+    params = [k for k in shown.rows[0] if k not in added] if shown.rows else []
 
     def cell(row: dict) -> str:
         return combo_key({p: row[p] for p in params})
@@ -329,6 +332,12 @@ def _what_readers_say(wd, workflow=_Failing) -> dict:
         ),
         "reload": sorted((f["combo"], f["exception"]) for f in loaded.failures),
         "mcp": sorted((f["combo"], f["dir"], f["error"]) for f in failures),
+        "tracebacks": {
+            f["combo"]: (f["traceback"].strip().splitlines()[-1:] or [""])[0]
+            if "traceback" in f
+            else None
+            for f in failures
+        },
         "export": sorted(table[1:]),
         "diff": sorted(cell(r) for r in compared.rows),
     }
@@ -530,6 +539,248 @@ def test_an_earlier_runs_manifest_calls_no_cell_of_the_latest_run_failed(
         warnings.simplefilter("ignore")
         loaded = _Failing().load_from_dir(wd, METRICS_FILE)
     assert "x=2" in [s["combo"] for s in loaded.skipped]
+
+
+@pytest.mark.config_group("model")
+def test_a_group_cell_only_its_manifest_calls_failed_is_failed_beside_a_late_record(
+    tmp_path, restore_config_group
+):
+    """A config-group axis: the latest run's model=small failed in dir 0,
+    and a late job of an earlier run then wrote its record of model=big
+    there. That record does not stand, so it keys nothing: the reload keys
+    the dir by its snapshot, as the views do, and every reader lists
+    model=small failed with the manifest's error.
+
+    Regression: unreleased (round 9, F14): the reload took the job number
+    and choices from the late record, keyed the dir model=big, and counted
+    model=small not run, while the views listed it failed."""
+    import warnings
+
+    from hydra.core.config_store import ConfigStore
+    from hydra_zen import make_config
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="small", node={"width": 4})
+    cs.store(group="model", name="big", node={"width": 8})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(model=None, k=0):
+            if model["width"] == 4:
+                raise RuntimeError("boom small")
+            return dict(w=float(model["width"]) + 100 * k)
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Grouped(make_config(model=None, k=0)).run(
+            working_dir=str(wd), model=multirun(["big"]), k=1
+        )
+        late = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+        Grouped(make_config(model=None, k=0)).run(
+            working_dir=str(wd), model=multirun(["small", "big"]), on_error="nan"
+        )
+    snapshot = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns
+    _put_back(wd / "0", late, snapshot + 10**9)
+
+    said = _what_readers_say(wd, Grouped, metrics=("w",))
+    error = "RuntimeError('boom small')"
+    assert said["show"] == [("model=big", "completed"), ("model=small", "failed")]
+    assert said["reload"] == [("model=small", error)]
+    assert said["mcp"] == [("model=small", "0", error)]
+    assert said["export"] == ["big,completed,8.0", "small,failed,"]
+    assert said["diff"] == ["model=big", "model=small"]
+    assert said["show_others"] == [("model=big", "completed")]  # the late record
+
+
+def test_an_earlier_runs_manifest_dated_with_the_snapshot_is_not_its_word(tmp_path):
+    """As above, an earlier run's manifest says x=2 failed in dir 0 and the
+    latest run, killed, wrote none; but the manifest is dated as late as the
+    latest run's snapshot there (a copy that did not keep the files' times,
+    or a coarse clock). It names another run than the snapshot does, so no
+    reader takes its failure, or its error, for the latest run's.
+
+    Regression: unreleased (round 9, F15): the readers dated the manifest
+    by its time alone, so every one listed the earlier run's failure, with
+    its error, as the latest run's."""
+    import warnings
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import MANIFEST_FILE, METRICS_FILE
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 4], 1, fail=[2])
+    earlier = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE,)}
+    then = (wd / "0" / STATUS_FILE).stat().st_mtime_ns
+    _sweep(wd, [2, 4], 0, kill=[4])
+    snapshot = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns
+    _put_back(wd / "0", earlier, then)
+    os.utime(wd / MANIFEST_FILE, ns=(snapshot, snapshot))
+
+    said = _what_readers_say(wd)
+    assert said["reload"] == said["mcp"] == []
+    assert said["show"] == [("x=4", "running")]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        loaded = _Failing().load_from_dir(wd, METRICS_FILE)
+    assert sorted(s["combo"] for s in loaded.skipped) == ["x=2", "x=4"]
+
+
+def test_the_mcp_server_serves_no_metrics_where_a_cell_lost_its_record(tmp_path):
+    """A finished sweep whose dir 0 has lost its record (deleted, or cut
+    short): the reload counts x=2 not run and the views list no row for it,
+    and the MCP server serves that run without its metrics file, saying
+    why. A plain Hydra run's dir, whose snapshot names no run, keeps its
+    file.
+
+    Regression: unreleased (round 9, F16): the server served the file as
+    the run's result, which no other reader gave."""
+    import warnings
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_metrics
+
+    wd = tmp_path / "s"
+    _sweep(wd, [2, 5], 0)
+    (wd / "0" / STATUS_FILE).write_text("{cut short")
+    said = _what_readers_say(wd)
+    assert said["show"] == [("x=5", "completed")]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        loaded = _Failing().load_from_dir(wd, METRICS_FILE)
+        served = _get_metrics(wd)
+    assert [s["combo"] for s in loaded.skipped] == ["x=2"]
+    assert served["per_run"] == [{}, {"mushin_metrics": {"v": 5.0}}]
+    assert "no record" in served["unreadable"]["0"][METRICS_FILE]
+
+    # A plain Hydra run: its snapshot names no run, and it keeps its file.
+    plain = tmp_path / "plain" / "0"
+    (plain / ".hydra").mkdir(parents=True)
+    (plain / ".hydra" / "config.yaml").write_text("x: 1\n")
+    (plain / ".hydra" / "hydra.yaml").write_text("hydra:\n  job:\n    num: 0\n")
+    (plain / METRICS_FILE).write_text('{"v": 1.0}')
+    served = _get_metrics(plain.parent)
+    assert served["per_run"] == [{"mushin_metrics": {"v": 1.0}}]
+
+
+@pytest.mark.parametrize(
+    "case", ["late job's", "own, named", "own, unnamed", "unnamed, after"]
+)
+def test_get_failures_shows_a_traceback_only_of_its_failures_run(tmp_path, case):
+    """x=2 failed in dir 0, which then holds no record of it, so only the
+    run's manifest calls it failed. Its `mushin_error.txt` is shown only
+    when it is that run's: it names that run on its first line (`own,
+    named`), or, from before the line was written, it dates between the
+    snapshot and the manifest (`own, unnamed`). A late job of an earlier
+    run's file (`late job's`), or an unnamed one written after the
+    manifest (`unnamed, after`), is not shown, and `traceback_error` says
+    so; x=5's own traceback is shown.
+
+    Regression: unreleased (round 9, F17): `get_failures` showed the late
+    job's traceback beside the latest run's error."""
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE, METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    wd = tmp_path / "s"
+    _sweep(wd, [4], 1, fail=[4])
+    theirs = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, ERROR_FILE)}
+    _sweep(wd, [2, 5], 0, fail=[2, 5])
+    error = wd / "0" / ERROR_FILE
+    snapshot = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns
+    manifest = (wd / MANIFEST_FILE).stat().st_mtime_ns
+    if case == "late job's":
+        _put_back(wd / "0", theirs, manifest + 10**9)
+    else:
+        (wd / "0" / STATUS_FILE).unlink()
+        if case != "own, named":
+            # As a mushin from before the run line wrote it.
+            error.write_text(error.read_text().split("\n", 1)[1])
+            t = manifest + 10**9 if case == "unnamed, after" else snapshot
+            os.utime(error, ns=(t, t))
+            os.utime(wd / MANIFEST_FILE, ns=(manifest, manifest))
+    (wd / "0" / METRICS_FILE).unlink(missing_ok=True)
+
+    said = _what_readers_say(wd)
+    assert said["reload"] == [
+        ("x=2", "RuntimeError('boom x=2 k=0')"),
+        ("x=5", "RuntimeError('boom x=5 k=0')"),
+    ]
+    assert said["mcp"] == [(c, d, e) for (c, e), d in zip(said["reload"], "01")]
+    shown = case in ("own, named", "own, unnamed")
+    assert said["tracebacks"] == {
+        "x=2": "RuntimeError: boom x=2 k=0" if shown else None,
+        "x=5": "RuntimeError: boom x=5 k=0",
+    }
+    if not shown:
+        (failure,) = [f for f in _get_failures(wd)["failures"] if f["dir"] == "0"]
+        assert "another run's" in failure["traceback_error"]
+
+
+def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):
+    """A sweep from before cell records: every reader takes each cell as
+    its manifest gives it, as a reload has always read it: `show`, the
+    export and `diff` list x=5 and x=7 completed, with their values, and
+    x=2 failed, as the reload and `get_failures` (with its error and
+    traceback) do.
+
+    Regression: unreleased (round 9, F18): the views listed only the
+    failed cell, which only the manifest's failure rule reached."""
+    _sweep(tmp_path / "s", [2, 5, 7], 0, fail=[2])
+    wd = tmp_path / "s"
+    as_before_records(wd)
+
+    said = _what_readers_say(wd)
+    error = "RuntimeError('boom x=2 k=0')"
+    assert said["show"] == [
+        ("x=2", "failed"),
+        ("x=5", "completed"),
+        ("x=7", "completed"),
+    ]
+    assert said["export"] == ["2,failed,", "5,completed,5.0", "7,completed,7.0"]
+    assert said["diff"] == ["x=2", "x=5", "x=7"]
+    assert said["reload"] == [("x=2", error)]
+    assert said["mcp"] == [("x=2", "0", error)]
+    assert said["tracebacks"] == {"x=2": "RuntimeError: boom x=2 k=0"}
+
+
+def test_a_row_only_the_manifest_gives_keeps_the_grids_column_order(tmp_path):
+    """A failed cell of a z, a grid whose record is lost is a row only its
+    manifest gives: its combo is in the grid's order (the manifest's
+    params), so the export's header and `show`'s default sort are as before.
+
+    Regression: unreleased (round 9, F19): the row's combo was in its key's
+    (alphabetical) order, which the views took their columns' order from."""
+    import warnings
+
+    from mushin import export
+    from mushin._resume import STATUS_FILE
+
+    class Two(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(z, a):
+            if (z, a) == (1, 1):
+                raise RuntimeError("boom")
+            return dict(v=float(z + a))
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Two().run(
+            z=multirun([1, 2]), a=multirun([1, 2]), working_dir=str(wd), on_error="nan"
+        )
+        before = export.table(wd).splitlines()
+        (wd / "0" / STATUS_FILE).unlink()
+        after = export.table(wd).splitlines()
+        rows = mushin.show(wd).rows
+    assert after == before
+    assert after[0] == "z,a,status,v"
+    assert [list(r)[:2] for r in rows] == [["z", "a"]] * 4
+    assert [(r["z"], r["a"]) for r in rows] == [(1, 1), (1, 2), (2, 1), (2, 2)]
 
 
 def test_a_param_named_run_moves_aside_for_the_run_column_only(tmp_path):

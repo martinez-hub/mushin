@@ -96,7 +96,14 @@ leaves out only the errors the manifest holds, and says so under
 `unreadable`. A cell of the latest run that no record of it stands for (its
 job died before recording anything, or a late job of an earlier run wrote
 over its record) is listed when the run's manifest says it failed, with the
-manifest's error, as `mushin.show` and a reload list it.
+manifest's error, as `mushin.show` and a reload list it. A failure's
+`traceback` is its cell's `mushin_error.txt` only when that file is the
+failure's run's (it names its run on its first line; an older file must
+date between the cell's snapshot and the manifest); otherwise
+`traceback_error` says the file is another run's. A run dir of a mushin
+sweep with no record beside a snapshot that names a run (its job died
+before recording anything) is served without its metrics file, as a
+reload counts it not run; a plain Hydra run keeps its files.
 
 ## Prompt and resource
 
