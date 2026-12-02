@@ -65,6 +65,25 @@ that exits with an error is named in a warning too (its own output says
 why). When the stage fails on rank 0, the other ranks cannot finish it, and
 are killed at once.
 
+## Several stages in one task
+
+A task can run several stages on one `HydraDDP` Trainer (`fit`, then `test`),
+as in plain Lightning. Each stage starts the other ranks anew, from the job's
+saved config, in that stage's mode, and Lightning gives them rank 0's module
+states as the stage sets up (DDP's wrapper for `fit`, a broadcast for the
+other stages), so they test what the fit trained. Only what the module's
+state dict holds is shared: the other ranks build everything else from the
+config, not from what the task did to rank 0's objects.
+
+A `HydraFSDP` Trainer runs one stage: a second raises a `RuntimeError` before
+it starts any rank. Lightning's FSDP gives the ranks it would start none of
+rank 0's module states, so each would shard weights of its own; a second
+Trainer in the same task is no way around this, since its ranks are built
+from the config too. Run each FSDP stage in a job of its own, with a module
+config that builds the weights that stage needs (loading the checkpoint the
+fit saved), or start every rank yourself (SLURM, torchrun), where each rank
+runs the whole task.
+
 ## DeepSpeed
 
 DeepSpeed ZeRO is the same idea; you would wrap `DeepSpeedStrategy` the same way.

@@ -270,6 +270,10 @@ class _HydraReattachMixin:
     consecutive multirun jobs start clean without stomping scheduler-owned vars.
     """
 
+    # Why a later stage on the same Trainer is refused (`HydraFSDP`), or None
+    # where each stage starts its own ranks (`HydraDDP`).
+    _later_stage_refusal: str | None = None
+
     def setup_environment(self) -> None:
         _setup_environment()
         # Validate BEFORE super().setup_environment(): that is where Lightning
@@ -286,7 +290,10 @@ class _HydraReattachMixin:
             raise TypeError(f"{type(self).__name__}.cluster_environment is None")
         if not self.cluster_environment.creates_processes_externally:
             self._launcher = _HydraReattachLauncher(
-                self.cluster_environment, self.num_processes, self.num_nodes
+                self.cluster_environment,
+                self.num_processes,
+                self.num_nodes,
+                later_stage_refusal=self._later_stage_refusal,
             )
 
     def teardown(self) -> None:
@@ -310,8 +317,15 @@ class _HydraReattachMixin:
 class HydraDDP(_HydraReattachMixin, DDPStrategy):
     """DDP Strategy that supports Hydra run and multirun jobs.
 
-    This strategy assumes a PyTorch Lightning `Trainer.fit` or `Trainer.test` has been configured
-    to execute via Hydra.  It requires that Hydra saves a `config.yaml` in the job's
+    This strategy assumes the Trainer's stages (`fit`, `validate`, `test`,
+    `predict`) run in a Hydra job.  On a single node, each stage starts the
+    other ranks anew, from the job's saved config, for that stage alone, and
+    reaps them when it ends; as the stage sets up, Lightning gives them rank
+    0's module states (DDP's wrapper for `fit`, a broadcast for the others),
+    so a task can fit and then test one Trainer, as in plain Lightning. What
+    the module's state dict does not hold (an attribute the task set on rank
+    0's module) is not shared: the other ranks build theirs from the config.
+    It requires that Hydra saves a `config.yaml` in the job's
     output directory (``hydra.runtime.output_dir``, under ``hydra.output_subdir``)
     with the following keys/properties set::
 
@@ -400,7 +414,28 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     keys) in the job's output dir: the same contract as ``HydraDDP``.
     Configure it with hydra-zen, e.g. ``strategy=builds(HydraFSDP)`` on a
     ``builds(pl.Trainer, ...)`` config.
+
+    On a single node, a Trainer runs one stage: a second (``fit`` then
+    ``test``) raises a ``RuntimeError`` before it starts any rank. The ranks
+    it would start anew from the config get no module states from rank 0
+    (Lightning's FSDP, unlike its DDP, does not broadcast them), so each
+    would shard weights of its own, not those the first stage trained. Run
+    each stage in a job of its own, with a module config that builds the
+    weights that stage needs (loading the checkpoint a fit saved), or start
+    every rank yourself (SLURM, torchrun), where each runs the whole task.
     """
+
+    _later_stage_refusal = (
+        "HydraFSDP starts the other ranks of a single-node job anew for each "
+        "stage, from the job's saved config, and Lightning's FSDP, unlike its "
+        "DDP, gives them none of rank 0's module states: they would shard "
+        "weights of their own, not those this Trainer's earlier stage left. "
+        "A Trainer under HydraFSDP runs one stage, so no rank was started for "
+        "this one. Run each stage in a job of its own, with a module config "
+        "that builds the weights that stage needs (loading the checkpoint a "
+        "fit saved), or start every rank yourself (submitit's SLURM launcher, "
+        "torchrun), where each rank runs the whole task."
+    )
 
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
@@ -411,12 +446,17 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     _in_stage: list[subprocess.Popen]
     _rank_of: dict[subprocess.Popen, int]
     _stage_failed: bool
+    # The strategy's `_later_stage_refusal`.
+    _later_stage_refusal: str | None
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, later_stage_refusal: str | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._in_stage = []
         self._rank_of = {}
         self._stage_failed = False
+        self._later_stage_refusal = later_stage_refusal
 
     @property
     def is_interactive_compatible(self) -> bool:
@@ -568,6 +608,15 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     def _call_children_scripts(
         self, testing: bool, predicting: bool, validating: bool = False
     ):
+        # A child rank runs one stage and exits (`_pl_main`), so each stage
+        # on this Trainer starts its own: those of an earlier one were reaped
+        # by its teardown, and their handles go (Lightning's launcher, whose
+        # children run the whole script, starts them once and refuses more).
+        # One not reaped (`_in_stage`) is left for Lightning's check below.
+        if self.procs and not self._in_stage:
+            if self._later_stage_refusal is not None:
+                raise RuntimeError(self._later_stage_refusal)
+            self.procs = []
         # bookkeeping of spawned processes
         self._check_can_spawn_children()
         # Track the children like the base class: kill()/signal forwarding

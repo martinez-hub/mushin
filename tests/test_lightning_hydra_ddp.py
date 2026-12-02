@@ -340,3 +340,109 @@ def test_a_sweep_trains_each_cell_on_two_ranks_and_reloads(tmp_path):
 
     reloaded = _TrainsOnTwoRanks().load_from_dir(wd, "mushin_metrics.json")
     assert reloaded.to_xarray().equals(ran)
+
+
+# The flag of rank 1's saved config that names the stage it ran (fit sets none).
+_STAGE_FLAGS = {"validate": "pl_validating", "test": "pl_testing"}
+
+
+def task_runs_stages(cfg: Any):
+    """Runs ``cfg.stages`` in turn on the one Trainer the task builds, or, with
+    ``cfg.trainers == "each"``, each on a Trainer of its own (the module is the
+    same). After each stage it records rank 1's exit code as its `Popen`
+    holds it then, the stage rank 1 ran (from the config it was started
+    with), whether rank 1 started the stage with rank 0's module weights,
+    and their sum on rank 0."""
+    from hydra.core.hydra_config import HydraConfig
+
+    job_dir = Path(HydraConfig.get().runtime.output_dir)
+    module = instantiate(cfg.module)
+    trainer = None
+    ran = []
+    for stage in cfg.stages:
+        if trainer is None or cfg.trainers == "each":
+            trainer = instantiate(cfg.trainer)
+        getattr(trainer, stage)(module)
+        rank_1 = load_from_yaml(job_dir / ".pl_hydra_rank_1" / "config.yaml")
+        mode = [s for s, flag in _STAGE_FLAGS.items() if rank_1[flag]] or ["fit"]
+        rank_0, rank_1_weights = (
+            torch.load(job_dir / f"weights_rank{rank}.pt") for rank in (0, 1)
+        )
+        ran.append(
+            dict(
+                stage=stage,
+                exits=_child_exit_codes(trainer),
+                rank_1_ran=mode,
+                same_weights=all(map(torch.equal, rank_0, rank_1_weights)),
+                weights_sum=float(sum(w.sum() for w in rank_0)),
+            )
+        )
+    return ran
+
+
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.parametrize(
+    "stages, trainers, sweep",
+    [
+        pytest.param(["fit", "test"], "one", False, id="fit-then-test"),
+        pytest.param(["fit", "validate"], "one", False, id="fit-then-validate"),
+        pytest.param(["fit", "fit"], "each", False, id="two-trainers-fit"),
+        pytest.param(["fit", "test"], "one", True, id="fit-then-test-in-a-sweep"),
+    ],
+)
+def test_a_task_runs_several_stages_on_two_ranks(stages, trainers, sweep):
+    """A task that runs several stages, on one Trainer (fit, then test or
+    validate) or on a Trainer each (two fits), in a run or in each cell of a
+    sweep run in the driver's process, runs each on two ranks, as plain
+    Lightning DDP does: each stage starts its own rank 1 in that stage's
+    mode, which starts with rank 0's module weights (those the fit trained,
+    for the stage after it) and has exited and been reaped when the stage
+    returns.
+
+    Regression: unreleased (found in review): a second stage on one Trainer
+    raised Lightning's "The launcher can only create subprocesses once."."""
+    from _ddp_tasks import WeightsAtStageStart
+
+    trainer = builds(
+        Trainer,
+        max_epochs=1,
+        accelerator=ACCELERATOR,
+        devices="${devices}",
+        strategy=builds(HydraDDP),
+        fast_dev_run=True,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        callbacks=[builds(WeightsAtStageStart)],
+        # A plain list, which Lightning adds its callbacks to (Hydra 1.4
+        # hands a target the config's own containers read-only).
+        hydra_convert="all",
+    )
+    Config = make_config(
+        trainer=trainer,
+        module=builds(SimpleLightningModule),
+        devices=2,
+        stages=stages,
+        trainers=trainers,
+    )
+    launched = launch(
+        Config,
+        task_runs_stages,
+        ["+cell=0,1"] if sweep else [],
+        multirun=sweep,
+        **version_base_kwargs(VERSION_BASE_DEFAULT),
+    )
+    jobs = launched[0] if sweep else [launched]
+    assert len(jobs) == (2 if sweep else 1)
+    for job in jobs:
+        ran = job.return_value
+        assert [r["stage"] for r in ran] == stages
+        for r in ran:
+            assert r["exits"] == [0], r
+            assert r["rank_1_ran"] == [r["stage"]], r
+            assert r["same_weights"], r
+        # The fit moved the weights the next stage started from: rank 1
+        # matching rank 0 there is rank 0's training, not a shared init.
+        assert ran[1]["weights_sum"] != ran[0]["weights_sum"]
+    assert not torch.distributed.is_initialized()

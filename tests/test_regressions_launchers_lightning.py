@@ -331,6 +331,58 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
     assert all(sum(name in m for m in warned) == 1 for name in named)
 
 
+@settings(deadline=None)
+@given(
+    entries=st.lists(st.sampled_from(_ENTRY_POINTS), min_size=1, max_size=4),
+    devices=st.integers(min_value=2, max_value=4),
+    fsdp=st.booleans(),
+)
+@example(entries=["fit", "test"], devices=2, fsdp=False)  # the reported case
+@example(entries=["fit", "validate"], devices=2, fsdp=True)
+def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
+    """Under `HydraDDP`, each stage a task runs on one Trainer, in any
+    sequence of fit, validate, test and predict, starts its own child ranks,
+    which run that stage's entry point, and its teardown reaps them before
+    the next stage starts others. Under `HydraFSDP`, whose ranks would get
+    none of rank 0's module states, the first stage does, and a later one
+    raises, saying what to do, before it starts any rank.
+
+    Regression: unreleased (found in review): a second stage on one Trainer
+    raised Lightning's "The launcher can only create subprocesses once.",
+    under either strategy."""
+    import itertools
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    from mushin.lightning import HydraDDP, HydraFSDP
+
+    pids = itertools.count(5000)
+    with _launched_children(child=lambda local: _Child(next(pids), 0, False)) as seen:
+        strategy = (HydraFSDP if fsdp else HydraDDP)(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[torch.device("cpu")] * devices,
+        )
+        strategy._configure_launcher()
+        for n, entry in enumerate(entries):
+            before = len(seen["children"])
+            if fsdp and n:
+                with pytest.raises(RuntimeError, match="HydraFSDP runs one stage"):
+                    strategy.launcher.launch(_impl(entry), trainer=None)
+                strategy.teardown()  # as Lightning tears down a failed stage
+                assert len(seen["children"]) == before  # no rank started
+                break
+            assert strategy.launcher.launch(_impl(entry), trainer=None) == entry
+            strategy.teardown()
+            started = seen["children"][before:]
+            assert len(started) == devices - 1
+            assert all(_child_runs(child) == [entry] for child in started)
+            assert strategy.launcher.procs == [child["proc"] for child in started]
+            assert all(child["proc"].returncode == 0 for child in started)
+
+
 @given(
     raw=st.one_of(
         st.none(),
