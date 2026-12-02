@@ -562,6 +562,11 @@ def _typed(value):
     "N01: the advice swept 'INF', which reached the task as inf"
 )
 @example(name="tags", values=["a"], swept=False)
+@example(name="resume", values=[False], swept=False).via(
+    "D1: run() takes resume=False, its default, as no value, and advised "
+    "the template ++resume=..., which handed the task '...'"
+)
+@example(name="sample", values=[None], swept=False)
 def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     tmp_path, name, values, swept
 ):
@@ -570,16 +575,20 @@ def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     unprovided, run() refuses before launch, says the keyword is its own,
     and either advises an override that, pasted into ``overrides=``, hands
     each cell exactly that value (each element of a sweep, in order, of its
-    type), or says it cannot be passed as written.
+    type), or says it cannot be passed as written. That includes a value
+    equal to run()'s default (``resume=False``, ``sample=None``), which
+    run() cannot tell from no value: the override it gives for the default
+    is the one this pastes.
 
     Regression: S03 (unreleased): only ``wait=`` was told the override to
     use; ``sample=multirun([1, 2])`` failed with
     ``TypeError: '<=' not supported between instances of 'multirun' and
     'int'``. N01: the advice for ``wait=`` swept a string Hydra's sweeper
-    retypes.
+    retypes. D1 (unreleased): ``resume=False`` was told
+    ``overrides=["++resume=..."]``, which, pasted, handed the task the
+    string ``'...'``.
     """
     value = multirun(values) if swept else values[0]
-    assume(swept or value is not None)  # None is run()'s default: nothing given
     W = _keeping(name)
     base = _fresh(tmp_path)
     with pytest.raises((TypeError, ValueError)) as refused:
@@ -602,6 +611,135 @@ def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     assert [_typed(v) for v in got] == [
         _typed(v) for v in (values if swept else [value])
     ]
+
+
+#: run()'s own keywords, each with its default.
+_OWN_DEFAULTS = {
+    name: param.default
+    for name, param in inspect.signature(MultiRunMetricsWorkflow.run).parameters.items()
+    if param.kind is inspect.Parameter.KEYWORD_ONLY
+}
+
+
+def _literal(value) -> bool:
+    """Whether a caller can write ``value`` in code: None, bool, int, float,
+    str, and lists, tuples and dicts of them, each of that exact type."""
+    if type(value) in (type(None), bool, int, float, str):
+        return True
+    if type(value) in (list, tuple):
+        return all(map(_literal, value))
+    if type(value) is dict:
+        return all(_literal(k) and _literal(v) for k, v in value.items())
+    return False
+
+
+def _as_a_job_reads(value):
+    """``value`` as a job reads it back: a tuple as a list (Hydra has no
+    tuples), a config as its container."""
+    from omegaconf import OmegaConf
+
+    if OmegaConf.is_config(value):
+        value = OmegaConf.to_container(value)
+    if isinstance(value, (list, tuple)):
+        return [_as_a_job_reads(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _as_a_job_reads(v) for k, v in value.items()}
+    return value
+
+
+def _check_unpassed_advice(W, name, default, tmp_path) -> None:
+    """``W().run()``, its keyword ``name`` (default ``default``) not passed
+    and its task taking a ``name`` too, is refused with the override's form,
+    which does not paste as an ``overrides=[...]`` list; any ``overrides``
+    list the error gives is labelled with ``default``, and is given exactly
+    where the default is one a caller writes (`_literal`) and an override
+    delivers; pasted, it hands the task that default."""
+    from mushin.workflows import _own_keyword_override
+
+    # The refusal comes before anything is written; `working_dir` is one of
+    # the names, so it is not passed.
+    with pytest.raises(ValueError, match=f"`{name}` is run\\(\\)'s own") as refused:
+        W().run(x=multirun([0]))
+    message = str(refused.value)
+    assert f"`++{name}=<value>` in `overrides`" in message, message
+    assert list(tmp_path.iterdir()) == []
+    lists = list(re.finditer(r"`overrides=\[(.*?)\]`", message))
+    labelled = [m for m in lists if message[: m.start()].endswith(f"for {default!r}, ")]
+    assert labelled == lists, message
+    assert len(lists) <= 1, message
+    # Labelled where run() cannot tell the default from a caller's equal
+    # value; a marker (`wait`'s, the version base's) is no caller's value,
+    # and no override delivers the `zen` wrapper.
+    deliverable = _literal(default) and _own_keyword_override(name, default)[0]
+    assert bool(lists) is bool(deliverable), message
+    for advised in lists:
+        wd = tmp_path / "pasted"
+        W().run(
+            x=multirun([0]),
+            overrides=[json.loads(advised.group(1))],
+            working_dir=str(wd),
+        )
+        got = pickle.loads((wd / "0" / "got.pkl").read_bytes())
+        assert _typed(_as_a_job_reads(got)) == _typed(_as_a_job_reads(default))
+
+
+@pytest.mark.parametrize("name", sorted(_OWN_DEFAULTS))
+def test_a_task_parameter_named_like_an_unpassed_keyword_is_told_no_placeholder(
+    tmp_path, monkeypatch, name
+):
+    """A task parameter named like one of run()'s own keywords, the keyword
+    not passed, is refused with the override's form (``++name=<value>``),
+    which does not paste as an ``overrides=[...]`` list; any ``overrides``
+    list the error gives is labelled with run()'s default for the keyword,
+    since run() cannot tell an explicit default from no value, and pasted
+    hands the task exactly that default. Run for every keyword run() has.
+
+    Regression: D1 (unreleased): the advice was
+    ``overrides=["++resume=..."]``, which looks pasteable and, pasted,
+    handed the task the string ``'...'``."""
+    monkeypatch.chdir(tmp_path)
+    _check_unpassed_advice(_keeping(name), name, _OWN_DEFAULTS[name], tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name, default",
+    [
+        pytest.param("tags", (), id="tags=()"),
+        pytest.param("tags", ("a", "b"), id="tags=('a','b')"),
+        pytest.param("extras", [None, True, "s", 2.5], id="extras=list"),
+        pytest.param("extras", {"k": [1, 2.5], "n": None}, id="extras=dict"),
+    ],
+)
+def test_a_subclass_run_default_of_a_literal_container_is_labelled(
+    tmp_path, monkeypatch, name, default
+):
+    """A subclass's own run() may give a keyword a default of a list, tuple
+    or dict (``run(tags=())``, passed on to run()'s ``tags``, or a keyword
+    of its own): run() cannot tell a caller's equal value from it either,
+    so the not-given advice gives that default's override, labelled, and,
+    pasted, it hands the task the default as a job reads it (a tuple as a
+    list). Regression: found in review of the D1 fix (unreleased): only a
+    default of None, bool, int, float or str was labelled."""
+    monkeypatch.chdir(tmp_path)
+    keeping = _keeping(name)
+    forwards = name in _OWN_DEFAULTS
+
+    def run(self, **kwargs):
+        if forwards:
+            kwargs.setdefault(name, default)  # the default object itself
+        else:
+            kwargs.pop(name, None)
+        return keeping.run(self, **kwargs)
+
+    run.__signature__ = inspect.Signature(
+        [
+            inspect.Parameter("self", inspect.Parameter.POSITIONAL_OR_KEYWORD),
+            inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default),
+            inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+        ]
+    )
+    W = type("OwnDefault", (keeping,), {"run": run})
+    _check_unpassed_advice(W, name, default, tmp_path)
 
 
 @_SHARED_TMP

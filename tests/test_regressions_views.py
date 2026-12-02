@@ -73,10 +73,17 @@ def _write_cell(
     root: Path, name: str, combo: dict, status="completed", metrics=None
 ) -> Path:
     """One cell as a sweep leaves it: its record, and its metrics file when
-    it has metrics, written by mushin's own writers."""
+    it has metrics, written by mushin's own writers. A numeric ``name`` is
+    the cell's job number too, as Hydra names a job's dir: two cells of one
+    sweep can share a combo (an interpolated axis, #386) and stay two cells
+    by their job numbers, where dirs with one combo and no job number are
+    copies of one cell, of which the views read one."""
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
-    write_cell_status(d, status=status, combo=combo, attempt=1)
+    # A sweep's job records its number with its config-group choices
+    # (none here), never one without the other.
+    job = {"job_num": int(name), "choices": {}} if name.isdigit() else {}
+    write_cell_status(d, status=status, combo=combo, attempt=1, **job)
     if metrics:
         write_metrics_sidecar(d, metrics)
     return d

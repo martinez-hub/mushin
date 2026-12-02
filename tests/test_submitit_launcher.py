@@ -1044,9 +1044,11 @@ def test_the_driver_reuses_only_what_it_can_judge_as_the_job_would(
     )
     value, written = _strictly(runner, tmp_path / "1", chash)
     assert (value is not _COMPUTE) is settles
-    assert len(written) == settles
+    # A reuse records 'running' before its metrics file, then 'completed'.
+    assert [w["status"] for w in written] == (
+        ["running", "completed"] if settles else []
+    )
     if settles:
-        assert written[0]["status"] == "completed"
         assert (tmp_path / "1" / "mushin_metrics.json").is_file()
 
 
@@ -1058,7 +1060,8 @@ def test_a_reused_cell_from_before_the_field_takes_the_drivers_record(
     runner = _resuming_runner(tmp_path, monkeypatch, dict(), deps=_AB)
     value, written = _strictly(runner, tmp_path / "1", None)
     assert value == {"v": 1.0}
-    assert written[0]["code_deps"] == _AB
+    assert written[-1]["status"] == "completed"
+    assert written[-1]["code_deps"] == _AB
 
 
 @pytest.mark.parametrize("lacking", [False, True], ids=["comparable", "lacking-a-file"])
@@ -1083,7 +1086,7 @@ def test_a_changed_cell_may_still_be_a_cache_hit_in_the_driver(
         assert (value, written) == (_COMPUTE, [])
     else:
         assert value == {"v": 2.0}
-        assert [w["status"] for w in written] == ["completed"]
+        assert [w["status"] for w in written] == ["running", "completed"]
 
 
 def test_the_driver_composes_cells_only_when_one_may_be_reused(tmp_path):

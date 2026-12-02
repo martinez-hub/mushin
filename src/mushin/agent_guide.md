@@ -213,7 +213,8 @@ rules:
   lists every cell when a resume launches; the completed ones return their
   saved metrics without running, wherever the new grid puts them. A resume
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
-  it cannot check: each runs again, and fails, with a warning.
+  it cannot check: each runs again, and fails, with a warning; a later resume
+  under the config that computed a cell's earlier result still reuses it.
 - **`compare_methods` needs exactly two dims, `method` and `seed`,** and
   `method` labels that stay distinct as text (it names them by `str()`, so an
   integer id is fine). Select or average away other dims on the Dataset first:

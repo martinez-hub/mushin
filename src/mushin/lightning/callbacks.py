@@ -20,6 +20,17 @@ _STAGE_SERIES = {
 }
 
 
+def _warn_train_metrics() -> None:
+    warnings.warn(
+        "MetricsCallback.train_metrics is deprecated and will be removed in "
+        "a later release: the callback never fills it, as it records "
+        "validation and test rounds only. Keep series of your own in an "
+        "attribute of your own.",
+        DeprecationWarning,
+        stacklevel=3,  # this, the property, its caller
+    )
+
+
 class MetricsCallback(Callback):
     """Saves validation and test metrics stored in `trainer.callback_metrics`.
 
@@ -73,16 +84,23 @@ class MetricsCallback(Callback):
 
     @property
     def train_metrics(self) -> dict:
-        """Deprecated: always empty. The callback records no training-step
-        metrics, only validation and test rounds."""
-        warnings.warn(
-            "MetricsCallback.train_metrics is deprecated and will be removed in "
-            "a later release: it was never filled. The callback records "
-            "validation and test rounds only.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return {}
+        """Deprecated: the callback never fills it; it records validation and
+        test rounds only.
+
+        Until it is removed it works as the plain attribute it was, warning
+        on each read and assignment: it starts as an empty
+        ``defaultdict(list)``, keeps what is written into it, and takes what
+        is assigned to it (a subclass that fills its own series there keeps
+        working, before or after ``super().__init__()``)."""
+        _warn_train_metrics()
+        # setdefault, not a value set in __init__: an assignment made before
+        # super().__init__() must not be replaced by an empty one.
+        return self.__dict__.setdefault("_train_metrics", defaultdict(list))
+
+    @train_metrics.setter
+    def train_metrics(self, value) -> None:
+        _warn_train_metrics()
+        self.__dict__["_train_metrics"] = value
 
     def _get_filename(self, stage: str):
         return self.save_dir / f"{stage}_{self.filename}"

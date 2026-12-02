@@ -115,7 +115,21 @@ def test_a_record_appended_after_a_cut_off_line_is_kept(tmp_path):
     assert missing == []
 
 
-@pytest.mark.parametrize("line", ["[1, 2]", '{"key": "x"}', '"text"', "null"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "[1, 2]",
+        '{"key": "x"}',
+        '"text"',
+        "null",
+        # A key that cannot be a dict key raised TypeError for the whole file.
+        '{"key": [1], "output": "X"}',
+        '{"key": {"a": 1}, "output": "X"}',
+        # A key no input's digest can equal: its output could never be replayed.
+        '{"key": 5, "output": "X"}',
+        '{"key": "x", "output": "X"}',
+    ],
+)
 def test_a_line_that_is_json_but_not_a_record_spoils_only_itself(tmp_path, line):
     from mushin.llm._cache import OutputCache
 
@@ -149,13 +163,35 @@ def test_the_skipped_lines_notice_is_logged_under_warnings_as_errors(tmp_path, c
     assert "skipped 1 unreadable line(s)" in caplog.text
 
 
-# A JSON line that is not a cache record: no object, or one missing a field.
+def _json(floats):
+    """Any JSON value: scalars, and lists and objects of them, nested."""
+    return st.recursive(
+        st.none() | st.booleans() | st.integers() | floats | st.text(max_size=5),
+        lambda inner: (
+            st.lists(inner, max_size=3)
+            | st.dictionaries(st.text(max_size=5), inner, max_size=3)
+        ),
+        max_leaves=6,
+    )
+
+
+_ANY_JSON = _json(st.floats())  # NaN and the infinities too: json writes them
+_EQ_JSON = _json(st.floats(allow_nan=False))  # a value that equals itself
+# Text in no digest's form: the wrong case, length or alphabet, or a trailing
+# newline (which a `$`-anchored match would let through).
+_NOT_A_DIGEST = st.sampled_from(
+    ["F" * 64, "f" * 63, "f" * 65, "g" * 64, "f" * 64 + "\n"]
+)
+# A JSON line that is not a cache record, as an edit could leave one: any
+# value (the text keys of its objects are too short to be a digest), an
+# object with both fields whose key is any value but a digest, or a digest
+# with no output.
 _NOT_A_RECORD = st.one_of(
-    st.none(),
-    st.integers(),
-    st.text(max_size=5),
-    st.lists(st.integers(), max_size=3),
-    st.dictionaries(st.sampled_from(["key", "x"]), st.integers(), max_size=2),
+    _ANY_JSON,
+    st.fixed_dictionaries(
+        {"key": st.one_of(_ANY_JSON, _NOT_A_DIGEST), "output": _ANY_JSON}
+    ),
+    st.fixed_dictionaries({"key": st.just(_key("in0"))}),
 )
 _OUTPUT = st.one_of(st.text(max_size=8), st.integers(), st.lists(st.integers()))
 _STEP = st.one_of(
@@ -163,6 +199,11 @@ _STEP = st.one_of(
     # How far into its record a crashing put_many got before it died.
     st.tuples(st.just("cut"), st.floats(0.0, 1.0, exclude_max=True)),
     st.tuples(st.just("other"), _NOT_A_RECORD),
+    # A whole record written by hand: any output, and fields of its own.
+    st.tuples(
+        st.just("hand"),
+        st.tuples(_EQ_JSON, st.dictionaries(st.sampled_from(["x", "y"]), _EQ_JSON)),
+    ),
 )
 
 
@@ -170,14 +211,23 @@ _STEP = st.one_of(
 @example(steps=[("cut", 0.5), ("records", ["B"])])
 @example(steps=[("records", ["A"]), ("cut", 0.0), ("cut", 0.9), ("other", None)])
 @example(steps=[("other", {"key": 1}), ("records", ["A", "B"]), ("cut", 0.3)])
+@example(steps=[("records", ["A"]), ("other", {"key": [1], "output": "X"})])
+@example(steps=[("other", {"key": {"a": 1}, "output": "X"}), ("records", ["A"])])
+@example(steps=[("other", {"key": 5, "output": "X"}), ("hand", ("H", {}))])
+@example(steps=[("other", {"key": "f" * 64 + "\n", "output": "X"})])
 def test_every_whole_record_reads_back_and_the_notice_counts_the_bad_lines(steps):
-    """For any interleaving of records written by put_many, lines a crash cut
-    off and JSON lines that are not records, every whole record reads back,
-    and one notice per read counts exactly the bad lines (none, no notice).
+    """For any interleaving of records written by put_many, records written
+    by hand, lines a crash cut off and JSON lines that are not records, every
+    whole record reads back, and one notice per read counts exactly the bad
+    lines (none, no notice).
 
     A cut line is what a put_many that died mid-record leaves: it ended any
     cut line before it, then wrote part of its record and no newline. A line
-    that is not a record is written whole, as an edit would leave it."""
+    that is not a record is written whole, as an edit would leave it: any
+    JSON value, including an object with both fields whose key is not an
+    input's digest. Regression: such a key that is a list or an object made
+    the whole file raise TypeError, and one of another type was kept without
+    a word though no input could ever replay it."""
     with tempfile.TemporaryDirectory() as root:
         c = OutputCache(root)
         path = c._path("sys", 0)
@@ -200,6 +250,11 @@ def test_every_whole_record_reads_back_and_the_notice_counts_the_bad_lines(steps
                 line = json.dumps({"key": _key("lost"), "output": "never whole"})
                 append(line[: 1 + int(arg * (len(line) - 1))])
                 bad += 1
+            elif kind == "hand":
+                output, extra = arg
+                inp = f"hand{len(written)}"
+                append(json.dumps({**extra, "key": _key(inp), "output": output}) + "\n")
+                written[inp] = output
             else:
                 append(json.dumps(arg) + "\n")
                 bad += 1

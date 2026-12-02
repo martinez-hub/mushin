@@ -180,47 +180,49 @@ class _Seed(MultiRunMetricsWorkflow):
         return dict(val=float(seed))
 
 
+#: Config names run() may store its task's config under.
+_CONFIG_NAMES = ["mushin_workflow", "mushin_regress_a", "mushin_regress_b"]
+
+
 @_SWEEP
 @given(
-    names=st.lists(
-        st.sampled_from(["mushin_workflow", "mushin_regress_a", "mushin_regress_b"]),
-        min_size=1,
-        max_size=3,
-    ),
+    names=st.lists(st.sampled_from(_CONFIG_NAMES), min_size=1, max_size=3),
     takes_replace=st.booleans(),
-    callers=st.sets(st.sampled_from(["mushin_workflow", "mushin_regress_a"])),
+    own=st.sets(st.sampled_from(_CONFIG_NAMES)),
 )
 @example(
-    names=["mushin_workflow", "mushin_workflow"], takes_replace=False, callers=set()
+    names=["mushin_workflow", "mushin_workflow"],
+    takes_replace=False,
+    own={"mushin_workflow"},
 ).via("#437: a second run() in one process re-stored its config")
-@example(
-    names=["mushin_workflow"], takes_replace=True, callers={"mushin_workflow"}
-).via("a run() left its own config in the store, in place of the caller's")
-def test_any_number_of_runs_in_one_process_leave_the_store_as_they_found_it(
-    tmp_path, names, takes_replace, callers
+def test_any_number_of_runs_in_one_process_leave_the_config_store_as_they_found_it(
+    tmp_path, names, takes_replace, own
 ):
     """For any sequence of run() calls in one process, under any config
-    names, on a store that takes ``replace=`` or not, with Hydra 1.4's
-    warning for a name stored twice in place, and whether or not the caller
-    stored a config of its own under a name first: no run shows a warning,
-    and the store ends as it began, the caller's own configs (the same
-    objects) under their names and nothing under the others.
+    names, some of which hold a config the caller stored itself, on a store
+    that takes ``replace=`` or not, with Hydra 1.4's warning for a name
+    stored twice in place: no run shows a warning, and the store ends as it
+    began, holding the caller's own configs (the same objects) and none of
+    the runs'.
 
     Regression: unreleased (77312ef, #437): each run() stored its config
     under its name again, which Hydra 1.4 warns of (and 1.5 will refuse);
-    and Hydra 1.4 warned over the default version_base at every call. And
-    each run() left its config stored once it returned: the last sweep's
-    config stayed referenced, and a config the caller had stored under the
-    same name (one a ``@hydra.main`` app composes) was replaced for good.
+    and Hydra 1.4 warned over the default version_base at every call.
+    Regression: unreleased (34a40cd, found in review): a run() left its
+    task's config stored under its name, in place of the config a caller
+    (a `@hydra.main` app, which composes it later) had stored there.
     """
     from hydra.core.config_store import ConfigStore
 
+    def stored():
+        repo = ConfigStore.instance().repo
+        return {name: repo.get(f"{name}.yaml") for name in _CONFIG_NAMES}
+
     base = _fresh(tmp_path)
-    for name in callers:
-        ConfigStore.instance().store(name=name, node={"callers": name})
-    store = ConfigStore.instance()
-    before = {name: store.repo.get(f"{name}.yaml") for name in set(names) | callers}
     try:
+        for name in own:
+            _hydra.store_config(name, {"mine": name})
+        before = stored()
         with (
             pytest.MonkeyPatch.context() as mp,
             warnings.catch_warnings(record=True) as seen,
@@ -234,12 +236,12 @@ def test_any_number_of_runs_in_one_process_leave_the_store_as_they_found_it(
                     config_name=name,
                 )
         assert _shown(seen) == []
-        assert ConfigStore.instance() is store
-        after = {name: store.repo.get(f"{name}.yaml") for name in before}
-        assert all(after[name] is node for name, node in before.items()), after
-        assert {name for name, node in after.items() if node is not None} == callers
+        after = stored()
+        assert after.keys() == before.keys()
+        for name, node in before.items():
+            assert after[name] is node, name
     finally:
-        for name in callers:
+        for name in _CONFIG_NAMES:
             forget_config(name)
 
 
@@ -326,35 +328,67 @@ def _stale_hydra_config():
         forget_config("mushin_regress_stale")
 
 
+#: Every spelling of a call to Hydra's ``hydra`` resolver OmegaConf's
+#: grammar reads as one: blanks around the resolver's name, and the call
+#: nested in another resolver's arguments.
+_HYDRA_CALLS = st.builds(
+    lambda before, after, key, nest: nest.format(f"${{{before}hydra{after}:{key}}}"),
+    st.sampled_from(["", " ", "\t", "  "]),
+    st.sampled_from(["", " ", "\t"]),
+    st.sampled_from(
+        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
+    ),
+    st.sampled_from(["{}", "${{oc.select:no_such_key,{}}}"]),
+)
+
+
 @_SWEEP
 @given(
     prefix=st.sampled_from(["", "out/", "sweeps_"]),
-    key=st.sampled_from(
-        ["runtime.cwd", "runtime.output_dir", "job.name", "sweep.dir", "run.dir"]
-    ),
+    call=_HYDRA_CALLS,
     suffix=st.sampled_from(["", "/s", "_x/y"]),
     stale=st.booleans(),
     resume=st.booleans(),
     dry_run=st.booleans(),
 )
 @example(
-    prefix="", key="runtime.cwd", suffix="/s", stale=True, resume=False, dry_run=False
+    prefix="",
+    call="${hydra:runtime.cwd}",
+    suffix="/s",
+    stale=True,
+    resume=False,
+    dry_run=False,
 ).via("#441: refused by resolving it, a stale HydraConfig let it launch")
+@example(
+    prefix="",
+    call="${ hydra:runtime.output_dir}",
+    suffix="/sweep",
+    stale=True,
+    resume=False,
+    dry_run=False,
+).via("review of 34a40cd: refused by its text, a blank let it launch in an app")
 def test_a_working_dir_only_the_launch_resolves_is_refused_before_anything_is_written(
-    tmp_path, prefix, key, suffix, stale, resume, dry_run
+    tmp_path, prefix, call, suffix, stale, resume, dry_run
 ):
-    """For any working_dir that reads ``${hydra:...}`` anywhere in it, with
-    or without a HydraConfig left in the process, resumed or not, a dry run
-    or not: run() refuses it with its advice before writing anything.
+    """For any working_dir that calls Hydra's ``hydra`` resolver anywhere in
+    it, however OmegaConf lets it be spelled (``${ hydra:...}``, nested in
+    another resolver), with or without a HydraConfig left in the process
+    (as a ``@hydra.main`` app has its own), resumed or not, a dry run or
+    not: run() refuses it with its advice before writing anything.
 
     Regression: unreleased (29c13b7, #441): run() reads the sweep dir before
     the launch (to resume, and to refuse a second driver), so such a dir was
     read as its text and a resume re-ran every cell; and the first refusal
     resolved it first, so a HydraConfig left in the process made it resolve
-    to a dir that is not the sweep's, and it launched there.
+    to a dir that is not the sweep's, and it launched there. Regression:
+    unreleased (found in review of 34a40cd, which let run() work inside an
+    app): the refusal matched the text ``${hydra:``, so inside an app
+    ``${ hydra:runtime.output_dir}/sweep`` resolved against the app's
+    HydraConfig before the launch and against the sweep's in it, and the
+    sweep ran in ``None/sweep``.
     """
     cwd = _fresh(tmp_path)
-    working_dir = f"{prefix}${{hydra:{key}}}{suffix}"
+    working_dir = f"{prefix}{call}{suffix}"
     with (
         pytest.MonkeyPatch.context() as mp,
         _stale_hydra_config() if stale else contextlib.nullcontext(),
@@ -564,6 +598,10 @@ def test_a_group_choice_through_a_resolver_is_refused_before_anything_is_written
     from hydra_zen import make_config
 
     cs = ConfigStore.instance()
+    # The group is stored afresh in each example: a name stored again warns
+    # on Hydra 1.4 (raises under HYDRA_DEPRECATION_WARNINGS_AS_ERRORS, and
+    # on Hydra 1.5).
+    cs.repo.pop(_GROUP, None)
     cs.store(group=_GROUP, name="small", node={"width": 4})
     cs.store(group=_GROUP, name="big", node={"width": 8})
     value = multirun([*others, choice]) if swept else choice
@@ -600,22 +638,28 @@ class _Where(MultiRunMetricsWorkflow):
 
 @_SWEEP
 @given(
-    # Each version_base the installed Hydra takes: 1.4 refuses 1.1 and 1.2.
+    # Each version_base the installed Hydra takes without objection. Hydra
+    # 1.4 deprecates passing one at all (it warns, and raises under
+    # HYDRA_DEPRECATION_WARNINGS_AS_ERRORS) and refuses 1.1 and 1.2, so there
+    # only the two run() leaves out: None and its default.
     version_base=st.sampled_from(
-        ["1.3", None, VERSION_BASE_DEFAULT]
-        + ([] if hydra_at_least_14() else ["1.1", "1.2"])
+        [None, VERSION_BASE_DEFAULT]
+        + ([] if hydra_at_least_14() else ["1.1", "1.2", "1.3"])
     ),
     seeds=st.lists(st.integers(0, 9), min_size=1, max_size=3, unique=True),
     callers=st.sampled_from([None, "hydra.job.chdir=True", "hydra.job.chdir=true"]),
 )
 @example(
-    version_base="1.3" if hydra_at_least_14() else "1.1", seeds=[0, 1], callers=None
+    version_base=VERSION_BASE_DEFAULT if hydra_at_least_14() else "1.1",
+    seeds=[0, 1],
+    callers=None,
 ).via("#82: Hydra's job-chdir deprecation warning fired in every sweep")
 def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
     tmp_path, version_base, seeds, callers
 ):
-    """For any version_base Hydra 1.3 takes and any grid, each cell runs in
-    its own job dir and writes its metrics there, no warning about the job's
+    """For any version_base the installed Hydra takes and any grid, each
+    cell runs in its own job dir and writes its metrics there (nothing in
+    the process's own working directory), no warning about the job's
     working directory is shown, and a caller's own ``hydra.job.chdir`` is
     the one Hydra receives.
 
@@ -652,6 +696,8 @@ def test_each_cell_runs_in_its_own_dir_without_hydras_chdir_warning(
     for d in jobs:
         assert d.parent == (cwd / "s").resolve()
         assert (d / "mushin_metrics.json").exists()
+    assert sorted(p.name for p in cwd.iterdir()) == ["s"]
+    assert wf.to_xarray()["val"].values.tolist() == [float(seed) for seed in seeds]
     (overrides,) = launched
     chdir = [o for o in overrides if o.split("=", 1)[0] == "hydra.job.chdir"]
     assert chdir == [callers or "hydra.job.chdir=True"]

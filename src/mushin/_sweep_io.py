@@ -315,6 +315,26 @@ def _strings(value: Any) -> list[str] | None:
     return None
 
 
+def _cell_entry(value: Any) -> dict | None:
+    """A manifest's cell entry as mushin writes it (`Manifest.mark`,
+    `Manifest.from_cell_status`), field by field: one that is not a mapping
+    reads as absent (None), and in one that is, a ``dir`` that is not a
+    non-empty string, a ``status`` or ``error`` that is not a string, and
+    ``others`` that are not non-empty strings each read as absent."""
+    if not isinstance(value, dict):
+        return None
+    entry = dict(value)
+    for field, fits in (
+        ("dir", lambda v: isinstance(v, str) and bool(v)),
+        ("status", lambda v: isinstance(v, str)),
+        ("error", lambda v: isinstance(v, str)),
+        ("others", lambda v: _strings(v) is not None and all(v)),
+    ):
+        if field in entry and not fits(entry[field]):
+            del entry[field]
+    return entry
+
+
 class Manifest:
     """Tracks each requested grid cell's status in <working_dir>/mushin_sweep_manifest.json."""
 
@@ -365,16 +385,22 @@ class Manifest:
             # cells) degrades like a corrupt one instead of crashing callers.
             if not isinstance(d, dict):
                 return cls(root, params)
-            cells = d.get("cells", {})
-            if not isinstance(cells, dict) or not all(
-                isinstance(v, dict) for v in cells.values()
-            ):
-                cells = {}
             # Each field is checked on its own, as mushin writes it: a field
             # of another type (a hand edit, another tool's file) reads as
             # absent, as a damaged file does, rather than reaching a reader
             # that would iterate, hash or `list()` it (a string `tags` read
-            # as its characters).
+            # as its characters), or take a number for a dir's name (a
+            # resume would raise for the whole sweep). A cell's entry too.
+            cells = d.get("cells")
+            cells = (
+                {
+                    k: entry
+                    for k, entry in ((k, _cell_entry(v)) for k, v in cells.items())
+                    if entry is not None
+                }
+                if isinstance(cells, dict)
+                else {}
+            )
             read_params = _strings(d.get("params"))
             return cls(
                 root,
@@ -397,7 +423,9 @@ class Manifest:
         sidecars under ``root/*/`` (each written from inside its own job, so a
         mid-sweep process kill cannot lose completed cells), and the
         completed cells a resume set aside (`displaced_records`), which a
-        resume that was killed or raised may have left there.
+        resume that was killed or raised may have left there, and those a
+        resume that saved its manifest kept as what may be a result's only
+        copy (`clear_displaced`).
 
         Backward compatible: seeds from the legacy end-of-run manifest first,
         so a sweep dir created before per-cell sidecars existed still resumes;
@@ -538,9 +566,16 @@ def set_aside(root, key: str, where: str) -> str:
     the job that takes it reads them to mark the checkpoints there as
     another cell's (#355). The entry also holds the cell's key, for a cell
     from a sweep from before records, which has none to read it from. It is
-    made under a temporary name and renamed into place, replacing the one
-    there for the same record, so an entry a kill cut short is never read
-    (`displaced_records`). Raises ``OSError`` when it cannot be made."""
+    made under a temporary name and renamed into place, so an entry a kill
+    cut short is never read (`displaced_records`).
+
+    An entry holds one record as it was: one already set aside for this
+    cell and dir that holds the same files (left by a resume that was
+    killed, or kept as what may be a result's only copy, `clear_displaced`)
+    is returned as it is, and one that holds other files (the dir was
+    written since) stays beside the new one, never replaced: it may be the
+    only copy of an earlier result of the cell (another config's, which a
+    later resume may match). Raises ``OSError`` when it cannot be made."""
     import hashlib
     import shutil
 
@@ -549,27 +584,56 @@ def set_aside(root, key: str, where: str) -> str:
     source = Path(root) / where
     store = _displaced_root(root)
     # One entry per record set aside: a cell recorded completed in more than
-    # one dir has an entry for each (`Manifest.from_cell_status`).
-    name = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
+    # one dir has an entry for each (`Manifest.from_cell_status`), named by
+    # the cell and the dir, then numbered in the order they were set aside,
+    # so entries of one time sort the same way on every listing, the
+    # earlier first (`_newest_first`).
+    prefix = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
+    files = [f for f in (METRICS_FILE, STATUS_FILE) if (source / f).exists()]
+    numbers = [-1]
+    for entry in sorted(store.glob(f"{prefix}-*")) if store.exists() else ():
+        number = entry.name[len(prefix) + 1 :]
+        if not number.isdigit():
+            continue  # one a kill cut short, under its temporary name
+        if _holds_the_same(entry, source, files):
+            return Path(*DISPLACED_DIR, entry.name).as_posix()
+        numbers.append(int(number))
+    name = f"{prefix}-{max(numbers) + 1:04d}"
     tmp = store / f"{name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp.mkdir(parents=True)
     try:
-        for file in (METRICS_FILE, STATUS_FILE):
-            if not (source / file).exists():
-                continue
+        for file in files:
             try:
                 os.link(source / file, tmp / file)
             except OSError:
                 shutil.copy2(source / file, tmp / file)
         (tmp / _DISPLACED_KEY).write_text(key, encoding="utf-8")
-        entry = store / name
-        if entry.exists():
-            shutil.rmtree(entry)
-        tmp.rename(entry)
+        tmp.rename(store / name)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return Path(*DISPLACED_DIR, name).as_posix()
+
+
+def _holds_the_same(entry: Path, source: Path, files: list[str]) -> bool:
+    """Whether the set-aside ``entry`` holds exactly ``files`` of
+    ``source``, each the same file (a hard link) or the same bytes (a
+    copy)."""
+    import filecmp
+
+    from ._resume import STATUS_FILE
+
+    held = [f for f in (METRICS_FILE, STATUS_FILE) if (entry / f).exists()]
+    if held != files:
+        return False
+    try:
+        return all(
+            os.path.samefile(entry / f, source / f)
+            or filecmp.cmp(entry / f, source / f, shallow=False)
+            for f in files
+        )
+    except OSError:  # one went meanwhile: not known to be the same
+        return False
 
 
 #: The file of a set-aside entry that names its cell's key (`set_aside`).
@@ -613,46 +677,75 @@ def displaced_records(root) -> dict[str, list[str]]:
     return found
 
 
-def remove_displaced(root, where: str) -> bool:
-    """Remove the entry ``where`` (`set_aside`) once its cell was reused:
-    its files are in the cell's dir again. Returns whether it is gone. One
-    that stays is harmless (a resume compares it before reusing it, and a
-    record in a cell dir comes first), and `clear_displaced` removes it
-    with the rest when the run saves its manifest."""
-    import shutil
-
-    entry = Path(root) / where
-    shutil.rmtree(entry, ignore_errors=True)
-    return not entry.exists()
-
-
 def clear_displaced(root) -> None:
-    """Remove every entry a resume set aside in ``root``, once the run has
-    saved its manifest: each cell it reused is recorded in its own dir again,
-    and those it did not reuse were run (a cell that ran under another
-    config) or are no longer this sweep's (the grid left them out). Until
-    then, a resume that raised or was killed leaves them for the next one
-    (`Manifest.from_cell_status`). An entry that cannot be removed is warned
-    about: it stays harmless, but holds copies of results the user may think
-    gone."""
+    """Remove the entries a resume set aside in ``root`` whose cells are
+    recorded completed in a cell dir again, once the run has saved its
+    manifest: each cell the run reused, or ran again (under another config),
+    and each its grid left out whose dir still holds its record. An entry is
+    kept while it may be the only copy of its cell's result: a job that
+    ended before its runner started, under ``on_error="nan"``, is recorded
+    failed over that result in the cell's dir (`_record_dead_cell`), as is a
+    job of several tasks one of which died after the first reused it, and a
+    cell the grid left out may have had its dir taken by another cell's job.
+    A later resume reuses the result from the entry, after comparing its
+    config and code; a later run that records the cell completed in a dir
+    lets it go. Entries are never removed while a run is under way, so every
+    task of a job of several, and every cell, reads the same ones
+    (`_TaskRunner._settle`); until the save, a resume that raised or was
+    killed leaves every entry for the next one (`Manifest.from_cell_status`).
+    An entry that cannot be removed is warned about: it stays harmless, but
+    holds copies of results the user may think gone."""
     import shutil
+
+    from ._resume import read_cell_status
 
     store = _displaced_root(root)
     if not store.exists():
         return
-    shutil.rmtree(store, ignore_errors=True)
-    try:
-        store.parent.rmdir()  # `.mushin`, when nothing else is in it
-    except OSError:
-        pass  # something else is there, or it is gone: either way, done
-    if store.exists():
+    # The cells some dir records completed, as a resume reads the dirs
+    # (`Manifest.from_cell_status`): their results are there.
+    recorded = set()
+    for d in Path(root).iterdir():
+        if d.name == DISPLACED_DIR[0] or not d.is_dir():
+            continue
+        record = read_cell_status(d)
+        if (
+            record is not None
+            and record.get("status") == "completed"
+            and isinstance(record.get("combo"), dict)
+        ):
+            recorded.add(combo_key(record["combo"]))
+    kept = {
+        Path(where).name
+        for key, wheres in displaced_records(root).items()
+        if key not in recorded
+        for where in wheres
+    }
+    if kept:
+        try:
+            entries = list(store.iterdir())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name not in kept:
+                shutil.rmtree(entry, ignore_errors=True)
+        stays = [e for e in entries if e.name not in kept and e.exists()]
+    else:
+        shutil.rmtree(store, ignore_errors=True)
+        try:
+            store.parent.rmdir()  # `.mushin`, when nothing else is in it
+        except OSError:
+            pass  # something else is there, or it is gone: either way, done
+        stays = [store] if store.exists() else []
+    if stays:
         from ._console import warn_best_effort
 
         warn_best_effort(
-            f"mushin could not remove {str(store)!r}, where a resume set aside "
-            "the completed cells it could reuse; a later resume may still reuse "
-            "those results (after comparing their config and code), so delete "
-            "it if the results should go.",
+            f"mushin could not remove {str(stays[0])!r}"
+            + (f" and {len(stays) - 1} more" if len(stays) > 1 else "")
+            + ", where a resume set aside the completed cells it could reuse; a "
+            "later resume may still reuse those results (after comparing their "
+            "config and code), so delete it if the results should go.",
             stacklevel=3,
         )
 
@@ -665,35 +758,51 @@ _READ_IT = object()
 class RecordJudgement:
     """How every reader of a sweep takes a cell dir's status record
     (`judge_record`): ``record`` (None when it has none, or none that
-    reads), ``stands`` and ``keyed_by_record``."""
+    reads), ``stands``, ``keyed_by_record`` and ``late``."""
 
     record: dict | None
     stands: bool
     keyed_by_record: bool
+    late: bool = False
 
 
 def judge_record(
-    cell_dir, snapshot: Path | None, record: Any = _READ_IT
+    cell_dir,
+    snapshot: Path | None,
+    record: Any = _READ_IT,
+    *,
+    latest_run: str | None = None,
 ) -> RecordJudgement:
     """The one judgement of a cell dir's status record beside its Hydra
     snapshot (``<dir>/<output_subdir>/hydra.yaml``; None when the dir has
     none to judge it by), which `_show._scan`, `load_from_dir` and
-    `one_dir_per_cell` all take, so they cannot diverge:
+    `one_dir_per_cell` all take, so they cannot diverge. ``latest_run`` is
+    the run the sweep's multirun.yaml names (None when it names none, or the
+    caller does not know it):
 
-    - ``stands`` is False when the record is older than the snapshot and
-      another run's (`record_of_another_run`): the job died after Hydra's
-      snapshot and before its first record, so the record is an earlier
-      run's, not the dir's cell, which has no record (#355);
+    - ``stands`` is False when the record is another run's than the
+      snapshot's (`record_of_another_run`) and older than the snapshot: the
+      job died after Hydra's snapshot and before its first record, so the
+      record is an earlier run's, not the dir's cell, which has no record
+      (#355). It is False too, whatever the two files' ages, for a record
+      that names another run than ``latest_run`` beside a snapshot that
+      names ``latest_run``: no record of the latest run's cell is there (a
+      late job of an earlier run wrote over it, or a copy that did not keep
+      the files' times, ``cp -r``, made the dead job's earlier record look
+      the newer). Such a record newer than the snapshot is ``late``: `show`
+      lists it as a row of the run it names, never of the latest run;
     - ``keyed_by_record`` is True when the record stands, names a run and
-      the snapshot names another: only a driver that recorded a job that
-      ended before its runner started, and could not replace an earlier
-      run's snapshot, leaves such a pair, so the cell is the one the record
-      names, not the snapshot's config's.
+      the snapshot names another, and the record's run is ``latest_run``
+      (any run, when ``latest_run`` is None): only a driver that recorded a
+      job that ended before its runner started, and could not replace an
+      earlier run's snapshot, leaves such a pair, so the cell is the one the
+      record names, not the snapshot's config's.
 
-    A snapshot that names no run (from before the stamp) says nothing. The
-    record's age is taken before its content (`record_predates`), so a
-    record replaced in between is judged in its newer state; ``record`` is
-    the record, for a caller that has read it."""
+    A snapshot that names no run (from before the stamp) says nothing, nor
+    does a record that names none (one an earlier mushin, or a hand, wrote),
+    beyond its age. The record's age is taken before its content
+    (`record_predates`), so a record replaced in between is judged in its
+    newer state; ``record`` is the record, for a caller that has read it."""
     from ._resume import (
         read_cell_status,
         record_of_another_run,
@@ -710,11 +819,15 @@ def judge_record(
     if older and record_of_another_run(record, stamp):
         return RecordJudgement(record, False, False)
     run = record.get("run_id")
+    if isinstance(latest_run, str) and stamp == latest_run and isinstance(run, str):
+        if run != latest_run:
+            return RecordJudgement(record, False, False, late=True)
     keyed = (
         isinstance(record.get("combo"), dict)
         and isinstance(run, str)
         and isinstance(stamp, str)
         and stamp != run
+        and (latest_run is None or run == latest_run)
     )
     return RecordJudgement(record, True, keyed)
 
@@ -786,7 +899,11 @@ def latest_run_dirs(
 
     def per_cell(kept: list[Path]) -> list[Path]:
         return one_dir_per_cell(
-            root, kept, records=records, output_subdir=output_subdir
+            root,
+            kept,
+            records=records,
+            output_subdir=output_subdir,
+            latest_run=run_id if isinstance(run_id, str) else None,
         )
 
     if isinstance(run_id, str):
@@ -803,7 +920,7 @@ def latest_run_dirs(
 
     manifest = Manifest.load_or_new(root, []).cells
     if manifest:
-        listed = {str(e.get("dir")) for e in manifest.values()}
+        listed = {e["dir"] for e in manifest.values() if "dir" in e}
         kept = []
         for d in dirs:
             combo = (records[d] or {}).get("combo")
@@ -857,7 +974,12 @@ def latest_run_dirs(
 
 
 def one_dir_per_cell(
-    root, dirs, *, records: dict | None = None, output_subdir: str | None = ".hydra"
+    root,
+    dirs,
+    *,
+    records: dict | None = None,
+    output_subdir: str | None = ".hydra",
+    latest_run: str | None = None,
 ) -> list[Path]:
     """``dirs`` (cell dirs under sweep root ``root``, in the caller's
     order, which is kept) with one dir per cell. Where two or more hold a
@@ -875,7 +997,8 @@ def one_dir_per_cell(
 
     A dir with no record (a sweep from before records) holds no cell here
     and is kept, and so is one whose record does not stand for it
-    (`judge_record`, the judgement every reader takes).
+    (`judge_record`, the judgement every reader takes, with
+    ``latest_run``, the run the sweep's multirun.yaml names).
     ``records`` maps each dir to its status record, for a caller that has
     read them."""
     root = Path(root)
@@ -887,7 +1010,9 @@ def one_dir_per_cell(
         snapshot = (
             None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
         )
-        judged = judge_record(d, snapshot, records.get(d, _READ_IT))
+        judged = judge_record(
+            d, snapshot, records.get(d, _READ_IT), latest_run=latest_run
+        )
         record = judged.record
         if not judged.stands or not (
             isinstance(record, dict) and isinstance(record.get("combo"), dict)

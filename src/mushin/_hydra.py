@@ -121,9 +121,12 @@ def resolve_in_place(cfg: Any) -> None:
     string a resolver returns holding ``${`` is text as well. Each node is
     resolved once, in order, where it sits, as OmegaConf does: a node
     interpolation (``${model}``) after the node it names, then copied in,
-    and a value that interpolates to a missing one is left missing
-    (``???``). Hydra's ``instantiate`` itself still unescapes
-    (`tests/test_upstream_internals.py` pins it as a strict xfail)."""
+    and a value that interpolates to a missing one (``b: ${a}`` where ``a:
+    ???``) is left missing on an OmegaConf whose ``resolve`` leaves it so
+    (2.2 and 2.3), and raises its error where ``resolve`` raises it (2.4.1;
+    `_resolve_refuses_a_missing_interpolation`). Hydra 1.3's ``instantiate`` itself still unescapes, as it
+    resolves with ``OmegaConf.resolve``, and Hydra 1.4's does under
+    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationToMissingValueError
 
@@ -136,6 +139,8 @@ def resolve_in_place(cfg: Any) -> None:
             try:
                 value = cfg[key]
             except InterpolationToMissingValueError:
+                if _resolve_refuses_a_missing_interpolation():
+                    raise
                 _set_resolved(cfg, key, "???")
                 continue
             if OmegaConf.is_config(value):
@@ -149,6 +154,23 @@ def resolve_in_place(cfg: Any) -> None:
             child = cfg[key]
             if OmegaConf.is_config(child):
                 resolve_in_place(child)
+
+
+@functools.cache
+def _resolve_refuses_a_missing_interpolation() -> bool:
+    """Whether this OmegaConf's ``OmegaConf.resolve`` raises for a value
+    that interpolates to a missing one (``b: ${a}`` where ``a: ???``), as
+    2.4.1 does, where 2.2 and 2.3 leave the value missing. Asked of
+    OmegaConf itself, not of its version: `resolve_in_place` does what the
+    installed ``resolve`` does, which hydra-zen's ``zen`` calls."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationToMissingValueError
+
+    try:
+        OmegaConf.resolve(OmegaConf.create({"a": "???", "b": "${a}"}))
+    except InterpolationToMissingValueError:
+        return True
+    return False
 
 
 def _set_resolved(node: Any, key: Any, value: Any) -> None:
@@ -412,37 +434,8 @@ def forget_config(name: str) -> None:
     supports."""
     from hydra.core.config_store import ConfigStore
 
-    ConfigStore.instance().repo.pop(_config_key(name), None)
-
-
-def _config_key(name: str) -> str:
-    return name if name.endswith(".yaml") else f"{name}.yaml"
-
-
-@contextlib.contextmanager
-def _callers_config(name: str) -> Iterator[None]:
-    """What the caller's ConfigStore holds under ``name`` (usually nothing),
-    put back on the way out, whatever happened inside. The store is
-    process-wide, so a config left there outlives the call: it kept the
-    last sweep's config alive, and replaced for good a config the caller
-    had stored under the same name, which a ``@hydra.main`` app composing
-    that name then no longer found. The caller's own store object is the
-    one restored: a launch whose jobs run in this process replaces Hydra's
-    singletons with copies, and `callers_hydra_state` puts the caller's
-    back."""
-    from hydra.core.config_store import ConfigStore
-
-    key = _config_key(name)
-    repo = ConfigStore.instance().repo
-    missing = object()
-    callers = repo.get(key, missing)
-    try:
-        yield
-    finally:
-        if callers is missing:
-            repo.pop(key, None)
-        else:
-            repo[key] = callers
+    key = name if name.endswith(".yaml") else f"{name}.yaml"
+    ConfigStore.instance().repo.pop(key, None)
 
 
 def _task_config(config: Any, to_dictconfig: bool) -> Any:
@@ -474,24 +467,51 @@ def initialized(
     caller passed to ``run()``; `version_base_kwargs`). Yields
     ``GlobalHydra.instance()``. The caller's Hydra state is left as it was
     found, on an error too (`callers_hydra_state`), so this runs inside a
-    ``@hydra.main`` app as well; so is what the caller's ConfigStore held
-    under ``config_name`` (`_callers_config`): the config is stored only
-    while Hydra is initialized for it."""
+    ``@hydra.main`` app as well; that includes the ConfigStore's entry under
+    ``config_name``, which holds the caller's own config again, or nothing
+    (`_stored`)."""
     from hydra import initialize
     from hydra.core.global_hydra import GlobalHydra
 
-    with callers_hydra_state(), _callers_config(config_name):
-        store_config(config_name, _task_config(config, to_dictconfig))
-        with initialize(
+    with (
+        callers_hydra_state(),
+        _stored(config_name, _task_config(config, to_dictconfig)),
+        initialize(
             config_path=None, job_name=job_name, **version_base_kwargs(version_base)
-        ):
-            yield GlobalHydra.instance()
+        ),
+    ):
+        yield GlobalHydra.instance()
+
+
+@contextlib.contextmanager
+def _stored(name: str, node: Any) -> Iterator[None]:
+    """``node`` stored in Hydra's ConfigStore under ``name`` (`store_config`)
+    while this lasts; then the store holds under ``name`` what it held
+    before, on an error too: a config the caller stored there itself (a
+    ``@hydra.main`` app's own, say, which its later ``compose`` reads), or
+    nothing. Nothing reads the entry once the launch has returned: a job
+    that runs elsewhere took Hydra's state, the ConfigStore included, with
+    it. Put back on the store this found: a job run in this process may have
+    installed a copy of it (`callers_hydra_state`)."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    key = name if name.endswith(".yaml") else f"{name}.yaml"
+    callers = store.repo.get(key)
+    store_config(name, node)
+    try:
+        yield
+    finally:
+        if callers is None:
+            store.repo.pop(key, None)
+        else:
+            store.repo[key] = callers
 
 
 @contextlib.contextmanager
 def callers_hydra_state() -> Iterator[None]:
     """Hydra's process-wide state as the caller had it, put back on the way
-    out, the objects themselves, whatever happened inside.
+    out, whatever happened inside.
 
     Inside a ``@hydra.main`` app, Hydra is initialized (GlobalHydra holds the
     app's Hydra, and its config search path) and its HydraConfig holds the
@@ -502,38 +522,68 @@ def callers_hydra_state() -> Iterator[None]:
     did the same). Here the caller's GlobalHydra is cleared for the launch,
     and given its Hydra back after.
 
-    A launcher whose jobs run in this process (joblib with ``n_jobs=1``, or
-    its threading backend) installs the driver's Singleton state in each job
-    (``Singleton.set_state``): a deep copy, so the HydraConfig, the
-    ConfigStore and the rest were new objects once the launch returned, the
-    HydraConfig holding the sweep's config. Hydra's singleton table
-    (``Singleton._instances``) gets the caller's objects back, so a reference
-    the caller holds stays live, and so does Hydra's plugin registry
-    (``set_state`` rescans for plugins, and on Hydra 1.4 the plugins
-    registered twice warn); one the launch created (Plugins, on a first
-    launch) is kept. The HydraConfig gets its config back: Hydra's own jobs
-    restore it only on the object current at their end.
+    What is put back, all of it on every Hydra mushin supports:
 
-    In an app, the logging the app configured is put back too: the launch
-    configures logging Hydra's way for itself and each job (with
-    ``with_log_configuration``, run()'s default), which replaced the app's
-    handlers with the last job's, so the app's own log stopped receiving its
-    lines. Outside an app, logging is left as the launch configured it, as
-    before."""
+    - Hydra's singletons (``Singleton._instances``), the objects themselves,
+      so a reference the caller holds stays live. A launcher whose jobs run
+      in this process (joblib with ``n_jobs=1``) installs the driver's
+      Singleton state in each job (``Singleton.set_state``): a deep copy, so
+      the HydraConfig, the ConfigStore and the rest were new objects once
+      the launch returned. One the launch created is kept: Plugins and
+      SourcesRegistry, on a process's first launch, hold what Hydra
+      registers once, when it first scans for plugins (``set_state``
+      rescans, and on Hydra 1.4 the plugins registered twice warn).
+    - What the launch sets in them: GlobalHydra's Hydra (the caller's, or
+      none), the HydraConfig's config (Hydra's own jobs restore it only on
+      the object current at their end), VersionBase's ``version_base`` (set
+      by ``initialize`` from run()'s ``version_base``) and JobRuntime's job
+      name (``initialize``'s ``job_name``). Inside an app the last two are
+      the app's own: a later ``compose`` reads them
+      (``hydra.runtime.version_base``, ``hydra.job.name``), and so does the
+      next job of the app's own multirun when its launcher runs it in this
+      process, for its job name, its log file and, through the version base,
+      whether Hydra changes into its directory.
+    - OmegaConf's resolver table, which ``Singleton.set_state`` replaces
+      with a copy too (a resolver registered in place, as Hydra registers
+      its own, stays).
+    - The caller's logging (`_callers_logging`), inside an app or not: a
+      script's ``logging.basicConfig(filename=..., filemode="w")`` keeps
+      getting its lines after run(), and the launch leaves no handler of
+      its own (Hydra's console one, a job's log file) on the caller's
+      loggers.
+
+    The ConfigStore is the caller's, and keeps what the launch adds to it
+    but one entry: what `initialized` stores under the task's config name
+    is taken out again (`_stored`). The configs a plugin's module stores
+    when Hydra first imports it stay, as they must: Python imports a module
+    once, so they would not be stored again."""
+    import copy
+
     from hydra.core.global_hydra import GlobalHydra
     from hydra.core.hydra_config import HydraConfig
     from hydra.core.singleton import Singleton
+    from hydra.core.utils import JobRuntime
+    from hydra.version import VersionBase
+    from omegaconf.basecontainer import BaseContainer
 
     hydra_config = HydraConfig.instance()
     callers_cfg = hydra_config.cfg
+    # Made now if the caller has none yet, so what is put back is the
+    # default a later read would have made.
+    version_base = VersionBase.instance()
+    callers_version_base = version_base.version_base
+    job_runtime = JobRuntime.instance()
+    # `JobRuntime.set` writes into this config in place.
+    callers_job_runtime = copy.deepcopy(job_runtime.conf)
+    resolvers = BaseContainer._resolvers
     instances = dict(Singleton._instances)
     global_hydra = instances.get(GlobalHydra)
     callers_hydra = None if global_hydra is None else global_hydra.hydra
-    logging_state = None if callers_hydra is None else _logging_state()
     if global_hydra is not None:
         global_hydra.clear()
     try:
-        yield
+        with _callers_logging():
+            yield
     finally:
         Singleton._instances = {**Singleton._instances, **instances}
         if global_hydra is None:
@@ -542,13 +592,50 @@ def callers_hydra_state() -> Iterator[None]:
         else:
             global_hydra.hydra = callers_hydra
         hydra_config.cfg = callers_cfg
-        if logging_state is not None:
-            _restore_logging(logging_state)
+        # Assigned, not `setbase`: Hydra 1.3's asserts a `Version`, and the
+        # caller's may be Hydra's "unspecified" marker.
+        version_base.version_base = callers_version_base
+        job_runtime.conf = callers_job_runtime
+        BaseContainer._resolvers = resolvers
 
 
-def _logging_state() -> list[tuple[Any, list, int, bool, bool]]:
-    """Each logger's handlers, level, ``propagate`` and ``disabled``, the
-    root logger's included, for `_restore_logging`."""
+@contextlib.contextmanager
+def _callers_logging() -> Iterator[None]:
+    """The caller's logging (a script's, a ``@hydra.main`` app's, a test
+    runner's), kept working through a launch and put back after it.
+
+    The launch configures logging Hydra's way for itself and each job
+    (``with_log_configuration``, run()'s default) with
+    ``logging.config.dictConfig``, which takes every logger's handlers off
+    it and closes every handler in the process: each one in
+    ``logging._handlerList``, where a handler lists itself when made. A
+    closed handler does not always work again. A ``FileHandler`` opened
+    with mode ``'w'`` never reopens (CPython's guard, bpo-42378: reopening
+    would truncate its file), so the caller's log (a file
+    ``logging.basicConfig`` opened with ``filemode="w"``) stopped getting
+    its lines with no error;
+    a ``MemoryHandler`` drops its target, and a handler of the caller's own
+    may not reopen at all. So for the launch the handlers the process has
+    are taken out of that list, which hides them from ``dictConfig`` and
+    changes nothing else about them (``dictConfig`` still clears
+    ``logging._handlers``, the handlers by name, which is filled again
+    after). Afterwards each logger the caller had gets back its handlers,
+    filters, level, ``propagate`` and ``disabled``; the handlers the launch
+    attached (Hydra's console handler, a job's log file), which that leaves
+    on no logger, are closed, as the next ``dictConfig`` would close them;
+    and the caller's handlers are listed again, so that ``logging.shutdown``
+    flushes and closes them when the process exits. A logger the launch
+    created keeps what the launch gave it.
+
+    This reaches into the stdlib's private ``logging._handlerList`` (under
+    ``logging._lock``, which ``logging`` holds to change it) because nothing
+    public can: ``dictConfig`` closes whatever that list holds
+    (``logging.config._clearExistingHandlers``), and ``logging.shutdown``
+    flushes at exit only what it holds, so a handler left out of it for
+    good would lose what it buffers. The use stays here, beside Hydra's
+    internals: the scan in tests/test_upstream_internals.py fails on a
+    ``logging._x`` anywhere else in mushin, and that file's contract test
+    pins what this relies on, on every Python CI runs."""
     import logging
 
     loggers = [
@@ -559,22 +646,57 @@ def _logging_state() -> list[tuple[Any, list, int, bool, bool]]:
             if isinstance(logger, logging.Logger)
         ),
     ]
-    return [
-        (logger, list(logger.handlers), logger.level, logger.propagate, logger.disabled)
+    state = [
+        (
+            logger,
+            list(logger.handlers),
+            list(logger.filters),
+            logger.level,
+            logger.propagate,
+            logger.disabled,
+        )
         for logger in loggers
     ]
-
-
-def _restore_logging(state: list[tuple[Any, list, int, bool, bool]]) -> None:
-    """Put back what `_logging_state` took. ``logging.config.dictConfig``,
-    which Hydra configures logging with, closed the handlers it replaced; a
-    file handler reopens its file (to append) at its next record, and a
-    stream handler never closed its stream."""
-    for logger, handlers, level, propagate, disabled in state:
-        logger.handlers = handlers
-        logger.setLevel(level)
-        logger.propagate = propagate
-        logger.disabled = disabled
+    # Under the lock `logging` takes to change these.
+    with logging._lock:
+        listed = logging._handlerList[:]
+        named = dict(logging._handlers)
+        del logging._handlerList[:]
+    try:
+        yield
+    finally:
+        callers = {id(handler) for wr in listed if (handler := wr()) is not None}
+        launched = {
+            id(handler): handler
+            for logger, *_ in state
+            for handler in logger.handlers
+            if id(handler) not in callers
+        }
+        for logger, handlers, filters, level, propagate, disabled in state:
+            logger.handlers = handlers
+            logger.filters = filters
+            logger.setLevel(level)
+            logger.propagate = propagate
+            logger.disabled = disabled
+        attached = {
+            id(handler)
+            for logger in [
+                logging.getLogger(),
+                *logging.Logger.manager.loggerDict.values(),
+            ]
+            for handler in getattr(logger, "handlers", ())
+        }
+        try:
+            for key, handler in launched.items():
+                if key not in attached:
+                    handler.close()
+        finally:
+            # After the closes: a handler's `close` drops its name from
+            # `logging._handlers`, and a launch's handler may share a name
+            # with one of the app's.
+            with logging._lock:
+                logging._handlerList[:0] = listed
+                logging._handlers.update(named)
 
 
 def launch(

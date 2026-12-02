@@ -96,7 +96,7 @@ therefore does not cover these, and you should not claim it does.
 | `src/mushin/agent_guide.md`, `__main__.py` | The usage guide for agents that *use* mushin, printed by `python -m mushin guide` and shown at `docs/for-agents.md`. |
 | `src/mushin/workflows.py`, `_sweep_decorator.py` | `MultiRunMetricsWorkflow` and `@mushin.sweep`: the core. |
 | `src/mushin/_resume.py`, `_sweep_io.py`, `_provenance.py` | Resumable sweeps, per-cell sidecars and manifest, provenance capture. |
-| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; `instantiate` and Hydra 1.4's execution whitelist; reading YAML back; the two fixes hydra-zen's import applied, now applied where mushin needs them), each behind a helper. |
+| `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; `instantiate` and Hydra 1.4's execution whitelist; reading YAML back; the two fixes hydra-zen's import applied, now applied where mushin needs them), each behind a helper; also the stdlib `logging` internals that keep the caller's log handlers working through a launch. |
 | `src/mushin/_zen.py` | What mushin took from hydra-zen, as its own: `zen` (`run()`'s default task wrapper), the `multirun`/`hydra_list` markers, `ConfigValidationError`, and the shims that still take hydra-zen's. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning and GPU packing. |
@@ -138,14 +138,18 @@ therefore does not cover these, and you should not claim it does.
   the extra must raise an `ImportError` that names `mushin-py[eval]`; the
   `core-only` CI job installs no extras and checks that.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
-  or attribute of Hydra, OmegaConf, hydra-zen or submitit (`hydra._internal`,
-  `omegaconf._utils`, `JobReturn._return_value`) is reached through a helper
-  there, or listed with its reason in `tests/test_upstream_internals.py`;
+  or attribute of Hydra, OmegaConf, hydra-zen, submitit or the standard
+  library's `logging` (`hydra._internal`, `omegaconf._utils`,
+  `JobReturn._return_value`, `logging._handlerList`) is reached through a
+  helper there, or listed with its reason in `tests/test_upstream_internals.py`;
   one of Lightning's (`_SubprocessScriptLauncher`) is listed there, since
   `_hydra.py` must not import Lightning.
   Its scan of `src/` fails on any other private import from upstream, string
   naming an upstream private module, or private attribute that only
-  upstream's classes define, read off any object. Read YAML back through
+  upstream's classes define, read off any object (for `logging`, any private
+  name reached from the module, however imported or aliased). A contract
+  test there pins, on every CI Python, the `logging` behaviour `_hydra.py`
+  relies on to keep a caller's log handlers working through a launch. Read YAML back through
   `_hydra.load_yaml`, not `OmegaConf.load`. The `latest-deps` workflow runs the suite
   each day against the newest releases and against Hydra's pre-releases, with
   Hydra's deprecations raised as errors.

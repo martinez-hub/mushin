@@ -173,6 +173,12 @@ run says nothing about decoding noise) or a 2-D `(n_seeds, n_items)` array, whic
 gives both dimensions. Systems must cover the same items in the same order; call
 once per metric.
 
+Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
+complex number, a timedelta or a bytearray, raises a `TypeError` naming the
+system and the item, rather than being read as NaN, a real part, a count of
+units or byte codes.
+
 ## Using another harness (Inspect AI)
 
 You ran the same eval on two models with [Inspect AI](https://inspect.aisi.org.uk).
@@ -251,7 +257,12 @@ not from the log order.
 ### Plain callable
 
 A per-example scorer `(output, reference) -> float`. mushin means the
-per-example scores into one value per `(system, seed)`:
+per-example scores into one value per `(system, seed)`. A score is a number (a
+bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
+tensor. Text is not read as a number, even text that spells one: a scorer that
+returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
+it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
+does.
 
 ```python
 def exact_match(output, reference):
@@ -286,6 +297,8 @@ A metric whose `compute()` returns a **dict** (e.g. `SQuAD` → `exact_match`,
 keeps the raw subkeys → `exact_match`, `f1`. A metric value that is a
 **per-example sequence/tensor** (e.g. `BERTScore`'s per-prediction
 `precision`/`recall`/`f1`) is averaged over the examples to a single trial score.
+Each value it holds must be a number, as a plain callable's score must; text,
+`None` or a complex value raises a `TypeError` naming the metric.
 
 !!! warning "Shape `output`/`reference` to the metric"
     mushin passes your raw `output`s and `reference`s straight to
@@ -343,6 +356,19 @@ metric = llm_judge(my_judge, rubric="Is this answer factually correct?")
 result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
+The judge is asked to reply `yes`/`no` or `score: <0-1>`. The default `parse`
+reads every `score: X` the reply states (they must agree), else a leading
+`yes`/`no`, else a leading number. `X` may be written `0.8`, `.5`, `1e-3`,
+`8/10` or `80%`, and must lie in [0, 1]. Markdown emphasis around the label or
+the number is skipped (`**Score:** 0.8`, `` score: `0.8` ``), and a label may
+follow an underscore (`final_score: 0.8`) but not a letter or digit
+(`subscore:` is not a label). A reply it cannot read as exactly one score
+raises a `ValueError` rather than being scored in part: a number that runs on
+into more of one (`0,8`, `0.5.3`, `0.8-0.9`), two labelled values that differ
+(`relevance_score: 0.3, fluency_score: 0.9`), or a leading bare integer
+followed by text (`"0 issues found"`, more likely a count). Pass your own
+`parse=` for another reply format or scale.
+
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
 ## Hydra-zen system configs
@@ -396,8 +422,8 @@ the metric and re-run without re-calling the systems.
 A line of the cache that cannot be read (a write cut off by a crash, or an
 edit) is skipped, with one warning per file naming it and how many lines it
 skipped, and an input whose output was only on such a line is sent to the
-system again. Under `-W
-error` the warning is logged on the `mushin` logger instead of raised.
+system again. Under `-W error` the warning is logged on the `mushin` logger
+instead of raised.
 
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the

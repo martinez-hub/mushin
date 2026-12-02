@@ -254,6 +254,10 @@ def test_a_config_group_axis_keys_by_its_option_names(
     composed sub-config, which no coordinate equals: an all-NaN dataset."""
     from hydra.core.config_store import ConfigStore
 
+    # The group is stored afresh in each example: a name stored again warns
+    # on Hydra 1.4 (raises under HYDRA_DEPRECATION_WARNINGS_AS_ERRORS, and
+    # on Hydra 1.5).
+    ConfigStore.instance().repo.pop("regress_model", None)
     for name, width in options.items():
         ConfigStore.instance().store(
             group="regress_model", name=name, node={"width": width}

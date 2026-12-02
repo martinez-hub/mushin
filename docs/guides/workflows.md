@@ -432,7 +432,9 @@ the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
 One difference: an escaped interpolation in a config value (`\${x}`)
 reaches the task as the text `${x}`, as OmegaConf documents it, where
 hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
-config, Hydra's `instantiate` still gives the value: an upstream bug.
+config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
+Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
+otherwise.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The
@@ -453,14 +455,31 @@ Code written against hydra-zen's pieces keeps working in this release:
   hydra-zen's `HydraZenValidationError`, so an `except` for that one still
   catches it. Catch `ConfigValidationError`, a `ValueError`.
 
+## Your own logging
+
+Hydra configures logging for each sweep and its jobs: its `[HYDRA]` lines on
+the console, and a log file in each job's directory (`hydra.job_logging`;
+`run(with_log_configuration=False)` leaves logging alone). Once `run()`
+returns, your process's logging is as you set it, in a script or in a Hydra
+app: each logger has its handlers, filters and level back, and your handlers
+stay open through the sweep, so a log file opened in mode `"w"`
+(`logging.basicConfig(filename=..., filemode="w")`) keeps getting its lines.
+Hydra's console handler is not left on your root logger, so a script that
+configures no logging of its own does not print its `logging.info(...)`
+lines after `run()`; call `logging.basicConfig(level=logging.INFO)` for them.
+
 ## Inside a Hydra app
 
 `run()` can be called from the body of a `@hydra.main` app, as often as you
 like. Each sweep is launched with Hydra's global state set aside, and the
 app's is put back afterwards, an error included: its `HydraConfig`, its
-initialized Hydra (with its config search path), its `ConfigStore` and the
-logging it configured, so its own log keeps getting its lines. Each sweep
-logs to its jobs' logs as it would outside an app.
+initialized Hydra (with its config search path), its version base and job
+name (which a later `compose`, and the app's next job in a multirun, read),
+its `ConfigStore` (a config the app stored under `run()`'s `config_name`
+included) and the logging it configured. The app's log handlers are kept
+open through the sweep rather than closed by it, so its own log keeps
+getting its lines, a file opened in mode `"w"` and a buffering handler
+included. Each sweep logs to its jobs' logs as it would outside an app.
 
 ## Hydra 1.4
 

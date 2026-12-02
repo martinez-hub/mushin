@@ -77,7 +77,7 @@ _lrs = st.sampled_from([0.1, 0.2, 0.3, None])
     resumes=st.lists(_lrs, min_size=1, max_size=4),
 )
 @example(grid=[1], first=0.1, resumes=[0.2])  # a changed non-swept value
-@example(grid=[1], first=0.1, resumes=[None, 0.1])  # #396's sequence
+@example(grid=[1], first=0.1, resumes=[None, 0.1])  # #396; the failed run kept 0.1
 @example(grid=[1], first=0.1, resumes=[None, 0.2])
 def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     tmp_path, monkeypatch, grid, first, resumes
@@ -86,8 +86,10 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     configs, a completed cell is reused exactly when the config that
     computed it is the resume's, and otherwise runs: under a config that
     cannot be resolved it runs and fails (its task cannot resolve it
-    either), with a warning that it was not reused; the dataset always holds
-    the result of the last config, or NaN where that config failed.
+    either), with a warning that it was not reused, and its earlier result
+    stays set aside, so a later resume under the config that computed it
+    reuses it; the dataset always holds the result of the last config, or
+    NaN where that config failed.
 
     Regression: 0.9.0 (5cb4062, #111): a resume reused a cell whose
     non-swept config had changed, mixing two configs in one dataset.
@@ -98,7 +100,7 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
     could not be checked against."""
     monkeypatch.delenv(_UNSET, raising=False)
     wd = str(_fresh(tmp_path))
-    computed: float | None = first  # None: the cells' last run failed
+    computed = first  # the lr of the cells' last result, kept through failures
     _CALLS.clear()
     _quietly(_ByLr().run, x=multirun(grid), lr=first, working_dir=wd)
     for lr in resumes:
@@ -116,9 +118,7 @@ def test_a_resume_reuses_a_cell_only_under_the_config_that_computed_it(
         if lr is None:
             assert _CALLS == []  # the cells ran, and failed resolving lr
             assert all(math.isnan(v) for v in _all_values(wf, len(grid)))
-            if computed is not None:
-                assert any("its config could not be resolved" in m for m in said)
-            computed = None
+            assert any("its config could not be resolved" in m for m in said)
             continue
         rerun = lr != computed
         assert _CALLS == ([(x, lr) for x in grid] if rerun else []), (lr, computed)
@@ -210,6 +210,24 @@ class _Shaped(MultiRunMetricsWorkflow):
     def task(x, y=0):
         _CALLS.append((x, y))
         return dict(v=x * 10.0 + y)
+
+
+def _unchecked_cells(wd: Path) -> set[int]:
+    """The cells x whose completed records in ``wd`` (its cell dirs and
+    what a resume set aside, as a resume reads them) all lack a config
+    fingerprint: a resume may reuse such a cell's result unchecked."""
+    from mushin._sweep_io import Manifest
+    from mushin.workflows import _PriorCells
+
+    prior = _PriorCells.from_manifest(Manifest.from_cell_status(wd, ["x"]))
+    cells = set()
+    for key in prior.completed:
+        records = [
+            read_cell_status(wd / where) or {} for where in prior.candidates(key)
+        ]
+        if not any(r.get("config_hash") is not None for r in records):
+            cells.add(int(key.removeprefix("x=")))
+    return cells
 
 
 def _legacy(wd: Path) -> None:
@@ -396,6 +414,13 @@ def _stopped_runs(draw):
         ([2, 1], 0.1, True, False),
     ]
 )
+@example(  # R06: a sweep from before fingerprints, narrowed, then its lr changed
+    steps=[
+        ([2, 3, 4], 0.1, False, True),
+        ([4], 0.1, True, False),
+        ([4], 0.2, True, False),
+    ]
+)
 def test_a_resume_never_takes_another_cells_result_for_its_own(
     tmp_path, monkeypatch, steps
 ):
@@ -404,22 +429,26 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
     way), some resumed, some under an lr that cannot resolve, and some
     leaving records without fingerprints: every value a run gives a cell is
     NaN or the cell's own result under an lr it ran with, never another
-    cell's; and, while no record lost its fingerprints, a run under an lr
-    that resolves gives every cell it ran or reused exactly that lr's
-    result.
+    cell's; and a run under an lr that resolves gives exactly that lr's
+    result to every cell it ran or reused, but for one whose only records
+    are without fingerprints (a sweep from before them, which a resume
+    reuses unchecked).
 
     Regression: unreleased (found by the properties above): a resume took a
     cell's prior dir from the manifest an earlier run left (a later run
     that raised, or was killed, saved none) and never checked that the
     record in that dir was the cell's: when it could not compare
     fingerprints (an unresolvable config, or records from before them) it
-    returned another cell's metrics as this cell's."""
+    returned another cell's metrics as this cell's. Regression: unreleased
+    (R06): a record without fingerprints was reused after the cell's record
+    with one was refused, so a resume under a changed lr gave the old lr's
+    result, with no warning."""
     monkeypatch.delenv(_UNSET, raising=False)
     wd = _fresh(tmp_path)
     ran: dict[int, set] = {}  # x -> the lrs it was computed under
-    legacy = False
     for grid, lr, resume, strip in steps:
         given_lr = lr if lr is not None else "${oc.env:" + _UNSET + "}"
+        unchecked = _unchecked_cells(wd) if resume else set()
         wf = _Stops()
         on_error = "raise" if _STOP in grid else "nan"
         kwargs = dict(working_dir=str(wd), on_error=on_error, resume=resume)
@@ -441,8 +470,7 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
             for x, v in values.items():
                 own = {lr_ + x / 100 for lr_ in ran.get(x, ())}
                 assert math.isnan(v) or v in own, (x, v, own)
-                if lr is not None and not legacy:
+                if lr is not None and x not in unchecked:
                     assert v == lr + x / 100, (x, v, lr)
         if strip:
             _legacy(wd)
-            legacy = True
