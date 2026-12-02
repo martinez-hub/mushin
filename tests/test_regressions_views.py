@@ -1671,55 +1671,95 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
     assert said["diff"] == sorted(said["show"])
 
 
-@pytest.mark.parametrize("damage", ["none", "lost"])
+#: The job numbers `_JobFailing`'s task fails at, set per test.
+_FAILING_JOBS: set = set()
+
+
+class _JobFailing(_RECEIVING["float"]):
+    """`_RECEIVING["float"]`, failing at the jobs `_FAILING_JOBS` names, so
+    one of two jobs that received one value can fail."""
+
+    @staticmethod
+    def task(x):
+        from hydra.core.hydra_config import HydraConfig
+
+        if HydraConfig.get().job.num in _FAILING_JOBS:
+            raise RuntimeError(f"boom x={x!r}")
+        return dict(v=_received_metric(x))
+
+
+@pytest.mark.parametrize(
+    "fails, lost", [((), False), ((0,), False), ((1,), False), ((2,), True)]
+)
 def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
-    tmp_path, monkeypatch, damage
+    tmp_path, monkeypatch, fails, lost
 ):
     """A sweep an earlier mushin ran, two of whose values reached the task
-    as one (1 and 1.0 on a `float` field, which run() now refuses): one
-    cell, as its jobs, records and manifest name it, in every reader: the
-    dataset, failures, skipped cells and completeness in process and on
-    reload, `show`, the export, `diff` and the MCP server. So too when the
+    as one (1 and 1.0 on a `float` field, jobs 0 and 1, which run() now
+    refuses): one cell, the last of its jobs (job 1), as its manifest lists
+    it, in every reader, with one row: the dataset, failures, skipped cells
+    and completeness in process and on reload, `show`, the export, `diff`
+    and the MCP server; whichever of the two jobs failed. So too when the
     cell after them, x=2, failed and its dir lost its record: its job's own
     overrides name it, the grid's third element, though the grid has two
     cells.
 
     Regression: unreleased (round 12): the grid held 1 and 1.0 as two
-    cells, and neither was the one the jobs were keyed by."""
+    cells, and neither was the one the jobs were keyed by. (Round 13, K2):
+    `show` and the export listed the cell twice, and with one of its jobs
+    failed, the run, its reload, `show` and the MCP server disagreed on
+    whether it failed."""
     import mushin.workflows as workflows
     from mushin._resume import STATUS_FILE
     from mushin._sweep_io import METRICS_FILE
 
-    # The guard's trigger for numbers off, as before it: the sweep runs.
-    monkeypatch.setattr(workflows, "_equal_numbers", lambda values: False)
-    workflow = _RECEIVING["float"]
+    # run()'s guard off, as before it: under another sweeper it compares
+    # nothing, so the sweep runs.
+    monkeypatch.setattr(workflows, "_BASIC_SWEEPER", "an earlier mushin's")
     wd = _fresh(tmp_path) / "s"
-    _RECEIVED_FAILS.clear()
-    _RECEIVED_FAILS.update([repr(2.0)] if damage == "lost" else [])
+    _FAILING_JOBS.clear()
+    _FAILING_JOBS.update(fails)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            workflow().run(overrides=["x=1,1.0,2"], working_dir=str(wd), on_error="nan")
+            ran = _JobFailing()
+            ran.run(overrides=["x=1,1.0,2"], working_dir=str(wd), on_error="nan")
+            in_process = _what_a_run_says(ran, ["x"])
     finally:
-        _RECEIVED_FAILS.clear()
-    if damage == "lost":
+        _FAILING_JOBS.clear()
+    if lost:
         (wd / "2" / STATUS_FILE).unlink()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        reloaded = _what_a_run_says(workflow().load_from_dir(wd, METRICS_FILE), ["x"])
-    said = _every_reader(wd, workflow, ["x"])
-    done = {"x=1.0": _received_metric(1.0)}
-    failed = ["x=2.0"] if damage == "lost" else []
-    if not failed:
-        done["x=2.0"] = _received_metric(2.0)
-    assert reloaded == {
+        reloaded = _what_a_run_says(
+            _JobFailing().load_from_dir(wd, METRICS_FILE), ["x"]
+        )
+        rows = [(row["x"], row["status"]) for row in mushin.show(wd).rows]
+        exported = export.table(wd).splitlines()[1:]
+    said = _every_reader(wd, _JobFailing, ["x"])
+    # The cell x=1.0 is job 1's: failed when job 1 failed, whatever job 0 did.
+    failed = sorted({1: "x=1.0", 2: "x=2.0"}[j] for j in fails if j != 0)
+    done = {
+        k: _received_metric(v)
+        for k, v in (("x=1.0", 1.0), ("x=2.0", 2.0))
+        if k not in failed
+    }
+    expected = {
         "values": done,
         "failed": failed,
         "skipped": [],
         "complete": not failed,
     }
+    assert reloaded == expected
+    if not lost:
+        assert in_process == expected
     assert said["reload"] == done
     assert sorted(said["mcp"]) == failed
+    assert sorted(rows) == sorted(
+        (float(k[2:]), "failed" if k in failed else "completed")
+        for k in ("x=1.0", "x=2.0")
+    )
+    assert len(exported) == 2
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
         **{k: ("failed", None) for k in failed},

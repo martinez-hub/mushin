@@ -38,7 +38,7 @@ import hypothesis.strategies as st
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, assume, example, given, settings
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import MISSING, DictConfig, OmegaConf
 from omegaconf.errors import MissingMandatoryValue
 
 from mushin import hydra_list, multirun
@@ -109,8 +109,8 @@ def _axis(values, min_size=1, max_size=3):
 )
 @example(others=["x"], at=1, dry_run=True)
 @example(others=[], at=0, dry_run=False)
-# Beside 0 and 'false', which Hydra reads as equal numbers, so the duplicate
-# guard composes the config, where '???' reads as None, as 'null' does.
+# Beside 0 and 'false', which the duplicate guard compares in the config it
+# composes, where '???' reads as None, as 'null' does.
 @example(others=[0, "false", "null"], at=0, dry_run=False)
 # Beside two values that reach the task as one (both 1.5): '???' is named
 # first, whatever else the axis holds.
@@ -1229,6 +1229,128 @@ def test_values_that_would_share_a_cell_are_refused_however_they_are_passed(
                 dry_run=dry_run,
             )
         assert not wd.exists()
+
+
+#: Values of mixed types, some of one text ('None' and None, '0' and 0),
+#: some one value to a typed field ('false' and False, '0' and 0 and False
+#: to a `bool` field).
+_MIXED = (None, "None", "null", 0, False, "0", "false", 1.0, "1")
+#: The fields they are swept into: none (an untyped key), and each type.
+_FIELDS = {
+    "untyped": None,
+    "str": str,
+    "optional str": str | None,
+    "bool": bool,
+    "int": int,
+    "float": float,
+}
+
+
+def _typed_workflow(field: str):
+    """A workflow whose config types ``a`` as ``_FIELDS[field]``."""
+    typ = _FIELDS[field]
+    if typ is None:
+        return _Echo
+    config = dataclasses.make_dataclass(
+        "Config", [("a", typ, dataclasses.field(default=MISSING))]
+    )
+
+    class Typed(_Echo):
+        def __init__(self):
+            super().__init__(eval_task_cfg=config)
+
+    return Typed
+
+
+def _reaches(value, field: str, bare: bool):
+    """What a swept ``value`` reaches its task as, by Hydra and OmegaConf
+    themselves: its job's override text (a comma list's, quotes kept; or
+    `choice()`'s, which Hydra's sweeper writes bare), parsed as the job
+    parses it, then taken by the field. None when the field does not take
+    it (that job fails), so nothing compares it."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from omegaconf.errors import ValidationError
+
+    from mushin.workflows import _to_override_element
+
+    parser = OverridesParser.create()
+    text = _to_override_element(value)
+    if bare:
+        (text,) = parser.parse_overrides([f"a=choice({text})"])[
+            0
+        ].sweep_string_iterator()
+    parsed = parser.parse_overrides([f"a={text}"])[0].value()
+    typ = _FIELDS[field]
+    base = (
+        OmegaConf.create({})
+        if typ is None
+        else OmegaConf.structured(
+            dataclasses.make_dataclass(
+                "Config", [("a", typ, dataclasses.field(default=MISSING))]
+            )
+        )
+    )
+    try:
+        return ("taken", OmegaConf.merge(base, {"a": parsed}).a)
+    except ValidationError:
+        return None
+
+
+@_SHARED_TMP
+@given(
+    pair=st.lists(st.sampled_from(_MIXED), min_size=2, max_size=2, unique_by=repr),
+    field=st.sampled_from(sorted(_FIELDS)),
+    bare=st.booleans(),
+)
+# The reported draws: 'null' and 'None' (None and 'None', one cell, x=None),
+# and a `bool` field's 'false' and False, both False.
+@example(pair=["null", "None"], field="untyped", bare=True)
+@example(pair=["false", False], field="bool", bare=False)
+# The seventh review's (K2): a `bool` field takes 'true' and 2, and 'true'
+# and 'yes', as True, which no number shortcut saw.
+@example(pair=["true", 2], field="bool", bare=False)
+@example(pair=["true", "yes"], field="bool", bare=True)
+@example(pair=["0", 0], field="float", bare=True)
+@example(pair=[None, "None"], field="optional str", bare=False)
+def test_two_values_are_refused_exactly_when_they_reach_the_task_as_one_cell(
+    tmp_path, pair, field, bare
+):
+    """A raw sweep of two values of mixed types, as a comma list (quotes
+    kept) or through `choice()` (Hydra's sweeper writes each job's value
+    bare), into an untyped key or a field of any type, is refused before
+    anything is written exactly when the two are one cell: their written
+    texts key one cell, or both reach the task (as Hydra parses each job's
+    override and the field takes it) as values that key one cell, as every
+    reader keys it (`combo_key`: None and 'None' are one cell, x=None).
+
+    Regression: unreleased (round 13, K2): the guard composed the config
+    only for values Hydra reads as one number, so a `bool` field's 'false'
+    and False (both False) ran as two cells of one value."""
+    from mushin._sweep_io import combo_key
+
+    assume(not (bare and None in pair))  # choice() takes no null
+    written = [combo_key({"a": v}) for v in pair]
+    reached = [_reaches(v, field, bare) for v in pair]
+    one_cell = len(set(written)) == 1 or (
+        None not in reached and len({combo_key({"a": r[1]}) for r in reached}) == 1
+    )
+    from mushin.workflows import _to_override_element
+
+    texts = ",".join(_to_override_element(v) for v in pair)
+    key = "+a" if _FIELDS[field] is None else "a"
+    override = f"{key}=choice({texts})" if bare else f"{key}={texts}"
+    wd = _fresh(tmp_path) / "s"
+    try:
+        _typed_workflow(field)().run(
+            overrides=[override], working_dir=str(wd), dry_run=True
+        )
+        refused = None
+    except ValueError as error:
+        refused = str(error)
+    assert (refused is not None and "duplicate sweep values" in refused) == one_cell, (
+        refused
+    )
+    assert not wd.exists()
 
 
 @_SHARED_TMP

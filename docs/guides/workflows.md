@@ -221,11 +221,14 @@ list of values, and every combination is one cell.
   Every reader names such a cell by the value its job received, as its record
   holds it: `to_xarray`'s coordinate, its reload, `show`, the export, `diff`
   and the MCP server. A value whose cell has not run keeps its written text as
-  its coordinate until it runs. Two values that would reach the task as one,
-  read back alike or as one number a typed field takes (`'1.5'` and `'1.50'`
-  on a `str` field, `1` and `1.0` on a `float` field), are refused before
-  launch, as a repeated value is: they would be one cell. A sweep that ran
-  with two such values reads as that one cell in every reader.
+  its coordinate until it runs. Two values that would reach the task as one
+  cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
+  `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
+  and `None` and `'None'`, which every reader keys as one cell), are refused
+  before launch, as a repeated value is. A sweep that ran with two such
+  values (from an earlier mushin) reads as that one cell in every reader,
+  with one row: the cell is the last of its jobs, as the sweep's manifest
+  lists it.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

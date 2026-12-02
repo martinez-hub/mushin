@@ -631,10 +631,16 @@ def test_only_values_written_as_strings_are_read_back(monkeypatch):
     assert seen == [["'x'", "'y'"]]
 
 
-def test_the_config_is_composed_only_for_a_value_read_back_differently(monkeypatch):
-    """Hydra composes the sweep's config only when a value reads back as
-    something else; a sweep of strings Hydra keeps stops at its parser
-    (#319)."""
+def test_the_config_is_composed_once_for_each_check_that_reads_it(monkeypatch):
+    """The check of swept strings composes the sweep's config only when a
+    value reads back as something else (#319), for those keys; the guard on
+    values that reach the task as one composes it once, for every axis of two
+    or more values, as each job takes them (round 13, K2): a sweep of one
+    value composes nothing.
+
+    Regression: unreleased (round 13, K2): the guard composed only for
+    values Hydra reads as one number, so a `bool` field's 'true' and 'yes'
+    (both True) ran as two cells of one value."""
     import mushin.workflows as w
 
     calls = []
@@ -645,8 +651,11 @@ def test_the_config_is_composed_only_for_a_value_read_back_differently(monkeypat
         return compose(*args, **kwargs)
 
     monkeypatch.setattr(w, "_composed_for_launch", counted)
-    _Seen().run(a=multirun(["x", "a b", 1]), b=multirun(["y", "z"]), dry_run=True)
+    _Seen().run(a=multirun(["x"]), b="y", dry_run=True)
     assert calls == []
+    _Seen().run(a=multirun(["x", "a b", 1]), b=multirun(["y", "z"]), dry_run=True)
+    assert calls == [["a", "b"]]
+    calls.clear()
     with pytest.raises(ValueError, match="would reach the task as True"):
         _Seen().run(a=multirun(["x", "y"]), b=multirun(["true", "z"]), dry_run=True)
     assert calls == [["b"]]
