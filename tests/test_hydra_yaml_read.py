@@ -14,7 +14,7 @@ from pathlib import Path
 import hypothesis.strategies as st
 import pytest
 import yaml
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from omegaconf import OmegaConf
 
 from mushin import _hydra_yaml
@@ -84,17 +84,23 @@ def _outcome(read, path):
             ):
                 read(path)
         return "refused", "a scalar at the top"
-    # _types iterates any config returned, which resolves its interpolations
-    # and can raise: inside the try, so that counts as the outcome too.
     try:
         result = read(path)
-        return "returns", repr(result), _types(result)
     except Exception as e:  # noqa: BLE001 - the error type is the outcome
         if ours:
             assert isinstance(e, YamlReadError), repr(e)
             assert e.__cause__ is not None, repr(e)
             e = e.__cause__
         return "raises", type(e).__name__
+    # _types iterates the config returned, which resolves its interpolations
+    # and can raise (a job number `${a}` where `a: ['${a.b}']`, a list that
+    # reads its own key): that counts as the outcome too, but it is the
+    # returned value's error, not the read's, so the read's contract
+    # (`YamlReadError`) does not cover it, from either read.
+    try:
+        return "returns", repr(result), _types(result)
+    except Exception as e:  # noqa: BLE001 - the error type is the outcome
+        return "returns, raising when read", repr(result), type(e).__name__
 
 
 def _not_a_container(path) -> bool:
@@ -640,6 +646,14 @@ def _hydra_docs():
     )
 
 
+def _job_num_reading(top: dict) -> dict:
+    """A hydra.yaml tree whose job number is ``${a}``, under ``top``."""
+    return {
+        **top,
+        "hydra": {"job": {"num": "${a}"}, "runtime": {"choices": None}, "extra": None},
+    }
+
+
 def _omegaconf_dump(doc) -> str:
     """`doc` through OmegaConf's dumper, as `OmegaConf.to_yaml` writes it, but
     without OmegaConf.create first (which rejects some of these trees)."""
@@ -661,6 +675,14 @@ def test_matches_the_old_read_on_random_files():
 
     @settings(max_examples=_PARITY_EXAMPLES, deadline=None)
     @given(_hydra_docs())
+    # A job number that resolves to a list whose element does not resolve
+    # (a key of a list, a key no config has, the list itself): both reads
+    # return it, and it raises once iterated. Found in review of 2cb33fc:
+    # the check took that error for the read's own, and asked it to be a
+    # YamlReadError.
+    @example(_job_num_reading({"a": ["${a.b}"]}))
+    @example(_job_num_reading({"a": ["x${y}z"]}))
+    @example(_job_num_reading({"a": ["${a}"]}))
     def check(doc):
         with tempfile.TemporaryDirectory() as d:
             for name, text in [
