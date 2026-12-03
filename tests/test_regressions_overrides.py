@@ -705,6 +705,110 @@ def test_a_dataclass_config_holds_every_field_it_declares(default, maker):
         assert _cfg_missing_or_none(cfg, "width") is (default == "None")
 
 
+@dataclasses.dataclass
+class _Interpolating:
+    """`opt` holds a dict whose `adam` interpolates `base`, untyped."""
+
+    base: Any = dataclasses.field(default_factory=lambda: {"lr": 0.1})
+    opt: Any = dataclasses.field(default_factory=lambda: {"adam": "${base}"})
+    other: Any = 0
+
+
+def _holding_opt(held: str):
+    """A config holding a dict at `opt` (and `other: 0`), as ``held`` says."""
+    from hydra_zen import make_config
+
+    return {
+        "a field whose default a factory makes": lambda: make_config(
+            opt={"adam": {"lr": 0.1}}, other=0
+        ),
+        "a dict another field interpolates": lambda: _Interpolating,
+        "a DictConfig's key": lambda: OmegaConf.create(
+            {"opt": {"adam": {"lr": 0.1}}, "other": 0}
+        ),
+    }[held]()
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        "a field whose default a factory makes",
+        "a dict another field interpolates",
+        "a DictConfig's key",
+    ],
+)
+def test_a_dict_swept_onto_a_key_the_config_holds_adds_the_keys_it_lacks(
+    tmp_path, held
+):
+    """A dict swept onto a key the config holds a dict at merges into that
+    dict in each job, as Hydra merges it, a key the dict there lacks added,
+    one inside a dict an interpolation there names too: its override is
+    written `++opt=...`, which merges with struct mode off.
+
+    Regression: unreleased (9331d5a, found in review of bb00b4c): the
+    override of a field whose default a factory makes lost its `+` and was
+    written `opt=...`, which Hydra merges under struct mode, so every such
+    sweep failed at launch with "Could not override 'opt'" ("Key 'beta' is
+    not in struct"), where it ran, written `+opt=...`; onto a DictConfig's
+    key, written `opt=...`, it never ran."""
+    values = [{"adam": {"beta": 0.9}}, {"adam": {"beta": 0.8}}]
+    wd = _fresh(tmp_path) / "s"
+    _taking("opt", has_default=False)(_holding_opt(held)).run(
+        opt=multirun(values), working_dir=str(wd)
+    )
+    for job, beta in enumerate([0.9, 0.8]):
+        seen = _seen(wd, job)
+        if OmegaConf.is_config(seen):
+            seen = OmegaConf.to_container(seen, resolve=True)
+        assert seen == {"adam": {"lr": 0.1, "beta": beta}}
+        (text,) = [
+            t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("opt=")
+        ]
+        assert text.startswith("++opt="), text
+
+
+def test_a_dict_sweep_written_with_plus_resumes_every_cell(tmp_path, monkeypatch):
+    """A sweep of dicts onto a field whose default a factory makes, written
+    `+opt=...` as mushin wrote it before it wrote such a field's override
+    without `+`, resumes with every cell reused, its overrides then written
+    `++opt=...`, and reads back whole: a resume keys a cell by the combo its
+    record holds, and a reload a dir by its overrides parsed, which drops
+    either prefix."""
+    from hydra_zen import make_config
+
+    calls = tmp_path / "calls.txt"
+
+    def task(opt, other):
+        with calls.open("a", encoding="utf-8") as f:
+            f.write(f"{opt['adam']['beta']}\n")
+        return dict(v=opt["adam"]["lr"] + opt["adam"]["beta"])
+
+    W = type("W", (MultiRunMetricsWorkflow,), {"task": staticmethod(task)})
+    config = make_config(opt={"adam": {"lr": 0.1}}, other=0)
+    wd = _fresh(tmp_path) / "s"
+
+    def sweep(resume):
+        W(config).run(
+            opt=multirun([{"adam": {"beta": 0.9}}, {"adam": {"beta": 0.8}}]),
+            working_dir=str(wd),
+            resume=resume,
+        )
+
+    with monkeypatch.context() as patched:
+        _appended_by_attribute(patched)
+        sweep(resume=False)
+    before = sorted(_job_overrides(wd, 1))
+    assert before == ["+opt={adam:{beta:0.8}}"]
+    sweep(resume=True)
+    assert calls.read_text(encoding="utf-8").split() == ["0.9", "0.8"]
+    after = sorted(_job_overrides(wd, 1))
+    assert after == ["++opt={adam:{beta:0.8}}"]
+    parse = MultiRunMetricsWorkflow._parse_overrides
+    assert parse(before) == parse(after)
+    back = W().load_from_dir(wd, "mushin_metrics.json").to_xarray()["v"]
+    assert sorted(back.values.ravel().tolist()) == pytest.approx([0.9, 1.0])
+
+
 # --- a key that names a config group -----------------------------------------------
 
 

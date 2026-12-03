@@ -24,6 +24,7 @@ import string
 import tempfile
 import warnings
 from pathlib import Path
+from typing import Any
 
 import hypothesis.strategies as st
 import numpy as np
@@ -31,6 +32,7 @@ import pytest
 from hydra.experimental.callback import Callback
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis.extra import numpy as hnp
+from omegaconf import MISSING
 
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
@@ -609,6 +611,146 @@ def test_a_field_a_swept_dicts_default_does_not_declare_reads_as_hydra_reads_it(
     assert not (cwd / "elsewhere").exists()
 
 
+@pytest.mark.parametrize(
+    "default, spelling, sweep",
+    [
+        ({"opt": [{"lr": 7}]}, "${oc.select:opt.0.lr,fb}", "opt=[{lr:1}],[{lr:2}]"),
+        ({"opt": [7]}, "${oc.select:opt.0,fb}", "opt=[1],[2]"),
+        ({"opt": {"lrs": [7]}}, "${oc.select:opt.lrs.0,fb}", "opt={lrs:[1]},{lrs:[2]}"),
+        (
+            {"sch": {"g": 7}, "opt": {"s": "${sch}"}},
+            "${oc.select:opt.s.g,fb}",
+            "opt={s:{g:1}},{s:{g:2}}",
+        ),
+    ],
+    ids=["a list of dicts", "a list", "a dict's list", "an interpolated dict"],
+)
+def test_a_field_declared_through_a_list_or_an_interpolation_is_refused(
+    tmp_path, default, spelling, sweep
+):
+    """A field of a swept parameter that its default declares through a
+    list (`opt[0]`, `opt.lrs[0]`), or through a field interpolating another
+    dict (`s: ${sch}`, into which the job merges the dict swept), read with
+    a fallback, is refused before anything is written, naming the
+    parameter: each cell has its own value there.
+
+    Regression: unreleased (found in review of bb00b4c): the parameter's
+    placeholder took the fields of dicts only, written as they are, so a
+    list or an interpolation held one mark, the field read was absent, and
+    every cell ran under `fb`.
+    """
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
+            _Opt(make_config(**default)).run(
+                overrides=[sweep], working_dir=f"runs/{spelling}"
+            )
+    assert list(cwd.iterdir()) == []
+
+
+@dataclasses.dataclass
+class _TSmall:
+    width: int = 4
+
+
+@dataclasses.dataclass
+class _TBig(_TSmall):
+    width: int = 8
+    depth: int = 2
+
+
+@dataclasses.dataclass
+class _TModelConfig:
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"mushin_regress_tmodel": "small"}]
+    )
+    mushin_regress_tmodel: _TSmall = MISSING
+
+
+#: The cells `_Typed` ran, as its task got each value.
+_TYPED_SEEN: list[str] = []
+
+
+class _Typed(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(opt=None, mushin_regress_tmodel=None):
+        _TYPED_SEEN.append(
+            repr(opt if mushin_regress_tmodel is None else mushin_regress_tmodel)
+        )
+        return dict(val=1.0)
+
+
+#: Each kind of default a dict hash must name one dir over: the config, the
+#: key, the sweep in one order and the other, and a read of a field of it.
+_TYPED_DEFAULTS = {
+    "a dataclass-typed parameter": (
+        lambda: _TypedOptConfig,
+        "opt",
+        dict(opt=multirun([dict(name="a", lr=1.0), dict(name="b", lr=2.0)])),
+        dict(opt=multirun([dict(name="b", lr=2.0), dict(name="a", lr=1.0)])),
+        "w${opt.name}",
+    ),
+    "a dataclass-typed config group": (
+        lambda: _TModelConfig,
+        "mushin_regress_tmodel",
+        dict(overrides=["mushin_regress_tmodel=small,big"]),
+        dict(overrides=["mushin_regress_tmodel=big,small"]),
+        "w${mushin_regress_tmodel.width}",
+    ),
+    "an empty dict": (
+        lambda: __import__("hydra_zen").make_config(opt={}),
+        "opt",
+        dict(opt=multirun([dict(lr=1), dict(lr=2)])),
+        dict(opt=multirun([dict(lr=2), dict(lr=1)])),
+        "w${opt}",
+    ),
+}
+
+
+@pytest.mark.config_group("mushin_regress_tmodel")
+@pytest.mark.parametrize("default", sorted(_TYPED_DEFAULTS))
+def test_a_dict_hash_of_a_typed_or_empty_default_names_one_dir(
+    tmp_path, restore_config_group, default
+):
+    """A working_dir hashing, as a dict, a swept parameter or config group
+    whose default is a dataclass's (a typed node), or an empty dict, names
+    one dir whatever the order swept (a resume over the grid reversed finds
+    it and computes nothing), beside `${hydra:job.name}`, which reads the
+    sweep's HydraConfig there; while a working_dir reading a field of it, or
+    the empty dict as it is, is refused.
+
+    Regression: unreleased (found in review of bb00b4c): the placeholder of
+    a typed node held interpolations of the marks, which its int and float
+    fields refuse to resolve to, and that of an empty dict was one text, so
+    a dict hash failed and the sweep was refused.
+    """
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="mushin_regress_tmodel", name="small", node=_TSmall)
+    store.store(group="mushin_regress_tmodel", name="big", node=_TBig)
+    config, key, first, second, field = _TYPED_DEFAULTS[default]
+    cwd = _fresh(tmp_path)
+    working_dir = f"runs/${{hydra:job.name}}/${{mushin_regress_dict_hash:${{{key}}}}}"
+    dirs = []
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        for sweep, computed in [(first, 2), (second, 0)]:
+            _TYPED_SEEN.clear()
+            wf = _Typed(config())
+            wf.run(working_dir=working_dir, resume=True, **sweep)
+            assert len(_TYPED_SEEN) == computed
+            dirs.append(wf.working_dir)
+        with pytest.raises(ValueError, match=f"reads `{key}`, which only each job's"):
+            _Typed(config()).run(working_dir=f"elsewhere/{field}", **first)
+    assert dirs[0] == dirs[1]
+    assert dirs[0].parent == (cwd / "runs" / "mushin_workflow").resolve()
+    assert not (cwd / "elsewhere").exists()
+
+
 class _OptSum(MultiRunMetricsWorkflow):
     @staticmethod
     def task(opt):
@@ -677,29 +819,55 @@ def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(
     assert dirs[0].parent == (cwd / "runs").resolve()
 
 
+@pytest.mark.parametrize(
+    "spelling, default, error",
+    [
+        (
+            "${mushin_regress_dict_hash:${opt}}",
+            False,
+            "Input cfg is not an OmegaConf config object",
+        ),
+        (
+            "${oc.env:MUSHIN_REGRESS_UNSET}/${oc.select:opt.a,0}",
+            True,
+            "Environment variable 'MUSHIN_REGRESS_UNSET' not found",
+        ),
+        (
+            '${oc.env:MUSHIN_REGRESS_UNSET}/${mushin_regress_pick:"opt.a"}',
+            True,
+            "Environment variable 'MUSHIN_REGRESS_UNSET' not found",
+        ),
+    ],
+)
 def test_a_working_dir_a_resolver_cannot_resolve_names_the_swept_keys_it_reads(
-    tmp_path,
+    tmp_path, spelling, default, error
 ):
-    """A working_dir whose resolution fails where it gives a swept
+    """A working_dir whose resolution fails, where it gives a swept
     parameter to a resolver of the caller's own (a hash taking a dict, given
-    the text placeholder of a dict the config holds no default for) is
-    refused before anything is written, quoting the resolver's error and
-    naming the parameter as each job's own, which the error does not.
+    the text placeholder of a dict the config holds no default for), or for
+    a reason of its own (an unset environment variable) beside a read of a
+    swept parameter by a path given to `oc.select` or to a resolver of the
+    caller's own, is refused before anything is written, quoting the error
+    and naming the parameter as each job's own, which the error does not.
 
     Regression: unreleased (found in review of 5601997): the refusal said
     only that the dir could not be resolved, naming nothing the dir reads.
+    Regression: unreleased (found in review of bb00b4c): a read through a
+    resolver's argument (`${oc.select:opt.a,0}`) was not named.
     """
+    from hydra_zen import make_config
+
     cwd = _fresh(tmp_path)
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
         mp.chdir(cwd)
+        mp.delenv("MUSHIN_REGRESS_UNSET", raising=False)
         with pytest.raises(ValueError) as e:
-            _OptSum().run(
-                opt=multirun([dict(a=1), dict(a=2)]),
-                working_dir="runs/${mushin_regress_dict_hash:${opt}}",
+            _OptSum(make_config(opt=dict(a=0)) if default else None).run(
+                opt=multirun([dict(a=1), dict(a=2)]), working_dir=f"runs/{spelling}"
             )
     message = str(e.value)
     assert "cannot be resolved against the sweep's config" in message
-    assert "Input cfg is not an OmegaConf config object" in message
+    assert error in message
     assert "and it reads `opt`, which only each job's config holds" in message
     assert list(cwd.iterdir()) == []
 
