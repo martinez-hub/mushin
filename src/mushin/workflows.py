@@ -1770,6 +1770,7 @@ def _swept_combo(
     names,
     choice_of: Callable[[str], str | None],
     sanitize: Callable[[Any], Any],
+    as_written: set[str] | None = None,
 ) -> dict:
     """The sanitized swept-parameter combination of the job config ``cfg``.
 
@@ -1781,7 +1782,11 @@ def _swept_combo(
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
     chosen option name, ``choice_of(name)``, not the composed sub-config:
     inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml."""
+    from disk records it in its sidecar or hydra.yaml. Any other node is read
+    with its interpolations resolved. Given ``as_written``, a set, a reader
+    outside the job (the driver, a reload) reads a node that would call
+    Hydra's ``hydra`` resolver as written instead, and adds its name to the
+    set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -1791,10 +1796,38 @@ def _swept_combo(
             choice = choice_of(n)
             if choice is not None:
                 val = choice
-            else:
+            elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
+            else:
+                val, unresolved = _node_as_read(val, cfg)
+                if unresolved:
+                    as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
+
+
+def _node_as_read(node, cfg) -> tuple[Any, bool]:
+    """``node``, a config node of the job config ``cfg``, as a container, its
+    interpolations resolved, and False; but as written, unresolved, and True,
+    where one would call Hydra's ``hydra`` resolver (``root_dir:
+    ${hydra:runtime.output_dir}`` in the default a swept dict merges into),
+    as `_override_texts` reads an override (`_reaches_hydra_resolver`,
+    following the values of ``cfg`` an interpolation reads). That resolver
+    reads the HydraConfig of the process reading, not the job's: there is
+    none in the driver, which reads such a node of a cell `sample=` left out
+    or a resume reused (its task, which resolves its config in place, never
+    ran here), or of any cell of a reload, and resolving it raised
+    "HydraConfig was not set" out of `run()` and `to_xarray`. The job itself
+    resolves it, under its own HydraConfig, and records the value it
+    received, which such a reader then takes from the job's record."""
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.to_container(node, resolve=False)
+    if any(_holds_interpolation(s) for s in _strings_in(raw)):
+        raw_root = OmegaConf.to_container(cfg, resolve=False)
+        if any(_reaches_hydra_resolver(s, raw_root) for s in _strings_in(raw)):
+            return raw, True
+    return OmegaConf.to_container(node, resolve=True), False
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -4983,17 +5016,21 @@ class BaseWorkflow:
 
         def received(i: int, name: str) -> Any:
             choices = self._job_choices(i) or {}
+            as_written: set[str] = set()
             try:
                 value = _swept_combo(
                     cfgs[i],
                     [name],
                     lambda n: None if choices.get(n) is None else str(choices[n]),
                     self._sanitize_coordinate_for_xarray,
+                    as_written,
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
                 value = _NOT_TAKEN
             if in_run:
-                return value
+                # A node the driver cannot resolve (`_node_as_read`): as the
+                # job's record holds it, as a reload takes it.
+                return self._recorded_value(i, name) if as_written else value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job that died before its record: its config's value, but
                 # not a config group's sub-config, read where no choice is
@@ -7561,12 +7598,20 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
         names = self._swept_param_names()
         cells = self._interpolated_names() if i is not None else {}
+        as_written: set[str] = set()
         combo = _swept_combo(
             cfg,
             [n for n in names if n not in cells],
             choice_of,
             self._sanitize_coordinate_for_xarray,
+            as_written,
         )
+        for n in as_written:
+            # A node read as written, which the driver cannot resolve
+            # (`_node_as_read`): as job ``i``'s record holds it.
+            recorded = _NOT_TAKEN if i is None else self._recorded_value(i, n)
+            if recorded is not _NOT_TAKEN:
+                combo[n] = recorded
         overrides = self.multirun_task_overrides
         for n, elements in cells.items():
             j = elements[i] if i is not None and i < len(elements) else None
@@ -7602,6 +7647,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if name not in recorded or not (value is _NOT_TAKEN or _round_trips(value)):
             return value
         return self._sanitize_coordinate_for_xarray(_restore_tags(recorded[name]))
+
+    def _recorded_value(self, i: int, name: str) -> Any:
+        """The swept value ``name`` as job dir ``i``'s status record holds
+        it, the value its job received, or ``_NOT_TAKEN`` where it holds
+        none (a job that died before its record)."""
+        from ._resume import read_cell_status
+
+        record = read_cell_status(self.multirun_working_dirs[i]) or {}
+        combo = record.get("combo")
+        if not isinstance(combo, dict) or name not in combo:
+            return _NOT_TAKEN
+        return self._sanitize_coordinate_for_xarray(_restore_tags(combo[name]))
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell

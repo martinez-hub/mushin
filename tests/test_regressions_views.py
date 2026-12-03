@@ -2175,6 +2175,88 @@ def test_a_fixed_dict_beside_a_sweep_of_a_groups_options_names_each_cell_by_its_
     assert _MODELS_RAN == [("big", 8, depths["big"])]
 
 
+#: The jobs `_Epochs`' task fails at.
+_FAILING_EPOCHS: set = set()
+
+
+class _Epochs(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer):
+        if trainer["max_epochs"] in _FAILING_EPOCHS:
+            raise RuntimeError("boom")
+        return dict(v=float(trainer["max_epochs"]))
+
+
+@pytest.mark.parametrize("how", ["sample", "resume"])
+def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_did(
+    tmp_path, how
+):
+    """A dict swept onto a key whose default reads Hydra's `hydra` resolver
+    (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir)
+    runs under `sample=`, and under `on_error="nan"` and then a resume,
+    and reloads, without raising: each cell is named by the value its job
+    received, its own output dir included, as its record holds it, in the
+    dataset in process and on reload alike, for a cell `sample=` left out
+    and a cell a resume reused too, whose config the driver cannot resolve.
+
+    Regression (round 17, Q1): the driver resolved such a cell's config,
+    whose `${hydra:...}` reads the HydraConfig of the process reading, and
+    there is none, so `run()` and `to_xarray` raised "HydraConfig was not
+    set" (on main too)."""
+    from mushin._sweep_io import METRICS_FILE
+
+    config = OmegaConf.create(
+        {"trainer": {"max_epochs": 10, "root_dir": "${hydra:runtime.output_dir}"}}
+    )
+    wd = _fresh(tmp_path) / "s"
+    sweep = dict(
+        trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    received = [
+        {"max_epochs": e, "root_dir": str(wd / str(job))}
+        for job, e in enumerate((5, 7))
+    ]
+
+    def run(**extra):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Epochs(config)
+            ran.run(**sweep, **extra)
+            reloaded = _Epochs().load_from_dir(wd, METRICS_FILE)
+            said = [
+                (
+                    w.to_xarray()["trainer"].values.tolist(),
+                    _what_a_run_says(w, ["trainer"]),
+                )
+                for w in (ran, reloaded)
+            ]
+        assert said[0] == said[1]
+        assert said[0][0] == received
+        return said[0][1]
+
+    keys = [combo_key({"trainer": r}) for r in received]
+    _FAILING_EPOCHS.clear()
+    if how == "sample":
+        said = run(sample=1, sample_seed=0)
+        (left_out,) = said["skipped"]
+        assert said["values"] == {
+            k: float(e) for k, e in zip(keys, (5, 7)) if k != left_out
+        }
+        return
+    _FAILING_EPOCHS.add(5)
+    try:
+        said = run()
+    finally:
+        _FAILING_EPOCHS.clear()
+    assert said["values"] == {keys[1]: 7.0}
+    assert said["failed"] == [keys[0]]
+    said = run(resume=True)
+    assert said["values"] == {keys[0]: 5.0, keys[1]: 7.0}
+    assert said["complete"]
+
+
 @pytest.mark.config_group("model")
 @_SETTINGS
 @given(
