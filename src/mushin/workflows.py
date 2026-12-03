@@ -273,10 +273,19 @@ def _swept_strings_read(written: list[str]) -> list[tuple[str, Any]]:
     ]
 
 
-@functools.lru_cache(maxsize=4096)
 def _job_read(job: str) -> Any:
-    """What a job's override value ``job`` reads back as, or ``_UNPARSED``.
-    Cached: what it returns is a str, a number, a bool or None."""
+    """What a job's override value ``job`` reads back as, or ``_UNPARSED``:
+    a str, a number, a bool or None, or a list or dict for container text,
+    which is a copy, so a caller that changes it cannot change what the
+    cache gives the next one."""
+    read = _job_read_cached(job)
+    return copy.deepcopy(read) if isinstance(read, (list, dict)) else read
+
+
+@functools.lru_cache(maxsize=4096)
+def _job_read_cached(job: str) -> Any:
+    """`_job_read`, parsed once per text: one parse per job text not read
+    before, over every axis of every run."""
     from hydra.errors import OverrideParseException
 
     try:

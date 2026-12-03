@@ -1322,3 +1322,21 @@ def test_a_backslash_before_an_interpolation_reaches_the_task(tmp_path, text, re
 
     W().run(x=multirun([1]), base_lr=0.1, path=text, working_dir=tmp_path)
     assert seen == [received]
+
+
+def test_a_cached_read_of_a_job_value_is_a_copy():
+    """A list or dict a job's override text reads back as is cached once per
+    text, but each caller gets its own copy: a caller that changes it cannot
+    change what the next one reads. The cache handed every caller the same
+    dict (on main too); no caller changes one today, so this guards the next
+    that does."""
+    from mushin.workflows import _job_read
+
+    first = _job_read("{a:1,b:[2]}")
+    first["a"] = 99
+    first["b"].append(3)
+    assert _job_read("{a:1,b:[2]}") == {"a": 1, "b": [2]}
+    listed = _job_read("[1,{c:2}]")
+    listed[1]["c"] = 0
+    assert _job_read("[1,{c:2}]") == [1, {"c": 2}]
+    assert _job_read("'1'") == "1"

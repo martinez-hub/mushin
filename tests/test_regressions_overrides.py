@@ -974,10 +974,17 @@ def test_a_config_group_swept_over_options_and_dicts_runs_each_cell(
     wf = _GroupWidth(_GroupPrimary)
     wf.run(model=multirun(values), working_dir=str(wd))
     assert [_seen(wd, job)["width"] for job in range(len(values))] == widths
-    if not all(isinstance(value, dict) for value in values):
-        # A dict's cell is named by the option it merges into (`small`), so
-        # two dicts share a coordinate; an option and a dict do not.
-        assert wf.to_xarray()["v"].values.tolist() == [float(w) for w in widths]
+    # A dict's cell is named by the value its job received, not by the
+    # option it merged into (`small`), so each value is a cell of its own,
+    # in process and on reload.
+    ds = wf.to_xarray()
+    assert ds["model"].values.tolist() == values
+    assert ds["v"].values.tolist() == [float(w) for w in widths]
+    again = _GroupWidth().load_from_dir(wd, "mushin_metrics.json").to_xarray()
+    assert sorted(map(repr, again["model"].values.tolist())) == sorted(
+        map(repr, values)
+    )
+    assert sorted(again["v"].values.tolist()) == sorted(float(w) for w in widths)
     for job in range(len(values)):
         (text,) = [
             t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("model=")
