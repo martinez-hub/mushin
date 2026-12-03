@@ -363,12 +363,12 @@ result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
 The default template asks the judge to "Reply with `yes` or `no`, or
-`score: <a number from 0 to 1>`. A reply that also mentions a score in another
-form is refused unless every mention states the score that was read." The
-default `parse` reads the reply by a
-small, fixed grammar. The reply is stripped and its line breaks (`\r\n`, `\r`,
-a Unicode line separator) read as `\n`; then the first of these rules that
-applies decides:
+`score: <a number from 0 to 1>`. A reply read by its verdict or leading number
+is refused if it mentions a score in any other form. One read by its labels is
+refused unless every mention states the score read." The default `parse` reads
+the reply by a small, fixed grammar. The reply is stripped and its line breaks
+(`\r\n`, `\r`, a Unicode line separator) read as `\n`; then the first of these
+rules that applies decides:
 
 1. **JSON.** The whole reply, optionally in one code fence (three backticks,
    or three backticks and `json`, on the line before it, and three on the line
@@ -396,8 +396,9 @@ applies decides:
    value, or the same float: `1/3` and `0.3333333333333333`), that is the
    score; labels that differ are refused.
 3. **Verdict.** The first word, after optional marks, is `yes` or `no`, a
-   whole word: 1.0 or 0.0, whatever follows (`No. A score of 1 would need a
-   citation.` reads 0.0).
+   whole word: 1.0 or 0.0, whatever follows (`No. The date is wrong.` reads
+   0.0), unless it mentions a score (below): `No. A score of 1 would need a
+   citation.` is refused.
 4. **Leading number.** The reply opens with a number by the grammar: that is
    the score (`0.8 because it is mostly right`). A bare integer followed by
    more text is refused as more likely a count (`0 issues found`,
@@ -438,9 +439,9 @@ scale), as is one that carries its scale (`On a 1-10 scale, score: 8/10` reads
 0.8) and any score beside a 0-1 scale.
 
 Nothing else is read, but a score the reply mentions in another form must
-not contradict the score read. A reply that also mentions a score in another
-form is refused unless every mention states the score that was read. A
-**mention** is:
+not contradict the score read. A reply read by its verdict or leading number
+is refused if it mentions a score in any other form. One read by its labels is
+refused unless every mention states the score read. A **mention** is:
 
 - the word `score` (not preceded by a letter or digit) with a number after it
   on its line, not as a label: `score 0.9`, `a score of 1`, `the score is
@@ -453,8 +454,9 @@ form is refused unless every mention states the score that was read. A
 A mention's number is read by the same grammar, and one that does not read
 (the `1-10` of `Score (1-10): 2`, a run-on number) counts as a different
 score. A reply read by its verdict (rule 3) or its leading number (rule 4) is
-refused beside any mention: `Yes, score 0.2`, `Yes.` over `### Score` and `0`,
-and `No. A score of 1 would need a citation.` are refused. A reply read by its
+refused beside any mention, even one that states the same score: `Yes, score
+0.2`, `Yes. I give it a score of 1.`, `Yes.` over `### Score` and `0`, and
+`No. A score of 1 would need a citation.` are refused. A reply read by its
 labels is refused beside a mention that states another score
 (`Score: 0.4` then `Overall, the score is 0.9.`, or `<score>0.9</score>`), and
 read beside one that states the same (`Score: 0.8` then `the score is 0.8.`

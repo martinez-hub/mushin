@@ -279,6 +279,7 @@ def test_the_guide_prose_keywords_exist():
     import scipy  # noqa: F401 - declared: must import, not skip
 
     from mushin.benchmark import compare_methods
+    from mushin.llm import llm_judge
 
     tree = ast.parse("\n".join(_python_blocks()))
     task_params = {
@@ -294,6 +295,7 @@ def test_the_guide_prose_keywords_exist():
         | set(inspect.signature(compare_methods).parameters)
         | task_params
         | set(inspect.signature(mushin.best).parameters)  # best(over=)
+        | set(inspect.signature(llm_judge).parameters)  # llm_judge(parse=)
         | PROSE_KEYWORDS_ELSEWHERE
     )
     assert named, "found no keyword in the guide's prose"

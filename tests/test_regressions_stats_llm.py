@@ -447,8 +447,9 @@ def test_a_refusal_names_the_formats_the_grammar_reads():
     prompt = default_template("Is it right?", "Paris", "Paris")
     assert prompt.endswith(
         "Reply with `yes` or `no`, or `score: <a number from 0 to 1>`. A reply "
-        "that also mentions a score in another form is refused unless every "
-        "mention states the score that was read."
+        "read by its verdict or leading number is refused if it mentions a score "
+        "in any other form. One read by its labels is refused unless every "
+        "mention states the score read."
     )
 
 
@@ -457,6 +458,31 @@ def test_a_refusal_names_the_formats_the_grammar_reads():
 # the message of the ValueError that refuses it. Where main's result
 # differs, the comment gives it.
 _REVIEWED = [
+    # Round 14 (M4, M5): a reply read by its verdict or its leading number
+    # is refused beside any mention, even one that states the score read,
+    # and the refusal says so; the docs said only a differing mention
+    # refused. Round 14 (M1): a label inside braces that does not read
+    # refuses the reply, whatever follows it.
+    (
+        "Yes. I give it a score of 1.",
+        "which a reply read by its verdict may not",
+    ),  # main: 1.0
+    ("Yes, score 1", "which a reply read by its verdict may not"),  # main: 1.0
+    ("No. The answer earns a score of 0.", "read by its verdict may not"),  # main: 0.0
+    (
+        "No. A score of 1 would need a citation.",
+        "read by its verdict may not",
+    ),  # main: 0.0
+    (
+        "0.8\nThe score 0.8 reflects mostly-correct content.",
+        "which a reply read by its leading number may not",
+    ),  # main: 0.8
+    ("No. The date is wrong.", 0.0),
+    ("Score: 0.4\nOverall, the score is 0.9.", "beside its labels, that it does not"),
+    ("Score: 0.5\n{score: x score: 0.5", "beside its labels"),  # main: 0.5
+    ("Score: 0.5\n{score: 0.5 score: x", "beside its labels"),  # main: 0.5
+    ("Score: 0.5\nscore score score 0.5" + "*" * 40, 0.5),
+    ("Score: 0.5\nscore score 0.6 score 0.5", "beside its labels"),  # main: 0.5
     # Round 13b: a label inside braces quotes something, braces counted
     # outside code and unescaped (the seventh review's K8 code and LaTeX
     # replies, and its K7 JSON-then-commentary ones); and a score the
@@ -1953,7 +1979,68 @@ _LONG_REPLIES = [
     "'{}' * (N // 2) + 'score: 0.5'",
     "'{' * (N // 2) + '}' * (N // 2) + 'score: 0.5'",
     "'{\"a\": ' * (N // 6) + '1' + '}' * (N // 6)",
+    # Round 14 (M1): many words `score` before one number, then a long run
+    # after it, which was read again for each word (minutes); many labels
+    # in braces that do not read, each building an error that held the
+    # whole reply (13 s).
+    "'Score: 0.5\\n' + 'score ' * (N // 12) + '0.5' + 'a' * (N // 2)",
+    "'Score: 0.5\\n' + 'score ' * (N // 12) + '0.5' + '*' * (N // 2)",
+    "'Score: 0.5\\n' + 'score ' * (N // 12) + '0.5' + ' ' * (N // 2) + 'x'",
+    "'Score: 0.5\\n{' + 'score: x ' * (N // 9)",
 ]
+
+
+# Replies with `k` mentions of one form, where reading one costs the same
+# however many there are: words `score` before one number and a long run
+# after it, and labels in braces that do not read.
+_MANY_MENTIONS = {
+    "words, then a run": lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "a" * 500,
+    "words, then marks": lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "*" * 500,
+    "words, then blanks": lambda k: (
+        "Score: 0.5\n" + "score " * k + "0.5" + " " * 500 + "x"
+    ),
+    "words on a verdict": lambda k: "Yes, " + "score " * k + "1" + "*" * 500,
+    "labels in braces": lambda k: "Score: 0.5\n{" + "score: x " * k,
+    "labels in braces, then words": lambda k: (
+        "Score: 0.5\n{" + "score: x " * k + "}\n" + "score " * k + "0.5"
+    ),
+}
+
+
+@pytest.mark.parametrize("form", _MANY_MENTIONS)
+def test_reading_a_mention_costs_the_same_however_many_there_are(form):
+    """The number after many words `score` on its line is read once, not
+    once for each word before it, and the first label in braces that does
+    not read ends the check, so the reply's error is built once. Counted,
+    not timed: the reads of what follows a number (`_refused`) and the
+    errors built (`_unparsed`) are the same for 10 mentions as for 1,000.
+
+    Regression: round 14 (M1). Each word re-read the number and the run
+    after it, and each label built an error holding the whole reply:
+    "Score: 0.5\\n" + "score " * 8333 + "0.5" + "*" * 50000 took 70 s."""
+    from mushin.llm import _judge
+
+    def counted(k):
+        calls = {"_refused": 0, "_unparsed": 0}
+        with pytest.MonkeyPatch.context() as patch:
+            for name in calls:
+                real = getattr(_judge, name)
+
+                def count(*args, _name=name, _real=real, **kwargs):
+                    calls[_name] += 1
+                    return _real(*args, **kwargs)
+
+                patch.setattr(_judge, name, count)
+            try:
+                outcome = _judge.parse_score(_MANY_MENTIONS[form](k))
+            except ValueError as refused:
+                # Why, without the reply, which differs in length.
+                outcome = str(refused).rsplit(" (it ", 1)[-1].split(")")[0]
+        return calls, outcome
+
+    (few, read_few), (many, read_many) = counted(10), counted(1000)
+    assert few == many
+    assert read_few == read_many
 
 
 def test_replies_of_200k_characters_parse_in_seconds(tmp_path):
