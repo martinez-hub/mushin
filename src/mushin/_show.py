@@ -413,7 +413,32 @@ def _scan(
             + ". Each is listed completed, with no metrics.",
             stacklevel=stacklevel,
         )
-    return cells, manifest_mtime
+    return _one_row_per_cell(cells, latest), manifest_mtime
+
+
+def _one_row_per_cell(cells: list[dict], latest: _Latest) -> list[dict]:
+    """``cells`` (`_scan`'s rows, in dir order) with one row of the latest
+    run per cell key: where two of its dirs key one cell (two swept values
+    their jobs received as one, which run() refuses, from an earlier
+    mushin), the cell is the last of its jobs, as the sweep's manifest lists
+    it and a reload and a run take it. Only where the sweep's multirun.yaml
+    says what it swept, none of it interpolated: two cells of an
+    interpolated override may share a value and stay two by their job
+    numbers (#386), and without the overrides nothing says which this is.
+    Never a row of another run, which is its own."""
+    from ._sweep_io import combo_key
+
+    task = ((latest.hydra or {}).get("overrides") or {}).get("task")
+    if not (isinstance(task, list) and task) or any("${" in str(t) for t in task):
+        return cells
+    last = {
+        combo_key(c["combo"]): i for i, c in enumerate(cells) if not c["another_run"]
+    }
+    return [
+        c
+        for i, c in enumerate(cells)
+        if c["another_run"] or last[combo_key(c["combo"])] == i
+    ]
 
 
 def _first_line(error: BaseException) -> str:

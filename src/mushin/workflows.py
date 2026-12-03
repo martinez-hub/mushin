@@ -307,14 +307,6 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
-def _equal_numbers(values: list) -> bool:
-    """Whether two of ``values`` are numbers Python takes as equal though
-    they key apart (``1``, ``1.0`` and ``True``), which a typed field may
-    turn into one value."""
-    numbers = [v for v in values if isinstance(v, (int, float))]
-    return len(set(numbers)) < len(numbers)
-
-
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -4784,17 +4776,21 @@ class BaseWorkflow:
         axis whose override holds no interpolation (`_axis_coordinates`
         reads those) as its job received it, and whether the sweep's cells
         were known (until they are, ``output`` as it is). An element's
-        coordinate is the swept value in the config of the job whose own
+        coordinate is the swept value received by the job whose own
         override is the text the sweeper wrote for it (`_written_job_texts`;
         `_cell_override_texts`), where that keys otherwise than the element
         as written: Hydra's choice() writes a string bare, so ``'1e3'``
-        reaches a ``str`` field as ``'1000.0'``, and a ``float`` field takes
-        ``'1'`` as 1.0. The cell is then the one its job, its record, the
-        manifest and every view key it by. An element no job ran keeps its
-        written value, which becomes the received one once its cell runs.
+        reaches a ``str`` field as ``'1000.0'``, ``'null'`` reaches an
+        ``Optional[str]`` field as None, and a ``float`` field takes ``'1'``
+        as 1.0. The value is the one the job's record holds, whatever its
+        type (an Enum's member as its record names it), else, for a job
+        that died before its record, its config's. The cell is then the one
+        its job, its record, the manifest and every view key it by. An
+        element no job ran keeps its written value, which becomes the
+        received one once its cell runs.
         Two elements that received one value are one cell, the first's (a
         sweep run() refuses, by its duplicate-value guard). Not saved in
-        the manifest: the jobs' configs and snapshots give it on every read.
+        the manifest: the jobs' records and snapshots give it on every read.
         The per-element coordinates are kept for `_own_grid_keys`."""
         from ._sweep_io import combo_key
 
@@ -4807,17 +4803,37 @@ class BaseWorkflow:
             if _holds_interpolation(t)
         }
 
+        # In the run, each job's own config, as its job took it (a dir
+        # several cells share holds one record); on a reload, as each job's
+        # standing record names it, where it can (`_received_value`).
+        jobs = getattr(self, "jobs", None)
+        in_run = bool(jobs) and len(jobs) == len(cfgs)
+        recorded: list[dict | None] = []
+        for i in range(0 if in_run else len(cfgs)):
+            judged = self._judged(i)
+            record = judged.record if judged.stands else None
+            combo = record.get("combo") if isinstance(record, dict) else None
+            recorded.append(combo if isinstance(combo, dict) else None)
+
         def received(i: int, name: str) -> Any:
             choices = self._job_choices(i) or {}
             try:
-                return _swept_combo(
+                value = _swept_combo(
                     cfgs[i],
                     [name],
                     lambda n: None if choices.get(n) is None else str(choices[n]),
                     self._sanitize_coordinate_for_xarray,
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
-                return _NOT_TAKEN
+                value = _NOT_TAKEN
+            if in_run:
+                return value
+            if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
+                # A job that died before its record: its config's value, but
+                # not a config group's sub-config, read where no choice is
+                # known.
+                return _NOT_TAKEN if isinstance(value, Mapping) else value
+            return self._received_value(value, recorded[i], name)
 
         written_texts: dict[str, list[str]] | None = None
         own: list | None = None
@@ -4848,9 +4864,7 @@ class BaseWorkflow:
                 coord = elements[j]
                 if len(ran) == 1:
                     ((key, value),) = ran.items()
-                    # A scalar, as a coordinate is: a sub-config read where
-                    # no choice is known is no element's value.
-                    if key != written[j] and type(value) in (str, int, float, bool):
+                    if key != written[j]:
                         coord = value
                 coords.append(coord)
             self._received_elements[name] = coords
@@ -5679,83 +5693,6 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
-        # The same guard by the value each element reaches the task as, which
-        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
-        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
-        # field as '1.5', and a typed field takes its own way what it is given
-        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
-        # cell's result would be lost. Read as run() reads a swept string: its
-        # job's text read back (`_job_read`), then what the field makes of it
-        # (`_job_value`) in the config Hydra composes for the sweep, under the
-        # basic sweeper, which writes the jobs so. Composed only for an axis
-        # two values of which read back alike, or that holds two that Hydra's
-        # parser reads, bare, as one number (1 and 1.0, '1' and ' 1'), which a
-        # typed field takes as one: a sweep of strings Hydra keeps, and a `str`
-        # field (which keys a value by its text, as `combo_key` does), stop
-        # at the parser (#319). An axis holding an interpolation,
-        # which each job resolves for itself, or a value its job cannot parse
-        # or its field does not take (which fail in their jobs), is left as is.
-        reached = {
-            k: [_job_read(text) for text in texts]
-            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
-            if k in axes
-        }
-        suspects = {
-            k: reads
-            for k, reads in reached.items()
-            if not any(
-                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
-                for r in reads
-            )
-            and (
-                len({combo_key({k: r}) for r in reads}) < len(reads)
-                or _equal_numbers(
-                    [_job_read(r) if isinstance(r, str) else r for r in reads]
-                )
-            )
-        }
-        if suspects:
-            try:
-                master, groups, swept_groups = _composed_for_launch(
-                    self.eval_task_cfg,
-                    launch_overrides,
-                    list(suspects),
-                    to_dictconfig=to_dictconfig,
-                    config_name=config_name,
-                    job_name=job_name,
-                    version_base=version_base,
-                )
-            except Exception as e:
-                # It fails where `launch` would, and says so as launch does.
-                amended = _with_launcher_hint(e, launcher)
-                if amended is not None:
-                    raise amended from e
-                raise
-            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
-                suspects = {}
-        for k, reads in suspects.items():
-            # A config group's override names an option, and a key under a
-            # swept group takes each job's option's type: as read back.
-            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
-                job_cfg = copy.deepcopy(master)
-                reads = [_job_value(job_cfg, k, r) for r in reads]
-            if any(r is _NOT_TAKEN for r in reads):
-                continue
-            keys = [combo_key({k: r}) for r in reads]
-            if len(set(keys)) == len(keys):
-                continue
-            dupes = sorted(
-                f"{item!r} (as {r!r})"
-                for item, r, kk in zip(axes[k], reads, keys, strict=True)
-                if keys.count(kk) > 1
-            )
-            raise ValueError(
-                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
-                "reaches the task as the same value, so a repeated axis value "
-                "collapses to a single cell. Use distinct values, or add a "
-                "separate axis (e.g. seed) for repeat trials."
-            )
-
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
         # reached the task as that value, and one Hydra cannot write unquoted
@@ -5912,6 +5849,103 @@ class BaseWorkflow:
                 misread.append((name, key, written, targets, found))
         if misread:
             raise ValueError(_swept_strings_refusal(misread))
+
+        # The same guard by the value each element reaches the task as, which
+        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
+        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
+        # field as '1.5', and a typed field takes its own way what it is given
+        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
+        # cell's result would be lost. Read as run() reads a swept string: its
+        # job's text read back (`_job_read`), then what the field makes of it
+        # (`_job_value`) in the config Hydra composes for the sweep, under the
+        # basic sweeper, which writes the jobs so: every element of every axis
+        # of two or more, as its job takes it, whatever its field (a `bool`
+        # field takes 'true' and 'yes' as True, and 2 as True). Two values
+        # are one when they key one cell (`combo_key`), as the manifest and
+        # every reader key a cell: None and 'None' are one cell, x=None. An
+        # axis holding an interpolation, which each job resolves for itself,
+        # or a value its job cannot parse or its field does not take (which
+        # fail in their jobs), is left as is.
+        # After run()'s refusals of a swept '???' and of a swept string that
+        # would not reach the task as written, whose messages say more (a
+        # 'null' beside 'None' reaches the task as None, which keys as
+        # 'None'); and never comparing a '???', OmegaConf's marker of a
+        # missing value, which a config reads as no value (None), not a value
+        # two cells could share.
+        reached = {
+            k: [
+                (item, read)
+                for item, read in zip(axes[k], map(_job_read, texts), strict=True)
+                if not (isinstance(read, str) and read == "???")
+            ]
+            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
+            if k in axes and len(texts) == len(axes[k])
+        }
+        suspects = {
+            k: pairs
+            for k, pairs in reached.items()
+            if not any(
+                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
+                for _, r in pairs
+            )
+            and len(pairs) > 1
+        }
+        if suspects:
+            try:
+                master, groups, swept_groups = _composed_for_launch(
+                    self.eval_task_cfg,
+                    # With the launcher `launch` runs (mushin's own, which
+                    # takes `cells_per_job`, for submitit's).
+                    _route_to_mushin_launchers(launch_overrides),
+                    list(suspects),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except Exception as e:
+                # It fails where `launch` would, and says so as launch does.
+                amended = _with_launcher_hint(e, launcher)
+                if amended is not None:
+                    raise amended from e
+                raise
+            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
+                suspects = {}
+        for k, pairs in suspects.items():
+            elements = [item for item, _ in pairs]
+            reads = [r for _, r in pairs]
+            # A config group's override names an option, and a key under a
+            # swept group takes each job's option's type: as read back.
+            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
+                job_cfg = copy.deepcopy(master)
+                # A list or dict merges into what the key held before, so
+                # each is written into a config of its own, as its job's is.
+                reads = [
+                    _job_value(
+                        copy.deepcopy(master)
+                        if isinstance(r, (list, dict))
+                        else job_cfg,
+                        k,
+                        r,
+                    )
+                    for r in reads
+                ]
+            if any(r is _NOT_TAKEN for r in reads):
+                continue
+            keys = [combo_key({k: r}) for r in reads]
+            if len(set(keys)) == len(keys):
+                continue
+            dupes = sorted(
+                f"{item!r} (as {r!r})"
+                for item, r, kk in zip(elements, reads, keys, strict=True)
+                if keys.count(kk) > 1
+            )
+            raise ValueError(
+                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
+                "reaches the task as the same value, so a repeated axis value "
+                "collapses to a single cell. Use distinct values, or add a "
+                "separate axis (e.g. seed) for repeat trials."
+            )
 
         # run() reads the sweep dir before the launch: to resume from its
         # cells, to refuse a second driver on a sweep whose submitit jobs
@@ -7104,6 +7138,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             swept_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
             job_combo = self._job_combo(swept_combo, i)
             key = combo_key(swept_combo)
+            # A key an earlier job took: two swept values its jobs received
+            # as one (a sweep run() refuses, `_received_coordinates`). One
+            # cell, the last of its jobs, as the manifest marks it and every
+            # reader takes it (`_one_row_per_cell`).
+            if key in self._metrics_by_combo or any(
+                f["combo"] == key for f in (*self.failures, *self.skipped)
+            ):
+                self._metrics_by_combo.pop(key, None)
+                self.failures = [f for f in self.failures if f["combo"] != key]
+                self.skipped = [f for f in self.skipped if f["combo"] != key]
 
             # A budget-skipped cell completed the Hydra job with a `_SkippedRun`
             # sentinel: it never ran, so NaN-fill it (like a failure) but record
@@ -7287,6 +7331,33 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             else:
                 combo[n] = self._unkeyed_value(cfg, n, i, choice_of)
         return {n: combo[n] for n in names if n in combo}
+
+    def _as_recorded(self, combo: dict, record: dict) -> dict:
+        """``combo`` (a reloaded job's `_combo_of_cfg`) with each swept value
+        as the job's standing ``record`` holds it, where it can
+        (`_received_value`): the config, read back from the job's snapshot,
+        may not say what the job received (an Enum's member is written as
+        its name). Not a value of an axis each job resolved for itself,
+        whose cell keys by its element (#353)."""
+        recorded = record.get("combo")
+        if not isinstance(recorded, dict):
+            return combo
+        interpolated = self._interpolated_names()
+        return {
+            n: v if n in interpolated else self._received_value(v, recorded, n)
+            for n, v in combo.items()
+        }
+
+    def _received_value(self, value: Any, recorded: dict, name: str) -> Any:
+        """The swept value ``name`` a reloaded job received: as its record
+        (``recorded``, its combo) holds it, whatever its type, where the
+        record can hold the value its config gives (``value``), which it
+        then holds as the job received it; else that value, which the
+        record's JSON cannot (a dict keyed by a number keeps its keys only
+        as text, `_round_trips`)."""
+        if name not in recorded or not (value is _NOT_TAKEN or _round_trips(value)):
+            return value
+        return self._sanitize_coordinate_for_xarray(_restore_tags(recorded[name]))
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell
@@ -7628,6 +7699,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # warn <- here <- load_from_dir <- its caller
                 self._warn_not_recorded(refused, judged, stacklevel=3)
         self._job_keys_by_index = {}
+        seen: set[str] = set()
         if own_keys is None:
             own_keys = self._own_grid_keys(judged)
         for i, (dir_, cfg, metrics, judgement) in enumerate(
@@ -7657,11 +7729,22 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     key = job_key = combo_key(sidecar["combo"])
                 else:
                     choices = self._job_choices(i)
-                    grid_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
+                    grid_combo = self._as_recorded(
+                        self._combo_of_cfg(cfg, choices=choices, i=i), sidecar
+                    )
                     key = combo_key(grid_combo)
                     job_key = combo_key(self._job_combo(grid_combo, i))
             except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
                 continue  # other axes; its grid cell then counts as without result
+            if key in seen:
+                # Two dirs of one cell (two swept values their jobs received
+                # as one): the cell is the last of its jobs, as a run takes
+                # it, and the views (`_one_row_per_cell`).
+                for held in (with_result, failed, by_manifest):
+                    held.discard(key)
+                for held in (dirs, reasons, record_runs):
+                    held.pop(key, None)
+            seen.add(key)
             self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353); a dir
             # keyed by its own overrides takes the key of the entry naming it.
@@ -8220,15 +8303,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 for i, (cfg, per_job) in enumerate(
                     zip(self.cfgs, aligned, strict=True)
                 ):
+                    key = keys.get(i)
+                    if key is None and per_job:
+                        key = combo_key(
+                            self._combo_of_cfg(cfg, choices=self._job_choices(i), i=i)
+                        )
                     if per_job:
-                        key = keys.get(i)
-                        if key is None:
-                            key = combo_key(
-                                self._combo_of_cfg(
-                                    cfg, choices=self._job_choices(i), i=i
-                                )
-                            )
                         self._metrics_by_combo[key] = per_job
+                    elif key is not None:
+                        # A later dir of one cell without a result: the cell
+                        # is the last of its jobs (`_record_cells_without_result`).
+                        self._metrics_by_combo.pop(key, None)
             elif all(len(col) == n_jobs for col in self.metrics.values()):
                 for i, cfg in enumerate(self.cfgs):
                     per_job = {k: col[i] for k, col in self.metrics.items()}
