@@ -347,19 +347,12 @@ def _reopen_root_file_handlers(
                 stream = open_stream(
                     handler.baseFilename, handler.encoding, handler.errors
                 )
-            # Whatever the platform's call raises: the log stays as it was.
-            except Exception as error:  # noqa: BLE001
+            except Exception as error:  # noqa: BLE001 - whatever the platform's call raises (ctypes, msvcrt, open), the log stays as it was, with a warning
                 reason = f"it could not be reopened: {error!r}"
             else:
-                _APPEND_ONLY_STREAMS.add(stream)
-                handler.acquire()
-                try:
-                    old = handler.setStream(stream)
-                    if old is not None:
-                        old.close()
-                finally:
-                    handler.release()
-                continue
+                reason = _swap_stream(handler, stream)
+                if reason is None:
+                    continue
         key = f"{kind}: {reason.split(':')[0]}"
         if key not in _WARNED_APPEND:
             _WARNED_APPEND.add(key)
@@ -372,6 +365,38 @@ def _reopen_root_file_handlers(
                 "lines (on Windows, where Python appends to a file by "
                 "seeking to its end, then writing)."
             )
+
+
+def _swap_stream(handler: logging.FileHandler, stream: TextIO) -> str | None:
+    """Give ``handler`` ``stream`` in place of its own, under its lock, and
+    close its own; None once done, else why not. ``setStream`` flushes the
+    handler's stream first, which raises where a record it holds cannot be
+    written (a full disk): the handler then keeps that stream, as logging
+    keeps it after a failed write, and ``stream`` is closed, so neither the
+    stage nor the handle is lost to it. Once swapped, the old stream holds
+    nothing (it was just flushed), so a failure to close it costs only its
+    handle, which is said."""
+    handler.acquire()
+    try:
+        try:
+            old = handler.setStream(stream)
+        except (OSError, ValueError) as error:
+            stream.close()
+            return f"it could not be reopened: flushing its stream raised {error!r}"
+        _APPEND_ONLY_STREAMS.add(stream)
+        if old is not None:
+            try:
+                old.close()
+            except (OSError, ValueError) as error:
+                from .._console import warn_best_effort
+
+                warn_best_effort(
+                    "HydraDDP/HydraFSDP: the job's log was reopened to append "
+                    f"in one step, but closing its earlier stream raised {error!r}"
+                )
+        return None
+    finally:
+        handler.release()
 
 
 def _append_only_stream(path: str, encoding: str | None, errors: str | None) -> TextIO:

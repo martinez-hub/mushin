@@ -1669,6 +1669,57 @@ def test_a_job_log_whose_reopen_fails_is_left_as_it_is(monkeypatch, tmp_path):
     assert "could not be reopened" in said and "Access is denied" in said
 
 
+def test_a_job_log_that_cannot_flush_keeps_its_stream_and_the_stage_goes_on(
+    monkeypatch, tmp_path
+):
+    """Where the job's log holds a record it cannot write (a full disk), the
+    swap's flush raises: the handler keeps its own stream, as logging keeps
+    it after a failed write, the stream just opened is closed, not leaked,
+    and the stage goes on with a warning, given once. Regression:
+    unreleased (found in review of 1e00dfb): the flush's error rose out of
+    the reopen, so rank 0 failed the stage before it started any rank."""
+    import logging
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    class _Full:
+        """A stream whose buffered record cannot be written."""
+
+        closed = False
+
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+        def close(self):
+            self.closed = True
+
+    opened = []
+
+    def open_stream(path, encoding, errors):
+        opened.append(open(path, "a", encoding=encoding, errors=errors))
+        return opened[-1]
+
+    monkeypatch.setattr(L.sys, "platform", "win32")
+    monkeypatch.setattr(L, "_append_only_stream", open_stream)
+    monkeypatch.setattr(L, "_WARNED_APPEND", set())
+    job = logging.FileHandler(tmp_path / "job.log", encoding="utf-8")
+    job.stream.close()
+    full = job.stream = _Full()
+    monkeypatch.setattr(logging.getLogger(), "handlers", [job])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        L._append_atomically()
+        L._append_atomically()
+    assert job.stream is full and not full.closed
+    assert len(opened) == 2 and all(stream.closed for stream in opened)
+    (said,) = [str(w.message) for w in caught]
+    assert "flushing its stream raised" in said and "No space left" in said
+
+
 @pytest.mark.skipif(os.name != "nt", reason="kernel32's CreateFileW")
 def test_two_append_only_streams_on_one_file_each_add_to_its_end(tmp_path):
     """On Windows, the stream kernel32 opens to append in one step works as
