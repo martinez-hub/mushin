@@ -397,15 +397,15 @@ def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("entry", [None, "testing", "predicting", "validating"])
 def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
-    """The child rank's argv: this interpreter, in its UTF-8 mode where it
-    has it, the entry point run as a file (``-m`` would import the
+    """The child rank's argv: this interpreter, in rank 0's UTF-8 mode (on
+    or off), the entry point run as a file (``-m`` would import the
     ``mushin.lightning`` package before ``_pl_main`` sets rank 0's sys.path),
     the job's saved config, one flag per Trainer entry point (only ``entry``
     true; none for fit), the local rank, then the job's Hydra settings."""
     captured = _run_subprocess_call_in_hydra_job(
         monkeypatch, tmp_path, [], **({entry: True} if entry else {})
     )
-    options = ["-X", "utf8"] if sys.flags.utf8_mode else []
+    options = ["-X", f"utf8={sys.flags.utf8_mode}"]
     assert captured["command"][: len(options) + 3] == [
         sys.executable,
         *options,

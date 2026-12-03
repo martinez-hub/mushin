@@ -1285,6 +1285,72 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
         assert line in log.decode("utf-8"), log.decode("utf-8", "replace")
 
 
+#: Run with a UTF-8 mode, on or off, and a PYTHONUTF8 that says the other:
+#: starts nothing, but runs the interpreter `_subprocess_call` would start
+#: a child rank with (its options, its environment), and prints rank 0's
+#: mode and that interpreter's.
+_CHILD_UTF8_MODE = """
+import json
+import subprocess
+import sys
+from unittest import mock
+
+import mushin.lightning.launchers as L
+
+got = {}
+hydra = mock.MagicMock()
+hydra.runtime.output_dir = hydra.runtime.cwd = sys.argv[1]
+hydra.output_subdir = None
+with (
+    mock.patch.object(
+        L.subprocess, "Popen", lambda command, env, cwd: got.update(c=command, e=env)
+    ),
+    mock.patch.object(L.HydraConfig, "get", lambda: hydra),
+    mock.patch.object(L.Path, "exists", lambda self: True),
+    mock.patch.object(L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}),
+):
+    L._subprocess_call(1, 1, testing=False, predicting=False, stage="s1")
+options = got["c"][1 : got["c"].index(L._PL_MAIN)]
+child = subprocess.run(
+    [got["c"][0], *options, "-c", "import sys; print(sys.flags.utf8_mode)"],
+    env=got["e"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+print("MODES", json.dumps([sys.flags.utf8_mode, int(child.stdout)]))
+"""
+
+
+@pytest.mark.parametrize("mode", [0, 1], ids=["utf8=0", "utf8"])
+def test_a_child_rank_runs_in_rank_0s_utf8_mode(tmp_path, mode):
+    """A child rank runs in rank 0's UTF-8 mode, on or off, whatever the
+    PYTHONUTF8 it inherits says: a rank 0 started with ``-X utf8=0`` (as
+    one opts out on Python 3.15, where the mode is the default) has
+    children out of it, and one started with ``-X utf8`` children in it.
+
+    Regression: unreleased (found in review): a child got ``-X utf8`` only
+    where rank 0 was in the mode, so a rank 0 that opted out with
+    ``-X utf8=0`` had children in it, on Python 3.15 or where PYTHONUTF8=1
+    was inherited."""
+    import json
+    import sys
+
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8" if mode else "utf8=0"]
+        + ["-c", _CHILD_UTF8_MODE, str(tmp_path)],
+        env={**os.environ, "PYTHONUTF8": "0" if mode else "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    lines = [x for x in done.stdout.splitlines() if x.startswith("MODES ")]
+    assert lines, done.stdout + done.stderr
+    assert json.loads(lines[0][len("MODES ") :]) == [mode, mode]
+
+
 _GROUP_NAME_CONTRACT = """
 import os
 import socket

@@ -602,11 +602,14 @@ def _subprocess_call(
 
     command = [
         sys.executable,
-        # Rank 0's UTF-8 mode, which `python -X utf8` gives it and the child
-        # would not have: every rank then writes a line holding a character
-        # the locale lacks to the job's log, which they share, not rank 0
-        # alone (PYTHONUTF8=1, inherited, gives the child the mode anyway).
-        *(["-X", "utf8"] if sys.flags.utf8_mode else []),
+        # Rank 0's UTF-8 mode, on or off, whichever way it got it: the child
+        # has neither rank 0's `-X utf8` (without which a line holding a
+        # character the locale lacks reached the job's log, which every rank
+        # writes, from rank 0 alone) nor its `-X utf8=0` (on Python 3.15,
+        # where the mode is the default, the child was in it while rank 0
+        # was not). The flag outranks PYTHONUTF8, inherited as it is now.
+        "-X",
+        f"utf8={sys.flags.utf8_mode}",
         _PL_MAIN,
         "-cp",
         hydra_output,
@@ -903,7 +906,7 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     rendezvous until the strategy's `timeout` (rank 0 says so at once); the
     other ranks take rank 0's sys.path, whole and in its order, before they
     import anything else, so they import what it imports, and run in its
-    UTF-8 mode (`python -X utf8`).
+    UTF-8 mode, on or off.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal
@@ -923,9 +926,9 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
        │    ├── module: A `pytorch_lightning.LightningModule` configuration
        │    ├── datamodule: [OPTIONAL] A `pytorch_lightning.LightningDataModule` configuration
 
-    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command (with ``-X utf8`` where rank 0 runs in UTF-8 mode)::
+    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command, in rank 0's UTF-8 mode (``-X utf8=1`` or ``-X utf8=0``)::
 
-       python <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
+       python -X utf8=<0 or 1> <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
 
     Examples
     --------
