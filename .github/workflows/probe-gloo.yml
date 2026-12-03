@@ -18,7 +18,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --extra eval --python 3.13
-      - name: Raw gloo setup, without and with GLOO_SOCKET_IFNAME
+      - name: Resolve the runner's hostname locally
+        run: |
+          python3 -c "import socket,time;t=time.time();socket.getaddrinfo(socket.gethostname(),None);print(f'before: {time.time()-t:.1f}s')" || true
+          echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
+          echo "::1 $(hostname)" | sudo tee -a /etc/hosts
+          python3 -c "import socket,time;t=time.time();socket.getaddrinfo(socket.gethostname(),None);print(f'after: {time.time()-t:.1f}s')"
+      - name: Raw gloo setup
         run: |
           cat > "$RUNNER_TEMP/gloo_probe.py" <<'EOF'
           import datetime, os, socket, sys, time
@@ -51,10 +57,5 @@ jobs:
               print(f"total: {time.time() - t:.1f}s", flush=True)
           EOF
           uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
-          GLOO_SOCKET_IFNAME=lo0 uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
-      - name: Two DDP tests, as CI runs them
-        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
-      - name: The same two, with GLOO_SOCKET_IFNAME=lo0
-        env:
-          GLOO_SOCKET_IFNAME: lo0
-        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
+      - name: Both Lightning launcher test files, as CI runs them
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py tests/test_regressions_launchers_lightning.py --durations=15 -p no:cacheprovider --hypothesis-profile fast
