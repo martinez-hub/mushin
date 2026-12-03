@@ -43,7 +43,7 @@ import mushin
 from mushin import export, multirun
 from mushin._resume import STATUS_FILE, write_cell_status
 from mushin._sweep_io import MANIFEST_FILE, combo_key, write_metrics_sidecar
-from mushin.workflows import MultiRunMetricsWorkflow, _to_override_element
+from mushin.workflows import BaseWorkflow, MultiRunMetricsWorkflow, _to_override_element
 
 # Each example builds its own directory under the test's tmp_path, so the
 # function-scoped fixture is shared on purpose.
@@ -1769,6 +1769,42 @@ def test_an_enum_field_names_each_cell_as_its_record_does(tmp_path):
     assert said["show"] == {red: ("completed", 1.0), blue: ("failed", None)}
     assert said["export"] == {red: "completed", blue: "failed"}
     assert said["diff"] == sorted(said["show"])
+
+
+class _Plain(BaseWorkflow):
+    """A `BaseWorkflow`, whose records name no swept value: each cell's combo
+    is empty."""
+
+    @staticmethod
+    def task(x, tag):
+        return dict(v=float(x))
+
+    def jobs_post_process(self):
+        pass
+
+
+@pytest.mark.parametrize("tag", ["plain", "${oc.env:MUSHIN_TEST_TAG,plain}"])
+def test_every_cell_of_a_base_workflow_sweep_is_its_own_row(tmp_path, tag):
+    """A `BaseWorkflow` sweep, whose records name no swept value, has one row
+    per cell in `show` and the export, its progress counts every cell, and
+    `best` looks at them all, beside a fixed override, plain or holding an
+    interpolation.
+
+    Regression: unreleased (round 15, N2): `show` and the export kept one
+    row per cell key, and every cell's key was the empty combo's, so they
+    listed only the last cell; `best(mode="min")` took it, and the progress
+    line counted 1 of 3 cells done."""
+    wd = _fresh(tmp_path) / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Plain().run(x=multirun([1, 2, 3]), tag=tag, working_dir=str(wd))
+        shown = mushin.show(wd)
+        exported = export.table(wd).splitlines()
+        best = mushin.best(wd, "v", mode="min")
+    assert sorted(row["v"] for row in shown.rows) == [1.0, 2.0, 3.0]
+    assert exported[1:] == ["completed,1.0", "completed,2.0", "completed,3.0"]
+    assert (best.value, best.dir) == (1.0, wd / "0")
+    assert (shown.progress.cells, shown.progress.completed) == (3, 3)
 
 
 #: The job numbers `_JobFailing`'s task fails at, set per test.
