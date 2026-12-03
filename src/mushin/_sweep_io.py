@@ -1109,6 +1109,27 @@ def job_override_texts(
     return None, errors
 
 
+def keys_given_a_dict(texts) -> set[str]:
+    """The keys a job's own overrides (``texts``, as its sweeper wrote them,
+    `job_override_texts`) give a dict. At a config group's key, a dict
+    merges into the option the defaults list chose, which the job's
+    ``runtime.choices`` still names: the job received that value, not an
+    option, so its cell is named by the value, as at any other key, or two
+    dicts swept there would be one cell, the option's (round 16). Not a
+    list, which at a group's key chooses several options. Empty for
+    overrides that are not there or do not parse."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.errors import OverrideParseException
+
+    if not texts:
+        return set()
+    try:
+        overrides = OverridesParser.create().parse_overrides(list(texts))
+    except OverrideParseException:
+        return set()
+    return {o.key_or_group for o in overrides if isinstance(o.value(), dict)}
+
+
 def manifest_entry_of(
     cells: dict, cell_dir, *, key: str | None = None
 ) -> tuple[str, dict] | None:

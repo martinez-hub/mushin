@@ -209,7 +209,11 @@ list of values, and every combination is one cell.
   (`os.environ`). A
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
-  every job's config first), so `on_error` does not apply.
+  every job's config first), so `on_error` does not apply. A dict swept onto
+  the group's key (`model=multirun([{"width": 8}, {"width": 16}])`) merges
+  into the option the defaults list chose: its coordinate is the value its
+  job received (`{"width": 8}`), not that option's name, so two such dicts,
+  or one beside the option itself, are two cells.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused
