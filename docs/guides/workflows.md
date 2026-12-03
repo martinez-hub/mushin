@@ -226,18 +226,17 @@ list of values, and every combination is one cell.
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
   every job's config first), so `on_error` does not apply. A dict swept onto
-  the key of a group the defaults list chooses
-  (`model=multirun([{"width": 8}, {"width": 16}])`, or
-  `overrides=["model=small,{width:8}"]`, beside
-  `hydra_defaults=["_self_", {"model": "small"}]`) is refused before launch,
-  in a dry run too: it merges into the option chosen there, whose name every
-  reader gives the cell, so two such dicts, or one beside that option, would
-  be one cell. Sweep the option's fields instead
-  (`model.width=multirun([8, 16])`), or store each dict as an option of the
-  group and sweep their names. Where the defaults list does not choose the
-  group (`make_config(model=None)`, so `+model=...`), a dict is a plain
-  value, merged into nothing, and its cell is named by it:
-  `model=multirun(["small", {"width": 8}])` runs two cells. A
+  a group's key (`model=multirun([{"width": 8}, {"width": 16}])`, or
+  `overrides=["model=small,{width:8}"]`) is refused before launch, in a dry
+  run too. Where an option of the group is chosen (by the defaults list, by
+  another option's defaults, or by another override such as `+model=small`),
+  the dict merges into it, and every reader gives the cell that option's
+  name, so two such dicts, or one beside that option, would be one cell.
+  mushin cannot tell before launch whether an option will be chosen, so it
+  also refuses a dict on a group's key where none is
+  (`make_config(model=None)`). Sweep the option's fields instead
+  (`model.width=multirun([8, 16])`), store each dict as an option of the
+  group and sweep their names, or give the field a name no group has. A
   fixed dict is not refused: `overrides=["++model={width:8}"]` beside
   `model=multirun(["small", "big"])` merges into each job's option, and the
   cells are `small` and `big`. A group only on a search path is not known

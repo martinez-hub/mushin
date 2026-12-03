@@ -955,11 +955,11 @@ class _GroupWidth(MultiRunMetricsWorkflow):
 def test_a_dict_swept_onto_a_config_groups_key_is_refused(
     tmp_path, restore_config_group, values, dry_run, where
 ):
-    """The key of a config group the defaults list chooses, swept over a
-    dict beside an option's name or another dict, is refused before launch,
-    a dry run's included, naming the key and what to sweep instead: the
-    dict merges into the option the defaults list chooses, whose name every
-    reader gives the cell, so two such values would be one cell.
+    """A config group's key swept over a dict, beside an option's name or
+    another dict, is refused before launch, a dry run's included, naming
+    the key and what to sweep instead: the dict merges into the option the
+    defaults list names, whose name every reader gives the cell, so two
+    such values would be one cell.
 
     Regression: unreleased (round 17, Q1, Q5): round 15 wrote `++model=`
     for it, which Hydra refuses for an option's name ("force-add of config
@@ -967,8 +967,7 @@ def test_a_dict_swept_onto_a_config_groups_key_is_refused(
     dict's cell by the value its job received, which a fixed `++model=...`
     beside a sweep of options changed in the job's record only, and which
     a driver could not read where the option holds `${hydra:...}`. Main ran
-    it, each dict's cell NaN in the dataset. A group the defaults list does
-    not choose runs (round 18, R1). A `working_dir` reading the
+    it, each dict's cell NaN in the dataset. A `working_dir` reading the
     group's choice, which such a sweep would not change, met another
     refusal first, that the choice is each job's (round 17, Q9)."""
     from hydra.core.config_store import ConfigStore
@@ -987,109 +986,77 @@ def test_a_dict_swept_onto_a_config_groups_key_is_refused(
 
 
 @dataclasses.dataclass
-class _Cosine:
-    t_max: int = 10
+class _GroupUnchosen:
+    """`make_config(model=None)`: the task config's own defaults list
+    chooses no option of the `model` group."""
+
+    model: Any = None
 
 
 @dataclasses.dataclass
-class _OptBesideSched:
-    """A config whose defaults list chooses the option `cosine` of the
-    nested config group `opt/sched`, beside a plain dict `opt`."""
+class _GroupByExperiment:
+    """A task config whose defaults list chooses an `experiment` option,
+    whose own defaults choose `/model`'s `small`."""
 
     defaults: list[Any] = dataclasses.field(
-        default_factory=lambda: ["_self_", {"opt/sched": "cosine"}]
+        default_factory=lambda: ["_self_", {"experiment": "e1"}]
     )
-    opt: Any = dataclasses.field(default_factory=lambda: {"lr": 0.1, "momentum": 0.9})
+    model: Any = None
 
 
-class _ByValue(MultiRunMetricsWorkflow):
-    @staticmethod
-    def task(model=None, opt=None):
-        if opt is not None:
-            return dict(v=float(opt["lr"]))
-        return dict(v=float(model["width"] if isinstance(model, dict) else model.width))
-
-
-_SCHED = {"momentum": 0.9, "sched": {"t_max": 10}}
-
-#: Sweeps that give a dict to a config group's key where the defaults list
-#: chooses no option there: (config, sweep, swept key, cells, values).
-_UNCHOSEN = {
-    "an option and a dict": (
-        "model=None",
-        dict(model=multirun(["small", {"width": 8}])),
-        "model",
-        ["small", {"width": 8}],
-        [4.0, 8.0],
-    ),
-    "two dicts": (
-        "model=None",
-        dict(model=multirun([{"width": 8}, {"width": 16}])),
-        "model",
-        [{"width": 8}, {"width": 16}],
-        [8.0, 16.0],
-    ),
-    "raw, appended": (
-        "seed=0",
-        dict(overrides=["+model=small,{width:8}"]),
-        "model",
-        ["small", {"width": 8}],
-        [4.0, 8.0],
-    ),
-    "beside a nested group": (
-        "opt/sched",
-        dict(opt=multirun([{"lr": 0.1}, {"lr": 0.2}])),
-        "opt",
-        [{"lr": 0.1, **_SCHED}, {"lr": 0.2, **_SCHED}],
-        [0.1, 0.2],
-    ),
-    "beside a nested group, raw": (
-        "opt/sched",
-        dict(overrides=["opt={lr:0.1},{lr:0.2}"]),
-        "opt",
-        [{"lr": 0.1, **_SCHED}, {"lr": 0.2, **_SCHED}],
-        [0.1, 0.2],
-    ),
-}
-
-
-@pytest.mark.config_group("model", "opt")
-@pytest.mark.parametrize("case", sorted(_UNCHOSEN))
-def test_a_dict_swept_onto_a_group_the_defaults_list_does_not_choose_runs(
-    tmp_path, restore_config_group, case
+@pytest.mark.config_group("model", "experiment")
+@pytest.mark.parametrize(
+    "cfg, overrides, swept",
+    [
+        (_GroupByExperiment, [], {"model": multirun([{"width": 8}, {"width": 16}])}),
+        (
+            _GroupUnchosen,
+            ["+experiment=e1"],
+            {"model": multirun([{"width": 8}, {"width": 16}])},
+        ),
+        (_GroupUnchosen, ["+experiment=e1", "model=small,{width:8}"], {}),
+        (_GroupUnchosen, ["+model=small", "model={width:8},{width:16}"], {}),
+        (_GroupUnchosen, [], {"model": multirun([{"width": 8}, {"width": 16}])}),
+    ],
+    ids=[
+        "an experiment in the defaults list chooses it",
+        "a fixed +experiment= chooses it",
+        "a fixed +experiment= beside a raw sweep",
+        "a fixed +model= chooses it",
+        "nothing chooses it",
+    ],
+)
+def test_a_dict_swept_onto_a_group_chosen_outside_the_defaults_list_is_refused(
+    tmp_path, restore_config_group, cfg, overrides, swept
 ):
-    """A dict swept onto a config group's key where the defaults list
-    chooses no option runs, and each cell is named by its value, in process
-    and on reload: the documented setup (`make_config(model=None)`, where
-    run() writes `+model=...`), a raw `+model=...` sweep, and a plain dict
-    `opt` beside a nested group `opt/sched`. Such a dict is a plain value,
-    no option's, so nothing merges it into one. Only a group the defaults
-    list chooses is refused.
+    """A dict swept onto a config group's key is refused whatever chooses
+    the group's option: an option of another group (an `experiment` whose
+    defaults choose `/model`), a fixed override, or nothing at all, which
+    run() cannot tell apart from the others before launch.
 
-    Regression: unreleased (round 18, R1): round 17 refused every dict
-    swept onto a key the ConfigStore names a group, `opt` beside `opt/sched`
-    included. Main ran the documented and raw sweeps as here, and the
-    nested ones with each cell NaN."""
+    Regression: unreleased (round 18, thirteenth review): run() refused the
+    dict only where the task config's own defaults list chose the group,
+    and the others ran, each dict merged into `small`, which named every
+    cell: two cells were one, `small`, one job's result lost and the cell
+    complete in `show`, `is_complete` and `failures`, with no warning
+    (`small,{width:8}` filed the dict's result under `small`). Main ran
+    them, each dict's cell NaN in the dataset."""
     from hydra.core.config_store import ConfigStore
-    from hydra_zen import make_config
 
     store = ConfigStore.instance()
     store.store(group="model", name="small", node=_GroupSmall)
-    store.store(group="opt/sched", name="cosine", node=_Cosine)
-    config, sweep, key, cells, values = _UNCHOSEN[case]
-    task_cfg = {
-        "model=None": make_config(model=None),
-        "seed=0": OmegaConf.create({"seed": 0}),
-        "opt/sched": _OptBesideSched,
-    }[config]
+    store.store(group="model", name="big", node=_GroupBig)
+    store.store(
+        group="experiment",
+        name="e1",
+        package="_global_",
+        node={"defaults": [{"/model": "small"}]},
+    )
     wd = _fresh(tmp_path) / "s"
-    ran = _ByValue(task_cfg)
-    ran.run(**sweep, working_dir=str(wd))
-    reloaded = _ByValue().load_from_dir(wd, "mushin_metrics.json")
-    for w in (ran, reloaded):
-        ds = w.to_xarray()
-        assert ds[key].values.tolist() == cells
-        assert ds["v"].values.tolist() == values
+    with pytest.raises(ValueError, match="`model` is a config group") as refused:
+        _GroupWidth(cfg).run(overrides=overrides, working_dir=wd.as_posix(), **swept)
+    assert "cannot tell before launch" in str(refused.value)
+    assert not wd.exists()
 
 
 class _WidthByKey(MultiRunMetricsWorkflow):
