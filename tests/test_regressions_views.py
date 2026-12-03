@@ -2050,12 +2050,12 @@ class _Models(MultiRunMetricsWorkflow):
 def test_a_dict_swept_onto_a_config_groups_key_in_raw_overrides_is_refused(
     tmp_path, restore_config_group, raw, dry_run
 ):
-    """A dict a raw `overrides=[...]` sweep gives a config group's key
-    (`model`, whose option `small` the defaults list chooses) is refused
-    before launch, a dry run's included, naming the key and what to sweep
-    instead: it merges into the option its job chose, whose name every
-    reader gives the cell, so two such dicts, or one beside that option,
-    would be one cell.
+    """A dict a raw `overrides=[...]` sweep gives the key of a config
+    group the defaults list chooses (`model`, whose option `small` it
+    chooses) is refused before launch, a dry run's included, naming the key
+    and what to sweep instead: it merges into the option chosen there,
+    whose name every reader gives the cell, so two such dicts, or one
+    beside that option, would be one cell.
 
     Regression: unreleased (round 17, Q1, Q5): round 16 named such a cell
     by the value its job received, which a fixed `++model={...}` beside a

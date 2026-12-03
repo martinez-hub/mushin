@@ -316,24 +316,29 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
-def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
+def _dict_swept_onto_a_group(cfg: Any, overrides: list[str]) -> str | None:
     """Why `run()` refuses the sweep ``overrides``, its override strings,
-    where one gives a config group's key a dict (`_names_config_group`),
-    from a keyword or a raw sweep (`_sweep_job_texts`, each element as its
-    job reads it); else None."""
+    where one gives a dict to the key of a config group that the defaults
+    list of the task config ``cfg`` chooses (`_names_config_group`,
+    `_defaults_name_group`), from a keyword or a raw sweep
+    (`_sweep_job_texts`, each element as its job reads it); else None. A
+    group the defaults list does not choose is appended (`+model=...`), and
+    a dict there is a plain value, no option's, as is one given to `opt`
+    beside a group `opt/sched`: its cell is named by its value."""
     for raw in overrides:
         key = _override_parser().parse_overrides([raw])[0].get_key_element()
         group = key.split("+")[-1].split("@")[0]  # `model@pkg` is `model`
-        if not _names_config_group(group):
+        if not (_names_config_group(group) and _defaults_name_group(cfg, group)):
             continue
         for _, texts in _sweep_job_texts([raw]).values():
             given = [r for r in map(_job_read, texts) if isinstance(r, dict)]
             if given:
                 field = next((str(f) for d in given for f in d), "width")
                 return (
-                    f"`{group}` is a config group, and its sweep gives it a "
-                    f"dict ({given[0]!r}), which merges into the option its "
-                    "job chose and is named by that option, so two such "
+                    f"`{group}` is a config group the defaults list chooses, "
+                    f"and its sweep gives it a dict ({given[0]!r}), which "
+                    "merges into the option chosen there and is named by "
+                    "that option, so two such "
                     "dicts, or one beside that option, would be one cell. "
                     f"Sweep the option's fields instead (`{group}.{field}="
                     "multirun([...])`), or store each dict as an option of "
@@ -5959,10 +5964,13 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
-        # A dict swept onto a config group's key merges into the option the
-        # group's entry chose, which its job's `runtime.choices` names, as
-        # every reader names a group axis's cell: so each such cell is named
-        # by that option, and two are one cell, one job's result lost.
+        # A dict swept onto the key of a config group the defaults list
+        # chooses merges into the option chosen there, which its job's
+        # `runtime.choices` names, as every reader names a group axis's
+        # cell: so each such cell is named by that option, and two are one
+        # cell, one job's result lost. A group it does not choose is
+        # appended (`+model=...`), where a dict is a plain value, named by
+        # its value (round 18, R1).
         # Naming them by the merged value instead made the job's reading
         # depend on its other overrides (a fixed `++model={...}` beside a
         # sweep of options) and on what the driver can resolve (round 17,
@@ -5972,7 +5980,7 @@ class BaseWorkflow:
         # of dicts alone does not change). Only the ConfigStore's groups are
         # known here (`_names_config_group`): a group only on a search path
         # is not.
-        refusal = _dict_swept_onto_a_group(launch_overrides)
+        refusal = _dict_swept_onto_a_group(self.eval_task_cfg, launch_overrides)
         if refusal is not None:
             raise ValueError(refusal)
 
