@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 """HydraDDP end to end: each test launches a real second rank as a child
-process (`python <mushin>/lightning/_pl_main.py`), from the job's saved
-config.
+process (a Python running `mushin.lightning._pl_main`), from the job's
+saved config.
 
 The two ranks run on two GPUs where the host has them, and otherwise on the
 CPU, where Lightning runs DDP over gloo; mushin's launcher has no CUDA code,

@@ -6,7 +6,10 @@
 
 `HydraDDP` re-launches every rank beyond the first as a fresh interpreter:
 
-    python <mushin>/lightning/_pl_main.py -cp <job>/.hydra -cn config.yaml ...
+    python -P -c <prelude> -cp <job>/.hydra -cn config.yaml ...
+
+(the prelude sets rank 0's sys.path, then runs `mushin.lightning._pl_main`
+by name)
 
 That child re-composes the config from disk, re-configures Hydra job logging,
 and re-instantiates the Trainer/module/datamodule. It is the part of the DDP
@@ -99,7 +102,9 @@ def _run_child(job: Path, tmp_path: Path, *, entry: str = "fit"):
     }[entry]
     command = [
         sys.executable,
-        launchers._PL_MAIN,
+        "-P",
+        "-c",
+        launchers._CHILD_PRELUDE,
         "-cp",
         str(job / ".hydra"),
         "-cn",
