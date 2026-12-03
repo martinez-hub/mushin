@@ -165,6 +165,73 @@ def test_every_test_leg_fails_where_pyyaml_lacks_libyaml():
     assert without.returncode != 0
 
 
+def _macos_lookup_check() -> str:
+    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
+    [step] = [
+        s
+        for s in steps
+        if s.get("name") == "Check that the Python looks names up at once"
+    ]
+    return step["run"].split("<<'EOF'\n", 1)[1].rsplit("\nEOF", 1)[0]
+
+
+def test_macos_legs_run_on_uvs_own_python_and_check_it():
+    """The python.org build a macOS runner installs waits 35 s on each lookup
+    of the machine's name or a loopback address there, and torch.distributed
+    makes several as each process group forms: the DDP tests took 110 minutes
+    a leg on it. Every macOS leg runs on uv's own Python instead, set before
+    the environment is made, and checks the Python it got before the suite."""
+    job = _workflow("ci.yml")["jobs"]["test"]
+    legs = job["strategy"]["matrix"]["include"]
+    assert any(leg["os"] == "macos-latest" for leg in legs)
+    steps = job["steps"]
+    names = [s.get("name") for s in steps]
+    use = steps[names.index("Use uv's own Python")]
+    check = steps[names.index("Check that the Python looks names up at once")]
+    sync = next(
+        i for i, s in enumerate(steps) if s.get("run", "").startswith("uv sync")
+    )
+    assert use["if"] == check["if"] == "runner.os == 'macOS'"
+    assert use["run"] == 'echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"'
+    assert names.index("Use uv's own Python") < sync < names.index(check["name"])
+    assert names.index(check["name"]) < names.index("Run tests")
+    # The check runs the synced environment's Python, the one the suite runs
+    # on, not the runner's python3.
+    assert check["run"].startswith("uv run --no-sync python - <<'EOF'\n")
+    assert not any("continue-on-error" in s for s in (use, check))
+
+
+@pytest.mark.parametrize(
+    ("clock", "fails_on"),
+    [
+        ([0.0, 0.1, 0.0, 0.1], None),
+        ([0.0, 35.0], "the machine's name"),
+        ([0.0, 0.1, 0.0, 35.0], "127.0.0.1"),
+    ],
+    ids=["fast", "slow-own-name", "slow-loopback"],
+)
+def test_the_macos_lookup_check_fails_a_slow_lookup(clock, fails_on):
+    # The lookups are stood in for, and the clock says how long each took.
+    stand_in = (
+        "import socket, time\n"
+        "socket.getaddrinfo = lambda *args: []\n"
+        "socket.getnameinfo = lambda *args: ('localhost', '0')\n"
+        f"_clock = iter({clock!r})\n"
+        "time.monotonic = lambda: next(_clock)\n"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", stand_in + _macos_lookup_check()],
+        capture_output=True,
+        text=True,
+    )
+    if fails_on is None:
+        assert run.returncode == 0, run.stderr
+    else:
+        assert run.returncode == 1, run.stdout + run.stderr
+        assert f"Looking up {fails_on} took 35 s" in run.stderr
+        assert "`Use uv's own Python`" in run.stderr
+
+
 # --- the shuffled order, and the nightly runs ---------------------------------
 
 

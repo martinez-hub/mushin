@@ -42,8 +42,9 @@ TESTS = Path(__file__).resolve().parent
 # A process group's `timeout` in tests whose group must form within it, as
 # the strategy's `timeout` bounds its rendezvous too. That waits for a
 # rank's start (seconds, more on a loaded machine) and its connect to rank
-# 0's store, which on CI's macOS runners took more than 30 s (the tests'
-# default, 60 s, held there).
+# 0's store, which took more than 30 s on CI's macOS runners while they ran
+# the python.org Python, whose lookups of a name each waited 35 s there (the
+# tests' default, 60 s, held; see `Use uv's own Python` in ci.yml).
 FORMS_WITHIN = 90
 
 
