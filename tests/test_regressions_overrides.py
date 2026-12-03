@@ -945,47 +945,83 @@ class _GroupWidth(MultiRunMetricsWorkflow):
 
 
 @pytest.mark.config_group("model")
+@pytest.mark.parametrize("where", ["s", "${oc.select:hydra.runtime.choices.model,x}"])
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry run"])
 @pytest.mark.parametrize(
-    "values, widths",
-    [
-        (["big", {"width": 8}], [32, 8]),
-        ([{"width": 8}, "big"], [8, 32]),
-        ([{"width": 8}, {"width": 16}], [8, 16]),
-    ],
+    "values",
+    [["big", {"width": 8}], [{"width": 8}, "big"], [{"width": 8}, {"width": 16}]],
     ids=["an option, then a dict", "a dict, then an option", "dicts"],
 )
-def test_a_config_group_swept_over_options_and_dicts_runs_each_cell(
-    tmp_path, restore_config_group, values, widths
+def test_a_dict_swept_onto_a_config_groups_key_is_refused(
+    tmp_path, restore_config_group, values, dry_run, where
 ):
-    """A config group's key swept over an option's name and a dict (one
-    that merges into the option the defaults list names) runs each cell,
-    its override written `model=...` as the defaults list naming the group
-    asks, never `++model=...`: Hydra refuses to force-add a group's
-    option. Regression: unreleased (found in review of 025c2e1): a dict
-    among the values made run() write `++` as onto a field, and the launch
-    failed with "force-add of config groups is not supported:
-    '++model=big'", where main ran it."""
+    """A config group's key swept over a dict, beside an option's name or
+    another dict, is refused before launch, a dry run's included, naming
+    the key and what to sweep instead: the dict merges into the option the
+    defaults list names, whose name every reader gives the cell, so two
+    such values would be one cell.
+
+    Regression: unreleased (round 17, Q1, Q5): round 15 wrote `++model=`
+    for it, which Hydra refuses for an option's name ("force-add of config
+    groups is not supported: '++model=big'"); round 16 ran it, naming a
+    dict's cell by the value its job received, which a fixed `++model=...`
+    beside a sweep of options changed in the job's record only, and which
+    a driver could not read where the option holds `${hydra:...}`. Main ran
+    it, each dict's cell NaN in the dataset. A `working_dir` reading the
+    group's choice, which such a sweep would not change, met another
+    refusal first, that the choice is each job's (round 17, Q9)."""
     from hydra.core.config_store import ConfigStore
 
     store = ConfigStore.instance()
     store.store(group="model", name="small", node=_GroupSmall)
     store.store(group="model", name="big", node=_GroupBig)
+    wd = _fresh(tmp_path) / where
+    with pytest.raises(ValueError, match="`model` is a config group") as refused:
+        _GroupWidth(_GroupPrimary).run(
+            model=multirun(values), working_dir=wd.as_posix(), dry_run=dry_run
+        )
+    assert "`model.width=multirun([...])`" in str(refused.value)
+    assert "store(group='model'" in str(refused.value)
+    assert not wd.exists()
+
+
+class _WidthByKey(MultiRunMetricsWorkflow):
+    """`_GroupWidth` for an option a YAML file holds, which reaches the task
+    as a dict."""
+
+    @staticmethod
+    def task(model):
+        Path("seen.pkl").write_bytes(pickle.dumps({"width": model["width"]}))
+        return dict(v=float(model["width"]))
+
+
+def test_a_group_only_on_a_search_path_takes_an_option_beside_a_dict(tmp_path):
+    """A config group run() does not know as one (its options are YAML
+    files in a config dir a `hydra.searchpath` override adds, which
+    `_names_config_group` does not ask) swept over an option's name and a
+    dict runs both cells, written `model=...`: an axis not all dicts is
+    never written `++`, which Hydra refuses for an option's name. Such a
+    sweep is not refused, as one on a ConfigStore group is.
+
+    Regression: unreleased (round 17, Q7): a dict among the values made
+    run() write `++model=...`, as onto a field, and the launch failed with
+    "force-add of config groups is not supported: '++model=big'", where
+    main ran it."""
+    from mushin.workflows import _names_config_group
+
+    assert not _names_config_group("model")
+    conf = _fresh(tmp_path)
+    (conf / "model").mkdir()
+    (conf / "model" / "small.yaml").write_text("width: 4\n", encoding="utf-8")
+    (conf / "model" / "big.yaml").write_text("width: 32\n", encoding="utf-8")
     wd = _fresh(tmp_path) / "s"
-    wf = _GroupWidth(_GroupPrimary)
-    wf.run(model=multirun(values), working_dir=str(wd))
-    assert [_seen(wd, job)["width"] for job in range(len(values))] == widths
-    # A dict's cell is named by the value its job received, not by the
-    # option it merged into (`small`), so each value is a cell of its own,
-    # in process and on reload.
-    ds = wf.to_xarray()
-    assert ds["model"].values.tolist() == values
-    assert ds["v"].values.tolist() == [float(w) for w in widths]
-    again = _GroupWidth().load_from_dir(wd, "mushin_metrics.json").to_xarray()
-    assert sorted(map(repr, again["model"].values.tolist())) == sorted(
-        map(repr, values)
+    _WidthByKey(_GroupPrimary).run(
+        model=multirun(["big", {"width": 8}]),
+        working_dir=str(wd),
+        overrides=[f"hydra.searchpath=[file://{conf.as_posix()}]"],
     )
-    assert sorted(again["v"].values.tolist()) == sorted(float(w) for w in widths)
-    for job in range(len(values)):
+    assert [_seen(wd, job)["width"] for job in range(2)] == [32, 8]
+    for job in range(2):
         (text,) = [
             t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("model=")
         ]

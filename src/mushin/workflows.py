@@ -316,6 +316,33 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
+def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
+    """Why `run()` refuses the sweep ``overrides``, its override strings,
+    where one gives a config group's key a dict (`_names_config_group`),
+    from a keyword or a raw sweep (`_sweep_job_texts`, each element as its
+    job reads it); else None."""
+    for raw in overrides:
+        key = _override_parser().parse_overrides([raw])[0].get_key_element()
+        group = key.split("+")[-1].split("@")[0]  # `model@pkg` is `model`
+        if not _names_config_group(group):
+            continue
+        for _, texts in _sweep_job_texts([raw]).values():
+            given = [r for r in map(_job_read, texts) if isinstance(r, dict)]
+            if given:
+                field = next((str(f) for d in given for f in d), "width")
+                return (
+                    f"`{group}` is a config group, and its sweep gives it a "
+                    f"dict ({given[0]!r}), which merges into the option its "
+                    "job chose and is named by that option, so two such "
+                    "dicts, or one beside that option, would be one cell. "
+                    f"Sweep the option's fields instead (`{group}.{field}="
+                    "multirun([...])`), or store each dict as an option of "
+                    f"the group (`ConfigStore.instance().store(group="
+                    f"{group!r}, name=..., node=...)`) and sweep their names."
+                )
+    return None
+
+
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -1724,21 +1751,14 @@ def _read_swept_value(cfg, name: str):
 
 def _current_group_choice(name: str) -> str | None:
     """The Hydra config-group option chosen for ``name`` in the current job
-    (from ``runtime.choices``), or None when ``name`` is not a group axis,
-    when the job's own override gave it a dict, which merged into the option
-    and is the value the job received (`keys_given_a_dict`), or when no
-    Hydra context is active."""
-    from ._sweep_io import keys_given_a_dict
-
+    (from ``runtime.choices``), or None when ``name`` is not a group axis or
+    no Hydra context is active."""
     try:
         from hydra.core.hydra_config import HydraConfig
 
         if HydraConfig.initialized():
-            hydra = HydraConfig.get()
-            choices = hydra.runtime.choices
+            choices = HydraConfig.get().runtime.choices
             if name in choices and choices[name] is not None:
-                if name in keys_given_a_dict(list(hydra.overrides.task)):
-                    return None
                 return str(choices[name])
     except Exception:  # noqa: BLE001 - best-effort; fall back to the raw value
         pass
@@ -1761,10 +1781,7 @@ def _swept_combo(
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
     chosen option name, ``choice_of(name)``, not the composed sub-config:
     inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml. A job whose own
-    override gave the group's key a dict has no choice there
-    (`_sweep_io.keys_given_a_dict`): the dict merged into the option, and
-    the cell is named by the value the job received (round 16)."""
+    from disk records it in its sidecar or hydra.yaml."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -1778,18 +1795,6 @@ def _swept_combo(
                 val = OmegaConf.to_container(val, resolve=True)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
-
-
-def _axes_holding_a_dict(overrides: dict) -> set[str]:
-    """The swept names among ``overrides`` (`multirun_task_overrides`) whose
-    axis holds a dict: the only axes a job's own override can have given a
-    dict, at a config group's key too (`MultiRunMetricsWorkflow._choice_of`)."""
-    return {
-        name
-        for name, elements in overrides.items()
-        if isinstance(elements, multirun)
-        and any(isinstance(e, Mapping) for e in elements)
-    }
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -4976,15 +4981,13 @@ class BaseWorkflow:
             combo = record.get("combo") if isinstance(record, dict) else None
             recorded.append(combo if isinstance(combo, dict) else None)
 
-        dicts = _axes_holding_a_dict(output)
-
         def received(i: int, name: str) -> Any:
-            choice_of = self._choice_of(self._job_choices(i), i, dicts)
+            choices = self._job_choices(i) or {}
             try:
                 value = _swept_combo(
                     cfgs[i],
                     [name],
-                    choice_of,
+                    lambda n: None if choices.get(n) is None else str(choices[n]),
                     self._sanitize_coordinate_for_xarray,
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
@@ -5679,8 +5682,8 @@ class BaseWorkflow:
             if (
                 not prefix
                 and isinstance(v, multirun)
-                and any(isinstance(item, Mapping) for item in v)
-                and not _names_config_group(k)
+                and len(v) > 0
+                and all(isinstance(item, Mapping) for item in v)
             ):
                 # A dict merges into the value the key holds, in its job.
                 # Hydra's `key=` merges it under struct mode, which refuses a
@@ -5690,10 +5693,12 @@ class BaseWorkflow:
                 # onto a key that holds a value. So each job takes a dict as
                 # run() wrote it onto a field whose default a factory makes,
                 # while it took that field for absent and wrote `+` (9331d5a).
-                # Never onto a config group's key: Hydra refuses `++` for an
-                # option's name there ("force-add of config groups is not
-                # supported: '++model=big'"), which the same axis may hold
-                # beside a dict.
+                # Only where every value is a dict: Hydra refuses `++` for a
+                # config group's option name ("force-add of config groups is
+                # not supported: '++model=big'"), which an axis holding
+                # anything else may be, on a group run() cannot see (one only
+                # on a search path; a dict swept onto a ConfigStore group's
+                # key is refused below).
                 prefix = "++"
 
             if isinstance(v, multirun):
@@ -5874,6 +5879,23 @@ class BaseWorkflow:
                     "distinct values, or add a separate axis (e.g. seed) for "
                     "repeat trials."
                 )
+
+        # A dict swept onto a config group's key merges into the option the
+        # group's entry chose, which its job's `runtime.choices` names, as
+        # every reader names a group axis's cell: so each such cell is named
+        # by that option, and two are one cell, one job's result lost.
+        # Naming them by the merged value instead made the job's reading
+        # depend on its other overrides (a fixed `++model={...}` beside a
+        # sweep of options) and on what the driver can resolve (round 17,
+        # Q1, Q5). Refused, from a keyword or a raw sweep, under any
+        # sweeper, before any other check that reads the sweep (a
+        # `working_dir` reading the group's choice among them, which a sweep
+        # of dicts alone does not change). Only the ConfigStore's groups are
+        # known here (`_names_config_group`): a group only on a search path
+        # is not.
+        refusal = _dict_swept_onto_a_group(launch_overrides)
+        if refusal is not None:
+            raise ValueError(refusal)
 
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
@@ -7533,9 +7555,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         not at all): this run's cell keys by its element's coordinate, and
         another run's dir by its record's value (#353)."""
 
-        choice_of = self._choice_of(
-            choices, i, _axes_holding_a_dict(self.multirun_task_overrides)
-        )
+        def choice_of(name: str) -> str | None:
+            choice = (choices or {}).get(name)
+            return None if choice is None else str(choice)
+
         names = self._swept_param_names()
         cells = self._interpolated_names() if i is not None else {}
         combo = _swept_combo(
@@ -7552,35 +7575,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             else:
                 combo[n] = self._unkeyed_value(cfg, n, i, choice_of)
         return {n: combo[n] for n in names if n in combo}
-
-    def _choice_of(
-        self, choices: dict | None, i: int | None, dicts: set[str]
-    ) -> Callable[[str], str | None]:
-        """Job ``i``'s config-group choice of a swept name, as `_swept_combo`
-        takes it: its ``choices`` entry (``hydra.runtime.choices``), unless
-        the job's own override gave that key a dict (`keys_given_a_dict`),
-        which merged into the option and is the value the job received, so
-        two dicts swept onto a group's key are two cells (round 16). The
-        job's overrides are read only for a name its choices hold and whose
-        axis holds a dict (``dicts``, `_axes_holding_a_dict`): a sweep of
-        options alone reads none, which a reload would read once per job."""
-        from ._sweep_io import keys_given_a_dict
-
-        given: set[str] | None = None
-
-        def choice_of(name: str) -> str | None:
-            nonlocal given
-            choice = (choices or {}).get(name)
-            if choice is None:
-                return None
-            if i is not None and name in dicts:
-                if given is None:
-                    given = keys_given_a_dict(self._cell_override_texts(i)[0])
-                if name in given:
-                    return None
-            return str(choice)
-
-        return choice_of
 
     def _as_recorded(self, combo: dict, record: dict) -> dict:
         """``combo`` (a reloaded job's `_combo_of_cfg`) with each swept value

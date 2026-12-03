@@ -499,7 +499,7 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
 
     from ._hydra import YamlReadError, load_yaml
     from ._hydra_yaml import hydra_choices, load_hydra_record
-    from ._sweep_io import combo_key, job_override_texts, keys_given_a_dict
+    from ._sweep_io import combo_key
 
     text = _combo_of_key(key)
     config = d / sub / "config.yaml"
@@ -528,19 +528,15 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
     combo = {name: value(name) for name in text}
     if any(isinstance(v, dict) for v in combo.values()):
         # A config-group axis keys by its chosen option, which hydra.yaml
-        # records (`runtime.choices`), not by the composed sub-config; but
-        # not where the job's own override gave the key a dict, which merged
-        # into the option and is the value the job received (round 16).
+        # records (`runtime.choices`), not by the composed sub-config.
         try:
             record = load_hydra_record(d / sub / "hydra.yaml")
             hydra = record.get("hydra") if isinstance(record, dict) else record.hydra
             choices = hydra_choices(hydra) or {}
         except Exception:  # noqa: BLE001 - no choices to read: the key's text
             return text
-        given = keys_given_a_dict(job_override_texts(d / sub, within)[0])
         combo = {
-            n: (choices.get(n) if isinstance(v, dict) and n not in given else v)
-            for n, v in combo.items()
+            n: (choices.get(n) if isinstance(v, dict) else v) for n, v in combo.items()
         }
     try:
         same = combo_key(combo) == key
