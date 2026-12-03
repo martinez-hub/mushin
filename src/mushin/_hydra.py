@@ -1019,32 +1019,63 @@ def sweep_dir(
         return pinned
 
 
-def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
-    """Those of ``keys`` an interpolation in ``text`` reads by its path
-    (``${opt}``, ``${opt.lr}``, given to a resolver as ``${h:${opt}}``):
-    the key at that path, one under it, or one holding it. Asked of
-    OmegaConf's own grammar; a relative path, or one an interpolation
-    names, reads none of them here."""
-    import re
-
+def _grammar_nodes(text: str) -> list[Any] | None:
+    """Every node of OmegaConf's parse tree of ``text``, as OmegaConf
+    parses a value; None where it cannot (no interpolation OmegaConf
+    resolves)."""
     from omegaconf import grammar_parser
+
+    try:
+        stack = [grammar_parser.parse(text)]
+    except Exception:  # noqa: BLE001 - not a value OmegaConf parses
+        return None
+    nodes = []
+    while stack:
+        node = stack.pop()
+        nodes.append(node)
+        stack.extend(getattr(node, "children", None) or [])
+    return nodes
+
+
+#: Resolvers whose arguments are no config path: an environment variable's
+#: name, text to decode or to build a config from, a time format.
+_NO_PATH_RESOLVERS = frozenset({"oc.env", "oc.decode", "oc.create", "now"})
+
+
+def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
+    """Those of ``keys`` ``text`` reads by a path: an interpolation's
+    (``${opt}``, ``${opt.lr}``, given to a resolver as ``${h:${opt}}``), or
+    a resolver's argument, written as one, which ``oc.select`` and a
+    resolver of the caller's own taking ``_root_`` read
+    (``${oc.select:opt.lr,0}``): the key at that path, one under it, or
+    one holding it. Asked of OmegaConf's own grammar; a relative path, one
+    an interpolation names, and an argument of a resolver that reads none
+    (``oc.env``'s) read none of them here."""
+    import re
 
     def parts(key: str) -> tuple[str, ...]:
         return tuple(re.findall(r"[^.\[\]]+", key))
 
-    try:
-        tree = grammar_parser.parse(text)
-    except Exception:  # noqa: BLE001 - no interpolation OmegaConf resolves
-        return []
     paths = []
-    stack = [tree]
-    while stack:
-        node = stack.pop()
-        if type(node).__name__ == "InterpolationNodeContext":
-            path = node.getText()[2:-1]
-            if "${" not in path and not path.startswith(".") and parts(path):
-                paths.append(parts(path))
-        stack.extend(getattr(node, "children", None) or [])
+    for node in _grammar_nodes(text) or ():
+        kind = type(node).__name__
+        if kind == "InterpolationNodeContext":
+            written = [node.getText()[2:-1]]
+        elif kind == "InterpolationResolverContext":
+            if node.resolverName().getText() in _NO_PATH_RESOLVERS:
+                continue
+            arguments = node.sequence()
+            written = [
+                element.getText().strip().strip("'\"")
+                for element in (arguments.element() if arguments else ())
+            ]
+        else:
+            continue
+        paths.extend(
+            parts(path)
+            for path in written
+            if re.fullmatch(r"[^\s'\"${}:,.][^\s'\"${}:,]*", path)
+        )
     return [
         key
         for key, at in ((key, parts(key)) for key in keys)
@@ -1053,37 +1084,75 @@ def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
 
 
 def _shaped(shape: Any, mark: str) -> Any:
-    """``mark`` in each leaf of ``shape`` (a dict of the keys a default
-    holds, nested: `_shape`), or ``mark`` itself where it is not a dict."""
+    """``mark`` in each leaf of ``shape`` (`_shape`: a dict, or a list, of
+    the keys or elements a default holds, nested), or ``mark`` itself where
+    it is neither. An empty dict or list holds one, so that it is never
+    without a mark: ``{mark: mark}``, ``[mark]``."""
     if isinstance(shape, dict):
-        return {key: _shaped(value, mark) for key, value in shape.items()}
+        return {key: _shaped(value, mark) for key, value in shape.items()} or {
+            mark: mark
+        }
+    if isinstance(shape, list):
+        return [_shaped(value, mark) for value in shape] or [mark]
     return mark
 
 
 def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> None:
     """``mark`` at ``key`` of ``cfg``, shaped as ``shape`` (`_shaped`: in
-    each field of a dict), added where ``cfg`` lacks it (a key a ``+x=...``
-    sweep appends). A dict takes the node's place, or, where the node's
-    type forbids that (a field a dataclass types takes no plain dict), is
-    merged into it, whose fields it holds. A typed field that takes no text
-    (``hydra.job.num``, an ``int``) gets it as an interpolation of that
-    text (``oc.decode``), so that reading it fails, naming the mark; and a
-    node that takes neither form, that interpolation in its place: one
-    mark, never none."""
+    each field of a dict or element of a list), added where ``cfg`` lacks
+    it (a key a ``+x=...`` sweep appends).
+
+    A dict or list takes the node's place. Where the node's type forbids
+    that (a field a dataclass types, ``model: Small``, takes no plain dict;
+    a ``List[int]`` no text), the node is taken out first, from this
+    config, which only resolves the sweep dir, so that the marks stand in
+    an untyped node: a resolver given it then reads text where each job's
+    holds its own value (a hash of ``to_container(resolve=True)`` of it is
+    the same on every call), and a read of a field reads its mark.
+    Where it cannot be taken out (from a list), the marks are merged into
+    it. A typed field that takes no text (``hydra.job.num``, an ``int``)
+    gets it as an interpolation of that text (``oc.decode``), so that
+    reading it fails, naming the mark; and a node that takes no form, that
+    interpolation in its place: one mark, never none."""
     from omegaconf import OmegaConf
 
     decoded = f"${{oc.decode:'{mark}'}}"
-    merges = (False, True) if isinstance(shape, dict) else (False,)
-    for written, merge in [
-        *((_shaped(shape, mark), merge) for merge in merges),
-        *((_shaped(shape, decoded), merge) for merge in merges),
-        (decoded, False),
-    ]:
+    container = isinstance(shape, (dict, list))
+
+    def write(value: Any, merge: bool = False, untype: bool = False) -> None:
+        if untype:
+            _take_out(cfg, key)
+        OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
+
+    attempts = [lambda: write(_shaped(shape, mark))]
+    if container:
+        attempts += [
+            lambda: write(_shaped(shape, mark), untype=True),
+            lambda: write(_shaped(shape, mark), merge=True),
+            lambda: write(_shaped(shape, decoded), merge=True),
+        ]
+    attempts.append(lambda: write(decoded))
+    for attempt in attempts:
         try:
-            OmegaConf.update(cfg, key, written, merge=merge, force_add=True)
+            attempt()
             return
         except Exception:  # noqa: BLE001 - the next form, or none fits
             continue
+
+
+def _take_out(cfg: Any, key: str) -> None:
+    """The node at ``key`` of ``cfg`` deleted from the dict holding it,
+    whatever its type or flags (struct, read-only: a frozen dataclass's),
+    so that what is written there next is untyped. Raises where the key's
+    parent is no dict (a list element: deleting it would move the rest)."""
+    from omegaconf import OmegaConf, open_dict, read_write
+
+    head, _, last = key.rpartition(".")
+    parent = OmegaConf.select(cfg, head) if head else cfg
+    if not OmegaConf.is_dict(parent) or last not in parent.keys():
+        raise KeyError(key)
+    with read_write(parent), open_dict(parent):
+        del parent[last]
 
 
 def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, Any]]:
@@ -1094,9 +1163,10 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     package, or its path) and its ``hydra.runtime.choices`` entry.
 
     A parameter or a group's node is shaped as its default in ``cfg`` is,
-    which the config fixes: a dict, a mark in each field it declares, so
-    that ``${oc.select:opt.lr,0}`` reads a mark, not its fallback; anything
-    else (an empty dict too), one mark. Shaped as the values swept, the
+    which the config fixes: a dict or a list, a mark in each field or
+    element it declares (through a list, or an interpolation of another
+    node, too), so that ``${oc.select:opt.lr,0}`` reads a mark, not its
+    fallback; anything else, one mark. Shaped as the values swept, the
     mark of a dict would change with them (a grid extended, or reordered
     by ``shuffle()``), and a hash of it named another dir. A field the
     default does not declare, or any field of a dict swept where ``cfg``
@@ -1108,12 +1178,9 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
 
     def default(key: str) -> Any:
         try:
-            node = OmegaConf.select(cfg, key, throw_on_resolution_failure=False)
+            return OmegaConf.select(cfg, key, throw_on_resolution_failure=False)
         except Exception:  # noqa: BLE001 - no default to take a shape from
             return None
-        if OmegaConf.is_config(node):
-            return OmegaConf.to_container(node, resolve=False)
-        return node
 
     keys: list[tuple[str, Any]] = []
     for override in swept:
@@ -1127,23 +1194,61 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
                 node = name.replace("/", ".")
             else:
                 continue
-            keys.append((node, _shape([default(node)])))
+            keys.append((node, _shape(default(node))))
         else:
-            keys.append((name, _shape([default(name)])))
+            keys.append((name, _shape(default(name))))
     return keys
 
 
-def _shape(values: Iterable[Any]) -> Any:
-    """The keys ``values`` hold where any is a dict, nested, their union
-    (None where none is one, or none holds a key): where a mark goes in a
-    dict-valued value."""
-    from collections.abc import Mapping
+def _shape(node: Any, _within: frozenset[int] = frozenset()) -> Any:
+    """Where a mark goes in a swept key's value, given its default ``node``
+    in the sweep's config: a dict of the keys a dict node holds, or a list
+    of the elements a list node holds, each shaped alike, and None (one
+    mark) for anything else.
 
-    dicts = [value for value in values if isinstance(value, Mapping)]
-    keys = dict.fromkeys(key for value in dicts for key in value)
-    if not keys:  # none is a dict, or none holds a key: one mark, not none
+    A field holding an interpolation of another node (``s: ${sch}``) is
+    shaped as that node, into which a dict swept in the job merges (its
+    fields are declared, through it); one that calls a resolver is not
+    called here, and is one mark, as is a field unset (``???``) or one that
+    cannot be resolved. A node within itself (``a: {b: ${a}}``) is one
+    mark there."""
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+
+    if not isinstance(node, (DictConfig, ListConfig)) or id(node) in _within:
         return None
-    return {key: _shape(value[key] for value in dicts if key in value) for key in keys}
+    try:
+        written = OmegaConf.to_container(node, resolve=False)
+    except Exception:  # noqa: BLE001 - nothing to take a shape from
+        return None
+    if not isinstance(written, (dict, list)):  # a node holding None
+        return None
+    within = _within | {id(node)}
+    keys = list(written) if isinstance(written, dict) else range(len(written))
+    shape = {}
+    for key in keys:
+        value = written[key]
+        child = None
+        if isinstance(value, (dict, list)) or (
+            isinstance(value, str) and _reads_a_node_alone(value)
+        ):
+            try:
+                child = node[key]
+            except Exception:  # noqa: BLE001 - one mark
+                child = None
+        shape[key] = _shape(child, within)
+    return shape if isinstance(written, dict) else [shape[key] for key in keys]
+
+
+def _reads_a_node_alone(text: str) -> bool:
+    """Whether ``text`` is an interpolation that reads config nodes and
+    calls no resolver (``${sch}``), so that resolving it reads what it
+    names and does nothing else."""
+    nodes = _grammar_nodes(text)
+    kinds = {type(node).__name__ for node in nodes or ()}
+    return (
+        "InterpolationNodeContext" in kinds
+        and "InterpolationResolverContext" not in kinds
+    )
 
 
 def _unset_keys(node: Any, key: str) -> Iterator[str]:
