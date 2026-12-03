@@ -195,18 +195,36 @@ STAGE_ENV = "MUSHIN_PL_STAGE"
 # that process (`_rank_0_watch`), since its own parent is not always rank 0.
 RANK_0_PID_ENV = "MUSHIN_PL_RANK_0_PID"
 # Set, to rank 0's sys.path (`_sys_path_env`), in the same environment:
-# `_pl_main` sets it as the child's own before it imports anything else, so
-# it names the variable itself rather than import it from here.
+# the child's prelude (`_CHILD_PRELUDE`) sets it as the child's own before
+# anything else is imported.
 SYS_PATH_ENV = "MUSHIN_PL_SYS_PATH"
 # The longest value `_sys_path_env` puts in the environment, ASCII: within
 # one variable's limit on every platform (32,767 characters on Windows,
 # 128 KiB on Linux). A longer sys.path (a Bazel bootstrap's, one entry per
 # dependency) goes in a file the variable names.
 _SYS_PATH_ENV_LIMIT = 32_000
-# The child's entry point, run as a file: `python -m mushin.lightning._pl_main`
-# would import the `mushin.lightning` package (Lightning, torch, Hydra, mushin
-# itself) from the child's own sys.path before `_pl_main` could set rank 0's.
-_PL_MAIN = str(Path(__file__).with_name("_pl_main.py"))
+# What a child rank runs, as `python -P -c _CHILD_PRELUDE <Hydra's args>`:
+# it sets rank 0's sys.path (`SYS_PATH_ENV`, the value or the file it names)
+# before anything else is imported, then runs `_pl_main` by name, as `-m`
+# does. Not `-m mushin.lightning._pl_main`, which imports the
+# `mushin.lightning` package (Lightning, torch, Hydra, mushin itself) from
+# the child's own sys.path first. Not `_pl_main.py` as a file either: a
+# mushin installed without sources (.pyc only) or imported from a zip has
+# none, and a spawn worker of the rank (a DataLoader's) re-ran the file,
+# where by name it re-imports the module, keeping the rank's live sys.path
+# (`_pl_main` itself leaves sys.path alone). `-P` keeps the child's cwd, the
+# job's output dir, off sys.path while the prelude imports the stdlib. One
+# line, with no `"` or backslash: on Windows, subprocess quotes it whole and
+# the child reads it back as it is.
+_CHILD_PRELUDE = (
+    "import json, os, pathlib, runpy, sys; "
+    f"v = json.loads(os.environ.get({SYS_PATH_ENV!r}) or 'null'); "
+    "v = json.loads(pathlib.Path(v).read_text(encoding='utf-8')) "
+    "if isinstance(v, str) else v; "
+    "sys.path[:] = sys.path if v is None else v; "
+    "runpy.run_module('mushin.lightning._pl_main', run_name='__main__', "
+    "alter_sys=True)"
+)
 
 
 def _rank_0_watch() -> Callable[[], bool]:
@@ -467,8 +485,8 @@ def _local_absolute(path: Any) -> Any:
 
 def _sys_path_env(launch_dir: str, beside: str) -> str:
     """The value of `SYS_PATH_ENV` for a child rank: this rank's sys.path,
-    whole and in its order, as JSON, which the child's ``_pl_main`` sets as
-    its own before it imports anything else.
+    whole and in its order, as JSON, which the child's prelude
+    (`_CHILD_PRELUDE`) sets as its own before anything else is imported.
 
     The child runs in the job's output dir, so its own sys.path held
     neither rank 0's script dir nor what rank 0's task or kernel added: a
@@ -612,12 +630,14 @@ def _subprocess_call(
         # the mode is the default, this rank had children in it. A `-X`
         # flag would outrank the PYTHONUTF8 that decides.
         *([] if env_copy.get("PYTHONUTF8") else ["-X", f"utf8={sys.flags.utf8_mode}"]),
-        _PL_MAIN,
+        "-P",
+        "-c",
+        _CHILD_PRELUDE,
         "-cp",
         hydra_output,
         "-cn",
         "config.yaml",
-        # Which Trainer entry point `_pl_main.py` runs on the child rank (fit
+        # Which Trainer entry point `_pl_main` runs on the child rank (fit
         # is the default when all are false).
         f"++pl_testing={'true' if testing else 'false'}",
         f"++pl_predicting={'true' if predicting else 'false'}",
@@ -931,7 +951,10 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
 
     This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command (``-X utf8=`` rank 0's UTF-8 mode, 1 or 0, only where the environment sets no ``PYTHONUTF8``)::
 
-       python [-X utf8=<0 or 1>] <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
+       python [-X utf8=<0 or 1>] -P -c <prelude> -cp <path to config.yaml> -cn config.yaml
+
+    where the prelude sets rank 0's sys.path, then runs
+    `mushin.lightning._pl_main` by name.
 
     Examples
     --------

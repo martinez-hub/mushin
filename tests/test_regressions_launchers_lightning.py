@@ -989,19 +989,43 @@ def test_a_sys_path_too_long_for_a_variable_goes_in_a_file(monkeypatch, tmp_path
     assert sorted(p.name for p in (job / ".hydra").iterdir()) == [Path(file).name]
 
 
+#: Stands in for `mushin/lightning/_pl_main.py` in a copy of mushin: says
+#: what the child's prelude ran it with.
+_PL_MAIN_PROBE = """
+import json
+import sys
+
+import mushin
+
+print("PROBE " + json.dumps([
+    sys.path,
+    mushin.__file__,
+    __name__,
+    sys.modules["__main__"].__spec__.name,
+    sys.argv[1:],
+]))
+"""
+
+
 @pytest.mark.parametrize("form", ["variable", "file"])
 def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
     monkeypatch, tmp_path, form
 ):
-    """``_pl_main``, as a child rank runs it, sets the sys.path handed on
-    (in the variable, or in the file it names) as its own before it imports
-    anything else: mushin itself comes from the first dir of rank 0's
-    sys.path that holds it, here a copy of the package, not from where the
-    child's own sys.path finds it.
+    """The command a child rank runs sets the sys.path handed on (in the
+    variable, or in the file it names) as its own before anything else is
+    imported, then runs ``mushin.lightning._pl_main`` by name as
+    ``__main__``, with Hydra's arguments: mushin itself comes from the
+    first dir of rank 0's sys.path that holds it, here a copy of the
+    package (whose ``_pl_main`` says what it ran with), not from where the
+    child's own sys.path finds it. The job dir the child runs in is not on
+    sys.path while the command imports the stdlib (``-P``): a ``json.py``
+    there, say, shadows nothing.
 
     Regression: unreleased (found in review): the child's own sys.path
     stood until its Python had imported its stdlib, so a notebook's dir
-    handed on ahead of it shadowed the stdlib's modules."""
+    handed on ahead of it shadowed the stdlib's modules; then the child ran
+    ``_pl_main.py`` as a file, which a spawn worker of the rank re-ran, and
+    which a mushin without sources lacks."""
     import json
     import shutil
     import sys
@@ -1015,6 +1039,9 @@ def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
         copy / "mushin",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    (copy / "mushin" / "lightning" / "_pl_main.py").write_text(
+        _PL_MAIN_PROBE, encoding="utf-8"
+    )
     # Absolute entries only, which are handed on as they are.
     path = [
         str(copy),
@@ -1026,14 +1053,15 @@ def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
     value = L._sys_path_env(str(tmp_path), str(tmp_path))
     monkeypatch.undo()
     assert isinstance(json.loads(value), str) is (form == "file")
-    probe = (
-        "import json, runpy, sys\n"
-        "runpy.run_path(sys.argv[1], run_name='rank')\n"
-        "print('PROBE ' + json.dumps([sys.path, sys.modules['mushin'].__file__]))\n"
-    )
+    job = tmp_path / "job"
+    job.mkdir()
+    for name in ("json", "runpy", "pathlib"):
+        (job / f"{name}.py").write_text(
+            f"raise ImportError('the job dir's {name}.py')\n", encoding="utf-8"
+        )
     done = subprocess.run(
-        [sys.executable, "-c", probe, L._PL_MAIN],
-        cwd=tmp_path,
+        [sys.executable, "-P", "-c", L._CHILD_PRELUDE, "-cp", "a dir"],
+        cwd=job,
         env={**os.environ, L.SYS_PATH_ENV: value},
         capture_output=True,
         text=True,
@@ -1043,9 +1071,14 @@ def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
     )
     lines = [x for x in done.stdout.splitlines() if x.startswith("PROBE ")]
     assert lines, done.stdout + done.stderr
-    child_path, child_mushin = json.loads(lines[0][len("PROBE ") :])
+    child_path, child_mushin, name, spec, args = json.loads(lines[0][len("PROBE ") :])
     assert child_path == path
     assert Path(child_mushin).parent == copy / "mushin"
+    assert (name, spec, args) == (
+        "__main__",
+        "mushin.lightning._pl_main",
+        ["-cp", "a dir"],
+    )
 
 
 _FROM_A_PYTHON_C_DRIVER = """
@@ -1186,6 +1219,200 @@ def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path, order
     assert seen.read_text(encoding="utf-8") == pythonpath
 
 
+#: A sweep of one HydraDDP job on two CPU ranks, predicting with `Module`
+#: from the module the command line names (next to this file).
+_PREDICTS_ON_TWO_RANKS = """
+import importlib
+import json
+import math
+import sys
+from datetime import timedelta
+
+from hydra_zen import builds, make_config
+from pytorch_lightning import Trainer
+
+from mushin import multirun
+from mushin.lightning import HydraDDP
+from mushin.workflows import MultiRunMetricsWorkflow
+
+
+class Predicts(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.predict(module)
+        return dict(val=float(seed))
+
+
+# A spawn worker of this process (a DataLoader's) re-runs this file, as
+# `__mp_main__`.
+if __name__ == "__main__":
+    trainer = builds(
+        Trainer,
+        accelerator="cpu",
+        devices=2,
+        # Above a rank's start and its connect to rank 0's store, which the
+        # rendezvous waits for within it (more than 30 s on CI's macOS
+        # runners).
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
+        logger=False,
+        enable_progress_bar=False,
+        enable_checkpointing=False,
+        limit_predict_batches=2,
+        hydra_convert="all",
+    )
+    module = importlib.import_module(sys.argv[1]).Module
+    wf = Predicts(make_config(trainer=trainer, module=builds(module)))
+    wf.run(seed=multirun([1]), working_dir="sweep", on_error="nan")
+    val = wf.to_xarray()["val"].values.tolist()
+    print("VAL", json.dumps([None if math.isnan(v) else v for v in val]))
+"""
+
+
+def _predicts_on_two_ranks(tmp_path, module, env=None):
+    """Run `_PREDICTS_ON_TWO_RANKS` as a file in ``tmp_path``, with
+    ``module`` (next to it); return the values its sweep gave."""
+    import json
+    import sys
+
+    (tmp_path / "predicts_r15.py").write_text(_PREDICTS_ON_TWO_RANKS, encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "predicts_r15.py", module],
+        cwd=tmp_path,
+        env={**os.environ, **(env or {})},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=900,
+    )
+    lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
+    assert lines, done.stdout + done.stderr
+    return json.loads(lines[0][len("VAL ") :]), done.stdout + done.stderr
+
+
+#: A module whose setup() puts a dir on sys.path and builds its Dataset from
+#: a module there (as code that fetches a dataset's loader does), which its
+#: DataLoader's one spawn worker then unpickles.
+_ADDS_A_DIR_IN_SETUP = """
+import sys
+from pathlib import Path
+
+from torch.utils.data import DataLoader
+
+from mushin.testing.lightning import SimpleLightningModule
+
+LATE = str(Path(__file__).with_name("late"))
+
+
+class Module(SimpleLightningModule):
+    def setup(self, stage):
+        if LATE not in sys.path:
+            sys.path.insert(0, LATE)
+        from lateds_r15 import LateDataset
+
+        self._dataset = LateDataset()
+
+    def predict_dataloader(self):
+        return DataLoader(
+            self._dataset, batch_size=1, num_workers=1, multiprocessing_context="spawn"
+        )
+"""
+
+_LATE_DATASET = """
+import torch
+from torch.utils.data import Dataset
+
+
+class LateDataset(Dataset):
+    def __len__(self):
+        return 4
+
+    def __getitem__(self, i):
+        return torch.randn(32)
+"""
+
+
+def test_a_spawn_worker_of_a_child_rank_keeps_the_ranks_sys_path(tmp_path):
+    """A DataLoader's spawn worker (the default start method on macOS and
+    Windows) of a child rank gets the rank's sys.path as it is when the
+    worker starts, a dir the rank's setup() added included, and unpickles
+    the Dataset it builds from a module there.
+
+    Regression: unreleased (found in review): the worker re-ran the child's
+    entry point, which set sys.path back to rank 0's at launch, without
+    that dir; the worker died, and the stage failed on that rank."""
+    (tmp_path / "late").mkdir()
+    (tmp_path / "late" / "lateds_r15.py").write_text(_LATE_DATASET, encoding="utf-8")
+    (tmp_path / "latemods_r15.py").write_text(_ADDS_A_DIR_IN_SETUP, encoding="utf-8")
+    val, out = _predicts_on_two_ranks(tmp_path, "latemods_r15")
+    assert val == [1.0], out
+
+
+#: A module that records, on each rank, the file its mushin came from.
+_SAYS_WHICH_MUSHIN = """
+import os
+from pathlib import Path
+
+import mushin
+from mushin.lightning.launchers import CHILD_RANK_ENV
+from mushin.testing.lightning import SimpleLightningModule
+
+
+class Module(SimpleLightningModule):
+    def __init__(self):
+        super().__init__()
+        rank = "child" if CHILD_RANK_ENV in os.environ else "rank0"
+        Path(os.environ["MUSHIN_FILES"], rank).write_text(
+            mushin.__file__, encoding="utf-8"
+        )
+"""
+
+
+def test_a_child_rank_starts_from_a_mushin_without_sources(tmp_path):
+    """A mushin installed without its sources (.pyc files only, as some
+    frozen or size-trimmed deployments ship it) starts its child ranks, and
+    each rank runs that mushin.
+
+    Regression: unreleased (found in review): a child rank ran
+    `_pl_main.py` as a file, which such a mushin does not have, so no child
+    rank started."""
+    import compileall
+    import shutil
+
+    import mushin
+
+    copy = tmp_path / "sourceless"
+    shutil.copytree(
+        Path(mushin.__file__).parent,
+        copy / "mushin",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    # Each module's .pyc where its .py was (as `compileall -b` writes it),
+    # the only form of it left.
+    assert compileall.compile_dir(copy, legacy=True, quiet=1)
+    for source in copy.rglob("*.py"):
+        source.unlink()
+    files = tmp_path / "files"
+    files.mkdir()
+    (tmp_path / "whichmushin_r15.py").write_text(_SAYS_WHICH_MUSHIN, encoding="utf-8")
+    # Ahead of any mushin this process was given.
+    given = [str(copy), os.environ.get("PYTHONPATH")]
+    val, out = _predicts_on_two_ranks(
+        tmp_path,
+        "whichmushin_r15",
+        env={
+            "PYTHONPATH": os.pathsep.join(p for p in given if p),
+            "MUSHIN_FILES": str(files),
+        },
+    )
+    assert val == [1.0], out
+    sourceless = copy / "mushin" / "__init__.pyc"
+    assert {f.name: Path(f.read_text(encoding="utf-8")) for f in files.iterdir()} == {
+        "rank0": sourceless,
+        "child": sourceless,
+    }, out
+
+
 #: A sweep of one HydraDDP job on two CPU ranks, whose module (next to the
 #: script) logs a line holding `é` and an emoji on every rank, through
 #: Hydra's job logging, into the job's log both ranks write.
@@ -1322,7 +1549,7 @@ with (
     mock.patch.object(L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}),
 ):
     L._subprocess_call(1, 1, testing=False, predicting=False, stage="s1")
-options = got["c"][1 : got["c"].index(L._PL_MAIN)]
+options = got["c"][1 : got["c"].index("-P")]
 child = subprocess.run(
     [got["c"][0], *options, "-c", "import sys; print(sys.flags.utf8_mode)"],
     env=got["e"],

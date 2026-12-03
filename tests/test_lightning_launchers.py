@@ -398,23 +398,28 @@ def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
 @pytest.mark.parametrize("entry", [None, "testing", "predicting", "validating"])
 def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
     """The child rank's argv: this interpreter, in rank 0's UTF-8 mode (on
-    or off) where the environment sets no PYTHONUTF8, the entry point run
-    as a file (``-m`` would import the ``mushin.lightning`` package before
-    ``_pl_main`` sets rank 0's sys.path), the job's saved config, one flag
-    per Trainer entry point (only ``entry`` true; none for fit), the local
-    rank, then the job's Hydra settings."""
+    or off) where the environment sets no PYTHONUTF8, with no cwd on its
+    sys.path (``-P``), the prelude that sets rank 0's sys.path and runs
+    ``_pl_main`` by name, the job's saved config, one flag per Trainer
+    entry point (only ``entry`` true; none for fit), the local rank, then
+    the job's Hydra settings. The prelude is one line with no ``"`` or
+    backslash, so that Windows' quoting of a command line (subprocess's
+    ``list2cmdline``, the child's argv parser) hands it over as it is."""
     monkeypatch.delenv("PYTHONUTF8", raising=False)
     captured = _run_subprocess_call_in_hydra_job(
         monkeypatch, tmp_path, [], **({entry: True} if entry else {})
     )
     options = ["-X", f"utf8={sys.flags.utf8_mode}"]
-    assert captured["command"][: len(options) + 3] == [
+    assert captured["command"][: len(options) + 5] == [
         sys.executable,
         *options,
-        str(Path(launchers.__file__).with_name("_pl_main.py")),
+        "-P",
+        "-c",
+        launchers._CHILD_PRELUDE,
         "-cp",
     ]
-    cmd = captured["command"][len(options) + 3 :]  # past `-cp`
+    assert not set('"\\\n\r') & set(launchers._CHILD_PRELUDE)
+    cmd = captured["command"][len(options) + 5 :]  # past `-cp`
     assert cmd[1:7] == [
         "-cn",
         "config.yaml",
@@ -440,7 +445,7 @@ def test_a_pythonutf8_the_child_gets_decides_its_utf8_mode(
     monkeypatch.setenv("PYTHONUTF8", given)
     command = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])["command"]
     expected = [] if given else ["-X", f"utf8={sys.flags.utf8_mode}"]
-    assert command[1 : command.index(launchers._PL_MAIN)] == expected
+    assert command[1 : command.index("-P")] == expected
 
 
 def test_subprocess_call_gives_the_child_mushins_node_limit(monkeypatch, tmp_path):

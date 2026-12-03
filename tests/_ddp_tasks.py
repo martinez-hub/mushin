@@ -3,8 +3,8 @@
 """Lightning pieces for tests/test_lightning_hydra_ddp.py that its child
 ranks import.
 
-`HydraDDP` starts each rank past the first as a fresh
-`python <mushin>/lightning/_pl_main.py`, which builds the Trainer from the
+`HydraDDP` starts each rank past the first as a fresh Python running
+`mushin.lightning._pl_main`, which builds the Trainer from the
 job's saved config, so a class that config names must be importable there by
 name: through rank 0's sys.path, which the rank takes as its own (pytest's
 `pythonpath` puts tests/ on it), or the PYTHONPATH a test gives a driver it
