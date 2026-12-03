@@ -966,8 +966,9 @@ trainer = builds(
     Trainer,
     accelerator="cpu",
     devices=2,
-    # Above a loaded rank's start, which the rendezvous waits for within it.
-    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=30)),
+    # Above a rank's start and its connect to rank 0's store, which the
+    # rendezvous waits for within it (more than 30 s on CI's macOS runners).
+    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
     logger=False,
     enable_progress_bar=False,
     enable_checkpointing=False,
@@ -1055,11 +1056,13 @@ rank_1 = subprocess.Popen(
         "-c",
         "import torch, torch.distributed as dist; from datetime import timedelta; "
         "dist.init_process_group('gloo', rank=1, world_size=2, "
-        "timeout=timedelta(seconds=30)); t = torch.ones(1); dist.all_reduce(t); "
+        "timeout=timedelta(seconds=90)); t = torch.ones(1); dist.all_reduce(t); "
         "dist.destroy_process_group()",
     ]
 )
-dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=30))
+# Above a fresh rank's start and its connect to this store, which took more
+# than 30 s on CI's macOS runners.
+dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=90))
 total = torch.ones(1)
 dist.all_reduce(total)
 print("SUM", total.item(), flush=True)
@@ -1095,9 +1098,11 @@ def test_torch_leaks_a_group_name_on_a_failed_rendezvous(tmp_path, put_back):
         timeout=600,
     )
     out = [line for line in done.stdout.splitlines() if line[:1].isupper()]
-    assert out[:3] == ["RAISED DistStoreError", "FORMED False", "LEAKED 1"], (
-        done.stdout + done.stderr
-    )
+    # The rendezvous fails, with torch's error of the platform (no rank 1
+    # joined, or rank 0's own connect timed out, as on macOS): no group, and
+    # the count advanced by one.
+    assert out[0].startswith("RAISED "), done.stdout + done.stderr
+    assert out[1:3] == ["FORMED False", "LEAKED 1"], done.stdout + done.stderr
     if put_back:
         assert out[3:] == ["SUM 2.0", "RANK 1 0"], done.stdout + done.stderr
     else:
