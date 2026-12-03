@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 import datetime
 import itertools
 import pickle
@@ -476,35 +477,136 @@ class _Opt(MultiRunMetricsWorkflow):
         return dict(val=float(opt["lr"]))
 
 
+#: Spellings of a read of a swept dict-valued parameter, each with the dir
+#: it names where the config holds no default dict (None: refused there too).
+_DICT_READS = {
+    "lr_${opt.lr}": None,
+    "${opt}": None,
+    "x/${opt.lr}/y": None,
+    "${oc.select:opt.lr,0}": "0",
+    "${mushin_regress_pick:opt.lr}": "None",
+}
+
+
 @_SWEEP
-@given(
-    spelling=st.sampled_from(["lr_${opt.lr}", "${opt}", "x/${opt.lr}/y"]),
-    default=st.booleans(),
+@given(spelling=st.sampled_from(list(_DICT_READS)), default=st.booleans())
+@example(spelling="${oc.select:opt.lr,0}", default=True).via(
+    "review of 5601997: ran under `0`, the fallback, a default's field one text"
 )
+@example(spelling="${mushin_regress_pick:opt.lr}", default=True).via(
+    "review of 5601997: ran under `None`, a default's field one text"
+)
+@example(spelling="${oc.select:opt.lr,0}", default=False)
 def test_a_working_dir_reading_a_swept_dict_valued_parameter_is_refused(
     tmp_path, spelling, default
 ):
     """A working_dir that writes out as it is a dict-valued parameter the
-    sweep sweeps, or a field of it (its config holding a default dict, or
-    none), is refused before anything is written, naming the parameter:
-    each cell has its own dict.
+    sweep sweeps, or a field of it that its default in the config declares,
+    directly, with a fallback or through a resolver of the caller's own, is
+    refused before anything is written, naming the parameter: each cell has
+    its own dict. Where the config holds no default dict (the sweep adds
+    `+opt`), the field is absent from the sweep's config, as it is where
+    Hydra's multirun resolves `hydra.sweep.dir`: a read with a fallback
+    names one dir, the fallback, for the whole sweep.
 
     Regression: unreleased (found in review of 29dcfb5): a swept key was
     marked as each job's own only where its value in the sweep's config was
     not a dict, so `${opt.lr}` read the default's `lr` and every cell ran
-    under `lr_0`, a value neither cell had.
+    under `lr_0`, a value neither cell had. Regression: unreleased (found in
+    review of 5601997): a swept dict's placeholder was one text, so
+    `${oc.select:opt.lr,0}` found no `lr` in it and every cell ran under
+    `0`, though the config declares `lr`.
     """
     from hydra_zen import make_config
 
     cwd = _fresh(tmp_path)
+    workflow = _Opt(make_config(opt=dict(lr=0)) if default else None)
+    sweep = dict(opt=multirun([dict(lr=1), dict(lr=2)]), working_dir=f"runs/{spelling}")
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
         mp.chdir(cwd)
+        if not default and _DICT_READS[spelling] is not None:
+            workflow.run(**sweep)
+            assert (
+                workflow.working_dir == (cwd / "runs" / _DICT_READS[spelling]).resolve()
+            )
+            return
         with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
-            _Opt(make_config(opt=dict(lr=0)) if default else None).run(
-                opt=multirun([dict(lr=1), dict(lr=2)]),
-                working_dir=f"runs/{spelling}",
+            workflow.run(**sweep)
+    assert list(cwd.iterdir()) == []
+
+
+@dataclasses.dataclass
+class _TypedOpt:
+    name: str = "adam"
+    lr: float = 0.0
+
+
+@dataclasses.dataclass
+class _TypedOptConfig:
+    opt: _TypedOpt = dataclasses.field(default_factory=_TypedOpt)
+
+
+@pytest.mark.parametrize(
+    "default, sweep, spelling",
+    [
+        ("typed", "opt", "${opt.name}"),
+        ("typed", "opt", "${oc.select:opt.lr,0}"),
+        ("empty", "++opt", "${opt}"),
+    ],
+)
+def test_a_working_dir_reading_a_swept_dict_whose_default_is_typed_or_empty_is_refused(
+    tmp_path, default, sweep, spelling
+):
+    """A swept dict-valued parameter whose default in the config is a
+    dataclass's (a typed node, which takes no plain dict in its place), or
+    an empty dict (a sweep with `++` adds its fields), still holds its
+    placeholder in the sweep's config: a working_dir reading it, or a field
+    the default declares, is refused before anything is written, naming the
+    parameter.
+
+    Regression: unreleased (found in fixing review of 5601997's M9): shaped
+    as its default, the placeholder of a typed node fit no form tried, so
+    the node kept its default and every cell ran under `adam`; and that of
+    an empty dict held no mark, so every cell ran under `{}`.
+    """
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    config = _TypedOptConfig if default == "typed" else make_config(opt={})
+    values = "{name:adam,lr:1.0},{name:sgd,lr:2.0}"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
+            _Opt(config).run(
+                overrides=[f"{sweep}={values}"], working_dir=f"runs/{spelling}"
             )
     assert list(cwd.iterdir()) == []
+
+
+def test_a_field_a_swept_dicts_default_does_not_declare_reads_as_hydra_reads_it(
+    tmp_path,
+):
+    """A field that a dict swept over its default adds (``++opt=``, which
+    Hydra merges into the default), and the default does not declare, is
+    absent from the sweep's config, as it is where Hydra's multirun
+    resolves `hydra.sweep.dir`: a read of it with a fallback names one dir,
+    the fallback, for the whole sweep, while a field the default declares
+    is refused."""
+    from hydra_zen import make_config
+
+    cwd = _fresh(tmp_path)
+    sweep = ["++opt={lr:1,name:a},{lr:2,name:b}"]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        workflow = _Opt(make_config(opt=dict(lr=0)))
+        workflow.run(overrides=sweep, working_dir="runs/${oc.select:opt.name,none}")
+        assert workflow.working_dir == (cwd / "runs" / "none").resolve()
+        assert workflow.to_xarray()["val"].values.tolist() == [1.0, 2.0]
+        with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
+            _Opt(make_config(opt=dict(lr=0))).run(
+                overrides=sweep, working_dir="elsewhere/${oc.select:opt.lr,0}"
+            )
+    assert not (cwd / "elsewhere").exists()
 
 
 class _OptSum(MultiRunMetricsWorkflow):
@@ -514,23 +616,38 @@ class _OptSum(MultiRunMetricsWorkflow):
         return dict(val=float(sum(opt.values())))
 
 
+@pytest.mark.parametrize("default", [False, True])
 @pytest.mark.parametrize("grid", ["extended", "shuffled"])
-def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(tmp_path, grid):
+def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(
+    tmp_path, grid, default
+):
     """A working_dir that hashes a dict-valued parameter the sweep sweeps
     names the same dir whichever values are swept, and in whichever order:
     a resume over a grid extended by a dict with another key, or one whose
     order `shuffle()` draws anew each time (in order, then reversed, here),
     finds the dir of the first run and computes only the cells it lacks.
+    So does a hash that takes the dict as a dict, where the config holds a
+    default for it (whose fields the placeholder holds).
 
     Regression: unreleased (found in review of c735119): the parameter's
     placeholder took the keys of the values swept, in their order, so its
     hash named another dir when the grid grew or was reordered, and the
-    resume re-ran every cell.
+    resume re-ran every cell. Regression: unreleased (found in review of
+    5601997): the placeholder was one text, which a hash taking a dict
+    refused.
     """
     import hydra.core.override_parser.types
+    from hydra_zen import make_config
 
     cwd = _fresh(tmp_path)
-    working_dir = "runs/${mushin_regress_hash:${opt}}"
+    if default:
+        working_dir = "runs/${mushin_regress_dict_hash:${opt}}"
+        config = make_config(opt=dict(a=0, b=0, c=0))
+        add = ""
+    else:
+        working_dir = "runs/${mushin_regress_hash:${opt}}"
+        config = None
+        add = "+"
     if grid == "extended":
         runs = [
             dict(opt=multirun([dict(a=1), dict(a=2)])),
@@ -538,7 +655,7 @@ def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(tmp_path, grid
         ]
         computed = [[1, 2], [7]]
     else:
-        runs = [dict(overrides=["+opt=shuffle({b:1},{c:2})"])] * 2
+        runs = [dict(overrides=[f"{add}opt=shuffle({{b:1}},{{c:2}})"])] * 2
         computed = [[1, 2], []]
     dirs = []
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
@@ -552,12 +669,39 @@ def test_a_hash_of_a_swept_dict_names_one_dir_whatever_its_values(tmp_path, grid
                 list.reverse if i else lambda values: None,
             )
             _COUNTED.clear()
-            wf = _OptSum()
+            wf = _OptSum(config)
             wf.run(working_dir=working_dir, resume=True, **sweep)
             assert sorted(_COUNTED) == cells
             dirs.append(wf.working_dir)
     assert dirs[0] == dirs[1]
     assert dirs[0].parent == (cwd / "runs").resolve()
+
+
+def test_a_working_dir_a_resolver_cannot_resolve_names_the_swept_keys_it_reads(
+    tmp_path,
+):
+    """A working_dir whose resolution fails where it gives a swept
+    parameter to a resolver of the caller's own (a hash taking a dict, given
+    the text placeholder of a dict the config holds no default for) is
+    refused before anything is written, quoting the resolver's error and
+    naming the parameter as each job's own, which the error does not.
+
+    Regression: unreleased (found in review of 5601997): the refusal said
+    only that the dir could not be resolved, naming nothing the dir reads.
+    """
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        with pytest.raises(ValueError) as e:
+            _OptSum().run(
+                opt=multirun([dict(a=1), dict(a=2)]),
+                working_dir="runs/${mushin_regress_dict_hash:${opt}}",
+            )
+    message = str(e.value)
+    assert "cannot be resolved against the sweep's config" in message
+    assert "Input cfg is not an OmegaConf config object" in message
+    assert "and it reads `opt`, which only each job's config holds" in message
+    assert list(cwd.iterdir()) == []
 
 
 def test_a_working_dir_reading_a_dict_that_holds_a_swept_key_is_refused(tmp_path):
@@ -1149,8 +1293,10 @@ def _test_resolvers(root: Path):
     """The test's own resolvers, registered while it runs: one giving
     ``root``, one reading a key of the config it resolves in, and three
     that write a value out changed, as a user's resolver shortening a long
-    dir name does: hashed, cut to its first 16 characters, upper-cased."""
+    dir name does: hashed, cut to its first 16 characters, upper-cased; and
+    a hash of a dict as such, which takes a config node, not text."""
     import hashlib
+    import json
 
     from omegaconf import OmegaConf
 
@@ -1166,6 +1312,11 @@ def _test_resolvers(root: Path):
         "mushin_regress_hash": lambda v: hashlib.md5(str(v).encode()).hexdigest()[:8],
         "mushin_regress_cut": lambda v: str(v)[:16],
         "mushin_regress_upper": lambda v: str(v).upper(),
+        "mushin_regress_dict_hash": lambda node: hashlib.md5(
+            json.dumps(
+                OmegaConf.to_container(node, resolve=True), sort_keys=True
+            ).encode()
+        ).hexdigest()[:8],
     }
     for name, resolver in resolvers.items():
         OmegaConf.register_new_resolver(name, resolver)

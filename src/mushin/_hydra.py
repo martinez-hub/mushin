@@ -886,8 +886,8 @@ def sweep_dir(
     is written under. Hydra sets each job's from that job's own overrides,
     so it is read off the sweep's, as Hydra parses them
     (``hydra.overrides.task``), not listed: each swept key's whole value
-    (a dict-valued parameter's too, one mark in its place, so that
-    ``${opt.lr}`` fails on it), the node a swept config group fills and
+    (a dict-valued parameter's, a mark in each field its default in the
+    config declares: `_swept_keys`), the node a swept config group fills and
     its ``hydra.runtime.choices`` entry, the swept entries of
     ``hydra.overrides.task`` (``seed=<mark>``), and what Hydra
     leaves unset (``???``) here and sets in each job (``hydra.job.num``,
@@ -918,8 +918,9 @@ def sweep_dir(
     Naming each cell after its own values is ``hydra.sweep.subdir``'s.
 
     Raises `UnresolvedSweepDir` where the sweep's config cannot resolve it,
-    naming what it read that only each job's holds; a compose that fails
-    raises as `launch` would."""
+    naming what it read that only each job's holds (what OmegaConf's error
+    names, else what the dir's paths read: `_keys_read`); a compose that
+    fails raises as `launch` would."""
     import re
 
     from hydra.core.hydra_config import HydraConfig
@@ -992,18 +993,24 @@ def sweep_dir(
                     f"{prefix}={mark_for('hydra.overrides.task')}"
                 )
             for key, shape in per_job:
-                _place_mark(cfg, key, _shaped(shape, mark_for(key)))
+                _place_mark(cfg, key, shape, mark_for(key))
         HydraConfig.instance().set_config(cfg)
         try:
             pinned = str(cfg.hydra.sweep.dir)
         except Exception as e:  # OmegaConf's error says why
             # It names the mark, or the key that holds one where it was read
             # as a container (a swept group's node a `+group=` sweep adds,
-            # which the sweep's config does not compose).
+            # which the sweep's config does not compose). Where it names
+            # neither (a resolver of the caller's own that takes a dict and
+            # was given a mark's text), the keys the dir's paths read are
+            # named.
             read = list(
                 dict.fromkeys(
                     k for m, k in marks.items() if m in str(e) or f"`{k}`" in str(e)
                 )
+            ) or _keys_read(
+                OmegaConf.to_container(cfg.hydra.sweep, resolve=False)["dir"],
+                dict.fromkeys(marks.values()),
             )
             raise UnresolvedSweepDir(str(e), read) from e
         read = list(dict.fromkeys(k for m, k in marks.items() if m in pinned))
@@ -1012,30 +1019,68 @@ def sweep_dir(
         return pinned
 
 
+def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
+    """Those of ``keys`` an interpolation in ``text`` reads by its path
+    (``${opt}``, ``${opt.lr}``, given to a resolver as ``${h:${opt}}``):
+    the key at that path, one under it, or one holding it. Asked of
+    OmegaConf's own grammar; a relative path, or one an interpolation
+    names, reads none of them here."""
+    import re
+
+    from omegaconf import grammar_parser
+
+    def parts(key: str) -> tuple[str, ...]:
+        return tuple(re.findall(r"[^.\[\]]+", key))
+
+    try:
+        tree = grammar_parser.parse(text)
+    except Exception:  # noqa: BLE001 - no interpolation OmegaConf resolves
+        return []
+    paths = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if type(node).__name__ == "InterpolationNodeContext":
+            path = node.getText()[2:-1]
+            if "${" not in path and not path.startswith(".") and parts(path):
+                paths.append(parts(path))
+        stack.extend(getattr(node, "children", None) or [])
+    return [
+        key
+        for key, at in ((key, parts(key)) for key in keys)
+        if any(path[: len(at)] == at or at[: len(path)] == path for path in paths)
+    ]
+
+
 def _shaped(shape: Any, mark: str) -> Any:
-    """``mark`` in each leaf of ``shape`` (a dict of the keys a swept
-    value holds, nested), or ``mark`` itself where it is not a dict."""
+    """``mark`` in each leaf of ``shape`` (a dict of the keys a default
+    holds, nested: `_shape`), or ``mark`` itself where it is not a dict."""
     if isinstance(shape, dict):
         return {key: _shaped(value, mark) for key, value in shape.items()}
     return mark
 
 
-def _place_mark(cfg: Any, key: str, value: Any) -> None:
-    """``value`` (a mark, or a dict of them) at ``key`` of ``cfg``, added
-    where ``cfg`` lacks it (a key a ``+x=...`` sweep appends). A typed
-    field that takes no text (``hydra.job.num``, an ``int``) gets it as an
-    interpolation of that text (``oc.decode``), so that reading it fails,
-    naming the mark."""
+def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> None:
+    """``mark`` at ``key`` of ``cfg``, shaped as ``shape`` (`_shaped`: in
+    each field of a dict), added where ``cfg`` lacks it (a key a ``+x=...``
+    sweep appends). A dict takes the node's place, or, where the node's
+    type forbids that (a field a dataclass types takes no plain dict), is
+    merged into it, whose fields it holds. A typed field that takes no text
+    (``hydra.job.num``, an ``int``) gets it as an interpolation of that
+    text (``oc.decode``), so that reading it fails, naming the mark; and a
+    node that takes neither form, that interpolation in its place: one
+    mark, never none."""
     from omegaconf import OmegaConf
 
-    def as_interpolation(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {k: as_interpolation(v) for k, v in value.items()}
-        return f"${{oc.decode:'{value}'}}"
-
-    for written in (value, as_interpolation(value)):
+    decoded = f"${{oc.decode:'{mark}'}}"
+    merges = (False, True) if isinstance(shape, dict) else (False,)
+    for written, merge in [
+        *((_shaped(shape, mark), merge) for merge in merges),
+        *((_shaped(shape, decoded), merge) for merge in merges),
+        (decoded, False),
+    ]:
         try:
-            OmegaConf.update(cfg, key, written, merge=False, force_add=True)
+            OmegaConf.update(cfg, key, written, merge=merge, force_add=True)
             return
         except Exception:  # noqa: BLE001 - the next form, or none fits
             continue
@@ -1045,13 +1090,20 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     """What each job of the sweep composed as ``cfg`` sets from its own
     overrides, given the sweep's swept overrides as Hydra parses them, each
     with the shape its value takes (`_shape`): the key of each swept
-    parameter, whose whole value, a dict's too, is one mark (shaped as the
-    values swept, the mark of a dict would change with them: a grid
-    extended, or reordered by ``shuffle()``, and a hash of it named another
-    dir), and for a swept config group the node it fills (its package, or
-    its path; shaped as its default option is, where ``cfg`` composed one,
-    which the config fixes) and its ``hydra.runtime.choices`` entry.
-    ``loader`` is Hydra's config loader, which knows the groups."""
+    parameter, and for a swept config group the node it fills (its
+    package, or its path) and its ``hydra.runtime.choices`` entry.
+
+    A parameter or a group's node is shaped as its default in ``cfg`` is,
+    which the config fixes: a dict, a mark in each field it declares, so
+    that ``${oc.select:opt.lr,0}`` reads a mark, not its fallback; anything
+    else (an empty dict too), one mark. Shaped as the values swept, the
+    mark of a dict would change with them (a grid extended, or reordered
+    by ``shuffle()``), and a hash of it named another dir. A field the
+    default does not declare, or any field of a dict swept where ``cfg``
+    holds none (``+opt=...``, one mark), is absent here, as it is in the
+    config Hydra's multirun resolves ``hydra.sweep.dir`` from, so a read of
+    it that has a fallback takes it. ``loader`` is Hydra's config loader,
+    which knows the groups."""
     from omegaconf import OmegaConf
 
     def default(key: str) -> Any:
@@ -1077,19 +1129,20 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
                 continue
             keys.append((node, _shape([default(node)])))
         else:
-            keys.append((name, None))
+            keys.append((name, _shape([default(name)])))
     return keys
 
 
 def _shape(values: Iterable[Any]) -> Any:
     """The keys ``values`` hold where any is a dict, nested, their union
-    (None where none is one): where a mark goes in a dict-valued value."""
+    (None where none is one, or none holds a key): where a mark goes in a
+    dict-valued value."""
     from collections.abc import Mapping
 
     dicts = [value for value in values if isinstance(value, Mapping)]
-    if not dicts:
-        return None
     keys = dict.fromkeys(key for value in dicts for key in value)
+    if not keys:  # none is a dict, or none holds a key: one mark, not none
+        return None
     return {key: _shape(value[key] for value in dicts if key in value) for key in keys}
 
 

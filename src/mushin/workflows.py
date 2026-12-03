@@ -521,14 +521,27 @@ _WHY_PINNED = (
 
 
 def _working_dir_refusal(text: str, error: Any, per_job: Sequence[str] = ()) -> str:
-    """Why run() refuses ``working_dir`` ``text``: it reads ``per_job``,
-    what only each job's config holds, or ``error`` stopped it from
-    resolving against the sweep's config (`_pinned_working_dir`)."""
+    """Why run() refuses ``working_dir`` ``text``: ``error`` stopped it from
+    resolving against the sweep's config (`_pinned_working_dir`), or it
+    reads ``per_job``, what only each job's config holds, or both."""
+    failed = (
+        ""
+        if error is None
+        else "cannot be resolved against the sweep's config "
+        f"({type(error).__name__}: {error})"
+    )
     if per_job:
         read = ", ".join(f"`{key}`" for key in per_job)
+        # Where resolving it failed too, the error comes first: it may come
+        # of the per-job read (a resolver that takes a dict, given a
+        # placeholder's text) or not (an unset environment variable beside
+        # it).
         return (
-            f"`working_dir` {text!r} reads {read}, which only each job's config "
-            f"holds, but {_WHY_PINNED}. Pass the dir itself, or one the sweep's "
+            f"`working_dir` {text!r} "
+            + (f"{failed}, and it " if failed else "")
+            + f"reads {read}, which only each job's config holds"
+            + (" (a placeholder there)" if failed else "")
+            + f", but {_WHY_PINNED}. Pass the dir itself, or one the sweep's "
             "config names: `${hydra:runtime.cwd}` is `os.getcwd()`, and "
             "`${hydra:job.name}` the sweep's job name, while "
             "`${hydra:runtime.output_dir}`, `${hydra:job.num}`, the job's "
@@ -536,8 +549,7 @@ def _working_dir_refusal(text: str, error: Any, per_job: Sequence[str] = ()) -> 
             "job's own."
         )
     return (
-        f"`working_dir` {text!r} cannot be resolved against the sweep's config "
-        f"({type(error).__name__}: {error}), but {_WHY_PINNED}. Pass the dir "
+        f"`working_dir` {text!r} {failed}, but {_WHY_PINNED}. Pass the dir "
         "itself, or set what it reads."
     )
 
