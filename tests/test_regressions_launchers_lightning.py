@@ -1415,9 +1415,11 @@ def test_a_child_rank_starts_from_a_mushin_without_sources(tmp_path):
 
 #: A sweep of one HydraDDP job on two CPU ranks, whose module (next to the
 #: script) logs a line holding `é` and an emoji on every rank, through
-#: Hydra's job logging, into the job's log both ranks write.
+#: Hydra's job logging, into the job's log both ranks write; its task logs
+#: one more on rank 0, before rank 0 starts the other rank.
 _EVERY_RANK_LOGS = """
 import locale
+import logging
 import sys
 from datetime import timedelta
 
@@ -1433,6 +1435,11 @@ from logsmods_r14 import LogsOnEveryRank
 class Predicts(MultiRunMetricsWorkflow):
     @staticmethod
     def task(trainer, module, seed):
+        # Before rank 0 starts the other ranks: lost if one of them
+        # truncates the job's log as it opens it.
+        logging.getLogger("task").info(
+            "rank 0, before the ranks start: accent \\u00e9, tip \\U0001f4a1"
+        )
         trainer.predict(module)
         return dict(val=float(seed))
 
@@ -1463,9 +1470,17 @@ from mushin.testing.lightning import SimpleLightningModule
 
 class LogsOnEveryRank(SimpleLightningModule):
     def on_predict_start(self):
-        logging.getLogger("task").info(
-            "rank %d: accent \\u00e9, tip \\U0001f4a1", self.global_rank
-        )
+        # One rank at a time, in rank order: a line here is then lost only
+        # if a rank truncates the log, whatever becomes of records two
+        # ranks write at once (which
+        # test_two_ranks_that_log_at_once_lose_no_line_of_the_job_log
+        # checks).
+        for rank in range(self.trainer.world_size):
+            if rank == self.global_rank:
+                logging.getLogger("task").info(
+                    "rank %d: accent \\u00e9, tip \\U0001f4a1", self.global_rank
+                )
+            self.trainer.strategy.barrier()
 """
 
 
@@ -1477,7 +1492,10 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
     lacks, when rank 0 runs in Python's UTF-8 mode: by ``-X utf8``, with no
     PYTHONUTF8, which the ranks it starts then take from it, or by
     ``PYTHONUTF8=1``, which they inherit. No line is dropped with a "---
-    Logging error ---" message. (Under `C`, where no PYTHONUTF8 says
+    Logging error ---" message, and none is lost to a rank that truncates
+    the log: rank 0 logs one before it starts the other ranks. The ranks
+    log their lines one at a time, so that this checks the encoding and
+    truncation alone. (Under `C`, where no PYTHONUTF8 says
     otherwise, Python puts itself in UTF-8 mode, so off Windows the ``-X
     utf8`` case holds without the flag the ranks get too:
     test_a_child_rank_takes_its_utf8_mode_as_the_rule_says pins the flag.)
@@ -1515,9 +1533,197 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
     assert "locale utf-8" in done.stdout.lower(), done.stdout
     assert "Logging error" not in done.stdout + done.stderr
     log = (tmp_path / "sweep" / "0" / "mushin_workflow.log").read_bytes()
-    for rank in (0, 1):
+    for rank in ("0, before the ranks start", "0", "1"):
         line = f"rank {rank}: accent é, tip \U0001f4a1"
         assert line in log.decode("utf-8"), log.decode("utf-8", "replace")
+
+
+#: A module whose ranks each log `_AT_ONCE` lines to the job's log, at the
+#: same moment, as soon as the stage has started on both.
+_AT_ONCE = 300
+_LOGS_AT_ONCE = f"""
+import logging
+
+from mushin.testing.lightning import SimpleLightningModule
+
+
+class Module(SimpleLightningModule):
+    def on_predict_start(self):
+        # Together from here; then nothing orders the two ranks' records.
+        self.trainer.strategy.barrier()
+        log = logging.getLogger("task")
+        for i in range({_AT_ONCE}):
+            log.info("rank %d line %d", self.global_rank, i)
+"""
+
+
+def test_two_ranks_that_log_at_once_lose_no_line_of_the_job_log(tmp_path):
+    """Two ranks of a HydraDDP job that log to the job's log at the same
+    moment, many lines each, lose none of them: the log holds each line
+    once, whole.
+
+    Regression: on Windows, every release before this one (found in
+    review): Python appends to a file there by seeking to its end, then
+    writing, so two ranks writing at once could write at the same offset,
+    and the log kept one of the two lines."""
+    import re
+
+    (tmp_path / "logsatonce_r16.py").write_text(_LOGS_AT_ONCE, encoding="utf-8")
+    val, out = _predicts_on_two_ranks(tmp_path, "logsatonce_r16")
+    assert val == [1.0], out
+    log = (tmp_path / "sweep" / "0" / "mushin_workflow.log").read_text(encoding="utf-8")
+    got = re.findall(r"^\[[^\]]*\]\[task\]\[INFO\] - (rank \d line \d+)$", log, re.M)
+    expected = [f"rank {r} line {i}" for r in (0, 1) for i in range(_AT_ONCE)]
+    missing = sorted(set(expected) - set(got))
+    assert not missing, f"{len(missing)} lines lost, as {missing[:5]}"
+    assert sorted(got) == sorted(expected)
+    assert log.count("[task]") == len(expected)
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+def test_each_rank_reopens_its_job_log_to_append_in_one_step_on_windows(
+    monkeypatch, tmp_path, platform
+):
+    """On Windows, a plain ``logging.FileHandler`` on the root logger (the
+    job's log, as Hydra's job logging makes it) gets a stream opened to
+    append in one step, with its encoding and errors, its own closed; once,
+    though a later stage asks again. A handler that is not a file (the
+    console) is left alone; one that opens its file itself (a rotating one)
+    or has not opened it yet is left as it is, with a warning naming why.
+    Elsewhere, where Python appends in one step already, nothing changes."""
+    import io
+    import logging
+    import logging.handlers
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    opened = []
+
+    def open_stream(path, encoding, errors):
+        opened.append((path, encoding, errors))
+        return open(path, "a", encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(L.sys, "platform", platform)
+    monkeypatch.setattr(L, "_append_only_stream", open_stream)
+    monkeypatch.setattr(L, "_WARNED_APPEND", set())
+    job = logging.FileHandler(tmp_path / "job.log", encoding="utf-8", errors="replace")
+    console = logging.StreamHandler(io.StringIO())
+    rotating = logging.handlers.RotatingFileHandler(tmp_path / "rotating.log")
+    delayed = logging.FileHandler(tmp_path / "delayed.log", delay=True)
+    handlers = [console, job, rotating, delayed]
+    before = {handler: handler.stream for handler in handlers}
+    monkeypatch.setattr(logging.getLogger(), "handlers", list(handlers))
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            L._append_atomically()
+            L._append_atomically()  # a later stage's
+        after = {handler: handler.stream for handler in handlers}
+        job.emit(logging.makeLogRecord({"msg": "accent \u00e9"}))
+    finally:
+        for handler in handlers:
+            handler.close()
+    assert (tmp_path / "job.log").read_text(encoding="utf-8") == "accent \u00e9\n"
+    for handler in (console, rotating, delayed):
+        assert after[handler] is before[handler]
+    said = [str(w.message) for w in caught]
+    if platform != "win32":
+        assert opened == [] and said == []
+        assert after[job] is before[job]
+        return
+    assert opened == [(str(tmp_path / "job.log"), "utf-8", "replace")]
+    assert after[job] is not before[job] and before[job].closed
+    assert len(said) == 2, said
+    assert "RotatingFileHandler" in said[0] and "rotating.log" in said[0]
+    assert "has not opened its file yet" in said[1] and "delayed.log" in said[1]
+
+
+def test_a_job_log_whose_reopen_fails_is_left_as_it_is(monkeypatch, tmp_path):
+    """Where the job's log cannot be reopened to append in one step, its
+    handler keeps its own stream, and the stage goes on: a warning, given
+    once, says why."""
+    import logging
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    def open_stream(path, encoding, errors):
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(L.sys, "platform", "win32")
+    monkeypatch.setattr(L, "_append_only_stream", open_stream)
+    monkeypatch.setattr(L, "_WARNED_APPEND", set())
+    job = logging.FileHandler(tmp_path / "job.log", encoding="utf-8")
+    own = job.stream
+    monkeypatch.setattr(logging.getLogger(), "handlers", [job])
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            L._append_atomically()
+            L._append_atomically()
+        assert job.stream is own and not own.closed
+    finally:
+        job.close()
+    (said,) = [str(w.message) for w in caught]
+    assert "could not be reopened" in said and "Access is denied" in said
+
+
+@pytest.mark.skipif(os.name != "nt", reason="kernel32's CreateFileW")
+def test_two_append_only_streams_on_one_file_each_add_to_its_end(tmp_path):
+    """On Windows, the stream kernel32 opens to append in one step works as
+    a FileHandler's: two on one file (two ranks') each add to its end, in
+    the encoding given, after what the file held."""
+    import mushin.lightning.launchers as L
+
+    path = tmp_path / "job.log"
+    path.write_text("first\n", encoding="utf-8")
+    a = L._append_only_stream(str(path), "utf-8", "strict")
+    b = L._append_only_stream(str(path), "utf-8", "strict")
+    try:
+        for stream, line in ((a, "a \u00e9"), (b, "b \u00e9"), (a, "a again")):
+            stream.write(line + "\n")
+            stream.flush()
+    finally:
+        a.close()
+        b.close()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines == ["first", "a \u00e9", "b \u00e9", "a again"]
+
+
+def test_rank_0_reopens_its_job_log_before_it_starts_a_rank(monkeypatch):
+    """Rank 0 reopens its job's log to append in one step (on Windows)
+    before it starts any other rank."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    with _launched_children() as seen:
+        started = []
+        monkeypatch.setattr(
+            L, "_append_atomically", lambda: started.append(len(seen["children"]))
+        )
+        launcher = L._HydraReattachLauncher(
+            cluster_environment=LightningEnvironment(), num_processes=3, num_nodes=1
+        )
+        launcher.launch(_impl("fit"), trainer=None)
+    assert started == [0]
+    assert len(seen["children"]) == 2
+
+
+def test_a_child_rank_reopens_its_job_log_before_it_builds_its_config(monkeypatch):
+    """A child rank reopens its job's log to append in one step (on
+    Windows) once Hydra has configured its logging, before it builds the
+    job's config, which may log too."""
+    from mushin.lightning import _pl_main
+
+    calls = []
+    monkeypatch.setattr(_pl_main, "_append_atomically", lambda: calls.append("reopen"))
+    monkeypatch.setattr(
+        _pl_main, "zen", lambda task: lambda cfg: calls.append(("build", cfg))
+    )
+    _pl_main.main.__wrapped__("cfg")
+    assert calls == ["reopen", ("build", "cfg")]
 
 
 #: Started in a UTF-8 mode, with or without a PYTHONUTF8: sets the one its

@@ -92,6 +92,16 @@ handler only. Where the locale's encoding lacks a character the ranks log
 (on Windows before Python 3.15), run Python in UTF-8 mode for the job's log
 to hold every rank's lines.
 
+Ranks that log at the same moment never overwrite each other's lines in
+the job's log, on any platform: each record goes to the end of the file in
+one write. Linux and macOS append that way themselves. On Windows, where
+Python appends to a file by seeking to its end, then writing, `HydraDDP`
+and `HydraFSDP` reopen the job's log on every rank to append in one step,
+on rank 0 before it starts the others. This covers each plain
+`logging.FileHandler` on the root logger, where Hydra's job logging puts
+the job's log; another file handler there (a rotating one, say) is left as
+it is, with a warning.
+
 ## Rank-launch stagger
 
 `HydraDDP`/`HydraFSDP` wait 1 second between spawning each child rank (it
