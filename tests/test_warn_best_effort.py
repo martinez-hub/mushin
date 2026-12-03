@@ -18,6 +18,7 @@ import hypothesis.strategies as st
 import pytest
 from hypothesis import HealthCheck, given, settings
 
+from _mutation_run import calls_are_trampolined
 from mushin._console import warn_best_effort
 
 _CATEGORIES = [UserWarning, DeprecationWarning, RuntimeWarning, FutureWarning]
@@ -38,8 +39,10 @@ def test_under_default_filters_it_is_a_warning_naming_the_caller(category):
     assert w.category is category
     assert str(w.message) == "the budget may not hold"
     # stacklevel counts as `warnings.warn`'s would at the call site: 2 is the
-    # caller of the function that warns, here this test's line.
-    assert (w.filename, w.lineno) == (__file__, line)
+    # caller of the function that warns, here this test's line. (A mutation
+    # run calls warn_best_effort through one frame more.)
+    if not calls_are_trampolined():
+        assert (w.filename, w.lineno) == (__file__, line)
 
 
 def test_stacklevel_1_names_the_line_that_calls_it():
@@ -49,7 +52,8 @@ def test_stacklevel_1_names_the_line_that_calls_it():
     [w] = seen
     source, start = inspect.getsourcelines(_notice)
     call = next(i for i, text in enumerate(source) if "warn_best_effort(" in text)
-    assert (w.filename, w.lineno) == (__file__, start + call)
+    if not calls_are_trampolined():  # a mutation run adds a frame
+        assert (w.filename, w.lineno) == (__file__, start + call)
 
 
 def test_under_warnings_as_errors_the_text_reaches_the_log(caplog):

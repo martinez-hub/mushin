@@ -73,6 +73,23 @@ example database between nights, so a failing example is tried first until it
 is fixed, and its issue lists every `@reproduce_failure(...)` line. Run that
 profile with `--hypothesis-profile nightly -n auto` (pytest-xdist).
 
+Once a week, `.github/workflows/mutation.yml` runs mutmut over the core
+modules: it changes the code one small edit at a time and runs the tests that
+reach it, and an edit no test notices (a survivor) is a behaviour the suite
+does not pin. `scripts/mutation.py` holds its legs (the modules each mutates
+and the test files that judge them); a renamed test file fails
+`tests/test_mutation.py` until the leg names it. mutmut calls each mutated
+function through one stack frame more, so in a leg's test files an assertion
+about which file a warning names goes under
+`if not calls_are_trampolined():` (from `tests/_mutation_run.py`), or
+`tests/test_mutation.py` fails. It files a survivor only the week it first
+survives. To check a mutant by hand:
+
+```bash
+python scripts/mutation.py config <leg>
+uv run --extra eval --with mutmut==<version in mutation.yml> mutmut run '<mutant name>'
+```
+
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
 
