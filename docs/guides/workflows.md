@@ -226,12 +226,18 @@ list of values, and every combination is one cell.
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
   every job's config first), so `on_error` does not apply. A dict swept onto
-  a group's key (`model=multirun([{"width": 8}, {"width": 16}])`, or
-  `overrides=["model=small,{width:8}"]`) is refused before launch, in a dry
-  run too: it merges into the option its job chose, whose name every reader
-  gives the cell, so two such dicts, or one beside that option, would be one
-  cell. Sweep the option's fields instead (`model.width=multirun([8, 16])`),
-  or store each dict as an option of the group and sweep their names. A
+  the key of a group the defaults list chooses
+  (`model=multirun([{"width": 8}, {"width": 16}])`, or
+  `overrides=["model=small,{width:8}"]`, beside
+  `hydra_defaults=["_self_", {"model": "small"}]`) is refused before launch,
+  in a dry run too: it merges into the option chosen there, whose name every
+  reader gives the cell, so two such dicts, or one beside that option, would
+  be one cell. Sweep the option's fields instead
+  (`model.width=multirun([8, 16])`), or store each dict as an option of the
+  group and sweep their names. Where the defaults list does not choose the
+  group (`make_config(model=None)`, so `+model=...`), a dict is a plain
+  value, merged into nothing, and its cell is named by it:
+  `model=multirun(["small", {"width": 8}])` runs two cells. A
   fixed dict is not refused: `overrides=["++model={width:8}"]` beside
   `model=multirun(["small", "big"])` merges into each job's option, and the
   cells are `small` and `big`. A group only on a search path is not known

@@ -316,24 +316,29 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
-def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
+def _dict_swept_onto_a_group(cfg: Any, overrides: list[str]) -> str | None:
     """Why `run()` refuses the sweep ``overrides``, its override strings,
-    where one gives a config group's key a dict (`_names_config_group`),
-    from a keyword or a raw sweep (`_sweep_job_texts`, each element as its
-    job reads it); else None."""
+    where one gives a dict to the key of a config group that the defaults
+    list of the task config ``cfg`` chooses (`_names_config_group`,
+    `_defaults_name_group`), from a keyword or a raw sweep
+    (`_sweep_job_texts`, each element as its job reads it); else None. A
+    group the defaults list does not choose is appended (`+model=...`), and
+    a dict there is a plain value, no option's, as is one given to `opt`
+    beside a group `opt/sched`: its cell is named by its value."""
     for raw in overrides:
         key = _override_parser().parse_overrides([raw])[0].get_key_element()
         group = key.split("+")[-1].split("@")[0]  # `model@pkg` is `model`
-        if not _names_config_group(group):
+        if not (_names_config_group(group) and _defaults_name_group(cfg, group)):
             continue
         for _, texts in _sweep_job_texts([raw]).values():
             given = [r for r in map(_job_read, texts) if isinstance(r, dict)]
             if given:
                 field = next((str(f) for d in given for f in d), "width")
                 return (
-                    f"`{group}` is a config group, and its sweep gives it a "
-                    f"dict ({given[0]!r}), which merges into the option its "
-                    "job chose and is named by that option, so two such "
+                    f"`{group}` is a config group the defaults list chooses, "
+                    f"and its sweep gives it a dict ({given[0]!r}), which "
+                    "merges into the option chosen there and is named by "
+                    "that option, so two such "
                     "dicts, or one beside that option, would be one cell. "
                     f"Sweep the option's fields instead (`{group}.{field}="
                     "multirun([...])`), or store each dict as an option of "
@@ -1828,9 +1833,8 @@ def _swept_combo(
     inside a job Hydra records the choice in runtime.choices, and a job loaded
     from disk records it in its sidecar or hydra.yaml. Any other node is read
     with its interpolations resolved. Given ``as_written``, a set, a reader
-    outside the job (the driver, a reload) reads a node that would call
-    Hydra's ``hydra`` resolver as written instead, and adds its name to the
-    set (`_node_as_read`)."""
+    outside the job (the driver, a reload) reads a node it cannot resolve as
+    written instead, and adds its name to the set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -1843,35 +1847,37 @@ def _swept_combo(
             elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
-                val, unresolved = _node_as_read(val, cfg)
+                val, unresolved = _node_as_read(val)
                 if unresolved:
                     as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _node_as_read(node, cfg) -> tuple[Any, bool]:
-    """``node``, a config node of the job config ``cfg``, as a container, its
+def _node_as_read(node) -> tuple[Any, bool]:
+    """``node``, a node of a job's config, as a container, its
     interpolations resolved, and False; but as written, unresolved, and True,
-    where one would call Hydra's ``hydra`` resolver (``root_dir:
-    ${hydra:runtime.output_dir}`` in the default a swept dict merges into),
-    as `_override_texts` reads an override (`_reaches_hydra_resolver`,
-    following the values of ``cfg`` an interpolation reads). That resolver
-    reads the HydraConfig of the process reading, not the job's: there is
-    none in the driver, which reads such a node of a cell `sample=` left out
-    or a resume reused (its task, which resolves its config in place, never
-    ran here), or of any cell of a reload, and resolving it raised
-    "HydraConfig was not set" out of `run()` and `to_xarray`. The job itself
-    resolves it, under its own HydraConfig, and records the value it
-    received, which such a reader then takes from the job's record."""
+    where resolving it raises OmegaConf's InterpolationResolutionError. The
+    driver cannot resolve what reads Hydra's ``hydra`` resolver (``root_dir:
+    ${hydra:runtime.output_dir}`` in the default a swept dict merges into,
+    directly or through ``${oc.select:paths.out,/tmp}``), which reads the
+    HydraConfig of the process reading, not the job's: there is none in the
+    driver, which reads such a node of a cell `sample=` left out or a resume
+    reused (its task, which resolves its config in place, never ran here),
+    or of any cell of a reload, and resolving it raised "HydraConfig was not
+    set" out of `run()` and `to_xarray`. The job itself resolves it, under
+    its own HydraConfig, and records the value it received, which such a
+    reader then takes from the job's record. Tried rather than predicted:
+    a prediction missed a route through a resolver's argument and read a
+    relative ``${.x}`` as written, which the driver resolves (round 18, R2,
+    R6)."""
     from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationResolutionError
 
-    raw = OmegaConf.to_container(node, resolve=False)
-    if any(_holds_interpolation(s) for s in _strings_in(raw)):
-        raw_root = OmegaConf.to_container(cfg, resolve=False)
-        if any(_reaches_hydra_resolver(s, raw_root) for s in _strings_in(raw)):
-            return raw, True
-    return OmegaConf.to_container(node, resolve=True), False
+    try:
+        return OmegaConf.to_container(node, resolve=True), False
+    except InterpolationResolutionError:
+        return OmegaConf.to_container(node, resolve=False), True
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -5074,10 +5080,15 @@ class BaseWorkflow:
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
                 value = _NOT_TAKEN
-            if in_run:
+            if as_written and (in_run or name in (recorded[i] or {})):
                 # A node the driver cannot resolve (`_node_as_read`): as the
-                # job's record holds it, as a reload takes it.
-                return self._recorded_value(i, name) if as_written else value
+                # job's record holds it, as `_combo_of_cfg` keys the cell,
+                # even where its value as written would not round-trip (a
+                # dict keyed by numbers), which kept the two apart on a
+                # reload, every cell NaN (round 18, R2).
+                return self._recorded_value(i, name)
+            if in_run:
+                return value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job that died before its record: its config's value, but
                 # not a config group's sub-config, read where no choice is
@@ -5965,10 +5976,13 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
-        # A dict swept onto a config group's key merges into the option the
-        # group's entry chose, which its job's `runtime.choices` names, as
-        # every reader names a group axis's cell: so each such cell is named
-        # by that option, and two are one cell, one job's result lost.
+        # A dict swept onto the key of a config group the defaults list
+        # chooses merges into the option chosen there, which its job's
+        # `runtime.choices` names, as every reader names a group axis's
+        # cell: so each such cell is named by that option, and two are one
+        # cell, one job's result lost. A group it does not choose is
+        # appended (`+model=...`), where a dict is a plain value, named by
+        # its value (round 18, R1).
         # Naming them by the merged value instead made the job's reading
         # depend on its other overrides (a fixed `++model={...}` beside a
         # sweep of options) and on what the driver can resolve (round 17,
@@ -5978,7 +5992,7 @@ class BaseWorkflow:
         # of dicts alone does not change). Only the ConfigStore's groups are
         # known here (`_names_config_group`): a group only on a search path
         # is not.
-        refusal = _dict_swept_onto_a_group(launch_overrides)
+        refusal = _dict_swept_onto_a_group(self.eval_task_cfg, launch_overrides)
         if refusal is not None:
             raise ValueError(refusal)
 

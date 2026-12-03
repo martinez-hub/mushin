@@ -2050,12 +2050,12 @@ class _Models(MultiRunMetricsWorkflow):
 def test_a_dict_swept_onto_a_config_groups_key_in_raw_overrides_is_refused(
     tmp_path, restore_config_group, raw, dry_run
 ):
-    """A dict a raw `overrides=[...]` sweep gives a config group's key
-    (`model`, whose option `small` the defaults list chooses) is refused
-    before launch, a dry run's included, naming the key and what to sweep
-    instead: it merges into the option its job chose, whose name every
-    reader gives the cell, so two such dicts, or one beside that option,
-    would be one cell.
+    """A dict a raw `overrides=[...]` sweep gives the key of a config
+    group the defaults list chooses (`model`, whose option `small` it
+    chooses) is refused before launch, a dry run's included, naming the key
+    and what to sweep instead: it merges into the option chosen there,
+    whose name every reader gives the cell, so two such dicts, or one
+    beside that option, would be one cell.
 
     Regression: unreleased (round 17, Q1, Q5): round 16 named such a cell
     by the value its job received, which a fixed `++model={...}` beside a
@@ -2187,27 +2187,41 @@ class _Epochs(MultiRunMetricsWorkflow):
         return dict(v=float(trainer["max_epochs"]))
 
 
+#: A config whose trainer's `root_dir` reads Hydra's `hydra` resolver,
+#: directly or through `oc.select`'s argument.
+_READING_HYDRA = {
+    "directly": {
+        "trainer": {"max_epochs": 10, "root_dir": "${hydra:runtime.output_dir}"}
+    },
+    "through oc.select": {
+        "paths": {"out": "${hydra:runtime.output_dir}"},
+        "trainer": {"max_epochs": 10, "root_dir": "${oc.select:paths.out,/tmp}"},
+    },
+}
+
+
+@pytest.mark.parametrize("via", sorted(_READING_HYDRA))
 @pytest.mark.parametrize("how", ["sample", "resume"])
 def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_did(
-    tmp_path, how
+    tmp_path, how, via
 ):
     """A dict swept onto a key whose default reads Hydra's `hydra` resolver
-    (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir)
-    runs under `sample=`, and under `on_error="nan"` and then a resume,
-    and reloads, without raising: each cell is named by the value its job
+    (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir,
+    or `${oc.select:paths.out,/tmp}` where `paths.out` reads it) runs
+    under `sample=`, and under `on_error="nan"` and then a resume, and
+    reloads, without raising: each cell is named by the value its job
     received, its own output dir included, as its record holds it, in the
     dataset in process and on reload alike, for a cell `sample=` left out
     and a cell a resume reused too, whose config the driver cannot resolve.
 
-    Regression (round 17, Q1): the driver resolved such a cell's config,
-    whose `${hydra:...}` reads the HydraConfig of the process reading, and
-    there is none, so `run()` and `to_xarray` raised "HydraConfig was not
-    set" (on main too)."""
+    Regression (round 17, Q1; round 18, R6): the driver resolved such a
+    cell's config, whose `${hydra:...}` reads the HydraConfig of the
+    process reading, and there is none, so `run()` and `to_xarray` raised
+    "HydraConfig was not set" (on main too); round 17 predicted which nodes
+    reach the resolver, and missed the route through `oc.select`."""
     from mushin._sweep_io import METRICS_FILE
 
-    config = OmegaConf.create(
-        {"trainer": {"max_epochs": 10, "root_dir": "${hydra:runtime.output_dir}"}}
-    )
+    config = OmegaConf.create(_READING_HYDRA[via])
     wd = _fresh(tmp_path) / "s"
     sweep = dict(
         trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
@@ -2255,6 +2269,74 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     said = run(resume=True)
     assert said["values"] == {keys[0]: 5.0, keys[1]: 7.0}
     assert said["complete"]
+
+
+#: Trainer defaults keyed by numbers (`id2label`), a dict that does not
+#: survive JSON as written, beside a node the driver resolves (a relative
+#: `${.max_epochs}`) or one it cannot (`${hydra:...}`).
+_KEYED_BY_NUMBERS = {
+    "relative": {"min_epochs": "${.max_epochs}"},
+    "reading hydra": {"root_dir": "${hydra:runtime.output_dir}"},
+}
+
+
+@pytest.mark.parametrize("default", sorted(_KEYED_BY_NUMBERS))
+def test_a_dict_merged_into_a_default_keyed_by_numbers_reloads_as_it_ran(
+    tmp_path, default
+):
+    """A dict swept onto a default keyed by numbers
+    (`id2label: {0: 'cat', 1: 'dog'}`), one of its cells failing, reads on
+    reload as in process: the failed cell NaN, the other its value, one
+    failure. Beside a relative `${.max_epochs}`, which the driver resolves,
+    each cell is named by its config, in process and on reload alike;
+    beside `${hydra:...}`, which it cannot, by its job's record, which
+    holds the numbers as JSON's strings. Beside the relative one, the
+    numbers stay numbers, as the task received them.
+
+    Regression (round 18, R2): round 17 predicted that a relative
+    interpolation might reach the `hydra` resolver and read it as written,
+    and a reload took the record of such a cell only if its value as
+    written survived JSON, which a dict keyed by numbers does not, so on
+    reload every cell was NaN and none failed."""
+    from mushin._sweep_io import METRICS_FILE
+
+    labels = {0: "cat", 1: "dog"}
+    config = OmegaConf.create(
+        {
+            "trainer": {
+                "max_epochs": 10,
+                **_KEYED_BY_NUMBERS[default],
+                "id2label": labels,
+            }
+        }
+    )
+    wd = _fresh(tmp_path) / "s"
+    _FAILING_EPOCHS.clear()
+    _FAILING_EPOCHS.add(5)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Epochs(config)
+            ran.run(
+                trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
+                working_dir=str(wd),
+                on_error="nan",
+            )
+            reloaded = _Epochs().load_from_dir(wd, METRICS_FILE)
+            for w in (ran, reloaded):
+                failed, value = w.to_xarray()["v"].values.tolist()
+                assert math.isnan(failed) and value == 7.0
+                assert len(w.failures) == 1
+            if default == "relative":
+                said = [_what_a_run_says(w, ["trainer"]) for w in (ran, reloaded)]
+                assert said[0] == said[1]
+                for w in (ran, reloaded):
+                    assert w.to_xarray()["trainer"].values.tolist() == [
+                        {"max_epochs": e, "min_epochs": e, "id2label": labels}
+                        for e in (5, 7)
+                    ]
+    finally:
+        _FAILING_EPOCHS.clear()
 
 
 @pytest.mark.config_group("model")
