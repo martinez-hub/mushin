@@ -5644,6 +5644,21 @@ class BaseWorkflow:
             value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k) else ""
+            if (
+                not prefix
+                and isinstance(v, multirun)
+                and any(isinstance(item, Mapping) for item in v)
+            ):
+                # A dict merges into the value the key holds, in its job.
+                # Hydra's `key=` merges it under struct mode, which refuses a
+                # key that value lacks, anywhere in it ("Could not override",
+                # a dict an interpolation there names included); `++` merges
+                # it with struct mode off, adding such a key, as `+` does
+                # onto a key that holds a value. So each job takes a dict as
+                # the duplicate guard writes it (`_job_value`), and as run()
+                # wrote it onto a field whose default a factory makes, while
+                # it took that field for absent and wrote `+` (9331d5a).
+                prefix = "++"
 
             if isinstance(v, multirun):
                 # A repeated axis value cannot form a well-defined coordinate:
