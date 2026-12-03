@@ -644,16 +644,22 @@ def _working_dir_refusal(
     """Why run() refuses ``working_dir`` ``text``: ``error`` stopped it from
     resolving against the sweep's config (`_pinned_working_dir`), or it
     reads ``per_job``, what only each job's config holds, or both; or, with
-    ``unplaced``, it reads ``per_job``, which takes no placeholder there."""
+    ``unplaced``, it reads the sweep's config while ``per_job`` is swept,
+    which takes no placeholder there."""
     if unplaced:
         read = ", ".join(f"`{key}`" for key in per_job)
+        one = len(per_job) == 1
         return (
-            f"`working_dir` {text!r} reads {read}, which only each job's config "
-            "holds and which takes no placeholder in the sweep's config (a "
-            "type it holds takes none in its fields: a frozen dataclass, or an "
-            "empty dict keyed by int or an Enum), so whether it names one dir "
-            f"for every cell cannot be told, but {_WHY_PINNED}. Pass the dir "
-            "itself, or one that does not read it."
+            f"`working_dir` {text!r} reads the sweep's config while {read} "
+            + ("is swept, whose type" if one else "are swept, whose types")
+            + " mushin cannot place a placeholder in (a frozen dataclass in "
+            "it, or an empty dict keyed by int or an Enum, for instance), so "
+            "whether the dir is the same for every cell cannot be told, but "
+            f"{_WHY_PINNED}. Sweep "
+            + ("its" if one else "their")
+            + f" fields instead (`{per_job[0]}.name=a,b` for a field `name`), "
+            "or pass a dir that reads only `${oc.env:...}`, `${now:...}` and "
+            "`${hydra:...}`."
         )
     failed = (
         ""
