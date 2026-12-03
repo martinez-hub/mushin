@@ -259,21 +259,49 @@ def function_of(name: str) -> str:
     return f"{module}.{func}" if module else func
 
 
+def _hunk_lines(show_text: str) -> list[str]:
+    """The lines of ``mutmut show``'s diff below its ``@@`` header: the
+    function's lines around the change (a space first) and the lines the
+    mutant removes and adds."""
+    lines = show_text.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("@@")]
+    if not starts:
+        return []
+    return [line for line in lines[starts[0] + 1 :] if line[:1] in (" ", "+", "-")]
+
+
 def change_of(show_text: str) -> str:
-    """The lines a mutant removes and adds, from ``mutmut show``: without the
-    file headers, the hunk's line numbers or its context, so the same mutation
-    keeps its key when code above it moves or mutmut renumbers its mutants."""
-    lines = [
-        line
-        for line in show_text.splitlines()
-        if line[:1] in "+-" and not line.startswith(("+++", "---"))
-    ]
-    return "\n".join(lines)
+    """The lines a mutant removes and adds, from ``mutmut show``, without the
+    file headers, the hunk's line numbers or its context: what a report
+    shows of the mutant."""
+    return "\n".join(line for line in _hunk_lines(show_text) if line[0] in "+-")
+
+
+def site_of(show_text: str) -> str:
+    """The lines a mutant removes and adds, with the function's unchanged
+    line just above and just below them where it has them. Two identical
+    changes in one function (both of its ``return 0.0`` turned into
+    ``return 1.0``) are told apart by those neighbours; the hunk's line
+    numbers or the mutant's number would tell them apart too, but change
+    when code above moves or mutmut renumbers its mutants."""
+    hunk = _hunk_lines(show_text)
+    changed = [i for i, line in enumerate(hunk) if line[0] in "+-"]
+    if not changed:
+        return ""
+    first, last = changed[0], changed[-1]
+    return "\n".join(hunk[max(first - 1, 0) : last + 2])
 
 
 def key_of(name: str, show_text: str) -> str:
-    """A survivor's identity across weeks: its function and its change."""
-    return f"{function_of(name)}\n{change_of(show_text)}"
+    """A survivor's identity across weeks: its function and its site (its
+    change and the lines either side)."""
+    return f"{function_of(name)}\n{site_of(show_text)}"
+
+
+def _number(name: str) -> int:
+    """A mutant's number in its function: mutmut numbers them in source
+    order."""
+    return int(name.rpartition("__mutmut_")[2])
 
 
 def new_survivors(
@@ -368,11 +396,20 @@ def report(leg: str, previous_dir: Path, out_dir: Path) -> None:
     results = parse_results(_mutmut("results", "--all", "true"))
     statuses = Counter(results.values())
     survivors = {}
-    for name, status in sorted(results.items()):
-        if status != "survived":
+    in_source_order = sorted(results, key=lambda n: (function_of(n), _number(n)))
+    for name in in_source_order:
+        if results[name] != "survived":
             continue
         shown = _mutmut("show", name)
-        survivors[key_of(name, shown)] = {
+        # The same change between the same neighbours, twice in one function,
+        # is told apart by its order there; without that, the second would
+        # overwrite the first and go unreported.
+        key = base = key_of(name, shown)
+        repeat = 1
+        while key in survivors:
+            repeat += 1
+            key = f"{base}\n#{repeat}"
+        survivors[key] = {
             "name": name,
             "function": function_of(name),
             "change": change_of(shown),

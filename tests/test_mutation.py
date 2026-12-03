@@ -191,6 +191,100 @@ def test_a_survivor_keeps_its_key_when_code_moves_or_mutmut_renumbers():
     )
 
 
+# `mutmut show` of the two mutants that turn one of `_manifest_mtime`'s two
+# `return 0.0` into `return 1.0` (mutmut 3.10, as it printed them).
+_FIRST_RETURN = (
+    "# mushin._show.x__manifest_mtime__mutmut_8: survived\n"
+    "--- src/mushin/_show.py\n"
+    "+++ src/mushin/_show.py\n"
+    "@@ -8,7 +8,7 @@\n"
+    "     if manifest is None:\n"
+    "         manifest = Manifest.load_or_new(root, [])\n"
+    "     if not manifest.cells:\n"
+    "-        return 0.0\n"
+    "+        return 1.0\n"
+    "     try:\n"
+    "         return (root / MANIFEST_FILE).stat().st_mtime\n"
+    "     except FileNotFoundError:  # removed since it was read: none to go by\n"
+)
+_SECOND_RETURN = (
+    "# mushin._show.x__manifest_mtime__mutmut_10: survived\n"
+    "--- src/mushin/_show.py\n"
+    "+++ src/mushin/_show.py\n"
+    "@@ -12,4 +12,4 @@\n"
+    "     try:\n"
+    "         return (root / MANIFEST_FILE).stat().st_mtime\n"
+    "     except FileNotFoundError:  # removed since it was read: none to go by\n"
+    "-        return 0.0\n"
+    "+        return 1.0\n"
+)
+
+
+def test_the_same_change_at_two_sites_of_a_function_has_two_keys():
+    """Both of `_manifest_mtime`'s `return 0.0` can turn into `return 1.0`:
+    one key for both would report only one of them, and never the second
+    once the first had survived a week. The lines next to each tell them
+    apart, and still do once code above moves and mutmut renumbers."""
+    script = _script()
+    first = script.key_of("mushin._show.x__manifest_mtime__mutmut_8", _FIRST_RETURN)
+    second = script.key_of("mushin._show.x__manifest_mtime__mutmut_10", _SECOND_RETURN)
+    assert script.change_of(_FIRST_RETURN) == script.change_of(_SECOND_RETURN)
+    assert first != second
+    assert script.site_of(_FIRST_RETURN) == (
+        "     if not manifest.cells:\n"
+        "-        return 0.0\n"
+        "+        return 1.0\n"
+        "     try:"
+    )
+    # The last line of the function has no line below it.
+    assert script.site_of(_SECOND_RETURN).endswith("+        return 1.0")
+    moved = _FIRST_RETURN.replace("@@ -8,7 +8,7 @@", "@@ -11,7 +11,7 @@")
+    renumbered = moved.replace("__mutmut_8:", "__mutmut_9:")
+    assert script.key_of("mushin._show.x__manifest_mtime__mutmut_9", renumbered) == (
+        first
+    )
+
+
+def test_a_change_at_another_site_is_new_though_the_same_change_survived(
+    tmp_path, monkeypatch
+):
+    """Last week the first `return 0.0` survived as `return 1.0`; this week
+    the second does too, and that is the one reported. Two survivors whose
+    change and neighbours are the same are both kept, apart."""
+    script = _script()
+    shown = {"mushin._show.x__manifest_mtime__mutmut_8": _FIRST_RETURN}
+
+    def fake_mutmut(*args):
+        if args[0] == "results":
+            return "".join(f"    {name}: survived\n" for name in shown)
+        return shown[args[1]]
+
+    monkeypatch.setattr(script, "_mutmut", fake_mutmut)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    _write(tmp_path / "mutants" / "mutmut-stats.json", "{}")
+    script.report("views", tmp_path / "none", tmp_path / "week1")
+
+    shown["mushin._show.x__manifest_mtime__mutmut_10"] = _SECOND_RETURN
+    script.report("views", tmp_path / "week1", tmp_path / "week2")
+    new = (tmp_path / "week2" / "new-survivors.md").read_text("utf-8")
+    assert "1 new survivor(s)" in new
+    assert "x__manifest_mtime__mutmut_10" in new
+    assert "__mutmut_8`" not in new
+
+    # The same change between the same lines, twice: both kept.
+    shown = {
+        "mushin._show.x__manifest_mtime__mutmut_2": _FIRST_RETURN,
+        "mushin._show.x__manifest_mtime__mutmut_11": _FIRST_RETURN,
+    }
+    script.report("views", tmp_path / "none", tmp_path / "twice")
+    kept = json.loads((tmp_path / "twice" / "survivors.json").read_text("utf-8"))
+    assert sorted(entry["name"] for entry in kept.values()) == [
+        "mushin._show.x__manifest_mtime__mutmut_11",
+        "mushin._show.x__manifest_mtime__mutmut_2",
+    ]
+
+
 def test_only_survivors_last_week_lacked_are_new():
     script = _script()
     current = {"a": {}, "b": {}, "c": {}}
