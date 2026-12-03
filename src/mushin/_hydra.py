@@ -1001,17 +1001,16 @@ def sweep_dir(
                 for key, shape in per_job
                 if _place_mark(cfg, key, shape, mark_for(key))
             ]
-        # A dict or list whose mark is one text in its place has no mark in
-        # its fields, so a read of one takes a fallback, and a read of the
-        # whole fails on Hydra 1.4 only: a dir reading it, or under it, is
-        # refused unresolved, the same on either.
-        read = _keys_read(
-            OmegaConf.to_container(cfg.hydra.sweep, resolve=False)["dir"],
-            unplaced,
-            below=True,
-        )
-        if read:
-            raise UnresolvedSweepDir("it takes no placeholder", read, unplaced=True)
+        # A dict or list that takes no mark in its fields (`_place_mark`) has
+        # one in none, or in some: a read of it, however it reaches it (a
+        # key holding a read, a relative path, a resolver taking `_root_`),
+        # may take a fallback or the default, or fail on Hydra 1.4 only. So
+        # while one is swept, a dir that reads the config at all is refused
+        # unresolved, the same on either.
+        if unplaced and _reads_config(
+            OmegaConf.to_container(cfg.hydra.sweep, resolve=False)["dir"]
+        ):
+            raise UnresolvedSweepDir("it takes no placeholder", unplaced, unplaced=True)
         HydraConfig.instance().set_config(cfg)
         try:
             pinned = str(cfg.hydra.sweep.dir)
@@ -1060,14 +1059,13 @@ def _grammar_nodes(text: str) -> list[Any] | None:
 _NO_PATH_RESOLVERS = frozenset({"oc.env", "oc.decode", "oc.create", "now"})
 
 
-def _keys_read(text: str, keys: Iterable[str], *, below: bool = False) -> list[str]:
+def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
     """Those of ``keys`` ``text`` reads by a path: an interpolation's
     (``${opt}``, ``${opt.lr}``, given to a resolver as ``${h:${opt}}``), or
     a resolver's argument, written as one, which ``oc.select`` and a
     resolver of the caller's own taking ``_root_`` read
     (``${oc.select:opt.lr,0}``): the key at that path, one under it, or
-    one holding it (with ``below``, the key at that path or one holding
-    it: a path at or below the key). Hydra's ``hydra`` resolver reads its argument under
+    one holding it. Hydra's ``hydra`` resolver reads its argument under
     ``hydra`` (``${hydra:runtime.choices.model}``). Asked of OmegaConf's own
     grammar; a relative path, one an interpolation names, and an argument of
     a resolver that reads none (``oc.env``'s) read none of them here."""
@@ -1105,11 +1103,30 @@ def _keys_read(text: str, keys: Iterable[str], *, below: bool = False) -> list[s
     return [
         key
         for key, at in ((key, parts(key)) for key in keys)
-        if any(
-            path[: len(at)] == at or (not below and at[: len(path)] == path)
-            for path in paths
-        )
+        if any(path[: len(at)] == at or at[: len(path)] == path for path in paths)
     ]
+
+
+#: Resolvers that read none of the config they are resolved in: an
+#: environment variable, the clock, and Hydra's own node, which `sweep_dir`
+#: marks where each job sets it.
+_READ_NO_CONFIG = frozenset({"oc.env", "now", "hydra"})
+
+
+def _reads_config(text: str) -> bool:
+    """Whether ``text`` reads the config it is resolved in at all, as
+    OmegaConf's grammar parses it: an interpolation of any key (``${out}``,
+    a relative ``${..x}``), or any resolver but those of `_READ_NO_CONFIG`
+    (``oc.select``'s, one taking ``_root_``), in an argument of one too
+    (``${oc.env:X,${out}}``)."""
+    for node in _grammar_nodes(text) or ():
+        kind = type(node).__name__
+        if kind == "InterpolationNodeContext" or (
+            kind == "InterpolationResolverContext"
+            and node.resolverName().getText() not in _READ_NO_CONFIG
+        ):
+            return True
+    return False
 
 
 def _shaped(shape: Any, mark: str) -> Any:
@@ -1144,11 +1161,12 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
     ``hydra.job.num``) gets it as an interpolation of that text
     (``oc.decode``), so that reading it fails, naming the mark; and a node
     that takes no form, that interpolation in its place: one mark, never
-    none. True where only that last form placed the mark of a dict or list
-    shape: an entry its parent types (a ``Dict[str, Opt]``'s) whose type
+    none. True where only that last form, or none, placed the mark of a
+    dict or list shape: an entry its parent types (a ``Dict[str, Opt]``'s,
+    a ``List[Opt]``'s, which takes no text on OmegaConf 2.3) whose type
     takes no mark in its fields either (a frozen dataclass, or an empty
-    dict keyed by ``int`` or an ``Enum``, in it), whose fields then hold no
-    mark at all."""
+    dict keyed by ``int`` or an ``Enum``, in it), whose fields then hold a
+    mark in none, or in some."""
     from omegaconf import OmegaConf, open_dict, read_write
 
     decoded = f"${{oc.decode:'{mark}'}}"
@@ -1183,7 +1201,7 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
         except Exception:  # noqa: BLE001 - the next form, or none fits
             continue
         return container and attempt is attempts[-1]
-    return False
+    return container
 
 
 def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
