@@ -38,6 +38,7 @@ import hypothesis.strategies as st
 import pytest
 import yaml
 from hypothesis import HealthCheck, assume, example, given, settings
+from omegaconf import OmegaConf
 
 import mushin
 from mushin import export, multirun
@@ -1914,6 +1915,83 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     }
     assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
     assert said["diff"] == sorted(said["show"])
+
+
+class _Momentum(MultiRunMetricsWorkflow):
+    """Takes a swept dict, failing at the jobs `_FAILING_JOBS` names; its
+    metric is its job's number plus one, so a reader's value says whose."""
+
+    @staticmethod
+    def task(optim):
+        from hydra.core.hydra_config import HydraConfig
+
+        num = HydraConfig.get().job.num
+        if num in _FAILING_JOBS:
+            raise RuntimeError(f"boom job {num}")
+        return dict(v=float(num + 1))
+
+
+@pytest.mark.parametrize("fails", [(), (0,), (1,)])
+@pytest.mark.parametrize("lr", ["${base_lr}", 0.1], ids=["interpolated", "plain"])
+def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr, fails):
+    """Two dicts that each job merges into one value (`{'momentum': 0.5}`
+    and `{'momentum': 0.5, 'lr': 0.1}`, onto a default whose `lr` is 0.1,
+    written so or as `${base_lr}`) are compared as written, so the sweep
+    runs, and reads as one cell, the value both jobs received, the last of
+    its jobs (job 1), whichever job failed: the dataset in process and on
+    reload, `show`, the export, `diff`, and the MCP server's failures.
+
+    Regression: unreleased (round 16, P1): the guard read each dict as its
+    job merges it, with the default's interpolation unresolved, so it let
+    the pair through where it refused the same pair onto a plain default,
+    and the docs promised the refusal of both. Lists and dicts are now
+    compared as written only."""
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
+    wd = _fresh(tmp_path) / "s"
+    _FAILING_JOBS.clear()
+    _FAILING_JOBS.update(fails)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Momentum(config)
+            ran.run(
+                optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}]),
+                working_dir=str(wd),
+                on_error="nan",
+            )
+    finally:
+        _FAILING_JOBS.clear()
+    received = {"lr": 0.1, "momentum": 0.5}
+    cell = combo_key({"optim": received})
+    failed = 1 in fails  # the cell is job 1's, whatever job 0 did
+    expected = {
+        "values": {} if failed else {cell: 2.0},
+        "failed": [cell] if failed else [],
+        "skipped": [],
+        "complete": not failed,
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = _Momentum().load_from_dir(wd, METRICS_FILE)
+        shown = mushin.show(wd)
+        _, *exported = _csv_rows(export.table(wd))
+        compared = mushin.diff(wd, wd).rows
+        mcp = _get_failures(wd)["failures"]
+    for w in (ran, reloaded):
+        assert w.to_xarray()["optim"].values.tolist() == [received]
+        assert _what_a_run_says(w, ["optim"]) == expected
+    status = "failed" if failed else "completed"
+    assert [(r["optim"], r["status"], r.get("v")) for r in shown.rows] == [
+        (received, status, None if failed else 2.0)
+    ]
+    assert (shown.progress.cells, shown.progress.completed) == (1, int(not failed))
+    # With no cell completed, the export has no metric column.
+    assert exported == [[str(received), status, *([] if failed else ["2.0"])]]
+    assert [combo_key({"optim": r["optim"]}) for r in compared] == [cell]
+    assert [f["combo"] for f in mcp] == expected["failed"]
 
 
 @pytest.mark.config_group("model")

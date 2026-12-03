@@ -666,6 +666,47 @@ def test_the_config_is_composed_once_for_each_check_that_reads_it(monkeypatch):
     assert calls == [["b"]]
 
 
+def test_an_axis_holding_a_list_or_a_dict_is_compared_only_as_written(
+    tmp_path, monkeypatch
+):
+    """The guard on values that reach the task as one leaves out an axis
+    holding a list or a dict, which each job merges into what its key holds:
+    a sweep of such axes alone composes no config for it, a dry run of 200
+    dicts and a real run alike, and beside one it compares the other axes.
+    Two that repeat as written are still refused.
+
+    Regression: unreleased (round 16, P1, P4, P5): the guard read each list
+    or dict as its job merges it, which took a copy of the config per value
+    (200 dicts on a config of 2000 fields took eight seconds to preview, the
+    key's default interpolating) and the config's whole
+    context: a default's interpolation was keyed unresolved, and a missing
+    key was filled from its type's defaults, which interpolate, so two dicts
+    their jobs take as one were let through, where the same pair onto a
+    plain default was refused."""
+    import mushin.workflows as w
+
+    calls = []
+    compose = w._composed_for_launch
+
+    def counted(*args, **kwargs):
+        calls.append(args[2])
+        return compose(*args, **kwargs)
+
+    monkeypatch.setattr(w, "_composed_for_launch", counted)
+    many = [{"k": i} for i in range(200)]
+    assert _Seen().run(a=multirun(many), dry_run=True)["num_cells"] == 200
+    wd = tmp_path / "s"
+    _Seen().run(a=multirun([{"k": 1}, [2]]), working_dir=str(wd))
+    assert calls == []
+    assert _Seen().load_from_dir(wd, "mushin_metrics.json").to_xarray().sizes == {
+        "a": 2
+    }
+    _Seen().run(a=multirun([[1], {"k": 2}, 3]), b=multirun(["y", "z"]), dry_run=True)
+    assert calls == [["b"]]
+    with pytest.raises(ValueError, match=r"`a` has duplicate sweep values"):
+        _Seen().run(a=multirun([{"k": 1}, {"k": 1}]), dry_run=True)
+
+
 @pytest.mark.parametrize("ceiling", ["confirm_above", "MUSHIN_MAX_CELLS"])
 def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_read(
     tmp_path, monkeypatch, ceiling
@@ -698,7 +739,7 @@ def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_r
         limit = {}
     else:
         limit = {"confirm_above": 3}
-    sweep = dict(a=multirun([[1], [2]]), b=multirun(["y", "z"]))
+    sweep = dict(a=multirun([1, 2]), b=multirun(["y", "z"]))
     with pytest.raises(ValueError, match="above the"):
         _Seen().run(**sweep, working_dir=str(tmp_path / "s"), **limit)
     assert calls == []
@@ -768,9 +809,9 @@ class _Wide(MultiRunMetricsWorkflow):
 
 
 def test_each_swept_value_is_written_into_a_copy_of_its_keys_parent(monkeypatch):
-    """The guard writes each value of an axis into a copy of the swept
-    key's parent node (the config's root holding that key alone, for a
-    top-level key), never into a copy of the whole config.
+    """The guard writes the values of an axis in turn into one copy of the
+    swept key's parent node (the config's root holding that key alone, for
+    a top-level key), never into a copy of the whole config.
 
     Regression: unreleased (round 14, M7): each list or dict value was
     written into a copy of the whole composed config, so 200 lists on a
@@ -783,19 +824,21 @@ def test_each_swept_value_is_written_into_a_copy_of_its_keys_parent(monkeypatch)
     real = w._job_value
 
     def spied(cfg, key, value):
-        written.append((key, tuple(sorted(cfg.keys()))))
+        written.append((key, tuple(sorted(cfg.keys())), id(cfg)))
         return real(cfg, key, value)
 
     monkeypatch.setattr(w, "_job_value", spied)
     config = make_config(
-        a=[0], model=dict(w=[0], depth=2), **{f"f{i}": i for i in range(5)}
+        a=0, model=dict(w=0, depth=2), **{f"f{i}": i for i in range(5)}
     )
     _Wide(config).run(
-        a=multirun([[1], [2], 3]),
-        **{"model.w": multirun([[1], {"x": 2}])},
-        dry_run=True,
+        a=multirun([1, 2, 3]), **{"model.w": multirun([1, "x"])}, dry_run=True
     )
-    assert sorted(written) == sorted([("a", ("a",))] * 3 + [("w", ("depth", "w"))] * 2)
+    assert sorted((key, held) for key, held, _ in written) == sorted(
+        [("a", ("a",))] * 3 + [("w", ("depth", "w"))] * 2
+    )
+    for axis in ("a", "w"):
+        assert len({copy for key, _, copy in written if key == axis}) == 1
 
 
 @dataclasses.dataclass
@@ -811,9 +854,7 @@ class _Apart:
     `OmegaConf.update` takes a path: typed and untyped fields, a structured
     node, None and missing ones, a list, and interpolations, of a value and
     of a container (a write through `dd` lands in `d`), and inside a
-    top-level key's default, absolute (`holds`) or relative (`rel`), which a
-    dict merged into the key resolves (`{'sub': {'a': '1'}}` lands in
-    `inner`, an `int` field, as `{'sub': {'a': 1}}` does)."""
+    top-level key's default, absolute (`holds`) or relative (`rel`)."""
 
     f: float = 0.0
     s: Optional[str] = None  # noqa: UP045 (OmegaConf 2.3 reads `X | None` as Any)
@@ -850,19 +891,6 @@ _APART_SCALARS = st.one_of(
     st.integers(-2, 2),
     st.sampled_from([1.5, "1", "x", "true", "s"]),
 )
-_APART_KEYS_OF_DICTS = st.sampled_from(["a", "b", "k", "q", "r", "sub", "zz"])
-_APART_VALUES = st.one_of(
-    _APART_SCALARS,
-    st.lists(st.integers(0, 3), max_size=3),
-    st.dictionaries(
-        _APART_KEYS_OF_DICTS,
-        st.one_of(
-            _APART_SCALARS,
-            st.dictionaries(_APART_KEYS_OF_DICTS, _APART_SCALARS, max_size=2),
-        ),
-        max_size=2,
-    ),
-)
 
 
 @functools.cache
@@ -896,44 +924,38 @@ def _read(value):
 
 def _in_whole_copies(cfg, key, values):
     """What the guard read before it wrote apart: each of ``values`` swept
-    at ``key`` of ``cfg``, the scalars written in turn into one copy of the
-    whole config, each list or dict into a whole copy of its own."""
+    at ``key`` of ``cfg``, written in turn into one copy of the whole
+    config."""
     from mushin.workflows import _job_value
 
     job = copy.deepcopy(cfg)
-    return [
-        _job_value(copy.deepcopy(cfg) if isinstance(v, (list, dict)) else job, key, v)
-        for v in values
-    ]
+    return [_job_value(job, key, v) for v in values]
 
 
 @settings(max_examples=200, deadline=None)
 @given(
     key=st.sampled_from(_APART_KEYS),
-    values=st.lists(_APART_VALUES, min_size=1, max_size=4),
+    values=st.lists(_APART_SCALARS, min_size=1, max_size=4),
 )
-@example(key="dd.k", values=[{"q": 1}, 5])
-@example(key="dd", values=[{"q": 1}, {"k": 2}])
-@example(key="refd.p", values=[{"a": 1}])
+@example(key="dd.k", values=[5, "x"])
+@example(key="refd.p", values=[1])
 @example(key="msub.a", values=[2])
-@example(key="holds", values=[{"sub": {"a": 1}}, {"sub": {"a": "1"}}])  # N6
-@example(key="rel", values=[{"sub": {"a": 1}}, {"sub": {"b": "t"}}])
-@example(key="inner", values=[{"a": 2}, {"b": "t"}])
-@example(key="an", values=[{"a": 1}, {"b": 2}])
-@example(key="opt_d", values=[{"k": 1}, {"k": 2}])
+@example(key="maybe.a", values=[1, None])
+@example(key="holds.sub.a", values=[1, "1"])
+@example(key="rel.sub", values=["t", None])
+@example(key="inner", values=[None, 1])
+@example(key="opt_d.k", values=[1, "x"])
 def test_a_value_written_apart_reads_as_in_a_copy_of_the_whole_config(key, values):
-    """Each value the guard writes into a copy of the swept key's parent
-    (`_as_jobs_take`) reads as it does in a copy of the whole composed
-    config, which the write never changes: whatever the key's path goes
-    through (a typed field, a structured node, None, a missing value, a
-    list, an interpolation) and whatever the values (scalars written in
-    turn, lists and dicts that merge into what the key held).
+    """Each scalar the guard writes, in turn, into a copy of the swept key's
+    parent (`_as_jobs_take`) reads as it does written in turn into a copy of
+    the whole composed config, which the write never changes, whatever the
+    key's path goes through (a typed field, a structured node, None, a
+    missing value, a list, an interpolation). A list or a dict, which would
+    merge into what the key holds, the guard compares only as written
+    (round 16).
 
     Regression: unreleased (round 14, M7): the copy was of the whole
-    config, once per list or dict value. (Round 15, N6): a top-level key
-    was written into a root holding it alone, where an interpolation inside
-    its default no longer resolved, so a dict merged through it was read
-    untyped."""
+    config, once per list or dict value."""
     from omegaconf import OmegaConf
 
     from mushin.workflows import _as_jobs_take
@@ -955,8 +977,9 @@ class _Holding(MultiRunMetricsWorkflow):
 @pytest.mark.parametrize(
     "type_, default, sweep",
     [
-        # OmegaConf 2.3: AttributeError merging a dict into None.
-        (Optional[dict[str, int]], None, {"holder": [{"k": 1}, {"k": 2}]}),  # noqa: UP045
+        # OmegaConf 2.3: AttributeError merging a dict into None, which the
+        # check on swept strings does for a string that reads as one.
+        (Optional[dict[str, int]], None, {"holder": ["{k: 1}", "x"]}),  # noqa: UP045
         # OmegaConf 2.3: AssertionError writing a key under None.
         (Optional[_Inner], None, {"holder.a": [1, 2]}),  # noqa: UP045
         # OmegaConf 2.4: AttributeError writing a key under a missing value.
@@ -966,15 +989,16 @@ class _Holding(MultiRunMetricsWorkflow):
 def test_a_sweep_omegaconf_cannot_write_previews_and_fails_in_launch(
     tmp_path, monkeypatch, type_, default, sweep
 ):
-    """A sweep whose values OmegaConf fails to write into its field (a dict
-    merged into an ``Optional[dict]`` field holding None, a key written
-    under an optional structured field holding None or under a missing
-    one) previews in a dry run, and a real run reaches `launch`, where
-    Hydra writes each job's override so (and fails there where OmegaConf
-    raises), as before run() wrote each value. OmegaConf raises some of
-    these as errors outside its own (an AttributeError, an
-    AssertionError), which the guard takes as a value its field does not
-    take.
+    """A sweep whose values OmegaConf fails to write into its field (a
+    swept string that reads as a dict, merged into an ``Optional[dict]``
+    field holding None by the check on swept strings; a key written under
+    an optional structured field holding None or under a missing one, by
+    the guard on values that reach the task as one) previews in a dry run,
+    and a real run reaches `launch`, where Hydra writes each job's override
+    so (and fails there where OmegaConf raises), as before run() wrote each
+    value. OmegaConf raises some of these as errors outside its own (an
+    AttributeError, an AssertionError), which run() takes as a value its
+    field does not take.
 
     Regression: unreleased (round 14, M6): run() raised them from the
     guard, on a dry run too."""

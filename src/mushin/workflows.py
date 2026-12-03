@@ -380,7 +380,8 @@ def _job_value(cfg: Any, key: str, value: Any) -> Any:
         return OmegaConf.select(cfg, key)
     except (
         OmegaConfBaseException,
-        # OmegaConf 2.3 merging a dict into an `Optional[dict]` or optional
+        # OmegaConf 2.3 merging a dict (a swept string that reads as one, in
+        # the check on swept strings) into an `Optional[dict]` or optional
         # structured field holding None (2.4 merges it); OmegaConf 2.4
         # writing a key under a structured field whose value is missing.
         AttributeError,
@@ -393,11 +394,10 @@ def _job_value(cfg: Any, key: str, value: Any) -> Any:
 
 def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     """The part of ``cfg`` a write at ``key`` can change, and ``key`` as
-    that part holds it: what the guard copies to write a swept value into
-    (`_job_value`), apart from ``cfg`` and from the axis's other values, at
-    the cost of the swept key's parent node, not of the whole config, which
-    a sweep of many list or dict values copied once per value (round 14,
-    M7). Never written itself: only its copies are.
+    that part holds it: what the guard copies, once per axis, to write a
+    swept scalar into (`_job_value`), apart from ``cfg`` and from the other
+    axes, at the cost of the swept key's parent node, not of the whole
+    config (round 14, M7). Never written itself: only its copies are.
 
     The parent is the node `OmegaConf.update` writes into, reached as it
     reaches it, through each container on the key's path. A step it would
@@ -407,11 +407,11 @@ def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     or a key that holds one, could lead the write elsewhere in ``cfg``, so
     the part is then the whole config. A nested node's copy keeps its link
     to ``cfg`` (OmegaConf's deepcopy keeps a node's parent), so it inherits
-    the flags it has there and its interpolations resolve as in ``cfg``; for
-    a top-level key, the part is a copy of the config's root holding that
-    key alone, unless the key's own default holds an interpolation anywhere
-    inside it (``{'sub': '${shared}'}``), which a dict merged into it
-    resolves, and which only the whole config resolves (round 15, N6)."""
+    the flags it has there; for a top-level key, the part is a copy of the
+    config's root holding that key alone. A scalar replaces what the key
+    held, so what it held, interpolations included, does not change how the
+    scalar reads; a list or dict would merge into it, and the guard leaves
+    such an axis to the check of values as written (round 16)."""
     from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
     parts = key.split(".")
@@ -436,10 +436,6 @@ def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     rest = ".".join(parts[depth:])
     if depth:
         return node, rest
-    if parts[0] in cfg.keys() and not OmegaConf.is_missing(cfg, parts[0]):
-        top = cfg[parts[0]]
-        if isinstance(top, (DictConfig, ListConfig)) and _interpolates(top):
-            return cfg, key
     root = copy.deepcopy(cfg)
     with open_dict(root):
         for other in [k for k in root.keys() if k != parts[0]]:
@@ -447,37 +443,15 @@ def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     return root, rest
 
 
-def _interpolates(node: Any) -> bool:
-    """Whether the OmegaConf container ``node`` holds an interpolation
-    anywhere inside it, unresolved (a missing value is none)."""
-    from omegaconf import DictConfig, ListConfig, OmegaConf
-
-    keys = range(len(node)) if isinstance(node, ListConfig) else list(node.keys())
-    for k in keys:
-        if OmegaConf.is_interpolation(node, k):
-            return True
-        if OmegaConf.is_missing(node, k):
-            continue
-        child = node[k]
-        if isinstance(child, (DictConfig, ListConfig)) and _interpolates(child):
-            return True
-    return False
-
-
 def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
-    """Each of ``values``, swept at ``key``, as its job's config holds it
-    (`_job_value`), written apart from ``cfg``, into copies of the key's
-    parent node (`_key_apart`): one for the scalars, each of which
-    replaces what the last left, and one for each list or dict, which
-    merges into what the key held before, as its job's does."""
+    """Each of ``values``, scalars swept at ``key``, as its job's config
+    holds it (`_job_value`), written in turn apart from ``cfg``, into one
+    copy of the key's parent node (`_key_apart`): each replaces what the
+    last left, as it replaces the key's default in its job. Never a list or
+    a dict, which would merge into what the last left (round 16)."""
     base, at = _key_apart(cfg, key)
     job_cfg = copy.deepcopy(base)
-    return [
-        _job_value(
-            copy.deepcopy(base) if isinstance(v, (list, dict)) else job_cfg, at, v
-        )
-        for v in values
-    ]
+    return [_job_value(job_cfg, at, v) for v in values]
 
 
 class _TargetDirs(multirun):
@@ -5680,9 +5654,8 @@ class BaseWorkflow:
                 # a dict an interpolation there names included); `++` merges
                 # it with struct mode off, adding such a key, as `+` does
                 # onto a key that holds a value. So each job takes a dict as
-                # the duplicate guard writes it (`_job_value`), and as run()
-                # wrote it onto a field whose default a factory makes, while
-                # it took that field for absent and wrote `+` (9331d5a).
+                # run() wrote it onto a field whose default a factory makes,
+                # while it took that field for absent and wrote `+` (9331d5a).
                 prefix = "++"
 
             if isinstance(v, multirun):
@@ -6096,7 +6069,15 @@ class BaseWorkflow:
         # every reader key a cell: None and 'None' are one cell, x=None. An
         # axis holding an interpolation, which each job resolves for itself,
         # or a value its job cannot parse or its field does not take (which
-        # fail in their jobs), is left as is.
+        # fail in their jobs), is left as is. So is an axis holding a list or
+        # a dict, compared only as written (the check over the parsed grid,
+        # above): its job merges each into what the key holds, its type's
+        # defaults and their interpolations included, and reading what that
+        # merge makes took a copy of the config per value (round 14, M7) and
+        # the config's whole context, which only the job's compose has (round
+        # 15, N6; round 16, P1, P4, P5). Two that their jobs merge into one
+        # value read as one cell, the last of its jobs, in every reader, as a
+        # sweep that ran with two such values does.
         # After run()'s refusals of a swept '???' and of a swept string that
         # would not reach the task as written, whose messages say more (a
         # 'null' beside 'None' reaches the task as None, which keys as
@@ -6118,7 +6099,9 @@ class BaseWorkflow:
             k: pairs
             for k, pairs in reached.items()
             if not any(
-                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
+                r is _UNPARSED
+                or (isinstance(r, str) and _holds_interpolation(r))
+                or isinstance(r, (list, dict))
                 for _, r in pairs
             )
             and len(pairs) > 1

@@ -249,10 +249,14 @@ list of values, and every combination is one cell.
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
-  before launch, as a repeated value is. A sweep that ran with two such
-  values (from an earlier mushin) reads as that one cell in every reader,
-  with one row: the cell is the last of its jobs, as the sweep's manifest
-  lists it.
+  before launch, as a repeated value is. Lists and dicts are compared as
+  written: each job merges a swept dict into what the key holds, so two that
+  their jobs merge into one value
+  (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
+  a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
+  values that reach the task as one (from an earlier mushin), reads as that
+  one cell in every reader, with one row: the cell is the last of its jobs,
+  as the sweep's manifest lists it.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
