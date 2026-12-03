@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 """HydraDDP end to end: each test launches a real second rank as a child
-process (`python -m mushin.lightning._pl_main`), from the job's saved config.
+process (`python <mushin>/lightning/_pl_main.py`), from the job's saved
+config.
 
 The two ranks run on two GPUs where the host has them, and otherwise on the
 CPU, where Lightning runs DDP over gloo; mushin's launcher has no CUDA code,
@@ -48,8 +49,10 @@ FORMS_WITHIN = 90
 
 @pytest.fixture(autouse=True)
 def _ranks_can_import_the_test_callbacks(monkeypatch):
-    """A child rank imports `_ddp_tasks` by name. It inherits os.environ but
-    not pytest's `pythonpath`, so put tests/ on its PYTHONPATH."""
+    """A driver a test runs as a process of its own imports `_ddp_tasks` by
+    name. It inherits os.environ but not pytest's `pythonpath`, so put
+    tests/ on its PYTHONPATH (a child rank has tests/ through rank 0's
+    sys.path too)."""
     path = [str(TESTS), os.environ.get("PYTHONPATH", "")]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
 

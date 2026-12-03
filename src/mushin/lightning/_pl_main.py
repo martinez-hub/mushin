@@ -3,11 +3,29 @@
 # SPDX-License-Identifier: MIT
 
 """
-This script is called from `mushin.lightning.launchers.HydraDDP
+This script is called from `mushin.lightning.launchers.HydraDDP`, run as a
+file (`launchers._PL_MAIN`) in each rank past the first.
 """
 
-import logging
+# Rank 0's sys.path, whole and in its order, which HydraDDP and HydraFSDP hand
+# on in `MUSHIN_PL_SYS_PATH` (`launchers.SYS_PATH_ENV`, `launchers._sys_path_env`),
+# set before anything else is imported: every module this rank imports,
+# mushin, Lightning and the user's own among them, then resolves as it did on
+# rank 0. Hence the imports after it.
+# ruff: noqa: E402
+import json
 import os
+import sys
+
+_RANK_0_SYS_PATH = os.environ.get("MUSHIN_PL_SYS_PATH")
+if _RANK_0_SYS_PATH:
+    _RANK_0_SYS_PATH = json.loads(_RANK_0_SYS_PATH)
+    if isinstance(_RANK_0_SYS_PATH, str):  # too long for one variable: its file
+        with open(_RANK_0_SYS_PATH, encoding="utf-8") as _file:
+            _RANK_0_SYS_PATH = json.load(_file)
+    sys.path[:] = _RANK_0_SYS_PATH
+
+import logging
 
 import hydra
 from pytorch_lightning import LightningDataModule, LightningModule, Trainer

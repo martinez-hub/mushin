@@ -6,7 +6,7 @@
 
 `HydraDDP` re-launches every rank beyond the first as a fresh interpreter:
 
-    python -m mushin.lightning._pl_main -cp <job>/.hydra -cn config.yaml ...
+    python <mushin>/lightning/_pl_main.py -cp <job>/.hydra -cn config.yaml ...
 
 That child re-composes the config from disk, re-configures Hydra job logging,
 and re-instantiates the Trainer/module/datamodule. It is the part of the DDP
@@ -39,6 +39,7 @@ from hydra_zen import builds, launch, make_config
 from pytorch_lightning import Trainer
 
 from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+from mushin.lightning import launchers
 from mushin.testing.lightning import SimpleDataModule, SimpleLightningModule
 
 # CPU-only and deliberately tiny: `fast_dev_run` runs a single batch through
@@ -98,8 +99,7 @@ def _run_child(job: Path, tmp_path: Path, *, entry: str = "fit"):
     }[entry]
     command = [
         sys.executable,
-        "-m",
-        "mushin.lightning._pl_main",
+        launchers._PL_MAIN,
         "-cp",
         str(job / ".hydra"),
         "-cn",

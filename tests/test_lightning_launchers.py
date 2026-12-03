@@ -397,15 +397,23 @@ def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("entry", [None, "testing", "predicting", "validating"])
 def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
-    """The child rank's argv: the entry module, the job's saved config, one
-    flag per Trainer entry point (only ``entry`` true; none for fit), the
-    local rank, then the job's Hydra settings."""
+    """The child rank's argv: this interpreter, in its UTF-8 mode where it
+    has it, the entry point run as a file (``-m`` would import the
+    ``mushin.lightning`` package before ``_pl_main`` sets rank 0's sys.path),
+    the job's saved config, one flag per Trainer entry point (only ``entry``
+    true; none for fit), the local rank, then the job's Hydra settings."""
     captured = _run_subprocess_call_in_hydra_job(
         monkeypatch, tmp_path, [], **({entry: True} if entry else {})
     )
-    cmd = captured["command"]
-    assert cmd[:4] == [sys.executable, "-m", "mushin.lightning._pl_main", "-cp"]
-    assert cmd[5:11] == [
+    options = ["-X", "utf8"] if sys.flags.utf8_mode else []
+    assert captured["command"][: len(options) + 3] == [
+        sys.executable,
+        *options,
+        str(Path(launchers.__file__).with_name("_pl_main.py")),
+        "-cp",
+    ]
+    cmd = captured["command"][len(options) + 3 :]  # past `-cp`
+    assert cmd[1:7] == [
         "-cn",
         "config.yaml",
         f"++pl_testing={'true' if entry == 'testing' else 'false'}",
@@ -413,10 +421,10 @@ def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
         f"++pl_validating={'true' if entry == 'validating' else 'false'}",
         "++pl_local_rank=1",
     ]
-    assert cmd[11].startswith("hydra.run.dir=")
-    assert cmd[12] == "hydra.output_subdir=.pl_hydra_rank_5"
-    assert cmd[13].startswith("hydra.job.name=")
-    assert len(cmd) == 14
+    assert cmd[7].startswith("hydra.run.dir=")
+    assert cmd[8] == "hydra.output_subdir=.pl_hydra_rank_5"
+    assert cmd[9].startswith("hydra.job.name=")
+    assert len(cmd) == 10
 
 
 def test_subprocess_call_gives_the_child_mushins_node_limit(monkeypatch, tmp_path):

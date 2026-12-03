@@ -877,24 +877,10 @@ def test_a_child_that_exits_before_the_group_exists_is_said_at_once(
         assert "`timeout` (1800 s)" in said[0]
 
 
-def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
-    """The child ranks `_subprocess_call` starts get, ahead of their
-    PYTHONPATH, the dirs rank 0 imports from beyond its interpreter's own:
-    ``""`` and a relative entry resolved against the dir the job was
-    launched from (Hydra's ``runtime.cwd``), not the job dir rank 0 is in;
-    not its stdlib, nor its own or the user's site-packages; then the
-    PYTHONPATH rank 0 was given, split, each entry once. And rank 0's pid.
-
-    Regression: unreleased (found in review): a module next to the user's
-    script, notebook or ``python -c`` could not be imported by a child,
-    which failed before it joined the process group, leaving rank 0 in the
-    rendezvous for the strategy's ``timeout``; then ``""`` was resolved
-    against the job dir, the interpreter's own dirs were handed on (to any
-    other Python a rank starts), and the given PYTHONPATH was passed twice
-    (past the system's limit on one variable, for a long one)."""
-    import site
-    import sys
-
+def _child_env(monkeypatch, launch, job, output_subdir=None) -> dict:
+    """The environment `_subprocess_call` starts a child rank with (Popen
+    captured), in a job whose output dir is ``job``, launched from
+    ``launch``, with run() changed into the job's dir."""
     import mushin.lightning.launchers as L
 
     got = {}
@@ -902,25 +888,11 @@ def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
     def popen(command, env=None, cwd=None):
         got["env"] = env
 
-    launch, job, user = tmp_path / "launch", tmp_path / "job", tmp_path / "user"
-    for path in (launch, job, user):
-        path.mkdir()
-    monkeypatch.chdir(job)  # as run() changes into the job's dir
-    interpreters = [
-        os.path.join(sys.base_prefix, "lib", "python3.x"),
-        os.path.join(sys.prefix, "lib", "site-packages"),
-        sys.base_prefix,
-        *site.getsitepackages(),
-        site.getusersitepackages(),
-    ]
-    monkeypatch.setattr(
-        sys, "path", ["", *interpreters[:2], "lib", str(user), *interpreters[2:]]
-    )
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["given", "", str(user), "given"]))
+    monkeypatch.chdir(job)
     hydra = mock.MagicMock()
     hydra.runtime.output_dir = str(job)
     hydra.runtime.cwd = str(launch)
-    hydra.output_subdir = None
+    hydra.output_subdir = output_subdir
     with (
         mock.patch.object(L.subprocess, "Popen", popen),
         mock.patch.object(L.HydraConfig, "get", lambda: hydra),
@@ -930,15 +902,169 @@ def test_a_child_rank_imports_what_rank_0_imports(monkeypatch, tmp_path):
         ),
     ):
         L._subprocess_call(1, 1, testing=False, predicting=False, stage="s1")
-    paths = got["env"]["PYTHONPATH"].split(os.pathsep)
-    assert paths == [str(launch), str(launch / "lib"), str(user), "given"]
-    assert got["env"][L.RANK_0_PID_ENV] == str(os.getpid())
+    return got["env"]
+
+
+@pytest.mark.parametrize("pythonpath", [None, os.pathsep.join(["given", "", "given"])])
+def test_a_child_rank_gets_rank_0s_sys_path_whole_and_in_order(
+    monkeypatch, tmp_path, pythonpath
+):
+    """A child rank is handed rank 0's sys.path, every entry in rank 0's
+    order, a duplicate, a dir under the interpreter's prefix and one whose
+    name holds the path separator included, with ``""`` and a relative
+    entry resolved against the dir the job was launched from (Hydra's
+    ``runtime.cwd``), not the job dir rank 0 is in; a relative entry that
+    names nothing there (setuptools' mark for its editable finder's path
+    hook) as it is; an entry that is not a string, which imports skip, is
+    left out. Its PYTHONPATH is rank 0's, as it is. And rank 0's pid.
+
+    Regression: unreleased (found in review): a module next to the user's
+    script, notebook or ``python -c`` could not be imported by a child;
+    then the dirs judged the user's went ahead of the child's stdlib (a
+    notebook's ``random.py`` shadowed it), a project under the
+    interpreter's prefix (``/usr/src/app``) was dropped, and the
+    interpreter's own dirs, named through a symlink, reached the PYTHONPATH
+    of every Python a rank started."""
+    import json
+    import sys
+
+    import mushin.lightning.launchers as L
+
+    launch, job, user = tmp_path / "launch", tmp_path / "job", tmp_path / "user"
+    for path in (launch / "lib", job, user):
+        path.mkdir(parents=True)
+    stdlib = os.path.join(sys.base_prefix, "lib", "python3.x")
+    project = os.path.join(sys.prefix, "src", "app")
+    odd = str(user / f"a{os.pathsep}b")
+    hook = "__editable__.a_pkg-1.0.finder.__path_hook__"
+    # As IPython orders it: the working dir as "" after the stdlib.
+    path = [stdlib, "", project, "lib", str(user), odd, stdlib, hook, Path("x")]
+    monkeypatch.setattr(sys, "path", path)
+    if pythonpath is None:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    else:
+        monkeypatch.setenv("PYTHONPATH", pythonpath)
+    env = _child_env(monkeypatch, launch, job)
+    assert json.loads(env[L.SYS_PATH_ENV]) == [
+        stdlib,
+        str(launch),
+        project,
+        str(launch / "lib"),
+        str(user),
+        odd,
+        stdlib,
+        hook,
+    ]
+    assert env.get("PYTHONPATH") == pythonpath
+    assert env[L.RANK_0_PID_ENV] == str(os.getpid())
+
+
+def test_a_sys_path_too_long_for_a_variable_goes_in_a_file(monkeypatch, tmp_path):
+    """Past the length one environment variable holds on every platform,
+    rank 0's sys.path goes in a file beside the job's saved config, named by
+    what it holds, which the variable names; the next rank's start finds it
+    written and leaves it as it is (an earlier rank may be reading it).
+
+    Regression: unreleased (found in review): a long sys.path (a Bazel
+    bootstrap's) passed the system's limit on one variable, and no rank
+    could start (E2BIG)."""
+    import json
+    import sys
+
+    import mushin.lightning.launchers as L
+
+    launch, job = tmp_path / "launch", tmp_path / "job"
+    (job / ".hydra").mkdir(parents=True)
+    (launch / f"dir-{'x' * 40}").mkdir(parents=True)
+    monkeypatch.setattr(sys, "path", ["", f"dir-{'x' * 40}"])
+    monkeypatch.setattr(L, "_SYS_PATH_ENV_LIMIT", 40)
+    file = json.loads(_child_env(monkeypatch, launch, job, ".hydra")[L.SYS_PATH_ENV])
+    assert Path(file).parent == job / ".hydra"
+    expected = [str(launch), str(launch / f"dir-{'x' * 40}")]
+    assert json.loads(Path(file).read_text(encoding="utf-8")) == expected
+    Path(file).write_text(json.dumps(expected) + "\n", encoding="utf-8")
+    again = _child_env(monkeypatch, launch, job, ".hydra")[L.SYS_PATH_ENV]
+    assert json.loads(again) == file
+    assert Path(file).read_text(encoding="utf-8").endswith("\n")
+    assert sorted(p.name for p in (job / ".hydra").iterdir()) == [Path(file).name]
+
+
+@pytest.mark.parametrize("form", ["variable", "file"])
+def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
+    monkeypatch, tmp_path, form
+):
+    """``_pl_main``, as a child rank runs it, sets the sys.path handed on
+    (in the variable, or in the file it names) as its own before it imports
+    anything else: mushin itself comes from the first dir of rank 0's
+    sys.path that holds it, here a copy of the package, not from where the
+    child's own sys.path finds it.
+
+    Regression: unreleased (found in review): the child's own sys.path
+    stood until its Python had imported its stdlib, so a notebook's dir
+    handed on ahead of it shadowed the stdlib's modules."""
+    import json
+    import shutil
+    import sys
+
+    import mushin
+    import mushin.lightning.launchers as L
+
+    copy = tmp_path / "rank0"
+    shutil.copytree(
+        Path(mushin.__file__).parent,
+        copy / "mushin",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    # Absolute entries only, which are handed on as they are.
+    path = [
+        str(copy),
+        *(p for p in sys.path if isinstance(p, str) and os.path.isabs(p)),
+    ]
+    monkeypatch.setattr(sys, "path", path)
+    if form == "file":
+        monkeypatch.setattr(L, "_SYS_PATH_ENV_LIMIT", 0)
+    value = L._sys_path_env(str(tmp_path), str(tmp_path))
+    monkeypatch.undo()
+    assert isinstance(json.loads(value), str) is (form == "file")
+    probe = (
+        "import json, runpy, sys\n"
+        "runpy.run_path(sys.argv[1], run_name='rank')\n"
+        "print('PROBE ' + json.dumps([sys.path, sys.modules['mushin'].__file__]))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe, L._PL_MAIN],
+        cwd=tmp_path,
+        env={**os.environ, L.SYS_PATH_ENV: value},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    lines = [x for x in done.stdout.splitlines() if x.startswith("PROBE ")]
+    assert lines, done.stdout + done.stderr
+    child_path, child_mushin = json.loads(lines[0][len("PROBE ") :])
+    assert child_path == path
+    assert Path(child_mushin).parent == copy / "mushin"
 
 
 _FROM_A_PYTHON_C_DRIVER = """
+import sys
+
+# As `python -c` has it: the working dir only as "", first. As IPython and a
+# notebook's kernel have it ("ipython"): "" after the stdlib, just before the
+# first site-packages, so that a file next to the notebook named like a
+# stdlib module (`random.py`, `statistics.py` here) shadows nothing.
+assert sys.path[0] == "", sys.path[:2]
+if sys.argv[1] == "ipython":
+    sys.path.remove("")
+    sites = [i for i, p in enumerate(sys.path) if "site-packages" in p]
+    sys.path.insert(sites[0] if sites else len(sys.path), "")
+# A relative entry the user added.
+sys.path.append("lib")
+
 import json
 import math
-import sys
 from datetime import timedelta
 
 from hydra_zen import builds, make_config
@@ -947,11 +1073,6 @@ from pytorch_lightning import Trainer
 from mushin import multirun
 from mushin.lightning import HydraDDP
 from mushin.workflows import MultiRunMetricsWorkflow
-
-# As `python -c`, IPython and a notebook's kernel have it: the working dir
-# only as "" (the launch dir), and a relative entry the user added.
-assert sys.path[0] == "", sys.path[:2]
-sys.path.append("lib")
 from usermods_r13 import UserModule
 
 
@@ -981,34 +1102,78 @@ val = wf.to_xarray()["val"].values.tolist()
 print("VAL", json.dumps([None if math.isnan(v) else v for v in val]))
 """
 
+#: The module the driver's config names, next to the driver. In a child
+#: rank, it records the PYTHONPATH another Python it starts is given.
+_USER_MODULE = """
+import os
+import subprocess
+import sys
+from pathlib import Path
 
-def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path):
+from mushin.lightning.launchers import CHILD_RANK_ENV
+from mushin.testing.lightning import SimpleLightningModule
+
+
+class UserModule(SimpleLightningModule):
+    def __init__(self):
+        import libmods_r13  # through the relative entry
+
+        super().__init__()
+        if CHILD_RANK_ENV in os.environ:
+            seen = subprocess.run(
+                [sys.executable, "-c", "import os; print(os.environ['PYTHONPATH'])"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            Path(os.environ["SEEN_PYTHONPATH"]).write_text(seen, encoding="utf-8")
+"""
+
+#: A file named like a stdlib module, which breaks any process that imports
+#: it in the stdlib's place.
+_SHADOW = "raise ImportError('the stdlib module, shadowed by {name}.py')\n"
+
+
+@pytest.mark.parametrize("order", ["python -c", "ipython"])
+def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path, order):
     """A module next to a driver run as ``python -c`` (whose sys.path holds
     the working dir only as ``""``, as IPython and a notebook's kernel do),
     and one from a relative entry the driver added, import in the child
     ranks too, though ``run()`` has changed into the job's dir: both resolve
-    against the dir the job was launched from.
+    against the dir the job was launched from. Where ``""`` comes after the
+    stdlib, as IPython puts it, a file next to the driver named like a
+    stdlib module shadows nothing in the child either. Another Python a
+    child rank starts gets the user's PYTHONPATH, as it is.
 
     Regression: unreleased (found in review): they resolved against the job
     dir, the child could not import the module, and the cell failed at the
-    strategy's ``timeout``."""
+    strategy's ``timeout``; then the driver's dir went ahead of the child's
+    stdlib, and a ``random.py`` beside a notebook broke every child rank."""
     import json
-    import subprocess
     import sys
 
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib" / "libmods_r13.py").write_text("SCALE = 1\n", encoding="utf-8")
-    (tmp_path / "usermods_r13.py").write_text(
-        "from mushin.testing.lightning import SimpleLightningModule\n\n\n"
-        "class UserModule(SimpleLightningModule):\n"
-        "    def __init__(self):\n"
-        "        import libmods_r13  # through the relative entry\n\n"
-        "        super().__init__()\n",
-        encoding="utf-8",
-    )
+    (tmp_path / "usermods_r13.py").write_text(_USER_MODULE, encoding="utf-8")
+    if order == "ipython":
+        for name in ("random", "statistics"):
+            (tmp_path / f"{name}.py").write_text(
+                _SHADOW.format(name=name), encoding="utf-8"
+            )
+    (tmp_path / "own").mkdir()
+    # The user's PYTHONPATH: one dir of their own, after any this process
+    # was given (the mushin under test, where it is not the installed one).
+    given = [os.environ.get("PYTHONPATH"), str(tmp_path / "own")]
+    pythonpath = os.pathsep.join(p for p in given if p)
+    seen = tmp_path / "seen_pythonpath.txt"
     done = subprocess.run(
-        [sys.executable, "-c", _FROM_A_PYTHON_C_DRIVER],
+        [sys.executable, "-c", _FROM_A_PYTHON_C_DRIVER, order],
         cwd=tmp_path,
+        env={
+            **os.environ,
+            "PYTHONPATH": pythonpath,
+            "SEEN_PYTHONPATH": str(seen),
+        },
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1018,6 +1183,106 @@ def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path):
     lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
     assert lines, done.stdout + done.stderr
     assert json.loads(lines[0][len("VAL ") :]) == [1.0], done.stdout + done.stderr
+    assert seen.read_text(encoding="utf-8") == pythonpath
+
+
+#: A sweep of one HydraDDP job on two CPU ranks, whose module (next to the
+#: script) logs a line holding `é` and an emoji on every rank, through
+#: Hydra's job logging, into the job's log both ranks write.
+_EVERY_RANK_LOGS = """
+import locale
+import sys
+from datetime import timedelta
+
+from hydra_zen import builds, make_config
+from pytorch_lightning import Trainer
+
+from mushin import multirun
+from mushin.lightning import HydraDDP
+from mushin.workflows import MultiRunMetricsWorkflow
+from logsmods_r14 import LogsOnEveryRank
+
+
+class Predicts(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer, module, seed):
+        trainer.predict(module)
+        return dict(val=float(seed))
+
+
+trainer = builds(
+    Trainer,
+    accelerator="cpu",
+    devices=2,
+    # Above a rank's start and its connect to rank 0's store, which the
+    # rendezvous waits for within it (more than 30 s on CI's macOS runners).
+    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
+    logger=False,
+    enable_progress_bar=False,
+    enable_checkpointing=False,
+    limit_predict_batches=2,
+    hydra_convert="all",
+)
+wf = Predicts(make_config(trainer=trainer, module=builds(LogsOnEveryRank)))
+wf.run(seed=multirun([1]), working_dir=sys.argv[1])
+print("LOCALE", locale.getpreferredencoding(False))
+"""
+
+_LOGS_ON_EVERY_RANK = """
+import logging
+
+from mushin.testing.lightning import SimpleLightningModule
+
+
+class LogsOnEveryRank(SimpleLightningModule):
+    def on_predict_start(self):
+        logging.getLogger("task").info(
+            "rank %d: accent \\u00e9, tip \\U0001f4a1", self.global_rank
+        )
+"""
+
+
+@pytest.mark.parametrize("how", ["-X utf8", "PYTHONUTF8=1"])
+def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
+    """Under a locale whose encoding is not UTF-8 (ASCII, as `C` gives,
+    standing in for Windows' code page before Python 3.15), a HydraDDP
+    job's log holds the line every rank logs with a character the locale
+    lacks, when rank 0 runs in Python's UTF-8 mode: by ``-X utf8``, which
+    the ranks it starts are given, or by ``PYTHONUTF8=1``, which they
+    inherit. No line is dropped with a "--- Logging error ---" message.
+
+    Regression: unreleased (found in review): with ``-X utf8``, the job's
+    log held rank 0's line only; rank 1, not in UTF-8 mode, dropped its
+    own."""
+    import sys
+
+    (tmp_path / "logsmods_r14.py").write_text(_LOGS_ON_EVERY_RANK, encoding="utf-8")
+    script = tmp_path / "every_rank_logs.py"
+    script.write_text(_EVERY_RANK_LOGS, encoding="utf-8")
+    flag = how == "-X utf8"
+    done = subprocess.run(
+        [sys.executable, *(["-X", "utf8"] if flag else []), str(script), "sweep"],
+        cwd=tmp_path,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("LC_")},
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONUTF8": "0" if flag else "1",
+            "PYTHONIOENCODING": "utf-8",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=900,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "locale utf-8" in done.stdout.lower(), done.stdout
+    assert "Logging error" not in done.stdout + done.stderr
+    log = (tmp_path / "sweep" / "0" / "mushin_workflow.log").read_bytes()
+    for rank in (0, 1):
+        line = f"rank {rank}: accent é, tip \U0001f4a1"
+        assert line in log.decode("utf-8"), log.decode("utf-8", "replace")
 
 
 _GROUP_NAME_CONTRACT = """

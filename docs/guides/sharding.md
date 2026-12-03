@@ -65,6 +65,31 @@ the module to the rank's GPU first). On any device but CUDA, `HydraFSDP`
 refuses a run of more than one rank as its stage starts; `HydraDDP`
 shares rank 0's module states on any device.
 
+## How the other ranks start
+
+On a single node, rank 0 (the process the job runs in) starts each other
+rank as a Python process of its own, with the same interpreter, in the
+job's output dir. Before that rank imports anything else, it takes rank 0's
+`sys.path` as its own, whole and in rank 0's order, so it imports what rank
+0 imports, from where rank 0 does: a module in a file next to your script,
+notebook or `python -c` included (a `""` entry, as `python -c`, IPython and
+a notebook's kernel hold the working dir, and a relative entry are taken
+from the dir you launched the job from). A notebook's dir stays where
+IPython puts it, after the standard library, so a file there named like a
+standard-library module (`random.py`) shadows nothing. The rank's
+`PYTHONPATH` is yours, unchanged, so another Python it starts gets yours
+only.
+
+A rank rank 0 starts runs in Python's UTF-8 mode when rank 0 does
+(`python -X utf8`, or `PYTHONUTF8=1`, which it inherits). Every rank logs
+to the job's log, `<job_name>.log`, through Hydra's job logging, which a
+rank rank 0 starts configures as Hydra does by default: an override of
+`hydra.job_logging`, such as
+`+hydra.job_logging.handlers.file.encoding=utf-8`, reaches rank 0's log
+handler only. Where the locale's encoding lacks a character the ranks log
+(on Windows before Python 3.15), run Python in UTF-8 mode for the job's log
+to hold every rank's lines.
+
 ## Rank-launch stagger
 
 `HydraDDP`/`HydraFSDP` wait 1 second between spawning each child rank (it
@@ -121,12 +146,9 @@ Lightning's, which SIGKILLs it.
   cell) forms its group as usual: torch counts the process groups it names,
   a failed rendezvous advances that count without giving it back, and the
   next group would then be named apart from its ranks' and never form, so
-  mushin sets the count back. The ranks rank 0 starts run in the job's
-  output dir, so they get the dirs rank 0 imports from ahead of their own
-  `PYTHONPATH`, and import what it imports: a module in a file next to your
-  script, notebook or `python -c` (its `""` entry, and a relative one, are
-  taken from the dir you launched the job from), not the interpreter's own
-  stdlib and site-packages dirs, which they have anyway.
+  mushin sets the count back. A module in a file next to your script or
+  notebook is no such case: the ranks import it as rank 0 does
+  ([How the other ranks start](#how-the-other-ranks-start)).
 - A rank that passes the closing step, then exits with an error (a failing
   end hook, a crash at exit), or is still running 60 seconds after the stage
   returned (it is killed): rank 0 names it, by rank and pid, in the error

@@ -4,9 +4,11 @@
 ranks import.
 
 `HydraDDP` starts each rank past the first as a fresh
-`python -m mushin.lightning._pl_main`, which builds the Trainer from the
+`python <mushin>/lightning/_pl_main.py`, which builds the Trainer from the
 job's saved config, so a class that config names must be importable there by
-name (the test puts tests/ on the ranks' PYTHONPATH).
+name: through rank 0's sys.path, which the rank takes as its own (pytest's
+`pythonpath` puts tests/ on it), or the PYTHONPATH a test gives a driver it
+runs as a process of its own.
 """
 
 from __future__ import annotations
