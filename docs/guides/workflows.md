@@ -267,16 +267,22 @@ list of values, and every combination is one cell.
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
-  before launch, as a repeated value is. Lists and dicts are compared as
-  written: each job merges a swept dict into what the key holds, so two that
-  their jobs merge into one value
+  before launch, as a repeated value is, unless one is written with `${...}`:
+  each job resolves an interpolation for itself, so
+  `lr=multirun(["${base_lr}", 0.1])` runs. Lists and dicts are compared as
+  written, a dict's keys in any order (a dict written twice, in two key
+  orders, is a repeated value): each job merges a swept dict into what the
+  key holds, so two that their jobs merge into one value
   (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
   a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
   values that reach the task as one (from an earlier mushin), reads as that
   one cell, with one row, in every reader of cells (the dataset, `show`, the
   export, `diff`, the MCP server's failures): the cell is the last of its
   jobs, as the sweep's manifest lists it. The MCP server's `get_metrics`,
-  which lists runs rather than cells, lists both jobs.
+  which lists runs rather than cells, lists both jobs. An axis written with
+  `${...}` in any of its values is the exception: each of its values stays
+  a cell of its own in the dataset, so two that reach the task as one are
+  two cells there, and `show` and the export list both.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

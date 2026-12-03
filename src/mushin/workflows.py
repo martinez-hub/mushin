@@ -702,12 +702,32 @@ def _scalar_repr(item: Any) -> Any:
     Unwraps 0-d numpy/torch scalars (as ``_to_override_element`` does) and
     tags the value with its type so ``1`` and ``"1"`` do not compare equal
     while ``1`` and ``1`` do. Those two still key one cell; the check over the
-    parsed grid in ``run`` refuses them.
+    parsed grid in ``run`` refuses them. A dict is keyed by its items in key
+    order (`_in_key_order`), so one dict written in two key orders is one
+    value; anything else as written, so ``[1]`` and ``[1.0]`` are two.
     """
     if array_scalar(item):
         item = item.item()
     # repr keeps the key hashable (list-valued elements) and type-aware.
-    return (type(item).__name__, repr(item))
+    return (type(item).__name__, repr(_in_key_order(item)))
+
+
+def _in_key_order(value: Any) -> Any:
+    """``value`` with every dict in it, inside a list or a tuple too, rebuilt
+    with its items sorted by their keys' repr (which sorts keys of mixed
+    types); a list keeps its order. Two dicts equal in Python, written in
+    two key orders (``{"lr": 0.2, "momentum": 0.5}`` and ``{"momentum": 0.5,
+    "lr": 0.2}``), are one value written twice, which `run()`'s duplicate
+    checks key so, and refuse as a repeated value (round 17, Q4). Only
+    those checks: `combo_key`, which names a cell in its record and the
+    manifest, keeps the order written, so the cells of a sweep written
+    before keep their keys, and a resume of it reuses them."""
+    if isinstance(value, Mapping):
+        items = sorted(value.items(), key=lambda kv: repr(kv[0]))
+        return {k: _in_key_order(v) for k, v in items}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_in_key_order(v) for v in value)
+    return value
 
 
 def _unquote(value: Any) -> Any:
@@ -4987,8 +5007,11 @@ class BaseWorkflow:
         its job, its record, the manifest and every view key it by. An
         element no job ran keeps its written value, which becomes the
         received one once its cell runs.
-        Two elements that received one value are one cell, the first's (a
-        sweep run() refuses, by its duplicate-value guard). Not saved in
+        Two elements that received one value are one cell, the first's:
+        run() refuses such a pair of scalars, by its duplicate-value guard,
+        but two lists or dicts their jobs merge into one value both run (an
+        axis written with ``${...}`` is not read here: its cells key by
+        element). Not saved in
         the manifest: the jobs' records and snapshots give it on every read.
         The per-element coordinates are kept for `_own_grid_keys`."""
         from ._sweep_io import combo_key
@@ -5895,13 +5918,14 @@ class BaseWorkflow:
         # `overrides=["+a=1,1"]` is rejected like a duplicate multirun kwarg is
         # (two cells sharing a combo key silently collapse to the last). Values
         # are keyed by `combo_key`, which holds their text, so two that differ
-        # only in type, such as '1' and 1, are caught too. On parsed values it
+        # only in type, such as '1' and 1, are caught too, a dict in key order
+        # (`_in_key_order`), so one written in two orders too. On parsed values it
         # gives the key of the base `_sanitize_coordinate_for_xarray`; that is
         # not called here, as `BaseWorkflow` does not define it.
         from ._sweep_io import combo_key
 
         for k, vals in axes.items():
-            keys = [combo_key({k: v}) for v in vals]
+            keys = [combo_key({k: _in_key_order(v)}) for v in vals]
             if len(set(keys)) != len(keys):
                 dupes = sorted(
                     {

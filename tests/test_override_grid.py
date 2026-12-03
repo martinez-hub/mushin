@@ -707,6 +707,69 @@ def test_an_axis_holding_a_list_or_a_dict_is_compared_only_as_written(
         _Seen().run(a=multirun([{"k": 1}, {"k": 1}]), dry_run=True)
 
 
+#: The dicts `_Optim`'s task ran with, in order.
+_OPTIM_RAN: list = []
+
+
+class _Optim(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        from omegaconf import OmegaConf
+
+        _OPTIM_RAN.append(OmegaConf.to_container(a) if OmegaConf.is_config(a) else a)
+        return dict(v=1.0)
+
+
+def test_a_dict_written_in_two_key_orders_is_a_repeated_value(tmp_path):
+    """A dict swept twice, its keys written in two orders (at any depth,
+    inside a list or another dict too), is a repeated value, refused before
+    launch from a keyword or a raw sweep as two equal scalars are. A list
+    keeps its order, and a value is compared as written: `[1]` and `[1.0]`,
+    `[1, 2]` and `[2, 1]`, `{"a": 1}` and `{"a": 1.0}` are two values. A
+    cell keeps its key as written (`combo_key`, in its record and the
+    manifest), so the cells of a sweep written before keep theirs, and a
+    resume of it reuses them.
+
+    Regression: unreleased (round 17, Q4): the check as written keyed a dict
+    by its text, in the order written, so the pair ran as two cells, which
+    each job received as one value; round 15's guard, which read each job's
+    value, refused it, and round 16's no longer reads a dict."""
+    from mushin._sweep_io import MANIFEST_FILE
+    from mushin.workflows import _scalar_repr
+
+    nested = {"b": 1, "a": {"y": 2, "x": [3, {"q": 1, "p": 2}]}}
+    reordered = {"a": {"x": [3, {"p": 2, "q": 1}], "y": 2}, "b": 1}
+    assert _scalar_repr(nested) == _scalar_repr(reordered)
+    assert _scalar_repr([1]) != _scalar_repr([1.0])
+    assert _scalar_repr([1, 2]) != _scalar_repr([2, 1])
+    for values in (
+        [{"lr": 0.2, "momentum": 0.5}, {"momentum": 0.5, "lr": 0.2}],
+        [[{"x": 1, "y": 2}], [{"y": 2, "x": 1}]],
+        [nested, reordered],
+    ):
+        with pytest.raises(ValueError, match="`a` has duplicate sweep values"):
+            _Seen().run(a=multirun(values), dry_run=True)
+    with pytest.raises(ValueError, match="`a` has duplicate sweep values"):
+        _Seen().run(
+            overrides=["+a={lr:0.2,momentum:0.5},{momentum:0.5,lr:0.2}"],
+            dry_run=True,
+        )
+    for values in ([[1], [1.0]], [[1, 2], [2, 1]], [{"a": 1}, {"a": 1.0}]):
+        assert _Seen().run(a=multirun(values), dry_run=True)["num_cells"] == 2
+    values = [{"b": 1, "a": 2}, {"b": 3, "a": 4}]
+    wd = tmp_path / "s"
+    _OPTIM_RAN.clear()
+    _Optim().run(a=multirun(values), working_dir=str(wd))
+    assert _OPTIM_RAN == values
+    cells = json.loads((wd / MANIFEST_FILE).read_text(encoding="utf-8"))["cells"]
+    assert sorted(cells) == ["a={'b': 1%2C 'a': 2}", "a={'b': 3%2C 'a': 4}"]
+    _OPTIM_RAN.clear()
+    resumed = _Optim()
+    resumed.run(a=multirun(values), working_dir=str(wd), resume=True)
+    assert _OPTIM_RAN == []
+    assert resumed.to_xarray()["a"].values.tolist() == values
+
+
 @pytest.mark.parametrize("ceiling", ["confirm_above", "MUSHIN_MAX_CELLS"])
 def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_read(
     tmp_path, monkeypatch, ceiling
