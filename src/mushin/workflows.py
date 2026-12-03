@@ -586,7 +586,9 @@ def _pinned_working_dir(
     try:
         pinned = sweep_dir(overrides=_route_to_mushin_launchers(overrides), **compose)
     except UnresolvedSweepDir as e:
-        raise ValueError(_working_dir_refusal(text, e.__cause__, e.per_job)) from e
+        raise ValueError(
+            _working_dir_refusal(text, e.__cause__, e.per_job, unplaced=e.unplaced)
+        ) from e
     except Exception as e:
         amended = _with_launcher_hint(e, launcher)
         if amended is not None:
@@ -609,10 +611,23 @@ _WHY_PINNED = (
 )
 
 
-def _working_dir_refusal(text: str, error: Any, per_job: Sequence[str] = ()) -> str:
+def _working_dir_refusal(
+    text: str, error: Any, per_job: Sequence[str] = (), *, unplaced: bool = False
+) -> str:
     """Why run() refuses ``working_dir`` ``text``: ``error`` stopped it from
     resolving against the sweep's config (`_pinned_working_dir`), or it
-    reads ``per_job``, what only each job's config holds, or both."""
+    reads ``per_job``, what only each job's config holds, or both; or, with
+    ``unplaced``, it reads ``per_job``, which takes no placeholder there."""
+    if unplaced:
+        read = ", ".join(f"`{key}`" for key in per_job)
+        return (
+            f"`working_dir` {text!r} reads {read}, which only each job's config "
+            "holds and which takes no placeholder in the sweep's config (a "
+            "type it holds takes none in its fields: a frozen dataclass, or an "
+            "empty dict keyed by int or an Enum), so whether it names one dir "
+            f"for every cell cannot be told, but {_WHY_PINNED}. Pass the dir "
+            "itself, or one that does not read it."
+        )
     failed = (
         ""
         if error is None
