@@ -398,10 +398,12 @@ def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
 @pytest.mark.parametrize("entry", [None, "testing", "predicting", "validating"])
 def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
     """The child rank's argv: this interpreter, in rank 0's UTF-8 mode (on
-    or off), the entry point run as a file (``-m`` would import the
-    ``mushin.lightning`` package before ``_pl_main`` sets rank 0's sys.path),
-    the job's saved config, one flag per Trainer entry point (only ``entry``
-    true; none for fit), the local rank, then the job's Hydra settings."""
+    or off) where the environment sets no PYTHONUTF8, the entry point run
+    as a file (``-m`` would import the ``mushin.lightning`` package before
+    ``_pl_main`` sets rank 0's sys.path), the job's saved config, one flag
+    per Trainer entry point (only ``entry`` true; none for fit), the local
+    rank, then the job's Hydra settings."""
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
     captured = _run_subprocess_call_in_hydra_job(
         monkeypatch, tmp_path, [], **({entry: True} if entry else {})
     )
@@ -425,6 +427,20 @@ def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
     assert cmd[8] == "hydra.output_subdir=.pl_hydra_rank_5"
     assert cmd[9].startswith("hydra.job.name=")
     assert len(cmd) == 10
+
+
+@pytest.mark.parametrize("given", ["1", "0", ""])
+def test_a_pythonutf8_the_child_gets_decides_its_utf8_mode(
+    monkeypatch, tmp_path, given
+):
+    """A PYTHONUTF8 in the child's environment, set and not empty as Python
+    reads one, decides its UTF-8 mode, so the child gets no ``-X utf8``
+    flag, which would outrank it; an empty one, which Python ignores, is
+    none, and the child gets rank 0's mode."""
+    monkeypatch.setenv("PYTHONUTF8", given)
+    command = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])["command"]
+    expected = [] if given else ["-X", f"utf8={sys.flags.utf8_mode}"]
+    assert command[1 : command.index(launchers._PL_MAIN)] == expected
 
 
 def test_subprocess_call_gives_the_child_mushins_node_limit(monkeypatch, tmp_path):

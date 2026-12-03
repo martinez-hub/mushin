@@ -602,14 +602,16 @@ def _subprocess_call(
 
     command = [
         sys.executable,
-        # Rank 0's UTF-8 mode, on or off, whichever way it got it: the child
-        # has neither rank 0's `-X utf8` (without which a line holding a
-        # character the locale lacks reached the job's log, which every rank
-        # writes, from rank 0 alone) nor its `-X utf8=0` (on Python 3.15,
-        # where the mode is the default, the child was in it while rank 0
-        # was not). The flag outranks PYTHONUTF8, inherited as it is now.
-        "-X",
-        f"utf8={sys.flags.utf8_mode}",
+        # The UTF-8 mode: a PYTHONUTF8 the child is given decides it, as
+        # Python reads one (set and not empty), one set in os.environ once
+        # this rank runs (in a notebook) included, as it always has. Without
+        # one, the child takes this rank's mode, on or off, which it would
+        # not have had: started `python -X utf8`, a line holding a character
+        # the locale lacks reached the job's log, which every rank writes,
+        # from this rank alone; started `-X utf8=0` on Python 3.15, where
+        # the mode is the default, this rank had children in it. A `-X`
+        # flag would outrank the PYTHONUTF8 that decides.
+        *([] if env_copy.get("PYTHONUTF8") else ["-X", f"utf8={sys.flags.utf8_mode}"]),
         _PL_MAIN,
         "-cp",
         hydra_output,
@@ -905,8 +907,9 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     fails before it joins the process group leaves rank 0 in the group's
     rendezvous until the strategy's `timeout` (rank 0 says so at once); the
     other ranks take rank 0's sys.path, whole and in its order, before they
-    import anything else, so they import what it imports, and run in its
-    UTF-8 mode, on or off.
+    import anything else, so they import what it imports. A `PYTHONUTF8`
+    in the environment they inherit decides their UTF-8 mode; where there
+    is none, they run in rank 0's, on or off.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal
@@ -926,9 +929,9 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
        │    ├── module: A `pytorch_lightning.LightningModule` configuration
        │    ├── datamodule: [OPTIONAL] A `pytorch_lightning.LightningDataModule` configuration
 
-    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command, in rank 0's UTF-8 mode (``-X utf8=1`` or ``-X utf8=0``)::
+    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command (``-X utf8=`` rank 0's UTF-8 mode, 1 or 0, only where the environment sets no ``PYTHONUTF8``)::
 
-       python -X utf8=<0 or 1> <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
+       python [-X utf8=<0 or 1>] <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
 
     Examples
     --------

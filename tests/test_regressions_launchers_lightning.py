@@ -1247,9 +1247,13 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
     """Under a locale whose encoding is not UTF-8 (ASCII, as `C` gives,
     standing in for Windows' code page before Python 3.15), a HydraDDP
     job's log holds the line every rank logs with a character the locale
-    lacks, when rank 0 runs in Python's UTF-8 mode: by ``-X utf8``, which
-    the ranks it starts are given, or by ``PYTHONUTF8=1``, which they
-    inherit. No line is dropped with a "--- Logging error ---" message.
+    lacks, when rank 0 runs in Python's UTF-8 mode: by ``-X utf8``, with no
+    PYTHONUTF8, which the ranks it starts then take from it, or by
+    ``PYTHONUTF8=1``, which they inherit. No line is dropped with a "---
+    Logging error ---" message. (Under `C`, where no PYTHONUTF8 says
+    otherwise, Python puts itself in UTF-8 mode, so off Windows the ``-X
+    utf8`` case holds without the flag the ranks get too:
+    test_a_child_rank_takes_its_utf8_mode_as_the_rule_says pins the flag.)
 
     Regression: unreleased (found in review): with ``-X utf8``, the job's
     log held rank 0's line only; rank 1, not in UTF-8 mode, dropped its
@@ -1264,10 +1268,14 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
         [sys.executable, *(["-X", "utf8"] if flag else []), str(script), "sweep"],
         cwd=tmp_path,
         env={
-            **{k: v for k, v in os.environ.items() if not k.startswith("LC_")},
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("LC_") and k != "PYTHONUTF8"
+            },
             "LC_ALL": "C",
             "LANG": "C",
-            "PYTHONUTF8": "0" if flag else "1",
+            **({} if flag else {"PYTHONUTF8": "1"}),
             "PYTHONIOENCODING": "utf-8",
         },
         capture_output=True,
@@ -1285,18 +1293,22 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
         assert line in log.decode("utf-8"), log.decode("utf-8", "replace")
 
 
-#: Run with a UTF-8 mode, on or off, and a PYTHONUTF8 that says the other:
-#: starts nothing, but runs the interpreter `_subprocess_call` would start
-#: a child rank with (its options, its environment), and prints rank 0's
-#: mode and that interpreter's.
+#: Started in a UTF-8 mode, with or without a PYTHONUTF8: sets the one its
+#: argv names (or none) in os.environ, as a notebook can once it runs, then
+#: starts nothing, but runs the interpreter `_subprocess_call` would start a
+#: child rank with (its options, its environment), and prints rank 0's mode
+#: and that interpreter's.
 _CHILD_UTF8_MODE = """
 import json
+import os
 import subprocess
 import sys
 from unittest import mock
 
 import mushin.lightning.launchers as L
 
+if sys.argv[2]:
+    os.environ["PYTHONUTF8"] = sys.argv[2]
 got = {}
 hydra = mock.MagicMock()
 hydra.runtime.output_dir = hydra.runtime.cwd = sys.argv[1]
@@ -1322,24 +1334,42 @@ print("MODES", json.dumps([sys.flags.utf8_mode, int(child.stdout)]))
 """
 
 
-@pytest.mark.parametrize("mode", [0, 1], ids=["utf8=0", "utf8"])
-def test_a_child_rank_runs_in_rank_0s_utf8_mode(tmp_path, mode):
-    """A child rank runs in rank 0's UTF-8 mode, on or off, whatever the
-    PYTHONUTF8 it inherits says: a rank 0 started with ``-X utf8=0`` (as
-    one opts out on Python 3.15, where the mode is the default) has
-    children out of it, and one started with ``-X utf8`` children in it.
+@pytest.mark.parametrize(
+    ("flag", "at_start", "set_later", "modes"),
+    [
+        ("utf8=0", None, "1", [0, 1]),
+        ("utf8=0", None, None, [0, 0]),
+        ("utf8", None, None, [1, 1]),
+        ("utf8", "0", None, [1, 0]),
+    ],
+    ids=["set-later", "opted-out", "utf8", "env-decides"],
+)
+def test_a_child_rank_takes_its_utf8_mode_as_the_rule_says(
+    tmp_path, flag, at_start, set_later, modes
+):
+    """A PYTHONUTF8 in the environment a child rank gets decides its UTF-8
+    mode, as it always has: one a notebook sets in os.environ once rank 0
+    runs (``set-later``: UTF-8 children of a rank 0 out of the mode), and
+    one rank 0 started with, though its ``-X`` flag says the other
+    (``env-decides``). Where there is none, the child takes rank 0's mode:
+    a rank 0 started ``-X utf8=0`` has children out of it (``opted-out``),
+    though the locale, ``C`` here, would put them in it, as Python 3.15's
+    default does; one started ``-X utf8``, children in it.
 
-    Regression: unreleased (found in review): a child got ``-X utf8`` only
-    where rank 0 was in the mode, so a rank 0 that opted out with
-    ``-X utf8=0`` had children in it, on Python 3.15 or where PYTHONUTF8=1
-    was inherited."""
+    Regression: unreleased (found in review): the child got ``-X utf8``
+    only where rank 0 was in the mode, so a rank 0 started ``-X utf8=0``
+    had children in it; then a flag always given outranked a PYTHONUTF8 set
+    in os.environ, which reached the children on main."""
     import json
     import sys
 
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LC_")}
+    env.pop("PYTHONUTF8", None)
+    env.update(LC_ALL="C", LANG="C", **({"PYTHONUTF8": at_start} if at_start else {}))
     done = subprocess.run(
-        [sys.executable, "-X", "utf8" if mode else "utf8=0"]
-        + ["-c", _CHILD_UTF8_MODE, str(tmp_path)],
-        env={**os.environ, "PYTHONUTF8": "0" if mode else "1"},
+        [sys.executable, "-X", flag, "-c", _CHILD_UTF8_MODE]
+        + [str(tmp_path), set_later or ""],
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1348,7 +1378,7 @@ def test_a_child_rank_runs_in_rank_0s_utf8_mode(tmp_path, mode):
     )
     lines = [x for x in done.stdout.splitlines() if x.startswith("MODES ")]
     assert lines, done.stdout + done.stderr
-    assert json.loads(lines[0][len("MODES ") :]) == [mode, mode]
+    assert json.loads(lines[0][len("MODES ") :]) == modes
 
 
 _GROUP_NAME_CONTRACT = """

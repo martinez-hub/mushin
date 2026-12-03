@@ -80,13 +80,13 @@ standard-library module (`random.py`) shadows nothing. The rank's
 `PYTHONPATH` is yours, unchanged, so another Python it starts gets yours
 only.
 
-A rank rank 0 starts runs in rank 0's UTF-8 mode, on or off, whichever
-way rank 0 got it (`python -X utf8`, `-X utf8=0`, `PYTHONUTF8`, or the
-default, on in Python 3.15); setting `PYTHONUTF8` in `os.environ` once rank
-0 is running (in a notebook, say) does not change it. Every rank logs
-to the job's log, `<job_name>.log`, through Hydra's job logging, which a
-rank rank 0 starts configures as Hydra does by default: an override of
-`hydra.job_logging`, such as
+A rank rank 0 starts takes its UTF-8 mode from the `PYTHONUTF8` it
+inherits, one set in `os.environ` once rank 0 runs (in a notebook) included,
+and where there is none, from rank 0's own mode, on or off
+(`python -X utf8`, `-X utf8=0`, or the default, on in Python 3.15). Every
+rank logs to the job's log, `<job_name>.log`, through Hydra's job logging,
+which a rank rank 0 starts configures as Hydra does by default: an override
+of `hydra.job_logging`, such as
 `+hydra.job_logging.handlers.file.encoding=utf-8`, reaches rank 0's log
 handler only. Where the locale's encoding lacks a character the ranks log
 (on Windows before Python 3.15), run Python in UTF-8 mode for the job's log
