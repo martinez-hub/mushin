@@ -223,10 +223,16 @@ list of values, and every combination is one cell.
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
   every job's config first), so `on_error` does not apply. A dict swept onto
-  the group's key (`model=multirun([{"width": 8}, {"width": 16}])`) merges
-  into the option the defaults list chose: its coordinate is the value its
-  job received (`{"width": 8}`), not that option's name, so two such dicts,
-  or one beside the option itself, are two cells.
+  a group's key (`model=multirun([{"width": 8}, {"width": 16}])`, or
+  `overrides=["model=small,{width:8}"]`) is refused before launch, in a dry
+  run too: it merges into the option its job chose, whose name every reader
+  gives the cell, so two such dicts, or one beside that option, would be one
+  cell. Sweep the option's fields instead (`model.width=multirun([8, 16])`),
+  or store each dict as an option of the group and sweep their names. A
+  fixed dict is not refused: `overrides=["++model={width:8}"]` beside
+  `model=multirun(["small", "big"])` merges into each job's option, and the
+  cells are `small` and `big`. A group only on a search path is not known
+  as one, so a dict swept onto its key is not refused.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused
@@ -266,16 +272,22 @@ list of values, and every combination is one cell.
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
-  before launch, as a repeated value is. Lists and dicts are compared as
-  written: each job merges a swept dict into what the key holds, so two that
-  their jobs merge into one value
+  before launch, as a repeated value is, unless one is written with `${...}`:
+  each job resolves an interpolation for itself, so
+  `lr=multirun(["${base_lr}", 0.1])` runs. Lists and dicts are compared as
+  written, a dict's keys in any order (a dict written twice, in two key
+  orders, is a repeated value): each job merges a swept dict into what the
+  key holds, so two that their jobs merge into one value
   (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
   a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
   values that reach the task as one (from an earlier mushin), reads as that
   one cell, with one row, in every reader of cells (the dataset, `show`, the
   export, `diff`, the MCP server's failures): the cell is the last of its
   jobs, as the sweep's manifest lists it. The MCP server's `get_metrics`,
-  which lists runs rather than cells, lists both jobs.
+  which lists runs rather than cells, lists both jobs. An axis written with
+  `${...}` in any of its values is the exception: each of its values stays
+  a cell of its own in the dataset, so two that reach the task as one are
+  two cells there, and `show` and the export list both.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

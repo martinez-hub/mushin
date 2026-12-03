@@ -1997,11 +1997,13 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
 @dataclass
 class _Small:
     width: int = 4
+    depth: int = 2
 
 
 @dataclass
 class _Big:
     width: int = 32
+    depth: int = 6
 
 
 @dataclass
@@ -2015,126 +2017,244 @@ class _SmallChosen:
     model: Any = MISSING
 
 
-#: The widths `_Widths`' task ran, in order, and those it fails at.
-_WIDTHS_RAN: list = []
-_FAILING_WIDTHS: set = set()
+#: The (option, width, depth) each `_Models` task ran with, in order, and
+#: the options it fails at.
+_MODELS_RAN: list = []
+_FAILING_OPTIONS: set = set()
 
 
-class _Widths(MultiRunMetricsWorkflow):
+class _Models(MultiRunMetricsWorkflow):
     @staticmethod
     def task(model):
-        _WIDTHS_RAN.append(model.width)
-        if model.width in _FAILING_WIDTHS:
-            raise RuntimeError(f"boom width {model.width}")
-        return dict(v=float(model.width))
+        from hydra.core.hydra_config import HydraConfig
 
-
-#: A sweep of `model`, each cell as its job received it: two dicts merged
-#: into the option `small` (width 4), and that option beside one, as a raw
-#: comma sweep writes them.
-_GROUP_GRIDS = {
-    "two dicts": (
-        dict(model=multirun([{"width": 8}, {"width": 16}])),
-        [{"width": 8}, {"width": 16}],
-    ),
-    "the option and a dict": (
-        dict(overrides=["model=small,{width:8}"]),
-        ["small", {"width": 8}],
-    ),
-}
-
-
-def _width(cell) -> int:
-    return 4 if cell == "small" else cell["width"]
+        option = HydraConfig.get().runtime.choices["model"]
+        _MODELS_RAN.append((option, model.width, model.depth))
+        if option in _FAILING_OPTIONS:
+            raise RuntimeError(f"boom {option}")
+        return dict(v=float(model.depth))
 
 
 @pytest.mark.config_group("model")
-@pytest.mark.parametrize("fails, lost", [((), False), ((8,), False), ((8,), True)])
-@pytest.mark.parametrize("grid", sorted(_GROUP_GRIDS))
-def test_dicts_swept_onto_a_config_groups_key_are_cells_of_their_own(
-    tmp_path, restore_config_group, grid, fails, lost
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry run"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "model=small,{width:8}",
+        "model={width:8},{width:16}",
+        "model=choice(big,{width:8})",
+        "model=shuffle({width:8},big)",
+        "++model={width:8},{width:16}",
+    ],
+)
+def test_a_dict_swept_onto_a_config_groups_key_in_raw_overrides_is_refused(
+    tmp_path, restore_config_group, raw, dry_run
 ):
-    """A dict swept onto a config group's key (`model`, whose option `small`
-    the defaults list chooses) merges into that option in its job, while
-    `runtime.choices` names `small`: each such job is a cell of its own,
-    named by the value it received, beside another dict or the option
-    itself, in the dataset in process and on reload, `show`, the export,
-    `diff` and the MCP server's failures, and a resume runs only the cell
-    that failed; so too where that cell's dir lost its record, and is read
-    from its snapshot.
+    """A dict a raw `overrides=[...]` sweep gives a config group's key
+    (`model`, whose option `small` the defaults list chooses) is refused
+    before launch, a dry run's included, naming the key and what to sweep
+    instead: it merges into the option its job chose, whose name every
+    reader gives the cell, so two such dicts, or one beside that option,
+    would be one cell.
 
-    Regression: unreleased (round 16): each such cell was named by the
-    option, so the dataset held one cell, the last job's, and the other
-    job's result was lost with no error. Main named the grid's cells by
-    the dicts and the records by the option, so the dataset held such a
-    cell's value as NaN, and `show` listed one row for two cells."""
+    Regression: unreleased (round 17, Q1, Q5): round 16 named such a cell
+    by the value its job received, which a fixed `++model={...}` beside a
+    sweep of options changed in the job's record but not in the dataset,
+    and which made a resume, `sample=` and a reload raise when the option
+    read `${hydra:...}`. Main ran the sweep, with each such cell's value
+    NaN in the dataset and one row for them in `show`."""
     from hydra.core.config_store import ConfigStore
 
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="small", node=_Small)
+    cs.store(group="model", name="big", node=_Big)
+    wd = _fresh(tmp_path) / "s"
+    _MODELS_RAN.clear()
+    with pytest.raises(ValueError, match="`model` is a config group") as refused:
+        _Models(_SmallChosen).run(overrides=[raw], working_dir=str(wd), dry_run=dry_run)
+    assert "`model.width=multirun([...])`" in str(refused.value)
+    assert "store(group='model'" in str(refused.value)
+    assert _MODELS_RAN == []
+    assert not wd.exists()
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("lost", [False, True], ids=["recorded", "record lost"])
+@pytest.mark.parametrize(
+    "fixed",
+    ["++model={width:8}", "++model={width:8,depth:3}"],
+    ids=["a field", "every field the options differ in"],
+)
+def test_a_fixed_dict_beside_a_sweep_of_a_groups_options_names_each_cell_by_its_option(
+    tmp_path, restore_config_group, fixed, lost
+):
+    """A fixed dict on a config group's key (`++model={width:8}`) beside a
+    sweep of its options merges into each job's option, and is not refused:
+    every cell is named by its option, `small` and `big`, in the dataset in
+    process and on reload, the jobs' records, `show`, the export, `diff`
+    and the MCP server's failures, and a resume runs only the cell that
+    failed; so too where the failed cell's dir lost its record and is read
+    from its snapshot, and where the fixed dict sets every field the
+    options differ in, so both jobs received one value.
+
+    Regression: unreleased (round 16, Q5): the job's record, a reload,
+    `show`, the export and the MCP server named each cell by the dict its
+    option merged into, and the dataset in process by the option, so
+    `ds.sel(model="small")` failed after a reload; with every field set,
+    the two cells read as one."""
+    from hydra.core.config_store import ConfigStore
+
+    from mushin._resume import read_cell_status
     from mushin._sweep_io import METRICS_FILE
     from mushin.mcp.server import _get_failures
 
     cs = ConfigStore.instance()
     cs.store(group="model", name="small", node=_Small)
     cs.store(group="model", name="big", node=_Big)
-    swept, cells = _GROUP_GRIDS[grid]
     wd = _fresh(tmp_path) / "s"
-    sweep = dict(swept, working_dir=str(wd), on_error="nan")
-    _WIDTHS_RAN.clear()
-    _FAILING_WIDTHS.clear()
-    _FAILING_WIDTHS.update(fails)
+    sweep = dict(
+        model=multirun(["small", "big"]),
+        overrides=[fixed],
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    _MODELS_RAN.clear()
+    _FAILING_OPTIONS.clear()
+    _FAILING_OPTIONS.add("big")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            ran = _Widths(_SmallChosen)
+            ran = _Models(_SmallChosen)
             ran.run(**sweep)
     finally:
-        _FAILING_WIDTHS.clear()
-    assert sorted(_WIDTHS_RAN) == sorted(map(_width, cells))
+        _FAILING_OPTIONS.clear()
+    depths = {"small": 3, "big": 3} if "depth" in fixed else {"small": 2, "big": 6}
+    assert _MODELS_RAN == [(o, 8, depths[o]) for o in ("small", "big")]
+    records = [read_cell_status(wd / str(job))["combo"] for job in range(2)]
+    assert records == [{"model": "small"}, {"model": "big"}]
     in_process = [
         ran.to_xarray()["model"].values.tolist(),
         _what_a_run_says(ran, ["model"]),
     ]
     if lost:
-        (wd / str([_width(c) for c in cells].index(8)) / STATUS_FILE).unlink()
-    key = {repr(c): combo_key({"model": c}) for c in cells}
-    failed = {repr(c) for c in cells if _width(c) in fails}
-    status = {r: "failed" if r in failed else "completed" for r in key}
+        (wd / "1" / STATUS_FILE).unlink()
+    small, big = combo_key({"model": "small"}), combo_key({"model": "big"})
     expected = {
-        "values": {
-            key[repr(c)]: float(_width(c)) for c in cells if repr(c) not in failed
-        },
-        "failed": sorted(key[r] for r in failed),
+        "values": {small: float(depths["small"])},
+        "failed": [big],
         "skipped": [],
-        "complete": not failed,
+        "complete": False,
     }
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        reloaded = _Widths().load_from_dir(wd, METRICS_FILE)
+        reloaded = _Models().load_from_dir(wd, METRICS_FILE)
         shown = mushin.show(wd)
         _, *exported = _csv_rows(export.table(wd))
         compared = mushin.diff(wd, wd).rows
         mcp = _get_failures(wd)["failures"]
-    on_reload = [reloaded.to_xarray()["model"].values.tolist()]
-    assert in_process == on_reload + [_what_a_run_says(reloaded, ["model"])]
-    assert in_process == [cells, expected]
-    assert len(shown.rows) == len(cells)
-    assert {repr(r["model"]): (r["status"], r.get("v")) for r in shown.rows} == {
-        repr(c): (status[repr(c)], None if repr(c) in failed else float(_width(c)))
-        for c in cells
-    }
-    assert sorted((r[0], r[1]) for r in exported) == sorted(
-        (str(c), status[repr(c)]) for c in cells
-    )
-    assert sorted(combo_key({"model": r["model"]}) for r in compared) == sorted(
-        key.values()
-    )
-    assert sorted(f["combo"] for f in mcp) == expected["failed"]
+    assert in_process == [["small", "big"], expected]
+    assert [
+        reloaded.to_xarray()["model"].values.tolist(),
+        _what_a_run_says(reloaded, ["model"]),
+    ] == in_process
+    assert sorted((r["model"], r["status"]) for r in shown.rows) == [
+        ("big", "failed"),
+        ("small", "completed"),
+    ]
+    assert sorted((r[0], r[1]) for r in exported) == [
+        ("big", "failed"),
+        ("small", "completed"),
+    ]
+    assert sorted(combo_key({"model": r["model"]}) for r in compared) == [big, small]
+    assert [f["combo"] for f in mcp] == [big]
     # A resume runs only the cell that failed, which now completes.
-    _WIDTHS_RAN.clear()
+    _MODELS_RAN.clear()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        _Widths(_SmallChosen).run(**sweep, resume=True)
-    assert _WIDTHS_RAN == list(fails)
+        _Models(_SmallChosen).run(**sweep, resume=True)
+    assert _MODELS_RAN == [("big", 8, depths["big"])]
+
+
+#: The jobs `_Epochs`' task fails at.
+_FAILING_EPOCHS: set = set()
+
+
+class _Epochs(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(trainer):
+        if trainer["max_epochs"] in _FAILING_EPOCHS:
+            raise RuntimeError("boom")
+        return dict(v=float(trainer["max_epochs"]))
+
+
+@pytest.mark.parametrize("how", ["sample", "resume"])
+def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_did(
+    tmp_path, how
+):
+    """A dict swept onto a key whose default reads Hydra's `hydra` resolver
+    (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir)
+    runs under `sample=`, and under `on_error="nan"` and then a resume,
+    and reloads, without raising: each cell is named by the value its job
+    received, its own output dir included, as its record holds it, in the
+    dataset in process and on reload alike, for a cell `sample=` left out
+    and a cell a resume reused too, whose config the driver cannot resolve.
+
+    Regression (round 17, Q1): the driver resolved such a cell's config,
+    whose `${hydra:...}` reads the HydraConfig of the process reading, and
+    there is none, so `run()` and `to_xarray` raised "HydraConfig was not
+    set" (on main too)."""
+    from mushin._sweep_io import METRICS_FILE
+
+    config = OmegaConf.create(
+        {"trainer": {"max_epochs": 10, "root_dir": "${hydra:runtime.output_dir}"}}
+    )
+    wd = _fresh(tmp_path) / "s"
+    sweep = dict(
+        trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    received = [
+        {"max_epochs": e, "root_dir": str(wd / str(job))}
+        for job, e in enumerate((5, 7))
+    ]
+
+    def run(**extra):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Epochs(config)
+            ran.run(**sweep, **extra)
+            reloaded = _Epochs().load_from_dir(wd, METRICS_FILE)
+            said = [
+                (
+                    w.to_xarray()["trainer"].values.tolist(),
+                    _what_a_run_says(w, ["trainer"]),
+                )
+                for w in (ran, reloaded)
+            ]
+        assert said[0] == said[1]
+        assert said[0][0] == received
+        return said[0][1]
+
+    keys = [combo_key({"trainer": r}) for r in received]
+    _FAILING_EPOCHS.clear()
+    if how == "sample":
+        said = run(sample=1, sample_seed=0)
+        (left_out,) = said["skipped"]
+        assert said["values"] == {
+            k: float(e) for k, e in zip(keys, (5, 7)) if k != left_out
+        }
+        return
+    _FAILING_EPOCHS.add(5)
+    try:
+        said = run()
+    finally:
+        _FAILING_EPOCHS.clear()
+    assert said["values"] == {keys[1]: 7.0}
+    assert said["failed"] == [keys[0]]
+    said = run(resume=True)
+    assert said["values"] == {keys[0]: 5.0, keys[1]: 7.0}
+    assert said["complete"]
 
 
 @pytest.mark.config_group("model")

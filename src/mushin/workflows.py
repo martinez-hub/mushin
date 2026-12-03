@@ -316,6 +316,33 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
+def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
+    """Why `run()` refuses the sweep ``overrides``, its override strings,
+    where one gives a config group's key a dict (`_names_config_group`),
+    from a keyword or a raw sweep (`_sweep_job_texts`, each element as its
+    job reads it); else None."""
+    for raw in overrides:
+        key = _override_parser().parse_overrides([raw])[0].get_key_element()
+        group = key.split("+")[-1].split("@")[0]  # `model@pkg` is `model`
+        if not _names_config_group(group):
+            continue
+        for _, texts in _sweep_job_texts([raw]).values():
+            given = [r for r in map(_job_read, texts) if isinstance(r, dict)]
+            if given:
+                field = next((str(f) for d in given for f in d), "width")
+                return (
+                    f"`{group}` is a config group, and its sweep gives it a "
+                    f"dict ({given[0]!r}), which merges into the option its "
+                    "job chose and is named by that option, so two such "
+                    "dicts, or one beside that option, would be one cell. "
+                    f"Sweep the option's fields instead (`{group}.{field}="
+                    "multirun([...])`), or store each dict as an option of "
+                    f"the group (`ConfigStore.instance().store(group="
+                    f"{group!r}, name=..., node=...)`) and sweep their names."
+                )
+    return None
+
+
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -690,12 +717,32 @@ def _scalar_repr(item: Any) -> Any:
     Unwraps 0-d numpy/torch scalars (as ``_to_override_element`` does) and
     tags the value with its type so ``1`` and ``"1"`` do not compare equal
     while ``1`` and ``1`` do. Those two still key one cell; the check over the
-    parsed grid in ``run`` refuses them.
+    parsed grid in ``run`` refuses them. A dict is keyed by its items in key
+    order (`_in_key_order`), so one dict written in two key orders is one
+    value; anything else as written, so ``[1]`` and ``[1.0]`` are two.
     """
     if array_scalar(item):
         item = item.item()
     # repr keeps the key hashable (list-valued elements) and type-aware.
-    return (type(item).__name__, repr(item))
+    return (type(item).__name__, repr(_in_key_order(item)))
+
+
+def _in_key_order(value: Any) -> Any:
+    """``value`` with every dict in it, inside a list or a tuple too, rebuilt
+    with its items sorted by their keys' repr (which sorts keys of mixed
+    types); a list keeps its order. Two dicts equal in Python, written in
+    two key orders (``{"lr": 0.2, "momentum": 0.5}`` and ``{"momentum": 0.5,
+    "lr": 0.2}``), are one value written twice, which `run()`'s duplicate
+    checks key so, and refuse as a repeated value (round 17, Q4). Only
+    those checks: `combo_key`, which names a cell in its record and the
+    manifest, keeps the order written, so the cells of a sweep written
+    before keep their keys, and a resume of it reuses them."""
+    if isinstance(value, Mapping):
+        items = sorted(value.items(), key=lambda kv: repr(kv[0]))
+        return {k: _in_key_order(v) for k, v in items}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_in_key_order(v) for v in value)
+    return value
 
 
 def _unquote(value: Any) -> Any:
@@ -1739,21 +1786,14 @@ def _read_swept_value(cfg, name: str):
 
 def _current_group_choice(name: str) -> str | None:
     """The Hydra config-group option chosen for ``name`` in the current job
-    (from ``runtime.choices``), or None when ``name`` is not a group axis,
-    when the job's own override gave it a dict, which merged into the option
-    and is the value the job received (`keys_given_a_dict`), or when no
-    Hydra context is active."""
-    from ._sweep_io import keys_given_a_dict
-
+    (from ``runtime.choices``), or None when ``name`` is not a group axis or
+    no Hydra context is active."""
     try:
         from hydra.core.hydra_config import HydraConfig
 
         if HydraConfig.initialized():
-            hydra = HydraConfig.get()
-            choices = hydra.runtime.choices
+            choices = HydraConfig.get().runtime.choices
             if name in choices and choices[name] is not None:
-                if name in keys_given_a_dict(list(hydra.overrides.task)):
-                    return None
                 return str(choices[name])
     except Exception:  # noqa: BLE001 - best-effort; fall back to the raw value
         pass
@@ -1765,6 +1805,7 @@ def _swept_combo(
     names,
     choice_of: Callable[[str], str | None],
     sanitize: Callable[[Any], Any],
+    as_written: set[str] | None = None,
 ) -> dict:
     """The sanitized swept-parameter combination of the job config ``cfg``.
 
@@ -1776,10 +1817,11 @@ def _swept_combo(
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
     chosen option name, ``choice_of(name)``, not the composed sub-config:
     inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml. A job whose own
-    override gave the group's key a dict has no choice there
-    (`_sweep_io.keys_given_a_dict`): the dict merged into the option, and
-    the cell is named by the value the job received (round 16)."""
+    from disk records it in its sidecar or hydra.yaml. Any other node is read
+    with its interpolations resolved. Given ``as_written``, a set, a reader
+    outside the job (the driver, a reload) reads a node that would call
+    Hydra's ``hydra`` resolver as written instead, and adds its name to the
+    set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -1789,22 +1831,38 @@ def _swept_combo(
             choice = choice_of(n)
             if choice is not None:
                 val = choice
-            else:
+            elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
+            else:
+                val, unresolved = _node_as_read(val, cfg)
+                if unresolved:
+                    as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _axes_holding_a_dict(overrides: dict) -> set[str]:
-    """The swept names among ``overrides`` (`multirun_task_overrides`) whose
-    axis holds a dict: the only axes a job's own override can have given a
-    dict, at a config group's key too (`MultiRunMetricsWorkflow._choice_of`)."""
-    return {
-        name
-        for name, elements in overrides.items()
-        if isinstance(elements, multirun)
-        and any(isinstance(e, Mapping) for e in elements)
-    }
+def _node_as_read(node, cfg) -> tuple[Any, bool]:
+    """``node``, a config node of the job config ``cfg``, as a container, its
+    interpolations resolved, and False; but as written, unresolved, and True,
+    where one would call Hydra's ``hydra`` resolver (``root_dir:
+    ${hydra:runtime.output_dir}`` in the default a swept dict merges into),
+    as `_override_texts` reads an override (`_reaches_hydra_resolver`,
+    following the values of ``cfg`` an interpolation reads). That resolver
+    reads the HydraConfig of the process reading, not the job's: there is
+    none in the driver, which reads such a node of a cell `sample=` left out
+    or a resume reused (its task, which resolves its config in place, never
+    ran here), or of any cell of a reload, and resolving it raised
+    "HydraConfig was not set" out of `run()` and `to_xarray`. The job itself
+    resolves it, under its own HydraConfig, and records the value it
+    received, which such a reader then takes from the job's record."""
+    from omegaconf import OmegaConf
+
+    raw = OmegaConf.to_container(node, resolve=False)
+    if any(_holds_interpolation(s) for s in _strings_in(raw)):
+        raw_root = OmegaConf.to_container(cfg, resolve=False)
+        if any(_reaches_hydra_resolver(s, raw_root) for s in _strings_in(raw)):
+            return raw, True
+    return OmegaConf.to_container(node, resolve=True), False
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -4964,8 +5022,11 @@ class BaseWorkflow:
         its job, its record, the manifest and every view key it by. An
         element no job ran keeps its written value, which becomes the
         received one once its cell runs.
-        Two elements that received one value are one cell, the first's (a
-        sweep run() refuses, by its duplicate-value guard). Not saved in
+        Two elements that received one value are one cell, the first's:
+        run() refuses such a pair of scalars, by its duplicate-value guard,
+        but two lists or dicts their jobs merge into one value both run (an
+        axis written with ``${...}`` is not read here: its cells key by
+        element). Not saved in
         the manifest: the jobs' records and snapshots give it on every read.
         The per-element coordinates are kept for `_own_grid_keys`."""
         from ._sweep_io import combo_key
@@ -4991,21 +5052,23 @@ class BaseWorkflow:
             combo = record.get("combo") if isinstance(record, dict) else None
             recorded.append(combo if isinstance(combo, dict) else None)
 
-        dicts = _axes_holding_a_dict(output)
-
         def received(i: int, name: str) -> Any:
-            choice_of = self._choice_of(self._job_choices(i), i, dicts)
+            choices = self._job_choices(i) or {}
+            as_written: set[str] = set()
             try:
                 value = _swept_combo(
                     cfgs[i],
                     [name],
-                    choice_of,
+                    lambda n: None if choices.get(n) is None else str(choices[n]),
                     self._sanitize_coordinate_for_xarray,
+                    as_written,
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
                 value = _NOT_TAKEN
             if in_run:
-                return value
+                # A node the driver cannot resolve (`_node_as_read`): as the
+                # job's record holds it, as a reload takes it.
+                return self._recorded_value(i, name) if as_written else value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job that died before its record: its config's value, but
                 # not a config group's sub-config, read where no choice is
@@ -5694,8 +5757,8 @@ class BaseWorkflow:
             if (
                 not prefix
                 and isinstance(v, multirun)
-                and any(isinstance(item, Mapping) for item in v)
-                and not _names_config_group(k)
+                and len(v) > 0
+                and all(isinstance(item, Mapping) for item in v)
             ):
                 # A dict merges into the value the key holds, in its job.
                 # Hydra's `key=` merges it under struct mode, which refuses a
@@ -5705,10 +5768,12 @@ class BaseWorkflow:
                 # onto a key that holds a value. So each job takes a dict as
                 # run() wrote it onto a field whose default a factory makes,
                 # while it took that field for absent and wrote `+` (9331d5a).
-                # Never onto a config group's key: Hydra refuses `++` for an
-                # option's name there ("force-add of config groups is not
-                # supported: '++model=big'"), which the same axis may hold
-                # beside a dict.
+                # Only where every value is a dict: Hydra refuses `++` for a
+                # config group's option name ("force-add of config groups is
+                # not supported: '++model=big'"), which an axis holding
+                # anything else may be, on a group run() cannot see (one only
+                # on a search path; a dict swept onto a ConfigStore group's
+                # key is refused below).
                 prefix = "++"
 
             if isinstance(v, multirun):
@@ -5868,13 +5933,14 @@ class BaseWorkflow:
         # `overrides=["+a=1,1"]` is rejected like a duplicate multirun kwarg is
         # (two cells sharing a combo key silently collapse to the last). Values
         # are keyed by `combo_key`, which holds their text, so two that differ
-        # only in type, such as '1' and 1, are caught too. On parsed values it
+        # only in type, such as '1' and 1, are caught too, a dict in key order
+        # (`_in_key_order`), so one written in two orders too. On parsed values it
         # gives the key of the base `_sanitize_coordinate_for_xarray`; that is
         # not called here, as `BaseWorkflow` does not define it.
         from ._sweep_io import combo_key
 
         for k, vals in axes.items():
-            keys = [combo_key({k: v}) for v in vals]
+            keys = [combo_key({k: _in_key_order(v)}) for v in vals]
             if len(set(keys)) != len(keys):
                 dupes = sorted(
                     {
@@ -5889,6 +5955,23 @@ class BaseWorkflow:
                     "distinct values, or add a separate axis (e.g. seed) for "
                     "repeat trials."
                 )
+
+        # A dict swept onto a config group's key merges into the option the
+        # group's entry chose, which its job's `runtime.choices` names, as
+        # every reader names a group axis's cell: so each such cell is named
+        # by that option, and two are one cell, one job's result lost.
+        # Naming them by the merged value instead made the job's reading
+        # depend on its other overrides (a fixed `++model={...}` beside a
+        # sweep of options) and on what the driver can resolve (round 17,
+        # Q1, Q5). Refused, from a keyword or a raw sweep, under any
+        # sweeper, before any other check that reads the sweep (a
+        # `working_dir` reading the group's choice among them, which a sweep
+        # of dicts alone does not change). Only the ConfigStore's groups are
+        # known here (`_names_config_group`): a group only on a search path
+        # is not.
+        refusal = _dict_swept_onto_a_group(launch_overrides)
+        if refusal is not None:
+            raise ValueError(refusal)
 
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
@@ -7548,17 +7631,26 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         not at all): this run's cell keys by its element's coordinate, and
         another run's dir by its record's value (#353)."""
 
-        choice_of = self._choice_of(
-            choices, i, _axes_holding_a_dict(self.multirun_task_overrides)
-        )
+        def choice_of(name: str) -> str | None:
+            choice = (choices or {}).get(name)
+            return None if choice is None else str(choice)
+
         names = self._swept_param_names()
         cells = self._interpolated_names() if i is not None else {}
+        as_written: set[str] = set()
         combo = _swept_combo(
             cfg,
             [n for n in names if n not in cells],
             choice_of,
             self._sanitize_coordinate_for_xarray,
+            as_written,
         )
+        for n in as_written:
+            # A node read as written, which the driver cannot resolve
+            # (`_node_as_read`): as job ``i``'s record holds it.
+            recorded = _NOT_TAKEN if i is None else self._recorded_value(i, n)
+            if recorded is not _NOT_TAKEN:
+                combo[n] = recorded
         overrides = self.multirun_task_overrides
         for n, elements in cells.items():
             j = elements[i] if i is not None and i < len(elements) else None
@@ -7567,35 +7659,6 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             else:
                 combo[n] = self._unkeyed_value(cfg, n, i, choice_of)
         return {n: combo[n] for n in names if n in combo}
-
-    def _choice_of(
-        self, choices: dict | None, i: int | None, dicts: set[str]
-    ) -> Callable[[str], str | None]:
-        """Job ``i``'s config-group choice of a swept name, as `_swept_combo`
-        takes it: its ``choices`` entry (``hydra.runtime.choices``), unless
-        the job's own override gave that key a dict (`keys_given_a_dict`),
-        which merged into the option and is the value the job received, so
-        two dicts swept onto a group's key are two cells (round 16). The
-        job's overrides are read only for a name its choices hold and whose
-        axis holds a dict (``dicts``, `_axes_holding_a_dict`): a sweep of
-        options alone reads none, which a reload would read once per job."""
-        from ._sweep_io import keys_given_a_dict
-
-        given: set[str] | None = None
-
-        def choice_of(name: str) -> str | None:
-            nonlocal given
-            choice = (choices or {}).get(name)
-            if choice is None:
-                return None
-            if i is not None and name in dicts:
-                if given is None:
-                    given = keys_given_a_dict(self._cell_override_texts(i)[0])
-                if name in given:
-                    return None
-            return str(choice)
-
-        return choice_of
 
     def _as_recorded(self, combo: dict, record: dict) -> dict:
         """``combo`` (a reloaded job's `_combo_of_cfg`) with each swept value
@@ -7623,6 +7686,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if name not in recorded or not (value is _NOT_TAKEN or _round_trips(value)):
             return value
         return self._sanitize_coordinate_for_xarray(_restore_tags(recorded[name]))
+
+    def _recorded_value(self, i: int, name: str) -> Any:
+        """The swept value ``name`` as job dir ``i``'s status record holds
+        it, the value its job received, or ``_NOT_TAKEN`` where it holds
+        none (a job that died before its record)."""
+        from ._resume import read_cell_status
+
+        record = read_cell_status(self.multirun_working_dirs[i]) or {}
+        combo = record.get("combo")
+        if not isinstance(combo, dict) or name not in combo:
+            return _NOT_TAKEN
+        return self._sanitize_coordinate_for_xarray(_restore_tags(combo[name]))
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell

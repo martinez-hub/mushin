@@ -288,7 +288,9 @@ def test_a_mapping_with_array_method_keys_is_read_as_a_mapping(tmp_path, m):
     assert _same(read_metrics_sidecar(d), read_metrics_sidecar(e))
     # The reload's coordinate and value readers, and the override writer.
     assert _unwrap_scalar(m) is m
-    assert _scalar_repr(m) == (type(m).__name__, repr(m))
+    # A dict keyed by its items in key order (`_in_key_order`), as a plain
+    # dict of them is.
+    assert _scalar_repr(m) == (type(m).__name__, _scalar_repr(plain)[1])
     assert _plain_value(m) == _plain_value(plain)
     assert _to_override_element(m) == _to_override_element(plain)
     # The combo and record writers.
