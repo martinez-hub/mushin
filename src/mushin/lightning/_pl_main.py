@@ -27,6 +27,7 @@ from mushin._zen import zen
 from mushin.lightning.launchers import (
     CKPT_PATH_ENV,
     WEIGHTS_ONLY_ENV,
+    _append_atomically,
     _ReportStageFailure,
 )
 
@@ -80,6 +81,11 @@ def task(
     config_path=None, config_name="config", **version_base_kwargs(VERSION_BASE_DEFAULT)
 )
 def main(cfg):
+    # Hydra has configured this rank's logging, the job's log among it; on
+    # Windows, from here each record goes to the log's end in one step, so
+    # it cannot overwrite another rank's. Before the config is instantiated,
+    # which may log too.
+    _append_atomically()
     zen(task)(cfg)
 
 

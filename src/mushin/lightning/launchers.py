@@ -5,16 +5,18 @@
 import hashlib
 import inspect
 import json
+import logging
 import os
 import subprocess
 import sys
 import threading
 import uuid
+import weakref
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, TypeVar
+from typing import Any, TextIO, TypeVar
 
 from hydra.core.hydra_config import HydraConfig
 from omegaconf.errors import ConfigAttributeError
@@ -282,6 +284,145 @@ def _windows_process_watch(pid: int) -> Callable[[], bool]:
 
     weakref.finalize(lives, kernel32.CloseHandle, handle)
     return lives
+
+
+# kernel32's access right to add to the end of a file, and to nothing else
+# in it, and the one to read its attributes (Python's `fstat` of the stream,
+# which grants no writing); the sharing every other opener of the job's log
+# needs (the other ranks, a viewer, a cleanup that deletes it); and "open
+# it, or make it".
+_FILE_APPEND_DATA = 0x0004
+_FILE_READ_ATTRIBUTES = 0x0080
+_FILE_SHARE_READ_WRITE_DELETE = 0x0001 | 0x0002 | 0x0004
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_NORMAL = 0x80
+# The streams `_reopen_root_file_handlers` opened, which it leaves as they
+# are when a later stage calls it again; and the warnings it has given.
+_APPEND_ONLY_STREAMS: weakref.WeakSet = weakref.WeakSet()
+_WARNED_APPEND: set[str] = set()
+
+
+def _append_atomically() -> None:
+    """On Windows, reopen the job's log on this rank so that each record
+    goes to the end of the file in one step (`_append_only_stream`); a no-op
+    elsewhere.
+
+    Every rank writes the job's log, each through a ``logging.FileHandler``
+    of its own on the root logger (where Hydra's job logging puts it),
+    opened with mode ``"a"``. On Linux and macOS, ``"a"`` is ``O_APPEND``,
+    and each write lands at the end of the file in one step. On Windows,
+    Python's ``"a"`` goes through the C runtime, which appends by seeking to
+    the end, then writing: two ranks that log at the same moment could both
+    write at the same offset, and the log kept one of the two lines. Rank 0
+    calls this before it starts the other ranks, and each other rank once
+    Hydra has configured its logging (`_pl_main`)."""
+    if sys.platform == "win32":
+        _reopen_root_file_handlers(_append_only_stream)
+
+
+def _reopen_root_file_handlers(
+    open_stream: Callable[[str, str | None, str | None], TextIO],
+) -> None:
+    """Give each ``logging.FileHandler`` on the root logger a stream
+    ``open_stream(path, encoding, errors)`` opens on its file, in place of
+    its own, which is closed. The swap happens under the handler's lock, so
+    no record is half written to either stream. One this has reopened
+    already is left as it is. A handler that opens its file itself (a
+    ``RotatingFileHandler``, which reopens it on each rollover), one that
+    has not opened it yet (``delay=True``), and one whose reopen fails are
+    left as they are, with a warning, once per kind and reason; a failed
+    reopen never fails the stage."""
+    for handler in list(logging.getLogger().handlers):
+        if not isinstance(handler, logging.FileHandler):
+            continue
+        if handler.stream in _APPEND_ONLY_STREAMS:
+            continue
+        kind = type(handler).__name__
+        if type(handler) is not logging.FileHandler:
+            reason = f"a {kind} opens its file itself"
+        elif handler.stream is None:
+            reason = "it has not opened its file yet"
+        else:
+            try:
+                stream = open_stream(
+                    handler.baseFilename, handler.encoding, handler.errors
+                )
+            # Whatever the platform's call raises: the log stays as it was.
+            except Exception as error:  # noqa: BLE001
+                reason = f"it could not be reopened: {error!r}"
+            else:
+                _APPEND_ONLY_STREAMS.add(stream)
+                handler.acquire()
+                try:
+                    old = handler.setStream(stream)
+                    if old is not None:
+                        old.close()
+                finally:
+                    handler.release()
+                continue
+        key = f"{kind}: {reason.split(':')[0]}"
+        if key not in _WARNED_APPEND:
+            _WARNED_APPEND.add(key)
+            from .._console import warn_best_effort
+
+            warn_best_effort(
+                f"HydraDDP/HydraFSDP: the root logger's {kind} for "
+                f"{handler.baseFilename} is left as it is ({reason}), so two "
+                "ranks that log to it at the same moment can lose one of the "
+                "lines (on Windows, where Python appends to a file by "
+                "seeking to its end, then writing)."
+            )
+
+
+def _append_only_stream(path: str, encoding: str | None, errors: str | None) -> TextIO:
+    """A text stream that appends to ``path``, on Windows, through a handle
+    kernel32 opens with ``FILE_APPEND_DATA`` and without ``FILE_WRITE_DATA``
+    (``CreateFileW``, a public API, by ctypes): every ``WriteFile`` through
+    it then lands at the end of the file in one step, whatever the file
+    pointer, so a record cannot overwrite another process's. Python's
+    stream flushes each record in one write, of any length, and the
+    descriptor is binary (``O_BINARY``), so the C runtime does not split it.
+    The types of ``CreateFileW`` and ``CloseHandle`` are declared, as in
+    `_windows_process_watch`. The stream is opened as a ``FileHandler``
+    opens its own (``"a"``, the handler's encoding and errors)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = kernel32.CreateFileW(
+        path,
+        _FILE_APPEND_DATA | _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,
+        _FILE_SHARE_READ_WRITE_DELETE,
+        None,
+        _OPEN_ALWAYS,
+        _FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_APPEND | os.O_WRONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
+    try:
+        return open(fd, "a", encoding=encoding, errors=errors)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 # torch names each process group from a count it keeps, which
@@ -1576,6 +1717,9 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         _set_env("LOCAL_RANK", str(self.cluster_environment.local_rank()))
         _set_env("WORLD_SIZE", f"{self.num_processes * self.num_nodes}")
 
+        # Before any other rank writes the job's log: on Windows, from here
+        # this rank's records go to its end in one step, as theirs do.
+        _append_atomically()
         node_rank = self.cluster_environment.node_rank()
         for local_rank in range(1, self.num_processes):
             rank = _global_rank(node_rank, self.num_processes, local_rank)
