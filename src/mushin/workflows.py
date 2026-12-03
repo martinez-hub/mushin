@@ -365,17 +365,28 @@ def _job_value(cfg: Any, key: str, value: Any) -> Any:
     The job's config is the second reader (#319): a typed field converts what
     it is given (a ``str`` field turns ``1`` into ``'1'``, an ``int`` field
     ``'1'`` into ``1``), and a key the config lacks takes it as it is.
-    Written as Hydra applies an override, into ``cfg``. A write that raises
-    anything fails in the job too, where Hydra writes it so, in `launch`:
-    OmegaConf 2.3 raises an AttributeError merging a dict into an
-    ``Optional[dict]`` field holding None (2.4 merges it), which a dry run
-    previewed before run() wrote each value (round 14, M6)."""
+    Written as Hydra applies an override, into ``cfg``. A write OmegaConf
+    refuses fails in the job too, where Hydra writes it so, in `launch`,
+    which says why, as before run() wrote each value (round 14, M6): what
+    OmegaConf raises for it, and the errors outside its own that the cases
+    below raise. Nothing else is caught, so a bug of mushin's own raises
+    rather than switching the guard off unseen."""
     from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
 
     try:
         OmegaConf.update(cfg, key, value, merge=True, force_add=True)
         return OmegaConf.select(cfg, key)
-    except Exception:  # noqa: BLE001 - fails in the job too, where launch says why
+    except (
+        OmegaConfBaseException,
+        # OmegaConf 2.3 merging a dict into an `Optional[dict]` or optional
+        # structured field holding None (2.4 merges it); OmegaConf 2.4
+        # writing a key under a structured field whose value is missing.
+        AttributeError,
+        # OmegaConf 2.3 writing a key under an optional structured field
+        # holding None: `OmegaConf.update` asserts it reached a container.
+        AssertionError,
+    ):
         return _NOT_TAKEN
 
 
@@ -6071,7 +6082,12 @@ class BaseWorkflow:
             # config lacks): the guard compares values, and is never the
             # first to fail for another reason; `launch` composes the same
             # config again and raises Hydra's own error, as it did before
-            # run() compared values.
+            # run() compared values. Only Hydra's and OmegaConf's errors: a
+            # bug of mushin's own raises, never switching the guard off
+            # unseen, since `launch` would not fail on it.
+            from hydra.errors import HydraException
+            from omegaconf.errors import OmegaConfBaseException
+
             try:
                 master, groups, swept_groups = _composed_for_launch(
                     self.eval_task_cfg,
@@ -6082,7 +6098,15 @@ class BaseWorkflow:
                     job_name=job_name,
                     version_base=version_base,
                 )
-            except Exception:  # noqa: BLE001 - launch raises it, as Hydra words it
+            except (
+                # A `version_base` Hydra 1.4 no longer takes ("1.1"), an
+                # override of a key the config lacks, a sweeper the defaults
+                # list names whose plugin is not installed: Hydra's errors.
+                HydraException,
+                # A config OmegaConf cannot hold (a field of a type it does
+                # not take), stored for the compose as `launch` stores it.
+                OmegaConfBaseException,
+            ):
                 suspects = {}
             else:
                 # A sweeper the config's defaults list chooses.

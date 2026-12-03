@@ -709,18 +709,27 @@ def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_r
         _typed(float, 0.0)().run(a=multirun([1, 1.0, 2, 3]), dry_run=True, **limit)
 
 
-def test_a_sweep_whose_config_does_not_compose_fails_in_launch(tmp_path, monkeypatch):
+class _Unheld:
+    """A type OmegaConf does not take for a field."""
+
+
+@pytest.mark.parametrize("unheld", [False, True])
+def test_a_sweep_whose_config_does_not_compose_fails_in_launch(
+    tmp_path, monkeypatch, unheld
+):
     """The guard on values that reach the task as one compares values and
     is never the first to fail for another reason: a sweep of several
-    values whose config does not compose (here an override of a key the
-    config lacks) previews in a dry run, and a real run fails in `launch`,
-    with Hydra's own error, as before that guard composed the config.
+    values whose config does not compose (an override of a key the config
+    lacks, which Hydra refuses; a field of a type OmegaConf does not take)
+    previews in a dry run, and a real run fails in `launch`, with Hydra's or
+    OmegaConf's own error, as before that guard composed the config.
 
     Regression: unreleased (round 14): the guard composed the config before
     the dry-run preview and raised Hydra's error from there, on a dry run
     too; on Hydra 1.4, a legacy ``version_base="1.1"`` never reached
     `launch`."""
     from hydra.errors import ConfigCompositionException
+    from omegaconf.errors import ValidationError
 
     import mushin.workflows as w
 
@@ -732,11 +741,23 @@ def test_a_sweep_whose_config_does_not_compose_fails_in_launch(tmp_path, monkeyp
         return launch(*args, **kwargs)
 
     monkeypatch.setattr(w, "launch", entered)
-    sweep = dict(a=multirun(["x", "y"]), overrides=["absent=1"])
-    assert _Seen().run(**sweep, dry_run=True)["num_cells"] == 2
+    if unheld:
+        config = make_dataclass(
+            "Config",
+            [
+                ("a", str, "x"),
+                ("o", _Unheld, dataclasses.field(default_factory=_Unheld)),
+            ],
+        )
+        workflow, sweep = (lambda: _Seen(config)), dict(a=multirun(["x", "y"]))
+        error, match = ValidationError, "_Unheld"
+    else:
+        workflow, sweep = _Seen, dict(a=multirun(["x", "y"]), overrides=["absent=1"])
+        error, match = ConfigCompositionException, "absent"
+    assert workflow().run(**sweep, dry_run=True)["num_cells"] == 2
     assert not launched
-    with pytest.raises(ConfigCompositionException, match="absent"):
-        _Seen().run(**sweep, working_dir=str(tmp_path / "s"))
+    with pytest.raises(error, match=match):
+        workflow().run(**sweep, working_dir=str(tmp_path / "s"))
     assert launched
 
 
@@ -909,23 +930,100 @@ def test_a_value_written_apart_reads_as_in_a_copy_of_the_whole_config(key, value
     assert OmegaConf.to_yaml(cfg) == before
 
 
-def test_a_dict_swept_on_an_optional_dict_field_previews(tmp_path):
-    """A dry run of dicts swept on an ``Optional[dict]`` field holding None
-    previews, as before run() wrote each value: OmegaConf 2.3 raises an
-    AttributeError merging one into it (2.4 merges it), which a real run
-    meets in `launch`, as Hydra writes the job's override so.
+class _Holding(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(holder):
+        return dict(v=0.0)
 
-    Regression: unreleased (round 14, M6): run() raised that
-    AttributeError from the guard, on a dry run too."""
 
-    class _Maybe(MultiRunMetricsWorkflow):
-        @staticmethod
-        def task(opt_d):
-            return dict(v=0.0)
+@pytest.mark.parametrize(
+    "type_, default, sweep",
+    [
+        # OmegaConf 2.3: AttributeError merging a dict into None.
+        (Optional[dict[str, int]], None, {"holder": [{"k": 1}, {"k": 2}]}),  # noqa: UP045
+        # OmegaConf 2.3: AssertionError writing a key under None.
+        (Optional[_Inner], None, {"holder.a": [1, 2]}),  # noqa: UP045
+        # OmegaConf 2.4: AttributeError writing a key under a missing value.
+        (_Inner, MISSING, {"holder.a": [1, 2]}),
+    ],
+)
+def test_a_sweep_omegaconf_cannot_write_previews_and_fails_in_launch(
+    tmp_path, monkeypatch, type_, default, sweep
+):
+    """A sweep whose values OmegaConf fails to write into its field (a dict
+    merged into an ``Optional[dict]`` field holding None, a key written
+    under an optional structured field holding None or under a missing
+    one) previews in a dry run, and a real run reaches `launch`, where
+    Hydra writes each job's override so (and fails there where OmegaConf
+    raises), as before run() wrote each value. OmegaConf raises some of
+    these as errors outside its own (an AttributeError, an
+    AssertionError), which the guard takes as a value its field does not
+    take.
 
-    config = make_dataclass("Config", [("opt_d", Optional[dict[str, int]], None)])  # noqa: UP045
-    summary = _Maybe(config).run(opt_d=multirun([{"k": 1}, {"k": 2}]), dry_run=True)
-    assert summary["num_cells"] == 2
+    Regression: unreleased (round 14, M6): run() raised them from the
+    guard, on a dry run too."""
+    from hydra.errors import HydraException
+
+    import mushin.workflows as w
+
+    launched = []
+    launch = w.launch
+
+    def entered(*args, **kwargs):
+        launched.append(True)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(w, "launch", entered)
+    config = make_dataclass("Config", [("holder", type_, default)])
+    swept = {k: multirun(v) for k, v in sweep.items()}
+    assert _Holding(config).run(**swept, dry_run=True)["num_cells"] == 2
+    assert not launched
+    try:
+        _Holding(config).run(**swept, working_dir=str(tmp_path / "s"))
+    except (AttributeError, AssertionError, HydraException):
+        pass  # Hydra's write in the job, which differs between releases
+    assert launched
+
+
+@pytest.mark.parametrize("where", ["compose", "write", "compare"])
+def test_a_bug_inside_the_guard_is_raised_not_taken_for_a_refusal(
+    tmp_path, monkeypatch, where
+):
+    """An error that is not Hydra's or OmegaConf's, raised inside the guard
+    on values that reach the task as one (composing the config, writing a
+    value, comparing them), reaches the caller, from a dry run too: taken
+    for a config that does not compose or a value its field does not take,
+    it would switch the guard off with no error anywhere, since `launch`
+    would not fail on it.
+
+    Regression: unreleased (round 14): the guard caught every error of its
+    compose and of each write."""
+    from omegaconf import OmegaConf
+
+    import mushin.workflows as w
+
+    def bug(*args, **kwargs):
+        raise RuntimeError("a bug of mushin's own")
+
+    if where == "compose":
+        monkeypatch.setattr(w, "_composed_for_launch", bug)
+    elif where == "compare":
+        monkeypatch.setattr(w, "_as_jobs_take", bug)
+    else:
+        update = OmegaConf.update
+
+        def buggy(cfg, key, *args, **kwargs):
+            if key == "a":  # the guard's write: Hydra's compose writes no `a`
+                bug()
+            return update(cfg, key, *args, **kwargs)
+
+        monkeypatch.setattr(OmegaConf, "update", staticmethod(buggy))
+    sweep = dict(a=multirun(["x", "y"]))
+    with pytest.raises(RuntimeError, match="a bug"):
+        _Seen().run(**sweep, dry_run=True)
+    with pytest.raises(RuntimeError, match="a bug"):
+        _Seen().run(**sweep, working_dir=str(tmp_path / "s"))
+    assert not (tmp_path / "s").exists()
 
 
 @pytest.mark.parametrize("typed", [False, True])
