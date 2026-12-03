@@ -123,6 +123,18 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+      # The macOS legs run on uv's own Python (python-build-standalone), not
+      # on the python.org build the runner image installs, which uv picks
+      # otherwise. On these runners that build waits 35 s on each lookup of
+      # the machine's name or of a loopback address, and torch.distributed
+      # makes such lookups as each process group forms, so a DDP test there
+      # took minutes: tests/test_lightning_hydra_ddp.py ran 110 minutes on a
+      # macOS leg against 9 on Linux, and 16 on uv's Python. The wait is
+      # that build's alone: Apple's python3, a program compiled on the
+      # runner, and the same build run as root all answer at once.
+      - name: Use uv's own Python
+        if: runner.os == 'macOS'
+        run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
       - name: Sync environment (Python ${{ matrix.python-version }})
         # --extra detection/image/audio exercise the optional batteries, on
         # every platform: their deps (torchvision, pycocotools, lpips, pystoi)
@@ -159,6 +171,32 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "Test order: $args (the seed is the first 8 hex digits of $HEAD_SHA)"
           echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra lightning --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
+      # Fails the leg if its Python waits on name lookups again (a runner
+      # image or a uv release changing which Python a leg gets, say), rather
+      # than letting the DDP tests take hours.
+      - name: Check that the Python looks names up at once
+        if: runner.os == 'macOS'
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import socket, sys, time
+
+          lookups = {
+              "the machine's name": lambda: socket.getaddrinfo(socket.gethostname(), None),
+              "127.0.0.1": lambda: socket.getnameinfo(("127.0.0.1", 0), socket.NI_NUMERICSERV),
+          }
+          for what, lookup in lookups.items():
+              start = time.monotonic()
+              lookup()
+              took = time.monotonic() - start
+              print(f"{sys.executable} looks up {what} in {took:.1f} s")
+              if took > 5:
+                  sys.exit(
+                      f"Looking up {what} took {took:.0f} s, and torch.distributed"
+                      " makes such lookups as each process group forms, so every"
+                      " DDP test would wait on them: see `Use uv's own Python` in"
+                      " ci.yml."
+                  )
+          EOF
       - name: Run tests
         run: uv run --extra eval --extra lightning --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
 
