@@ -1987,41 +1987,94 @@ _LONG_REPLIES = [
     "'Score: 0.5\\n' + 'score ' * (N // 12) + '0.5' + '*' * (N // 2)",
     "'Score: 0.5\\n' + 'score ' * (N // 12) + '0.5' + ' ' * (N // 2) + 'x'",
     "'Score: 0.5\\n{' + 'score: x ' * (N // 9)",
+    # Round 15 (N5): many mentions whose numbers have a zero denominator,
+    # each building an error that quoted the whole reply (14 s).
+    "'Yes.\\n' + 'score 1/0\\n' * (N // 10)",
+    "'Yes.\\n' + '<score>1/0</score>' * (N // 18)",
+    "'Yes.\\n' + '### score\\n1/0\\n' * (N // 14)",
+    "'Score: 0.5\\n' + 'score 1/0 ' * (N // 10)",
 ]
 
 
-# Replies with `k` mentions of one form, where reading one costs the same
-# however many there are: words `score` before one number and a long run
-# after it, and labels in braces that do not read.
+class _Quoted(str):
+    """A reply that counts the messages it is quoted in: each `repr`,
+    `str` or `format` of it (a slice of it is a plain str, and bounded)."""
+
+    quoted = 0
+
+    def __repr__(self):
+        self.quoted += 1
+        return super().__repr__()
+
+    def __str__(self):
+        self.quoted += 1
+        return super().__str__()
+
+    def __format__(self, spec):
+        self.quoted += 1
+        return super().__format__(spec)
+
+
+# Replies with `k` mentions of one form, each the reads of what follows a
+# number (`_refused`) it adds: 0 for words `score` before one number with
+# a long run after it, and for labels in braces that do not read; 1 for a
+# mention of its own number with a zero denominator, of each form.
 _MANY_MENTIONS = {
-    "words, then a run": lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "a" * 500,
-    "words, then marks": lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "*" * 500,
-    "words, then blanks": lambda k: (
-        "Score: 0.5\n" + "score " * k + "0.5" + " " * 500 + "x"
+    "words, then a run": (
+        lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "a" * 500,
+        0,
     ),
-    "words on a verdict": lambda k: "Yes, " + "score " * k + "1" + "*" * 500,
-    "labels in braces": lambda k: "Score: 0.5\n{" + "score: x " * k,
-    "labels in braces, then words": lambda k: (
-        "Score: 0.5\n{" + "score: x " * k + "}\n" + "score " * k + "0.5"
+    "words, then marks": (
+        lambda k: "Score: 0.5\n" + "score " * k + "0.5" + "*" * 500,
+        0,
+    ),
+    "words, then blanks": (
+        lambda k: "Score: 0.5\n" + "score " * k + "0.5" + " " * 500 + "x",
+        0,
+    ),
+    "words on a verdict": (lambda k: "Yes, " + "score " * k + "1" + "*" * 500, 0),
+    "labels in braces": (lambda k: "Score: 0.5\n{" + "score: x " * k, 0),
+    "labels in braces, then words": (
+        lambda k: "Score: 0.5\n{" + "score: x " * k + "}\n" + "score " * k + "0.5",
+        0,
+    ),
+    "words over 1/0": (lambda k: "Yes.\n" + "score 1/0\n" * k, 1),
+    "elements of 1/0": (lambda k: "Yes.\n" + "<score>1/0</score>" * k, 1),
+    "headings over 1/0": (lambda k: "Yes.\n" + "### score\n1/0\n" * k, 1),
+    "labels, then words over 1/0": (
+        lambda k: "Score: 0.5\n" + "score 1/0 " * k,
+        1,
+    ),
+    "a leading number, then words over 0 out of 0": (
+        lambda k: "0.5\n" + "score 0 out of 0\n" * k,
+        1,
     ),
 }
 
 
 @pytest.mark.parametrize("form", _MANY_MENTIONS)
 def test_reading_a_mention_costs_the_same_however_many_there_are(form):
-    """The number after many words `score` on its line is read once, not
-    once for each word before it, and the first label in braces that does
-    not read ends the check, so the reply's error is built once. Counted,
-    not timed: the reads of what follows a number (`_refused`) and the
-    errors built (`_unparsed`) are the same for 10 mentions as for 1,000.
+    """Counted, not timed, for 10 mentions and for 1,000. The number after
+    many words `score` on its line is read once, not once for each word
+    before it, and a mention of its own number adds one read. The first
+    label in braces that does not read ends the check, so errors are built
+    (`_unparsed`) as often for 1,000 such labels as for 10. And the reply
+    is quoted in a message as often (at most once): no error a mention's
+    read raises, and the check discards, quotes it.
 
     Regression: round 14 (M1). Each word re-read the number and the run
     after it, and each label built an error holding the whole reply:
-    "Score: 0.5\\n" + "score " * 8333 + "0.5" + "*" * 50000 took 70 s."""
+    "Score: 0.5\\n" + "score " * 8333 + "0.5" + "*" * 50000 took 70 s.
+    Round 15 (N5): each mention whose number has a zero denominator built
+    an error quoting the whole reply, then discarded it: "Yes.\\n" +
+    "score 1/0\\n" * 20000 took 14 s."""
     from mushin.llm import _judge
+
+    make, per_mention = _MANY_MENTIONS[form]
 
     def counted(k):
         calls = {"_refused": 0, "_unparsed": 0}
+        reply = _Quoted(make(k))
         with pytest.MonkeyPatch.context() as patch:
             for name in calls:
                 real = getattr(_judge, name)
@@ -2032,15 +2085,49 @@ def test_reading_a_mention_costs_the_same_however_many_there_are(form):
 
                 patch.setattr(_judge, name, count)
             try:
-                outcome = _judge.parse_score(_MANY_MENTIONS[form](k))
+                outcome = _judge.parse_score(reply)
             except ValueError as refused:
                 # Why, without the reply, which differs in length.
                 outcome = str(refused).rsplit(" (it ", 1)[-1].split(")")[0]
-        return calls, outcome
+        return calls["_refused"], calls["_unparsed"], reply.quoted, outcome
 
-    (few, read_few), (many, read_many) = counted(10), counted(1000)
-    assert few == many
-    assert read_few == read_many
+    few, many = counted(10), counted(1000)
+    assert many[0] - few[0] == per_mention * 990, (few, many)
+    assert few[1:] == many[1:]
+    assert many[2] <= 1
+
+
+@settings(deadline=None, max_examples=300)
+@given(
+    text=st.lists(
+        st.sampled_from(
+            [
+                *("score", "Score:", "score:", "{", "}", "<score>", "</score>"),
+                *("### score\n", "yes", "No.", "1/0", "0/0", "0.5", "1/2"),
+                *("8 out of 0", "80%", "1", "0", "\n", "a 1-10 scale", "x"),
+                *("the score is", "`", "**", "score: x", "9" * 5000),
+            ]
+        ),
+        max_size=12,
+    ).map(" ".join)
+)
+@example(text="Yes.\nscore 1/0")
+@example(text="Score: 0.5\n{score: x")
+@example(text="Score: 0.5\n{score: 1/0}")
+def test_a_reply_is_quoted_only_in_the_error_that_refuses_it(text):
+    """A reply that is read is quoted in no message, and one that is
+    refused in at most one, the refusal: no error built along the way and
+    discarded quotes it, as building one for each of many mentions took
+    time quadratic in the reply's length.
+
+    Regression: round 15 (N5)."""
+    reply = _Quoted(text)
+    try:
+        parse_score(reply)
+    except ValueError:
+        assert reply.quoted <= 1
+    else:
+        assert reply.quoted == 0
 
 
 def test_replies_of_200k_characters_parse_in_seconds(tmp_path):

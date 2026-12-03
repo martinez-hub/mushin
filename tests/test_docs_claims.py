@@ -326,28 +326,190 @@ def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
 
 LLM_GUIDE = ROOT / "docs" / "guides" / "llm.md"
 
+# How the LLM guide states what `parse_score` does with a judge reply, in
+# its section on the default parse, prose flattened to one line:
+#
+# - `X` reads N (or `still reads N`), and a list `A`, `B` and `C` read N;
+# - `X` is refused, and a list `A`, `B` and `C` are refused;
+# - each reply in parentheses after "refused" in the same sentence, as in
+#   "is refused (`A`, `B`)", unless it reads N there;
+# - a table row: | `X` | N | or | `X` | refused |.
+#
+# A reply of several lines is `A` then `B`, `A` over `B` and `C`, or `A`
+# with `B` on the next. A list is joined by `, `, `, and`, `, or`, `and` or
+# `or`; a `;` ends one.
+_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
+_READS = re.compile(r"\A,? (?:still )?reads? (\d+(?:\.\d+)?)\b")
+_ARE_REFUSED = re.compile(r"\A (?:is|are) refused\b")
+_LIST = re.compile(r"\A(?:, |, and |, or | and | or )\Z")
+_ROW = re.compile(r"^\|\s*(`.*`)\s*\|\s*(refused|\d+(?:\.\d+)?)\s*\|\s*$")
+_SENTENCE_END = re.compile(r'\."?(?=\s|\Z)')
+
+
+def _spans(flat: str) -> tuple[list[str], list[str]]:
+    """The code spans of ``flat`` (Markdown's: one space stripped from each
+    end of a span that has both), and the prose before each and after the
+    last."""
+    codes, texts, at = [], [], 0
+    for m in _SPAN.finditer(flat):
+        code = m[2]
+        if code.startswith(" ") and code.endswith(" ") and code.strip():
+            code = code[1:-1]
+        texts.append(flat[at : m.start()])
+        codes.append(code)
+        at = m.end()
+    return codes, [*texts, flat[at:]]
+
+
+def _replies(codes: list[str], texts: list[str]) -> list[tuple[str, int, int]]:
+    """Each reply the spans state, with its first and last span: `A` then
+    `B`, `A` over `B` and `C`, `A` with `B` on the next are one reply."""
+    out, k = [], 0
+    while k < len(codes):
+        first, lines = k, [codes[k]]
+        while k + 1 < len(codes):
+            between = texts[k + 1]
+            if between in (" then ", " over ") or (
+                between == " with " and texts[k + 2].startswith(" on the next")
+            ):
+                lines.append(codes[k + 1])
+                k += 1
+                if (
+                    between == " over "
+                    and k + 1 < len(codes)
+                    and texts[k + 1] == " and "
+                ):
+                    lines.append(codes[k + 1])
+                    k += 1
+            else:
+                break
+        out.append(("\n".join(lines), first, k))
+        k += 1
+    return out
+
+
+def _in_refused_parentheses(codes: list[str], texts: list[str]) -> list[bool]:
+    """For each span, whether it lies in parentheses opened after the word
+    `refused` in the same sentence."""
+    inside, stack, refused = [], [], False
+    for k, text in enumerate(texts):
+        for m in re.finditer(r"[()]|\brefused\b|" + _SENTENCE_END.pattern, text):
+            if m[0] == "(":
+                stack.append(refused)
+            elif m[0] == ")":
+                stack = stack[:-1]
+            elif m[0] == "refused":
+                refused = True
+            else:
+                stack, refused = [], False
+        if k < len(codes):
+            inside.append(bool(stack) and stack[-1])
+    return inside
+
+
+def _llm_guide_claims(markdown: str) -> list[tuple[str, float | str]]:
+    """What a page states `parse_score` does with each judge reply it gives,
+    in the spellings above: (reply, N) or (reply, "refused")."""
+    claims: list[tuple[str, float | str]] = []
+    prose = []
+    for line in markdown.splitlines():
+        if (row := _ROW.match(line)) is not None:
+            codes, texts = _spans(" ".join(row[1].split()))
+            [(reply, _, _)] = _replies(codes, texts)  # one reply a row
+            outcome = row[2]
+            claims.append((reply, outcome if outcome == "refused" else float(outcome)))
+        else:
+            prose.append(line)
+    codes, texts = _spans(" ".join(" ".join(prose).split()))
+    replies = _replies(codes, texts)
+    in_refused = _in_refused_parentheses(codes, texts)
+    lists: list[list[tuple[str, int, int]]] = []
+    for i, reply in enumerate(replies):
+        joined = i > 0 and _LIST.match(texts[reply[1]]) is not None
+        if joined and lists:
+            lists[-1].append(reply)
+        else:
+            lists.append([reply])
+    for group in lists:
+        after = texts[group[-1][2] + 1]
+        if (reads := _READS.match(after)) is not None:
+            claims += [(reply, float(reads[1])) for reply, _, _ in group]
+        elif _ARE_REFUSED.match(after):
+            claims += [(reply, "refused") for reply, _, _ in group]
+        else:
+            claims += [
+                (reply, "refused") for reply, first, _ in group if in_refused[first]
+            ]
+    return claims
+
+
+def _judge_section() -> str:
+    """The LLM guide's section on the default parse."""
+    text = LLM_GUIDE.read_text(encoding="utf-8")
+    start = text.index("The default template asks the judge")
+    return text[start : text.index("\n## ", start)]
+
+
+def test_the_llm_guide_claims_reader_reads_each_spelling():
+    """The reader of the guide's claims finds a reply and its outcome in
+    each spelling the guide uses, and nothing in prose that states none."""
+    page = "\n".join(
+        [
+            "A reply opens it (`0.8 because` reads 0.8), as do `a`, `b`",
+            "and `c` read 0.5, though `x` then `y` still reads 1. One",
+            "(`p`, `q`; `r` reads 0) is refused (`s`, `t` over `u` and",
+            "`v`, or `w` with `z` on the next) or `e`; `f`. `g` is refused, and",
+            "`h`, `i`, and `j` are refused: `k`, but (`l` reads 1). (`m` is)",
+            "refused.",
+            "| `n` then `o` | refused |",
+            "| `` a`b `` | refused |",
+            "| `0.25` | 0.25 |",
+        ]
+    )
+    assert sorted(_llm_guide_claims(page)) == sorted(
+        [
+            ("0.8 because", 0.8),
+            ("a", 0.5),
+            ("b", 0.5),
+            ("c", 0.5),
+            ("x\ny", 1.0),
+            ("r", 0.0),
+            ("s", "refused"),
+            ("t\nu\nv", "refused"),
+            ("w\nz", "refused"),
+            ("g", "refused"),
+            ("h", "refused"),
+            ("i", "refused"),
+            ("j", "refused"),
+            ("l", 1.0),
+            ("n\no", "refused"),
+            ("a`b", "refused"),
+            ("0.25", 0.25),
+        ]
+    )
+
 
 def test_the_llm_guide_reads_and_refuses_its_examples_as_it_says():
-    """Each judge reply the LLM guide says `parse_score` reads as a number
-    (`` `X` reads 0.8 ``, or `` `X` then `Y` reads 0.8 `` for two lines)
-    reads as it, and each it says is refused is refused.
+    """Each judge reply the LLM guide's section on the default parse states
+    an outcome for (above) reads as it says, or is refused; the guide states
+    at least as many as it did when this was written.
 
     Regression: round 14 (M4). Rule 3 said `No. A score of 1 would need a
-    citation.` reads 0.0, which the mention check refuses (as the same page
-    said further down)."""
+    citation.` reads 0.0, which the mention check refuses. Round 15 (N10):
+    the test then read 4 replies that read and 1 that is refused, so
+    `Yes, score 0.2` made to read 1.0 passed."""
     from mushin.llm._judge import parse_score
 
-    text = " ".join(LLM_GUIDE.read_text(encoding="utf-8").split())
-    two = r"`([^`]+)`(?: then `([^`]+)`)?"
-    reads = re.findall(rf"{two} (?:still )?reads (\d+(?:\.\d+)?)", text)
-    refused = re.findall(rf"{two} (?:is|are) refused", text)
-    assert len(reads) >= 4 and refused, (reads, refused)
-    for first, second, value in reads:
-        reply = f"{first}\n{second}" if second else first
-        assert parse_score(reply) == float(value), reply
-    for first, second in refused:
-        with pytest.raises(ValueError):
-            parse_score(f"{first}\n{second}" if second else first)
+    claims = _llm_guide_claims(_judge_section())
+    reads = [c for c in claims if c[1] != "refused"]
+    refused = [c for c in claims if c[1] == "refused"]
+    assert len(reads) >= 16 and len(refused) >= 37, (reads, refused)
+    for reply, outcome in claims:
+        if outcome == "refused":
+            with pytest.raises(ValueError):
+                parse_score(reply)
+        else:
+            assert parse_score(reply) == outcome, reply
 
 
 # What `llm_judge`'s default parse does with a reply that also mentions a
