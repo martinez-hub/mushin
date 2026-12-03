@@ -6,6 +6,9 @@ plugin itself is not installed."""
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Any
+
 import pytest
 
 from mushin import multirun
@@ -201,3 +204,62 @@ def test_robustness_curve_forwards_launcher_config(tmp_path):
             launcher_config={"bogus_field": 3},
             working_dir=str(tmp_path / "s"),
         )
+
+
+@dataclasses.dataclass
+class _OnCluster:
+    """A config whose defaults list names a launcher not installed here."""
+
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"override hydra/launcher": "rq"}]
+    )
+    x: float = 1.0
+
+
+class _Cluster(MultiRunMetricsWorkflow):
+    def __init__(self):
+        super().__init__(eval_task_cfg=_OnCluster)
+
+    @staticmethod
+    def task(x):
+        return dict(v=float(x))
+
+
+def test_the_guard_composes_with_the_launcher_the_call_picks_over_the_configs(
+    tmp_path,
+):
+    """A config whose defaults list names a launcher not installed here,
+    run with another (`launcher="basic"`): the guard on values that reach
+    the task as one composes as `launch` does, with the call's launcher, so
+    1 and 1.0 on a `float` field are refused, on a dry run too, and a sweep
+    of distinct values runs. Without the call's launcher the config
+    composes neither way, and `launch` says why, as on main, while a dry
+    run previews.
+
+    Regression: unreleased (round 15, N1): the guard composed only without
+    the call's launcher, which took the config's uninstalled one, failed,
+    and compared nothing, so both jobs ran and one result was lost."""
+    from hydra.errors import MissingConfigException
+
+    try:
+        import hydra_plugins.hydra_rq_launcher  # noqa: F401
+
+        pytest.skip("hydra-rq-launcher installed; missing-plugin path unreachable")
+    except ImportError:
+        pass
+
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="duplicate sweep values"):
+            _Cluster().run(
+                x=multirun([1, 1.0]),
+                launcher="basic",
+                dry_run=dry_run,
+                working_dir=str(tmp_path / "dup"),
+            )
+    assert not (tmp_path / "dup").exists()
+    wf = _Cluster()
+    wf.run(x=multirun([1, 2]), launcher="basic", working_dir=str(tmp_path / "s"))
+    assert wf.is_complete and wf.to_xarray().sizes == {"x": 2}
+    assert _Cluster().run(x=multirun([1, 1.0]), dry_run=True)["num_cells"] == 2
+    with pytest.raises(MissingConfigException, match="hydra/launcher/rq"):
+        _Cluster().run(x=multirun([1, 1.0]), working_dir=str(tmp_path / "rq"))

@@ -330,9 +330,10 @@ def _composed_for_launch(
     (`mushin._hydra.initialized`), which puts the caller's Hydra state back
     on its way out, what the store held under ``config_name`` included
     (`launch` stores ``cfg`` again, after this). A compose that fails here
-    fails in ``launch`` too, from the same inputs: the check on swept
-    strings lets it raise, and the guard on values that reach the task as
-    one, which composes without the launcher, leaves it to ``launch``."""
+    with the overrides ``launch`` takes fails in ``launch`` too: the check
+    on swept strings lets it raise, and the guard on values that reach the
+    task as one, which composes without the launcher and then, if that
+    fails, as ``launch`` does, leaves it to ``launch``."""
     from hydra.types import RunMode
 
     with initialized(
@@ -406,8 +407,11 @@ def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     or a key that holds one, could lead the write elsewhere in ``cfg``, so
     the part is then the whole config. A nested node's copy keeps its link
     to ``cfg`` (OmegaConf's deepcopy keeps a node's parent), so it inherits
-    the flags it has there; for a top-level key, the part is a copy of the
-    config's root holding that key alone."""
+    the flags it has there and its interpolations resolve as in ``cfg``; for
+    a top-level key, the part is a copy of the config's root holding that
+    key alone, unless the key's own default holds an interpolation anywhere
+    inside it (``{'sub': '${shared}'}``), which a dict merged into it
+    resolves, and which only the whole config resolves (round 15, N6)."""
     from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
     parts = key.split(".")
@@ -432,11 +436,32 @@ def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
     rest = ".".join(parts[depth:])
     if depth:
         return node, rest
+    if parts[0] in cfg.keys() and not OmegaConf.is_missing(cfg, parts[0]):
+        top = cfg[parts[0]]
+        if isinstance(top, (DictConfig, ListConfig)) and _interpolates(top):
+            return cfg, key
     root = copy.deepcopy(cfg)
     with open_dict(root):
         for other in [k for k in root.keys() if k != parts[0]]:
             del root[other]
     return root, rest
+
+
+def _interpolates(node: Any) -> bool:
+    """Whether the OmegaConf container ``node`` holds an interpolation
+    anywhere inside it, unresolved (a missing value is none)."""
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+
+    keys = range(len(node)) if isinstance(node, ListConfig) else list(node.keys())
+    for k in keys:
+        if OmegaConf.is_interpolation(node, k):
+            return True
+        if OmegaConf.is_missing(node, k):
+            continue
+        child = node[k]
+        if isinstance(child, (DictConfig, ListConfig)) and _interpolates(child):
+            return True
+    return False
 
 
 def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
@@ -6089,38 +6114,53 @@ class BaseWorkflow:
             # Without the launcher, which types no task field: a launcher
             # whose plugin is not installed here fails in `launch`, with
             # Hydra's error and the install hint, and a dry run previews
-            # (round 14, M6). So does any config that does not compose (a
-            # `version_base` Hydra no longer takes, an override of a key the
-            # config lacks): the guard compares values, and is never the
-            # first to fail for another reason; `launch` composes the same
-            # config again and raises Hydra's own error, as it did before
-            # run() compared values. Only Hydra's and OmegaConf's errors: a
-            # bug of mushin's own raises, never switching the guard off
-            # unseen, since `launch` would not fail on it.
+            # (round 14, M6). Where that compose fails, once more as `launch`
+            # composes, with the call's launcher: a config whose defaults
+            # list names a launcher not installed here composes only with
+            # the one the call picks in its place (`launcher="basic"`), and
+            # the launch then runs (round 15, N1). A config that composes
+            # neither way (a `version_base` Hydra no longer takes, an
+            # override of a key the config lacks) fails in `launch` too, from
+            # the same inputs, so the guard compares nothing and is never the
+            # first to fail for another reason: `launch` raises Hydra's own
+            # error, as it did before run() compared values, and a dry run
+            # previews. Only Hydra's and OmegaConf's errors: a bug of
+            # mushin's own raises, never switching the guard off unseen,
+            # since `launch` would not fail on it.
             from hydra.errors import HydraException
             from omegaconf.errors import OmegaConfBaseException
 
-            try:
-                master, groups, swept_groups = _composed_for_launch(
-                    self.eval_task_cfg,
-                    _without_launcher(launch_overrides),
-                    list(suspects),
-                    to_dictconfig=to_dictconfig,
-                    config_name=config_name,
-                    job_name=job_name,
-                    version_base=version_base,
-                )
-            except (
-                # A `version_base` Hydra 1.4 no longer takes ("1.1"), an
-                # override of a key the config lacks, a sweeper the defaults
-                # list names whose plugin is not installed: Hydra's errors.
-                HydraException,
-                # A config OmegaConf cannot hold (a field of a type it does
-                # not take), stored for the compose as `launch` stores it.
-                OmegaConfBaseException,
-            ):
+            attempts = [_without_launcher(launch_overrides)]
+            if _route_to_mushin_launchers(launch_overrides) != attempts[0]:
+                attempts.append(_route_to_mushin_launchers(launch_overrides))
+            composed = None
+            for tried in attempts:
+                try:
+                    composed = _composed_for_launch(
+                        self.eval_task_cfg,
+                        tried,
+                        list(suspects),
+                        to_dictconfig=to_dictconfig,
+                        config_name=config_name,
+                        job_name=job_name,
+                        version_base=version_base,
+                    )
+                    break
+                except (
+                    # A `version_base` Hydra 1.4 no longer takes ("1.1"), an
+                    # override of a key the config lacks, a launcher or
+                    # sweeper whose plugin is not installed: Hydra's errors.
+                    HydraException,
+                    # A config OmegaConf cannot hold (a field of a type it
+                    # does not take), stored for the compose as `launch`
+                    # stores it.
+                    OmegaConfBaseException,
+                ):
+                    continue
+            if composed is None:
                 suspects = {}
             else:
+                master, groups, swept_groups = composed
                 # A sweeper the config's defaults list chooses.
                 if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
                     suspects = {}

@@ -810,7 +810,10 @@ class _Apart:
     """A config whose keys a swept value's write reaches in each way
     `OmegaConf.update` takes a path: typed and untyped fields, a structured
     node, None and missing ones, a list, and interpolations, of a value and
-    of a container (a write through `dd` lands in `d`)."""
+    of a container (a write through `dd` lands in `d`), and inside a
+    top-level key's default, absolute (`holds`) or relative (`rel`), which a
+    dict merged into the key resolves (`{'sub': {'a': '1'}}` lands in
+    `inner`, an `int` field, as `{'sub': {'a': 1}}` does)."""
 
     f: float = 0.0
     s: Optional[str] = None  # noqa: UP045 (OmegaConf 2.3 reads `X | None` as Any)
@@ -829,6 +832,8 @@ class _Apart:
     refd: Any = "${plain}"
     miss: Any = MISSING
     msub: _Inner = MISSING
+    holds: Any = dataclasses.field(default_factory=lambda: {"sub": "${inner}"})
+    rel: Any = dataclasses.field(default_factory=lambda: {"sub": "${..inner}"})
 
 
 _APART_KEYS = [
@@ -837,7 +842,7 @@ _APART_KEYS = [
     *("maybe", "maybe.a", "an", "an.x", "opt_d", "opt_d.k", "plain", "plain.p"),
     *("plain.p.q", "plain.lst", "plain.lst.0", "plain.lst.0.r", "plain.lst.1.r"),
     *("ref", "ref.x", "refd", "refd.p", "miss", "miss.x", "msub", "msub.a"),
-    *("new", "new.x.y"),
+    *("new", "new.x.y", "holds", "holds.sub", "holds.sub.a", "rel", "rel.sub"),
 ]
 _APART_SCALARS = st.one_of(
     st.none(),
@@ -845,11 +850,17 @@ _APART_SCALARS = st.one_of(
     st.integers(-2, 2),
     st.sampled_from([1.5, "1", "x", "true", "s"]),
 )
+_APART_KEYS_OF_DICTS = st.sampled_from(["a", "b", "k", "q", "r", "sub", "zz"])
 _APART_VALUES = st.one_of(
     _APART_SCALARS,
     st.lists(st.integers(0, 3), max_size=3),
     st.dictionaries(
-        st.sampled_from(["a", "b", "k", "q", "r", "zz"]), _APART_SCALARS, max_size=2
+        _APART_KEYS_OF_DICTS,
+        st.one_of(
+            _APART_SCALARS,
+            st.dictionaries(_APART_KEYS_OF_DICTS, _APART_SCALARS, max_size=2),
+        ),
+        max_size=2,
     ),
 )
 
@@ -905,6 +916,8 @@ def _in_whole_copies(cfg, key, values):
 @example(key="dd", values=[{"q": 1}, {"k": 2}])
 @example(key="refd.p", values=[{"a": 1}])
 @example(key="msub.a", values=[2])
+@example(key="holds", values=[{"sub": {"a": 1}}, {"sub": {"a": "1"}}])  # N6
+@example(key="rel", values=[{"sub": {"a": 1}}, {"sub": {"b": "t"}}])
 @example(key="inner", values=[{"a": 2}, {"b": "t"}])
 @example(key="an", values=[{"a": 1}, {"b": 2}])
 @example(key="opt_d", values=[{"k": 1}, {"k": 2}])
@@ -917,7 +930,10 @@ def test_a_value_written_apart_reads_as_in_a_copy_of_the_whole_config(key, value
     turn, lists and dicts that merge into what the key held).
 
     Regression: unreleased (round 14, M7): the copy was of the whole
-    config, once per list or dict value."""
+    config, once per list or dict value. (Round 15, N6): a top-level key
+    was written into a root holding it alone, where an interpolation inside
+    its default no longer resolved, so a dict merged through it was read
+    untyped."""
     from omegaconf import OmegaConf
 
     from mushin.workflows import _as_jobs_take
