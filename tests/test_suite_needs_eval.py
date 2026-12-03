@@ -19,10 +19,33 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("hidden", ["scipy", "pytorch_lightning"])
 def test_without_an_extra_the_suite_stops_and_says_so(tmp_path, hidden):
     plugin = tmp_path / "_without_extra.py"
-    # A None entry in sys.modules makes the import raise ImportError, as on
-    # an install without the extra.
-    plugin.write_text(f"import sys\n\nsys.modules[{hidden!r}] = None\n")
+    # A finder that refuses the package and its submodules, as an install
+    # without the extra does: `import scipy.signal`, which importing
+    # Lightning reaches first, then fails on `scipy`, named so. A None entry
+    # in sys.modules fails it on `scipy.signal` instead, and Python 3.15's
+    # traceback, formatting that error, imports `scipy` to look for an
+    # extension built for another Python, which fails again: pytest crashed
+    # while reporting the exit, with exit code 1.
+    plugin.write_text(
+        "import sys\n"
+        "from importlib.abc import MetaPathFinder\n\n\n"
+        "class _NotInstalled(MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path=None, target=None):\n"
+        f"        if fullname.partition('.')[0] == {hidden!r}:\n"
+        "            raise ModuleNotFoundError(\n"
+        "                f'No module named {fullname!r}', name=fullname\n"
+        "            )\n"
+        "        return None\n\n\n"
+        "sys.meta_path.insert(0, _NotInstalled())\n"
+    )
     env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(ROOT)])}
+    refused = subprocess.run(
+        [sys.executable, "-c", f"import _without_extra, {hidden}.submodule"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert f"ModuleNotFoundError: No module named {hidden!r}" in refused.stderr
     out = subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-p", "_without_extra"]
         + ["-p", "no:cacheprovider", "-q"],
