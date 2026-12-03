@@ -52,6 +52,13 @@ env:
   # Exactly one version, here: a mutmut release can renumber mutants or
   # change its state files, and an unpinned one would do that unannounced.
   MUTMUT: mutmut==3.10.0
+  # 3.13, not 3.14: mutmut writes each mutated module as one file holding
+  # every mutant (workflows.py's is about 110 MB) and parses it back to
+  # check it, and 3.14's parser takes 24 times as long as 3.13's on such a
+  # file (_resume.py's: 710 s against 30 s). On 3.14 the workflows leg was
+  # still parsing after 90 minutes; on 3.13 it generated its mutants and
+  # mapped its tests in 7. CI's test matrix runs 3.13 too.
+  PYTHON: "3.13"
 
 jobs:
   legs:
@@ -86,8 +93,8 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - name: Sync environment (Python 3.14)
-        run: uv sync --extra eval --python 3.14
+      - name: Sync environment (Python ${{ env.PYTHON }})
+        run: uv sync --extra eval --python "$PYTHON"
 
       - name: Fetch the previous run's state
         shell: bash
@@ -194,7 +201,7 @@ jobs:
             gh issue create --title "$title" --label mutation --body "$(printf '%s\n' \
               "The weekly \`Mutation\` run found a change to the code that no test notices: $RUN_URL" "" \
               "$details" "" "Triage:" \
-              "1. Reproduce a mutant: \`python scripts/mutation.py config LEG\`, then \`uv run --extra eval --with $MUTMUT mutmut run 'NAME'\` and \`mutmut show 'NAME'\` (LEG and NAME as above)." \
+              "1. Reproduce a mutant: \`python scripts/mutation.py config LEG\`, then \`uv run --extra eval --python $PYTHON --with $MUTMUT mutmut run 'NAME'\` and \`mutmut show 'NAME'\` (LEG and NAME as above)." \
               "2. Add or tighten a test that fails on the mutant, then check it kills it." \
               "3. If no input tells the mutant from the original (an equivalent mutant), say so here: it is not reported again unless the lines it changes do." \
               "" \

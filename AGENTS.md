@@ -87,7 +87,7 @@ survives. To check a mutant by hand:
 
 ```bash
 python scripts/mutation.py config <leg>
-uv run --extra eval --with mutmut==<version in mutation.yml> mutmut run '<mutant name>'
+uv run --extra eval --python 3.13 --with mutmut==<version in mutation.yml> mutmut run '<mutant name>'
 ```
 
 Execute the example notebooks the way CI does (only needed when you touch

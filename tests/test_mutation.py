@@ -315,6 +315,34 @@ def test_mutmut_is_pinned_once_and_every_run_uses_the_pin():
     assert len(pins) >= 3 and {w.strip('"') for w in pins} == {"$MUTMUT"}, pins
 
 
+def test_the_legs_run_one_python_and_the_reproduce_lines_name_it():
+    """The legs run on the Python in the workflow's env (3.13, whose parser
+    reads mutmut's mutated files many times faster than 3.14's: see the
+    comment there), and a mutant reproduced by hand from the issue or from
+    AGENTS.md runs on that same Python."""
+    workflow = _workflow()
+    python = workflow["env"]["PYTHON"]
+    assert re.fullmatch(r"3\.\d+", python), python
+    [sync] = [
+        s
+        for s in workflow["jobs"]["mutate"]["steps"]
+        if s.get("run", "").startswith("uv sync")
+    ]
+    assert sync["run"] == 'uv sync --extra eval --python "$PYTHON"'
+    text = (ROOT / ".github" / "workflows" / "mutation.yml").read_text("utf-8")
+    assert re.findall(r"--python (\S+)", text) == ['"$PYTHON"', "$PYTHON"]
+    # Every other uv call runs in the environment the sync made.
+    runs = [line for line in text.splitlines() if re.search(r"\buv run\b", line)]
+    assert runs and all(
+        "--no-sync" in line or "--python $PYTHON" in line for line in runs
+    ), runs
+    agents = (ROOT / "AGENTS.md").read_text("utf-8")
+    assert re.findall(r"uv run [^\n]*mutmut run", agents) == [
+        f"uv run --extra eval --python {python} "
+        "--with mutmut==<version in mutation.yml> mutmut run"
+    ]
+
+
 def test_the_state_is_restored_only_from_main_and_outlives_a_missed_week():
     steps = _workflow()["jobs"]["mutate"]["steps"]
     [fetch] = [s for s in steps if s.get("name") == "Fetch the previous run's state"]
