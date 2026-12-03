@@ -267,8 +267,10 @@ list of values, and every combination is one cell.
   (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
   a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
   values that reach the task as one (from an earlier mushin), reads as that
-  one cell in every reader, with one row: the cell is the last of its jobs,
-  as the sweep's manifest lists it.
+  one cell, with one row, in every reader of cells (the dataset, `show`, the
+  export, `diff`, the MCP server's failures): the cell is the last of its
+  jobs, as the sweep's manifest lists it. The MCP server's `get_metrics`,
+  which lists runs rather than cells, lists both jobs.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
