@@ -1,8 +1,8 @@
 name: Probe gloo on macOS
 
-# Temporary: times gloo's process-group setup on a macOS runner, with and
-# without GLOO_SOCKET_IFNAME, to find why the DDP tests take ~150 s more per
-# test there than on Linux. Deleted with its branch.
+# Temporary: finds which name lookups stall torch.distributed on a macOS
+# runner, and whether a scoped resolver for the loopback reverse zones
+# removes the stall. Deleted with its branch.
 on:
   push:
     branches: [probe/macos-gloo]
@@ -13,67 +13,102 @@ permissions:
 jobs:
   probe:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --extra eval --python 3.13
-      - name: Lookups before, then the runner renamed to localhost
+      - name: The machine
         run: |
-          cat > "$RUNNER_TEMP/lookups.py" <<'EOF'
-          import socket, time
-          host = socket.gethostname()
-          for name, f in [
-              ("getaddrinfo", lambda: socket.getaddrinfo(host, None)),
-              ("getaddrinfo AF_INET", lambda: socket.getaddrinfo(host, None, socket.AF_INET)),
-              ("gethostbyname", lambda: socket.gethostbyname(host)),
-              ("getfqdn", lambda: socket.getfqdn()),
-          ]:
+          sw_vers; csrutil status || true; whoami
+          cat /etc/hosts
+          scutil --dns | head -60
+          ls -la /etc/resolver 2>/dev/null || echo "no /etc/resolver"
+          real=$(uv run --no-sync python -c "import sys, os; print(os.path.realpath(sys.executable))"); echo "venv python: $real"
+          codesign -dv "$real" 2>&1 | head -8 || true
+          codesign -dv "$(xcrun -f python3 2>/dev/null || echo /usr/bin/python3)" 2>&1 | head -4 || true
+      - name: Write the probes
+        run: |
+          cat > "$RUNNER_TEMP/rev.py" <<'EOF'
+          import socket, sys, time
+          label = sys.argv[1]
+          checks = [("getaddrinfo(own name)", lambda: socket.getaddrinfo(socket.gethostname(), None)[0][4][0])]
+          for addr in ["127.0.0.1", "::1", "::ffff:127.0.0.1"]:
+              sa = (addr, 0, 0, 0) if ":" in addr else (addr, 0)
+              checks.append((f"getnameinfo({addr})", lambda sa=sa: socket.getnameinfo(sa, socket.NI_NUMERICSERV)[0]))
+          for name, f in checks:
               t = time.time()
               try:
                   r = f()
               except OSError as e:
-                  r = e
-              print(f"{host} {name}: {time.time() - t:.1f}s -> {str(r)[:60]}", flush=True)
+                  r = repr(e)
+              print(f"{label}: {name} {time.time() - t:.1f}s -> {r}", flush=True)
           EOF
-          sudo scutil --set HostName localhost
-          hostname
-          echo "after rename, uv python:"; uv run --no-sync python "$RUNNER_TEMP/lookups.py"
-      - name: Where the remaining stall is
-        run: |
+          cat > "$RUNNER_TEMP/rev.c" <<'EOF'
+          #include <arpa/inet.h>
+          #include <netdb.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <time.h>
+          int main(int argc, char **argv) {
+            struct sockaddr_in a; memset(&a, 0, sizeof a);
+            a.sin_len = sizeof a; a.sin_family = AF_INET;
+            inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+            char h[1025], s[32]; struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int e = getnameinfo((struct sockaddr *)&a, sizeof a, h, sizeof h, s, sizeof s, NI_NUMERICSERV);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            printf("%s: C getnameinfo(127.0.0.1) %.1fs -> %d %s\n", argv[1],
+                   (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9, e, e ? "" : h);
+            return 0;
+          }
+          EOF
+          clang -o "$RUNNER_TEMP/rev" "$RUNNER_TEMP/rev.c"
           cat > "$RUNNER_TEMP/stall.py" <<'EOF'
-          import datetime, faulthandler, os, socket, sys, time
+          import datetime, os, socket, sys, time
           import torch.distributed as dist
           import torch.multiprocessing as mp
 
           def worker(rank, port):
-              os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
-              if rank == 0:
-                  faulthandler.dump_traceback_later(12, repeat=False)
+              os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2")
               t0 = time.time()
-              store = dist.TCPStore("127.0.0.1", port, 2, rank == 0,
-                                    timeout=datetime.timedelta(seconds=300))
+              dist.init_process_group("gloo", init_method="env://", timeout=datetime.timedelta(seconds=300))
               t1 = time.time()
-              print(f"rank {rank}: TCPStore {t1 - t0:.1f}s", flush=True)
-              if rank == 0:
-                  faulthandler.cancel_dump_traceback_later()
-                  faulthandler.dump_traceback_later(12, repeat=False)
-              dist.init_process_group("gloo", store=store, rank=rank, world_size=2,
-                                      timeout=datetime.timedelta(seconds=300))
-              t2 = time.time()
-              faulthandler.cancel_dump_traceback_later()
-              print(f"rank {rank}: init_process_group(store=) {t2 - t1:.1f}s", flush=True)
               dist.barrier()
               dist.destroy_process_group()
+              print(f"rank {rank}: init_process_group(env://) {t1 - t0:.1f}s", flush=True)
 
           if __name__ == "__main__":
               print("hostname:", socket.gethostname(), "GLOO_SOCKET_IFNAME:", os.environ.get("GLOO_SOCKET_IFNAME"), flush=True)
               s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
               mp.spawn(worker, args=(port,), nprocs=2)
           EOF
-          echo "== renamed, no GLOO_SOCKET_IFNAME"
+      - name: Baseline, by binary and by user
+        run: |
+          /usr/bin/python3 "$RUNNER_TEMP/rev.py" "apple python3"
+          uv run --no-sync python "$RUNNER_TEMP/rev.py" "venv python"
+          "$RUNNER_TEMP/rev" "C, runner"
+          sudo "$RUNNER_TEMP/rev" "C, root"
+          sudo "$(uv run --no-sync python -c 'import sys; print(sys.executable)')" "$RUNNER_TEMP/rev.py" "venv python, root"
+      - name: A unicast resolver for the loopback reverse zones
+        run: |
+          sudo mkdir -p /etc/resolver
+          for zone in 127.in-addr.arpa 1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa 7.0.0.0.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa; do
+            printf 'nameserver 127.0.0.1\n' | sudo tee "/etc/resolver/$zone" > /dev/null
+          done
+          ls /etc/resolver
+          sleep 2
+          scutil --dns | grep -B1 -A4 "arpa" | head -40
+          uv run --no-sync python "$RUNNER_TEMP/rev.py" "venv python, resolver"
+          "$RUNNER_TEMP/rev" "C, resolver"
+      - name: torch's rendezvous, with the resolver
+        run: |
+          echo "== no GLOO_SOCKET_IFNAME"
           uv run --no-sync python "$RUNNER_TEMP/stall.py"
-          echo "== renamed, GLOO_SOCKET_IFNAME=lo0"
+          echo "== GLOO_SOCKET_IFNAME=lo0"
           GLOO_SOCKET_IFNAME=lo0 uv run --no-sync python "$RUNNER_TEMP/stall.py"
-          echo "== renamed, GLOO_SOCKET_IFNAME=lo0, TORCH_CPP_LOG_LEVEL=INFO"
-          GLOO_SOCKET_IFNAME=lo0 TORCH_CPP_LOG_LEVEL=INFO TORCH_DISTRIBUTED_DEBUG=DETAIL uv run --no-sync python "$RUNNER_TEMP/stall.py" 2>&1 | tail -40
+      - name: Two DDP tests, with the resolver and GLOO_SOCKET_IFNAME=lo0
+        env:
+          GLOO_SOCKET_IFNAME: lo0
+          CI: "true"
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "nccl_abort_is_said_once or ddp_with_hydra_with_datamodule" --durations=5 -p no:cacheprovider -q
