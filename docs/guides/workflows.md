@@ -549,7 +549,11 @@ character the code page lacks (an emoji, as Lightning's tips print, or most
 non-Latin text) is dropped with a `--- Logging error ---` message. To write
 it in UTF-8, run Python in UTF-8 mode (`PYTHONUTF8=1`, or `python -X utf8`),
 or give the handler its encoding:
-`overrides=["+hydra.job_logging.handlers.file.encoding=utf-8"]`. Once `run()`
+`overrides=["+hydra.job_logging.handlers.file.encoding=utf-8"]`. Under
+`HydraDDP` or `HydraFSDP`, that override reaches rank 0's handler only, and
+the ranks rank 0 starts write the same file with Hydra's default one: run
+Python in UTF-8 mode there, which those ranks take from rank 0
+([Sharded training](sharding.md#how-the-other-ranks-start)). Once `run()`
 returns, your process's logging is as you set it, in a script or in a Hydra
 app, and your handlers stay open through the sweep, so a log file opened in
 mode `"w"` (`logging.basicConfig(filename=..., filemode="w")`) keeps getting

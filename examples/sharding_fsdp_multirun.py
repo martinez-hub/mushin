@@ -21,8 +21,6 @@ parameters, at the start of training, are not those weights.
 from __future__ import annotations
 
 import contextlib
-import os
-from pathlib import Path
 
 import pytorch_lightning as pl
 import torch
@@ -111,13 +109,10 @@ def task(trainer: pl.Trainer, module: pl.LightningModule) -> None:
 
 
 if __name__ == "__main__":
-    # The other ranks run `python -m mushin.lightning._pl_main`, which builds
-    # the module and callback from the job's saved config by their import
-    # path: this file's, not `__main__`'s. They inherit this environment.
-    here = str(Path(__file__).resolve().parent)
-    os.environ["PYTHONPATH"] = os.pathsep.join(
-        p for p in (here, os.environ.get("PYTHONPATH")) if p
-    )
+    # The other ranks run mushin's `_pl_main`, which builds the module and
+    # callback from the job's saved config by their import path: this
+    # file's, not `__main__`'s. They take this process's sys.path, which
+    # holds this file's dir.
     import sharding_fsdp_multirun as example  # this file, under its own name
 
     store(example.Config, name="config")

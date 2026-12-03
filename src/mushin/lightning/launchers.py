@@ -2,7 +2,9 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
+import hashlib
 import inspect
+import json
 import os
 import subprocess
 import sys
@@ -192,6 +194,19 @@ STAGE_ENV = "MUSHIN_PL_STAGE"
 # Set, to rank 0's pid, in the same environment: on Windows a child watches
 # that process (`_rank_0_watch`), since its own parent is not always rank 0.
 RANK_0_PID_ENV = "MUSHIN_PL_RANK_0_PID"
+# Set, to rank 0's sys.path (`_sys_path_env`), in the same environment:
+# `_pl_main` sets it as the child's own before it imports anything else, so
+# it names the variable itself rather than import it from here.
+SYS_PATH_ENV = "MUSHIN_PL_SYS_PATH"
+# The longest value `_sys_path_env` puts in the environment, ASCII: within
+# one variable's limit on every platform (32,767 characters on Windows,
+# 128 KiB on Linux). A longer sys.path (a Bazel bootstrap's, one entry per
+# dependency) goes in a file the variable names.
+_SYS_PATH_ENV_LIMIT = 32_000
+# The child's entry point, run as a file: `python -m mushin.lightning._pl_main`
+# would import the `mushin.lightning` package (Lightning, torch, Hydra, mushin
+# itself) from the child's own sys.path before `_pl_main` could set rank 0's.
+_PL_MAIN = str(Path(__file__).with_name("_pl_main.py"))
 
 
 def _rank_0_watch() -> Callable[[], bool]:
@@ -450,65 +465,62 @@ def _local_absolute(path: Any) -> Any:
     return path
 
 
-def _child_pythonpath(launch_dir: str, given: str | None) -> str:
-    """The PYTHONPATH of a child rank: the dirs rank 0 imports from beyond
-    its interpreter's own, then the PYTHONPATH rank 0 was given, each entry
-    once.
+def _sys_path_env(launch_dir: str, beside: str) -> str:
+    """The value of `SYS_PATH_ENV` for a child rank: this rank's sys.path,
+    whole and in its order, as JSON, which the child's ``_pl_main`` sets as
+    its own before it imports anything else.
 
-    The child runs ``python -m`` in the job's output dir, so its own
-    sys.path holds that dir, not rank 0's script dir or what rank 0's task
-    added: a module next to the user's script or notebook, which rank 0
+    The child runs in the job's output dir, so its own sys.path held
+    neither rank 0's script dir nor what rank 0's task or kernel added: a
+    module in a file next to the user's script or notebook, which rank 0
     imports, could not be imported there, and the child failed before it
     joined the process group (rank 0 then waits in its rendezvous up to the
-    strategy's ``timeout``). Rank 0's sys.path entries go ahead, but:
+    strategy's ``timeout``). Every entry is handed on, in rank 0's order,
+    rather than those judged the user's: a notebook's dir, which IPython
+    puts after the stdlib so that a file there named like a stdlib module
+    (``random.py``) shadows nothing, stays after it; a project under the
+    interpreter's prefix (``/usr/src/app``) is not taken for the
+    interpreter's; and no path is compared, through a symlink or otherwise.
 
-    - only the user's import dirs, not those under the interpreter's own
-      prefixes (its stdlib, ``lib-dynload``, a venv) or in its site dirs:
-      the child, the same interpreter, has those anyway, and another Python
-      a rank starts (a tool, an evaluation venv) must not be handed them;
-    - ``""`` (the working dir, as ``python -c``, IPython and a notebook's
-      kernel give it) and a relative entry resolved against ``launch_dir``,
-      the dir the job was launched from (Hydra's ``runtime.cwd``), from
-      which rank 0 imported through them, not the job's output dir that
-      ``run()`` has changed into;
-    - the PYTHONPATH rank 0 was given, split into its entries, each once
-      (rank 0's sys.path holds them already): doubled, a long one (a
-      Bazel bootstrap's, one entry per dependency) passed the system's
-      limit on one variable, and no rank could start (E2BIG).
+    ``""`` (the working dir, as ``python -c``, IPython and a notebook's
+    kernel give it) and a relative entry are resolved against
+    ``launch_dir``, the dir the job was launched from (Hydra's
+    ``runtime.cwd``), from which rank 0 imported through them, not the
+    job's output dir the child runs in. A relative entry that names nothing
+    there goes as it is: it may be a path hook's mark rather than a dir,
+    which the hook knows only by its text (setuptools' editable installs
+    put one on sys.path for their namespace packages,
+    ``__editable__.<name>.finder.__path_hook__``). An entry that is not a
+    string, which imports skip, is left out. PYTHONPATH is left as it is:
+    another Python a rank starts (a tool, an evaluation venv) gets the
+    user's own, not rank 0's interpreter dirs.
 
-    An entry holding the separator cannot be passed."""
-    import site
+    JSON holds any path, ``os.pathsep`` in it included, in ASCII. Past
+    `_SYS_PATH_ENV_LIMIT` characters, the list goes in a file in ``beside``
+    (the job's saved config dir), and the value is that file's path, a JSON
+    string. The file is named by what it holds, so the next rank a stage
+    starts finds it written and does not rewrite it while an earlier one
+    reads it."""
 
-    def where(path: str) -> str:
-        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    def resolved(path: str) -> str:
+        if os.path.isabs(path):
+            return path
+        joined = os.path.normpath(os.path.join(launch_dir, path))
+        return joined if not path or os.path.exists(joined) else path
 
-    own = {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix}
-    if hasattr(site, "getsitepackages"):  # not in every virtualenv's `site`
-        own.update(site.getsitepackages())
-    if hasattr(site, "getusersitepackages"):
-        own.add(site.getusersitepackages())
-    roots = [root for root in map(where, own) if os.path.dirname(root) != root]
-
-    def interpreters(path: str) -> bool:
-        path = where(path)
-        return any(path == root or path.startswith(root + os.sep) for root in roots)
-
-    entries = []
-    for path in sys.path:
-        if not isinstance(path, str) or os.pathsep in path:
-            continue
-        if not os.path.isabs(path):
-            path = os.path.normpath(os.path.join(launch_dir, path))
-        if not interpreters(path):
-            entries.append(path)
-    entries += [path for path in (given or "").split(os.pathsep) if path]
-    seen: set[str] = set()
-    kept = []
-    for path in entries:
-        if where(path) not in seen:
-            seen.add(where(path))
-            kept.append(path)
-    return os.pathsep.join(kept)
+    entries = [resolved(path) for path in sys.path if isinstance(path, str)]
+    value = json.dumps(entries)
+    if len(value) <= _SYS_PATH_ENV_LIMIT:
+        return value
+    digest = hashlib.sha256(value.encode("ascii")).hexdigest()[:16]
+    file = os.path.abspath(os.path.join(beside, f"sys_path_{digest}.json"))
+    if not os.path.exists(file):
+        # Written whole before its name exists: a rank never reads a part.
+        partial = f"{file}.{os.getpid()}.partial"
+        with open(partial, "w", encoding="utf-8") as out:
+            out.write(value)
+        os.replace(partial, file)
+    return json.dumps(file)
 
 
 def _subprocess_call(
@@ -544,9 +556,6 @@ def _subprocess_call(
     # at the rendezvous. A limit the user set stands.
     env_copy.setdefault(NODE_LIMIT_ENV, str(YAML_READ_NODE_LIMIT))
     hydra_cfg = HydraConfig.get()
-    env_copy["PYTHONPATH"] = _child_pythonpath(
-        hydra_cfg.runtime.cwd or os.getcwd(), env_copy.get("PYTHONPATH")
-    )
     # The job's output directory (== its working directory when chdir is on).
     # Resolved from HydraConfig rather than os.getcwd(): under version_base
     # >= 1.2 Hydra no longer chdirs into the job dir, so the CWD may still be
@@ -587,11 +596,23 @@ def _subprocess_call(
         raise ConfigAttributeError(
             "Missing configurations `trainer` and `module` are required for use with HydraDDP.  See documentation for further details."
         )
+    env_copy[SYS_PATH_ENV] = _sys_path_env(
+        hydra_cfg.runtime.cwd or os.getcwd(), hydra_output
+    )
 
     command = [
         sys.executable,
-        "-m",
-        "mushin.lightning._pl_main",
+        # The UTF-8 mode: a PYTHONUTF8 the child is given decides it, as
+        # Python reads one (set and not empty), one set in os.environ once
+        # this rank runs (in a notebook) included, as it always has. Without
+        # one, the child takes this rank's mode, on or off, which it would
+        # not have had: started `python -X utf8`, a line holding a character
+        # the locale lacks reached the job's log, which every rank writes,
+        # from this rank alone; started `-X utf8=0` on Python 3.15, where
+        # the mode is the default, this rank had children in it. A `-X`
+        # flag would outrank the PYTHONUTF8 that decides.
+        *([] if env_copy.get("PYTHONUTF8") else ["-X", f"utf8={sys.flags.utf8_mode}"]),
+        _PL_MAIN,
         "-cp",
         hydra_output,
         "-cn",
@@ -885,8 +906,10 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     submitit launcher, where each cell is a process of its own. A rank that
     fails before it joins the process group leaves rank 0 in the group's
     rendezvous until the strategy's `timeout` (rank 0 says so at once); the
-    other ranks get the dirs rank 0 imports from (beyond its interpreter's
-    own), so they import what it imports.
+    other ranks take rank 0's sys.path, whole and in its order, before they
+    import anything else, so they import what it imports. A `PYTHONUTF8`
+    in the environment they inherit decides their UTF-8 mode; where there
+    is none, they run in rank 0's, on or off.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal
@@ -906,9 +929,9 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
        │    ├── module: A `pytorch_lightning.LightningModule` configuration
        │    ├── datamodule: [OPTIONAL] A `pytorch_lightning.LightningDataModule` configuration
 
-    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command::
+    This strategy will launch a child subprocesses for additional GPU beyond the first using the following base command (``-X utf8=`` rank 0's UTF-8 mode, 1 or 0, only where the environment sets no ``PYTHONUTF8``)::
 
-       python -m mushin.lightning._pl_main -cp <path to config.yaml> -cn config.yaml
+       python [-X utf8=<0 or 1>] <mushin>/lightning/_pl_main.py -cp <path to config.yaml> -cn config.yaml
 
     Examples
     --------

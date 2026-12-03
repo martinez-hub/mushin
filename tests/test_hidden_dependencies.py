@@ -73,8 +73,8 @@ def test_a_sweep_over_a_config_holding_a_path_runs_and_reloads(tmp_path):
 
 
 def test_the_ddp_child_entry_point_builds_its_parser(tmp_path):
-    """HydraDDP starts each rank past the first as ``python -m
-    mushin.lightning._pl_main -cp <job>/.hydra -cn config.yaml``, a
+    """HydraDDP starts each rank past the first as ``python
+    <mushin>/lightning/_pl_main.py -cp <job>/.hydra -cn config.yaml``, a
     ``hydra.main`` app. On Python 3.14 and later, hydra-core 1.3's argument
     parser fails argparse's help-string check (``ValueError: badly formed
     help string``) unless patched; hydra-core 1.4's passes it. ``--help``
@@ -82,10 +82,12 @@ def test_the_ddp_child_entry_point_builds_its_parser(tmp_path):
     a config to compose, ``--help`` fails on every Python.)"""
     import pytorch_lightning  # noqa: F401 - declared: must import, not skip
 
+    from mushin.lightning import launchers
+
     (tmp_path / "config.yaml").write_text("{}\n")
     _run(
         [
-            *("-m", "mushin.lightning._pl_main"),
+            launchers._PL_MAIN,
             *("-cp", str(tmp_path), "-cn", "config.yaml", "--help"),
         ],
         cwd=tmp_path,
