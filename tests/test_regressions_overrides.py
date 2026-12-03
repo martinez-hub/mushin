@@ -919,6 +919,72 @@ def test_a_config_group_is_swept_or_fixed_over_any_primary(
         assert text.startswith("+") is not _GROUP_PRIMARIES[kind], text
 
 
+@dataclasses.dataclass
+class _GroupSmall:
+    width: int = 4
+
+
+@dataclasses.dataclass
+class _GroupBig:
+    width: int = 32
+
+
+@dataclasses.dataclass
+class _GroupPrimary:
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"model": "small"}]
+    )
+    model: Any = MISSING
+
+
+class _GroupWidth(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model):
+        Path("seen.pkl").write_bytes(pickle.dumps({"width": model.width}))
+        return dict(v=float(model.width))
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize(
+    "values, widths",
+    [
+        (["big", {"width": 8}], [32, 8]),
+        ([{"width": 8}, "big"], [8, 32]),
+        ([{"width": 8}, {"width": 16}], [8, 16]),
+    ],
+    ids=["an option, then a dict", "a dict, then an option", "dicts"],
+)
+def test_a_config_group_swept_over_options_and_dicts_runs_each_cell(
+    tmp_path, restore_config_group, values, widths
+):
+    """A config group's key swept over an option's name and a dict (one
+    that merges into the option the defaults list names) runs each cell,
+    its override written `model=...` as the defaults list naming the group
+    asks, never `++model=...`: Hydra refuses to force-add a group's
+    option. Regression: unreleased (found in review of 025c2e1): a dict
+    among the values made run() write `++` as onto a field, and the launch
+    failed with "force-add of config groups is not supported:
+    '++model=big'", where main ran it."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node=_GroupSmall)
+    store.store(group="model", name="big", node=_GroupBig)
+    wd = _fresh(tmp_path) / "s"
+    wf = _GroupWidth(_GroupPrimary)
+    wf.run(model=multirun(values), working_dir=str(wd))
+    assert [_seen(wd, job)["width"] for job in range(len(values))] == widths
+    if not all(isinstance(value, dict) for value in values):
+        # A dict's cell is named by the option it merges into (`small`), so
+        # two dicts share a coordinate; an option and a dict do not.
+        assert wf.to_xarray()["v"].values.tolist() == [float(w) for w in widths]
+    for job in range(len(values)):
+        (text,) = [
+            t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("model=")
+        ]
+        assert text.startswith("model="), text
+
+
 class _Killed(BaseException):
     """A job's process killed: no handler of mushin's or Hydra's catches it,
     so the sweep stops where it is, as when its driver is killed."""
