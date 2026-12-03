@@ -1827,9 +1827,8 @@ def _swept_combo(
     inside a job Hydra records the choice in runtime.choices, and a job loaded
     from disk records it in its sidecar or hydra.yaml. Any other node is read
     with its interpolations resolved. Given ``as_written``, a set, a reader
-    outside the job (the driver, a reload) reads a node that would call
-    Hydra's ``hydra`` resolver as written instead, and adds its name to the
-    set (`_node_as_read`)."""
+    outside the job (the driver, a reload) reads a node it cannot resolve as
+    written instead, and adds its name to the set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -1842,35 +1841,37 @@ def _swept_combo(
             elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
-                val, unresolved = _node_as_read(val, cfg)
+                val, unresolved = _node_as_read(val)
                 if unresolved:
                     as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _node_as_read(node, cfg) -> tuple[Any, bool]:
-    """``node``, a config node of the job config ``cfg``, as a container, its
+def _node_as_read(node) -> tuple[Any, bool]:
+    """``node``, a node of a job's config, as a container, its
     interpolations resolved, and False; but as written, unresolved, and True,
-    where one would call Hydra's ``hydra`` resolver (``root_dir:
-    ${hydra:runtime.output_dir}`` in the default a swept dict merges into),
-    as `_override_texts` reads an override (`_reaches_hydra_resolver`,
-    following the values of ``cfg`` an interpolation reads). That resolver
-    reads the HydraConfig of the process reading, not the job's: there is
-    none in the driver, which reads such a node of a cell `sample=` left out
-    or a resume reused (its task, which resolves its config in place, never
-    ran here), or of any cell of a reload, and resolving it raised
-    "HydraConfig was not set" out of `run()` and `to_xarray`. The job itself
-    resolves it, under its own HydraConfig, and records the value it
-    received, which such a reader then takes from the job's record."""
+    where resolving it raises OmegaConf's InterpolationResolutionError. The
+    driver cannot resolve what reads Hydra's ``hydra`` resolver (``root_dir:
+    ${hydra:runtime.output_dir}`` in the default a swept dict merges into,
+    directly or through ``${oc.select:paths.out,/tmp}``), which reads the
+    HydraConfig of the process reading, not the job's: there is none in the
+    driver, which reads such a node of a cell `sample=` left out or a resume
+    reused (its task, which resolves its config in place, never ran here),
+    or of any cell of a reload, and resolving it raised "HydraConfig was not
+    set" out of `run()` and `to_xarray`. The job itself resolves it, under
+    its own HydraConfig, and records the value it received, which such a
+    reader then takes from the job's record. Tried rather than predicted:
+    a prediction missed a route through a resolver's argument and read a
+    relative ``${.x}`` as written, which the driver resolves (round 18, R2,
+    R6)."""
     from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationResolutionError
 
-    raw = OmegaConf.to_container(node, resolve=False)
-    if any(_holds_interpolation(s) for s in _strings_in(raw)):
-        raw_root = OmegaConf.to_container(cfg, resolve=False)
-        if any(_reaches_hydra_resolver(s, raw_root) for s in _strings_in(raw)):
-            return raw, True
-    return OmegaConf.to_container(node, resolve=True), False
+    try:
+        return OmegaConf.to_container(node, resolve=True), False
+    except InterpolationResolutionError:
+        return OmegaConf.to_container(node, resolve=False), True
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -5073,10 +5074,15 @@ class BaseWorkflow:
                 )[name]
             except Exception:  # noqa: BLE001 - a config without it: no reading
                 value = _NOT_TAKEN
-            if in_run:
+            if as_written and (in_run or name in (recorded[i] or {})):
                 # A node the driver cannot resolve (`_node_as_read`): as the
-                # job's record holds it, as a reload takes it.
-                return self._recorded_value(i, name) if as_written else value
+                # job's record holds it, as `_combo_of_cfg` keys the cell,
+                # even where its value as written would not round-trip (a
+                # dict keyed by numbers), which kept the two apart on a
+                # reload, every cell NaN (round 18, R2).
+                return self._recorded_value(i, name)
+            if in_run:
+                return value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job that died before its record: its config's value, but
                 # not a config group's sub-config, read where no choice is
