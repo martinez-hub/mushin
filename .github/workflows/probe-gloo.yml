@@ -1,0 +1,60 @@
+name: Probe gloo on macOS
+
+# Temporary: times gloo's process-group setup on a macOS runner, with and
+# without GLOO_SOCKET_IFNAME, to find why the DDP tests take ~150 s more per
+# test there than on Linux. Deleted with its branch.
+on:
+  push:
+    branches: [probe/macos-gloo]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --extra eval --python 3.13
+      - name: Raw gloo setup, without and with GLOO_SOCKET_IFNAME
+        run: |
+          cat > "$RUNNER_TEMP/gloo_probe.py" <<'EOF'
+          import datetime, os, socket, sys, time
+          import torch.distributed as dist
+          import torch.multiprocessing as mp
+
+          def worker(rank, port):
+              os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+              t0 = time.time()
+              dist.init_process_group("gloo", rank=rank, world_size=2,
+                                      timeout=datetime.timedelta(seconds=300))
+              t1 = time.time()
+              dist.new_group([0, 1])
+              t2 = time.time()
+              dist.barrier()
+              dist.destroy_process_group()
+              print(f"rank {rank}: init_process_group {t1 - t0:.1f}s, new_group {t2 - t1:.1f}s", flush=True)
+
+          if __name__ == "__main__":
+              print("hostname:", socket.gethostname(), "GLOO_SOCKET_IFNAME:", os.environ.get("GLOO_SOCKET_IFNAME"))
+              t = time.time()
+              try:
+                  socket.getaddrinfo(socket.gethostname(), None)
+              except OSError as e:
+                  print("getaddrinfo(hostname) failed:", e)
+              print(f"getaddrinfo(hostname): {time.time() - t:.1f}s", flush=True)
+              s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+              t = time.time()
+              mp.spawn(worker, args=(port,), nprocs=2)
+              print(f"total: {time.time() - t:.1f}s", flush=True)
+          EOF
+          uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
+          GLOO_SOCKET_IFNAME=lo0 uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
+      - name: Two DDP tests, as CI runs them
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
+      - name: The same two, with GLOO_SOCKET_IFNAME=lo0
+        env:
+          GLOO_SOCKET_IFNAME: lo0
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
