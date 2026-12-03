@@ -5673,6 +5673,7 @@ class BaseWorkflow:
                 not prefix
                 and isinstance(v, multirun)
                 and any(isinstance(item, Mapping) for item in v)
+                and not _names_config_group(k)
             ):
                 # A dict merges into the value the key holds, in its job.
                 # Hydra's `key=` merges it under struct mode, which refuses a
@@ -5683,6 +5684,10 @@ class BaseWorkflow:
                 # the duplicate guard writes it (`_job_value`), and as run()
                 # wrote it onto a field whose default a factory makes, while
                 # it took that field for absent and wrote `+` (9331d5a).
+                # Never onto a config group's key: Hydra refuses `++` for an
+                # option's name there ("force-add of config groups is not
+                # supported: '++model=big'"), which the same axis may hold
+                # beside a dict, and the guard leaves group axes alone.
                 prefix = "++"
 
             if isinstance(v, multirun):
