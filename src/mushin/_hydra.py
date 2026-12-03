@@ -1048,9 +1048,10 @@ def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
     a resolver's argument, written as one, which ``oc.select`` and a
     resolver of the caller's own taking ``_root_`` read
     (``${oc.select:opt.lr,0}``): the key at that path, one under it, or
-    one holding it. Asked of OmegaConf's own grammar; a relative path, one
-    an interpolation names, and an argument of a resolver that reads none
-    (``oc.env``'s) read none of them here."""
+    one holding it. Hydra's ``hydra`` resolver reads its argument under
+    ``hydra`` (``${hydra:runtime.choices.model}``). Asked of OmegaConf's own
+    grammar; a relative path, one an interpolation names, and an argument of
+    a resolver that reads none (``oc.env``'s) read none of them here."""
     import re
 
     def parts(key: str) -> tuple[str, ...]:
@@ -1062,13 +1063,19 @@ def _keys_read(text: str, keys: Iterable[str]) -> list[str]:
         if kind == "InterpolationNodeContext":
             written = [node.getText()[2:-1]]
         elif kind == "InterpolationResolverContext":
-            if node.resolverName().getText() in _NO_PATH_RESOLVERS:
+            resolver = node.resolverName().getText()
+            if resolver in _NO_PATH_RESOLVERS:
                 continue
             arguments = node.sequence()
             written = [
                 element.getText().strip().strip("'\"")
                 for element in (arguments.element() if arguments else ())
             ]
+            if resolver == "hydra":
+                # Hydra's own resolver reads its path under `hydra`
+                # (`${hydra:runtime.choices.model}`), not from the root:
+                # `${hydra:job.name}` reads no swept `job`.
+                written = [f"hydra.{path}" for path in written]
         else:
             continue
         paths.extend(
@@ -1109,20 +1116,32 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> None:
     an untyped node: a resolver given it then reads text where each job's
     holds its own value (a hash of ``to_container(resolve=True)`` of it is
     the same on every call), and a read of a field reads its mark.
-    Where it cannot be taken out (from a list), the marks are merged into
-    it. A typed field that takes no text (``hydra.job.num``, an ``int``)
-    gets it as an interpolation of that text (``oc.decode``), so that
-    reading it fails, naming the mark; and a node that takes no form, that
-    interpolation in its place: one mark, never none."""
-    from omegaconf import OmegaConf
+    Where it cannot be taken out (from a list), or where its parent types
+    what it is given too (an entry of a ``Dict[str, Opt]``), the marks are
+    merged into it. A typed field that takes no text (``lr: float``,
+    ``hydra.job.num``) gets it as an interpolation of that text
+    (``oc.decode``), so that reading it fails, naming the mark; and a node
+    that takes no form, that interpolation in its place: one mark, never
+    none."""
+    from omegaconf import OmegaConf, open_dict, read_write
 
     decoded = f"${{oc.decode:'{mark}'}}"
     container = isinstance(shape, (dict, list))
 
     def write(value: Any, merge: bool = False, untype: bool = False) -> None:
-        if untype:
-            _take_out(cfg, key)
-        OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
+        if not untype:
+            OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
+            return
+        parent, last, node = _take_out(cfg, key)
+        try:
+            OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
+        except Exception:
+            # A parent that types each key it is given (`Dict[str, Opt]`)
+            # refuses the plain dict there too: the node goes back, so that
+            # the forms after this one merge the marks into it.
+            with read_write(parent), open_dict(parent):
+                parent[last] = node
+            raise
 
     attempts = [lambda: write(_shaped(shape, mark))]
     if container:
@@ -1140,19 +1159,27 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> None:
             continue
 
 
-def _take_out(cfg: Any, key: str) -> None:
+def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
     """The node at ``key`` of ``cfg`` deleted from the dict holding it,
     whatever its type or flags (struct, read-only: a frozen dataclass's),
-    so that what is written there next is untyped. Raises where the key's
-    parent is no dict (a list element: deleting it would move the rest)."""
+    so that what is written there next is untyped; returned with that dict
+    and its key there, as what puts it back takes them: the node, or the
+    text of an interpolation (which reading the node would resolve). Raises
+    where the key's parent is no dict (a list element: deleting it would
+    move the rest)."""
     from omegaconf import OmegaConf, open_dict, read_write
 
     head, _, last = key.rpartition(".")
     parent = OmegaConf.select(cfg, head) if head else cfg
     if not OmegaConf.is_dict(parent) or last not in parent.keys():
         raise KeyError(key)
+    if OmegaConf.is_interpolation(parent, last):
+        node = OmegaConf.to_container(parent, resolve=False)[last]
+    else:
+        node = parent[last]
     with read_write(parent), open_dict(parent):
         del parent[last]
+    return parent, last, node
 
 
 def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, Any]]:

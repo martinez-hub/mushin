@@ -158,21 +158,29 @@ plain dict holding one in each field its default declares (through a list,
 or a field interpolating another dict, too), whether that default is a
 dataclass's or an empty dict (whose placeholder holds one key), so a
 resolver that hashes the dict as a dict gets a dict and names one
-directory. A field the default does not declare (one a swept dict adds),
-and every field of a swept dict the config holds no default for (a
-`+opt=...` sweep), is absent there, as it is where Hydra resolves
-`hydra.sweep.dir` itself: `${oc.select:opt.lr,0}` then takes its fallback
-and names one directory, `0`, for the whole sweep. The placeholder of a
-swept dict with no default is one text, there being no default to shape
-it, so a resolver that takes it as a dict fails there and the sweep is
-refused: hash it as text, or give the config a default for it.
+directory. An entry of a dict that types its entries (`opts: Dict[str,
+Opt]`, swept as `opts.a=...`) keeps its type there, each of its fields
+holding its placeholder as an interpolation, so a hash of it as a dict
+fails on a field that takes no text (`lr: float`) and the sweep is
+refused; a text hash of it names one directory. A field the default does
+not declare (one a swept dict adds), and every field of a swept dict the
+config holds no default for (a `+opt=...` sweep), is absent there, as it
+is where Hydra resolves `hydra.sweep.dir` itself: `${oc.select:opt.lr,0}`
+then takes its fallback and names one directory, `0`, for the whole sweep.
+The placeholder of a swept dict with no default is one text, there being
+no default to shape it, so a resolver that takes it as a dict fails there
+and the sweep is refused: give the config a default for it (a text hash
+also works where the field is untyped; on Hydra 1.4 a field a dataclass
+types, left `???` or None, takes no text).
 To name each cell's directory after its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
 it is resolved in each job. One that cannot be resolved (an unset
 environment variable) is refused too, naming why and the swept parameters
-it reads by a path: `${opt.lr}`, or one given to `oc.select` or to a
-resolver of your own. `${hydra:runtime.cwd}` is the directory `run()` is
-called in, and a resolver of your own (a clock, one that makes the directory
-it names) is called once.
+it reads by a path: `${opt.lr}`, one given to `oc.select` or to a
+resolver of your own, or a swept group's choice that Hydra's `hydra`
+resolver reads (`${hydra:runtime.choices.model}`, a path under `hydra`).
+`${hydra:runtime.cwd}` is the directory `run()` is called in, and a
+resolver of your own (a clock, one that makes the directory it names) is
+called once.
 
 Hydra's idiom for one directory per sweep, its overrides with every swept
 key left out, is the same in every job, and runs:
