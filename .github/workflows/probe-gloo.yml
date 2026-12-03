@@ -1,8 +1,9 @@
 name: Probe gloo on macOS
 
-# Temporary: finds which name lookups stall torch.distributed on a macOS
-# runner, and whether a scoped resolver for the loopback reverse zones
-# removes the stall. Deleted with its branch.
+# Temporary: whether uv's own Python (python-build-standalone) resolves
+# names at once on a macOS runner, where the runner's python.org build
+# waits 35 s on each lookup, and how long the Lightning tests take on it.
+# Deleted with its branch.
 on:
   push:
     branches: [probe/macos-gloo]
@@ -13,7 +14,9 @@ permissions:
 jobs:
   probe:
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
+    env:
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -83,32 +86,18 @@ jobs:
               s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
               mp.spawn(worker, args=(port,), nprocs=2)
           EOF
-      - name: Baseline, by binary and by user
+      - name: Lookups, by Python
         run: |
           /usr/bin/python3 "$RUNNER_TEMP/rev.py" "apple python3"
-          uv run --no-sync python "$RUNNER_TEMP/rev.py" "venv python"
-          "$RUNNER_TEMP/rev" "C, runner"
-          sudo "$RUNNER_TEMP/rev" "C, root"
-          sudo "$(uv run --no-sync python -c 'import sys; print(sys.executable)')" "$RUNNER_TEMP/rev.py" "venv python, root"
-      - name: A unicast resolver for the loopback reverse zones
-        run: |
-          sudo mkdir -p /etc/resolver
-          for zone in 127.in-addr.arpa 1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa 7.0.0.0.f.f.f.f.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa; do
-            printf 'nameserver 127.0.0.1\n' | sudo tee "/etc/resolver/$zone" > /dev/null
-          done
-          ls /etc/resolver
-          sleep 2
-          scutil --dns | grep -B1 -A4 "arpa" | head -40
-          uv run --no-sync python "$RUNNER_TEMP/rev.py" "venv python, resolver"
-          "$RUNNER_TEMP/rev" "C, resolver"
-      - name: torch's rendezvous, with the resolver
+          uv run --no-sync python "$RUNNER_TEMP/rev.py" "managed venv python"
+          "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13" "$RUNNER_TEMP/rev.py" "python.org 3.13" || true
+      - name: torch's rendezvous, on the managed Python
         run: |
           echo "== no GLOO_SOCKET_IFNAME"
           uv run --no-sync python "$RUNNER_TEMP/stall.py"
           echo "== GLOO_SOCKET_IFNAME=lo0"
           GLOO_SOCKET_IFNAME=lo0 uv run --no-sync python "$RUNNER_TEMP/stall.py"
-      - name: Two DDP tests, with the resolver and GLOO_SOCKET_IFNAME=lo0
+      - name: Both Lightning launcher files, on the managed Python
         env:
-          GLOO_SOCKET_IFNAME: lo0
           CI: "true"
-        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "nccl_abort_is_said_once or ddp_with_hydra_with_datamodule" --durations=5 -p no:cacheprovider -q
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py tests/test_regressions_launchers_lightning.py --hypothesis-profile fast --durations=15 -p no:cacheprovider -q
