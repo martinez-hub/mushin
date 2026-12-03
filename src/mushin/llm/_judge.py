@@ -459,7 +459,8 @@ def parse_score(reply: str) -> float:
        (the same value, or the same float) give the score, and labels that
        differ are refused.
     3. **Verdict.** The first word, after optional marks, is ``yes`` or
-       ``no``, a whole word: 1.0 or 0.0, whatever follows.
+       ``no``, a whole word: 1.0 or 0.0, whatever follows unless it
+       mentions a score (below).
     4. **Leading number.** The reply opens with a number by the grammar:
        that is the score. A bare integer followed by more text is refused
        as more likely a count (``"0 issues found"``).
@@ -486,19 +487,18 @@ def parse_score(reply: str) -> float:
     ``out of N`` that lies inside the range is refused (``score: 1``
     beside ``a 1-10 scale``); ``0.8`` there, or ``8/10``, is read.
 
-    A reply that also mentions a score in another form is refused unless
-    every mention states the score that was read. A mention is the word
-    ``score`` with a number after it on its line, not as a label (``score
-    0.9``, ``a score of 1``, ``the score is 0.8``, ``Score (1-10): 2``); a
-    ``<score>`` element; a Markdown heading that ends in ``score`` over a
-    line that opens with a number; or a label inside braces. Its number is
-    read by the same grammar, and one that does not read (``(1-10)``)
-    states no score. A reply read by its verdict or its leading number is
-    refused beside any mention (``Yes. A score of 0 would be wrong.``); one
-    read by its labels, beside a mention that states another score
-    (``Score: 0.4`` then ``Overall, the score is 0.9.``), while ``Score:
-    0.8`` then ``the score is 0.8.`` reads 0.8. A whole JSON reply (rule 1)
-    is not checked.
+    A reply read by its verdict or leading number is refused if it mentions
+    a score in any other form. One read by its labels is refused unless
+    every mention states the score read. A mention is the word ``score``
+    with a number after it on its line, not as a label (``score 0.9``, ``a
+    score of 1``, ``the score is 0.8``, ``Score (1-10): 2``); a ``<score>``
+    element; a Markdown heading that ends in ``score`` over a line that
+    opens with a number; or a label inside braces. Its number is read by
+    the same grammar, and one that does not read (``(1-10)``) states no
+    score. So ``Yes. A score of 0 would be wrong.`` and ``Yes. I give it a
+    score of 1.`` are refused, as is ``Score: 0.4`` then ``Overall, the
+    score is 0.9.``, while ``Score: 0.8`` then ``the score is 0.8.`` reads
+    0.8. A whole JSON reply (rule 1) is not checked.
 
     Any refusal raises ValueError, and its message gives these formats.
     """
@@ -546,7 +546,10 @@ def parse_score(reply: str) -> float:
     ):
         raise _unparsed(
             reply,
-            f" (it mentions a score in another form, beside its {rule}, that "
+            f" (it mentions a score in another form, which a reply read by its "
+            f"{rule} may not)"
+            if read is None
+            else " (it mentions a score in another form, beside its labels, that "
             "it does not state as the score read)",
         )
     return score
@@ -591,22 +594,28 @@ def _depths(text: str, positions: list[int]) -> list[int]:
 
 def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | None]:
     """The numbers of the score's mentions in ``text`` that no rule reads,
-    None for one whose number does not read: each label inside braces
-    (``inner``), each `<score>` element, the word `score` with a number
-    after it on its line (not as a label), and a heading that ends in
-    `score` over a line that opens with a number. One pass over the
-    text."""
+    None for one whose number does not read (that None alone for a label
+    inside braces): each label inside braces (``inner``), each `<score>`
+    element, the word `score` with a number after it on its line (not as
+    a label), and a heading that ends in `score` over a line that opens
+    with a number. One pass over the text."""
     found: list[_Number | None] = []
     for label in inner:
         try:
             found.append(_labelled(text, label, reply)[0])
         except ValueError:
-            found.append(None)
+            # A mention that does not read refuses the reply whatever else it
+            # holds, so stop here: the error built for each of many such
+            # labels holds the whole reply, which took quadratic time.
+            return [None]
     for element in _XML.finditer(text):
         found.append(_number_at(element[1].strip().strip("*_`").strip(), 0, reply))
-    # The first number after a word on its line is found once per run of
-    # words with no number between them, so a line of many is one search.
+    # The first number after a word on its line is found, and read, once per
+    # run of words with no number between them: a line of many words is one
+    # search, and one read of what follows the number (reading it again for
+    # each word before it took quadratic time).
     line_end, ahead, hit = -1, -1, False
+    number: _Number | None = None
     for word in _WORD.finditer(text):
         at = word.start()
         if text[max(0, at - 2) : at].endswith(("<", "</")) or _LABEL.match(text, at):
@@ -616,8 +625,10 @@ def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | No
         if ahead < word.end():
             n = _AHEAD.search(text, word.end(), line_end)
             ahead, hit = (n.start(), True) if n else (line_end, False)
+            if hit:
+                number = _number_at(text, ahead, reply)
         if hit:
-            found.append(_number_at(text, ahead, reply))
+            found.append(number)
     lines = text.split("\n")
     for line, after in zip(lines, lines[1:], strict=False):
         head = line.rstrip(" \t*_`")
@@ -779,8 +790,9 @@ def default_template(rubric: str, output: Any, reference: Any) -> str:
     return (
         f"{rubric}\n\nCandidate answer:\n{output}\n{ref}\n"
         "Reply with `yes` or `no`, or `score: <a number from 0 to 1>`. A reply "
-        "that also mentions a score in another form is refused unless every "
-        "mention states the score that was read."
+        "read by its verdict or leading number is refused if it mentions a score "
+        "in any other form. One read by its labels is refused unless every "
+        "mention states the score read."
     )
 
 
@@ -810,9 +822,10 @@ def llm_judge(
     0.9`, `0.5, 0.6`, `0.5 x 2`), or lies outside [0, 1], a label with no
     number (`score: high`), labels that differ, or a bare score inside a scale
     the reply names other than 0 to 1 (`score: 1` beside `a 1-10 scale`). A
-    label inside braces is not read. A reply that also mentions a score in
-    another form is refused unless every mention states the score that was
-    read. Pass `parse=` for another reply format or scale."""
+    label inside braces is not read. A reply read by its verdict or leading
+    number is refused if it mentions a score in any other form. One read by
+    its labels is refused unless every mention states the score read. Pass
+    `parse=` for another reply format or scale."""
 
     def metric(output: Any, reference: Any, seed: int = seed) -> float:
         # `seed` defaults to the llm_judge seed; compare_llms overrides it with the

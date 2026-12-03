@@ -300,3 +300,65 @@ def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
         text = (ROOT / page).read_text(encoding="utf-8")
         for name in names:
             assert name in text, (page, name)
+
+
+LLM_GUIDE = ROOT / "docs" / "guides" / "llm.md"
+
+
+def test_the_llm_guide_reads_and_refuses_its_examples_as_it_says():
+    """Each judge reply the LLM guide says `parse_score` reads as a number
+    (`` `X` reads 0.8 ``, or `` `X` then `Y` reads 0.8 `` for two lines)
+    reads as it, and each it says is refused is refused.
+
+    Regression: round 14 (M4). Rule 3 said `No. A score of 1 would need a
+    citation.` reads 0.0, which the mention check refuses (as the same page
+    said further down)."""
+    from mushin.llm._judge import parse_score
+
+    text = " ".join(LLM_GUIDE.read_text(encoding="utf-8").split())
+    two = r"`([^`]+)`(?: then `([^`]+)`)?"
+    reads = re.findall(rf"{two} (?:still )?reads (\d+(?:\.\d+)?)", text)
+    refused = re.findall(rf"{two} (?:is|are) refused", text)
+    assert len(reads) >= 4 and refused, (reads, refused)
+    for first, second, value in reads:
+        reply = f"{first}\n{second}" if second else first
+        assert parse_score(reply) == float(value), reply
+    for first, second in refused:
+        with pytest.raises(ValueError):
+            parse_score(f"{first}\n{second}" if second else first)
+
+
+# What `llm_judge`'s default parse does with a reply that also mentions a
+# score in a form no rule reads, said once, in the same words, to the judge
+# model and to its users.
+MENTION_RULE = (
+    "A reply read by its verdict or leading number is refused if it mentions a "
+    "score in any other form. One read by its labels is refused unless every "
+    "mention states the score read."
+)
+
+
+def test_the_judge_mention_rule_is_stated_the_same_everywhere():
+    """The default template, `llm_judge`'s and `parse_score`'s docstrings,
+    the LLM guide and the agent guide state the mention rule in the same
+    words, and none states it in others (each "every mention" is the
+    rule's).
+
+    Regression: round 14 (M5). The template, `llm_judge`'s docstring and the
+    guide said a reply is refused unless every mention states the score
+    read, but one read by its verdict or leading number is refused beside
+    any mention, even one that agrees (`Yes. I give it a score of 1.`), so a
+    judge following its prompt was refused."""
+    from mushin.llm import _judge
+
+    texts = {
+        "default_template": _judge.default_template("Is it right?", "x", None),
+        "llm_judge": _judge.llm_judge.__doc__,
+        "parse_score": _judge.parse_score.__doc__,
+        "docs/guides/llm.md": LLM_GUIDE.read_text(encoding="utf-8"),
+        "agent_guide.md": AGENT_GUIDE.read_text(encoding="utf-8"),
+    }
+    for where, text in texts.items():
+        flat = " ".join(text.split())
+        assert MENTION_RULE in flat, where
+        assert flat.count("every mention") == flat.count(MENTION_RULE), where

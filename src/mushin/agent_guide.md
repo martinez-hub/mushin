@@ -262,6 +262,14 @@ rules:
   `mushin.best(root, "score", over="seed")` returns the configuration with
   the best mean, counting only configurations with a result at every seed
   another has (older versions: `ds["score"].mean("seed")`).
+- **An LLM judge's reply must be one `llm_judge` reads.** Its default
+  `parse` reads a reply by a fixed grammar (a JSON object with a `score`
+  key, `score: X` labels, a leading `yes` or `no`, a leading number) and
+  raises `ValueError` on any reply it cannot read as one score, rather than
+  guess. A reply read by its verdict or leading number is refused if it
+  mentions a score in any other form. One read by its labels is refused
+  unless every mention states the score read. Pass `parse=` if your judge
+  replies in another format or on another scale.
 - **On Windows, set `PYTHONUTF8=1`** (or run `python -X utf8`) when output is
   captured: a pipe then writes in the ANSI code page (cp1252 on Western
   systems), and printing a character it lacks fails. mushin's own console
