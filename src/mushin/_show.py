@@ -427,7 +427,9 @@ def _one_row_per_cell(cells: list[dict], latest: _Latest) -> list[dict]:
     numbers (#386), and without the overrides nothing says which this is. A
     fixed override's interpolation (``tag=${oc.env:TAG}``) names no cell, so
     the rows are still one per cell (round 14, M8). Never a row of another
-    run, which is its own."""
+    run, which is its own, nor a row whose record names no swept value (a
+    `BaseWorkflow` records an empty combo for every cell), which no key
+    tells from another: each stays (round 15, N2)."""
     from ._sweep_io import combo_key
 
     task = ((latest.hydra or {}).get("overrides") or {}).get("task")
@@ -440,13 +442,12 @@ def _one_row_per_cell(cells: list[dict], latest: _Latest) -> list[dict]:
         # cell's combo is not read here.
         if "${" in override and ("@" in key or key in swept):
             return cells
-    last = {
-        combo_key(c["combo"]): i for i, c in enumerate(cells) if not c["another_run"]
-    }
+    keyed = [not c["another_run"] and bool(c["combo"]) for c in cells]
+    last = {combo_key(c["combo"]): i for i, c in enumerate(cells) if keyed[i]}
     return [
         c
         for i, c in enumerate(cells)
-        if c["another_run"] or last[combo_key(c["combo"])] == i
+        if not keyed[i] or last[combo_key(c["combo"])] == i
     ]
 
 
