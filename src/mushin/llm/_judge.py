@@ -540,7 +540,7 @@ def parse_score(reply: str) -> float:
     # retraction in a `<score>` element, a quoted "{score: 0.9}"). Beside a
     # verdict or a leading number any mention refuses the reply; beside
     # labels, one that does not state their score (or that does not read).
-    mentions = _mentions(text, inner, reply)
+    mentions = _mentions(text, inner)
     if mentions and (
         read is None or any(n is None or not _agree(read, n) for n in mentions)
     ):
@@ -592,24 +592,27 @@ def _depths(text: str, positions: list[int]) -> list[int]:
     return depths
 
 
-def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | None]:
+def _mentions(text: str, inner: list[re.Match]) -> list[_Number | None]:
     """The numbers of the score's mentions in ``text`` that no rule reads,
     None for one whose number does not read (that None alone for a label
     inside braces): each label inside braces (``inner``), each `<score>`
     element, the word `score` with a number after it on its line (not as
     a label), and a heading that ends in `score` over a line that opens
-    with a number. One pass over the text."""
+    with a number. One pass over the text.
+
+    Every error a read raises here is discarded (the mention is None), so
+    none is given the reply to quote: a message holding the whole reply,
+    built for each of many mentions, took time quadratic in its length."""
     found: list[_Number | None] = []
     for label in inner:
         try:
-            found.append(_labelled(text, label, reply)[0])
+            found.append(_labelled(text, label, "")[0])
         except ValueError:
             # A mention that does not read refuses the reply whatever else it
-            # holds, so stop here: the error built for each of many such
-            # labels holds the whole reply, which took quadratic time.
+            # holds, so the rest need not be read.
             return [None]
     for element in _XML.finditer(text):
-        found.append(_number_at(element[1].strip().strip("*_`").strip(), 0, reply))
+        found.append(_number_at(element[1].strip().strip("*_`").strip(), 0))
     # The first number after a word on its line is found, and read, once per
     # run of words with no number between them: a line of many words is one
     # search, and one read of what follows the number (reading it again for
@@ -626,7 +629,7 @@ def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | No
             n = _AHEAD.search(text, word.end(), line_end)
             ahead, hit = (n.start(), True) if n else (line_end, False)
             if hit:
-                number = _number_at(text, ahead, reply)
+                number = _number_at(text, ahead)
         if hit:
             found.append(number)
     lines = text.split("\n")
@@ -639,18 +642,18 @@ def _mentions(text: str, inner: list[re.Match], reply: str) -> list[_Number | No
         ):
             at = _PADDED_MATCH.match(after).end()
             if _starts_number(after, at):
-                found.append(_number_at(after, at, reply))
+                found.append(_number_at(after, at))
     return found
 
 
-def _number_at(text: str, at: int, reply: str) -> _Number | None:
+def _number_at(text: str, at: int) -> _Number | None:
     """The number at ``at``, read whole, or None when none is."""
     m = _TOKEN.match(text, at)
     if m is None or _refused(text, m.end()):
         return None
     try:
-        return _read(m, reply)
-    except ValueError:  # a zero denominator
+        return _read(m, "")  # no reply to quote: the error is discarded
+    except ValueError:  # a zero denominator, or more digits than int() reads
         return None
 
 

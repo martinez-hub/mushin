@@ -375,22 +375,24 @@ rules that applies decides:
    after), is one JSON object (read as `json.loads` with `strict=False` does). A top-level key equal to `score` ignoring case
    (`Score`, `SCORE`; not `accuracy_score`, nor a `score` nested in another
    key) holds a JSON number, or a string the number grammar below reads whole
-   (`"8/10"`): that is the score. Two such keys must agree. Any other
+   (`"8/10"`): that is the score (`{"score": 0.7, "reason": "..."}` reads
+   0.7). Two such keys must agree. Any other
    JSON-object reply is refused: one with no such key, one that states its
    `score` key twice, one whose `score` is not one number.
 2. **Labels.** A label is `score` not preceded by a letter or digit
    (`final_score:` counts; `subscore:` does not), then optional `*`, `_` or
    `` ` `` marks and blanks, then `:`, `=`, or their fullwidth forms `：`, `＝`
-   (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8`). Its value, after
-   whitespace, is a number by the grammar, optionally wrapped once in `()`,
-   `[]`, quotes (straight or curly) or the same run of marks on both sides
-   (`score: (0.8)`, `score: "0.8"`, `score: **0.8**`). A label counts only
-   outside braces: inside them (`No. The candidate wrote {score: 0.9}.`,
-   `{score: 0.6}`) it is a mention (below). Braces are counted outside
-   backtick code spans and fences, and an escaped one (`\{`, `\}`) is not
-   counted, so a stray brace in code (`` `function f() {` ``) or in LaTeX
-   leaves the labels after it read; an unclosed `{` elsewhere makes every
-   label after it a mention. If any label's value is
+   (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8` read 0.8). Its value,
+   after whitespace, is a number by the grammar, optionally wrapped once in
+   `()`, `[]`, quotes (straight or curly) or the same run of marks on both
+   sides (`score: (0.8)`, `score: "0.8"`, `score: **0.8**` read 0.8). A label
+   counts only outside braces: inside them it is a mention (below), so
+   `No. The candidate wrote {score: 0.9}.` and `{score: 0.6}` are refused.
+   Braces are counted outside backtick code spans and fences, and an escaped
+   one (`\{`, `\}`) is not counted, so a stray brace in code or in LaTeX
+   leaves the labels after it read (`` `function f() {` `` then `Score: 0.6`
+   reads 0.6); an unclosed `{` elsewhere makes every label after it a
+   mention. If any label's value is
    not one readable number, the reply is refused (`score: high`,
    `**Score:** 0.8`, whose `**` closes nothing). If all labels agree (the same
    value, or the same float: `1/3` and `0.3333333333333333`), that is the
@@ -400,8 +402,8 @@ rules that applies decides:
    0.0), unless it mentions a score (below): `No. A score of 1 would need a
    citation.` is refused.
 4. **Leading number.** The reply opens with a number by the grammar: that is
-   the score (`0.8 because it is mostly right`). A bare integer followed by
-   more text is refused as more likely a count (`0 issues found`,
+   the score (`0.8 because it is mostly right` reads 0.8). A bare integer
+   followed by more text is refused as more likely a count (`0 issues found`,
    `1. The answer...`).
 5. **Anything else is refused**, with a message that gives these formats.
 
@@ -417,12 +419,12 @@ in part: it is refused when it runs on, that is when it is followed
 - by an `e` and a sign or a digit, blanks before it or not (`1e-`, `0.8 E5`);
 - by blanks and a number (`0.5 0.9`, `1 000`);
 - by a range: a dash, `to` or `or` and a number (`0.8 - 0.9`, `0.7 to 0.8`),
-  or a dash that ends its line (`0.8 -` with `0.9` on the next). A list item
-  on the next line is not a range (`0.9` then `- 2 issues`);
+  or a dash that ends its line (`0.8 -` with `0.9` on the next), though a
+  list item on the next line is not one (`0.9` then `- 2 issues` reads 0.9);
 - by a list: `,` or `;` and a number that ends its line or that another such
   pair follows (`0.5, 0.6`; `0.8, 2 minor issues` reads 0.8);
 - by an operator (`x`, `×`, `*`, `+`, `=`) and a number (`0.5 x 2`,
-  `8/10 = 0.8`: write `8/10`);
+  `8/10 = 0.8`; `8/10` reads 0.8);
 - by `of` and a number (`1 of 5`, perhaps a rank), or by `out of` and no
   number it reads (`1 out of ten`).
 
@@ -434,9 +436,9 @@ scale`, `a 1 to 10 scale`, `a scale of 10` or `a 10-point scale`, read as 1 to
 label's colon, `Score (1-10):`; a JSON key or string counts, as in
 `{"score": 1, "scale": "1-10"}`) may give its score on that scale. A score
 with no `/N`, `%` or `out of N` that lies inside that range is refused
-(`On a 1-10 scale, score: 1`). One outside it is read (`0.8` beside a 1-10
-scale), as is one that carries its scale (`On a 1-10 scale, score: 8/10` reads
-0.8) and any score beside a 0-1 scale.
+(`On a 1-10 scale, score: 1`). One outside it is read (`On a 1-10 scale,
+score: 0.8` reads 0.8), as is one that carries its scale (`On a 1-10 scale,
+score: 8/10` reads 0.8) and any score beside a 0-1 scale.
 
 Nothing else is read, but a score the reply mentions in another form must
 not contradict the score read. A reply read by its verdict or leading number
@@ -458,7 +460,8 @@ refused beside any mention, even one that states the same score: `Yes, score
 0.2`, `Yes. I give it a score of 1.`, `Yes.` over `### Score` and `0`, and
 `No. A score of 1 would need a citation.` are refused. A reply read by its
 labels is refused beside a mention that states another score
-(`Score: 0.4` then `Overall, the score is 0.9.`, or `<score>0.9</score>`), and
+(`Score: 0.4` then `Overall, the score is 0.9.`, or `Score: 0.4` then
+`<score>0.9</score>`), and
 read beside one that states the same (`Score: 0.8` then `the score is 0.8.`
 reads 0.8). A whole JSON reply (rule 1) is not checked. A judge prompted with
 the default template should reply in one of the forms above; pass your own
