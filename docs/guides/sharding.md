@@ -92,6 +92,14 @@ handler only. Where the locale's encoding lacks a character the ranks log
 (on Windows before Python 3.15), run Python in UTF-8 mode for the job's log
 to hold every rank's lines.
 
+On Windows, the job's log can also lose a line when two ranks log at the
+same moment: Python appends to a file there by seeking to its end, then
+writing, so both ranks can write at the same offset, and the log keeps only
+one of the two lines (Linux and macOS append in one step). Where the log
+must hold every rank's lines, have the ranks log one at a time (with a
+barrier between them), or log from rank 0 alone (Lightning's
+`rank_zero_info`).
+
 ## Rank-launch stagger
 
 `HydraDDP`/`HydraFSDP` wait 1 second between spawning each child rank (it

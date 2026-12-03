@@ -1415,9 +1415,11 @@ def test_a_child_rank_starts_from_a_mushin_without_sources(tmp_path):
 
 #: A sweep of one HydraDDP job on two CPU ranks, whose module (next to the
 #: script) logs a line holding `é` and an emoji on every rank, through
-#: Hydra's job logging, into the job's log both ranks write.
+#: Hydra's job logging, into the job's log both ranks write; its task logs
+#: one more on rank 0, before rank 0 starts the other rank.
 _EVERY_RANK_LOGS = """
 import locale
+import logging
 import sys
 from datetime import timedelta
 
@@ -1433,6 +1435,11 @@ from logsmods_r14 import LogsOnEveryRank
 class Predicts(MultiRunMetricsWorkflow):
     @staticmethod
     def task(trainer, module, seed):
+        # Before rank 0 starts the other ranks: lost if one of them
+        # truncates the job's log as it opens it.
+        logging.getLogger("task").info(
+            "rank 0, before the ranks start: accent \\u00e9, tip \\U0001f4a1"
+        )
         trainer.predict(module)
         return dict(val=float(seed))
 
@@ -1463,9 +1470,17 @@ from mushin.testing.lightning import SimpleLightningModule
 
 class LogsOnEveryRank(SimpleLightningModule):
     def on_predict_start(self):
-        logging.getLogger("task").info(
-            "rank %d: accent \\u00e9, tip \\U0001f4a1", self.global_rank
-        )
+        # One rank at a time, in rank order. On Windows, Python appends to a
+        # file by seeking to its end, then writing: two ranks that log at
+        # once can write at the same offset, and the log keeps one of the
+        # two lines. Ordered, a rank's line is lost only if a rank
+        # truncates the log.
+        for rank in range(self.trainer.world_size):
+            if rank == self.global_rank:
+                logging.getLogger("task").info(
+                    "rank %d: accent \\u00e9, tip \\U0001f4a1", self.global_rank
+                )
+            self.trainer.strategy.barrier()
 """
 
 
@@ -1477,7 +1492,11 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
     lacks, when rank 0 runs in Python's UTF-8 mode: by ``-X utf8``, with no
     PYTHONUTF8, which the ranks it starts then take from it, or by
     ``PYTHONUTF8=1``, which they inherit. No line is dropped with a "---
-    Logging error ---" message. (Under `C`, where no PYTHONUTF8 says
+    Logging error ---" message, and none is lost to a rank that truncates
+    the log: rank 0 logs one before it starts the other ranks. The ranks
+    log their lines one at a time, since on Windows two ranks that append
+    to the log at once can lose one of the lines (see
+    docs/guides/sharding.md). (Under `C`, where no PYTHONUTF8 says
     otherwise, Python puts itself in UTF-8 mode, so off Windows the ``-X
     utf8`` case holds without the flag the ranks get too:
     test_a_child_rank_takes_its_utf8_mode_as_the_rule_says pins the flag.)
@@ -1515,7 +1534,7 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
     assert "locale utf-8" in done.stdout.lower(), done.stdout
     assert "Logging error" not in done.stdout + done.stderr
     log = (tmp_path / "sweep" / "0" / "mushin_workflow.log").read_bytes()
-    for rank in (0, 1):
+    for rank in ("0, before the ranks start", "0", "1"):
         line = f"rank {rank}: accent é, tip \U0001f4a1"
         assert line in log.decode("utf-8"), log.decode("utf-8", "replace")
 
