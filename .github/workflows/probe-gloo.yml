@@ -36,43 +36,44 @@ jobs:
                   r = e
               print(f"{host} {name}: {time.time() - t:.1f}s -> {str(r)[:60]}", flush=True)
           EOF
-          echo "system python3:"; python3 "$RUNNER_TEMP/lookups.py"
-          echo "uv python:"; uv run --no-sync python "$RUNNER_TEMP/lookups.py"
           sudo scutil --set HostName localhost
           hostname
           echo "after rename, uv python:"; uv run --no-sync python "$RUNNER_TEMP/lookups.py"
-      - name: Raw gloo setup
+      - name: Where the remaining stall is
         run: |
-          cat > "$RUNNER_TEMP/gloo_probe.py" <<'EOF'
-          import datetime, os, socket, sys, time
+          cat > "$RUNNER_TEMP/stall.py" <<'EOF'
+          import datetime, faulthandler, os, socket, sys, time
           import torch.distributed as dist
           import torch.multiprocessing as mp
 
           def worker(rank, port):
               os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+              if rank == 0:
+                  faulthandler.dump_traceback_later(12, repeat=False)
               t0 = time.time()
-              dist.init_process_group("gloo", rank=rank, world_size=2,
-                                      timeout=datetime.timedelta(seconds=300))
+              store = dist.TCPStore("127.0.0.1", port, 2, rank == 0,
+                                    timeout=datetime.timedelta(seconds=300))
               t1 = time.time()
-              dist.new_group([0, 1])
+              print(f"rank {rank}: TCPStore {t1 - t0:.1f}s", flush=True)
+              if rank == 0:
+                  faulthandler.cancel_dump_traceback_later()
+                  faulthandler.dump_traceback_later(12, repeat=False)
+              dist.init_process_group("gloo", store=store, rank=rank, world_size=2,
+                                      timeout=datetime.timedelta(seconds=300))
               t2 = time.time()
+              faulthandler.cancel_dump_traceback_later()
+              print(f"rank {rank}: init_process_group(store=) {t2 - t1:.1f}s", flush=True)
               dist.barrier()
               dist.destroy_process_group()
-              print(f"rank {rank}: init_process_group {t1 - t0:.1f}s, new_group {t2 - t1:.1f}s", flush=True)
 
           if __name__ == "__main__":
-              print("hostname:", socket.gethostname(), "GLOO_SOCKET_IFNAME:", os.environ.get("GLOO_SOCKET_IFNAME"))
-              t = time.time()
-              try:
-                  socket.getaddrinfo(socket.gethostname(), None)
-              except OSError as e:
-                  print("getaddrinfo(hostname) failed:", e)
-              print(f"getaddrinfo(hostname): {time.time() - t:.1f}s", flush=True)
+              print("hostname:", socket.gethostname(), "GLOO_SOCKET_IFNAME:", os.environ.get("GLOO_SOCKET_IFNAME"), flush=True)
               s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
-              t = time.time()
               mp.spawn(worker, args=(port,), nprocs=2)
-              print(f"total: {time.time() - t:.1f}s", flush=True)
           EOF
-          uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
-      - name: Two DDP tests, as CI runs them
-        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
+          echo "== renamed, no GLOO_SOCKET_IFNAME"
+          uv run --no-sync python "$RUNNER_TEMP/stall.py"
+          echo "== renamed, GLOO_SOCKET_IFNAME=lo0"
+          GLOO_SOCKET_IFNAME=lo0 uv run --no-sync python "$RUNNER_TEMP/stall.py"
+          echo "== renamed, GLOO_SOCKET_IFNAME=lo0, TORCH_CPP_LOG_LEVEL=INFO"
+          GLOO_SOCKET_IFNAME=lo0 TORCH_CPP_LOG_LEVEL=INFO TORCH_DISTRIBUTED_DEBUG=DETAIL uv run --no-sync python "$RUNNER_TEMP/stall.py" 2>&1 | tail -40
