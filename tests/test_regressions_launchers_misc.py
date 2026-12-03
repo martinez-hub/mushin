@@ -1450,7 +1450,9 @@ print("REPORT:" + json.dumps({"locale": locale.getpreferredencoding(False)}))
 """
 
 #: The documented way to write a job's log in UTF-8 whatever the locale
-#: (docs/guides/workflows.md, "Your own logging").
+#: (docs/guides/workflows.md, "Your own logging"; tests/test_docs_claims.py
+#: checks that the guide gives this one, in the docs job, which runs on a
+#: docs-only PR).
 _JOB_LOG_UTF8 = "+hydra.job_logging.handlers.file.encoding=utf-8"
 
 
@@ -1460,8 +1462,8 @@ def test_the_documented_ways_write_a_job_log_in_utf8(tmp_path, how):
     locale's encoding, as run() leaves it: the task's line holding an emoji
     is dropped with a "--- Logging error ---" message. Either documented way
     writes it in UTF-8, the line whole: the override giving the handler its
-    encoding (as the docs write it, which the docs are checked to hold), or
-    Python's UTF-8 mode (`PYTHONUTF8=1`).
+    encoding (as the docs write it, which tests/test_docs_claims.py checks
+    they hold), or Python's UTF-8 mode (`PYTHONUTF8=1`).
 
     Regression: unreleased (found in review of c735119): the documented
     override (`hydra.job_logging.handlers.file.encoding=...`, without `+`)
@@ -1469,10 +1471,7 @@ def test_the_documented_ways_write_a_job_log_in_utf8(tmp_path, how):
     import os
     import subprocess
     import sys
-    from pathlib import Path
 
-    docs = Path(__file__).parents[1] / "docs" / "guides" / "workflows.md"
-    assert f'overrides=["{_JOB_LOG_UTF8}"]' in docs.read_text(encoding="utf-8")
     script = tmp_path / "a_script.py"
     script.write_text(_JOB_LOG_SCRIPT, encoding="utf-8")
     utf8_mode = how == "UTF-8 mode"

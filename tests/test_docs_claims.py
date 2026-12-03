@@ -261,6 +261,28 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
 
 
+def test_the_workflows_guide_gives_the_job_log_override_a_test_runs():
+    """The override the workflows guide gives to write a job's log in UTF-8
+    ("Your own logging") is, as written there, the one that
+    tests/test_regressions_launchers_misc.py runs under a non-UTF-8 locale
+    on both Hydras (test_the_documented_ways_write_a_job_log_in_utf8, whose
+    `_JOB_LOG_UTF8` it is): the guide once gave one without `+`, which
+    fails on both, the handler having no `encoding` key."""
+    import ast
+
+    tests = ROOT / "tests" / "test_regressions_launchers_misc.py"
+    [override] = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(tests.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign)
+        and [getattr(target, "id", None) for target in node.targets]
+        == ["_JOB_LOG_UTF8"]
+    ]
+    assert override == "+hydra.job_logging.handlers.file.encoding=utf-8"
+    guide = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    assert f'overrides=["{override}"]' in guide
+
+
 def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
     """The docs name the prompt and the resource as the server registers them,
     in the forms each page uses (the MCP guide and llms.txt name them, the
