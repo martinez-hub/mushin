@@ -18,12 +18,29 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --extra eval --python 3.13
-      - name: Resolve the runner's hostname locally
+      - name: Lookups before, then the runner renamed to localhost
         run: |
-          python3 -c "import socket,time;t=time.time();socket.getaddrinfo(socket.gethostname(),None);print(f'before: {time.time()-t:.1f}s')" || true
-          echo "127.0.0.1 $(hostname)" | sudo tee -a /etc/hosts
-          echo "::1 $(hostname)" | sudo tee -a /etc/hosts
-          python3 -c "import socket,time;t=time.time();socket.getaddrinfo(socket.gethostname(),None);print(f'after: {time.time()-t:.1f}s')"
+          cat > "$RUNNER_TEMP/lookups.py" <<'EOF'
+          import socket, time
+          host = socket.gethostname()
+          for name, f in [
+              ("getaddrinfo", lambda: socket.getaddrinfo(host, None)),
+              ("getaddrinfo AF_INET", lambda: socket.getaddrinfo(host, None, socket.AF_INET)),
+              ("gethostbyname", lambda: socket.gethostbyname(host)),
+              ("getfqdn", lambda: socket.getfqdn()),
+          ]:
+              t = time.time()
+              try:
+                  r = f()
+              except OSError as e:
+                  r = e
+              print(f"{host} {name}: {time.time() - t:.1f}s -> {str(r)[:60]}", flush=True)
+          EOF
+          echo "system python3:"; python3 "$RUNNER_TEMP/lookups.py"
+          echo "uv python:"; uv run --no-sync python "$RUNNER_TEMP/lookups.py"
+          sudo scutil --set HostName localhost
+          hostname
+          echo "after rename, uv python:"; uv run --no-sync python "$RUNNER_TEMP/lookups.py"
       - name: Raw gloo setup
         run: |
           cat > "$RUNNER_TEMP/gloo_probe.py" <<'EOF'
@@ -57,5 +74,5 @@ jobs:
               print(f"total: {time.time() - t:.1f}s", flush=True)
           EOF
           uv run --no-sync python "$RUNNER_TEMP/gloo_probe.py"
-      - name: Both Lightning launcher test files, as CI runs them
-        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py tests/test_regressions_launchers_lightning.py --durations=15 -p no:cacheprovider --hypothesis-profile fast
+      - name: Two DDP tests, as CI runs them
+        run: uv run --no-sync pytest tests/test_lightning_hydra_ddp.py -k "torch_without or with_datamodule" --durations=0 -p no:cacheprovider --hypothesis-profile fast
