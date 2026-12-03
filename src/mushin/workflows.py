@@ -736,11 +736,14 @@ def _in_key_order(value: Any) -> Any:
     checks key so, and refuse as a repeated value (round 17, Q4). Only
     those checks: `combo_key`, which names a cell in its record and the
     manifest, keeps the order written, so the cells of a sweep written
-    before keep their keys, and a resume of it reuses them."""
+    before keep their keys, and a resume of it reuses them. Only a plain
+    list or tuple is rebuilt: a subclass's constructor need not take one
+    iterable (a namedtuple's takes its fields), so one is kept as given,
+    keyed by its own repr."""
     if isinstance(value, Mapping):
         items = sorted(value.items(), key=lambda kv: repr(kv[0]))
         return {k: _in_key_order(v) for k, v in items}
-    if isinstance(value, (list, tuple)):
+    if type(value) in (list, tuple):
         return type(value)(_in_key_order(v) for v in value)
     return value
 

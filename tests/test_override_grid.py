@@ -8,6 +8,7 @@ that already exists must not crash; and a batching sweeper's nested job list
 must be flattened.
 """
 
+import collections
 import copy
 import dataclasses
 import functools
@@ -1403,3 +1404,33 @@ def test_a_cached_read_of_a_job_value_is_a_copy():
     listed[1]["c"] = 0
     assert _job_read("[1,{c:2}]") == [1, {"c": 2}]
     assert _job_read("'1'") == "1"
+
+
+_Pair = collections.namedtuple("_Pair", "x y")
+
+
+class _First(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        return dict(v=float(a[0]))
+
+
+def test_a_sweep_of_namedtuples_runs(tmp_path):
+    """A namedtuple swept as a value, or one inside a swept list or dict, is
+    keyed as written by run()'s duplicate checks (`_in_key_order` rebuilds
+    only a plain list or tuple: a namedtuple's constructor takes its fields,
+    not one iterable), and runs as on main. Regression: unreleased (found in
+    review of 436f3c6): the key rebuilt it from one generator, and run()
+    raised TypeError before launch."""
+    from mushin.workflows import _scalar_repr
+
+    for value in (_Pair(1, 2), [_Pair(1, 2)], {"p": _Pair(1, 2)}):
+        assert _scalar_repr(value) == _scalar_repr(value)
+    assert _scalar_repr(_Pair(1, 2)) != _scalar_repr(_Pair(2, 1))
+    assert (
+        _First().run(a=multirun([_Pair(1, 2), _Pair(3, 4)]), dry_run=True)["num_cells"]
+        == 2
+    )
+    wf = _First()
+    wf.run(a=multirun([_Pair(1, 2), _Pair(3, 4)]), working_dir=str(tmp_path / "s"))
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 3.0]
