@@ -2432,6 +2432,10 @@ image = [
     { name = "torchmetrics" },
     { name = "torchvision" },
 ]
+lightning = [
+    { name = "pytorch-lightning" },
+    { name = "torch" },
+]
 mcp = [
     { name = "mcp" },
 ]
@@ -2494,15 +2498,17 @@ requires-dist = [
     { name = "pycocotools", marker = "extra == 'detection'", specifier = ">=2.0.8" },
     { name = "pystoi", marker = "extra == 'audio'", specifier = ">=0.3.3" },
     { name = "pytorch-lightning", specifier = ">=2.4.0" },
+    { name = "pytorch-lightning", marker = "extra == 'lightning'", specifier = ">=2.4.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "scipy", marker = "extra == 'eval'", specifier = ">=1.13" },
     { name = "torch", specifier = ">=2.4.1" },
+    { name = "torch", marker = "extra == 'lightning'", specifier = ">=2.4.1" },
     { name = "torchmetrics", marker = "extra == 'eval'", specifier = ">=1.0" },
     { name = "torchvision", marker = "extra == 'detection'", specifier = ">=0.19.1" },
     { name = "torchvision", marker = "extra == 'image'", specifier = ">=0.19.1" },
     { name = "xarray", specifier = ">=2024.6.0" },
 ]
-provides-extras = ["viz", "netcdf", "mcp", "slurm", "zen", "eval", "detection", "image", "audio"]
+provides-extras = ["viz", "netcdf", "mcp", "slurm", "zen", "lightning", "eval", "detection", "image", "audio"]
 
 [package.metadata.requires-dev]
 dev = [

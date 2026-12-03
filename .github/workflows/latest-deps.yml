@@ -75,7 +75,7 @@ jobs:
       - name: Show what that resolved to
         id: sync
         run: |
-          uv sync --extra eval --extra viz --extra netcdf --extra detection
+          uv sync --extra eval --extra lightning --extra viz --extra netcdf --extra detection
           uv pip list
 
       # Over the synced environment, so everything else stays at its latest

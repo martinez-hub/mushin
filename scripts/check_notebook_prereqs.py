@@ -1,7 +1,7 @@
 """Execute each example notebook with ONLY the packages it tells the reader to install.
 
 The regular `notebooks` CI job runs nbmake with every extra installed
-(`--extra eval --extra viz --extra netcdf`), so it proves the cells execute but
+(`--extra eval --extra lightning --extra viz --extra netcdf`), so it proves the cells execute but
 is structurally blind to a notebook whose stated prerequisites are wrong: a
 notebook that needs `eval` while its callout names only `viz` still passes
 there. That exact defect shipped once and was caught only in review.

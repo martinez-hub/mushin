@@ -1,0 +1,3 @@
+torch and pytorch-lightning as core dependencies are deprecated. This release still installs both with mushin, and the new `lightning` extra installs them too; the next release installs them only with that extra (the `eval` extra brings torch through torchmetrics, but not Lightning).
+
+Migration: if you use `HydraDDP`, `HydraFSDP`, `MetricsCallback`, `submitit_slurm_config`, `seed_everything_per_rank`, the tuners or `load_from_checkpoint`, read torch-format (`*.pt`) metrics, or your own code imports torch or Lightning, depend on `mushin-py[lightning]`, or on torch and pytorch-lightning themselves, before the next release.

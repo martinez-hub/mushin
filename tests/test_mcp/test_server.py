@@ -352,7 +352,7 @@ def test_weights_only_used_only_when_safe(tmp_path, monkeypatch):
 
     monkeypatch.setattr(torch, "load", spy)
     server._get_metrics(base)
-    if server._TORCH_WEIGHTS_ONLY_SAFE:
+    if server._torch_weights_only_safe():
         assert seen and all(w is True for w in seen)  # only ever weights_only=True
     else:
         assert seen == []  # never invoke torch.load on CVE-affected torch
@@ -498,7 +498,7 @@ def test_tensor_metrics_skipped_on_unsafe_torch(tmp_path):
     torch.save({"w": torch.tensor([1.0, 2.0])}, base / "tensor_metrics.pt")
 
     out = server._get_metrics(tmp_path / "exp")  # must not raise
-    if server._TORCH_WEIGHTS_ONLY_SAFE:
+    if server._torch_weights_only_safe():
         assert out["per_run"][0]["tensor_metrics"]["w"] == [1.0, 2.0]
     else:
         assert "tensor_metrics" not in out["per_run"][0]  # safely skipped
@@ -819,7 +819,7 @@ def test_legacy_nonzip_metrics_not_misread(tmp_path):
 
     out = server._get_metrics(tmp_path / "exp")  # must not raise
     assert out["per_run"][0]["metrics"]["accuracy"] == 0.8  # zip metric loads
-    if server._TORCH_WEIGHTS_ONLY_SAFE:
+    if server._torch_weights_only_safe():
         # torch >= 2.6 reads the legacy file safely via weights_only
         assert out["per_run"][0]["legacy_metrics"]["accuracy"] == 0.9
     else:
