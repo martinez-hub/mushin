@@ -1164,7 +1164,10 @@ def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
     # A caller may pass version_base="1.1" explicitly: it is forwarded verbatim.
     # Hydra 1.3 runs the sweep (hydra-core >= 1.3.5 warns, the caller's
     # concern); Hydra 1.4 removed 1.1's compat mode and raises, which is the
-    # caller's to see rather than mushin's to hide.
+    # caller's to see rather than mushin's to hide: from `launch`, which it
+    # reaches on both. The guard on values that reach the task as one, which
+    # composes the config too, is not the first to fail (round 14), so a dry
+    # run previews on both, as it did before that guard composed.
     import warnings
 
     from hydra.errors import HydraException
@@ -1192,6 +1195,9 @@ def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
         with warnings.catch_warnings():
             # hydra-core >= 1.3.5 warns on 1.1 compat; expected, not under test
             warnings.simplefilter("ignore")
+            preview = W().run(seed=multirun([0, 1]), dry_run=True, version_base="1.1")
+            assert preview["num_cells"] == 2
+            assert captured == {}
             if hydra_at_least_14():
                 with pytest.raises(HydraException, match="1.1"):
                     wf.run(

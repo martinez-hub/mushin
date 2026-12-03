@@ -330,7 +330,9 @@ def _composed_for_launch(
     (`mushin._hydra.initialized`), which puts the caller's Hydra state back
     on its way out, what the store held under ``config_name`` included
     (`launch` stores ``cfg`` again, after this). A compose that fails here
-    fails in ``launch`` too, from the same inputs, so it is not caught."""
+    fails in ``launch`` too, from the same inputs: the check on swept
+    strings lets it raise, and the guard on values that reach the task as
+    one, which composes without the launcher, leaves it to ``launch``."""
     from hydra.types import RunMode
 
     with initialized(
@@ -363,15 +365,83 @@ def _job_value(cfg: Any, key: str, value: Any) -> Any:
     The job's config is the second reader (#319): a typed field converts what
     it is given (a ``str`` field turns ``1`` into ``'1'``, an ``int`` field
     ``'1'`` into ``1``), and a key the config lacks takes it as it is.
-    Written as Hydra applies an override, into ``cfg``."""
+    Written as Hydra applies an override, into ``cfg``. A write that raises
+    anything fails in the job too, where Hydra writes it so, in `launch`:
+    OmegaConf 2.3 raises an AttributeError merging a dict into an
+    ``Optional[dict]`` field holding None (2.4 merges it), which a dry run
+    previewed before run() wrote each value (round 14, M6)."""
     from omegaconf import OmegaConf
-    from omegaconf.errors import OmegaConfBaseException
 
     try:
         OmegaConf.update(cfg, key, value, merge=True, force_add=True)
         return OmegaConf.select(cfg, key)
-    except OmegaConfBaseException:
+    except Exception:  # noqa: BLE001 - fails in the job too, where launch says why
         return _NOT_TAKEN
+
+
+def _key_apart(cfg: Any, key: str) -> tuple[Any, str]:
+    """The part of ``cfg`` a write at ``key`` can change, and ``key`` as
+    that part holds it: what the guard copies to write a swept value into
+    (`_job_value`), apart from ``cfg`` and from the axis's other values, at
+    the cost of the swept key's parent node, not of the whole config, which
+    a sweep of many list or dict values copied once per value (round 14,
+    M7). Never written itself: only its copies are.
+
+    The parent is the node `OmegaConf.update` writes into, reached as it
+    reaches it, through each container on the key's path. A step it would
+    replace with an empty dict (a value, None, a key the node lacks) or that
+    is missing ends the walk at the node holding it: the write starts there
+    and makes the rest of the path itself. A step through an interpolation,
+    or a key that holds one, could lead the write elsewhere in ``cfg``, so
+    the part is then the whole config. A nested node's copy keeps its link
+    to ``cfg`` (OmegaConf's deepcopy keeps a node's parent), so it inherits
+    the flags it has there; for a top-level key, the part is a copy of the
+    config's root holding that key alone."""
+    from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
+
+    parts = key.split(".")
+    node, depth = cfg, 0
+    for i, part in enumerate(parts):
+        if isinstance(node, ListConfig):
+            if not (part.isdigit() and int(part) < len(node)):
+                break
+            at: Any = int(part)
+        elif part in node.keys():
+            at = part
+        else:
+            break
+        if OmegaConf.is_interpolation(node, at):
+            return cfg, key
+        if i == len(parts) - 1 or OmegaConf.is_missing(node, at):
+            break
+        child = node[at]
+        if not isinstance(child, (DictConfig, ListConfig)):
+            break
+        node, depth = child, i + 1
+    rest = ".".join(parts[depth:])
+    if depth:
+        return node, rest
+    root = copy.deepcopy(cfg)
+    with open_dict(root):
+        for other in [k for k in root.keys() if k != parts[0]]:
+            del root[other]
+    return root, rest
+
+
+def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
+    """Each of ``values``, swept at ``key``, as its job's config holds it
+    (`_job_value`), written apart from ``cfg``, into copies of the key's
+    parent node (`_key_apart`): one for the scalars, each of which
+    replaces what the last left, and one for each list or dict, which
+    merges into what the key held before, as its job's does."""
+    base, at = _key_apart(cfg, key)
+    job_cfg = copy.deepcopy(base)
+    return [
+        _job_value(
+            copy.deepcopy(base) if isinstance(v, (list, dict)) else job_cfg, at, v
+        )
+        for v in values
+    ]
 
 
 class _TargetDirs(multirun):
@@ -1834,6 +1904,44 @@ def _route_to_mushin_launchers(overrides: list[str]) -> list[str]:
             o = f"{key}={_MUSHIN_SUBMITIT[name]}"
         routed.append(o)
     return routed
+
+
+def _override_choice(override: str) -> tuple[str, str]:
+    """An override's key, without its ``+``/``~`` prefix and its
+    ``@package``, and the value it is given, as written (empty for a
+    deletion)."""
+    key, _, value = override.partition("=")
+    return key.strip().lstrip("+~").partition("@")[0], value.strip()
+
+
+def _without_launcher(overrides: list[str]) -> list[str]:
+    """``overrides`` without the launcher's: its choice (``launcher=`` or a
+    raw ``hydra/launcher=``) and its fields (``hydra.launcher.*``,
+    ``launcher_config=``'s). A launcher's config sits under
+    ``hydra.launcher`` and types no task field, so the duplicate guard
+    composes without it, and a dry run previews where the launcher's
+    plugin is not installed, as a launch run there fails with Hydra's
+    install hint (round 14, M6)."""
+    kept = []
+    for o in overrides:
+        key, _ = _override_choice(o)
+        if key in ("hydra/launcher", "hydra.launcher") or key.startswith(
+            "hydra.launcher."
+        ):
+            continue
+        kept.append(o)
+    return kept
+
+
+def _names_another_sweeper(overrides: list[str]) -> bool:
+    """Whether ``overrides`` choose a sweeper other than Hydra's basic one
+    (``sweeper=`` or a raw ``hydra/sweeper=``; a deletion included), which
+    writes its jobs its own way. A sweeper a config's defaults list chooses
+    is seen only in the composed config."""
+    return any(
+        key == "hydra/sweeper" and value != "basic"
+        for key, value in map(_override_choice, overrides)
+    )
 
 
 def _record_dead_cell(
@@ -5850,103 +5958,6 @@ class BaseWorkflow:
         if misread:
             raise ValueError(_swept_strings_refusal(misread))
 
-        # The same guard by the value each element reaches the task as, which
-        # is its cell's coordinate (`_received_coordinates`): Hydra's choice()
-        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
-        # field as '1.5', and a typed field takes its own way what it is given
-        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
-        # cell's result would be lost. Read as run() reads a swept string: its
-        # job's text read back (`_job_read`), then what the field makes of it
-        # (`_job_value`) in the config Hydra composes for the sweep, under the
-        # basic sweeper, which writes the jobs so: every element of every axis
-        # of two or more, as its job takes it, whatever its field (a `bool`
-        # field takes 'true' and 'yes' as True, and 2 as True). Two values
-        # are one when they key one cell (`combo_key`), as the manifest and
-        # every reader key a cell: None and 'None' are one cell, x=None. An
-        # axis holding an interpolation, which each job resolves for itself,
-        # or a value its job cannot parse or its field does not take (which
-        # fail in their jobs), is left as is.
-        # After run()'s refusals of a swept '???' and of a swept string that
-        # would not reach the task as written, whose messages say more (a
-        # 'null' beside 'None' reaches the task as None, which keys as
-        # 'None'); and never comparing a '???', OmegaConf's marker of a
-        # missing value, which a config reads as no value (None), not a value
-        # two cells could share.
-        reached = {
-            k: [
-                (item, read)
-                for item, read in zip(axes[k], map(_job_read, texts), strict=True)
-                if not (isinstance(read, str) and read == "???")
-            ]
-            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
-            if k in axes and len(texts) == len(axes[k])
-        }
-        suspects = {
-            k: pairs
-            for k, pairs in reached.items()
-            if not any(
-                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
-                for _, r in pairs
-            )
-            and len(pairs) > 1
-        }
-        if suspects:
-            try:
-                master, groups, swept_groups = _composed_for_launch(
-                    self.eval_task_cfg,
-                    # With the launcher `launch` runs (mushin's own, which
-                    # takes `cells_per_job`, for submitit's).
-                    _route_to_mushin_launchers(launch_overrides),
-                    list(suspects),
-                    to_dictconfig=to_dictconfig,
-                    config_name=config_name,
-                    job_name=job_name,
-                    version_base=version_base,
-                )
-            except Exception as e:
-                # It fails where `launch` would, and says so as launch does.
-                amended = _with_launcher_hint(e, launcher)
-                if amended is not None:
-                    raise amended from e
-                raise
-            if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
-                suspects = {}
-        for k, pairs in suspects.items():
-            elements = [item for item, _ in pairs]
-            reads = [r for _, r in pairs]
-            # A config group's override names an option, and a key under a
-            # swept group takes each job's option's type: as read back.
-            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
-                job_cfg = copy.deepcopy(master)
-                # A list or dict merges into what the key held before, so
-                # each is written into a config of its own, as its job's is.
-                reads = [
-                    _job_value(
-                        copy.deepcopy(master)
-                        if isinstance(r, (list, dict))
-                        else job_cfg,
-                        k,
-                        r,
-                    )
-                    for r in reads
-                ]
-            if any(r is _NOT_TAKEN for r in reads):
-                continue
-            keys = [combo_key({k: r}) for r in reads]
-            if len(set(keys)) == len(keys):
-                continue
-            dupes = sorted(
-                f"{item!r} (as {r!r})"
-                for item, r, kk in zip(elements, reads, keys, strict=True)
-                if keys.count(kk) > 1
-            )
-            raise ValueError(
-                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
-                "reaches the task as the same value, so a repeated axis value "
-                "collapses to a single cell. Use distinct values, or add a "
-                "separate axis (e.g. seed) for repeat trials."
-            )
-
         # run() reads the sweep dir before the launch: to resume from its
         # cells, to refuse a second driver on a sweep whose submitit jobs
         # still run (#345), and for a detached run's lineage. A `working_dir`
@@ -5978,9 +5989,132 @@ class BaseWorkflow:
         # rail must cap that cost, not just compute.
         effective_cells = num_cells if sample is None else min(sample, num_cells)
 
+        # Pre-launch cell-count gate: refuse an over-large sweep before it
+        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
+        # environment variable is the default used when the call doesn't set one
+        # (so a shared cluster/CI profile can cap everything). Preview an
+        # over-limit sweep with dry_run=True (the gate is skipped on a dry run),
+        # or raise the ceiling to proceed. Before the guard below, which
+        # composes the config and reads every element, so a blown-up grid is
+        # refused at the cost of counting it (round 14, M7).
+        limit = confirm_above
+        limit_src = "confirm_above"
+        if limit is None and not dry_run:
+            limit = _max_cells_from_env()
+            limit_src = "MUSHIN_MAX_CELLS"
+        if not dry_run and limit is not None and num_cells > limit:
+            sample_note = (
+                ""
+                if sample is None
+                else f" `sample={sample}` limits compute but not the grid: all "
+                f"{num_cells} cells are still composed (and, except usually on "
+                "mushin's submitit launchers, launched)."
+            )
+            raise ValueError(
+                f"this sweep has {num_cells} cells, above the {limit_src} limit "
+                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
+                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
+            )
+
+        # The duplicate guard again, by the value each element reaches the
+        # task as, which is its cell's coordinate (`_received_coordinates`),
+        # after the cell-count gate, so a blown-up grid is refused before a
+        # value is read (round 14, M7). Hydra's choice()
+        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
+        # field as '1.5', and a typed field takes its own way what it is given
+        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
+        # cell's result would be lost. Read as run() reads a swept string: its
+        # job's text read back (`_job_read`), then what the field makes of it
+        # (`_job_value`) in the config Hydra composes for the sweep, under the
+        # basic sweeper, which writes the jobs so: every element of every axis
+        # of two or more, as its job takes it, whatever its field (a `bool`
+        # field takes 'true' and 'yes' as True, and 2 as True). Two values
+        # are one when they key one cell (`combo_key`), as the manifest and
+        # every reader key a cell: None and 'None' are one cell, x=None. An
+        # axis holding an interpolation, which each job resolves for itself,
+        # or a value its job cannot parse or its field does not take (which
+        # fail in their jobs), is left as is.
+        # After run()'s refusals of a swept '???' and of a swept string that
+        # would not reach the task as written, whose messages say more (a
+        # 'null' beside 'None' reaches the task as None, which keys as
+        # 'None'); and never comparing a '???', OmegaConf's marker of a
+        # missing value, which a config reads as no value (None), not a value
+        # two cells could share. Under a sweeper other than the basic one,
+        # chosen by `sweeper=`, nothing is compared, and nothing composed
+        # (its plugin need not be installed where a dry run previews).
+        reached = {
+            k: [
+                (item, read)
+                for item, read in zip(axes[k], map(_job_read, texts), strict=True)
+                if not (isinstance(read, str) and read == "???")
+            ]
+            for k, (_, texts) in _sweep_job_texts(launch_overrides).items()
+            if k in axes and len(texts) == len(axes[k])
+        }
+        suspects = {
+            k: pairs
+            for k, pairs in reached.items()
+            if not any(
+                r is _UNPARSED or (isinstance(r, str) and _holds_interpolation(r))
+                for _, r in pairs
+            )
+            and len(pairs) > 1
+        }
+        if _names_another_sweeper(launch_overrides):
+            suspects = {}
+        if suspects:
+            # Without the launcher, which types no task field: a launcher
+            # whose plugin is not installed here fails in `launch`, with
+            # Hydra's error and the install hint, and a dry run previews
+            # (round 14, M6). So does any config that does not compose (a
+            # `version_base` Hydra no longer takes, an override of a key the
+            # config lacks): the guard compares values, and is never the
+            # first to fail for another reason; `launch` composes the same
+            # config again and raises Hydra's own error, as it did before
+            # run() compared values.
+            try:
+                master, groups, swept_groups = _composed_for_launch(
+                    self.eval_task_cfg,
+                    _without_launcher(launch_overrides),
+                    list(suspects),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except Exception:  # noqa: BLE001 - launch raises it, as Hydra words it
+                suspects = {}
+            else:
+                # A sweeper the config's defaults list chooses.
+                if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
+                    suspects = {}
+        for k, pairs in suspects.items():
+            elements = [item for item, _ in pairs]
+            reads = [r for _, r in pairs]
+            # A config group's override names an option, and a key under a
+            # swept group takes each job's option's type: as read back.
+            if k not in groups and not any(k.startswith(f"{g}.") for g in swept_groups):
+                reads = _as_jobs_take(master, k, reads)
+            if any(r is _NOT_TAKEN for r in reads):
+                continue
+            keys = [combo_key({k: r}) for r in reads]
+            if len(set(keys)) == len(keys):
+                continue
+            dupes = sorted(
+                f"{item!r} (as {r!r})"
+                for item, r, kk in zip(elements, reads, keys, strict=True)
+                if keys.count(kk) > 1
+            )
+            raise ValueError(
+                f"`{k}` has duplicate sweep values {', '.join(dupes)}: each "
+                "reaches the task as the same value, so a repeated axis value "
+                "collapses to a single cell. Use distinct values, or add a "
+                "separate axis (e.g. seed) for repeat trials."
+            )
+
         if dry_run:
             # Preview the grid and return WITHOUT launching (also the intended
-            # escape hatch for previewing an over-limit sweep — the gate below is
+            # escape hatch for previewing an over-limit sweep — the gate above is
             # skipped on a dry run).
             summary = {
                 "num_cells": num_cells,
@@ -5994,30 +6128,6 @@ class BaseWorkflow:
             # escapes what the console cannot encode instead of crashing.
             echo(_format_dry_run(summary))
             return summary
-
-        # Pre-launch cell-count gate: refuse an over-large sweep before it
-        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
-        # environment variable is the default used when the call doesn't set one
-        # (so a shared cluster/CI profile can cap everything). Preview an
-        # over-limit sweep with dry_run=True, or raise the ceiling to proceed.
-        limit = confirm_above
-        limit_src = "confirm_above"
-        if limit is None:
-            limit = _max_cells_from_env()
-            limit_src = "MUSHIN_MAX_CELLS"
-        if limit is not None and num_cells > limit:
-            sample_note = (
-                ""
-                if sample is None
-                else f" `sample={sample}` limits compute but not the grid: all "
-                f"{num_cells} cells are still composed (and, except usually on "
-                "mushin's submitit launchers, launched)."
-            )
-            raise ValueError(
-                f"this sweep has {num_cells} cells, above the {limit_src} limit "
-                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
-                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
-            )
 
         # Two drivers on one sweep: refuse a working_dir whose earlier jobs,
         # submitted by mushin's submitit launchers, may still be queued or
