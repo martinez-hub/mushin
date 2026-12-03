@@ -17,6 +17,7 @@ import contextlib
 import copy
 import dataclasses
 import datetime
+import enum
 import itertools
 import pickle
 import re
@@ -760,6 +761,13 @@ class _TypedOpts:
     )
 
 
+@dataclasses.dataclass
+class _TypedOptList:
+    """A list that types each entry it holds, or is given, as `_TypedOpt`."""
+
+    opts: list[_TypedOpt] = dataclasses.field(default_factory=lambda: [_TypedOpt()])
+
+
 class _Opts(MultiRunMetricsWorkflow):
     @staticmethod
     def task(opts):
@@ -767,60 +775,205 @@ class _Opts(MultiRunMetricsWorkflow):
         return dict(val=1.0)
 
 
-#: A sweep of `opts.a`, in one order and the other.
-_OPTS_A = [
-    "opts.a={name:a,lr:1.0},{name:b,lr:2.0}",
-    "opts.a={name:b,lr:2.0},{name:a,lr:1.0}",
-]
+def _sweeps_of(key: str) -> list[str]:
+    """A sweep of ``key``, in one order and the other."""
+    return [
+        f"{key}={{name:a,lr:1.0}},{{name:b,lr:2.0}}",
+        f"{key}={{name:b,lr:2.0}},{{name:a,lr:1.0}}",
+    ]
 
 
 @pytest.mark.parametrize(
     "spelling, refusal",
     [
-        ("${oc.select:opts.a.name,0}", "reads `opts.a`, which only each job's"),
-        ("${opts.a.name}", "reads `opts.a`, which only each job's"),
+        ("${oc.select:KEY.name,0}", "reads `KEY`, which only each job's"),
+        ("${KEY.name}", "reads `KEY`, which only each job's"),
         # Its `lr` holds its mark as an interpolation, which a float refuses.
-        ("${mushin_regress_dict_hash:${opts.a}}", "and it reads `opts.a`"),
+        ("${mushin_regress_dict_hash:${KEY}}", "and it reads `KEY`"),
         # A text hash of it names one dir, whatever the order swept.
-        ("${mushin_regress_hash:${opts.a}}", None),
+        ("${mushin_regress_hash:${KEY}}", None),
     ],
 )
+@pytest.mark.parametrize(
+    "config, key",
+    [(_TypedOpts, "opts.a"), (_TypedOptList, "opts.0")],
+    ids=["Dict[str, Opt]", "List[Opt]"],
+)
 def test_a_swept_entry_of_a_dict_typing_its_entries_holds_a_mark_in_each_field(
-    tmp_path, spelling, refusal
+    tmp_path, config, key, spelling, refusal
 ):
-    """A swept entry of a dict that types each of its entries (`opts:
-    Dict[str, Opt]`, swept as `opts.a=...`) holds a mark in each field its
-    default declares in the sweep's config, though it keeps its type there:
-    a working_dir reading a field of it, with a fallback or not, or reading
-    it as a dict, is refused before anything is written, naming it; and a
-    text hash of it names one dir whatever the order swept (a resume over
-    the other order finds it and computes nothing).
+    """A swept entry of a dict or list that types each of its entries
+    (`opts: Dict[str, Opt]`, swept as `opts.a=...`; `opts: List[Opt]`, as
+    `opts.0=...`) holds a mark in each field its default declares in the
+    sweep's config, though it keeps its type there, as
+    docs/guides/workflows.md ("Where a sweep runs") says: a working_dir
+    reading a field of it, with a fallback or not, or reading it as a dict,
+    is refused before anything is written, naming it; and a text hash of it
+    names one dir whatever the order swept (a resume over the other order
+    finds it and computes nothing).
 
-    Regression: unreleased (found in review of 025c2e1): the entry, taken
-    out so that its marks stood untyped, could not be added back so (the
-    dict types each key it is given) and was not put back, so it held one
-    text: on Hydra 1.3 `${oc.select:opts.a.name,0}` took its fallback and
-    every cell ran under `runs/0`, and on Hydra 1.4 a text hash of it was
-    refused ("str is not a subclass of _TypedOpt").
+    Regression: unreleased (found in review of 025c2e1): the entry of a
+    dict, taken out so that its marks stood untyped, could not be added
+    back so (the dict types each key it is given) and was not put back, so
+    it held one text: on Hydra 1.3 `${oc.select:opts.a.name,0}` took its
+    fallback and every cell ran under `runs/0`, and on Hydra 1.4 a text hash
+    of it was refused ("str is not a subclass of _TypedOpt").
     """
     cwd = _fresh(tmp_path)
-    working_dir = f"runs/{spelling}"
+    working_dir = f"runs/{spelling.replace('KEY', key)}"
+    sweeps = _sweeps_of(key)
     with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
         mp.chdir(cwd)
         if refusal:
-            with pytest.raises(ValueError, match=re.escape(refusal)):
-                _Opts(_TypedOpts).run(overrides=_OPTS_A[:1], working_dir=working_dir)
+            with pytest.raises(
+                ValueError, match=re.escape(refusal.replace("KEY", key))
+            ):
+                _Opts(config).run(overrides=sweeps[:1], working_dir=working_dir)
             assert list(cwd.iterdir()) == []
             return
         dirs = []
-        for sweep, computed in zip(_OPTS_A, [2, 0]):
+        for sweep, computed in zip(sweeps, [2, 0]):
             _TYPED_SEEN.clear()
-            wf = _Opts(_TypedOpts)
+            wf = _Opts(config)
             wf.run(overrides=[sweep], working_dir=working_dir, resume=True)
             assert len(_TYPED_SEEN) == computed
             dirs.append(wf.working_dir)
     assert dirs[0] == dirs[1]
     assert dirs[0].parent == (cwd / "runs").resolve()
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenSched:
+    gamma: float = 0.5
+
+
+class _Color(enum.Enum):
+    red = 1
+
+
+@dataclasses.dataclass
+class _OptFrozenSub:
+    name: str = "adam"
+    lr: float = 0.0
+    sched: _FrozenSched = dataclasses.field(default_factory=_FrozenSched)
+
+
+@dataclasses.dataclass
+class _OptIntKeyed:
+    name: str = "adam"
+    lr: float = 0.0
+    weights: dict[int, float] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class _OptEnumKeyed:
+    name: str = "adam"
+    lr: float = 0.0
+    weights: dict[_Color, float] = dataclasses.field(default_factory=dict)
+
+
+#: Types whose fields take no placeholder where an entry of theirs keeps
+#: its type: a frozen dataclass in it, an empty dict keyed by int or an Enum.
+_NO_PLACEHOLDER = {
+    "a frozen dataclass": _OptFrozenSub,
+    "an empty int-keyed dict": _OptIntKeyed,
+    "an empty Enum-keyed dict": _OptEnumKeyed,
+}
+
+
+@pytest.mark.parametrize(
+    "spelling", ["${oc.select:KEY.name,0}", "${mushin_regress_hash:${KEY}}"]
+)
+@pytest.mark.parametrize("holding", sorted(_NO_PLACEHOLDER))
+@pytest.mark.parametrize("kind", ["entry", "field"])
+def test_a_swept_entry_that_takes_no_placeholder_is_refused(
+    tmp_path, kind, holding, spelling
+):
+    """A swept entry of a `Dict[str, Opt]` whose `Opt` holds a frozen
+    dataclass, or an empty dict keyed by int or an Enum, takes no
+    placeholder in the sweep's config (it keeps its type, which takes none
+    in its fields either): a working_dir reading it, or a field of it, is
+    refused before it is resolved, naming it and why, the same on either
+    Hydra. A field `opt: Opt` of the same type, whose placeholder stands
+    untyped, is unchanged: a read of a field of it is refused as each
+    job's, and a text hash of it names one dir whatever the order swept.
+
+    Regression: unreleased (found in review of 1e00dfb): the entry held one
+    text, so on Hydra 1.3 `${oc.select:opts.a.name,0}` took its fallback
+    and every cell ran under `runs/0`, while on Hydra 1.4 a text hash of it
+    was refused ("str is not a subclass of ...").
+    """
+    opt = _NO_PLACEHOLDER[holding]
+    if kind == "entry":
+        key, workflow = "opts.a", _Opts
+        config = dataclasses.make_dataclass(
+            "Config",
+            [
+                (
+                    "opts",
+                    dict[str, opt],
+                    dataclasses.field(default_factory=lambda: {"a": opt()}),
+                )
+            ],
+        )
+    else:
+        key, workflow = "opt", _Typed
+        config = dataclasses.make_dataclass(
+            "Config", [("opt", opt, dataclasses.field(default_factory=opt))]
+        )
+    cwd = _fresh(tmp_path)
+    working_dir = f"runs/{spelling.replace('KEY', key)}"
+    sweeps = _sweeps_of(key)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        if kind == "entry" or "select" in spelling:
+            why = " and which takes no placeholder" if kind == "entry" else ", but"
+            with pytest.raises(
+                ValueError,
+                match=re.escape(
+                    f"reads `{key}`, which only each job's config holds{why}"
+                ),
+            ):
+                workflow(config).run(overrides=sweeps[:1], working_dir=working_dir)
+            assert list(cwd.iterdir()) == []
+            return
+        dirs = [
+            workflow(config).run(
+                overrides=[sweep], working_dir=working_dir, dry_run=True
+            )["working_dir"]
+            for sweep in sweeps
+        ]
+    assert dirs[0] == dirs[1]
+
+
+def test_a_dir_reading_the_dict_holding_an_entry_without_placeholder_runs(tmp_path):
+    """A working_dir reading the dict that holds a swept entry which takes
+    no placeholder (`${opts}`, beside `opts.a` swept), not the entry or a
+    field of it, is not refused for it: a text hash of the dict, which
+    holds the entry's one text there, names one dir whatever the order
+    swept."""
+    config = dataclasses.make_dataclass(
+        "Config",
+        [
+            (
+                "opts",
+                dict[str, _OptFrozenSub],
+                dataclasses.field(default_factory=lambda: {"a": _OptFrozenSub()}),
+            )
+        ],
+    )
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+        mp.chdir(cwd)
+        dirs = [
+            _Opts(config).run(
+                overrides=[sweep],
+                working_dir="runs/${mushin_regress_hash:${opts}}",
+                dry_run=True,
+            )["working_dir"]
+            for sweep in _sweeps_of("opts.a")
+        ]
+    assert dirs[0] == dirs[1]
 
 
 @dataclasses.dataclass

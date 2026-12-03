@@ -158,15 +158,20 @@ plain dict holding one in each field its default declares (through a list,
 or a field interpolating another dict, too), whether that default is a
 dataclass's or an empty dict (whose placeholder holds one key), so a
 resolver that hashes the dict as a dict gets a dict and names one
-directory. An entry of a dict that types its entries (`opts: Dict[str,
-Opt]`, swept as `opts.a=...`) keeps its type there, each of its fields
-holding its placeholder as an interpolation, so a hash of it as a dict
-fails on a field that takes no text (`lr: float`) and the sweep is
-refused; a text hash of it names one directory. A field the default does
-not declare (one a swept dict adds), and every field of a swept dict the
-config holds no default for (a `+opt=...` sweep), is absent there, as it
-is where Hydra resolves `hydra.sweep.dir` itself: `${oc.select:opt.lr,0}`
-then takes its fallback and names one directory, `0`, for the whole sweep.
+directory. An entry of a container that types its entries (`opts:
+Dict[str, Opt]` swept as `opts.a=...`, or `opts: List[Opt]` swept as
+`opts.0=...`) keeps its type there, each of its fields holding its
+placeholder as an interpolation, so a hash of it as a dict fails on a
+field that takes no text (`lr: float`) and the sweep is refused; a text
+hash of it names one directory. Where its type takes no placeholder in
+its fields either (it holds a frozen dataclass, or an empty dict keyed by
+int or an Enum), such an entry takes no placeholder at all, so a
+working_dir reading it, or a field of it, is refused. A field the
+default does not declare (one a swept dict adds), and every field of a
+swept dict the config holds no default for (a `+opt=...` sweep), is
+absent there, as it is where Hydra resolves `hydra.sweep.dir` itself:
+`${oc.select:opt.lr,0}` then takes its fallback and names one directory,
+`0`, for the whole sweep.
 The placeholder of a swept dict with no default is one text, there being
 no default to shape it, so a resolver that takes it as a dict fails there
 and the sweep is refused: give the config a default for it (a text hash
