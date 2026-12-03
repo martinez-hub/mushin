@@ -1789,10 +1789,18 @@ class _JobFailing(_RECEIVING["float"]):
 
 
 @pytest.mark.parametrize(
-    "fails, lost", [((), False), ((0,), False), ((1,), False), ((2,), True)]
+    "fails, lost, fixed",
+    [
+        ((), False, []),
+        ((0,), False, []),
+        ((1,), False, []),
+        ((2,), True, []),
+        ((1,), False, ["+y=5", "+tag=${y}"]),
+        ((0,), False, ["+tag=${oc.env:MUSHIN_TEST_UNSET,plain}"]),
+    ],
 )
 def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
-    tmp_path, monkeypatch, fails, lost
+    tmp_path, monkeypatch, fails, lost, fixed
 ):
     """A sweep an earlier mushin ran, two of whose values reached the task
     as one (1 and 1.0 on a `float` field, jobs 0 and 1, which run() now
@@ -1808,7 +1816,9 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     cells, and neither was the one the jobs were keyed by. (Round 13, K2):
     `show` and the export listed the cell twice, and with one of its jobs
     failed, the run, its reload, `show` and the MCP server disagreed on
-    whether it failed."""
+    whether it failed. (Round 14, M8): beside a fixed override holding an
+    interpolation (``tag=${y}``), which names no cell, `show` and the
+    export still listed the cell twice."""
     import mushin.workflows as workflows
     from mushin._resume import STATUS_FILE
     from mushin._sweep_io import METRICS_FILE
@@ -1823,7 +1833,9 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             ran = _JobFailing()
-            ran.run(overrides=["x=1,1.0,2"], working_dir=str(wd), on_error="nan")
+            ran.run(
+                overrides=["x=1,1.0,2", *fixed], working_dir=str(wd), on_error="nan"
+            )
             in_process = _what_a_run_says(ran, ["x"])
     finally:
         _FAILING_JOBS.clear()
