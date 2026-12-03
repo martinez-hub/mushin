@@ -38,6 +38,13 @@ ACCELERATOR = "gpu" if torch.cuda.device_count() >= 2 else "cpu"
 
 TESTS = Path(__file__).resolve().parent
 
+# A process group's `timeout` in tests whose group must form within it, as
+# the strategy's `timeout` bounds its rendezvous too. That waits for a
+# rank's start (seconds, more on a loaded machine) and its connect to rank
+# 0's store, which on CI's macOS runners took more than 30 s (the tests'
+# default, 60 s, held there).
+FORMS_WITHIN = 90
+
 
 @pytest.fixture(autouse=True)
 def _ranks_can_import_the_test_callbacks(monkeypatch):
@@ -732,8 +739,7 @@ def test_a_child_rank_imports_a_module_found_on_rank_0s_path(tmp_path, monkeypat
     monkeypatch.syspath_prepend(str(lib))
     user_module = importlib.import_module("mushin_r12_user_models").UserModule
     Config = make_config(
-        # Above a loaded rank's start, which the rendezvous waits for within it.
-        trainer=_rank_trainer([], timeout=30, limit_predict_batches=2),
+        trainer=_rank_trainer([], timeout=FORMS_WITHIN, limit_predict_batches=2),
         module=builds(user_module),
     )
     job = launch(Config, task_predicts, **version_base_kwargs(VERSION_BASE_DEFAULT))
@@ -761,7 +767,10 @@ Config = make_config(
         Trainer,
         accelerator="cpu",
         devices=2,
-        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=10)),
+        # Above the failing rank's start, which has to end before the
+        # rendezvous does for its failure to be said (FORMS_WITHIN in the
+        # tests; 10 s did not hold on a loaded machine).
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
         logger=False,
         enable_progress_bar=False,
         enable_checkpointing=False,
@@ -813,7 +822,7 @@ def test_a_child_that_fails_before_the_group_exists_is_said_at_once(tmp_path):
     assert any(line.startswith("RAISED") for line in out), done.stdout + done.stderr
     said = [line for line in out if line.startswith("SAID")]
     assert len(said) == 1, done.stdout + done.stderr
-    assert "rank 1 (pid" in said[0] and "`timeout` (10 s)" in said[0]
+    assert "rank 1 (pid" in said[0] and f"`timeout` ({FORMS_WITHIN} s)" in said[0]
 
 
 _A_CELL_AFTER_A_FAILED_RENDEZVOUS = """
@@ -841,8 +850,8 @@ trainer = builds(
     Trainer,
     accelerator="cpu",
     devices=2,
-    # Above a loaded rank's start, which the rendezvous waits for within it.
-    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=30)),
+    # A process group's `timeout`, as FORMS_WITHIN in the tests.
+    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
     logger=False,
     enable_progress_bar=False,
     enable_checkpointing=False,
@@ -1062,14 +1071,17 @@ def test_a_rank_0_that_ends_its_stage_late_does_not_time_the_others_out():
     process, a sweep's driver.
 
     The `timeout` also bounds the process group's rendezvous, which waits
-    for rank 1 to start (seconds, more on a loaded machine): it is kept
-    well above that, and rank 0's lag above it."""
+    for rank 1 to start and connect (`FORMS_WITHIN`), and rank 0's lag is
+    above it."""
     from _ddp_tasks import Rank0LagsAtStageEnd, WriteOnPredictEnd
 
     Config = make_config(
         trainer=_rank_trainer(
-            [builds(WriteOnPredictEnd), builds(Rank0LagsAtStageEnd, lag=40.0)],
-            timeout=30,
+            [
+                builds(WriteOnPredictEnd),
+                builds(Rank0LagsAtStageEnd, lag=FORMS_WITHIN + 10.0),
+            ],
+            timeout=FORMS_WITHIN,
             limit_predict_batches=2,
         ),
         module=builds(SimpleLightningModule),
@@ -1121,7 +1133,7 @@ def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
     in a training step while rank 0 waits for it in DDP's gradient
     all-reduce. The collective fails rather than hang: over gloo, once the
     rank's process is gone (at once over its TCP transport, at the
-    strategy's `timeout` over libuv's, 30 s here), and over NCCL because
+    strategy's `timeout` over libuv's, `FORMS_WITHIN` here), and over NCCL because
     mushin's observer aborts rank 0's communicators (torch 2.7 and later;
     the GPU check, as runbook T1 says). Cell 0 is recorded failed, the driver goes
     on, and cell 1 runs and completes.
@@ -1130,8 +1142,9 @@ def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
     the driver on rank 1's exit."""
     from _ddp_tasks import FailsInTrainingStep
 
-    # Above a loaded rank's start, which the rendezvous waits for within it.
-    trainer = _rank_trainer([], timeout=30, max_epochs=1, limit_train_batches=3)
+    trainer = _rank_trainer(
+        [], timeout=FORMS_WITHIN, max_epochs=1, limit_train_batches=3
+    )
     module = builds(FailsInTrainingStep, seed="${seed}", failing_seed=0)
     wd = tmp_path / "sweep"
     wf = _FitsOnTwoRanks(make_config(trainer=trainer, module=module))
