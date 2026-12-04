@@ -412,8 +412,9 @@ def test_mutmut_is_pinned_once_and_every_run_uses_the_pin():
 def test_the_legs_run_one_python_and_the_reproduce_lines_name_it():
     """The legs run on the Python in the workflow's env (3.13, whose parser
     reads mutmut's mutated files many times faster than 3.14's: see the
-    comment there), and a mutant reproduced by hand from the issue or from
-    AGENTS.md runs on that same Python."""
+    comment there), with the two extras the suite needs (`tests/conftest.py`
+    stops without them), and a mutant reproduced by hand from the issue or
+    from AGENTS.md runs on that same Python and those extras."""
     workflow = _workflow()
     python = workflow["env"]["PYTHON"]
     assert re.fullmatch(r"3\.\d+", python), python
@@ -422,7 +423,7 @@ def test_the_legs_run_one_python_and_the_reproduce_lines_name_it():
         for s in workflow["jobs"]["mutate"]["steps"]
         if s.get("run", "").startswith("uv sync")
     ]
-    assert sync["run"] == 'uv sync --extra eval --python "$PYTHON"'
+    assert sync["run"] == 'uv sync --extra eval --extra lightning --python "$PYTHON"'
     text = (ROOT / ".github" / "workflows" / "mutation.yml").read_text("utf-8")
     assert re.findall(r"--python (\S+)", text) == ['"$PYTHON"', "$PYTHON"]
     # Every other uv call runs in the environment the sync made.
@@ -430,9 +431,11 @@ def test_the_legs_run_one_python_and_the_reproduce_lines_name_it():
     assert runs and all(
         "--no-sync" in line or "--python $PYTHON" in line for line in runs
     ), runs
+    [reproduce] = [line for line in runs if "mutmut run 'NAME'" in line]
+    assert "uv run --extra eval --extra lightning --python $PYTHON " in reproduce
     agents = (ROOT / "AGENTS.md").read_text("utf-8")
     assert re.findall(r"uv run [^\n]*mutmut run", agents) == [
-        f"uv run --extra eval --python {python} "
+        f"uv run --extra eval --extra lightning --python {python} "
         "--with mutmut==<version in mutation.yml> mutmut run"
     ]
 

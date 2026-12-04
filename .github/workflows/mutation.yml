@@ -94,7 +94,7 @@ jobs:
         with:
           enable-cache: true
       - name: Sync environment (Python ${{ env.PYTHON }})
-        run: uv sync --extra eval --python "$PYTHON"
+        run: uv sync --extra eval --extra lightning --python "$PYTHON"
 
       - name: Fetch the previous run's state
         shell: bash
@@ -201,7 +201,7 @@ jobs:
             gh issue create --title "$title" --label mutation --body "$(printf '%s\n' \
               "The weekly \`Mutation\` run found a change to the code that no test notices: $RUN_URL" "" \
               "$details" "" "Triage:" \
-              "1. Reproduce a mutant: \`python scripts/mutation.py config LEG\`, then \`uv run --extra eval --python $PYTHON --with $MUTMUT mutmut run 'NAME'\` and \`mutmut show 'NAME'\` (LEG and NAME as above)." \
+              "1. Reproduce a mutant: \`python scripts/mutation.py config LEG\`, then \`uv run --extra eval --extra lightning --python $PYTHON --with $MUTMUT mutmut run 'NAME'\` and \`mutmut show 'NAME'\` (LEG and NAME as above)." \
               "2. Add or tighten a test that fails on the mutant, then check it kills it." \
               "3. If no input tells the mutant from the original (an equivalent mutant), say so here: it is not reported again unless the lines it changes do." \
               "" \
