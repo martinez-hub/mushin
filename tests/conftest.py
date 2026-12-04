@@ -55,20 +55,24 @@ settings.register_profile(
 )
 
 
+_SUITE_EXTRAS = "the test suite needs the eval and lightning extras: uv sync --extra eval --extra lightning"
+
+
 def pytest_sessionstart(session):
-    """Stop, saying why, when the `eval` extra is missing: the suite imports
-    mushin's evaluation layer throughout (the registry fixture below, for
-    every test), so without it every test would fail on its own. The suite
-    is run with the extra (`uv sync --extra eval`); what a core install
-    needs is checked by the core-only CI job's script. scipy is the probe:
-    the extra's other module, torchmetrics, comes with pytorch-lightning, a
-    core dependency."""
+    """Stop, saying why, when the `eval` or `lightning` extra is missing: the
+    suite imports mushin's evaluation layer throughout (the registry fixture
+    below, for every test), and torch and Lightning in most modules, so
+    without them every test would fail on its own. The suite is run with
+    both (`uv sync --extra eval --extra lightning`); what a core install
+    needs is checked by the core-only CI job's script. scipy probes `eval`
+    (its other module, torchmetrics, comes with pytorch-lightning), and
+    pytorch_lightning, which brings torch, probes `lightning`: a core
+    dependency for this release only."""
     try:
+        import pytorch_lightning  # noqa: F401
         import scipy  # noqa: F401
     except ImportError:
-        pytest.exit(
-            "the test suite needs the eval extra: uv sync --extra eval", returncode=4
-        )
+        pytest.exit(_SUITE_EXTRAS, returncode=4)
 
 
 @pytest.fixture()

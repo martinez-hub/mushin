@@ -15,6 +15,8 @@ import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._extras import require_lightning
+
 
 @dataclass(frozen=True)
 class BatchPin:
@@ -231,7 +233,11 @@ def tune_batch_size(
         not YAML, or not a mapping whose ``found_max_device_batch`` is an
         integer >= 1): the error names it and says to delete it or pass
         ``retune=True``.
+    ImportError
+        When torch or PyTorch Lightning is not installed: the `lightning`
+        extra installs both (``pip install "mushin-py[lightning]"``).
     """
+    require_lightning("tune_batch_size")
     from pytorch_lightning.callbacks import (
         BatchSizeFinder,
         GradientAccumulationScheduler,
@@ -386,7 +392,11 @@ def tune_learning_rate(
     RuntimeError
         When ``Tuner.lr_find`` gives no suggestion (too few steps for its
         curve, for one).
+    ImportError
+        When torch or PyTorch Lightning is not installed: the `lightning`
+        extra installs both (``pip install "mushin-py[lightning]"``).
     """
+    require_lightning("tune_learning_rate")
     from pytorch_lightning.callbacks import LearningRateFinder
     from pytorch_lightning.tuner.tuning import Tuner
 

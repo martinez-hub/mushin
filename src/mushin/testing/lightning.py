@@ -2,10 +2,15 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
-import torch
-from pytorch_lightning import LightningDataModule, LightningModule
-from torch.nn import functional as fnn
-from torch.utils.data import DataLoader, Dataset
+from .._extras import require_lightning
+
+require_lightning("mushin.testing.lightning")
+
+# After the check above, so a missing extra fails there, with the hint.
+import torch  # noqa: E402
+from pytorch_lightning import LightningDataModule, LightningModule  # noqa: E402
+from torch.nn import functional as fnn  # noqa: E402
+from torch.utils.data import DataLoader, Dataset  # noqa: E402
 
 
 class RandomDataset(Dataset):

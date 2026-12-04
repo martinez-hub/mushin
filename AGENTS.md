@@ -18,7 +18,9 @@ mushin launches sweeps through Hydra itself and no longer imports hydra-zen,
 which users build their configs with (`builds`, `make_config`): the task
 wrapper and the `multirun`/`hydra_list` markers it took from hydra-zen are
 its own. hydra-zen stays a core dependency for one release, and is the `zen`
-extra too; the next release keeps it only in the extra.
+extra too; the next release keeps it only in the extra. torch and
+pytorch-lightning go the same way: core dependencies for this release, and the
+`lightning` extra too, which the next release keeps them only in.
 
 ## Commands
 
@@ -26,7 +28,7 @@ Everything runs through [uv](https://docs.astral.sh/uv/). `make help` lists
 the targets.
 
 ```bash
-uv sync --extra eval      # dev environment (same as `make sync`)
+uv sync --extra eval --extra lightning      # dev environment (same as `make sync`)
 make check                # lint + format-check + spell + lock-check + tests: what CI runs
 make lint                 # uv run ruff check .
 make format               # uv run ruff format .
@@ -44,7 +46,7 @@ checked by the core-only CI job's script.
 Run one test file or test:
 
 ```bash
-uv run --extra eval pytest tests/test_show.py -k mid_sweep \
+uv run --extra eval --extra lightning pytest tests/test_show.py -k mid_sweep \
     --hypothesis-profile fast -p no:cacheprovider
 ```
 
@@ -59,7 +61,7 @@ with that command: the whole suite, serially, with the failing run's extras
 another order):
 
 ```bash
-CI=true uv run --extra eval --extra detection --extra image --extra audio \
+CI=true uv run --extra eval --extra lightning --extra detection --extra image --extra audio \
     pytest tests/ --hypothesis-profile fast -p no:cacheprovider \
     --random-order-bucket=module --random-order-seed=<seed>
 ```
@@ -77,7 +79,7 @@ Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
 
 ```bash
-uv run --extra eval --extra viz --extra netcdf \
+uv run --extra eval --extra lightning --extra viz --extra netcdf \
     pytest --nbmake docs/notebooks/ -p no:cacheprovider
 ```
 
@@ -138,6 +140,14 @@ therefore does not cover these, and you should not claim it does.
   `study/_study.py` and `study/_load.py` do. Touching an `eval` name without
   the extra must raise an `ImportError` that names `mushin-py[eval]`; the
   `core-only` CI job installs no extras and checks that.
+  torch and Lightning are core dependencies for this release only (the
+  `lightning` extra), so the same holds for them: only `lightning/`,
+  `testing/`, `benchmark/` and `llm/` may import them at module level
+  (`tests/test_lazy_imports.py` scans `src/`). Elsewhere import them inside
+  the function that needs them, after `_extras.require_lightning(...)`, which
+  raises an `ImportError` naming `mushin-py[lightning]`. The `core-only` job
+  then uninstalls them and checks that a sweep runs and that each Lightning
+  name raises that error.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen, submitit or the standard
   library's `logging` (`hydra._internal`, `omegaconf._utils`,
@@ -331,7 +341,7 @@ therefore does not cover these, and you should not claim it does.
 1. `make check` passes.
 2. Docs or `src/mushin/agent_guide.md` touched (including `mkdocs.yml` or
    `docs/llms.txt`): `make docs-build` passes, and so does
-   `uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_llms_full.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_agents_md.py tests/test_docs_snippets.py tests/test_release_script.py tests/test_release_metadata.py`
+   `uv run --extra eval --extra lightning --group docs pytest tests/test_llms_txt.py tests/test_llms_full.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_agents_md.py tests/test_docs_snippets.py tests/test_release_script.py tests/test_release_metadata.py`
    (the docs group gives the guide's render test its Markdown extensions).
 3. Notebooks or code they exercise touched: the nbmake command above passes.
 4. A fragment exists in `changes/`.

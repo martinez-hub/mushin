@@ -33,6 +33,8 @@ dependencies = [
     # Lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this package, and
     # we pin the floor to pair with the torch >= 2.4 floor below (Lightning 2.4 is
     # contemporaneous with torch 2.4). Verified by the min-version CI job.
+    # A core dependency for this release only, as torch below is: the next
+    # keeps both only in the `lightning` extra, which users can depend on now.
     "pytorch-lightning >= 2.4.0",
     # mushin no longer imports hydra-zen (it launches through Hydra, and has
     # its own `zen` and markers), but users build their configs with it
@@ -123,6 +125,20 @@ slurm = ["hydra-submitit-launcher >= 1.2.0"]
 # release only (see above), so this extra changes nothing yet; it lets users
 # depend on it ahead of the release that drops it from the core. Same floor.
 zen = ["hydra-zen >= 0.17.1"]
+# torch and PyTorch Lightning: `mushin.lightning` (HydraDDP, HydraFSDP,
+# MetricsCallback), the tuners, and the torch-format files (checkpoints and
+# `*.pt` metrics) that `load_from_checkpoint`, `load_experiment`,
+# `load_metrics` and the MCP server read. Without them each of these raises an
+# ImportError naming this extra, and the sweep -> dataset core runs. Both are
+# also core dependencies for this release only (see above), so this extra
+# changes nothing yet; it lets users depend on it ahead of the release that
+# drops them from the core. Same floors as there, for the reasons given
+# there: torch 2.4.1 is the first NumPy-2-compatible release CI resolves, and
+# Lightning 2.4 pairs with it. Verified by the min-version CI job.
+lightning = [
+    "torch >= 2.4.1",
+    "pytorch-lightning >= 2.4.0",
+]
 # The evaluation layer: `compare`, the metric batteries, LLM evaluation, and
 # `Study`. Kept out of the core install (whose identity is sweep -> dataset) so a
 # plain `pip install mushin-py` stays lean. torchmetrics/scipy are used ONLY here.

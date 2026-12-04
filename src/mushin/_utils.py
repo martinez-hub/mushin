@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from omegaconf import DictConfig, ListConfig
 
+from ._extras import require_lightning
 from ._hydra import load_yaml as load_from_yaml
 
 if TYPE_CHECKING:
@@ -94,10 +95,17 @@ def load_from_checkpoint(
     -------
     model : Module
         The same ``model`` instance, with its weights loaded.
+
+    Raises
+    ------
+    ImportError
+        When ``ckpt`` is given and torch is not installed: the `lightning`
+        extra installs it (``pip install "mushin-py[lightning]"``).
     """
     if ckpt is None:
         return model
 
+    require_lightning("load_from_checkpoint", ("torch",))
     import torch
 
     ckpt = Path(str(ckpt))
@@ -196,6 +204,9 @@ def load_experiment(
         A run's ``config.yaml`` holds no config (cut short, damaged); the
         error names the file. The experiment is not loaded with that run's
         config left out, which would read as a run that has none.
+    ImportError
+        A run has ``*.pt`` metrics files and torch is not installed: the
+        `lightning` extra installs it (``pip install "mushin-py[lightning]"``).
     """
     if not Path(exp_path).exists():
         raise FileNotFoundError(f"{exp_path} not found")
@@ -214,10 +225,14 @@ def load_experiment(
         config_path = path / "config.yaml"
         cfg = load_from_yaml(config_path) if config_path.exists() else None
 
-        # Load metrics files
-        import torch
-
-        files = path.parent.glob("*.pt")
+        # Load metrics files. torch only where there is one to read: a run
+        # of JSON sidecars needs no `lightning` extra.
+        files = list(path.parent.glob("*.pt"))
+        if files:
+            require_lightning(
+                "load_experiment, reading a *.pt metrics file", ("torch",)
+            )
+            import torch
         metrics = dict()
         for f in files:
             name = f.name

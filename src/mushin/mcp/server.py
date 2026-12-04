@@ -5,21 +5,23 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 import math
 import pickle
 import statistics
+import sys
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 from omegaconf import OmegaConf
 
 from mushin.__main__ import guide_text
+from mushin._extras import require_lightning
 from mushin._hydra import YamlReadError, yaml_config, yaml_data
 from mushin._hydra_yaml import load_hydra_record
 from mushin._resume import (
@@ -117,18 +119,31 @@ def _data_only_load(path: Path):
     return _DataOnlyUnpickler(io.BytesIO(raw)).load()
 
 
+def _torch():
+    """torch, imported at the first ``*.pt`` file: a run of JSON sidecars
+    needs no `lightning` extra, and is served without it. Without torch the
+    run reports the file, naming the extra (`_load_runs`)."""
+    require_lightning("Reading a torch-format metrics file (*metrics*.pt)", ("torch",))
+    import torch
+
+    return torch
+
+
 def _torch_at_least(major: int, minor: int) -> bool:
-    parts = torch.__version__.split("+")[0].split(".")
+    parts = _torch().__version__.split("+")[0].split(".")
     try:
         return (int(parts[0]), int(parts[1])) >= (major, minor)
     except (IndexError, ValueError):
         return False
 
 
-# torch's weights_only loader only became a real security boundary in 2.6
-# (CVE-2025-32434); on older torch it can still execute pickles, so we never use
-# it on untrusted files there — the data-only unpickler handles those safely.
-_TORCH_WEIGHTS_ONLY_SAFE = _torch_at_least(2, 6)
+@functools.cache
+def _torch_weights_only_safe() -> bool:
+    """torch's weights_only loader only became a real security boundary in 2.6
+    (CVE-2025-32434); on older torch it can still execute pickles, so we never
+    use it on untrusted files there: the data-only unpickler handles those
+    safely."""
+    return _torch_at_least(2, 6)
 
 
 def _safe_load_pt(path: Path):
@@ -139,7 +154,8 @@ def _safe_load_pt(path: Path):
     only the data-only unpickler. Never executes pickled code on any version;
     raises if no safe path can read the file.
     """
-    if _TORCH_WEIGHTS_ONLY_SAFE:
+    torch = _torch()
+    if _torch_weights_only_safe():
         try:
             return torch.load(path, map_location="cpu", weights_only=True)
         except Exception:  # noqa: BLE001 - the data-only loader below reads it or raises
@@ -1162,7 +1178,9 @@ def _to_jsonable(obj: Any, clashes: list | None = None, at: tuple = ()) -> Any:
     other: neither entry is kept, and each such set of keys is appended to
     ``clashes`` with ``at``, the path to the mapping (`_clash_reason` reports
     them for the run's file)."""
-    if isinstance(obj, torch.Tensor):
+    # A tensor's torch is imported: one this process never imported made none.
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(obj, torch.Tensor):
         obj = obj.detach().cpu()
         return _to_jsonable(obj.item() if obj.ndim == 0 else obj.tolist(), clashes, at)
     if isinstance(obj, np.generic):
