@@ -2,7 +2,10 @@
 
 **Date:** 2026-12-03; decision recorded 2026-12-04
 **Status:** Research, with the maintainer's decision in section 6. Nothing in
-`src/` changes here.
+`src/` changed with it. Steps 1 and 2 of option (b) have landed since, on
+`refactor/hydra-seams`: `mushin._hydra.job_context` (step 1) and the layout
+names and paths in `mushin._sweep_io` (step 2), each kept to its module by a
+test. Line numbers below are in the tree before them.
 **Branch:** `docs/hydra-inventory`, on `main` at dbcb7cf (#453 merged).
 
 Line numbers (`file:line`) are in this tree. Upstream line numbers are in

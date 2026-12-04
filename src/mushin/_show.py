@@ -23,6 +23,13 @@ from typing import Any
 
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
+from ._sweep_io import (
+    SNAPSHOT_CONFIG,
+    SNAPSHOT_DIR,
+    SNAPSHOT_HYDRA,
+    multirun_path,
+    snapshot_path,
+)
 
 
 def _ordered_union(dicts: list[dict]) -> list[str]:
@@ -68,7 +75,7 @@ class _Latest:
     cfg: Any = None
     run_id: str | None = None
     hydra: dict | None = None
-    output_subdir: str | None = ".hydra"
+    output_subdir: str | None = SNAPSHOT_DIR
     started: float | None = None
 
 
@@ -86,7 +93,7 @@ def _latest_run(root: Path, stacklevel: int) -> _Latest:
     from ._hydra import load_yaml as load_from_yaml
     from ._hydra_yaml import hydra_run_stamp
 
-    path = root / "multirun.yaml"
+    path = multirun_path(root)
     try:
         started = path.stat().st_mtime
         cfg = load_from_yaml(path)
@@ -107,7 +114,7 @@ def _latest_run(root: Path, stacklevel: int) -> _Latest:
     hydra = (
         OmegaConf.to_container(node, resolve=False) if OmegaConf.is_dict(node) else None
     )
-    output_subdir: Any = ".hydra"  # Hydra's default, for a file without it
+    output_subdir: Any = SNAPSHOT_DIR  # Hydra's default, for a file without it
     if isinstance(hydra, dict) and "output_subdir" in hydra:
         # As `load_from_dir` reads it, so the two look for the same snapshots.
         output_subdir = cfg.hydra.output_subdir
@@ -243,8 +250,7 @@ def _scan(
     manifest_mtime = _manifest_mtime(root, manifest)
 
     def snapshot_of(d: Path) -> Path | None:
-        sub = latest.output_subdir
-        return None if sub is None else d / sub / "hydra.yaml"
+        return snapshot_path(d, SNAPSHOT_HYDRA, latest.output_subdir)
 
     def readable(d: Path) -> bool:
         if within is None:
@@ -297,10 +303,11 @@ def _scan(
             # manifest gives, and its grid cell is not run. A dir with no
             # snapshot at all is no job's, as a reload finds them: nothing
             # to warn of. Its files are read within --root, as the dir's own.
-            if not (d / sub).is_dir():
+            snapshot = snapshot_path(d, output_subdir=sub)
+            if not snapshot.is_dir():
                 names_none = True
             else:
-                texts, why = job_override_texts(d / sub, within=within)
+                texts, why = job_override_texts(snapshot, within=within)
                 if texts is None:
                     names_none = True
                     unnamed.append(
@@ -502,7 +509,7 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
     from ._sweep_io import combo_key
 
     text = _combo_of_key(key)
-    config = d / sub / "config.yaml"
+    config = snapshot_path(d, SNAPSHOT_CONFIG, sub)
     if within is not None and not within(config):
         return text
     try:
@@ -530,7 +537,7 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
         # A config-group axis keys by its chosen option, which hydra.yaml
         # records (`runtime.choices`), not by the composed sub-config.
         try:
-            record = load_hydra_record(d / sub / "hydra.yaml")
+            record = load_hydra_record(snapshot_path(d, SNAPSHOT_HYDRA, sub))
             hydra = record.get("hydra") if isinstance(record, dict) else record.hydra
             choices = hydra_choices(hydra) or {}
         except Exception:  # noqa: BLE001 - no choices to read: the key's text
@@ -562,7 +569,7 @@ def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, wit
     status_mtime = 0.0
     if mtimes:
         try:
-            status_mtime = (d / sub / "hydra.yaml").stat().st_mtime
+            status_mtime = snapshot_path(d, SNAPSHOT_HYDRA, sub).stat().st_mtime
         except OSError:  # removed since it was read
             status_mtime = 0.0
     metrics: Any = {}

@@ -33,11 +33,15 @@ from mushin._sweep_io import (
     ERROR_FILE,
     MANIFEST_FILE,
     METRICS_FILE,
+    SNAPSHOT_CONFIG,
+    SNAPSHOT_DIR,
+    SNAPSHOT_HYDRA,
     Manifest,
     _restore_nonfinite,
     combo_key,
     decode_legacy,
     manifest_is_runs,
+    multirun_path,
 )
 from mushin._utils import Experiment
 
@@ -304,7 +308,7 @@ def _job_sort_key(hydra_dir: Path, root: Path | None = None):
     ``root`` (resolving symlinks), so a symlinked metadata file cannot escape
     ``--root``.
     """
-    hydra_yaml = hydra_dir / "hydra.yaml"
+    hydra_yaml = hydra_dir / SNAPSHOT_HYDRA
     run_dir = hydra_dir.parent
     yaml_in_root = _within_root(hydra_yaml, root)
     if _within_root(run_dir / STATUS_FILE, root):
@@ -479,7 +483,7 @@ def _latest_runs(rootp: Path | None):
     def latest(sweep_dir: Path) -> str | None:
         if sweep_dir not in known:
             cfg = None
-            if _within_root(sweep_dir / "multirun.yaml", rootp):
+            if _within_root(multirun_path(sweep_dir), rootp):
                 cfg = _read_multirun(sweep_dir)
             known[sweep_dir] = None if cfg is None else _run_stamp(cfg)
         return known[sweep_dir]
@@ -508,10 +512,10 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
     rootp = Path(root).expanduser().resolve() if root is not None else None
     latest = _latest_runs(rootp)
     runs: list[Experiment] = []
-    for hydra_dir in _one_per_cell(sorted(p.glob("**/.hydra")), rootp):
+    for hydra_dir in _one_per_cell(sorted(p.glob(f"**/{SNAPSHOT_DIR}")), rootp):
         run_dir = hydra_dir.parent
         errors: dict[str, str] = {}
-        cfg_file = hydra_dir / "config.yaml"
+        cfg_file = hydra_dir / SNAPSHOT_CONFIG
         cfg = None
         if cfg_file.exists() and _within_root(cfg_file, rootp):
             cfg, why = _read_config(cfg_file)
@@ -542,7 +546,7 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         serve, record, why, note = False, None, None, None
         if _within_root(sidecar, rootp):
             serve, record, why, note = _metrics_are_its_own(
-                run_dir, hydra_dir / "hydra.yaml", rootp, latest(run_dir.parent), cfg
+                run_dir, hydra_dir / SNAPSHOT_HYDRA, rootp, latest(run_dir.parent), cfg
             )
         if why is not None and sidecar.exists():
             errors[_name(sidecar, run_dir)] = why
@@ -587,7 +591,7 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 
 
 #: A run's config, as its ``errors`` name it (`_load_runs` reads it there).
-_CONFIG_FILE = ".hydra/config.yaml"
+_CONFIG_FILE = f"{SNAPSHOT_DIR}/{SNAPSHOT_CONFIG}"
 
 
 def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
@@ -608,7 +612,7 @@ def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
     for h in hydra_dirs:
         run_dir = h.parent
         if _within_root(run_dir / STATUS_FILE, rootp) and _within_root(
-            h / "hydra.yaml", rootp
+            h / SNAPSHOT_HYDRA, rootp
         ):
             record = read_cell_status(run_dir)
             records[run_dir] = record
@@ -1243,5 +1247,5 @@ def _list_experiments(
     p = _resolve(target, root)
     if not p.exists():
         raise FileNotFoundError(f"{p} not found")
-    runs = sorted(str(d.parent) for d in p.glob("**/.hydra"))
+    runs = sorted(str(d.parent) for d in p.glob(f"**/{SNAPSHOT_DIR}"))
     return {"root": str(p), "runs": runs, "count": len(runs)}

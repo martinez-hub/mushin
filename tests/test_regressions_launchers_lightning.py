@@ -27,6 +27,8 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
+from mushin._hydra import JobContext
+
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.
 _PER_EXAMPLE_DIRS = settings(
@@ -629,7 +631,7 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
     hydra.output_subdir = None
     with (
         mock.patch.object(L.subprocess, "Popen", popen),
-        mock.patch.object(L.HydraConfig, "get", lambda: hydra),
+        mock.patch.object(L, "job_context", lambda: JobContext(hydra)),
         mock.patch.object(L.Path, "exists", lambda self: True),
         mock.patch.object(
             L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}
@@ -895,7 +897,7 @@ def _child_env(monkeypatch, launch, job, output_subdir=None) -> dict:
     hydra.output_subdir = output_subdir
     with (
         mock.patch.object(L.subprocess, "Popen", popen),
-        mock.patch.object(L.HydraConfig, "get", lambda: hydra),
+        mock.patch.object(L, "job_context", lambda: JobContext(hydra)),
         mock.patch.object(L.Path, "exists", lambda self: True),
         mock.patch.object(
             L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}
@@ -1790,6 +1792,7 @@ import sys
 from unittest import mock
 
 import mushin.lightning.launchers as L
+from mushin._hydra import JobContext
 
 if sys.argv[2]:
     os.environ["PYTHONUTF8"] = sys.argv[2]
@@ -1801,7 +1804,7 @@ with (
     mock.patch.object(
         L.subprocess, "Popen", lambda command, env, cwd: got.update(c=command, e=env)
     ),
-    mock.patch.object(L.HydraConfig, "get", lambda: hydra),
+    mock.patch.object(L, "job_context", lambda: JobContext(hydra)),
     mock.patch.object(L.Path, "exists", lambda self: True),
     mock.patch.object(L, "load_from_yaml", lambda path: {"trainer": 1, "module": 2}),
 ):
