@@ -1,14 +1,14 @@
 # Inventory: what replacing Hydra (and OmegaConf) in mushin would take
 
-**Date:** 2026-12-03
-**Status:** Research only. No decision is taken here, and nothing in `src/`
-changes.
-**Branch:** `docs/hydra-inventory`, on `fix/all` at 6c69254.
+**Date:** 2026-12-03; decision recorded 2026-12-04
+**Status:** Research, with the maintainer's decision in section 6. Nothing in
+`src/` changes here.
+**Branch:** `docs/hydra-inventory`, on `main` at dbcb7cf (#453 merged).
 
 Line numbers (`file:line`) are in this tree. Upstream line numbers are in
 hydra-core 1.3.8 and omegaconf 2.3.1 as `uv sync` installs them on Python
 3.14.6, or in hydra-core 1.4.0rc3 and omegaconf 2.4.1rc3 (the pins of CI's
-`hydra-prerelease` job, `.github/workflows/ci.yml:356-360`) where marked
+`hydra-prerelease` job, `.github/workflows/ci.yml:394-398`) where marked
 "1.4".
 
 ## Question
@@ -55,9 +55,12 @@ It does not propose building anything.
    0.17.2 requires `hydra-core>=1.2.0`, and the docs build configs with
    hydra-zen (`docs/guides/workflows.md:554-590`), so those users keep
    hydra-core whatever mushin does.
-7. **Recommendation:** keep Hydra (option a), and take the two cheap seams
-   of option (b) when nearby work touches them. Do not start a replacement.
-   Section 6 lists what would change that.
+7. **Decision, 2026-12-04:** keep Hydra (option a), take the two cheap
+   seams of option (b) soon, then build its step 3, a sweeper that passes
+   swept values as data, by choice rather than on the spike's revisit
+   criterion: it lets keyword sweeps take strings refused today. Do not
+   start a replacement. Section 6 gives the reasons, the decision and what
+   would change it.
 
 ## 1. Scope and method
 
@@ -500,7 +503,7 @@ Counted over `src/` (some hits are docstrings): `OmegaConf.to_container`
   sweeper is found the same way (`pyproject.toml:250`).
 - **Contract:** internal, but visible: the module loads in users' own
   Hydra apps. The `core-only` job checks the scan stays silent
-  (`.github/workflows/ci.yml:541-555`), as do
+  (`.github/workflows/ci.yml:579-593`), as do
   `tests/test_submitit_launcher.py:26, 46`.
 - **A replacement needs:** nothing if mushin owns its launchers outright;
   the namespace package would go.
@@ -652,8 +655,8 @@ gap found on the way: the `omegaconf >= 2.2` floor
 - **Pinned by:** `tests/test_upstream_internals.py` (scan and pins),
   `tests/test_multirun_on_installed_hydra.py`, `tests/_global_state.py`
   with `tests/test_global_state_guard.py`; CI's `hydra-prerelease`
-  (`.github/workflows/ci.yml:335-451`), `min-versions` (`309-333`) and
-  `core-only` (`490-555`) jobs, and `.github/workflows/latest-deps.yml`.
+  (`.github/workflows/ci.yml:373-489`), `min-versions` (`347-371`) and
+  `core-only` (`528-593`) jobs, and `.github/workflows/latest-deps.yml`.
 
 ### (b) Replace incrementally behind `_hydra.py`
 
@@ -669,8 +672,9 @@ In this order, each step shippable alone:
 3. **A sweeper of mushin's own (M).** Registered in `hydra/sweeper`, taking
    mushin's axes as Python values (the values-as-data spike), still
    writing `multirun.yaml` and numbering jobs as BasicSweeper does. Raw
-   overrides keep Hydra's grammar. Start this only on the spike's revisit
-   criterion: the refusals keep growing.
+   overrides keep Hydra's grammar. Chosen by the maintainer without
+   waiting for the spike's revisit criterion, which #453 did not meet
+   (section 6).
 4. **A job runner of mushin's own for its own launchers (M to L).** It
    would subsume `_write_hydra_snapshot` and mushin_submitit's `_composed`,
    but Hydra's `run_job` stays for third-party launchers.
@@ -723,8 +727,8 @@ Not in (b): composition and ConfigStore, the override grammar,
 
 ## 6. Recommendation
 
-**Keep Hydra (a), and do steps 1 and 2 of (b) when nearby work touches
-them.** Do not start a replacement.
+**Keep Hydra (a). Do steps 1 and 2 of (b) soon, then step 3 as the next
+project.** Do not start steps 4 and 5, or a replacement.
 
 Reasoning:
 
@@ -740,9 +744,40 @@ Reasoning:
   abandonment.
 - hydra-zen keeps hydra-core in most users' environments, so dropping it
   from mushin buys little install weight.
+- Steps 1 and 2 are S each, change nothing users see, and gather the job
+  context and the on-disk layout into one place each, so every later step
+  is cheaper.
 - The one replacement with a user-visible gain, a sweeper that takes
-  values as data, can be built as a Hydra sweeper plugin when its trigger
-  arrives, without the rest.
+  values as data, can be built as a Hydra sweeper plugin, without the rest.
+
+**Why step 3, and what it buys.** The spike
+(`docs/superpowers/specs/2026-11-29-swept-values-as-data.md`, "Decision")
+deferred it, to be revisited "if a later change makes the refusals grow
+again (a new class of mangled value), or if mushin comes to own its
+sweeper". #453 did not meet the first condition: what it added lies
+outside what values passed as data reach. It refuses two swept values that
+a job would take as one (`changes/+received-coordinates.fixed.md`), which
+shows in raw `overrides=` sweeps (`x=choice(1.5,1.50)`,
+`tests/test_regressions_views.py:1530-1540`), whose text stays Hydra's
+grammar, and on typed fields (`1` and `1.0` on a `float` field), where the
+conversion is OmegaConf's; and it refuses a dict swept onto a config
+group's key, which merges into the option chosen there whatever the
+sweeper. Step 3 is chosen for what it does reach. A keyword sweep of
+strings that Hydra's `choice()` would retype (`multirun(['1.5', '1.50'])`,
+`'1e3'`, `'null'`) is refused before launch today (#319, #341;
+`_swept_strings_refusal`, `src/mushin/workflows.py:503`), with advice to
+write a raw comma sweep instead; passed as data, those strings reach the
+task as written. Owning the sweeper is also the spike's second condition:
+by its own reading, it removes the undocumented Hydra invariant the spike's
+design rested on.
+
+Step 3 starts from the spike's "If it goes ahead" list: tokens in
+base64url, old dirs read forever, an `override_dirname` subdir with a token
+axis refused or rebuilt, `wait=False`/`collect`, `cells_per_job` and the
+read-only tools tested on token dirs, and the new path behind a flag for a
+release so a user can compare. Its costs stand as the spike measured them:
+about 280 lines of source, dirs an older mushin cannot read, and larger
+per-job pickles for long list axes.
 
 What would change it:
 
@@ -754,13 +789,24 @@ What would change it:
 - **The maintainer narrows the contract** to Python values only: no raw
   overrides, no config groups, no `run()` inside Hydra apps. Then (c)
   shrinks to sweeper, runner and launchers, roughly steps 3 to 5.
-- **The refusals keep growing**, the spike's revisit criterion; that
-  starts step 3.
+- **Step 3 hits one of the spike's abandon criteria** (a value class that
+  runs today hashing differently, a launcher that bypasses the wrapped
+  loader), or reading across versions costs more than the refusals it
+  removes; then the existing refusals, which fail before launch with
+  advice, are the stopping point the spike named.
 - **Measured overhead:** if composing per job (mushin_submitit's
   `load_sweep_config`, `launcher.py:543-595`) dominates short-cell sweeps.
   Not measured here.
 - **The docs move off hydra-zen** to plain functions and dataclasses,
   which removes the reason hydra-core stays installed anyway.
+
+### Decision
+
+2026-12-04, by the maintainer: keep Hydra and OmegaConf; do steps 1 and 2
+of (b); then build step 3, for the strings it lets keyword sweeps take, not
+on the spike's revisit criterion, which #453 did not meet. Steps 4 and 5
+and option (c) are not planned. The contract is not narrowed, and the docs
+stay on hydra-zen.
 
 ## 7. Not verified
 
