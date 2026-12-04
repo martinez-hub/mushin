@@ -1,7 +1,16 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """On-disk primitives for resilient/resumable sweeps: canonical combo keys and
-the per-job metrics sidecar + sweep manifest (see the sweep-resilience design)."""
+the per-job metrics sidecar + sweep manifest (see the sweep-resilience design).
+
+Also the names of the layout Hydra writes, which mushin reads back (and
+writes itself, for a cell it settles in the driver): ``multirun.yaml`` at the
+sweep root, and each job's snapshot, ``config.yaml``, ``hydra.yaml`` and
+``overrides.yaml`` under its ``hydra.output_subdir`` (``.hydra`` by default).
+Every other module builds those paths through `multirun_path` and
+`snapshot_path`, so a later change to the layout is one module (the Hydra
+inventory's step 2; ``tests/test_sweep_layout.py`` checks no other module
+spells a name of it)."""
 
 from __future__ import annotations
 
@@ -21,6 +30,58 @@ MANIFEST_FILE = "mushin_sweep_manifest.json"
 #: naming the run that wrote it (`error_file_text`).
 ERROR_FILE = "mushin_error.txt"
 _ERROR_RUN = "mushin run: "
+
+#: The sweep's record at its root, which Hydra's sweeper writes before the
+#: first job: the sweep's config, its ``hydra`` node and the run it names.
+MULTIRUN_FILE = "multirun.yaml"
+#: Hydra's default ``hydra.output_subdir``: the folder under a job's dir that
+#: holds its snapshot. A sweep run with ``hydra.output_subdir=null`` has none.
+SNAPSHOT_DIR = ".hydra"
+#: In a job's snapshot: its composed config, unresolved.
+SNAPSHOT_CONFIG = "config.yaml"
+#: In a job's snapshot: its ``hydra`` node (job number and id, group choices,
+#: the overrides it ran with, the run it belongs to).
+SNAPSHOT_HYDRA = "hydra.yaml"
+#: In a job's snapshot: the task overrides it ran with, as a list.
+SNAPSHOT_OVERRIDES = "overrides.yaml"
+
+
+def multirun_path(root) -> Path:
+    """The sweep record (`MULTIRUN_FILE`) at the sweep root ``root``."""
+    return Path(root) / MULTIRUN_FILE
+
+
+def read_multirun(root) -> Any:
+    """``root``'s `MULTIRUN_FILE`, read by `mushin._hydra.load_yaml`, which
+    raises what it raises (an OSError, FileNotFoundError included, or a
+    YamlReadError): for a caller that has no other use for a missing or
+    damaged file than the error."""
+    from ._hydra import load_yaml
+
+    return load_yaml(multirun_path(root))
+
+
+def snapshot_job_dirs(root, output_subdir: Any = SNAPSHOT_DIR) -> list[Path]:
+    """The job dirs below the sweep root ``root``, at any depth (a nested
+    ``hydra.sweep.subdir`` puts them deeper), each found by its snapshot
+    folder ``output_subdir``, in the order the filesystem lists them. None
+    when ``output_subdir`` is None: no job kept a snapshot to find it by."""
+    if output_subdir is None:
+        return []
+    return [folder.parent for folder in Path(root).glob(f"**/*/{output_subdir}")]
+
+
+def snapshot_path(
+    job_dir, name: str | None = None, output_subdir: Any = SNAPSHOT_DIR
+) -> Path | None:
+    """The folder of the Hydra snapshot of the job in ``job_dir``, under
+    its ``hydra.output_subdir`` (``output_subdir``), or, given ``name``
+    (`SNAPSHOT_CONFIG`, `SNAPSHOT_HYDRA`, `SNAPSHOT_OVERRIDES`), that file
+    in it. None when ``output_subdir`` is None: the job wrote no snapshot."""
+    if output_subdir is None:
+        return None
+    folder = Path(job_dir) / str(output_subdir)
+    return folder if name is None else folder / name
 
 
 def error_file_text(run_id: str | None, text: str) -> str:
@@ -1053,7 +1114,8 @@ def job_override_texts(
     A file is read only when it is a regular file, and, given ``within``
     (the MCP server's ``--root``), only when ``within`` takes it: one that
     is not, or that a symlink leads out of the root, is not read, as one
-    that cannot be."""
+    that cannot be. A ``snapshot_dir`` of None (``hydra.output_subdir=null``:
+    the job kept no snapshot) gives neither file."""
     from hydra.core.override_parser.overrides_parser import OverridesParser
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
@@ -1061,6 +1123,9 @@ def job_override_texts(
     from ._hydra import YamlReadError, load_yaml
     from ._hydra_yaml import load_hydra_record
 
+    if snapshot_dir is None:
+        kept_none = "the job kept no Hydra snapshot (hydra.output_subdir=null)"
+        return None, [FileNotFoundError(kept_none), FileNotFoundError(kept_none)]
     snapshot_dir = Path(snapshot_dir)
 
     def readable(path: Path) -> Path:
@@ -1076,11 +1141,11 @@ def job_override_texts(
 
     def from_overrides_yaml():
         return OmegaConf.to_container(
-            load_yaml(readable(snapshot_dir / "overrides.yaml")), resolve=False
+            load_yaml(readable(snapshot_dir / SNAPSHOT_OVERRIDES)), resolve=False
         )
 
     def from_hydra_yaml():
-        record = load_hydra_record(readable(snapshot_dir / "hydra.yaml"))
+        record = load_hydra_record(readable(snapshot_dir / SNAPSHOT_HYDRA))
         if not isinstance(record, dict):
             record = OmegaConf.to_container(record, resolve=False)
         return record["hydra"]["overrides"]["task"]
@@ -1262,7 +1327,7 @@ def latest_run_dirs(
     root,
     dirs,
     *,
-    output_subdir: str | None = ".hydra",
+    output_subdir: str | None = SNAPSHOT_DIR,
     run_id: Any = _READ_IT,
     multirun_cfg: Any = _READ_IT,
 ) -> list[Path]:
@@ -1323,7 +1388,7 @@ def latest_run_dirs(
     records = {d: read_cell_status(d) for d in dirs}
 
     def snapshot(d: Path) -> Path | None:
-        return None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
+        return snapshot_path(d, SNAPSHOT_HYDRA, output_subdir)
 
     def per_cell(kept: list[Path]) -> list[Path]:
         return one_dir_per_cell(
@@ -1375,7 +1440,7 @@ def latest_run_dirs(
             from ._console import warn_best_effort
 
             warn_best_effort(
-                f"{str(root / 'multirun.yaml')!r} holds no grid that can be "
+                f"{str(multirun_path(root))!r} holds no grid that can be "
                 f"counted ({grid.why}), so which dirs are this sweep's cannot "
                 "be told by their job numbers: every dir is taken.",
                 stacklevel=3,
@@ -1409,7 +1474,7 @@ def one_dir_per_cell(
     dirs,
     *,
     records: dict | None = None,
-    output_subdir: str | None = ".hydra",
+    output_subdir: str | None = SNAPSHOT_DIR,
     latest_run: str | None = None,
 ) -> list[Path]:
     """``dirs`` (cell dirs under sweep root ``root``, in the caller's
@@ -1438,9 +1503,7 @@ def one_dir_per_cell(
         records = {}
     by_cell: dict[tuple, list[Path]] = {}
     for d in dirs:
-        snapshot = (
-            None if output_subdir is None else d / str(output_subdir) / "hydra.yaml"
-        )
+        snapshot = snapshot_path(d, SNAPSHOT_HYDRA, output_subdir)
         judged = judge_record(
             d, snapshot, records.get(d, _READ_IT), latest_run=latest_run
         )
@@ -1493,7 +1556,7 @@ def _read_multirun(root: Path):
     from ._console import warn_best_effort
     from ._hydra import YamlReadError, load_yaml
 
-    path = root / "multirun.yaml"
+    path = multirun_path(root)
     try:
         return load_yaml(path)
     except (FileNotFoundError, NotADirectoryError):

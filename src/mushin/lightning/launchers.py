@@ -36,6 +36,7 @@ from .._hydra import (
     job_context,
 )
 from .._hydra import load_yaml as load_from_yaml
+from .._sweep_io import SNAPSHOT_CONFIG
 from ..workflows import _hydra_quoted
 
 R = TypeVar("R")
@@ -758,7 +759,7 @@ def _subprocess_call(
     )
 
     # Validate that minimal configuration requirements
-    config = Path(hydra_output) / "config.yaml"
+    config = Path(hydra_output) / SNAPSHOT_CONFIG
     if not config.exists():
         raise FileNotFoundError(
             f"{config} not found; HydraDDP re-launches each rank from the "
@@ -806,7 +807,7 @@ def _subprocess_call(
         "-cp",
         hydra_output,
         "-cn",
-        "config.yaml",
+        SNAPSHOT_CONFIG,
         # Which Trainer entry point `_pl_main` runs on the child rank (fit
         # is the default when all are false).
         f"++pl_testing={'true' if testing else 'false'}",

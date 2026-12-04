@@ -13,6 +13,7 @@ from omegaconf import DictConfig, ListConfig
 
 from ._extras import require_lightning
 from ._hydra import load_yaml as load_from_yaml
+from ._sweep_io import SNAPSHOT_CONFIG, SNAPSHOT_DIR
 
 if TYPE_CHECKING:
     from torch import nn
@@ -221,7 +222,7 @@ def load_experiment(
 
     # first find all .hydra directories
     if search_path is None:
-        search_path = ".hydra"
+        search_path = SNAPSHOT_DIR
     hydra_dirs = sorted(Path(exp_path).absolute().glob(f"**/{str(search_path)}"))
 
     # For each file load metrics data
@@ -230,7 +231,7 @@ def load_experiment(
         # Save experiment configuration — load directly from the canonical
         # .hydra/config.yaml so that DDP rank configs (e.g. .pl_hydra_rank_*/
         # config.yaml) do not cause a silent cfg=None.
-        config_path = path / "config.yaml"
+        config_path = path / SNAPSHOT_CONFIG
         cfg = load_from_yaml(config_path) if config_path.exists() else None
 
         # Load metrics files. torch only where there is one to read: a run

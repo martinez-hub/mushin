@@ -275,8 +275,9 @@ def _multirun(root: Path):
     it cannot be read: the run to collect is then unknown."""
     from ._hydra import YamlReadError
     from ._hydra import load_yaml as load_from_yaml
+    from ._sweep_io import multirun_path
 
-    path = root / "multirun.yaml"
+    path = multirun_path(root)
     if not path.is_file():
         raise FileNotFoundError(
             f"mushin.collect: no multirun.yaml in {str(root)!r}: not a sweep's "
