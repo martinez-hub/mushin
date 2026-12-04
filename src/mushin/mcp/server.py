@@ -592,7 +592,7 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             for c in run_dir.glob("**/*.ckpt")
             if _within_root(c, rootp)
         ]
-        runs.append(Experiment(str(run_dir.parent), cfg, ckpts, metrics, errors))
+        runs.append(Experiment(str(run_dir), cfg, ckpts, metrics, errors))
     if not runs:
         raise FileNotFoundError(f"no experiment found at {p} (no .hydra directory)")
     return runs

@@ -132,7 +132,7 @@ def test_the_views_read_a_nested_sweep(tmp_path):
 
 
 def test_the_mcp_server_reads_a_nested_sweep(tmp_path):
-    from mushin.mcp.server import _describe_experiment, _get_failures
+    from mushin.mcp.server import _describe_experiment, _get_failures, _load_runs
 
     root = tmp_path / "s"
     _run(root)
@@ -141,6 +141,10 @@ def test_the_mcp_server_reads_a_nested_sweep(tmp_path):
         ("a=2,b=3", "a_2/b_3")
     ]
     assert _describe_experiment(root)["num_runs"] == 4
+    # Each run is named by its own dir, not the one above it.
+    assert sorted(r.working_dir for r in _load_runs(root)) == [
+        str(root / a / b) for a in ("a_1", "a_2") for b in ("b_2", "b_3")
+    ]
 
 
 def test_the_mcp_server_serves_a_copied_nested_cell_once(tmp_path):
