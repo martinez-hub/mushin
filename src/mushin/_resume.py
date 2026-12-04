@@ -5832,8 +5832,9 @@ def merge_project_records(prior, current):
     compared, so writing keys only ``current`` has would declare the cell
     computed by code it was never checked against (a module imported lazily
     in one process only). A cell with no record (written before the field)
-    takes the current one: reusing it already trusted it, and the cell is
-    guarded from now on."""
+    takes the current one, the code its result is accepted under from now
+    on: a later resume under other code runs it rather than reuse it
+    unchecked again. The resume warns that it took it on (`_reuse`)."""
     if isinstance(prior, dict) and isinstance(prior.get("code"), dict):
         return prior
     return current if current is not None else prior

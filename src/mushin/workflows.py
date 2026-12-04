@@ -3278,13 +3278,17 @@ class _TaskRunner:
             write_metrics_sidecar,
         )
 
-        # A reused cell's result was computed under the prior record's
-        # fingerprint: keep it where this run has none (a task whose source
-        # cannot be read), or a later resume under other code would have
-        # nothing to compare and would reuse it (#396). A config without one
-        # is never reused over a prior with one (`_reuse_prior`), so `chash`
-        # is the prior's (or, for a record from before fingerprints, its
-        # first).
+        # A record's fingerprints are those its result was accepted under:
+        # computed there, or taken on at a reuse. A reused cell keeps the
+        # prior record's where this run has none (a task whose source cannot
+        # be read), or a later resume under other code would have nothing to
+        # compare and would reuse it (#396). A config without one is never
+        # reused over a prior with one (`_reuse_prior`), so `chash` is the
+        # prior's. Where the prior has none (a record from before
+        # fingerprints, reused unchecked), the cell takes this run's, so a
+        # later resume under another config or code runs it rather than
+        # reusing it unchecked again; `taken_on` names them for the warning
+        # below, since the result was never checked against them.
         kept = {
             "config_hash": chash,
             "code_hash": (
@@ -3292,6 +3296,51 @@ class _TaskRunner:
             ),
         }
         merged = merge_project_records(prior.get("code_deps"), deps)
+        taken_on = [
+            what
+            for what, taken in (
+                (
+                    "config",
+                    prior.get("config_hash") is None
+                    and kept["config_hash"] is not None,
+                ),
+                (
+                    "task code",
+                    prior.get("code_hash") is None and kept["code_hash"] is not None,
+                ),
+                # `merge_project_records` keeps the prior's record when it
+                # has one, the very object, so any other is this run's.
+                (
+                    "project code",
+                    merged is not None and merged is not prior.get("code_deps"),
+                ),
+            )
+            if taken
+        ]
+
+        def say_taken_on():
+            """Warn, once the reuse is taken, of the fingerprints it takes
+            on: its result was never checked against them. Silent before, so
+            the user did not learn that a result was reused unchecked."""
+            if not taken_on:
+                return
+            from ._console import warn_best_effort
+
+            what = (
+                taken_on[0]
+                if len(taken_on) == 1
+                else f"{', '.join(taken_on[:-1])} and {taken_on[-1]}"
+            )
+            # warn <- here <- _reuse <- _reuse_prior <- _settle <- __call__
+            # <- its caller
+            warn_best_effort(
+                f"resume: cell {key!r} has a result recorded before mushin "
+                f"fingerprinted its {what}; it is reused unchecked, and "
+                "recorded under this run's from now on, so a later resume "
+                "under another runs it.",
+                stacklevel=6,
+            )
+
         # Only the file the record wrote: another one beside it (written
         # since by something else, or left by a write cut short) may be
         # another cell's result, or another attempt's. A record with no
@@ -3348,6 +3397,7 @@ class _TaskRunner:
                     reused="resume",
                 )
 
+            say_taken_on()
             return cached, reused
         if wrote_no_metrics(prior):
             # Its task returned None, so it wrote no metrics file, and its
@@ -3370,6 +3420,7 @@ class _TaskRunner:
                     reused="resume",
                 )
 
+            say_taken_on()
             return None, reused_none
         return None
 

@@ -364,6 +364,70 @@ class _Stops(MultiRunMetricsWorkflow):
 _STOP, _KILL = 98, 99
 
 
+class _Lr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, lr):
+        _CALLS.append((x, lr))
+        return dict(v=float(lr) + x / 100)
+
+
+def _strip(wd: Path, keys) -> None:
+    """Drop ``keys`` from every cell record: one written before mushin took
+    those fingerprints."""
+    for record in wd.glob(f"*/{STATUS_FILE}"):
+        data = json.loads(record.read_text())
+        for key in keys:
+            data.pop(key, None)
+        record.write_text(json.dumps(data))
+
+
+_TAKEN = "has a result recorded before mushin fingerprinted"
+
+
+@pytest.mark.parametrize(
+    ("stripped", "named"),
+    [
+        (
+            ("config_hash", "code_hash", "code_deps"),
+            "config, task code and project code",
+        ),
+        (("config_hash",), "config"),
+        (("code_hash",), "task code"),
+        (("code_deps",), "project code"),
+    ],
+)
+def test_a_resume_says_when_it_takes_on_fingerprints(tmp_path, stripped, named):
+    """A resume that reuses a result whose record lacks a fingerprint (one
+    from before mushin took it) says so, naming each it lacked, and records
+    the cell under this run's from then on: the next resume under the same
+    config reuses it without a word, and one under another runs it, warning
+    of the mismatch.
+
+    Regression: unreleased (found by the resume properties): the reuse took
+    this run's fingerprints on without a word, so a result never checked
+    against them read as checked from then on."""
+    wd = _fresh(tmp_path)
+    run = dict(x=multirun([0]), working_dir=str(wd))
+    _quietly(_Lr().run, lr=0.1, **run)
+    _strip(wd, stripped)
+    _CALLS.clear()
+    said = _quietly(_Lr().run, lr=0.1, resume=True, **run)
+    assert _CALLS == []
+    taken = [m for m in said if _TAKEN in m]
+    assert len(taken) == 1, said
+    assert taken[0].startswith(f"resume: cell 'x=0' {_TAKEN} its {named}; "), taken
+    record = read_cell_status(wd / "0")
+    assert all(record.get(key) is not None for key in stripped), record
+
+    said = _quietly(_Lr().run, lr=0.1, resume=True, **run)
+    assert _CALLS == []
+    assert not [m for m in said if _TAKEN in m], said
+
+    said = _quietly(_Lr().run, lr=0.2, resume=True, **run)
+    assert _CALLS == [(0, 0.2)]
+    assert any("completed under a different config" in m for m in said), said
+
+
 @st.composite
 def _stopped_runs(draw):
     """Runs into one working_dir: each over its own grid (cells may move,
@@ -421,6 +485,13 @@ def _stopped_runs(draw):
         ([4], 0.2, True, False),
     ]
 )
+@example(  # a reuse of a record without fingerprints stamped this run's on it
+    steps=[
+        ([0], 0.1, False, True),
+        ([0], 0.2, True, False),
+        ([0], 0.2, True, False),
+    ]
+)
 def test_a_resume_never_takes_another_cells_result_for_its_own(
     tmp_path, monkeypatch, steps
 ):
@@ -432,7 +503,10 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
     cell's; and a run under an lr that resolves gives exactly that lr's
     result to every cell it ran or reused, but for one whose only records
     are without fingerprints (a sweep from before them, which a resume
-    reuses unchecked).
+    reuses unchecked), and one whose result such a reuse took on since (it
+    records the run's fingerprints from then on, so a later resume under
+    them reuses it, and one under others runs it). Each such reuse is warned
+    of, at the run that takes it on.
 
     Regression: unreleased (found by the properties above): a resume took a
     cell's prior dir from the manifest an earlier run left (a later run
@@ -446,6 +520,10 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
     monkeypatch.delenv(_UNSET, raising=False)
     wd = _fresh(tmp_path)
     ran: dict[int, set] = {}  # x -> the lrs it was computed under
+    # The cells whose result a resume took on unchecked (a record from before
+    # fingerprints): until a run gives one its own lr's result, it may hold
+    # another lr's under this run's fingerprints.
+    taken_on: set[int] = set()
     for grid, lr, resume, strip in steps:
         given_lr = lr if lr is not None else "${oc.env:" + _UNSET + "}"
         unchecked = _unchecked_cells(wd) if resume else set()
@@ -458,9 +536,14 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
         if stopped:
             with pytest.raises((_Stopped, RuntimeError)):
                 _quietly(wf.run, x=multirun(grid), lr=given_lr, **kwargs)
+            said = []
         else:
-            _quietly(wf.run, x=multirun(grid), lr=given_lr, **kwargs)
+            said = _quietly(wf.run, x=multirun(grid), lr=given_lr, **kwargs)
         cells = grid if _KILL not in grid else grid[: grid.index(_KILL)]
+        if stopped:
+            # Whether a cell before the stop was reused is not seen: take
+            # each that could have been as taken on.
+            taken_on |= unchecked & set(cells)
         if lr is not None:
             for x in cells:
                 if x != _STOP:
@@ -470,7 +553,15 @@ def test_a_resume_never_takes_another_cells_result_for_its_own(
             for x, v in values.items():
                 own = {lr_ + x / 100 for lr_ in ran.get(x, ())}
                 assert math.isnan(v) or v in own, (x, v, own)
-                if lr is not None and x not in unchecked:
+                if lr is not None and x not in unchecked | taken_on:
                     assert v == lr + x / 100, (x, v, lr)
+                if lr is None:
+                    continue
+                if v == lr + x / 100:
+                    taken_on.discard(x)  # its own result, under its own lr
+                elif x in unchecked:
+                    taken_on.add(x)  # another lr's, reused unchecked
+                    warned = f"resume: cell 'x={x}' has a result recorded before"
+                    assert any(m.startswith(warned) for m in said), (x, said)
         if strip:
             _legacy(wd)

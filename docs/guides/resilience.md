@@ -221,6 +221,13 @@ be compared with; its task, which cannot resolve that config either, then
 fails. Its earlier result stays set aside, so a resume under a config that
 resolves to the one that computed it reuses it.
 
+A record written before mushin recorded one of these fingerprints (the
+config's, the task code's or the project code's) has nothing to compare that
+one with, so a resume reuses its result unchecked against it, with a warning
+naming what the record lacked. The record then carries this run's
+fingerprints: a later resume under the same config and code reuses the cell
+without a word, and one under another runs it.
+
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,
 through decorators, a `partial`, a bound method or an instance. A function or
