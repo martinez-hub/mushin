@@ -6966,6 +6966,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             return _restore_nonfinite(loaded)
         # weights_only=False: workflow-produced metrics files are trusted and
         # contain numpy arrays/dicts. torch 2.6 flipped this default to True.
+        from ._extras import require_lightning
+
+        require_lightning(
+            f"load_metrics, reading {file_path} (not JSON, so a torch file)",
+            ("torch",),
+        )
         import torch as tr
 
         return tr.load(file_path, weights_only=False)
@@ -8246,6 +8252,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         Returns
         -------
         metrics : Dict[str, List[Any]]
+
+        Raises
+        ------
+        ImportError
+            A metrics file is not JSON, so it is read as a torch file, and
+            torch is not installed: the `lightning` extra installs it
+            (``pip install "mushin-py[lightning]"``).
 
         Examples
         --------

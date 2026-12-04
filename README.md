@@ -157,10 +157,13 @@ The core install is the sweep → dataset workflow. The **`eval`** extra adds th
 evaluation layer (`compare`, the metric batteries, LLM evaluation, `Study`) and
 its heavier dependencies (torchmetrics, scipy), keeping the core lean; using
 those features without it raises a clear install hint. The other extras are
-`viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, and `zen`; the three battery
-extras pull in `eval` for you. `zen` is hydra-zen, which mushin still installs
-in this release and installs only with that extra from the next: if your code
-imports hydra-zen, depend on `mushin-py[zen]`. Combine them with commas, e.g.
+`viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, `zen` and `lightning`;
+the three battery extras pull in `eval` for you. `zen` is hydra-zen, and
+`lightning` is torch and PyTorch Lightning (for `HydraDDP`, `MetricsCallback`,
+the tuners and torch-format files): mushin still installs them in this release
+and installs them only with those extras from the next, so if your code
+imports hydra-zen, or torch or Lightning, depend on `mushin-py[zen]` or
+`mushin-py[lightning]`. Combine them with commas, e.g.
 `"mushin-py[eval,viz]"`, which works verbatim with `pip install`, `uv add`, or
 `uv pip install`.
 

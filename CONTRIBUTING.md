@@ -111,7 +111,7 @@ CI runs it on every PR, docs-only ones included. Check locally with:
 
 ```bash
 make docs-build
-uv run --extra eval pytest tests/test_llms_txt.py tests/test_docs_claims.py
+uv run --extra eval --extra lightning pytest tests/test_llms_txt.py tests/test_docs_claims.py
 ```
 
 ## Coding agents

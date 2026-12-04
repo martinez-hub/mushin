@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 from ._collect import collect
 from ._extras import eval_available as _eval_available
+from ._extras import lightning_available as _lightning_available
 from ._jobs import cancel
 from ._packing import pin_gpu_round_robin
 from ._resume import ResumeContext
@@ -172,3 +173,7 @@ __all__ = [
 _EVAL_NAMES = _LAZY_BENCHMARK | {"llm"}
 if not _eval_available():
     __all__ = [name for name in __all__ if name not in _EVAL_NAMES]
+# Likewise the Lightning names without the `lightning` extra (torch and
+# PyTorch Lightning, core dependencies for this release only).
+if not _lightning_available():
+    __all__ = [name for name in __all__ if name not in _LAZY_LIGHTNING]

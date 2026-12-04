@@ -63,7 +63,7 @@ jobs:
       # The extras the CI `notebooks` job installs, so every notebook runs.
       - name: Install the notebooks' environment
         run: |
-          uv sync --extra eval --extra viz --extra netcdf
+          uv sync --extra eval --extra lightning --extra viz --extra netcdf
           uv run --no-sync python -m ipykernel install --user --name python3
 
       - name: Re-run every notebook that has outputs

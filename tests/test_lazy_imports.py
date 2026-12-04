@@ -58,12 +58,17 @@ def test_import_mushin_does_not_load_hydra_zen():
     assert out == "False"
 
 
-def _imports_hydra_zen(node) -> bool:
+def _imports(node, packages: frozenset[str]) -> bool:
+    """Whether ``node`` imports one of the top-level ``packages``."""
     if isinstance(node, ast.Import):
-        return any(a.name.split(".")[0] == "hydra_zen" for a in node.names)
+        return any(a.name.split(".")[0] in packages for a in node.names)
     if isinstance(node, ast.ImportFrom):
-        return node.level == 0 and (node.module or "").split(".")[0] == "hydra_zen"
+        return node.level == 0 and (node.module or "").split(".")[0] in packages
     return False
+
+
+def _imports_hydra_zen(node) -> bool:
+    return _imports(node, frozenset({"hydra_zen"}))
 
 
 def _run_at_import(body):
@@ -112,6 +117,101 @@ def test_the_hydra_zen_import_scan_finds_one():
     )
     lines = [n.lineno for n in _run_at_import(tree.body) if _imports_hydra_zen(n)]
     assert lines == [1, 6, 10]
+
+
+# torch and PyTorch Lightning are the `lightning` extra's, core dependencies
+# for this release only: a module that imports them when it is imported fails
+# to import on an install without the extra. Only these subpackages may, and
+# each checks for the extra first and names it (`_extras.require_lightning`),
+# or is reached only through one that does (`benchmark` and `llm` need the
+# `eval` extra, whose torchmetrics brings torch).
+_TORCH_PACKAGES = frozenset({"torch", "pytorch_lightning", "lightning"})
+_MAY_IMPORT_TORCH = (
+    "mushin/lightning/",
+    "mushin/testing/",
+    "mushin/benchmark/",
+    "mushin/llm/",
+)
+
+
+def test_only_the_extras_subpackages_import_torch_when_imported():
+    """Every module under src/: torch or Lightning imported inside a function
+    is fine, on a path that checks for the extra first."""
+    src = Path(__file__).resolve().parents[1] / "src"
+    found = [
+        f"{path.relative_to(src).as_posix()}:{node.lineno}"
+        for path in sorted(src.rglob("*.py"))
+        if not path.relative_to(src).as_posix().startswith(_MAY_IMPORT_TORCH)
+        for node in _run_at_import(ast.parse(path.read_text(encoding="utf-8")).body)
+        if _imports(node, _TORCH_PACKAGES)
+    ]
+    assert found == []
+
+
+def test_the_torch_import_scan_finds_one():
+    tree = ast.parse(
+        "import torch.nn as nn\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    from torch import Tensor\n"
+        "from pytorch_lightning import Trainer\n"
+        "def f():\n"
+        "    import torch\n"
+        "from torchvision import models\n"
+    )
+    lines = [
+        n.lineno for n in _run_at_import(tree.body) if _imports(n, _TORCH_PACKAGES)
+    ]
+    assert lines == [1, 5]
+
+
+def test_import_mushin_without_the_lightning_extra():
+    """torch and Lightning hidden, as on an install without the extra: the
+    core imports and sweeps, its Lightning names are not advertised, and each
+    raises naming the extra, as do the modules and functions that need it."""
+    code = r"""
+import sys
+for name in ("torch", "pytorch_lightning", "lightning_fabric"):
+    sys.modules[name] = None
+import mushin
+
+hint = "mushin-py[lightning]"
+lazy = sorted(mushin._LAZY_LIGHTNING)
+assert not set(lazy) & set(dir(mushin)), dir(mushin)
+for name in lazy:
+    try:
+        getattr(mushin, name)
+    except ImportError as e:
+        assert hint in str(e), e
+    else:
+        raise AssertionError(name)
+for module in ("mushin.lightning", "mushin.testing.lightning"):
+    try:
+        __import__(module)
+    except ImportError as e:
+        assert hint in str(e), e
+    else:
+        raise AssertionError(module)
+for call in (
+    lambda: mushin.tune_batch_size(None, None, effective_batch_size=1),
+    lambda: mushin.tune_learning_rate(None, None),
+    lambda: mushin.load_from_checkpoint(None, ckpt="model.ckpt"),
+):
+    try:
+        call()
+    except ImportError as e:
+        assert hint in str(e), e
+    else:
+        raise AssertionError(call)
+# The core runs, and a GPU pin needs no torch: one never imported cannot
+# have initialized CUDA.
+import os
+os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+assert mushin.pin_gpu_round_robin(num_gpus=2, job_index=3) == 1
+assert os.environ["CUDA_VISIBLE_DEVICES"] == "1"
+print("ok")
+"""
+    assert _fresh_import_probe(code) == "ok"
 
 
 def test_lightning_names_resolve_lazily():

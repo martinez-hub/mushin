@@ -32,6 +32,7 @@ extra. Accessing those features without it raises a clear install hint.
 | `mcp` | MCP server (`mushin-mcp`) for Claude Code integration | `pip install "mushin-py[mcp]"` |
 | `slurm` | the Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell to a SLURM cluster (adds hydra-submitit-launcher) | `pip install "mushin-py[slurm]"` |
 | `zen` | hydra-zen, to build configs with `builds` and `make_config` (installed with mushin until the next release; see below) | `pip install "mushin-py[zen]"` |
+| `lightning` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, the tuners, and reading torch-format checkpoints and `*.pt` metrics (installed with mushin until the next release; see below) | `pip install "mushin-py[lightning]"` |
 | `detection` / `image` / `audio` | extra metric batteries (imply `eval`) | `pip install "mushin-py[detection]"` |
 
 Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
@@ -45,6 +46,17 @@ Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
     hydra-zen itself, to your dependencies now. See
     [hydra-zen](guides/workflows.md#hydra-zen) in the workflows guide.
 
+!!! note "torch and Lightning become the `lightning` extra"
+    The sweep → dataset core runs without torch or PyTorch Lightning. This
+    release still installs both with mushin; the next one installs them only
+    with the `lightning` extra (the `eval` extra brings torch too, through
+    torchmetrics, but not Lightning). If you use `HydraDDP`, `HydraFSDP`,
+    `MetricsCallback`, `submitit_slurm_config`, `seed_everything_per_rank`,
+    the tuners or `load_from_checkpoint`, read torch-format (`*.pt`) metrics,
+    or your own code imports torch or Lightning, add `mushin-py[lightning]`
+    (or torch and pytorch-lightning themselves) to your dependencies now.
+    Without them, each of these raises an `ImportError` that names the extra.
+
 ## Support matrix
 
 | Platform | Python | torch | NumPy |
@@ -53,7 +65,8 @@ Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
 
 A few notes:
 
-- **pytorch-lightning ≥ 2.4** is required on all platforms.
+- **pytorch-lightning ≥ 2.4** is installed with mushin on all platforms in
+  this release; from the next, the `lightning` extra installs it and torch.
 - **Apple Silicon (M-series)**: fully supported. The CI suite runs on Apple
   Silicon on every pull request. The sweep engine has no device code, and
   training on the M-series GPU goes through Lightning's MPS accelerator: build

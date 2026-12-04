@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 
 def pin_gpu_round_robin(num_gpus: int, job_index: int | None = None) -> int:
@@ -78,10 +79,12 @@ def pin_gpu_round_robin(num_gpus: int, job_index: int | None = None) -> int:
             raise no_index
         job_index = int(job.num)
 
-    # torch is a core dependency, imported here so `import mushin` stays light.
-    import torch
-
-    if torch.cuda.is_initialized():
+    # Only torch's own CUDA state is checked, and a torch this process never
+    # imported cannot have initialized CUDA: so read it from sys.modules
+    # rather than import it, which needs no `lightning` extra and costs no
+    # import time.
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
         raise RuntimeError(
             "pin_gpu_round_robin: CUDA is already initialized in this process, "
             "so setting CUDA_VISIBLE_DEVICES now has no effect. Call it at the "

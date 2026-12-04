@@ -12,16 +12,16 @@ help: ## Show this help
 		| awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
 
 sync: ## Create/update the dev environment (incl. the eval extra) from uv.lock
-	uv sync --extra eval
+	uv sync --extra eval --extra lightning
 
 test: ## Run the full test suite (eval extra on, so benchmark/LLM/Study tests run)
-	uv run --extra eval pytest tests/ --hypothesis-profile $(HYPOTHESIS_PROFILE) -p no:cacheprovider
+	uv run --extra eval --extra lightning pytest tests/ --hypothesis-profile $(HYPOTHESIS_PROFILE) -p no:cacheprovider
 
 test-fast: ## Run tests with the fast hypothesis profile (alias of default)
 	$(MAKE) test HYPOTHESIS_PROFILE=fast
 
 test-py: ## Run tests on a specific Python version, e.g. `make test-py PYTHON=3.12`
-	uv run --extra eval --python $(PYTHON) pytest tests/ --hypothesis-profile $(HYPOTHESIS_PROFILE) -p no:cacheprovider
+	uv run --extra eval --extra lightning --python $(PYTHON) pytest tests/ --hypothesis-profile $(HYPOTHESIS_PROFILE) -p no:cacheprovider
 
 test-lowest: ## Run the suite against the LOWEST declared dep versions (x86_64 Linux via Docker; mirrors the min-versions CI job)
 	docker run --rm --platform linux/amd64 -v "$(PWD)":/src:ro -e UV_LINK_MODE=copy \
@@ -29,7 +29,7 @@ test-lowest: ## Run the suite against the LOWEST declared dep versions (x86_64 L
 		bash -c "apt-get update -qq && apt-get install -y -qq git >/dev/null \
 			&& mkdir /app && tar -C /src --exclude=./.venv --exclude=./.git -cf - . | tar -C /app --no-same-owner -xf - \
 			&& cd /app && git init -q && git add -A && git -c user.name=test-lowest -c user.email=test-lowest@localhost commit -qm snapshot \
-			&& uv sync --resolution lowest-direct --extra eval --extra detection --extra image --extra audio \
+			&& uv sync --resolution lowest-direct --extra eval --extra lightning --extra detection --extra image --extra audio \
 			&& uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider"
 
 lint: ## Lint with ruff
