@@ -12,6 +12,11 @@ mutmut configuration of each, and the report that names new survivors.
         ``[tool.mutmut]`` from pyproject.toml when it is there, and setup.cfg
         otherwise; pyproject.toml has none, so each leg can have its own.
 
+    python scripts/mutation.py previous --artifacts FILE --runs FILE
+        Print the id of the run whose state a leg goes on from (nothing when
+        there is none), from the GitHub API's listing of the leg's artifacts
+        and of this workflow's runs on main.
+
     python scripts/mutation.py restore --previous DIR
         Put the previous run's mutmut state (``DIR/mutants``) in place.
 
@@ -383,6 +388,41 @@ def copy_state(source: Path, target: Path) -> int:
     return len(files)
 
 
+# The runs whose state a later run may go on from: those of this workflow on
+# this repository's main, scheduled or dispatched. A pull request's run runs
+# the pull request's copy of the workflow, so what it saves is the pull
+# request's to choose; and a fork's pull request from a branch it named
+# `main` has a head branch of "main" too, so the branch alone does not tell
+# it from a run on main. Taken, its verdicts and survivors would be the
+# baseline that the next weekly run's new survivors are counted against.
+_STATE_EVENTS = frozenset({"schedule", "workflow_dispatch"})
+
+
+def previous_run(artifacts: dict, runs: dict) -> int | None:
+    """The id of the run whose state a leg goes on from: the newest
+    unexpired artifact of those listed that a run in ``runs`` saved on this
+    repository's main, from a schedule or a dispatch; ``None`` if none did.
+
+    ``artifacts`` is the API's listing of a leg's artifacts
+    (``/actions/artifacts?name=...``), ``runs`` its listing of this
+    workflow's runs (``/actions/workflows/mutation.yml/runs``)."""
+    trusted = {
+        run["id"]
+        for run in runs["workflow_runs"]
+        if run["event"] in _STATE_EVENTS
+        and run["head_branch"] == "main"
+        and (run.get("head_repository") or {}).get("id") == run["repository"]["id"]
+    }
+    saved = [
+        artifact
+        for artifact in artifacts["artifacts"]
+        if not artifact["expired"] and artifact["workflow_run"]["id"] in trusted
+    ]
+    if not saved:
+        return None
+    return max(saved, key=lambda artifact: artifact["created_at"])["workflow_run"]["id"]
+
+
 def legs_json(only: str) -> str:
     """The legs to run, as JSON: every leg, or the one named."""
     if only in ("", "all"):
@@ -446,6 +486,9 @@ def main(argv: list[str] | None = None) -> None:
     legs.add_argument("--only", default="all")
     config = commands.add_parser("config", help="write setup.cfg for a leg")
     config.add_argument("leg", choices=sorted(LEGS))
+    prev = commands.add_parser("previous", help="print the run to go on from")
+    prev.add_argument("--artifacts", type=Path, required=True)
+    prev.add_argument("--runs", type=Path, required=True)
     restore = commands.add_parser("restore", help="restore mutmut's state")
     restore.add_argument("--previous", type=Path, required=True)
     rep = commands.add_parser("report", help="report a leg's survivors")
@@ -457,6 +500,13 @@ def main(argv: list[str] | None = None) -> None:
         print(legs_json(args.only))
     elif args.command == "config":
         (Path.cwd() / "setup.cfg").write_text(config_text(args.leg), "utf-8")
+    elif args.command == "previous":
+        run_id = previous_run(
+            json.loads(args.artifacts.read_text("utf-8")),
+            json.loads(args.runs.read_text("utf-8")),
+        )
+        if run_id is not None:
+            print(run_id)
     elif args.command == "restore":
         n = copy_state(args.previous / "mutants", Path("mutants"))
         print(f"restored {n} state file(s) from {args.previous}")

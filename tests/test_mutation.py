@@ -440,10 +440,86 @@ def test_the_legs_run_one_python_and_the_reproduce_lines_name_it():
     ]
 
 
+_REPO = {"id": 1}
+_FORK = {"id": 2}
+
+
+def _run(run_id, event="schedule", branch="main", head=_REPO):
+    return {
+        "id": run_id,
+        "event": event,
+        "head_branch": branch,
+        "head_repository": head,
+        "repository": _REPO,
+    }
+
+
+def _artifact(run_id, created, expired=False):
+    return {
+        "expired": expired,
+        "created_at": created,
+        "workflow_run": {"id": run_id, "head_branch": "main"},
+    }
+
+
+def test_the_state_comes_from_the_newest_scheduled_or_dispatched_run_on_main():
+    """A fork's pull request from a branch it named main saves its artifact
+    under a head branch of "main" too; neither it nor any other pull
+    request's run is a run on main, whose state the next week goes on from."""
+    script = _script()
+    runs = {
+        "workflow_runs": [
+            _run(10),
+            _run(11, event="workflow_dispatch"),
+            _run(12, event="pull_request", head=_FORK),
+            _run(13, event="pull_request"),
+            _run(14, event="workflow_dispatch", branch="feature"),
+            _run(15, head=_FORK),
+            _run(16, event="pull_request", head=None),
+        ]
+    }
+
+    def newest(*artifacts):
+        return script.previous_run({"artifacts": list(artifacts)}, runs)
+
+    older, newer = "2026-11-21T05:40:00Z", "2026-11-28T05:40:00Z"
+    assert newest(_artifact(10, older), _artifact(11, newer)) == 11
+    assert newest(_artifact(11, older), _artifact(10, newer)) == 10
+    # Each run that is not one on this repository's main is passed over,
+    # however new its artifact.
+    for other in (12, 13, 14, 15, 16):
+        assert newest(_artifact(10, older), _artifact(other, newer)) == 10, other
+        assert newest(_artifact(other, newer)) is None, other
+    # So is an expired artifact, and a run the listing of runs leaves out.
+    assert newest(_artifact(10, older), _artifact(11, newer, expired=True)) == 10
+    assert newest(_artifact(10, older), _artifact(99, newer)) == 10
+    assert newest() is None
+
+
+def test_the_previous_command_prints_the_run_or_nothing(tmp_path, capsys):
+    script = _script()
+    runs = tmp_path / "runs.json"
+    runs.write_text(json.dumps({"workflow_runs": [_run(10)]}), "utf-8")
+    artifacts = tmp_path / "artifacts.json"
+    args = ["previous", "--artifacts", str(artifacts), "--runs", str(runs)]
+    artifacts.write_text(
+        json.dumps({"artifacts": [_artifact(10, "2026-11-28T05:40:00Z")]}), "utf-8"
+    )
+    script.main(args)
+    assert capsys.readouterr().out == "10\n"
+    artifacts.write_text(json.dumps({"artifacts": []}), "utf-8")
+    script.main(args)
+    assert capsys.readouterr().out == ""
+
+
 def test_the_state_is_restored_only_from_main_and_outlives_a_missed_week():
     steps = _workflow()["jobs"]["mutate"]["steps"]
     [fetch] = [s for s in steps if s.get("name") == "Fetch the previous run's state"]
-    assert 'select(.workflow_run.head_branch == "main")' in fetch["run"]
+    # The run is chosen by previous_run (tested above), from the leg's
+    # artifacts and this workflow's runs on main.
+    assert "actions/artifacts?name=mutation-$LEG" in fetch["run"]
+    assert "actions/workflows/mutation.yml/runs?branch=main" in fetch["run"]
+    assert "run_id=$(python3 scripts/mutation.py previous" in fetch["run"]
     assert "scripts/mutation.py restore" in fetch["run"]
     [save] = [
         s for s in steps if s.get("uses", "").startswith("actions/upload-artifact")

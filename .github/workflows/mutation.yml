@@ -19,7 +19,7 @@ name: Mutation
 # Like nightly.yml it cannot block a merge. A pull request that changes this
 # workflow or its script runs the smallest leg, so the change is tried before
 # it lands; a pull request's run files nothing, and no later run takes its
-# state (state comes from runs on main only).
+# state (state comes from scheduled and dispatched runs on main only).
 on:
   schedule:
     # Saturdays, at an hour outside the busiest for GitHub's runners.
@@ -109,10 +109,16 @@ jobs:
             echo "Dispatched with fresh: starting from no state."
             exit 0
           fi
-          # The newest unexpired state of this leg from a run on main.
-          run_id=$(gh api "repos/$GH_REPO/actions/artifacts?name=mutation-$LEG&per_page=100" \
-            --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main")]
-                  | sort_by(.created_at) | last | .workflow_run.id // empty')
+          # The newest unexpired state of this leg saved by a scheduled or
+          # dispatched run on this repository's main: never a pull request's,
+          # though a fork's branch be named main (scripts/mutation.py's
+          # previous_run says why).
+          gh api "repos/$GH_REPO/actions/artifacts?name=mutation-$LEG&per_page=100" \
+            > "$RUNNER_TEMP/artifacts.json"
+          gh api "repos/$GH_REPO/actions/workflows/mutation.yml/runs?branch=main&per_page=100" \
+            > "$RUNNER_TEMP/runs.json"
+          run_id=$(python3 scripts/mutation.py previous \
+            --artifacts "$RUNNER_TEMP/artifacts.json" --runs "$RUNNER_TEMP/runs.json")
           if [ -z "$run_id" ]; then
             echo "No earlier state for $LEG: this run starts from none and reports nothing."
             exit 0
