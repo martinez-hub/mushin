@@ -723,6 +723,9 @@ def test_a_run_whose_yaml_breaks_the_reader_is_still_listed(tmp_path, text):
     # with its own.
     runs = _load_runs(exp)
     assert [r.cfg for r in runs] == [None, {"lr": 0.1}]
+    # Each run is its own dir, as `load_experiment` names it; not the dir
+    # above, which every run of a sweep shares.
+    assert [r.working_dir for r in runs] == [str(exp / "7"), str(exp / "8")]
     assert list(runs[0].errors) == [".hydra/config.yaml"]
     assert runs[0].errors[".hydra/config.yaml"].startswith("YamlReadError: ")
     out = _get_config(exp)

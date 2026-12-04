@@ -210,3 +210,37 @@ def test_the_job_dir_is_not_the_cwd_without_chdir(running, tmp_path):
     job = job_context()
     assert job.output_dir == str(job_dir) != os.getcwd()
     assert Path(job.output_dir) == job_dir
+
+
+@pytest.mark.parametrize(
+    ("hydra", "multirun_"),
+    [
+        pytest.param({"mode": "MULTIRUN"}, True, id="mode"),
+        # Hydra 1.3, in a sweep that composes its own config (mushin's
+        # launch): no mode, but a numbered job.
+        pytest.param({"mode": None, "job": {"num": 0}}, True, id="numbered"),
+        pytest.param({"mode": "RUN", "job": {"num": "???"}}, False, id="single"),
+        pytest.param({"mode": None, "job": {"num": "???"}}, False, id="no-mode"),
+    ],
+)
+def test_a_numbered_job_is_one_of_a_multirun(hydra, multirun_):
+    from hydra.types import RunMode
+
+    if isinstance(hydra.get("mode"), str):
+        hydra = {**hydra, "mode": RunMode[hydra["mode"]]}
+    assert JobContext(OmegaConf.create(hydra)).multirun is multirun_
+
+
+def test_a_job_of_run_is_one_of_a_multirun(tmp_path):
+    """On Hydra 1.3, mushin's launch leaves ``hydra.mode`` None in each job;
+    the job is one of a multirun all the same."""
+    seen = []
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(a):
+            seen.append(job_context().multirun)
+            return dict(v=float(a))
+
+    W().run(a=multirun([1, 2]), working_dir=str(tmp_path / "s"))
+    assert seen == [True, True]

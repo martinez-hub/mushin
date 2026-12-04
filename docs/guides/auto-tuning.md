@@ -67,10 +67,13 @@ delete it or pass `retune=True`, before any search runs.
 - **Tune on a single device.** The pinned device batch and recomputed
   accumulation then apply at scale; running the finder itself under DDP is not
   orchestrated for you.
-- **Pass an explicit `pin_path` in a sweep.** The default pin directory is shared
-  across the jobs of a Hydra `--multirun`, so distinct configs would clobber each
-  other's pins. Inside a multirun the helpers require an explicit, per-config
-  `pin_path=` (commit it) rather than guess one.
+- **Give each job of a sweep its own pin.** Without a `pin_path`, the pin goes
+  under the trainer's `default_root_dir` (else its `log_dir`, else the working
+  directory). In a job of a sweep that is the job's own directory, unless the
+  config points `default_root_dir` somewhere else. A directory the sweep's jobs
+  share would let distinct configs clobber each other's pins, so inside a job of
+  a sweep the helpers refuse a default pin directory outside the job's own and
+  ask for an explicit, per-config `pin_path=` (commit it) rather than guess one.
 - **Reproducibility is preserved by the pin.** Re-runs reuse the recorded device
   batch regardless of hardware. A pinned batch that no longer fits on smaller
   hardware is a deliberate `retune=True` decision, not a silent change.

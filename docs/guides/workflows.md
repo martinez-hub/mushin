@@ -190,6 +190,17 @@ resolver reads (`${hydra:runtime.choices.model}`, a path under `hydra`).
 resolver of your own (a clock, one that makes the directory it names) is
 called once.
 
+A subdir may put the cells more than one directory below `working_dir`
+(`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under
+`${hydra:job.override_dirname}`, which Hydra splits into a directory per
+part): the run, `load_from_dir`, a resume, `show` and the MCP server find
+each cell at any depth, and name its directory by its path below
+`working_dir` (`a_1/b_2`). They never look inside a cell's own directory
+(its job's outputs live there), so a cell whose directory lies inside
+another's, as one swept value that is a path prefix of another gives
+(`data=/x` and `data=/x/y`), is in the run's results but read by none of
+them; `run()` warns when a sweep lays its cells out so.
+
 Hydra's idiom for one directory per sweep, its overrides with every swept
 key left out, is the same in every job, and runs:
 `${hydra_override_dirname:{exclude_keys:[seed]}}` on Hydra 1.4, or

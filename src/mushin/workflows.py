@@ -55,6 +55,7 @@ from ._sweep_io import (
     SNAPSHOT_OVERRIDES,
     array_like,
     array_scalar,
+    cell_name,
     multirun_path,
     read_multirun,
     snapshot_job_dirs,
@@ -357,6 +358,70 @@ def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
                     f"{group!r}, name=..., node=...)`) and sweep their names."
                 )
     return None
+
+
+@dataclasses.dataclass
+class _ChdirField:
+    """Hydra's own type for ``hydra.job.chdir`` (``Optional[bool]``), which
+    `_job_chdir` reads a caller's value through, so it takes a value as the
+    job's config does (``true``, ``1``, ``'yes'``)."""
+
+    chdir: bool | None = None
+
+
+def _job_chdir(overrides: Sequence[str]) -> tuple[bool, str | None]:
+    """``(given, refusal)`` for ``hydra.job.chdir`` among a sweep's
+    ``overrides``: whether one of them sets it, and why `run()` refuses the
+    sweep (None when it does not).
+
+    Each cell's job writes its record and metrics in its working directory,
+    which is the cell's own only under Hydra's chdir: from ``version_base``
+    1.2 Hydra leaves it off, so `run()` sets it, and refuses an override
+    that would leave a job in the launch directory, where every cell would
+    write over the others' files. Each override is read as Hydra's parser
+    reads it, so ``+``, ``++`` and ``~`` name the key too, and its value as
+    the job's config takes it; one that does not parse is left to
+    ``launch``, which raises Hydra's own error for it."""
+    from hydra.errors import HydraException
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    given = False
+    for raw in overrides:
+        try:
+            (override,) = _override_parser().parse_overrides([raw])
+        except HydraException:
+            continue
+        if override.key_or_group != "hydra.job.chdir":
+            continue
+        given = True
+        if override.is_delete():
+            what = "deletes it"
+        elif override.is_sweep_override():
+            what = "sweeps it"
+        else:
+            try:
+                node = OmegaConf.merge(
+                    OmegaConf.structured(_ChdirField), {"chdir": override.value()}
+                )
+                if OmegaConf.is_interpolation(node, "chdir"):
+                    what = "leaves it to an interpolation, unknown before launch"
+                elif node.chdir is not True:
+                    what = f"sets it to {node.chdir}"
+                else:
+                    continue
+            except OmegaConfBaseException:
+                what = "gives it a value that is no bool"
+        return given, (
+            f"run() refuses the override {raw!r}, which {what}: each cell's "
+            "job writes its record and metrics in its working directory, "
+            "which is the cell's own only under hydra.job.chdir=true; "
+            "without it every cell would write into the directory the sweep "
+            "was launched from, over the others' files. Leave the override "
+            "out (run() sets hydra.job.chdir=true itself); a task that needs "
+            "the launch directory reads it with mushin.original_cwd()."
+        )
+    return given, None
 
 
 def _composed_for_launch(
@@ -2475,6 +2540,88 @@ def _job_dir(job) -> Path:
     """A launched job's dir: the `working_dir` Hydra reports for it, resolved
     against the original cwd."""
     return Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir
+
+
+def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
+    """The sweep root of launched ``jobs``, whose dirs are ``dirs``: for
+    each job, the nearest dir above its own that holds a multirun.yaml
+    naming its run (``hydra.job.mushin_run_id``; any multirun.yaml, for a
+    job that names none), and the jobs must agree on it.
+
+    Each job climbs from as many levels up as its ``hydra.sweep.subdir``'s
+    text has parts (`subdir_depth`, the rule `_cell_sweep_root` resolves in
+    the job), since a launched job's config cannot resolve it: a swept value
+    holding ``/`` under ``${hydra:job.override_dirname}`` puts the job deeper
+    than counted, never shallower, and the climb finds its root all the
+    same. A nested subdir (``a_${a}/b_${b}``) puts the root more than one
+    level up: it was taken as the first job dir's parent, which held no
+    multirun.yaml, and run() raised once every cell had run.
+
+    Raises FileNotFoundError, naming ``hydra.sweep.subdir``, where a job
+    finds no such dir or the jobs find different ones."""
+    from ._hydra import YamlReadError
+    from ._hydra_yaml import hydra_run_stamp
+
+    stamps: dict[Path, str | None] = {}
+
+    def names(root: Path, run: str | None) -> bool:
+        record = multirun_path(root)
+        if not record.is_file():
+            return False
+        if run is None:
+            return True
+        if root not in stamps:
+            try:
+                stamps[root] = hydra_run_stamp(load_from_yaml(record))
+            except (OSError, YamlReadError):
+                stamps[root] = None  # not known to name it
+        return stamps[root] == run
+
+    found: dict[Path | None, list[Path]] = {}
+    for job, d in zip(jobs, dirs, strict=True):
+        run = hydra_run_stamp(job.hydra_cfg)
+        parents = d.parents
+        start = max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        root = next((p for p in parents[start:] if names(p, run)), None)
+        found.setdefault(root, []).append(d)
+    if len(found) == 1 and None not in found:
+        return next(iter(found))
+    subdir = _subdir_text(jobs[0])
+    if None in found:
+        why = (
+            f"no dir above the job dir {str(found[None][0])!r} holds a "
+            "multirun.yaml of its run"
+        )
+    else:
+        why = "its jobs find it in different dirs: " + "; ".join(
+            f"{str(root)!r} (job dir {str(ds[0])!r})" for root, ds in found.items()
+        )
+    raise FileNotFoundError(
+        "The sweep's root, the dir holding its multirun.yaml, cannot be found "
+        f"from its job dirs under hydra.sweep.subdir={subdir}: {why}. Was the "
+        "file moved or removed while the sweep ran?"
+    )
+
+
+def _subdir_text(job) -> str:
+    """``hydra.sweep.subdir`` of a launched ``job``, as written, for a message."""
+    try:
+        from omegaconf import OmegaConf
+
+        return repr(
+            OmegaConf.to_container(job.hydra_cfg.hydra.sweep, resolve=False)["subdir"]
+        )
+    except Exception:  # noqa: BLE001 - only for a message
+        return "unreadable"
+
+
+def _cells_inside_cells(dirs: Sequence[Path]) -> list[tuple[Path, Path]]:
+    """``(inner, outer)`` for each of a sweep's job ``dirs`` that lies
+    inside another's: one swept value a path prefix of another under
+    ``${hydra:job.override_dirname}`` (``data=/x`` and ``data=/x/y``) does
+    it. No reader of the sweep looks inside a cell's dir (`cell_dirs`)."""
+    own = set(dirs)
+    return [(d, p) for d in dirs for p in d.parents if p in own]
 
 
 def _cell_sweep_root() -> Path:
@@ -5454,9 +5601,12 @@ class BaseWorkflow:
             default and `None` are not passed to Hydra (1.4 has only its own
             defaults); an explicit version is, so Hydra warns, and raises for
             one it no longer supports, such as "1.1".
-            Regardless of `version_base`, `run` sets ``hydra.job.chdir=True``
-            (unless you override it); each job runs in its own working
-            directory, which the workflow's metrics sidecars depend on.
+            Regardless of `version_base`, each job runs in its own working
+            directory, where it writes its cell's record and metrics: `run`
+            sets ``hydra.job.chdir=True``, and refuses an override that sets
+            it to anything else (false, null, a sweep, a delete) before
+            launching. A task reads the launch directory with
+            `mushin.original_cwd`.
 
         to_dictconfig: bool (default: False)
             If ``True``, convert a ``dataclasses.dataclass`` to a ``omegaconf.DictConfig``. Note, this
@@ -5715,12 +5865,15 @@ class BaseWorkflow:
                     stacklevel=2,
                 )
 
-        # The workflow depends on Hydra changing the working directory per job
-        # at runtime: each job writes and reads its metrics sidecar in its own
-        # chdir'd directory. Under version_base >= 1.2 that is off by default,
-        # so set `hydra.job.chdir=True` explicitly. A caller who passes their
-        # own `hydra.job.chdir` override wins.
-        if not any(o.split("=", 1)[0] == "hydra.job.chdir" for o in launch_overrides):
+        # Each job writes its record and metrics in its working directory,
+        # the cell's own only under Hydra's chdir, which version_base >= 1.2
+        # leaves off: set it, and refuse (a dry run too) an override that
+        # would turn it off, delete it or sweep it (`_job_chdir`). A caller's
+        # own `hydra.job.chdir=true` is kept as given.
+        chdir_given, chdir_refusal = _job_chdir(launch_overrides)
+        if chdir_refusal is not None:
+            raise ValueError(chdir_refusal)
+        if not chdir_given:
             launch_overrides.append("hydra.job.chdir=True")
 
         # Catch a typo'd override name BEFORE launching. mushin deliberately
@@ -7451,8 +7604,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             assert job.working_dir is not None
             self.multirun_working_dirs.append(_job_dir(job))
 
-        # set working directory of this workflow
-        self.working_dir = self.multirun_working_dirs[0].parent
+        # The sweep root, at any depth above the job dirs (`_sweep_root`).
+        self.working_dir = _sweep_root(self.jobs, self.multirun_working_dirs)
+        nested = _cells_inside_cells(self.multirun_working_dirs)
+        if nested:
+            import warnings
+
+            pairs = ", ".join(
+                f"{cell_name(self.working_dir, inner)!r} in "
+                f"{cell_name(self.working_dir, outer)!r}"
+                for inner, outer in nested[:3]
+            )
+            warnings.warn(
+                f"{len(nested)} cell dir(s) of this sweep lie inside another "
+                f"cell's dir ({pairs}{', ...' if len(nested) > 3 else ''}). "
+                "This run's results hold them, but no reader of the sweep "
+                "looks inside a cell's dir: show, load_from_dir, a resume "
+                "and the MCP server read none of them. Give each cell a dir "
+                "no other cell's holds (under ${hydra:job.override_dirname}, "
+                "one swept value a path prefix of another, like data=/x and "
+                "data=/x/y, does this).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         hydra_cfg = self.jobs[0].hydra_cfg
         assert hydra_cfg is not None
@@ -7528,7 +7702,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 job.return_value, _SkippedRun
             ):
                 self.skipped.append({"combo": key, "working_dir": str(wdir)})
-                manifest.mark(job_combo, dir=wdir.name, status="skipped")
+                manifest.mark(
+                    job_combo, dir=cell_name(self.working_dir, wdir), status="skipped"
+                )
                 job_metrics.append(None)
                 continue
 
@@ -7556,13 +7732,20 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                         "working_dir": str(wdir),
                     }
                 )
-                manifest.mark(job_combo, dir=wdir.name, status="failed", error=error)
+                manifest.mark(
+                    job_combo,
+                    dir=cell_name(self.working_dir, wdir),
+                    status="failed",
+                    error=error,
+                )
                 job_metrics.append(None)
             else:
                 job_metrics.append(rv)
                 if rv is not None:
                     self._metrics_by_combo[key] = rv
-                manifest.mark(job_combo, dir=wdir.name, status="completed")
+                manifest.mark(
+                    job_combo, dir=cell_name(self.working_dir, wdir), status="completed"
+                )
 
         self.metrics = self._process_metrics(job_metrics)
 
@@ -8211,7 +8394,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # there is not the cell's status.
                 entry = manifest_cells.get(job_keys.get(key, key), {})
                 current = key in by_manifest or (
-                    entry.get("dir") == dir_.name
+                    entry.get("dir") == cell_name(self.working_dir, dir_)
                     and manifest_is_runs(
                         manifest[0].run_id,
                         manifest[1],
@@ -8550,7 +8733,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             combo = judged[i].record.get("combo")
             if self._manifest is not None and isinstance(combo, dict):
-                self._manifest.mark(combo, dir=dir_.name, status="failed", error=why)
+                self._manifest.mark(
+                    combo,
+                    dir=cell_name(self.working_dir, dir_),
+                    status="failed",
+                    error=why,
+                )
 
     @staticmethod
     def _sanitize_coordinate_for_xarray(

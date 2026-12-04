@@ -63,12 +63,105 @@ def read_multirun(root) -> Any:
 
 def snapshot_job_dirs(root, output_subdir: Any = SNAPSHOT_DIR) -> list[Path]:
     """The job dirs below the sweep root ``root``, at any depth (a nested
-    ``hydra.sweep.subdir`` puts them deeper), each found by its snapshot
-    folder ``output_subdir``, in the order the filesystem lists them. None
-    when ``output_subdir`` is None: no job kept a snapshot to find it by."""
+    ``hydra.sweep.subdir`` puts them deeper): the `cell_dirs` that hold the
+    snapshot folder ``output_subdir``, in their order. None when
+    ``output_subdir`` is None: no job kept a snapshot to find it by."""
     if output_subdir is None:
         return []
-    return [folder.parent for folder in Path(root).glob(f"**/*/{output_subdir}")]
+    return [
+        d for d in cell_dirs(root, output_subdir) if (d / str(output_subdir)).is_dir()
+    ]
+
+
+def cell_dirs(root, output_subdir: Any = SNAPSHOT_DIR) -> list[Path]:
+    """The dirs under the sweep root ``root`` that may hold a cell, at any
+    depth (a nested ``hydra.sweep.subdir`` puts them deeper): each that holds
+    a status record or the snapshot folder ``output_subdir``, and each
+    direct child of ``root`` besides (one with neither holds a cell of a
+    sweep from before records, which only its manifest names, or none: its
+    reader judges it). Sorted by `cell_name`, numbers in number order
+    (`cell_sort_key`). Every reader of a sweep's cells takes them from here,
+    so none finds a cell another misses.
+
+    One walk, which never descends into a cell's dir (what lies inside it is
+    its job's output: a Hydra app the task runs writes a snapshot there
+    too), into the root's ``.mushin`` or ``mushin_jobs``, nor through a
+    symlink to a dir (one is still read as a cell where it stands). At
+    depth 1 it reads what a listing of the root does, and deeper only the
+    dirs above the cells. So a cell dir inside another cell's dir is not
+    found: one swept value a path prefix of another (``data=/x`` and
+    ``data=/x/y`` under ``${hydra:job.override_dirname}``). A root that
+    cannot be listed raises what listing it raises; a dir below it that
+    cannot be is passed over."""
+    from ._jobs import JOBS_DIR
+    from ._resume import STATUS_FILE
+
+    root = Path(root)
+    skipped = {DISPLACED_DIR[0], JOBS_DIR}
+
+    def holds_a_cell(d: Path) -> bool:
+        if (d / STATUS_FILE).is_file():
+            return True
+        return output_subdir is not None and (d / str(output_subdir)).is_dir()
+
+    found: list[Path] = []
+    pending = [root]
+    while pending:
+        here = pending.pop()
+        try:
+            with os.scandir(here) as listing:
+                entries = list(listing)
+        except OSError:
+            if here == root:
+                raise
+            continue
+        for entry in entries:
+            if here == root and entry.name in skipped:
+                continue
+            try:
+                if not entry.is_dir():  # through a symlink too
+                    continue
+                linked = entry.is_symlink()
+            except OSError:
+                continue
+            d = Path(entry.path)
+            cell = holds_a_cell(d)
+            if cell or here == root:
+                found.append(d)
+            if not cell and not linked:
+                pending.append(d)
+    return sorted(found, key=lambda d: cell_sort_key(cell_name(root, d)))
+
+
+def cell_name(root, cell_dir) -> str:
+    """A cell dir's name in its sweep: its path below the sweep root
+    ``root``, parts joined by ``/`` (``3``; ``a_1/b_2`` under a nested
+    ``hydra.sweep.subdir``). The sweep manifest names a cell's dir by it,
+    and readers compare dirs by it: under a nested subdir, cells of
+    different parents can share their last part. Compared as given, then
+    absolute, then with symlinks resolved; a dir under none of those forms
+    of ``root`` is named by its last part."""
+    cell_dir, root = Path(cell_dir), Path(root)
+    for here, top in (
+        (cell_dir, root),
+        (cell_dir.absolute(), root.absolute()),
+        (cell_dir.resolve(), root.resolve()),
+    ):
+        try:
+            return here.relative_to(top).as_posix()
+        except ValueError:
+            continue
+    return cell_dir.name
+
+
+def cell_sort_key(name: str) -> tuple:
+    """A sort key for a `cell_name`, part by part: numeric parts first and
+    in number order (``2`` before ``10``), then by the text itself (``0``
+    before ``00``)."""
+    return tuple(
+        (0, int(part), part) if part.isascii() and part.isdigit() else (1, 0, part)
+        for part in name.split("/")
+    )
 
 
 def snapshot_path(
@@ -660,10 +753,13 @@ class Manifest:
         return cls(root, params)
 
     @classmethod
-    def from_cell_status(cls, root, params: list[str]) -> Manifest:
+    def from_cell_status(
+        cls, root, params: list[str], output_subdir: Any = SNAPSHOT_DIR
+    ) -> Manifest:
         """Reconstruct a manifest, kill-durably, by scanning per-cell status
-        sidecars under ``root/*/`` (each written from inside its own job, so a
-        mid-sweep process kill cannot lose completed cells), and the
+        sidecars in the sweep's cell dirs (`cell_dirs`, at any depth, by
+        snapshot folder ``output_subdir``; each written from inside its own
+        job, so a mid-sweep process kill cannot lose completed cells), and the
         completed cells a resume set aside (`displaced_records`), which a
         resume that was killed or raised may have left there, and those a
         resume that saved its manifest kept as what may be a result's only
@@ -682,7 +778,7 @@ class Manifest:
         entries. Its entry names every such record, newest first (by the
         record file's time, ties by dir name, numeric names first, so the
         order never depends on how the filesystem lists the dirs): ``dir``
-        the newest, ``others`` the rest. A resume's job reuses the first
+        the newest, ``others`` the rest, each by its `cell_name`. A resume's job reuses the first
         whose fingerprints match its own (`_TaskRunner._settle`): only the
         job can take them. A cell with no completed record takes its newest
         record's status."""
@@ -695,19 +791,18 @@ class Manifest:
         if not root.exists():
             return m
         found: dict[str, list[tuple[tuple, str, str]]] = {}
-        held: dict[str, str] = {}  # dir name -> the key of the record in it
-        for d in root.iterdir():
-            if not d.is_dir():
-                continue
+        held: dict[str, str] = {}  # dir's cell_name -> the key of its record
+        for d in cell_dirs(root, output_subdir):
             s = read_cell_status(d)
             # Skip missing/wrong-shape sidecars (read_cell_status already drops
             # non-dict payloads); combo must be a mapping for combo_key.
             if s is None or not isinstance(s.get("combo"), dict):
                 continue
             key = combo_key(s["combo"])
-            held[d.name] = key
+            name = cell_name(root, d)
+            held[name] = key
             status = s.get("status", "pending")
-            found.setdefault(key, []).append((_newest_first(d), d.name, status))
+            found.setdefault(key, []).append((_newest_first(d, root), name, status))
         for key, entry in list(m.cells.items()):
             if held.get(str(entry.get("dir")), key) != key:
                 del m.cells[key]
@@ -716,7 +811,7 @@ class Manifest:
             for where in wheres:
                 entry = store / Path(where).name
                 found.setdefault(key, []).append(
-                    (_newest_first(entry), where, "completed")
+                    (_newest_first(entry, root), where, "completed")
                 )
         for key, records in found.items():
             records.sort()
@@ -764,21 +859,20 @@ class Manifest:
 DISPLACED_DIR = (".mushin", "displaced")
 
 
-def _newest_first(cell_dir: Path) -> tuple:
+def _newest_first(cell_dir: Path, root) -> tuple:
     """A sort key that puts a cell's newest record first: its record file's
-    time (ns), then its dir's name, numeric names first and in number order
-    (then by the name itself: ``0`` before ``00``), so records of the same
-    tick (a coarse clock) sort the same way however the filesystem lists
-    them. A record whose time cannot be read sorts last."""
+    time (ns), then its dir's name in the sweep at ``root`` (`cell_name`,
+    by `cell_sort_key`: numeric parts first and in number order, then by the
+    text itself, ``0`` before ``00``), so records of the same tick (a coarse
+    clock) sort the same way however the filesystem lists them. A record
+    whose time cannot be read sorts last."""
     from ._resume import STATUS_FILE
 
     try:
         written = (cell_dir / STATUS_FILE).stat().st_mtime_ns
     except OSError:
         written = -1
-    name = cell_dir.name
-    by_name = (0, int(name), name) if name.isdigit() else (1, 0, name)
-    return (-written, by_name)
+    return (-written, cell_sort_key(cell_name(root, cell_dir)))
 
 
 def _displaced_root(root) -> Path:
@@ -933,9 +1027,7 @@ def unclaimed_displaced(root) -> dict[str, list[str]]:
     if not held:
         return held
     recorded = set()
-    for d in Path(root).iterdir():
-        if d.name == DISPLACED_DIR[0] or not d.is_dir():
-            continue
+    for d in cell_dirs(root):
         record = read_cell_status(d)
         if not (
             record is not None
@@ -1175,15 +1267,16 @@ def job_override_texts(
 
 
 def manifest_entry_of(
-    cells: dict, cell_dir, *, key: str | None = None
+    manifest: Manifest, cell_dir, *, key: str | None = None
 ) -> tuple[str, dict] | None:
-    """``(key, entry)`` of the one entry of a sweep manifest's ``cells`` (as
-    `Manifest.load_or_new` reads them) that names ``cell_dir`` as its dir;
-    ``key``, for a caller that knows the dir's cell (a reload, from its
-    config), must be that entry's. None when no entry names the dir, or
+    """``(key, entry)`` of the one entry of the sweep ``manifest`` that
+    names ``cell_dir`` as its dir (by its `cell_name` under the manifest's
+    root); ``key``, for a caller that knows the dir's cell (a reload, from
+    its config), must be that entry's. None when no entry names the dir, or
     several do: a damaged manifest that gives one dir to two cells says
     nothing of either."""
-    name = Path(cell_dir).name
+    cells = manifest.cells
+    name = cell_name(manifest.root, cell_dir)
     named = [(k, e) for k, e in cells.items() if e.get("dir") == name]
     if len(named) != 1 or (key is not None and key != named[0][0]):
         return None
@@ -1253,7 +1346,7 @@ def run_failed_cell(
     which has not run as far as anything recorded says."""
     if snapshot is None:
         return None
-    found = manifest_entry_of(manifest.cells, cell_dir, key=key)
+    found = manifest_entry_of(manifest, cell_dir, key=key)
     if found is None or found[1].get("status") != "failed":
         return None
     return (
@@ -1311,7 +1404,7 @@ def read_without_record(
         return Recordless("failed", failed[0], failed[1], dated=True)
     if snapshot_run_stamp(snapshot) is not None:
         return Recordless("not run")
-    found = manifest_entry_of(manifest.cells, cell_dir, key=key)
+    found = manifest_entry_of(manifest, cell_dir, key=key)
     if found is None:
         return None
     status = found[1].get("status")
@@ -1422,9 +1515,10 @@ def latest_run_dirs(
                 # A cell listed with no dir to read (a damaged entry) is
                 # found from its own record: this dir holds it. Leaving it
                 # out would hide a cell the manifest lists.
-                if entry is not None and entry.get("dir", d.name) == d.name:
+                name = cell_name(root, d)
+                if entry is not None and entry.get("dir", name) == name:
                     kept.append(d)
-            elif records[d] is None and d.name in listed:
+            elif records[d] is None and cell_name(root, d) in listed:
                 kept.append(d)
         return per_cell(kept)
 
@@ -1526,12 +1620,18 @@ def one_dir_per_cell(
     notes = []
     for (key, _), ds in held.items():
         listed = manifest.get(key, {}).get("dir")
-        chosen = next((d for d in ds if d.name == listed), None)
+        chosen = next((d for d in ds if cell_name(root, d) == listed), None)
         if chosen is None:
-            chosen = min(ds, key=_newest_first)
-        rest = sorted((d for d in ds if d != chosen), key=lambda d: d.name)
+            chosen = min(ds, key=lambda d: _newest_first(d, root))
+        rest = sorted(
+            (d for d in ds if d != chosen),
+            key=lambda d: cell_sort_key(cell_name(root, d)),
+        )
         left_out.update(rest)
-        notes.append(f"{chosen.name!r} over {', '.join(repr(d.name) for d in rest)}")
+        notes.append(
+            f"{cell_name(root, chosen)!r} over "
+            + ", ".join(repr(cell_name(root, d)) for d in rest)
+        )
     from ._console import warn_best_effort
 
     warn_best_effort(

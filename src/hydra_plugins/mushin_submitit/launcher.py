@@ -1039,9 +1039,7 @@ if _plugin_launcher is not None:
         cell's dir (1 for Hydra's ``${hydra.job.num}``, 2 for
         ``a_${a}/b_${b}``), counted on the subdir's text: the driver cannot
         resolve it for a job (it may read the job's own keys), and resolving
-        it would run its resolvers outside a job. `show` reads only the
-        root's direct children, so it lists no queued cell of a deeper
-        launch."""
+        it would run its resolvers outside a job."""
         raw = OmegaConf.to_container(config.hydra.sweep, resolve=False)["subdir"]
         return max(len(Path(str(raw)).parts), 1)
 

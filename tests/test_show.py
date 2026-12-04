@@ -1675,11 +1675,39 @@ def test_records_scoped_out_still_count(tmp_path):
     assert _statuses(tmp_path) == [(0.1, "completed"), (0.2, "completed")]
 
 
-def test_a_launch_of_nested_cell_dirs_lists_nothing_queued(tmp_path):
-    """`show` reads only the sweep root's direct children, so a launch
-    whose `hydra.sweep.subdir` nests deeper cannot tell its cells' records."""
+def test_a_launch_of_nested_cell_dirs_lists_its_cells(tmp_path):
+    """`show` reads the cells at any depth (`cell_dirs`), so a launch whose
+    `hydra.sweep.subdir` nests deeper is read too: its cell that has not
+    started is queued, and the one whose record (two levels down) names its
+    job is not. Before, a launch of depth 2 listed nothing queued."""
+    _put_record(
+        tmp_path,
+        "lr_0.1/x",
+        run=R1,
+        combo={"lr": 0.1},
+        num=0,
+        job_id="100_0",
+        status="running",
+        at=T + 5 * S,
+    )
+    _put_launch(
+        tmp_path,
+        run=R1,
+        cells=[(0, "100_0", {"lr": 0.1}), (1, "100_1", {"lr": 0.2})],
+        depth=2,
+    )
+    assert _statuses(tmp_path) == [(0.1, "running"), (0.2, "queued")]
+
+
+def test_a_nested_dir_whose_last_part_is_a_job_number_is_not_its_dir(tmp_path):
+    """Rule 2 reads another run's record "in dir ``n``": the dir whose path
+    under the root is ``n``, not one of a nested subdir whose last part is
+    (``a/1``). Its record, of another cell and newer than the launch, would
+    otherwise retire the launch's queued cell 1."""
+    _put_record(tmp_path, "a/1", run=R0, combo={"lr": 0.9}, num=1, at=T + 5 * S)
     _put_launch(tmp_path, run=R1, cells=[(1, "100", {"lr": 0.2})], depth=2)
-    assert mushin.show(tmp_path).rows == []
+    statuses = _statuses(tmp_path)
+    assert (0.2, "queued") in statuses
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a pid is probed on POSIX only")

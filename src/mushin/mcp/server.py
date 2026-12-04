@@ -38,6 +38,7 @@ from mushin._sweep_io import (
     SNAPSHOT_HYDRA,
     Manifest,
     _restore_nonfinite,
+    cell_name,
     combo_key,
     decode_legacy,
     manifest_is_runs,
@@ -512,7 +513,10 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
     rootp = Path(root).expanduser().resolve() if root is not None else None
     latest = _latest_runs(rootp)
     runs: list[Experiment] = []
-    for hydra_dir in _one_per_cell(sorted(p.glob(f"**/{SNAPSHOT_DIR}")), rootp):
+    sweep_of = _sweep_roots(p, rootp)
+    for hydra_dir in _one_per_cell(
+        sorted(p.glob(f"**/{SNAPSHOT_DIR}")), rootp, sweep_of
+    ):
         run_dir = hydra_dir.parent
         errors: dict[str, str] = {}
         cfg_file = hydra_dir / SNAPSHOT_CONFIG
@@ -546,7 +550,11 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         serve, record, why, note = False, None, None, None
         if _within_root(sidecar, rootp):
             serve, record, why, note = _metrics_are_its_own(
-                run_dir, hydra_dir / SNAPSHOT_HYDRA, rootp, latest(run_dir.parent), cfg
+                run_dir,
+                hydra_dir / SNAPSHOT_HYDRA,
+                rootp,
+                latest(sweep_of(run_dir)),
+                cfg,
             )
         if why is not None and sidecar.exists():
             errors[_name(sidecar, run_dir)] = why
@@ -584,7 +592,7 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
             for c in run_dir.glob("**/*.ckpt")
             if _within_root(c, rootp)
         ]
-        runs.append(Experiment(str(run_dir.parent), cfg, ckpts, metrics, errors))
+        runs.append(Experiment(str(run_dir), cfg, ckpts, metrics, errors))
     if not runs:
         raise FileNotFoundError(f"no experiment found at {p} (no .hydra directory)")
     return runs
@@ -594,15 +602,42 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
 _CONFIG_FILE = f"{SNAPSHOT_DIR}/{SNAPSHOT_CONFIG}"
 
 
-def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
+def _sweep_roots(top: Path, rootp: Path | None):
+    """A function giving the sweep root of a run dir found under ``top``:
+    the nearest dir above it, up to ``top``, that holds a sweep's
+    multirun.yaml (within ``rootp``), so the cells of a nested
+    ``hydra.sweep.subdir`` are one sweep's; else the run dir's parent (a
+    run of no sweep, or a sweep whose record is gone). Each answered once."""
+    known: dict[Path, Path] = {}
+
+    def sweep_of(run_dir: Path) -> Path:
+        if run_dir not in known:
+            found = run_dir.parent
+            here = run_dir.parent
+            while True:
+                record = multirun_path(here)
+                if _within_root(record, rootp) and record.is_file():
+                    found = here
+                    break
+                if here == top or top not in here.parents:
+                    break
+                here = here.parent
+            known[run_dir] = found
+        return known[run_dir]
+
+    return sweep_of
+
+
+def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None, sweep_of) -> list[Path]:
     """``hydra_dirs`` (the runs' ``.hydra`` dirs), in job order
     (`_job_sort_key`), with one dir per cell of each run of a sweep: where
-    two dirs of one sweep dir hold the same cell of the same run (a copy of
-    a cell dir), the one every reader of the sweep reads
-    (`one_dir_per_cell`) is served. The server serves every run in a
-    reused dir, so the cells of different runs are each served, as before.
-    Only a dir whose record and snapshot lie within --root is judged so;
-    any other is served as it is."""
+    two dirs of one sweep (``sweep_of`` gives a run dir's root,
+    `_sweep_roots`) hold the same cell of the same run (a copy of a cell
+    dir), the one every reader of the sweep reads (`one_dir_per_cell`) is
+    served. The server serves every run in a reused dir, so the cells of
+    different runs are each served, as before. Only a dir whose record and
+    snapshot lie within --root is judged so; any other is served as it
+    is."""
     from collections import defaultdict
 
     from mushin._sweep_io import one_dir_per_cell
@@ -617,7 +652,7 @@ def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
             record = read_cell_status(run_dir)
             records[run_dir] = record
             run = (record or {}).get("run_id")
-            groups[(run_dir.parent, run if isinstance(run, str) else None)].append(
+            groups[(sweep_of(run_dir), run if isinstance(run, str) else None)].append(
                 run_dir
             )
     left_out = set()
@@ -907,12 +942,12 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         if cell["by_manifest"]:
             current = cell["dated"]
         else:
-            current = entry.get("dir") == where.name and manifest_is_runs(
+            current = entry.get("dir") == cell_name(p, where) and manifest_is_runs(
                 manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
             )
         failure = {
             "combo": key,
-            "dir": where.name,
+            "dir": cell_name(p, where),
             # A completed cell whose metrics file is not its record's has no
             # result (`_scan`): its reason, as a reload's `failures` give it.
             "error": cell.get("refused") or (entry.get("error") if current else None),

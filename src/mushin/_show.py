@@ -53,14 +53,6 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
-def _numeric_dir_key(name: str):
-    """Sort job dirs by their numeric name when possible, else lexicographically."""
-    try:
-        return (0, int(name))
-    except ValueError:
-        return (1, name)
-
-
 @dataclass(frozen=True)
 class _Latest:
     """What a sweep dir's ``multirun.yaml`` says of the latest run in it,
@@ -222,11 +214,11 @@ def _scan(
     is left out as a dir that holds no cell."""
     from ._resume import STATUS_FILE
     from ._sweep_io import (
-        DISPLACED_DIR,
         MANIFEST_FILE,
         METRICS_FILE,
         Manifest,
         Recordless,
+        cell_dirs,
         combo_key,
         job_override_texts,
         judge_record,
@@ -258,15 +250,10 @@ def _scan(
         files = [d, d / STATUS_FILE, d / METRICS_FILE, snapshot_of(d)]
         return all(within(f) for f in files if f is not None)
 
-    # Not the store where a resume sets cells aside (`.mushin/`): no cell.
-    dirs = sorted(
-        (
-            p
-            for p in root.iterdir()
-            if p.is_dir() and p.name != DISPLACED_DIR[0] and readable(p)
-        ),
-        key=lambda p: _numeric_dir_key(p.name),
-    )
+    # The sweep's cell dirs at any depth, in number order (`cell_dirs`,
+    # which a reload finds its job dirs by too), not the store where a
+    # resume sets cells aside (`.mushin/`).
+    dirs = [p for p in cell_dirs(root, latest.output_subdir) if readable(p)]
     # The one rule `load_from_dir` reloads by: a view lists no dir a reload
     # would not read, and none it would read is missing.
     ours = set(
@@ -638,13 +625,15 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
        a resume within a coarse mtime tick (1 s on some filesystems) of the
        run before it has launched after it.
 
-    A launch is not read when its cells' dirs nest below the root (`_scan`
-    reads direct children only), nor when it is local, from this host, and
-    none of its jobs' processes lives (a killed driver's)."""
+    A launch is not read when it is local, from this host, and none of its
+    jobs' processes lives (a killed driver's). A dir is "``n``" by its
+    `cell_name`, its path under the root, so a nested subdir's dir whose
+    last part is ``n`` is not."""
     from collections import Counter, defaultdict
 
     from ._jobs import ended_locally, read_launches
     from ._resume import STATUS_FILE
+    from ._sweep_io import cell_name
 
     launches, _ = read_launches(root)
     # Each run's first launch, for rule 2: a run whose launch file is older
@@ -657,7 +646,7 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
         )
     newest = {}
     for launch in sorted(launches, key=lambda x: (x.mtime_ns, x.path.name)):
-        if launch.depth == 1 and not ended_locally(launch):
+        if not ended_locally(launch):
             for cell in launch.cells:
                 newest[cell.num] = (launch, cell)
     if not newest:
@@ -679,7 +668,7 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
             ran.add((run, r["job_id"]))
         if run is not None and num is not None:
             ran.add((run, num))
-        if num is not None and r["dir"].name == str(num):
+        if num is not None and cell_name(root, r["dir"]) == str(num):
             in_own_dir[num].append(r)
         key = _loose_key_or_none(r["combo"])
         if key is not None:
@@ -906,40 +895,16 @@ class SweepProgress:
 _STATUSES = ("completed", "failed", "skipped", "running", "queued")
 
 
-def _has_path(text: Any) -> bool:
-    return isinstance(text, str) and ("/" in text or "\\" in text)
-
-
-def _nests(hydra: dict) -> bool:
-    """Whether the run's cell dirs may lie below the root rather than in
-    it: a ``hydra.sweep.subdir`` of several levels, or one built from
-    ``override_dirname`` over an override that holds a path (as a sweep of
-    earlier job dirs does)."""
-    sweep = hydra.get("sweep")
-    subdir = sweep.get("subdir") if isinstance(sweep, dict) else None
-    if _has_path(subdir):
-        return True
-    if not (isinstance(subdir, str) and "override_dirname" in subdir):
-        return False
-    overrides = hydra.get("overrides")
-    task = overrides.get("task") if isinstance(overrides, dict) else None
-    return isinstance(task, list) and any(_has_path(text) for text in task)
-
-
 def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress | None:
     """The latest run's progress over ``cells`` (``show``'s rows before
     rendering, each with its record's ``run_id``), or None when the
     directory names no run (``latest``, its `_Latest`): no readable
-    ``multirun.yaml``, one from before runs were named, or cells in dirs
-    that may nest below ``root``, which ``show`` does not read, so none of
-    them would be counted."""
+    ``multirun.yaml``, or one from before runs were named."""
     from ._collect import grid_size
     from ._sweep_io import Manifest, combo_key
 
     hydra, run_id = latest.hydra, latest.run_id
     if run_id is None or latest.started is None or not isinstance(hydra, dict):
-        return None
-    if _nests(hydra):
         return None
     counts = dict.fromkeys(_STATUSES, 0)
     earlier = 0
@@ -1085,8 +1050,7 @@ def show(
     which a driver removes once it has waited on the jobs. A driver killed
     before then leaves its file, and the cells of a SLURM job that never
     started stay ``queued`` until a later run records them (a local one's,
-    until its processes have exited). A launch of cells whose dirs nest
-    below ``root`` (a ``hydra.sweep.subdir`` of several levels) lists none.
+    until its processes have exited).
 
     After the table, ``show`` prints the latest run's progress (its
     `SweepProgress`, also returned as ``.progress``), for example::

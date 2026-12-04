@@ -140,8 +140,9 @@ def test_budget_holds_under_a_nested_sweep_subdir(tmp_path):
 
     root = tmp_path / "s"
 
-    try:
-        _GridWF().run(
+    wf = _GridWF()
+    with pytest.warns(UserWarning, match="not run"):
+        wf.run(
             a=multirun([0, 1]),
             b=multirun([0, 1, 2, 3]),
             root=str(root),
@@ -152,12 +153,9 @@ def test_budget_holds_under_a_nested_sweep_subdir(tmp_path):
             ],
             **_JOBLIB,
         )
-    except FileNotFoundError as e:
-        # Post-processing does not support a nested subdir (as on main: it
-        # looks for multirun.yaml in the first job's parent), so run() can
-        # raise once the launch has returned; the budget and its cleanup are
-        # done by then.
-        assert "multirun.yaml" in str(e)
+    # Post-processing finds the root two levels above the cells
+    # (`_sweep_root`), where it found none and raised before.
+    assert wf.working_dir == root
     status = {
         d.relative_to(root).as_posix(): read_cell_status(d)["status"]
         for d in root.glob("a_*/b_*")
@@ -192,16 +190,17 @@ def test_a_cell_finds_the_sweep_root_under_a_nested_subdir(tmp_path):
             roots.append(wf_mod._cell_sweep_root())
             return dict(v=float(10 * a + b))
 
-    try:
-        W().run(
-            a=multirun([0, 1]),
-            b=multirun([0, 1]),
-            working_dir=str(root),
-            overrides=["hydra.sweep.subdir=a_${a}/b_${b}"],
-        )
-    except FileNotFoundError as e:  # post-processing, as above
-        assert "multirun.yaml" in str(e)
+    wf = W()
+    wf.run(
+        a=multirun([0, 1]),
+        b=multirun([0, 1]),
+        working_dir=str(root),
+        overrides=["hydra.sweep.subdir=a_${a}/b_${b}"],
+    )
     assert roots == [root] * 4
+    # The driver finds the same root (`_sweep_root`), and the cells.
+    assert wf.working_dir == root
+    assert wf.to_xarray()["v"].values.tolist() == [[0.0, 1.0], [10.0, 11.0]]
 
 
 def test_a_run_without_working_dir_removes_its_start(tmp_path):
