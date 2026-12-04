@@ -2542,6 +2542,88 @@ def _job_dir(job) -> Path:
     return Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir
 
 
+def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
+    """The sweep root of launched ``jobs``, whose dirs are ``dirs``: for
+    each job, the nearest dir above its own that holds a multirun.yaml
+    naming its run (``hydra.job.mushin_run_id``; any multirun.yaml, for a
+    job that names none), and the jobs must agree on it.
+
+    Each job climbs from as many levels up as its ``hydra.sweep.subdir``'s
+    text has parts (`subdir_depth`, the rule `_cell_sweep_root` resolves in
+    the job), since a launched job's config cannot resolve it: a swept value
+    holding ``/`` under ``${hydra:job.override_dirname}`` puts the job deeper
+    than counted, never shallower, and the climb finds its root all the
+    same. A nested subdir (``a_${a}/b_${b}``) puts the root more than one
+    level up: it was taken as the first job dir's parent, which held no
+    multirun.yaml, and run() raised once every cell had run.
+
+    Raises FileNotFoundError, naming ``hydra.sweep.subdir``, where a job
+    finds no such dir or the jobs find different ones."""
+    from ._hydra import YamlReadError
+    from ._hydra_yaml import hydra_run_stamp
+
+    stamps: dict[Path, str | None] = {}
+
+    def names(root: Path, run: str | None) -> bool:
+        record = multirun_path(root)
+        if not record.is_file():
+            return False
+        if run is None:
+            return True
+        if root not in stamps:
+            try:
+                stamps[root] = hydra_run_stamp(load_from_yaml(record))
+            except (OSError, YamlReadError):
+                stamps[root] = None  # not known to name it
+        return stamps[root] == run
+
+    found: dict[Path | None, list[Path]] = {}
+    for job, d in zip(jobs, dirs, strict=True):
+        run = hydra_run_stamp(job.hydra_cfg)
+        parents = d.parents
+        start = max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        root = next((p for p in parents[start:] if names(p, run)), None)
+        found.setdefault(root, []).append(d)
+    if len(found) == 1 and None not in found:
+        return next(iter(found))
+    subdir = _subdir_text(jobs[0])
+    if None in found:
+        why = (
+            f"no dir above the job dir {str(found[None][0])!r} holds a "
+            "multirun.yaml of its run"
+        )
+    else:
+        why = "its jobs find it in different dirs: " + "; ".join(
+            f"{str(root)!r} (job dir {str(ds[0])!r})" for root, ds in found.items()
+        )
+    raise FileNotFoundError(
+        "The sweep's root, the dir holding its multirun.yaml, cannot be found "
+        f"from its job dirs under hydra.sweep.subdir={subdir}: {why}. Was the "
+        "file moved or removed while the sweep ran?"
+    )
+
+
+def _subdir_text(job) -> str:
+    """``hydra.sweep.subdir`` of a launched ``job``, as written, for a message."""
+    try:
+        from omegaconf import OmegaConf
+
+        return repr(
+            OmegaConf.to_container(job.hydra_cfg.hydra.sweep, resolve=False)["subdir"]
+        )
+    except Exception:  # noqa: BLE001 - only for a message
+        return "unreadable"
+
+
+def _cells_inside_cells(dirs: Sequence[Path]) -> list[tuple[Path, Path]]:
+    """``(inner, outer)`` for each of a sweep's job ``dirs`` that lies
+    inside another's: one swept value a path prefix of another under
+    ``${hydra:job.override_dirname}`` (``data=/x`` and ``data=/x/y``) does
+    it. No reader of the sweep looks inside a cell's dir (`cell_dirs`)."""
+    own = set(dirs)
+    return [(d, p) for d in dirs for p in d.parents if p in own]
+
+
 def _cell_sweep_root() -> Path:
     """The sweep root of the cell running in this process: its dir, the cwd
     (Hydra chdirs into it, and every sidecar write in the runner relies on
@@ -7471,8 +7553,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             assert job.working_dir is not None
             self.multirun_working_dirs.append(_job_dir(job))
 
-        # set working directory of this workflow
-        self.working_dir = self.multirun_working_dirs[0].parent
+        # The sweep root, at any depth above the job dirs (`_sweep_root`).
+        self.working_dir = _sweep_root(self.jobs, self.multirun_working_dirs)
+        nested = _cells_inside_cells(self.multirun_working_dirs)
+        if nested:
+            import warnings
+
+            pairs = ", ".join(
+                f"{cell_name(self.working_dir, inner)!r} in "
+                f"{cell_name(self.working_dir, outer)!r}"
+                for inner, outer in nested[:3]
+            )
+            warnings.warn(
+                f"{len(nested)} cell dir(s) of this sweep lie inside another "
+                f"cell's dir ({pairs}{', ...' if len(nested) > 3 else ''}). "
+                "This run's results hold them, but no reader of the sweep "
+                "looks inside a cell's dir: show, load_from_dir, a resume "
+                "and the MCP server read none of them. Give each cell a dir "
+                "no other cell's holds (under ${hydra:job.override_dirname}, "
+                "one swept value a path prefix of another, like data=/x and "
+                "data=/x/y, does this).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         hydra_cfg = self.jobs[0].hydra_cfg
         assert hydra_cfg is not None
