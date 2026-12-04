@@ -18,7 +18,6 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, TextIO, TypeVar
 
-from hydra.core.hydra_config import HydraConfig
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Callback, Trainer
 from pytorch_lightning.strategies.ddp import DDPStrategy
@@ -34,6 +33,7 @@ from .._hydra import (
     YAML_MAX_NESTING,
     YAML_READ_NODE_LIMIT,
     YamlReadError,
+    job_context,
 )
 from .._hydra import load_yaml as load_from_yaml
 from ..workflows import _hydra_quoted
@@ -739,18 +739,22 @@ def _subprocess_call(
     # would pass here and fail in every other rank, leaving this one waiting
     # at the rendezvous. A limit the user set stands.
     env_copy.setdefault(NODE_LIMIT_ENV, str(YAML_READ_NODE_LIMIT))
-    hydra_cfg = HydraConfig.get()
+    job = job_context()
+    if job is None:
+        raise RuntimeError(
+            "HydraDDP starts each rank past the first from its Hydra job's "
+            "saved config, and this process runs no Hydra job: train under "
+            "mushin.run() or in a @hydra.main app."
+        )
     # The job's output directory (== its working directory when chdir is on).
-    # Resolved from HydraConfig rather than os.getcwd(): under version_base
-    # >= 1.2 Hydra no longer chdirs into the job dir, so the CWD may still be
+    # Read from the job rather than os.getcwd(): under version_base >= 1.2
+    # Hydra no longer chdirs into the job dir, so the CWD may still be
     # wherever the app was launched from.
-    cwd = hydra_cfg.runtime.output_dir
+    cwd = job.output_dir
     os_cwd = _hydra_run_dir_override(cwd)
 
     hydra_output = (
-        os.path.join(cwd, hydra_cfg.output_subdir)
-        if hydra_cfg.output_subdir is not None
-        else cwd
+        os.path.join(cwd, job.output_subdir) if job.output_subdir is not None else cwd
     )
 
     # Validate that minimal configuration requirements
@@ -781,7 +785,7 @@ def _subprocess_call(
             "Missing configurations `trainer` and `module` are required for use with HydraDDP.  See documentation for further details."
         )
     env_copy[SYS_PATH_ENV] = _sys_path_env(
-        hydra_cfg.runtime.cwd or os.getcwd(), hydra_output
+        job.original_cwd or os.getcwd(), hydra_output
     )
 
     command = [
@@ -812,7 +816,7 @@ def _subprocess_call(
         f"hydra.run.dir={os_cwd}",
         f"hydra.output_subdir=.pl_hydra_rank_{global_rank}",
         # A job name from `run(job_name=...)` may hold `=`, `,` or a quote.
-        f"hydra.job.name={_hydra_quoted(str(hydra_cfg.job.name))}",
+        f"hydra.job.name={_hydra_quoted(str(job.name))}",
     ]
     return subprocess.Popen(command, env=env_copy, cwd=cwd)
 

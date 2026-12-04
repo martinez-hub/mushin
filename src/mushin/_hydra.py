@@ -17,6 +17,11 @@ the two fixes hydra-zen's import applied to Hydra and OmegaConf
 (`patch_yaml_loader_for_paths`, `patch_hydra_main_parser`). It also reads
 what a caller may still pass from hydra-zen (its ``zen``, its ``_NotSet``).
 
+And it is where mushin reads the Hydra job a process runs (`job_context`):
+its number, id, group choices, mode and directories. That is public API,
+but one place to read it from is one place for a runner of mushin's own to
+fill later.
+
 Imports nothing heavy at module level: `import mushin` loads it.
 """
 
@@ -56,6 +61,134 @@ def job_return_value(job: Any) -> Any:
     the exception a failed job stored. ``_return_value`` is private, and None
     on a JobReturn that holds neither."""
     return getattr(job, "_return_value", None)
+
+
+class JobContext:
+    """The Hydra job this process runs, as mushin reads it at job time: its
+    number, id and config-group choices, the run mode, and its directories.
+
+    Every read mushin makes of the running job goes through `job_context`,
+    which builds this from Hydra's ``HydraConfig``. That keeps the reads in
+    one place, so a runner of mushin's own can fill the context later without
+    touching its readers (the Hydra inventory's step 1,
+    ``docs/superpowers/specs/2026-12-03-hydra-inventory.md``).
+
+    Each property reads the ``hydra`` node when asked, not when the context
+    is built: a single run's ``job.num`` is MISSING, and its readers each
+    decide what that means. A property that returns None says the job has
+    no such value; one that raises passes on what Hydra raised.
+    """
+
+    __slots__ = ("_hydra",)
+
+    def __init__(self, hydra: Any) -> None:
+        self._hydra = hydra
+
+    @property
+    def num(self) -> int | None:
+        """``hydra.job.num``, the job's index in its sweep; None in a single
+        run (whose job has no number) or where it is unreadable."""
+        try:
+            num = self._hydra.job.num
+        except Exception:  # noqa: BLE001 - MISSING in a single run
+            return None
+        return num if type(num) is int else None
+
+    @property
+    def id(self) -> str | None:
+        """``hydra.job.id``, None unless a non-empty string. A submitit
+        launcher sets it to the scheduler's job id (an array task's is
+        ``<array>_<task>``); other launchers set an id of their own."""
+        try:
+            value = self._hydra.job.id
+        except Exception:  # noqa: BLE001 - no job id
+            return None
+        return value if isinstance(value, str) and value else None
+
+    @property
+    def choices(self) -> dict | None:
+        """``hydra.runtime.choices``, the option chosen in each config group,
+        as a dict; None where Hydra records none."""
+        from ._hydra_yaml import hydra_choices
+
+        return hydra_choices(self._hydra)
+
+    @property
+    def multirun(self) -> bool:
+        """Whether the job is one of a multirun (``hydra.mode``)."""
+        from hydra.types import RunMode
+
+        return self._hydra.mode == RunMode.MULTIRUN
+
+    @property
+    def original_cwd(self) -> Any:
+        """``hydra.runtime.cwd``, the directory the app was launched from, as
+        Hydra records it (``hydra.utils.get_original_cwd`` reads the same);
+        what reading it raises propagates."""
+        return self._hydra.runtime.cwd
+
+    @property
+    def output_dir(self) -> Any:
+        """``hydra.runtime.output_dir``, the job's own directory. Not always
+        the process cwd: from ``version_base`` 1.2, Hydra no longer chdirs
+        into it."""
+        return self._hydra.runtime.output_dir
+
+    @property
+    def output_subdir(self) -> Any:
+        """``hydra.output_subdir``, the folder under `output_dir` that holds
+        the job's ``.hydra/`` snapshot; None when it writes none."""
+        return self._hydra.output_subdir
+
+    @property
+    def name(self) -> Any:
+        """``hydra.job.name``."""
+        return self._hydra.job.name
+
+    @property
+    def subdir_depth(self) -> int:
+        """How many levels below the sweep root the job's dir is
+        (`subdir_depth`)."""
+        return subdir_depth(self._hydra)
+
+
+def job_context() -> JobContext | None:
+    """The Hydra job this process runs (`JobContext`), or None outside one:
+    a task called directly, or the driver between jobs.
+
+    Reads ``HydraConfig`` when called, imported here rather than at module
+    level so tests that swap it out on ``hydra.core.hydra_config`` are seen."""
+    from hydra.core.hydra_config import HydraConfig
+
+    if not HydraConfig.initialized():
+        return None
+    return JobContext(HydraConfig.get())
+
+
+def subdir_depth(hydra: Any) -> int:
+    """How many levels below the sweep root ``hydra.sweep.subdir`` puts a
+    job's dir, for the ``hydra`` node of a running job (`JobContext`) or of a
+    launched job's record: 1 for Hydra's default (``${hydra.job.num}``), 2
+    for ``a_${a}/b_${b}``.
+
+    Counted on the resolved subdir when the config resolves it: a running
+    job's live config does, while a launched job's detached config cannot
+    resolve the job's own keys (``${a}``), so there the unresolved text is
+    counted instead. Climbing from a job dir needs no read of
+    ``hydra.sweep.dir``, whose default holds a ``${now:...}``."""
+    from pathlib import Path
+
+    try:
+        return max(len(Path(str(hydra.sweep.subdir)).parts), 1)
+    except Exception:  # noqa: BLE001 - not resolvable here: count the text
+        pass
+    try:
+        from omegaconf import OmegaConf
+
+        raw = OmegaConf.to_container(hydra.sweep, resolve=False)["subdir"]
+        return max(len(Path(str(raw)).parts), 1)
+    except Exception:  # noqa: BLE001 - no subdir at all: Hydra's default
+        return 1
 
 
 def zen_resolves(task: Any) -> bool:

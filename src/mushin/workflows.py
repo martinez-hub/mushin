@@ -41,8 +41,10 @@ from ._hydra import (
     UnresolvedSweepDir,
     hydra_at_least_14,
     initialized,
+    job_context,
     job_return_value,
     launch,
+    subdir_depth,
     sweep_dir,
     zen_resolves,
 )
@@ -1801,15 +1803,10 @@ def _current_group_choice(name: str) -> str | None:
     """The Hydra config-group option chosen for ``name`` in the current job
     (from ``runtime.choices``), or None when ``name`` is not a group axis or
     no Hydra context is active."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if HydraConfig.initialized():
-            choices = HydraConfig.get().runtime.choices
-            if name in choices and choices[name] is not None:
-                return str(choices[name])
-    except Exception:  # noqa: BLE001 - best-effort; fall back to the raw value
-        pass
+    job = job_context()
+    choices = None if job is None else job.choices
+    if choices is not None and choices.get(name) is not None:
+        return str(choices[name])
     return None
 
 
@@ -1885,34 +1882,19 @@ def _current_job_fields() -> tuple[int | None, dict | None]:
     task called directly), in a single run (whose job has no number), or when
     Hydra records no choices. The number alone still drives ``sample=``; the
     status sidecar records the two only together."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if not HydraConfig.initialized():
-            return None, None
-        hydra = HydraConfig.get()
-        num = hydra.job.num
-    except Exception:  # noqa: BLE001 - no job number
+    job = job_context()
+    num = None if job is None else job.num
+    if num is None:
         return None, None
-    if type(num) is not int:
-        return None, None
-    from ._hydra_yaml import hydra_choices
-
-    return num, hydra_choices(hydra)
+    return num, job.choices
 
 
 def _current_job_id() -> str | None:
     """The current Hydra job's ``job.id``, or None outside a Hydra job. A
     submitit launcher sets it to the scheduler's job id (an array task's is
     ``<array>_<task>``); other launchers set an id of their own."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if not HydraConfig.initialized():
-            return None
-        return _job_id_or_none(HydraConfig.get().job.id)
-    except Exception:  # noqa: BLE001 - no job id
-        return None
+    job = job_context()
+    return None if job is None else job.id
 
 
 def _submitit_job_record(job_id: str | None) -> dict | None:
@@ -2479,28 +2461,6 @@ def _remember_deadline(budget_id: str, deadline: float) -> None:
         del _BUDGET_DEADLINES[next(iter(_BUDGET_DEADLINES))]
 
 
-def _subdir_depth(hydra) -> int:
-    """How many levels below the sweep root `hydra.sweep.subdir` puts a job's
-    dir: 1 for Hydra's default (``${hydra.job.num}``), 2 for ``a_${a}/b_${b}``.
-
-    Counted on the resolved subdir when the config resolves it: a running
-    job's live config does, while a launched job's detached config cannot
-    resolve the job's own keys (``${a}``), so there the unresolved text is
-    counted instead. Climbing from a job dir needs no read of
-    `hydra.sweep.dir`, whose default holds a ``${now:...}``."""
-    try:
-        return max(len(Path(str(hydra.sweep.subdir)).parts), 1)
-    except Exception:  # noqa: BLE001 - not resolvable here: count the text
-        pass
-    try:
-        from omegaconf import OmegaConf
-
-        raw = OmegaConf.to_container(hydra.sweep, resolve=False)["subdir"]
-        return max(len(Path(str(raw)).parts), 1)
-    except Exception:  # noqa: BLE001 - no subdir at all: Hydra's default
-        return 1
-
-
 def _job_dir(job) -> Path:
     """A launched job's dir: the `working_dir` Hydra reports for it, resolved
     against the original cwd."""
@@ -2510,16 +2470,10 @@ def _job_dir(job) -> Path:
 def _cell_sweep_root() -> Path:
     """The sweep root of the cell running in this process: its dir, the cwd
     (Hydra chdirs into it, and every sidecar write in the runner relies on
-    that), climbed `_subdir_depth` levels. Outside a Hydra job (a runner
-    called directly), the cwd's parent."""
-    depth = 1
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if HydraConfig.initialized():
-            depth = _subdir_depth(HydraConfig.get())
-    except Exception:  # noqa: BLE001 - no usable job config: the default depth
-        pass
+    that), climbed `JobContext.subdir_depth` levels. Outside a Hydra job (a
+    runner called directly), the cwd's parent."""
+    job = job_context()
+    depth = 1 if job is None else job.subdir_depth
     cwd = Path.cwd()
     parents = cwd.parents
     return parents[min(depth, len(parents)) - 1] if parents else cwd
@@ -2574,7 +2528,7 @@ def _remove_budget_start(runner, jobs, working_dir) -> None:
 
     Only a runner a launcher pickled has workers that write the file, so the
     sequential launcher's run looks for none. The file sits in the sweep root,
-    `_subdir_depth` levels above every job dir; it is looked for by climbing
+    `subdir_depth` levels above every job dir; it is looked for by climbing
     from each distinct job-dir parent, at most one level further than that
     depth and never past ``working_dir``, rather than at a derived root, and
     the search stops at the first file found: its name holds the run's uuid,
@@ -2594,7 +2548,7 @@ def _remove_budget_start(runner, jobs, working_dir) -> None:
     for job in jobs:
         try:
             parent = _job_dir(job).parent
-            depth = _subdir_depth(job.hydra_cfg.hydra)
+            depth = subdir_depth(job.hydra_cfg.hydra)
         except Exception:  # noqa: BLE001 - a job without a hydra config
             continue
         if parent in seen:

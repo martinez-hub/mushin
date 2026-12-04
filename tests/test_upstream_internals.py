@@ -417,21 +417,51 @@ def _private_uses(
 _YAML_READERS = frozenset({"omegaconf.OmegaConf.load", "hydra_zen.load_from_yaml"})
 
 
-def _direct_yaml_reads(path: Path) -> list[int]:
-    """Lines of ``path`` that import or reach an upstream YAML reader, however
-    spelled (``OmegaConf.load``, ``OC.load``, ``omegaconf.OmegaConf.load``,
-    ``from hydra_zen import load_from_yaml``)."""
+#: What reads the Hydra job a process runs, bypassing `_hydra.job_context`.
+_JOB_READERS = frozenset(
+    {
+        "hydra.core.hydra_config.HydraConfig",
+        "hydra.utils.get_original_cwd",
+        "hydra.utils.to_absolute_path",
+    }
+)
+
+#: Files that reach Hydra's ``HydraConfig`` for something other than reading
+#: the running job, each with the reason.
+_JOB_READS_ALLOWED = {
+    "src/hydra_plugins/mushin_submitit/launcher.py": (
+        "composes each job's config in the driver, as Hydra's own submitit "
+        "launcher does, so it sets HydraConfig to that config while composing "
+        "and puts the driver's back; it reads no running job"
+    ),
+}
+
+
+def _direct_reads(path: Path, readers: frozenset[str]) -> list[int]:
+    """Lines of ``path`` that import or reach one of ``readers``, or an
+    attribute of one (``HydraConfig.get``), however spelled (``OmegaConf.load``,
+    ``OC.load``, ``omegaconf.OmegaConf.load``, ``from hydra_zen import
+    load_from_yaml``, ``reader = OmegaConf; reader.load``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     origins, _ = _origins(tree)
     lines = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if any(f"{node.module}.{a.name}" in _YAML_READERS for a in node.names):
+            if any(f"{node.module}.{a.name}" in readers for a in node.names):
                 lines.append(node.lineno)
         elif isinstance(node, ast.Attribute):
-            if _resolved(node, origins) in _YAML_READERS:
+            dotted = _resolved(node, origins)
+            if dotted is not None and any(
+                dotted == reader or dotted.startswith(f"{reader}.")
+                for reader in readers
+            ):
                 lines.append(node.lineno)
     return sorted(set(lines))
+
+
+def _direct_yaml_reads(path: Path) -> list[int]:
+    """Lines of ``path`` that import or reach an upstream YAML reader."""
+    return _direct_reads(path, _YAML_READERS)
 
 
 def _sources() -> list[Path]:
@@ -489,6 +519,46 @@ def test_the_yaml_scan_finds_each_spelling(tmp_path):
         )
     )
     assert _direct_yaml_reads(probe) == [5, 8, 9, 10, 12]
+
+
+def test_the_running_job_is_read_through_the_boundary():
+    """Every read of the Hydra job a process runs (its number, id, group
+    choices, mode, directories) goes through `_hydra.job_context`, the one
+    place a runner of mushin's own would fill (the Hydra inventory's step 1).
+    A direct ``HydraConfig`` read elsewhere would see nothing once that
+    runner fills the context instead of Hydra."""
+    direct = {
+        path.relative_to(ROOT).as_posix()
+        for path in _sources()
+        if _direct_reads(path, _JOB_READERS)
+    }
+    assert direct == set(_JOB_READS_ALLOWED), (
+        "Read the running Hydra job through mushin._hydra.job_context, or list "
+        "the file in _JOB_READS_ALLOWED with the reason it reaches HydraConfig."
+    )
+
+
+def test_the_job_read_scan_finds_each_spelling(tmp_path):
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import hydra.core.hydra_config
+            from hydra.core import hydra_config
+            from hydra.core.hydra_config import HydraConfig
+            from hydra.utils import get_original_cwd, instantiate
+            from mushin._hydra import job_context
+
+            hydra.core.hydra_config.HydraConfig.get()
+            hydra_config.HydraConfig.initialized()
+            config = HydraConfig
+            config.get()
+            job_context()
+            instantiate({})
+            """
+        )
+    )
+    assert _direct_reads(probe, _JOB_READERS) == [4, 5, 8, 9, 11]
 
 
 def test_the_scan_finds_each_kind_of_use(tmp_path):
