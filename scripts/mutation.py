@@ -24,8 +24,14 @@ mutmut configuration of each, and the report that names new survivors.
         Read mutmut's verdicts (``mutmut results``) and each survivor's diff
         (``mutmut show``), write ``survivors.json`` and a Markdown summary to
         ``--out``, and name the survivors that the previous run's
-        ``survivors.json`` (under ``--previous``, if any) did not hold. Copy
-        this run's mutmut state to ``--out/mutants`` for the next run.
+        ``survivors.json`` (under ``--previous``, if any) did not hold, in
+        ``new-survivors.json`` (the summary's Markdown blocks). Copy this
+        run's mutmut state to ``--out/mutants`` for the next run.
+
+    python scripts/mutation.py bodies --out DIR [--note TEXT] REPORT...
+        Pack the blocks of every leg's ``new-survivors.json``, then TEXT, into
+        as few issue bodies as hold them (``DIR/001.md``, ...), so the report
+        job files every new survivor, however many there are.
 
 A mutant that survives is a change to the code that no selected test notices.
 The report files only the new ones: an equivalent mutant (no input tells it
@@ -330,13 +336,16 @@ def _mutmut(*args: str) -> str:
     return done.stdout
 
 
-def summary_markdown(
+def summary_blocks(
     leg: str,
     statuses: Counter[str],
     survivors: dict[str, dict[str, str]],
     new: list[str],
     seeded: bool,
-) -> str:
+) -> list[str]:
+    """A leg's summary as Markdown blocks, joined by newlines to read; each
+    new survivor's name and diff are one block, so an issue body split
+    between blocks never splits one."""
     parts = [f"### Mutation leg `{leg}`", ""]
     parts.append(
         "| status | mutants |\n| --- | --- |\n"
@@ -360,7 +369,47 @@ def summary_markdown(
             "\nThe run stopped at its time cap before checking every mutant; "
             "the next run carries this run's verdicts forward and goes on."
         )
-    return "\n".join(parts) + "\n"
+    return parts
+
+
+# An issue's or a comment's body holds at most 65536 characters; a body
+# leaves room for the lines the report job puts around it.
+BODY_LIMIT = 60000
+
+
+def _cut(block: str, limit: int) -> str:
+    """``block``, cut at a line to fit ``limit`` with a note saying so (and
+    its code fence closed): one survivor's diff longer than a body holds,
+    which keeps its name, at the block's start."""
+    note = "\n(cut here to fit an issue: `mutmut show` prints the rest)"
+    kept = block[: limit - len(note) - len("\n```")]
+    if "\n" in kept:
+        kept = kept[: kept.rindex("\n")]
+    fences = sum(line.startswith("```") for line in kept.splitlines())
+    return kept + ("\n```" if fences % 2 else "") + note
+
+
+def issue_bodies(blocks: list[str], limit: int = BODY_LIMIT) -> list[str]:
+    """Pack ``blocks``, in order and joined by newlines, into as few bodies
+    of at most ``limit`` characters as hold them all.
+
+    A report is never cut short: a survivor it leaves out is in this week's
+    state all the same, so no later week would report it."""
+    bodies: list[str] = []
+    current: str | None = None
+    for block in blocks:
+        if len(block) > limit:
+            block = _cut(block, limit)
+        if current is None:
+            current = block
+        elif len(current) + 1 + len(block) <= limit:
+            current = f"{current}\n{block}"
+        else:
+            bodies.append(current)
+            current = block
+    if current is not None:
+        bodies.append(current)
+    return bodies
 
 
 # mutmut's state between runs: which tests reach which function, and per
@@ -468,10 +517,11 @@ def report(leg: str, previous_dir: Path, out_dir: Path) -> None:
     (out_dir / "survivors.json").write_text(
         json.dumps(survivors, indent=1, sort_keys=True), "utf-8"
     )
-    summary = summary_markdown(leg, statuses, survivors, new, previous is None)
+    blocks = summary_blocks(leg, statuses, survivors, new, previous is None)
+    summary = "\n".join(blocks) + "\n"
     (out_dir / "summary.md").write_text(summary, "utf-8")
     if new:
-        (out_dir / "new-survivors.md").write_text(summary, "utf-8")
+        (out_dir / "new-survivors.json").write_text(json.dumps(blocks), "utf-8")
     step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if step_summary:
         with open(step_summary, "a", encoding="utf-8") as f:
@@ -495,6 +545,10 @@ def main(argv: list[str] | None = None) -> None:
     rep.add_argument("leg", choices=sorted(LEGS))
     rep.add_argument("--previous", type=Path, required=True)
     rep.add_argument("--out", type=Path, required=True)
+    bodies = commands.add_parser("bodies", help="pack the reports into issue bodies")
+    bodies.add_argument("--out", type=Path, required=True)
+    bodies.add_argument("--note", default="")
+    bodies.add_argument("reports", type=Path, nargs="*")
     args = parser.parse_args(argv)
     if args.command == "legs":
         print(legs_json(args.only))
@@ -510,6 +564,19 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "restore":
         n = copy_state(args.previous / "mutants", Path("mutants"))
         print(f"restored {n} state file(s) from {args.previous}")
+    elif args.command == "bodies":
+        blocks = [
+            block
+            for path in args.reports
+            for block in json.loads(path.read_text("utf-8"))
+        ]
+        if args.note:
+            blocks += ["", args.note]
+        args.out.mkdir(parents=True, exist_ok=True)
+        packed = issue_bodies(blocks)
+        for n, body in enumerate(packed, 1):
+            (args.out / f"{n:03d}.md").write_text(body, "utf-8")
+        print(f"{len(packed)} issue bod{'y' if len(packed) == 1 else 'ies'}")
     else:
         report(args.leg, args.previous, args.out)
 

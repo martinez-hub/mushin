@@ -17,7 +17,11 @@ import ast
 import configparser
 import importlib.util
 import json
+import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 from collections import Counter
 from functools import cache
@@ -25,7 +29,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from hypothesis import settings
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -267,7 +272,7 @@ def test_a_change_at_another_site_is_new_though_the_same_change_survived(
 
     shown["mushin._show.x__manifest_mtime__mutmut_10"] = _SECOND_RETURN
     script.report("views", tmp_path / "week1", tmp_path / "week2")
-    new = (tmp_path / "week2" / "new-survivors.md").read_text("utf-8")
+    new = _new_survivors(tmp_path / "week2")
     assert "1 new survivor(s)" in new
     assert "x__manifest_mtime__mutmut_10" in new
     assert "__mutmut_8`" not in new
@@ -292,6 +297,11 @@ def test_only_survivors_last_week_lacked_are_new():
     assert script.new_survivors(current, dict(current)) == []
     # A first run records and reports nothing.
     assert script.new_survivors(current, None) == []
+
+
+def _new_survivors(out: Path) -> str:
+    """A leg's report of new survivors, as the issue reads it."""
+    return "\n".join(json.loads((out / "new-survivors.json").read_text("utf-8")))
 
 
 def _write(path: Path, text: str = "x") -> Path:
@@ -347,7 +357,7 @@ def test_the_report_names_new_survivors_and_saves_the_state(tmp_path, monkeypatc
     script.report("helpers", tmp_path / "none", tmp_path / "week1")
     week1 = json.loads((tmp_path / "week1" / "survivors.json").read_text("utf-8"))
     assert len(week1) == 2
-    assert not (tmp_path / "week1" / "new-survivors.md").exists()
+    assert not (tmp_path / "week1" / "new-survivors.json").exists()
     assert (tmp_path / "week1" / "mutants" / "mutmut-stats.json").is_file()
     assert "none reported" in (tmp_path / "week1" / "summary.md").read_text("utf-8")
 
@@ -360,11 +370,207 @@ def test_the_report_names_new_survivors_and_saves_the_state(tmp_path, monkeypatc
     }
     results = "".join(f"    {name}: survived\n" for name in shown)
     script.report("helpers", tmp_path / "week1", tmp_path / "week2")
-    new = (tmp_path / "week2" / "new-survivors.md").read_text("utf-8")
+    new = _new_survivors(tmp_path / "week2")
     assert "1 new survivor(s)" in new
     assert "x_pin_gpu_round_robin__mutmut_8" in new
     assert "+    if num_gpus != 1:" in new
     assert "__mutmut_3" not in new
+    # Each survivor, name and diff, is one block: an issue body ends
+    # between blocks, never inside one.
+    blocks = json.loads((tmp_path / "week2" / "new-survivors.json").read_text("utf-8"))
+    [entry] = [block for block in blocks if "__mutmut_8" in block]
+    assert entry.startswith("\n`mushin._packing.x_pin_gpu_round_robin__mutmut_8`")
+    assert "+    if num_gpus != 1:" in entry and "new survivor" not in entry
+
+
+@settings(max_examples=200)
+# A block exactly as long as a body, and two that fill one exactly.
+@example(blocks=["x" * 40], limit=40)
+@example(blocks=["x" * 19, "y" * 20], limit=40)
+@given(blocks=st.lists(st.text(max_size=40), max_size=30), limit=st.integers(40, 200))
+def test_the_bodies_hold_every_block_in_order_and_each_fits(blocks, limit):
+    """No block is longer than a body here, so none is cut: the bodies, read
+    one after another, are the report unchanged, and there are no more of
+    them than it needs."""
+    bodies = _script().issue_bodies(blocks, limit)
+    assert all(len(body) <= limit for body in bodies)
+    assert "\n".join(bodies) == "\n".join(blocks)
+    assert bool(bodies) == bool(blocks)
+    for first, second in zip(bodies, bodies[1:]):
+        assert len(first) + 1 + len(second) > limit
+
+
+_CUT = "\n(cut here to fit an issue: `mutmut show` prints the rest)"
+
+
+def test_a_block_longer_than_a_body_is_cut_at_a_line_and_says_so():
+    """One survivor's diff longer than a body holds keeps its name, whole
+    lines of its diff, and a closed fence."""
+    script = _script()
+    head = "\n`mushin._show.x_f__mutmut_1`\n\n```diff\n"
+    diff = "\n".join(f"+    value_{j} = {j}" for j in range(100))
+    [cut] = script.issue_bodies([f"{head}{diff}\n```"], 300)
+    assert len(cut) <= 300
+    assert cut.startswith(head) and cut.endswith("\n```" + _CUT)
+    kept = cut[len(head) : -len("\n```" + _CUT)]
+    assert kept and diff.startswith(kept + "\n")
+    # Filled: the next line would not have fit.
+    following = diff[len(kept) + 1 :].split("\n", 1)[0]
+    assert len(cut) + 1 + len(following) > 300
+    # A block with no fence gets none, and one with no line break is cut
+    # where it must be.
+    [plain] = script.issue_bodies(["x" * 500], 100)
+    assert plain == "x" * (100 - len(_CUT) - len("\n```")) + _CUT
+    # Nor does inline code that opens a line: a fence is three backticks.
+    [inline] = script.issue_bodies(["``ab``\n" * 100], 100)
+    assert inline == "\n".join(["``ab``"] * 5) + _CUT
+
+
+_bash_only = pytest.mark.skipif(
+    sys.platform == "win32", reason="the step runs in Linux's bash"
+)
+
+_FAKE_GH = """
+import json, sys
+args = sys.argv[1:]
+with open(LOG, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\\n")
+if args[:2] == ["issue", "list"]:
+    print(ISSUE)
+elif args[:2] == ["issue", "create"]:
+    print("https://github.com/o/r/issues/77")
+"""
+
+
+def _file_reports(tmp_path, reports, issue="", mutate="success"):
+    """Runs the report job's filing step over the legs' reports (each a list
+    of blocks), with a fake gh that answers with the open issue's number
+    (or none) and logs its calls; returns the step's result and the calls."""
+    (tmp_path / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "mutation.py", tmp_path / "scripts")
+    for leg, blocks in reports.items():
+        report = tmp_path / "mutation" / f"mutation-{leg}" / "new-survivors.json"
+        _write(report, json.dumps(blocks))
+    bin_dir = tmp_path / "bin"
+    log = tmp_path / "gh.jsonl"
+    source = _FAKE_GH.replace("LOG", repr(str(log))).replace("ISSUE", repr(issue))
+    gh = _write(bin_dir / "gh", f"#!{sys.executable}\n{source}")
+    python3 = _write(
+        bin_dir / "python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n'
+    )
+    for path in (gh, python3):
+        path.chmod(0o755)
+    [step] = [
+        s
+        for s in _workflow()["jobs"]["report"]["steps"]
+        if s.get("name", "").startswith("File new survivors")
+    ]
+    done = subprocess.run(
+        [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path / "runner"),
+            "RUN_URL": "https://run",
+            "MUTATE": mutate,
+            "PYTHON": "3.13",
+            "MUTMUT": "mutmut==3.10.0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = log.read_text("utf-8").splitlines() if log.exists() else []
+    return done, [json.loads(line) for line in lines]
+
+
+def _report(leg, count):
+    """A leg's report blocks, as report() writes them, of ``count``
+    survivors with a diff of 80 lines each."""
+    survivors = [
+        f"\n`mushin.{leg}.x_f__mutmut_{i}`\n\n```diff\n"
+        + "\n".join(f"+    value_{i}_{j} = {j}" for j in range(80))
+        + "\n```"
+        for i in range(count)
+    ]
+    return [f"### Mutation leg `{leg}`", "", f"{count} new survivor(s):", *survivors]
+
+
+def _body(call):
+    return call[call.index("--body") + 1]
+
+
+@_bash_only
+def test_a_short_report_opens_one_issue(tmp_path):
+    reports = {"helpers": _report("helpers", 2), "views": _report("views", 1)}
+    _, calls = _file_reports(tmp_path, reports)
+    [label, listed, created] = calls
+    assert label[:2] == ["label", "create"] and listed[:2] == ["issue", "list"]
+    assert created[:2] == ["issue", "create"]
+    body = _body(created)
+    for name in (
+        "helpers.x_f__mutmut_0",
+        "helpers.x_f__mutmut_1",
+        "views.x_f__mutmut_0",
+    ):
+        assert f"`mushin.{name}`" in body
+    assert "Triage:" in body and "(part" not in body
+
+
+@_bash_only
+@pytest.mark.parametrize("issue", ["", "12"])
+def test_a_long_report_is_filed_whole_over_several_comments(tmp_path, issue):
+    """Some 400 survivors are far more than one body holds. Cut short, the
+    report would drop those past the cut, which this week's state holds all
+    the same, so no later week would report them: each is filed once."""
+    reports = {"helpers": _report("helpers", 250), "views": _report("views", 150)}
+    assert len("\n".join(reports["helpers"] + reports["views"])) > 10 * 60000
+    _, calls = _file_reports(tmp_path, reports, issue=issue)
+    posts = calls[2:]
+    bodies = [_body(call) for call in posts]
+    n = len(bodies)
+    assert n > 1 and all(len(body) <= 65536 for body in bodies)
+    if issue:
+        assert posts[0][:3] == ["issue", "comment", issue]
+        assert bodies[0].startswith(f"Found again: https://run (part 1 of {n})\n")
+    else:
+        assert posts[0][:2] == ["issue", "create"]
+        assert f"https://run (part 1 of {n})\n" in bodies[0]
+    for i, call in enumerate(posts[1:], 2):
+        assert call[:3] == ["issue", "comment", issue or "77"]
+        assert _body(call).startswith(f"Continued: https://run (part {i} of {n})\n")
+    filed = "\n".join(bodies)
+    names = [
+        f"`mushin.{leg}.x_f__mutmut_{i}`"
+        for leg, count in (("helpers", 250), ("views", 150))
+        for i in range(count)
+    ]
+    assert all(filed.count(name) == 1 for name in names)
+    # In the report's order, though there are more than nine bodies.
+    assert [filed.index(name) for name in names] == sorted(
+        filed.index(name) for name in names
+    )
+
+
+@_bash_only
+def test_no_survivors_and_no_failed_leg_files_nothing(tmp_path):
+    done, calls = _file_reports(tmp_path, {})
+    assert calls == []
+    assert "No new survivors and no failed leg." in done.stdout
+
+
+@_bash_only
+@pytest.mark.parametrize("survivors", [0, 1])
+def test_a_failed_leg_is_filed_with_or_without_survivors(tmp_path, survivors):
+    reports = {"helpers": _report("helpers", 1)} if survivors else {}
+    _, calls = _file_reports(tmp_path, reports, issue="12", mutate="failure")
+    commented = calls[-1]
+    assert commented[:3] == ["issue", "comment", "12"]
+    # After a blank line, so it is not read as part of the last survivor.
+    note = "\n\nA leg failed before it could report; read the run log."
+    assert _body(commented).endswith(note)
 
 
 def test_the_mutation_workflow_runs_weekly_on_demand_and_on_its_own_changes():
@@ -385,7 +591,7 @@ def test_the_mutation_jobs_write_nothing_but_the_reports_issue():
     jobs = workflow["jobs"]
     assert "permissions" not in jobs["legs"]
     assert jobs["mutate"]["permissions"] == {"contents": "read", "actions": "read"}
-    assert jobs["report"]["permissions"] == {"issues": "write"}
+    assert jobs["report"]["permissions"] == {"contents": "read", "issues": "write"}
     # Only a run on main files issues; a pull request's run tries the leg.
     condition = jobs["report"]["if"]
     assert "github.ref == 'refs/heads/main'" in condition
