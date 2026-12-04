@@ -13,6 +13,7 @@ from omegaconf import DictConfig, ListConfig
 
 from ._extras import require_lightning
 from ._hydra import load_yaml as load_from_yaml
+from ._sweep_io import SNAPSHOT_CONFIG, SNAPSHOT_DIR
 
 if TYPE_CHECKING:
     from torch import nn
@@ -23,18 +24,24 @@ log = logging.getLogger(__name__)
 def _hydra_original_cwd() -> str | None:
     """Return Hydra's launch cwd if a run is active, else None.
 
-    Isolated for monkeypatching in tests. ``get_original_cwd`` raises only
-    when no run is active, which the check before it rules out; inside a run
-    any error it raises propagates, since falling back to the process cwd
-    there would give the job's own output dir, the wrong place
-    ``original_cwd`` exists to avoid.
+    Isolated for monkeypatching in tests. Inside a run, any error reading the
+    launch dir propagates, and a launch dir that is no string raises: falling
+    back to the process cwd there would give the job's own output dir, the
+    wrong place ``original_cwd`` exists to avoid. (Hydra's
+    ``get_original_cwd`` asserted the type, a check ``python -O`` strips.)
     """
-    from hydra.core.hydra_config import HydraConfig
-    from hydra.utils import get_original_cwd
+    from ._hydra import job_context
 
-    if HydraConfig.initialized():
-        return get_original_cwd()
-    return None
+    job = job_context()
+    if job is None:
+        return None
+    cwd = job.original_cwd
+    if not isinstance(cwd, str):
+        raise ValueError(
+            f"Hydra records the run's launch directory (hydra.runtime.cwd) as "
+            f"{cwd!r}, not a path"
+        )
+    return cwd
 
 
 def original_cwd() -> Path:
@@ -51,10 +58,12 @@ def original_cwd() -> Path:
     Raises
     ------
     Exception
-        Inside a Hydra run whose config cannot give the launch directory
-        (its ``hydra.runtime.cwd`` missing, say), what Hydra's
-        ``get_original_cwd`` raises: the process's working directory there
-        is the job's own output directory, the wrong place to anchor a path.
+        Inside a Hydra run whose config cannot give the launch directory:
+        what reading its ``hydra.runtime.cwd`` raises (OmegaConf's
+        ``MissingMandatoryValue`` when it is missing, say), or a
+        ``ValueError`` when it is no string. The process's working directory
+        there is the job's own output directory, the wrong place to anchor a
+        path.
     """
     launch = _hydra_original_cwd()
     return Path(launch) if launch is not None else Path.cwd()
@@ -213,7 +222,7 @@ def load_experiment(
 
     # first find all .hydra directories
     if search_path is None:
-        search_path = ".hydra"
+        search_path = SNAPSHOT_DIR
     hydra_dirs = sorted(Path(exp_path).absolute().glob(f"**/{str(search_path)}"))
 
     # For each file load metrics data
@@ -222,7 +231,7 @@ def load_experiment(
         # Save experiment configuration — load directly from the canonical
         # .hydra/config.yaml so that DDP rank configs (e.g. .pl_hydra_rank_*/
         # config.yaml) do not cause a silent cfg=None.
-        config_path = path / "config.yaml"
+        config_path = path / SNAPSHOT_CONFIG
         cfg = load_from_yaml(config_path) if config_path.exists() else None
 
         # Load metrics files. torch only where there is one to read: a run

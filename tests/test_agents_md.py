@@ -40,7 +40,7 @@ PATH_SUFFIXES = {
 }
 # Paths AGENTS.md names that a sweep or the docs build creates, so a clean
 # checkout lacks them.
-RUNTIME_PATHS = {"multirun/", "llms-full.txt"}
+RUNTIME_PATHS = {"multirun/", "multirun.yaml", ".hydra/", "llms-full.txt"}
 
 
 @cache

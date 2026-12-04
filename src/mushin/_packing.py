@@ -58,26 +58,20 @@ def pin_gpu_round_robin(num_gpus: int, job_index: int | None = None) -> int:
         raise ValueError(f"num_gpus must be >= 1; got {num_gpus}")
 
     if job_index is None:
-        from hydra.core.hydra_config import HydraConfig
-        from omegaconf import OmegaConf
+        from ._hydra import job_context
 
-        # HydraConfig.get() returns the HydraConf node itself, so the job lives at
-        # `.job` (as in Hydra's own `HydraConfig.get().job.name`), not under a
-        # `.hydra` wrapper. `job.num` is populated only by the --multirun sweep
-        # launcher; in single-run (plain @hydra.main) it stays MISSING even though
-        # HydraConfig is initialized. Catch both so the user gets this clear
-        # message instead of an opaque OmegaConf error.
-        no_index = RuntimeError(
-            "pin_gpu_round_robin: no Hydra multirun job index (hydra.job.num) is "
-            "available; it is set only inside a Hydra --multirun sweep, not in "
-            "single-run mode or outside Hydra. Pass job_index=... explicitly."
-        )
-        if not HydraConfig.initialized():
-            raise no_index
-        job = HydraConfig.get().job
-        if OmegaConf.is_missing(job, "num"):
-            raise no_index
-        job_index = int(job.num)
+        # `job.num` is set only by a --multirun sweep's launcher; in a single
+        # run (a plain @hydra.main) it stays MISSING although a job is running,
+        # and `JobContext.num` is None for both that and no job at all. Either
+        # way the user gets this message, not an opaque OmegaConf error.
+        job = job_context()
+        job_index = None if job is None else job.num
+        if job_index is None:
+            raise RuntimeError(
+                "pin_gpu_round_robin: no Hydra multirun job index (hydra.job.num) "
+                "is available; it is set only inside a Hydra --multirun sweep, not "
+                "in single-run mode or outside Hydra. Pass job_index=... explicitly."
+            )
 
     # Only torch's own CUDA state is checked, and a torch this process never
     # imported cannot have initialized CUDA: so read it from sys.modules

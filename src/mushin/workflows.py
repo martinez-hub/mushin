@@ -41,13 +41,25 @@ from ._hydra import (
     UnresolvedSweepDir,
     hydra_at_least_14,
     initialized,
+    job_context,
     job_return_value,
     launch,
+    subdir_depth,
     sweep_dir,
     zen_resolves,
 )
 from ._hydra import load_yaml as load_from_yaml
-from ._sweep_io import array_like, array_scalar
+from ._sweep_io import (
+    SNAPSHOT_CONFIG,
+    SNAPSHOT_HYDRA,
+    SNAPSHOT_OVERRIDES,
+    array_like,
+    array_scalar,
+    multirun_path,
+    read_multirun,
+    snapshot_job_dirs,
+    snapshot_path,
+)
 from ._validate import value_check
 
 # mushin's own, in place of hydra-zen's (`_zen`); `multirun` and `hydra_list`
@@ -1801,15 +1813,10 @@ def _current_group_choice(name: str) -> str | None:
     """The Hydra config-group option chosen for ``name`` in the current job
     (from ``runtime.choices``), or None when ``name`` is not a group axis or
     no Hydra context is active."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if HydraConfig.initialized():
-            choices = HydraConfig.get().runtime.choices
-            if name in choices and choices[name] is not None:
-                return str(choices[name])
-    except Exception:  # noqa: BLE001 - best-effort; fall back to the raw value
-        pass
+    job = job_context()
+    choices = None if job is None else job.choices
+    if choices is not None and choices.get(name) is not None:
+        return str(choices[name])
     return None
 
 
@@ -1885,34 +1892,19 @@ def _current_job_fields() -> tuple[int | None, dict | None]:
     task called directly), in a single run (whose job has no number), or when
     Hydra records no choices. The number alone still drives ``sample=``; the
     status sidecar records the two only together."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if not HydraConfig.initialized():
-            return None, None
-        hydra = HydraConfig.get()
-        num = hydra.job.num
-    except Exception:  # noqa: BLE001 - no job number
+    job = job_context()
+    num = None if job is None else job.num
+    if num is None:
         return None, None
-    if type(num) is not int:
-        return None, None
-    from ._hydra_yaml import hydra_choices
-
-    return num, hydra_choices(hydra)
+    return num, job.choices
 
 
 def _current_job_id() -> str | None:
     """The current Hydra job's ``job.id``, or None outside a Hydra job. A
     submitit launcher sets it to the scheduler's job id (an array task's is
     ``<array>_<task>``); other launchers set an id of their own."""
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if not HydraConfig.initialized():
-            return None
-        return _job_id_or_none(HydraConfig.get().job.id)
-    except Exception:  # noqa: BLE001 - no job id
-        return None
+    job = job_context()
+    return None if job is None else job.id
 
 
 def _submitit_job_record(job_id: str | None) -> dict | None:
@@ -2395,10 +2387,11 @@ def _write_run_snapshot(ret: JobReturn, cell_dir: Path, run_id: str | None) -> N
     by the run its snapshot names. Raises; each caller keeps its own guard."""
     from ._resume import snapshot_run_stamp
 
-    subdir = ret.hydra_cfg.hydra.output_subdir
-    if subdir is None:
+    existing = snapshot_path(
+        cell_dir, SNAPSHOT_HYDRA, ret.hydra_cfg.hydra.output_subdir
+    )
+    if existing is None:
         return
-    existing = cell_dir / str(subdir) / "hydra.yaml"
     _write_hydra_snapshot(ret, cell_dir, replace=snapshot_run_stamp(existing) != run_id)
 
 
@@ -2409,17 +2402,16 @@ def _write_hydra_snapshot(ret: JobReturn, cell_dir: Path, *, replace: bool) -> N
     kept unless ``replace``."""
     from omegaconf import OmegaConf
 
-    subdir = ret.hydra_cfg.hydra.output_subdir
-    if subdir is None:
+    snapshot = snapshot_path(cell_dir, output_subdir=ret.hydra_cfg.hydra.output_subdir)
+    if snapshot is None:
         return
-    snapshot = cell_dir / str(subdir)
-    if not replace and (snapshot / "hydra.yaml").exists():
+    if not replace and (snapshot / SNAPSHOT_HYDRA).exists():
         return
     snapshot.mkdir(parents=True, exist_ok=True)
     for name, node in (
-        ("config.yaml", ret.cfg),
-        ("hydra.yaml", ret.hydra_cfg),
-        ("overrides.yaml", OmegaConf.create(list(ret.overrides))),
+        (SNAPSHOT_CONFIG, ret.cfg),
+        (SNAPSHOT_HYDRA, ret.hydra_cfg),
+        (SNAPSHOT_OVERRIDES, OmegaConf.create(list(ret.overrides))),
     ):
         (snapshot / name).write_text(OmegaConf.to_yaml(node), encoding="utf-8")
 
@@ -2479,28 +2471,6 @@ def _remember_deadline(budget_id: str, deadline: float) -> None:
         del _BUDGET_DEADLINES[next(iter(_BUDGET_DEADLINES))]
 
 
-def _subdir_depth(hydra) -> int:
-    """How many levels below the sweep root `hydra.sweep.subdir` puts a job's
-    dir: 1 for Hydra's default (``${hydra.job.num}``), 2 for ``a_${a}/b_${b}``.
-
-    Counted on the resolved subdir when the config resolves it: a running
-    job's live config does, while a launched job's detached config cannot
-    resolve the job's own keys (``${a}``), so there the unresolved text is
-    counted instead. Climbing from a job dir needs no read of
-    `hydra.sweep.dir`, whose default holds a ``${now:...}``."""
-    try:
-        return max(len(Path(str(hydra.sweep.subdir)).parts), 1)
-    except Exception:  # noqa: BLE001 - not resolvable here: count the text
-        pass
-    try:
-        from omegaconf import OmegaConf
-
-        raw = OmegaConf.to_container(hydra.sweep, resolve=False)["subdir"]
-        return max(len(Path(str(raw)).parts), 1)
-    except Exception:  # noqa: BLE001 - no subdir at all: Hydra's default
-        return 1
-
-
 def _job_dir(job) -> Path:
     """A launched job's dir: the `working_dir` Hydra reports for it, resolved
     against the original cwd."""
@@ -2510,16 +2480,10 @@ def _job_dir(job) -> Path:
 def _cell_sweep_root() -> Path:
     """The sweep root of the cell running in this process: its dir, the cwd
     (Hydra chdirs into it, and every sidecar write in the runner relies on
-    that), climbed `_subdir_depth` levels. Outside a Hydra job (a runner
-    called directly), the cwd's parent."""
-    depth = 1
-    try:
-        from hydra.core.hydra_config import HydraConfig
-
-        if HydraConfig.initialized():
-            depth = _subdir_depth(HydraConfig.get())
-    except Exception:  # noqa: BLE001 - no usable job config: the default depth
-        pass
+    that), climbed `JobContext.subdir_depth` levels. Outside a Hydra job (a
+    runner called directly), the cwd's parent."""
+    job = job_context()
+    depth = 1 if job is None else job.subdir_depth
     cwd = Path.cwd()
     parents = cwd.parents
     return parents[min(depth, len(parents)) - 1] if parents else cwd
@@ -2574,7 +2538,7 @@ def _remove_budget_start(runner, jobs, working_dir) -> None:
 
     Only a runner a launcher pickled has workers that write the file, so the
     sequential launcher's run looks for none. The file sits in the sweep root,
-    `_subdir_depth` levels above every job dir; it is looked for by climbing
+    `subdir_depth` levels above every job dir; it is looked for by climbing
     from each distinct job-dir parent, at most one level further than that
     depth and never past ``working_dir``, rather than at a derived root, and
     the search stops at the first file found: its name holds the run's uuid,
@@ -2594,7 +2558,7 @@ def _remove_budget_start(runner, jobs, working_dir) -> None:
     for job in jobs:
         try:
             parent = _job_dir(job).parent
-            depth = _subdir_depth(job.hydra_cfg.hydra)
+            depth = subdir_depth(job.hydra_cfg.hydra)
         except Exception:  # noqa: BLE001 - a job without a hydra config
             continue
         if parent in seen:
@@ -4563,7 +4527,7 @@ class BaseWorkflow:
         """
         if not self._multirun_task_overrides:
             self._received_elements = {}
-            loaded = load_from_yaml(self.working_dir / "multirun.yaml")
+            loaded = read_multirun(self.working_dir)
             task = loaded.hydra.overrides.task
             raw = _raw_override_texts(task)
             # Only a sweep with an interpolated override, and only a workflow
@@ -4656,7 +4620,7 @@ class BaseWorkflow:
         if any(_ENV_READ.search(text) for text in raw):
             return True
         try:
-            texts = [(self.working_dir / "multirun.yaml").read_text(encoding="utf-8")]
+            texts = [multirun_path(self.working_dir).read_text(encoding="utf-8")]
             seen: set = set()
             for i, cell in enumerate(self.multirun_working_dirs or []):
                 choices = self._job_choices(i) or {}
@@ -4667,7 +4631,9 @@ class BaseWorkflow:
                 # Where the sweep keeps it (`hydra.output_subdir`); none
                 # kept reads as unreadable, so as reading the environment.
                 subdir = getattr(self, "output_subdir", None)
-                snapshot = Path(cell) / str(subdir) / "config.yaml"
+                snapshot = snapshot_path(cell, SNAPSHOT_CONFIG, subdir)
+                if snapshot is None:
+                    return True
                 texts.append(snapshot.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 - not readable: as if it did
             return True
@@ -4900,9 +4866,8 @@ class BaseWorkflow:
         own, errors = self._read_cell_overrides(i)
         if own is not None:
             return own
-        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
         warn_best_effort(
-            f"reload: the overrides of cell {str(snapshot.parent)!r} could not be "
+            f"reload: the overrides of cell {str(self.multirun_working_dirs[i])!r} could not be "
             f"read from overrides.yaml ({_error_line(errors[0])}) nor from "
             f"hydra.yaml ({_error_line(errors[1])}), so it is placed on an axis "
             "whose override holds an interpolation by the value its record holds: "
@@ -4931,8 +4896,11 @@ class BaseWorkflow:
         jobs = getattr(self, "jobs", None)
         if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
             return list(jobs[i].overrides), []
-        snapshot = self.multirun_working_dirs[i] / str(self.output_subdir)
-        return job_override_texts(snapshot)
+        return job_override_texts(
+            snapshot_path(
+                self.multirun_working_dirs[i], output_subdir=self.output_subdir
+            )
+        )
 
     def _own_grid_keys(self, judged: list) -> dict[int, str | None]:
         """``{job index: grid key}`` of each job dir no record of which
@@ -5011,7 +4979,7 @@ class BaseWorkflow:
         in the grid's order (`_sweep_job_texts`, of the sweep's
         multirun.yaml): what a job's own override is matched against, as
         text (`_own_grid_keys`, `_received_coordinates`)."""
-        loaded = load_from_yaml(self.working_dir / "multirun.yaml")
+        loaded = read_multirun(self.working_dir)
         return {
             name: [f"{key}={text}" for text in texts]
             for name, (key, texts) in _sweep_job_texts(
@@ -7388,7 +7356,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             return dict(self._target_dir_multirun_overrides)
         assert self.output_subdir is not None
 
-        multirun_cfg = self.working_dir / "multirun.yaml"
+        multirun_cfg = multirun_path(self.working_dir)
         # Cached only once every dir has been read: a read that raises
         # partway must not leave a part of the dirs to be returned next time.
         found: defaultdict[str, list[Any]] = defaultdict(list)
@@ -7405,7 +7373,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
         for d in dirs:
             job_overrides = load_from_yaml(
-                Path(d) / f"{self.output_subdir}/overrides.yaml"
+                snapshot_path(d, SNAPSHOT_OVERRIDES, self.output_subdir)
             )
             overrides = _override_texts(job_overrides, job_overrides)
             output = self._parse_overrides(overrides)
@@ -7784,9 +7752,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         stamps = self._run_stamps
         loaded = bool(stamps) and len(stamps) == len(dirs)
         snapshot = (
-            dir_ / f"{self.output_subdir}/hydra.yaml"
-            if loaded and self.output_subdir is not None
-            else None
+            snapshot_path(dir_, SNAPSHOT_HYDRA, self.output_subdir) if loaded else None
         )
         return judge_record(dir_, snapshot, latest_run=self._latest_run_id)
 
@@ -7871,7 +7837,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._hydra_yaml import hydra_run_stamp
         from ._sweep_io import latest_run_dirs
 
-        multirun_cfg = load_from_yaml(self.working_dir / "multirun.yaml")
+        multirun_cfg = read_multirun(self.working_dir)
         self.output_subdir = multirun_cfg.hydra.output_subdir
 
         # The latest run's job dirs only (`latest_run_dirs`): an earlier run
@@ -7882,7 +7848,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         latest_run = hydra_run_stamp(multirun_cfg)
         job_dirs = latest_run_dirs(
             self.working_dir,
-            [x.parent for x in self.working_dir.glob(f"**/*/{self.output_subdir}")],
+            snapshot_job_dirs(self.working_dir, self.output_subdir),
             output_subdir=self.output_subdir,
             run_id=latest_run,
         )
@@ -7916,7 +7882,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._hydra_yaml import hydra_job_fields, load_hydra_record
         from ._resume import sidecar_state
 
-        hydra_yamls = [d / f"{self.output_subdir}/hydra.yaml" for d in job_dirs]
+        hydra_yamls = [
+            snapshot_path(d, SNAPSHOT_HYDRA, self.output_subdir) for d in job_dirs
+        ]
         # A record that does not stand (a late record of another run) keys
         # nothing: its dir is keyed by its snapshot, as the views key it.
         states = [
@@ -7942,7 +7910,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         cfgs = []
         for dir_ in job_dirs:
             # Ensure we load saved YAML configurations for each job (in hydra.job.output_subdir)
-            cfg_file = dir_ / f"{self.output_subdir}/config.yaml"
+            cfg_file = snapshot_path(dir_, SNAPSHOT_CONFIG, self.output_subdir)
             if not cfg_file.exists():
                 raise FileNotFoundError(
                     f"{cfg_file} not found; the sweep directory is incomplete or "
@@ -8122,11 +8090,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # keyed by its own overrides takes the key of the entry naming it.
             if job_key is not None:
                 job_keys[key] = job_key
-            snapshot = (
-                None
-                if self.output_subdir is None
-                else dir_ / f"{self.output_subdir}/hydra.yaml"
-            )
+            snapshot = snapshot_path(dir_, SNAPSHOT_HYDRA, self.output_subdir)
             if another_runs:
                 # Its job died before its first record, or a late job of an
                 # earlier run wrote over it. The manifest knows how it ended
@@ -8452,7 +8416,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if self.output_subdir is None:
             return None  # no snapshot to tell a dead job by
         dir_ = (self.multirun_working_dirs or ())[i]
-        snapshot = dir_ / f"{self.output_subdir}/hydra.yaml"
+        snapshot = snapshot_path(dir_, SNAPSHOT_HYDRA, self.output_subdir)
         return read_without_record(*manifest, dir_, snapshot, key=key)
 
     def _cells_without_result(self, judged: list) -> dict[int, str]:
