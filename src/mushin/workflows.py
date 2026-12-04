@@ -359,6 +359,70 @@ def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
     return None
 
 
+@dataclasses.dataclass
+class _ChdirField:
+    """Hydra's own type for ``hydra.job.chdir`` (``Optional[bool]``), which
+    `_job_chdir` reads a caller's value through, so it takes a value as the
+    job's config does (``true``, ``1``, ``'yes'``)."""
+
+    chdir: bool | None = None
+
+
+def _job_chdir(overrides: Sequence[str]) -> tuple[bool, str | None]:
+    """``(given, refusal)`` for ``hydra.job.chdir`` among a sweep's
+    ``overrides``: whether one of them sets it, and why `run()` refuses the
+    sweep (None when it does not).
+
+    Each cell's job writes its record and metrics in its working directory,
+    which is the cell's own only under Hydra's chdir: from ``version_base``
+    1.2 Hydra leaves it off, so `run()` sets it, and refuses an override
+    that would leave a job in the launch directory, where every cell would
+    write over the others' files. Each override is read as Hydra's parser
+    reads it, so ``+``, ``++`` and ``~`` name the key too, and its value as
+    the job's config takes it; one that does not parse is left to
+    ``launch``, which raises Hydra's own error for it."""
+    from hydra.errors import HydraException
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    given = False
+    for raw in overrides:
+        try:
+            (override,) = _override_parser().parse_overrides([raw])
+        except HydraException:
+            continue
+        if override.key_or_group != "hydra.job.chdir":
+            continue
+        given = True
+        if override.is_delete():
+            what = "deletes it"
+        elif override.is_sweep_override():
+            what = "sweeps it"
+        else:
+            try:
+                node = OmegaConf.merge(
+                    OmegaConf.structured(_ChdirField), {"chdir": override.value()}
+                )
+                if OmegaConf.is_interpolation(node, "chdir"):
+                    what = "leaves it to an interpolation, unknown before launch"
+                elif node.chdir is not True:
+                    what = f"sets it to {node.chdir}"
+                else:
+                    continue
+            except OmegaConfBaseException:
+                what = "gives it a value that is no bool"
+        return given, (
+            f"run() refuses the override {raw!r}, which {what}: each cell's "
+            "job writes its record and metrics in its working directory, "
+            "which is the cell's own only under hydra.job.chdir=true; "
+            "without it every cell would write into the directory the sweep "
+            "was launched from, over the others' files. Leave the override "
+            "out (run() sets hydra.job.chdir=true itself); a task that needs "
+            "the launch directory reads it with mushin.original_cwd()."
+        )
+    return given, None
+
+
 def _composed_for_launch(
     cfg: Any,
     overrides: list[str],
@@ -5403,9 +5467,12 @@ class BaseWorkflow:
             default and `None` are not passed to Hydra (1.4 has only its own
             defaults); an explicit version is, so Hydra warns, and raises for
             one it no longer supports, such as "1.1".
-            Regardless of `version_base`, `run` sets ``hydra.job.chdir=True``
-            (unless you override it); each job runs in its own working
-            directory, which the workflow's metrics sidecars depend on.
+            Regardless of `version_base`, each job runs in its own working
+            directory, where it writes its cell's record and metrics: `run`
+            sets ``hydra.job.chdir=True``, and refuses an override that sets
+            it to anything else (false, null, a sweep, a delete) before
+            launching. A task reads the launch directory with
+            `mushin.original_cwd`.
 
         to_dictconfig: bool (default: False)
             If ``True``, convert a ``dataclasses.dataclass`` to a ``omegaconf.DictConfig``. Note, this
@@ -5664,12 +5731,15 @@ class BaseWorkflow:
                     stacklevel=2,
                 )
 
-        # The workflow depends on Hydra changing the working directory per job
-        # at runtime: each job writes and reads its metrics sidecar in its own
-        # chdir'd directory. Under version_base >= 1.2 that is off by default,
-        # so set `hydra.job.chdir=True` explicitly. A caller who passes their
-        # own `hydra.job.chdir` override wins.
-        if not any(o.split("=", 1)[0] == "hydra.job.chdir" for o in launch_overrides):
+        # Each job writes its record and metrics in its working directory,
+        # the cell's own only under Hydra's chdir, which version_base >= 1.2
+        # leaves off: set it, and refuse (a dry run too) an override that
+        # would turn it off, delete it or sweep it (`_job_chdir`). A caller's
+        # own `hydra.job.chdir=true` is kept as given.
+        chdir_given, chdir_refusal = _job_chdir(launch_overrides)
+        if chdir_refusal is not None:
+            raise ValueError(chdir_refusal)
+        if not chdir_given:
             launch_overrides.append("hydra.job.chdir=True")
 
         # Catch a typo'd override name BEFORE launching. mushin deliberately

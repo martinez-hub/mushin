@@ -3492,3 +3492,97 @@ def test_the_basic_launcher_writes_no_job_entry(tmp_path):
     for cell in ("0", "1"):
         record = json.loads((tmp_path / cell / "mushin_cell_status.json").read_text())
         assert "submitit" not in record
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        pytest.param("hydra.job.chdir=false", id="false"),
+        pytest.param("hydra.job.chdir=False", id="False"),
+        pytest.param("+hydra.job.chdir=false", id="plus"),
+        pytest.param("++hydra.job.chdir=false", id="force-add"),
+        pytest.param("hydra.job.chdir=null", id="null"),
+        pytest.param("hydra.job.chdir=0", id="zero"),
+        pytest.param("~hydra.job.chdir", id="delete"),
+        pytest.param("hydra.job.chdir=true,false", id="sweep"),
+        pytest.param("hydra.job.chdir=${oc.env:CHDIR}", id="interpolation"),
+        pytest.param("hydra.job.chdir=nope", id="no-bool"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry-run"])
+def test_run_refuses_a_chdir_override_other_than_true(tmp_path, override, dry_run):
+    """Each cell's job writes its record and metrics in its working
+    directory, its own only under Hydra's chdir. Before, run() kept a
+    caller's ``hydra.job.chdir=false`` (every cell then wrote into the
+    launch directory, over the others' files), and took ``++``/``~``
+    spellings for none of the caller's, appending its own after them. Each
+    is refused before anything is launched, in a dry run too."""
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            return dict(val=float(seed))
+
+    import mushin.workflows as _wf_mod
+
+    launched = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_wf_mod, "launch", lambda *a, **k: launched.append(k))
+        with pytest.raises(ValueError, match="hydra.job.chdir=true") as caught:
+            W().run(
+                seed=multirun([0, 1]),
+                working_dir=str(tmp_path / "d"),
+                overrides=[override],
+                dry_run=dry_run,
+            )
+    assert repr(override) in str(caught.value)
+    assert "mushin.original_cwd()" in str(caught.value)
+    assert launched == []
+    assert not (tmp_path / "d").exists()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        pytest.param("hydra.job.chdir=True", id="True"),
+        pytest.param("hydra.job.chdir=true", id="true"),
+        pytest.param("++hydra.job.chdir=true", id="force-add"),
+        pytest.param("hydra.job.chdir=1", id="one"),
+        pytest.param("hydra.job.chdir='yes'", id="yes"),
+    ],
+)
+def test_run_keeps_a_chdir_override_hydra_reads_as_true(tmp_path, override):
+    """A caller's own spelling of true is the one Hydra receives, not
+    followed by run()'s, and each cell runs and writes in its own dir."""
+    import os
+
+    seen = {}
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            seen[seed] = os.getcwd()
+            return dict(val=float(seed))
+
+    import mushin.workflows as _wf_mod
+
+    captured = {}
+    orig_launch = _wf_mod.launch
+
+    def _spy_launch(*args, **kwargs):
+        captured["overrides"] = list(kwargs.get("overrides", []))
+        return orig_launch(*args, **kwargs)
+
+    wf = W()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_wf_mod, "launch", _spy_launch)
+        wf.run(
+            seed=multirun([0, 1]),
+            working_dir=str(tmp_path / "d"),
+            overrides=[override],
+        )
+    assert [o for o in captured["overrides"] if "hydra.job.chdir" in o] == [override]
+    assert {Path(d).resolve() for d in seen.values()} == {
+        (tmp_path / "d" / str(n)).resolve() for n in (0, 1)
+    }
+    assert wf.to_xarray()["val"].values.tolist() == [0.0, 1.0]
