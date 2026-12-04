@@ -10,9 +10,15 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+import torch
 from torchmetrics import Metric as TorchMetric
 
-from mushin.benchmark._aggregate import to_dataset
+from mushin.benchmark._aggregate import (
+    check_method_names,
+    check_metric_names,
+    to_dataset,
+)
+from mushin.benchmark._inference import _as_float, _as_float64
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _CORRECTIONS,
@@ -60,14 +66,92 @@ def _accepts_seed(m) -> bool:
         return False
 
 
-def _to_scalar(v) -> float:
-    """Reduce a metric value to one float. A scalar passes through; a per-example
+class _Whole:
+    """A bytearray or memoryview held as one element: numpy reads either,
+    nested in a list too, as an array of its byte codes, so
+    ``[bytearray(b"5")]`` would score 53, the code of the character."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self) -> str:
+        return repr(self.value)
+
+
+def _prepared(v):
+    """``v`` ready for ``np.asarray(..., dtype=object)``, through lists and
+    tuples: each real tensor a float64 numpy array, each bytearray or
+    memoryview a `_Whole`, each numpy datetime, timedelta or void array a
+    list of its numpy scalars. numpy reads a tensor through ``.numpy()``,
+    which has no bfloat16, so a bf16 tensor anywhere in ``v`` made it raise;
+    float64 holds every real dtype's values exactly. A datetime64 or
+    timedelta64 array made an object array of plain ints (its count of
+    nanoseconds, say), which would pass for numbers, and a void array one
+    of bytes, which `compare_scores` would read as text; their scalars keep
+    their type, so `_as_float` refuses them (a structured one too). A masked
+    element has no value: a real masked array becomes its values with NaN
+    under the mask, as `_as_float` reads a masked element, where astype and
+    a masked mean dropped it (so one system's mean left an item out) or the
+    data under the mask was read."""
+    if isinstance(v, torch.Tensor) and not v.is_complex():
+        return v.detach().to("cpu", torch.float64).numpy()
+    if isinstance(v, np.ma.MaskedArray) and (v.dtype.kind in "mM" or v.dtype.names):
+        # A time or a record is no number, masked or not: its data's
+        # scalars, which `_as_float` refuses, as it refuses the masked value.
+        return _prepared(v.data)
+    if isinstance(v, np.ma.MaskedArray):
+        if v.dtype.kind in "biuf":  # bool, int, float: NaN under the mask
+            return v.astype(np.promote_types(v.dtype, np.float16)).filled(np.nan)
+        if v.ndim == 0:
+            return np.nan if np.ma.getmaskarray(v) else _prepared(v.data[()])
+        return [_prepared(v[i]) for i in range(len(v))]  # np.ma.masked: NaN
+    if isinstance(v, np.ndarray) and v.dtype.kind in "mMV":
+        return [_prepared(x) for x in v] if v.ndim else v[()]
+    if isinstance(v, (list, tuple)):
+        return [_prepared(x) for x in v]
+    if isinstance(v, (bytearray, memoryview)):
+        return _Whole(v)
+    return v
+
+
+def _to_scalar(v, name: str) -> float:
+    """Reduce the value a torchmetrics metric computed for data variable
+    ``name`` to one float. A scalar passes through; a per-example
     sequence/tensor (e.g. `BERTScore` returns per-prediction precision/recall/f1)
     is averaged over examples (the same reduction applied to plain-callable
-    scores) instead of raising on `float()` of a multi-element tensor."""
-    if hasattr(v, "detach"):  # torch tensor -> CPU numpy
-        v = v.detach().cpu().numpy()
-    arr = np.asarray(v, dtype=float)
+    scores) instead of raising on `float()` of a multi-element tensor.
+
+    Each element must be a number by `_as_float`'s rule, as a plain
+    callable's score must, or this raises TypeError naming it:
+    ``np.asarray(v, dtype=float)`` scored text as the number it spells,
+    ``None`` as NaN and a bytearray as its byte codes. A finite number past
+    float64's range raises OverflowError naming it, as `_as_float` refuses
+    it."""
+
+    def too_large(x, why: str) -> str:
+        return f"metric {name!r} computed {v!r}, which holds {x!r}: {why}"
+
+    held = _prepared(v)
+    if isinstance(held, np.ndarray) and held.dtype.kind in "biuf":  # bool, int, float
+        # As _as_float reads one: a longdouble beyond float64's range raises
+        # OverflowError rather than averaging as an infinity.
+        arr = _as_float64(held, where=lambda at, x, why: too_large(x, why))
+    else:  # anything else element by element
+        values = []
+        for x in np.asarray(held, dtype=object).reshape(-1):
+            try:
+                values.append(_as_float(x.value if isinstance(x, _Whole) else x))
+            except TypeError as e:
+                raise TypeError(
+                    f"metric {name!r} computed {v!r}, which holds {x!r}, not a "
+                    "number; a torchmetrics metric must compute a number, or a "
+                    "sequence of numbers to average"
+                ) from e
+            except OverflowError as e:
+                raise OverflowError(too_large(x, str(e))) from e
+        arr = np.asarray(values, dtype=np.float64)
     return float(arr.mean()) if arr.size else float("nan")
 
 
@@ -87,11 +171,12 @@ def _score_one(
         value = m.compute()
         base = name if name is not None else _snake(type(m).__name__)
         if isinstance(value, dict):
-            return {
-                (f"{base}_{k}" if name is not None else str(k)): _to_scalar(v)
-                for k, v in value.items()
-            }, {}
-        return {base: _to_scalar(value)}, {}
+            # Keys are written as text below: two that read alike would
+            # overwrite one another.
+            check_metric_names(value)
+            names = {k: f"{base}_{k}" if name is not None else str(k) for k in value}
+            return {names[k]: _to_scalar(v, names[k]) for k, v in value.items()}, {}
+        return {base: _to_scalar(value, base)}, {}
     # plain callable: mean of per-example scores. Pass the trial seed if the metric
     # accepts one (e.g. llm_judge), so a stochastic judge is tied to the run.
     base = name if name is not None else "score"
@@ -99,7 +184,9 @@ def _score_one(
     scores = []
     for i, (o, r) in enumerate(zip(outputs, refs, strict=True)):
         try:
-            scores.append(float(m(o, r, seed=seed) if pass_seed else m(o, r)))
+            # _as_float, as for a battery metric: a score returned as a
+            # one-element array or list is that one number.
+            scores.append(_as_float(m(o, r, seed=seed) if pass_seed else m(o, r)))
         except Exception as e:
             msg = f"metric {base!r} failed on example {i}: {e}"
             try:
@@ -131,8 +218,9 @@ def _score(
         scored, per_item = _score_one(name, m, outputs, refs, seed)
         # A dict-returning metric expands to `<name>_<subkey>`, which can collide
         # with another battery entry (e.g. {"squad": SQuAD(), "squad_f1": ...}).
-        # Silently overwriting would report the wrong metric, so reject it.
-        clash = row.keys() & scored.keys()
+        # Silently overwriting would report the wrong metric, so reject it. By
+        # str(): the comparison table names metrics so, so 1 and "1" clash too.
+        clash = {str(k) for k in row} & {str(k) for k in scored}
         if clash:
             raise ValueError(
                 f"metric battery produced colliding output name(s) "
@@ -203,8 +291,11 @@ def compare_llms(
     # before any (possibly token-spending) system calls or cache writes.
     _check_test(test)
     _check_correction(correction)
+    check_method_names(systems)
     if isinstance(metric, dict) and not metric:
         raise ValueError("`metric` battery is empty; provide at least one metric")
+    if isinstance(metric, dict):
+        check_metric_names(metric)
     _check_item_bootstrap(item_bootstrap)
     inputs, refs = _normalize_examples(data)
     if not inputs:
@@ -363,6 +454,102 @@ def _attach_item_bootstrap(
     return out
 
 
+def _score_array(name: str, raw) -> np.ndarray:
+    """The scores ``compare_scores`` was given for system ``name``, as a 1-D or
+    2-D float64 array of the shape they were given in; any other shape raises
+    ValueError.
+
+    Each score must be a number by `_as_float`'s rule, or numeric text (a
+    ``str`` or ``bytes``, as a CSV's columns hold) read with ``float()``.
+    Anything else raises TypeError naming the system and the item:
+    ``np.asarray(raw, dtype=float)`` read a bytearray as its byte codes, a
+    complex number as its real part, a timedelta64 as its count of units
+    and None as NaN. Text ``float()`` cannot read raises ValueError, as it
+    did, and a finite number beyond float64's range (an int, a longdouble, a
+    Decimal, or text such as "1e400", which ``float()`` reads as inf)
+    OverflowError naming the system and the item, as ``float()`` of such an
+    int raises one. Text that spells an infinity ("inf") is read as one, and
+    refused with NaN by the caller."""
+    held = _prepared(raw)
+    # A numeric array (bool, int, float) is read as it is.
+    fast = isinstance(held, np.ndarray) and held.dtype.kind in "biuf"
+    cells = held if fast else np.asarray(held, dtype=object)
+    if cells.ndim == 0:
+        raise ValueError(
+            f"scores for {name!r} is a scalar; pass a sequence of per-item "
+            "scores (1-D) or an (n_runs, n_items) array"
+        )
+    if cells.ndim > 2:
+        raise ValueError(
+            f"scores for {name!r} must be 1-D (one run) or 2-D "
+            f"(n_runs x n_items), got shape {cells.shape}"
+        )
+
+    def item(at) -> str:
+        return f"item {at[0]}" if len(at) == 1 else f"run {at[0]}, item {at[1]}"
+
+    def too_large(x, where: str) -> str:
+        return (
+            f"scores for {name!r} hold {x!r} at {where}, which is too large to "
+            "convert to float"
+        )
+
+    if fast:
+        # As _as_float reads one: a longdouble beyond float64's range raises
+        # OverflowError, not the NaN-or-infinite ValueError below, which
+        # would call a finite score infinite.
+        return _as_float64(held, where=lambda at, x, why: too_large(x, item(at)))
+    out = np.empty(cells.shape, dtype=np.float64)
+    for at, x in np.ndenumerate(cells):
+        where = item(at)
+        if isinstance(x, np.ndarray) and x.ndim == 0:
+            # A 0-d array (a 0-d tensor, as _prepared gives it) stays one
+            # object in an object array: it is the score it holds.
+            x = x[()]
+        if isinstance(x, (list, tuple, np.ndarray)):
+            # numpy nests regular sequences into dimensions; one left as an
+            # element means the runs differ in length, or a score is itself
+            # a sequence.
+            raise ValueError(
+                f"scores for {name!r} hold {x!r} at {where}: the runs are not of "
+                "one length, or a score is a sequence; pass one number per item"
+            )
+        if isinstance(x, (str, bytes)):
+            try:
+                out[at] = float(x)
+            except ValueError as e:
+                raise ValueError(
+                    f"scores for {name!r} hold {x!r} at {where}, text float() "
+                    "does not read as a number"
+                ) from e
+            # float() reads "1e400" as inf, as it reads a longdouble or a
+            # Decimal past float64's range: refused alike. Text that spells
+            # an infinity is one, refused as NaN or infinite by the caller.
+            if np.isinf(out[at]) and not _spells_infinity(x):
+                raise OverflowError(too_large(x, where))
+            continue
+        try:
+            out[at] = _as_float(x.value if isinstance(x, _Whole) else x)
+        except TypeError as e:
+            raise TypeError(
+                f"scores for {name!r} hold {x!r} at {where}, which is not a "
+                "number; a score is a number, or text float() reads as one "
+                "(as a CSV's columns hold)"
+            ) from e
+        except OverflowError as e:
+            raise OverflowError(too_large(x, where)) from e
+    return out
+
+
+def _spells_infinity(text: str | bytes) -> bool:
+    """Whether ``text``, which float() reads as an infinity, spells one
+    (``"inf"``, ``"-Infinity"``), rather than a finite number past float64's
+    range (``"1e400"``)."""
+    if isinstance(text, bytes):
+        text = text.decode("ascii", "replace")
+    return text.strip().lstrip("+-").lower() in ("inf", "infinity")
+
+
 def compare_scores(
     scores: dict[str, Any],
     *,
@@ -391,6 +578,20 @@ def compare_scores(
     Every system must cover the *same* items in the *same order*: item ``i`` of
     one system is paired with item ``i`` of another. Call once per metric.
 
+    Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+    holds it (``"0.8"``, ``b"0.8"``), which is read with ``float()``. Anything
+    else (``None``, a complex number, a datetime or timedelta, a bytearray)
+    raises ``TypeError`` naming the system and the item; text ``float()``
+    cannot read, and a NaN or infinite score, raise ``ValueError``. A
+    ``np.longdouble`` score is read as the nearest float64; a finite number
+    beyond float64's range (``10**400``, ``np.longdouble("1e400")``,
+    ``Decimal("1e400")``, or the text ``"1e400"``) raises ``OverflowError``
+    naming the system and the item, as ``float()`` of such an int raises
+    one, rather than being read as infinite. A masked element (of a numpy
+    ``MaskedArray``) has no value: it reads as NaN, and is refused, rather
+    than left out of its system's mean, which would break the pairing of
+    items across systems.
+
     ``clusters`` names each item's group; the item-level bootstrap then draws
     whole groups, so items of one group are resampled together. Supply it when
     items are grouped (several questions per passage), or the interval will be
@@ -409,17 +610,7 @@ def compare_scores(
 
     arrays: dict[str, np.ndarray] = {}
     for name, raw in scores.items():
-        arr = np.asarray(raw, dtype=float)
-        if arr.ndim == 0:
-            raise ValueError(
-                f"scores for {name!r} is a scalar; pass a sequence of per-item "
-                "scores (1-D) or an (n_runs, n_items) array"
-            )
-        if arr.ndim > 2:
-            raise ValueError(
-                f"scores for {name!r} must be 1-D (one run) or 2-D "
-                f"(n_runs x n_items), got shape {arr.shape}"
-            )
+        arr = _score_array(name, raw)
         if arr.ndim == 1:
             arr = arr[np.newaxis, :]
         if arr.size == 0:

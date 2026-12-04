@@ -235,3 +235,314 @@ def test_statistics_guide_quotes_the_warnings_the_code_emits():
         underpowered_warnings(compare_methods, separated(3, 6), alpha=ALPHA)[0],
     ]
     assert quoted == emitted
+
+
+# --- Other pages pinned to the code ------------------------------------------
+# These were checks inside the tests of the code they describe, which CI's
+# `test` job runs and a docs-only PR skips. Here they run in the docs job too.
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_the_resilience_guide_shows_the_lightning_recipe():
+    """#368: the recipe that tests/test_resume.py runs
+    (test_the_guides_lightning_recipe_resumes_from_its_checkpoint), which
+    writes `last.ckpt` where `last_ckpt` looks."""
+    guide = (ROOT / "docs" / "guides" / "resilience.md").read_text(encoding="utf-8")
+    assert "ModelCheckpoint(dirpath=mushin_resume.dir, save_last=True)" in guide
+
+
+def test_the_workflows_guide_quotes_the_yaml_limits():
+    from mushin._hydra import YAML_MAX_NESTING, YAML_READ_NODE_LIMIT
+
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert f"limit of {YAML_READ_NODE_LIMIT:,} nodes" in guide
+    assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
+
+
+def test_the_workflows_guide_gives_the_job_log_override_a_test_runs():
+    """The override the workflows guide gives to write a job's log in UTF-8
+    ("Your own logging") is, as written there, the one that
+    tests/test_regressions_launchers_misc.py runs under a non-UTF-8 locale
+    on both Hydras (test_the_documented_ways_write_a_job_log_in_utf8, whose
+    `_JOB_LOG_UTF8` it is): the guide once gave one without `+`, which
+    fails on both, the handler having no `encoding` key."""
+    import ast
+
+    tests = ROOT / "tests" / "test_regressions_launchers_misc.py"
+    [override] = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(tests.read_text(encoding="utf-8")).body
+        if isinstance(node, ast.Assign)
+        and [getattr(target, "id", None) for target in node.targets]
+        == ["_JOB_LOG_UTF8"]
+    ]
+    assert override == "+hydra.job_logging.handlers.file.encoding=utf-8"
+    guide = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    assert f'overrides=["{override}"]' in guide
+
+
+def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
+    """The docs name the prompt and the resource as the server registers them,
+    in the forms each page uses (the MCP guide and llms.txt name them, the
+    For AI agents page shows Claude Code's slash command and @-mention).
+    Claude Code builds those from the name given to `claude mcp add`, which
+    the MCP guide's setup line fixes, not from the server's own name."""
+    import anyio
+    from mcp import Client
+
+    from mushin.mcp.server import create_server
+
+    server = create_server(root=tmp_path)
+
+    async def listed():
+        async with Client(server, raise_exceptions=True) as client:
+            return await client.list_prompts(), await client.list_resources()
+
+    prompts, resources = anyio.run(listed)
+    [prompt_name] = [p.name for p in prompts.prompts]
+    [resource_uri] = [str(r.uri) for r in resources.resources]
+    mcp_guide = (ROOT / "docs/guides/mcp.md").read_text(encoding="utf-8")
+    [client_name] = re.findall(r"^claude mcp add (\S+) ", mcp_guide, re.M)
+    assert client_name == server.name  # one name everywhere
+    expected = {
+        "docs/guides/mcp.md": (
+            f"`{prompt_name}`",
+            f"`{resource_uri}`",
+            f"/{client_name}:{prompt_name} (MCP)",
+        ),
+        "docs/llms.txt": (f"`{prompt_name}`", f"`{resource_uri}`"),
+        "docs/for-agents.md": (
+            f"/{client_name}:{prompt_name} (MCP)",
+            f"@{client_name}:{resource_uri}",
+        ),
+    }
+    for page, names in expected.items():
+        text = (ROOT / page).read_text(encoding="utf-8")
+        for name in names:
+            assert name in text, (page, name)
+
+
+LLM_GUIDE = ROOT / "docs" / "guides" / "llm.md"
+
+# How the LLM guide states what `parse_score` does with a judge reply, in
+# its section on the default parse, prose flattened to one line:
+#
+# - `X` reads N (or `still reads N`), and a list `A`, `B` and `C` read N;
+# - `X` is refused, and a list `A`, `B` and `C` are refused;
+# - each reply in parentheses after "refused" in the same sentence, as in
+#   "is refused (`A`, `B`)", unless it reads N there;
+# - a table row: | `X` | N | or | `X` | refused |.
+#
+# A reply of several lines is `A` then `B`, `A` over `B` and `C`, or `A`
+# with `B` on the next. A list is joined by `, `, `, and`, `, or`, `and` or
+# `or`; a `;` ends one.
+_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
+_READS = re.compile(r"\A,? (?:still )?reads? (\d+(?:\.\d+)?)\b")
+_ARE_REFUSED = re.compile(r"\A (?:is|are) refused\b")
+_LIST = re.compile(r"\A(?:, |, and |, or | and | or )\Z")
+_ROW = re.compile(r"^\|\s*(`.*`)\s*\|\s*(refused|\d+(?:\.\d+)?)\s*\|\s*$")
+_SENTENCE_END = re.compile(r'\."?(?=\s|\Z)')
+
+
+def _spans(flat: str) -> tuple[list[str], list[str]]:
+    """The code spans of ``flat`` (Markdown's: one space stripped from each
+    end of a span that has both), and the prose before each and after the
+    last."""
+    codes, texts, at = [], [], 0
+    for m in _SPAN.finditer(flat):
+        code = m[2]
+        if code.startswith(" ") and code.endswith(" ") and code.strip():
+            code = code[1:-1]
+        texts.append(flat[at : m.start()])
+        codes.append(code)
+        at = m.end()
+    return codes, [*texts, flat[at:]]
+
+
+def _replies(codes: list[str], texts: list[str]) -> list[tuple[str, int, int]]:
+    """Each reply the spans state, with its first and last span: `A` then
+    `B`, `A` over `B` and `C`, `A` with `B` on the next are one reply."""
+    out, k = [], 0
+    while k < len(codes):
+        first, lines = k, [codes[k]]
+        while k + 1 < len(codes):
+            between = texts[k + 1]
+            if between in (" then ", " over ") or (
+                between == " with " and texts[k + 2].startswith(" on the next")
+            ):
+                lines.append(codes[k + 1])
+                k += 1
+                if (
+                    between == " over "
+                    and k + 1 < len(codes)
+                    and texts[k + 1] == " and "
+                ):
+                    lines.append(codes[k + 1])
+                    k += 1
+            else:
+                break
+        out.append(("\n".join(lines), first, k))
+        k += 1
+    return out
+
+
+def _in_refused_parentheses(codes: list[str], texts: list[str]) -> list[bool]:
+    """For each span, whether it lies in parentheses opened after the word
+    `refused` in the same sentence."""
+    inside, stack, refused = [], [], False
+    for k, text in enumerate(texts):
+        for m in re.finditer(r"[()]|\brefused\b|" + _SENTENCE_END.pattern, text):
+            if m[0] == "(":
+                stack.append(refused)
+            elif m[0] == ")":
+                stack = stack[:-1]
+            elif m[0] == "refused":
+                refused = True
+            else:
+                stack, refused = [], False
+        if k < len(codes):
+            inside.append(bool(stack) and stack[-1])
+    return inside
+
+
+def _llm_guide_claims(markdown: str) -> list[tuple[str, float | str]]:
+    """What a page states `parse_score` does with each judge reply it gives,
+    in the spellings above: (reply, N) or (reply, "refused")."""
+    claims: list[tuple[str, float | str]] = []
+    prose = []
+    for line in markdown.splitlines():
+        if (row := _ROW.match(line)) is not None:
+            codes, texts = _spans(" ".join(row[1].split()))
+            [(reply, _, _)] = _replies(codes, texts)  # one reply a row
+            outcome = row[2]
+            claims.append((reply, outcome if outcome == "refused" else float(outcome)))
+        else:
+            prose.append(line)
+    codes, texts = _spans(" ".join(" ".join(prose).split()))
+    replies = _replies(codes, texts)
+    in_refused = _in_refused_parentheses(codes, texts)
+    lists: list[list[tuple[str, int, int]]] = []
+    for i, reply in enumerate(replies):
+        joined = i > 0 and _LIST.match(texts[reply[1]]) is not None
+        if joined and lists:
+            lists[-1].append(reply)
+        else:
+            lists.append([reply])
+    for group in lists:
+        after = texts[group[-1][2] + 1]
+        if (reads := _READS.match(after)) is not None:
+            claims += [(reply, float(reads[1])) for reply, _, _ in group]
+        elif _ARE_REFUSED.match(after):
+            claims += [(reply, "refused") for reply, _, _ in group]
+        else:
+            claims += [
+                (reply, "refused") for reply, first, _ in group if in_refused[first]
+            ]
+    return claims
+
+
+def _judge_section() -> str:
+    """The LLM guide's section on the default parse."""
+    text = LLM_GUIDE.read_text(encoding="utf-8")
+    start = text.index("The default template asks the judge")
+    return text[start : text.index("\n## ", start)]
+
+
+def test_the_llm_guide_claims_reader_reads_each_spelling():
+    """The reader of the guide's claims finds a reply and its outcome in
+    each spelling the guide uses, and nothing in prose that states none."""
+    page = "\n".join(
+        [
+            "A reply opens it (`0.8 because` reads 0.8), as do `a`, `b`",
+            "and `c` read 0.5, though `x` then `y` still reads 1. One",
+            "(`p`, `q`; `r` reads 0) is refused (`s`, `t` over `u` and",
+            "`v`, or `w` with `z` on the next) or `e`; `f`. `g` is refused, and",
+            "`h`, `i`, and `j` are refused: `k`, but (`l` reads 1). (`m` is)",
+            "refused.",
+            "| `n` then `o` | refused |",
+            "| `` a`b `` | refused |",
+            "| `0.25` | 0.25 |",
+        ]
+    )
+    assert sorted(_llm_guide_claims(page)) == sorted(
+        [
+            ("0.8 because", 0.8),
+            ("a", 0.5),
+            ("b", 0.5),
+            ("c", 0.5),
+            ("x\ny", 1.0),
+            ("r", 0.0),
+            ("s", "refused"),
+            ("t\nu\nv", "refused"),
+            ("w\nz", "refused"),
+            ("g", "refused"),
+            ("h", "refused"),
+            ("i", "refused"),
+            ("j", "refused"),
+            ("l", 1.0),
+            ("n\no", "refused"),
+            ("a`b", "refused"),
+            ("0.25", 0.25),
+        ]
+    )
+
+
+def test_the_llm_guide_reads_and_refuses_its_examples_as_it_says():
+    """Each judge reply the LLM guide's section on the default parse states
+    an outcome for (above) reads as it says, or is refused; the guide states
+    at least as many as it did when this was written.
+
+    Regression: round 14 (M4). Rule 3 said `No. A score of 1 would need a
+    citation.` reads 0.0, which the mention check refuses. Round 15 (N10):
+    the test then read 4 replies that read and 1 that is refused, so
+    `Yes, score 0.2` made to read 1.0 passed."""
+    from mushin.llm._judge import parse_score
+
+    claims = _llm_guide_claims(_judge_section())
+    reads = [c for c in claims if c[1] != "refused"]
+    refused = [c for c in claims if c[1] == "refused"]
+    assert len(reads) >= 16 and len(refused) >= 37, (reads, refused)
+    for reply, outcome in claims:
+        if outcome == "refused":
+            with pytest.raises(ValueError):
+                parse_score(reply)
+        else:
+            assert parse_score(reply) == outcome, reply
+
+
+# What `llm_judge`'s default parse does with a reply that also mentions a
+# score in a form no rule reads, said once, in the same words, to the judge
+# model and to its users.
+MENTION_RULE = (
+    "A reply read by its verdict or leading number is refused if it mentions a "
+    "score in any other form. One read by its labels is refused unless every "
+    "mention states the score read."
+)
+
+
+def test_the_judge_mention_rule_is_stated_the_same_everywhere():
+    """The default template, `llm_judge`'s and `parse_score`'s docstrings,
+    the LLM guide and the agent guide state the mention rule in the same
+    words, and none states it in others (each "every mention" is the
+    rule's).
+
+    Regression: round 14 (M5). The template, `llm_judge`'s docstring and the
+    guide said a reply is refused unless every mention states the score
+    read, but one read by its verdict or leading number is refused beside
+    any mention, even one that agrees (`Yes. I give it a score of 1.`), so a
+    judge following its prompt was refused."""
+    from mushin.llm import _judge
+
+    texts = {
+        "default_template": _judge.default_template("Is it right?", "x", None),
+        "llm_judge": _judge.llm_judge.__doc__,
+        "parse_score": _judge.parse_score.__doc__,
+        "docs/guides/llm.md": LLM_GUIDE.read_text(encoding="utf-8"),
+        "agent_guide.md": AGENT_GUIDE.read_text(encoding="utf-8"),
+    }
+    for where, text in texts.items():
+        flat = " ".join(text.split())
+        assert MENTION_RULE in flat, where
+        assert flat.count("every mention") == flat.count(MENTION_RULE), where

@@ -81,7 +81,8 @@ def _completed_cells(root):
 
 
 def test_budget_holds_across_joblib_workers(tmp_path):
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     seeds = list(range(8))
     root = tmp_path / "s"
 
@@ -135,7 +136,8 @@ def test_budget_holds_under_a_nested_sweep_subdir(tmp_path):
     group, not the sweep root: every cell must still share the one start in
     the root, and the cleanup must find it there. No `working_dir`, so the
     cleanup has only the job dirs to search from."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     root = tmp_path / "s"
 
     try:
@@ -206,7 +208,8 @@ def test_a_run_without_working_dir_removes_its_start(tmp_path):
     """Without `working_dir` the cleanup has only the launched jobs to find the
     sweep root from, and Hydra's default sweep dir holds a `${now:...}` that
     names a later second when read again after the launch."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     # Hydra's default sweep dir, made absolute: joblib's workers may have been
     # started from another cwd, against which a relative dir would resolve.
     sweep_dir = f"{tmp_path.as_posix()}/multirun/${{now:%Y-%m-%d}}/${{now:%H-%M-%S}}"
@@ -230,7 +233,8 @@ def test_a_failed_run_leaves_its_start_and_a_resume_starts_afresh(tmp_path):
     scheduler still holds can start after the driver is gone and must find the
     same deadline. A resume names its own start, so the stale one cannot spend
     its budget."""
-    pytest.importorskip("hydra_plugins.hydra_joblib_launcher")
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
     root = tmp_path / "s"
     kwargs = dict(
         seed=multirun(list(range(8))),
@@ -544,7 +548,8 @@ def test_both_clocks_are_read_after_the_file_io(tmp_path, monkeypatch):
     root = tmp_path / "s"
     _cell(root, 0, monkeypatch)
     copy = _copy(_runner(max_total_seconds=2.0))
-    copy.budget_start_path(root).write_text(_record(time.time()))  # another cell
+    start = time.time()
+    copy.budget_start_path(root).write_text(_record(start))  # another cell
     real_read = wf_mod._read_budget_start
 
     def slow_read(path):
@@ -553,8 +558,13 @@ def test_both_clocks_are_read_after_the_file_io(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wf_mod, "_read_budget_start", slow_read)
     assert copy._start_budget() is False
-    remaining = copy._known_deadline() - time.monotonic()
-    assert 0.3 < remaining <= 0.8, remaining  # 2.0 s from the start, 1.2 s gone
+    # The deadline as a wall-clock time, from two clock reads made back to
+    # back: the record's start plus the budget, whenever the file was written
+    # or read. A clock read before the slow read would put it 1.2 s off,
+    # either way; 0.5 s leaves room for a stall between two back-to-back
+    # clock reads (here, or in mushin), not for the read's 1.2 s.
+    deadline = copy._known_deadline() - time.monotonic() + time.time()
+    assert abs(deadline - (start + 2.0)) < 0.5, deadline - start
 
 
 def _refuse_start_files(monkeypatch, error):
@@ -614,18 +624,23 @@ def test_an_unexpected_budget_error_never_fails_the_cell(tmp_path, monkeypatch):
     assert isinstance(_copy(runner)(_cell(root, 1, monkeypatch)), _SkippedRun)
 
 
-def test_a_warning_turned_error_never_fails_the_cell(tmp_path, monkeypatch):
+def test_a_warning_turned_error_never_fails_the_cell(tmp_path, monkeypatch, caplog):
     """Workers inherit PYTHONWARNINGS=error. The fallback's warning then
     raises, which must neither fail the cell nor leave the process without a
-    deadline."""
+    deadline; the notice reaches the `mushin` log instead."""
+    import logging
+
     _refuse_start_files(monkeypatch, PermissionError(13, "Permission denied"))
     root = tmp_path / "s"
     runner = _runner(max_total_seconds=0.2)
+    caplog.set_level(logging.WARNING, logger="mushin")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert _copy(runner)(_cell(root, 0, monkeypatch)) == {"v": 0.0}
         time.sleep(0.3)
         assert isinstance(_copy(runner)(_cell(root, 1, monkeypatch)), _SkippedRun)
+    logged = [r.getMessage() for r in caplog.records if r.name == "mushin"]
+    assert any("budget may not hold across worker processes" in m for m in logged)
 
 
 def _as_pickled_by_an_earlier_mushin(runner):

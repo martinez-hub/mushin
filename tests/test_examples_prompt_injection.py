@@ -61,7 +61,8 @@ def test_demo_runs_and_surfaces_the_blind_spot(capsys):
     the words "blind spot" appear passes with the comparison inverted, which would
     flag four attacks and miss the real one.
     """
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     assert inj.main(["--demo"]) == 0
     out = capsys.readouterr().out
     flagged = re.findall(r"blind spot: .* on '([^']+)'", out)

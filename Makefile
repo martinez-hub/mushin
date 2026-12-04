@@ -29,8 +29,7 @@ test-lowest: ## Run the suite against the LOWEST declared dep versions (x86_64 L
 		bash -c "apt-get update -qq && apt-get install -y -qq git >/dev/null \
 			&& mkdir /app && tar -C /src --exclude=./.venv --exclude=./.git -cf - . | tar -C /app --no-same-owner -xf - \
 			&& cd /app && git init -q && git add -A && git -c user.name=test-lowest -c user.email=test-lowest@localhost commit -qm snapshot \
-			&& uv sync --resolution lowest-direct --extra eval \
-			&& uv pip install 'setuptools<81' \
+			&& uv sync --resolution lowest-direct --extra eval --extra detection --extra image --extra audio \
 			&& uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider"
 
 lint: ## Lint with ruff

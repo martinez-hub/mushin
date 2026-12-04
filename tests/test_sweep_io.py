@@ -237,7 +237,7 @@ def _held_open(path, seconds):
     close it after ``seconds``; returns the timer to join."""
     import threading
 
-    reader = open(path, encoding="utf-8")  # noqa: SIM115
+    reader = open(path, encoding="utf-8")  # the timer closes it, not a with
     timer = threading.Timer(seconds, reader.close)
     timer.start()
     return timer

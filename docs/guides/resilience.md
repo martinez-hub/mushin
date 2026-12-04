@@ -42,11 +42,20 @@ ds.attrs["mushin_failures"]  # JSON list: ["method=mlp,seed=3"]
 To debug a failed cell, look inside its `working_dir`: mushin writes the full
 stack trace to `mushin_error.txt` there (the one-line `exception` above is just
 the repr), alongside Hydra's own `.hydra/` config snapshot and job log for that
-cell. When the cell's submitit job (`submitit_slurm` or `submitit_local`) ended
-without returning, the file starts with a one-line summary naming the job's
-log, then holds submitit's message: for a job killed out of memory, say, the
-job's error output (its start and end, when it is long); for one that could
-not import the task, its traceback.
+cell. The file's first line names the run that wrote it (`mushin run: <id>`),
+so a reader can tell it from one a late job of another run wrote there: the
+MCP server's `get_failures` shows a traceback only when it is the failure's
+run's, and otherwise says it is another run's. A file written by mushin
+0.21.0 or earlier has no such line, and is the failure's when it dates
+between the cell's `.hydra/` snapshot and the run's manifest: the run ids
+the cell's record and the manifest name say nothing of a file that names
+none, so in a copy that did not keep the files' times it is not shown, and
+`get_failures` says why. After that
+line comes the traceback; or, when the cell's submitit job (`submitit_slurm`
+or `submitit_local`) ended without returning, a one-line summary naming the
+job's log (the file's second line), then submitit's message: for a job
+killed out of memory, say, the job's error output (its start and end, when
+it is long); for one that could not import the task, its traceback.
 
 The failed cells are also written to a **sweep manifest**,
 `<working_dir>/mushin_sweep_manifest.json`, which records every requested cell's
@@ -80,9 +89,43 @@ status says so, otherwise as skipped (not run), which covers a cell still
 `running` and one a killed sweep never started. A completed cell whose task
 returned None has a result with no metrics (NaN), as it does in the run. Its `to_xarray()` then has the
 same attrs, `is_complete` is `False`, and `compare_methods` refuses it too.
-Give each sweep its own `working_dir` (resuming it is fine): job dirs that an
-earlier sweep left in a reused one can stand in for cells the new sweep has not
-run yet.
+In a reused `working_dir`, a reload reads only the job dirs of the latest run,
+the one the sweep's `multirun.yaml` names (as `mushin.show` does): an earlier
+run's dirs, even ones holding a cell of the latest grid, are not its cells. A
+sweep from before runs were named (mushin 0.20.0 and earlier) is scoped by its
+manifest instead, and where an earlier sweep's job dirs can then stand in for
+cells the new sweep has not run yet; give each sweep its own `working_dir`
+(resuming it is fine). A cell two dirs hold (a copy of a cell dir) is read
+once, by every reader alike: from the dir the sweep's manifest lists for it,
+else the one with the newest record, with a warning naming the others. A
+record an earlier run wrote in a dir of the latest run after that run's job
+started there (a late job of the earlier run, or a copy of the sweep that
+did not keep its files' times) is no result of the latest run: a reload,
+`collect`, the MCP server, `best`, `diff` and the export give that dir none,
+and `mushin.show` lists the record as the earlier run's row, in a `run`
+column it adds to name each row's run. When the latest run's manifest says
+that dir's cell failed, every reader lists the cell failed: the reload, with
+the manifest's error, `show`, `diff`, the export, and the MCP server's
+`get_failures`, with the error too. So too for a cell whose job died after
+Hydra wrote its snapshot and before the cell recorded anything, whether its
+dir kept an earlier run's record or holds none (a SLURM job killed before
+mushin's runner started); when the manifest says nothing of it (the run was
+killed too), every reader counts it not run, the MCP server included,
+which serves no metrics file of that dir. A manifest is the run's word when
+it names the run the dir's snapshot names; only one or the other from
+before runs were named is dated by its time, which a copy that lost its
+files' times (`cp -r`) or a coarse clock can blur. Such a
+row's swept values come from the cell's Hydra snapshot, or are text when
+the snapshot does not give them as the manifest names the cell (a swept
+value written as an interpolation). Which cell such a dir held is what its
+job's own overrides in its snapshot say (`overrides.yaml`, or
+`hydra.overrides.task` in `hydra.yaml`), matched as text to the override
+Hydra's sweeper wrote for each swept value, never its job number, which a
+`shuffle()` sweep does not give in the grid's order, nor the type its job
+read a value back as (a swept string `'2017'` on a `str` field reads back
+as the number 2017, which the field takes back). A dir whose snapshot
+cannot say names no cell in any reader: its cell counts as not run, and the
+reload and `mushin.show` each warn, naming the dir.
 
 ## Resume: fill only the failed cells
 
@@ -105,8 +148,50 @@ compare_methods(wf.to_xarray())  # no longer raises
 ```
 
 `resume=True` requires `working_dir` to be set (there is nothing to resume from
-without a stable location). The completed cells are not recomputed, so a resume
-of a mostly-successful sweep is cheap.
+without a stable location). One holding an interpolation
+(`${oc.env:SWEEP_ROOT}/exp`) is resolved once, against the sweep's config,
+and the resume reads the cells of the directory it names, which is the one
+the sweep then runs in (see
+[Where a sweep runs](workflows.md#where-a-sweep-runs)). The completed cells
+are not recomputed, so a resume of a mostly-successful sweep is cheap. That
+holds wherever the new grid puts them: values added in front of an axis, or
+its values reordered, give each completed cell another job dir, so before it
+launches a resume sets every completed cell aside under `working_dir/.mushin/`
+and reuses each from there.
+Once the run has saved its manifest, what it set aside goes for every cell a
+dir records completed again; the rest stays, as it may be the only copy of a
+result: a cell whose job ended before it started (under `on_error="nan"`) is
+recorded failed in its dir over its earlier result, and a cell a resume leaves
+out of its grid may have its dir taken by another cell. A later resume reuses
+those results from there, and what a killed or failed resume leaves is read by
+the next.
+
+`working_dir/.mushin/` holds nothing else: for each result set aside, the
+cell's record and metrics file, as hard links where the filesystem has them
+(so they take no space of their own while the dir keeps the same files), else
+copies. `mushin.show` counts the results kept there that no cell dir records
+completed, in a line after its progress line, since a cell it lists as failed
+may still have its earlier result there. Deleting the folder while no run is
+under way is safe: only those results go, and a later resume computes their
+cells again.
+
+A completed cell's result is the metrics file its record wrote: the record
+holds that file's digest. A different file beside it (a write cut short, or
+one written over it since) is not the cell's result, whoever reads it:
+`load_from_dir` gives the cell NaN and lists it in `failures` with the reason,
+`show`, `best`, `diff` and the export list it as failed with no metrics, the
+MCP server serves its run without the file, and a resume runs the cell again,
+unless it reuses an earlier result set aside for it. A record from a mushin
+before 0.20 (or of a result with a value written as its text) names no
+digest, and its file is read as before. A record now also says its format
+(`"format": 1`: one task writes each cell's record and metrics file), so
+when it says its task returned None, a `mushin_metrics.json` beside it is
+no task's of that attempt: every reader ignores the file, with a warning,
+and the cell stays completed with no metrics. A record with no format
+(0.21.0 and earlier) is read as before, since there every task of a job of
+several wrote its own record, and one whose task returned None can stand
+beside the metrics file the first task wrote. Only `mushin_metrics.json` is
+judged: a file a task writes itself (a `metrics.pt`, say) loads as before.
 
 That holds when the cause was outside your code: a full disk, a lost node, a
 flaky download. If the fix is an edit to the task or to a project file its
@@ -118,13 +203,23 @@ can reach by name counts (its helpers and constants), not the `run(...)`
 call, other top-level calls, `print` calls or what only they read, so
 extending the grid and resuming reuses the completed cells. The task
 function's own source is compared as text, so a comment inside its body is an
-edit. If you edit a module and resume in the same Python process without
-reloading it, the old code still runs: reload it (or restart) first. The
+edit. So are the arguments a `functools.partial` task binds: change one and
+its cells run again (a value mushin cannot compare faithfully, such as an
+object of a class of yours, is named in a warning instead). If you edit a
+module and resume in the same Python process without reloading it, the old
+code still runs: reload it (or restart) first. The
 script rule follows names, so a statement that changes an object in place
 (`CFG["lr"] = 0.1`), a function that rebinds a global when called, a
 definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
+
+If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
+is unset, say), no completed cell can be checked against it, so each runs
+again, with a warning saying so, rather than return a result its config cannot
+be compared with; its task, which cannot resolve that config either, then
+fails. Its earlier result stays set aside, so a resume under a config that
+resolves to the one that computed it reuses it.
 
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,
@@ -271,10 +366,18 @@ the accelerator as the cell's process saw it (CUDA and cuDNN build, and the devi
 once the task initialized CUDA or when MPS is available). It is `null` when
 that process never imported torch. With torch loaded, `cuda` and `cudnn` are
 the wheel's build (`null` on a CPU-only build) and `device` is `null` until the
-task initializes CUDA; records from before 0.17 named a present GPU even for a
+task initializes CUDA; a query that fails (a cuDNN that does not match the one
+torch was built with, say) leaves its field `null` and adds an `error` naming
+the field and why, so it does not read as a CPU-only build. Records from before
+0.17 named a present GPU even for a
 task that stayed on the CPU, so `diff` against such a sweep reports a device
 change once. A cell killed during its task keeps the view its process had
-before the task:
+before the task, and one whose record cannot be rewritten after its task keeps
+it too, with a warning naming the file. A config that cannot be read as one
+is recorded as `null`, and the record's own `error` says why. A record that
+cannot be written at all does not stop the cell: the cell runs without it,
+and its process warns once for each distinct failure, naming it, so a dataset
+missing its `provenance` attr says why:
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}
@@ -285,7 +388,8 @@ ds.attrs[
 
 For a fuller record, pass `capture_env=True` to write a complete dependency
 snapshot (`mushin_env.txt`, via `uv export`/`pip freeze`, falling back to an
-`importlib.metadata` dump) alongside the sweep:
+`importlib.metadata` dump) alongside the sweep. A snapshot that cannot be
+written is warned of, with the reason, and the sweep's results stand:
 
 ```python
 wf.run(..., working_dir="runs/experiment", capture_env=True)

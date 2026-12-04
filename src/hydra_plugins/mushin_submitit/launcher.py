@@ -189,16 +189,16 @@ if _plugin_launcher is not None:
 
             A cell is composed in the driver only when it may need no job, and
             not at all when the sweep has Hydra callbacks, which `run_job`
-            calls for each job. Every cell is decided before any is recorded,
-            and a settled cell whose dir a cell left to its job reads its
-            prior result from is not recorded but submitted, as before (a
-            resume over a renumbered grid finds cells' prior results in dirs
-            other cells now take). A cell that cannot be settled here, for
-            whatever reason, is left to its job, which decides as before; the
-            driver warns once. Warnings from judging a cell are the job's to
-            give, and are not shown here."""
-            import warnings
-
+            calls for each job. Every cell is decided before any is recorded.
+            A resume reads each completed cell from where it set it aside
+            before the launch (`_PriorCells.for_resume`), never from a dir
+            another cell's job writes, so every reusable cell is settled here,
+            whatever dirs a renumbered grid gives the cells. A cell that
+            cannot be settled here, for whatever reason, is left to its job,
+            which decides as before; the driver warns once. The warnings
+            judging a cell gives (`judging_quietly`) are shown, once each,
+            for the cells settled here, which no job of their own will judge
+            again; a submitted cell's job gives its own."""
             runner = self.task_function
             settles = getattr(runner, "settles_in_driver", None)
             if not (
@@ -208,9 +208,10 @@ if _plugin_launcher is not None:
                 and not OmegaConf.select(self.config, "hydra.callbacks")
             ):
                 return {}
+            from mushin._console import warn_best_effort
             from mushin._resume import judging_quietly
 
-            settled, writes, own, reads, errors = {}, {}, {}, {}, []
+            settled, writes, said, errors = {}, {}, {}, []
             environment = 0
             reuses = runner._reuses()
             for i, overrides in enumerate(job_overrides):
@@ -219,32 +220,16 @@ if _plugin_launcher is not None:
                     continue
                 try:
                     with self._composed(overrides, idx, f"driver_{idx}") as ret:
-                        with judging_quietly():
-                            own[idx], reads[idx] = runner.dirs_of(ret)
+                        with judging_quietly() as caught:
                             result = runner.settle_in_driver(ret)
                             if result is None and runner.reads_environment(ret):
                                 environment += 1
                         if result is not None:
                             ret.status, ret.return_value, writes[idx] = result
                             settled[idx] = ret
+                            said[idx] = list(caught)
                 except Exception as exc:  # noqa: BLE001 - its job decides
                     errors.append((idx, exc))
-            # The prior dirs the jobs will read; all but the settled cells'
-            # when a cell's is unknown.
-            if any(idx not in reads for idx, _ in errors):
-                taken = {reads[n] for n in settled}
-                protected = runner.prior_dirs() - taken
-            else:
-                protected = {d for n, d in reads.items() if n not in settled}
-            # A cell submitted for that reads its own prior dir in its job, which
-            # no settled cell may then take either: drop until none does.
-            kept = 0
-            while dropped := [n for n in settled if own[n] in protected]:
-                for idx in dropped:
-                    del settled[idx]
-                    kept += 1
-                    if reads[idx] is not None:
-                        protected.add(reads[idx])
             for idx in list(settled):
                 try:
                     for write in writes[idx]:
@@ -252,29 +237,34 @@ if _plugin_launcher is not None:
                 except Exception as exc:  # noqa: BLE001 - its job rewrites the dir
                     errors.append((idx, exc))
                     del settled[idx]
+            # What judging the settled cells gave (a module edited since this
+            # process loaded it, a project past the fingerprint's file cap):
+            # no job of theirs will say it. Once each, however many cells
+            # gave it; through `warn_best_effort`, so a filter that turns it
+            # into an error logs it rather than failing the launch.
+            shown: set = set()
+            for idx in sorted(settled):
+                for w in said[idx]:
+                    if (w.category, str(w.message)) not in shown:
+                        shown.add((w.category, str(w.message)))
+                        warn_best_effort(str(w.message), w.category, stacklevel=3)
             if errors:
                 idx, exc = errors[0]
-                try:
-                    warnings.warn(
-                        f"{len(errors)} of {len(job_overrides)} cells could not "
-                        f"be settled before submitting (#{idx}: {exc!r}); they "
-                        "are submitted, and their jobs decide as before.",
-                        UserWarning,
-                        stacklevel=3,
-                    )
-                except Warning:  # warnings as errors: settling is best effort
-                    pass
+                # The cells are submitted and their jobs decide, so a filter
+                # that turns this into an error must not fail the launch:
+                # `warn_best_effort` logs it then instead.
+                warn_best_effort(
+                    f"{len(errors)} of {len(job_overrides)} cells could not "
+                    f"be settled before submitting (#{idx}: {exc!r}); they "
+                    "are submitted, and their jobs decide as before.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             if environment:
                 log.info(
                     f"{environment} of {len(job_overrides)} cells read the "
                     "environment (${oc.env:...}), which their jobs' may hold "
                     "differently: they are submitted, and their jobs decide."
-                )
-            if kept:
-                log.info(
-                    f"{kept} of {len(job_overrides)} cells that need no job are "
-                    "submitted anyway: their dirs hold the prior results other "
-                    "cells' jobs read."
                 )
             if settled:
                 listed = ", ".join(f"#{n}" for n in sorted(settled))
@@ -617,6 +607,7 @@ if _plugin_launcher is not None:
                 _summary(job, exc, self.params),
                 keepable=_keepable(job, exc),
                 job=_entry_of(job),
+                unstarted_summary=_summary(job, exc, self.params, unstarted=True),
             )
             with self._composed(overrides, idx, str(job.job_id)) as ret:
                 # Inside: the cell's config-group choices come from the
@@ -685,7 +676,7 @@ if _plugin_launcher is not None:
             if not collects:
                 raise
             return None, exc, True
-        except Exception as exc:  # noqa: BLE001 - e.g. an unreadable result
+        except Exception as exc:  # e.g. an unreadable result
             if not collects:
                 raise
             return None, exc, _ended(job)
@@ -965,8 +956,9 @@ if _plugin_launcher is not None:
         returned."""
         from hydra.core.utils import JobStatus
 
-        from mushin._sweep_io import read_metrics_sidecar
-        from mushin.workflows import _job_dir, _SkippedRun
+        from mushin._resume import read_cell_status
+        from mushin._sweep_io import read_recorded_metrics
+        from mushin.workflows import _FailedRun, _job_dir, _SkippedRun
 
         returns = {}
         with _as_submitted(state):
@@ -999,12 +991,30 @@ if _plugin_launcher is not None:
                     value = None
                 else:
                     # The driver wrote it into the cell's dir from the result
-                    # it reused, and no job writes that dir.
-                    value = read_metrics_sidecar(_job_dir(ret))
+                    # it reused, and no job writes that dir; only the file
+                    # its record wrote is that result (`metrics_not_recorded`).
+                    cell_dir = _job_dir(ret)
+                    value, not_its = read_recorded_metrics(
+                        cell_dir, read_cell_status(cell_dir)
+                    )
+                    if not_its is not None:
+                        # The cell has no result: it fails, as a reload of
+                        # the sweep takes it. (One whose task returned None
+                        # was settled as such, and reads no file.)
+                        error = RuntimeError(
+                            f"mushin.collect: cell #{cell.num}: {not_its.why}"
+                        )
+                        if launcher.task_function.on_error == "raise":
+                            ret.status, ret.return_value = JobStatus.FAILED, error
+                        else:
+                            ret.status = JobStatus.COMPLETED
+                            ret.return_value = _FailedRun(error)
+                        returns[cell.num] = ret
+                        continue
                     if value is None:
                         raise RuntimeError(
                             f"mushin.collect: cell #{cell.num}'s metrics file, "
-                            f"which its run reused, is gone from {_job_dir(ret)}."
+                            f"which its run reused, is gone from {cell_dir}."
                         )
                 ret.status, ret.return_value = JobStatus.COMPLETED, value
                 returns[cell.num] = ret
@@ -1096,7 +1106,7 @@ if _plugin_launcher is not None:
             f"the job's logs are in {folder} ...]\n{message[-_TAIL_CHARS:]}"
         )
 
-    def _summary(job, exc, params) -> str:
+    def _summary(job, exc, params, *, unstarted=False) -> str:
         """One line, shaped like the `repr` of a task's exception, for the
         manifest, the failures list and the warning; submitit's own message,
         with the job's error stream (its start and end when long), goes to
@@ -1104,7 +1114,9 @@ if _plugin_launcher is not None:
         for a job that pickled an error instead of a result (it could not
         import the task, say, or save its result); the line says so and
         leaves the error to that file, since reading it from the traceback's
-        text named the wrong exception for some tracebacks."""
+        text named the wrong exception for some tracebacks. ``unstarted``:
+        the line for a job whose runner never started (it wrote no record of
+        its own), which the runner tells (`_DeadJob.unstarted`)."""
         from submitit.core.utils import FailedJobError
 
         try:
@@ -1113,6 +1125,8 @@ if _plugin_launcher is not None:
             state = "unknown"
         if isinstance(exc, FailedJobError):
             what = "raised an error instead of returning"
+        elif unstarted:
+            what = "ended before its runner started"
         else:
             what = "gave no result"
         message = (

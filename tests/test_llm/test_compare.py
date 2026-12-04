@@ -2,6 +2,9 @@ import warnings
 
 import numpy as np
 import pytest
+import torch
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from mushin.benchmark import BenchmarkResult
 from mushin.llm import compare_llms
@@ -112,6 +115,88 @@ def test_per_example_dict_metric_is_averaged():
     # averaged over the 4 examples: mean(linspace(0,1,4)) == 0.5, mean(0.5...) == 0.5
     assert np.isclose(float(result.data["bert_precision"].mean()), 0.5)
     assert np.isclose(float(result.data["bert_recall"].mean()), 0.5)
+
+
+# An element of a per-example sequence a torchmetrics metric computed:
+# (the float it is, or None when it is not a number; the element).
+_PER_EXAMPLE = st.one_of(
+    st.booleans().map(lambda b: (float(b), b)),
+    st.integers(-1000, 1000).map(lambda i: (float(i), i)),
+    st.floats(-1e6, 1e6).map(lambda f: (f, f)),
+    st.fractions(-1000, 1000, max_denominator=1000).map(lambda q: (float(q), q)),
+    st.floats(-1e3, 1e3, width=32).map(lambda f: (f, np.float32(f))),
+    st.builds(
+        torch.tensor,
+        st.floats(-1e3, 1e3, width=32),
+        dtype=st.sampled_from([torch.float32, torch.bfloat16]),
+    ).map(lambda t: (float(t.to(torch.float64)), t)),
+    # Not numbers, text float() would read among them.
+    st.sampled_from(["0.5", "1", "nan", "x"]).map(lambda t: (None, t)),
+    st.sampled_from([b"0.5", b"5"]).flatmap(
+        lambda b: st.sampled_from([bytes, bytearray, memoryview, np.bytes_]).map(
+            lambda kind: (None, kind(b))
+        )
+    ),
+    st.just((None, None)),
+    st.complex_numbers(max_magnitude=1e3).map(lambda c: (None, c)),
+    st.just((None, {"f1": 0.5})),
+)
+
+
+@pytest.mark.filterwarnings("error")
+@given(
+    elements=st.lists(_PER_EXAMPLE, min_size=1, max_size=4),
+    form=st.sampled_from([list, tuple, "object_array"]),
+)
+@example(elements=[(None, bytearray(b"5")), (1.0, 1.0)], form=list)
+# Alone, or beside others of its length, numpy reads into a bytes-like value.
+@example(elements=[(None, bytearray(b"5"))], form=list)
+@example(elements=[(None, memoryview(b"5")), (None, memoryview(b"0"))], form=tuple)
+@example(elements=[(None, None), (0.5, 0.5)], form=list)
+@example(elements=[(None, "0.5"), (0.5, 0.5)], form=tuple)
+def test_a_torchmetrics_value_averages_its_numbers_and_refuses_anything_else(
+    elements, form
+):
+    """A torchmetrics metric's per-example sequence scores as the mean of the
+    numbers it holds, each a number by the rule a plain callable's score
+    follows; one that holds anything else raises TypeError naming it.
+
+    Regression: R14. `np.asarray(value, dtype=float)` read text as the
+    number it spells, None as NaN and a bytearray as its byte codes, and
+    failed on a bfloat16 tensor."""
+    from mushin.llm._compare import _to_scalar
+
+    expected = [e for e, _ in elements]
+    if form == "object_array":
+        value = np.empty(len(elements), dtype=object)
+        for i, (_, x) in enumerate(elements):
+            value[i] = x
+    else:
+        value = form(x for _, x in elements)
+    if None in expected:
+        with pytest.raises(TypeError, match="not a number") as e:
+            _to_scalar(value, "bert_f1")
+        assert "'bert_f1'" in str(e.value)
+    else:
+        assert _to_scalar(value, "bert_f1") == float(np.mean(expected))
+
+
+def test_a_score_returned_as_text_is_refused_naming_the_example():
+    """A plain callable that returns the judge's reply text rather than a
+    number is refused, naming the metric and the example, where it was scored
+    as the number the text spells."""
+
+    def as_text(output, reference):
+        return "0.8" if output == reference else "0.2"
+
+    with pytest.raises(TypeError, match=r"'score' failed on example 0: .*not a number"):
+        compare_llms(
+            {"A": lambda inputs, seed: ["yes"] * len(inputs)},
+            _data(2),
+            metric=as_text,
+            seeds=[0, 1],
+            item_bootstrap=0,
+        )
 
 
 def test_cache_skips_recalls(tmp_path):
@@ -620,7 +705,7 @@ def test_item_bootstrap_contradicts_seed_significance():
 
 def test_item_bootstrap_absent_for_torchmetrics_metrics():
     """torchmetrics metrics expose no per-item scores, so item columns are NaN."""
-    pytest.importorskip("torchmetrics.text")
+    import torchmetrics.text  # noqa: F401 - declared: must import, not skip
     from torchmetrics.text import BLEUScore
 
     data = [{"input": i, "reference": ["the cat sat"]} for i in range(6)]
@@ -781,6 +866,117 @@ def test_compare_scores_rejects_malformed_input(scores, kwargs, match):
         compare_scores(scores, **kwargs)
 
 
+def _as_text(f, kind):
+    """``f`` written as a CSV holds it, as text of ``kind``."""
+    text = repr(f)
+    return {"str": text, "np_str": np.str_(text), "bytes": text.encode()}[kind]
+
+
+# A score compare_scores is given: (the float it is read as, or the error it
+# raises; the score).
+_SCORE = st.one_of(
+    st.booleans().map(lambda b: (float(b), b)),
+    st.integers(-1000, 1000).map(lambda i: (float(i), i)),
+    st.floats(-1e6, 1e6).map(lambda f: (f, f)),
+    st.fractions(-1000, 1000, max_denominator=1000).map(lambda q: (float(q), q)),
+    st.floats(-1e3, 1e3, width=32).map(lambda f: (f, np.float32(f))),
+    st.floats(-1e3, 1e3, width=32).flatmap(
+        lambda f: st.sampled_from(
+            [torch.tensor(f), torch.tensor(f, dtype=torch.bfloat16), np.array(f)]
+        ).map(lambda x: (float(x), x))
+    ),
+    # Numeric text, as a CSV's columns hold it, is read with float().
+    st.tuples(st.floats(-1e6, 1e6), st.sampled_from(["str", "np_str", "bytes"])).map(
+        lambda fk: (fk[0], _as_text(*fk))
+    ),
+    st.sampled_from(["x", "", "0,5"]).map(lambda t: (ValueError, t)),
+    # Not numbers: read by np.asarray(raw, dtype=float) as byte codes, NaN, a
+    # real part, a count of units.
+    st.sampled_from([b"0.5", b"12"]).flatmap(
+        lambda b: st.sampled_from([bytearray, memoryview]).map(
+            lambda kind: (TypeError, kind(b))
+        )
+    ),
+    st.just((TypeError, None)),
+    st.complex_numbers(max_magnitude=1e3).map(lambda c: (TypeError, c)),
+    st.tuples(
+        st.integers(0, 10**5),
+        st.sampled_from(["D", "s", "ns"]),
+        st.sampled_from([np.datetime64, np.timedelta64]),
+    ).map(lambda nuk: (TypeError, nuk[2](nuk[0], nuk[1]))),
+    st.just((TypeError, {"score": 0.5})),
+)
+
+
+@pytest.mark.filterwarnings("error")
+@given(
+    scores=st.lists(_SCORE, min_size=1, max_size=4),
+    form=st.sampled_from([list, tuple, "object_array", "two_runs"]),
+)
+# The reported inputs: a bytearray, a complex number, a timedelta in
+# nanoseconds and None, each read as a number.
+@example(scores=[(TypeError, bytearray(b"12")), (1.0, 1.0)], form=list)
+@example(scores=[(TypeError, 1 + 0j), (1.0, 1.0)], form=list)
+@example(scores=[(1.0, 1.0), (TypeError, np.timedelta64(5, "ns"))], form="two_runs")
+@example(scores=[(TypeError, None), (1.0, 1.0)], form=list)
+# Numeric text, as a CSV holds it, is still read.
+@example(scores=[(0.8, "0.8"), (0.25, b"0.25")], form=list)
+# A 0-d tensor or array, which an object array holds as one object.
+@example(
+    scores=[(0.5, torch.tensor(0.5, dtype=torch.float64)), (0.25, np.array(0.25))],
+    form=list,
+)
+def test_compare_scores_reads_numbers_and_numeric_text_and_refuses_anything_else(
+    scores, form
+):
+    """`compare_scores` reads each score that is a number, by the rule a
+    metric value follows, or numeric text, as a CSV holds it, with float();
+    anything else raises TypeError naming the system and the item, and text
+    float() cannot read raises ValueError.
+
+    Regression: round 2 (C3). `np.asarray(raw, dtype=float)` read a
+    bytearray as its byte codes, a complex number as its real part, a
+    timedelta64 as its count of units and None as NaN."""
+    from mushin.llm._compare import _score_array
+
+    expected = [e for e, _ in scores]
+    values = [x for _, x in scores]
+    if form == "object_array":
+        raw = np.empty(len(values), dtype=object)
+        for i, x in enumerate(values):
+            raw[i] = x
+    elif form == "two_runs":
+        raw = [values, list(values)]
+    else:
+        raw = form(values)
+    bad = [i for i, e in enumerate(expected) if isinstance(e, type)]
+    if bad:
+        with pytest.raises(expected[bad[0]]) as e:
+            _score_array("sysA", raw)
+        where = f"item {bad[0]}" if form != "two_runs" else f"run 0, item {bad[0]}"
+        assert f"scores for 'sysA' hold {values[bad[0]]!r} at {where}" in str(e.value)
+    else:
+        got = _score_array("sysA", raw)
+        assert got.tolist() == (expected if form != "two_runs" else [expected] * 2)
+
+
+@pytest.mark.parametrize(
+    "raw, where",
+    [
+        ([1.0, bytearray(b"12"), 0.0], "item 1"),
+        ([[1.0, 0.0], [None, 1.0]], "run 1, item 0"),
+        (np.array([1, 2], dtype="m8[ns]"), "item 0"),
+    ],
+)
+def test_compare_scores_names_the_system_and_item_that_is_not_a_number(raw, where):
+    """End to end, the TypeError names the system and the item."""
+    from mushin.llm import compare_scores
+
+    other = np.zeros(np.shape(np.asarray(raw, dtype=object)))
+    with pytest.raises(TypeError, match=rf"scores for 'gpt' hold .* at {where},"):
+        compare_scores({"base": other, "gpt": raw}, item_bootstrap=0)
+
+
 def test_compare_scores_rejects_bad_item_bootstrap():
     from mushin.llm import compare_scores
 
@@ -927,3 +1123,62 @@ def test_item_p_is_corrected_within_each_metric_not_across_metrics():
     # The two families differ from one family of six, so the check discriminates.
     one_family = holm_correction(comps["item_p"].to_numpy())
     assert not np.allclose(comps["item_p_corrected"].to_numpy(), one_family)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("wrap", [np.array, lambda v: [v]], ids=["ndarray", "list"])
+def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
+    """A plain-callable metric returning its score as a one-element array or
+    list scores that number, under -W error too (float() of a 1-d numpy array
+    is deprecated in NumPy 1.25 and an error from NumPy 2.5)."""
+
+    def wrapped(output, reference):
+        return wrap([exact(output, reference)])
+
+    def system(inputs, seed):
+        return ["yes" if (i + seed) % 3 else "no" for i in inputs]
+
+    data = _data()
+    plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
+    boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
+    assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
+
+
+def test_system_and_metric_names_that_collide_are_refused_before_any_call(tmp_path):
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return ["yes" for _ in inputs]
+
+    with pytest.raises(ValueError, match=r"'s' and 's\\x00' become 's'"):
+        compare_llms(
+            {"s": system, "s\x00": system},
+            _data(),
+            metric=exact,
+            seeds=range(3),
+            cache=tmp_path / "cache",
+        )
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"s": system}, _data(), metric={1: exact, "1": exact})
+    assert calls == []
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.parametrize("name", [None, "split"])
+def test_a_dict_metric_whose_keys_read_alike_is_refused_not_overwritten(name):
+    """Its keys are written as text (`str(k)`, or `<name>_<k>`), so 1 and "1"
+    would overwrite one another."""
+    from torchmetrics.text import WordErrorRate
+
+    class AlikeKeys(WordErrorRate):
+        def compute(self):
+            return {1: 0.25, "1": 0.75}
+
+    def system(inputs, seed):
+        return ["the cat"] * len(inputs)
+
+    data = [{"input": i, "reference": "the cat"} for i in range(4)]
+    metric = AlikeKeys() if name is None else {name: AlikeKeys()}
+    with pytest.raises(ValueError, match="1 and '1' read '1'"):
+        compare_llms({"A": system}, data, metric=metric, seeds=range(2))

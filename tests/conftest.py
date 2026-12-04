@@ -8,7 +8,16 @@ import matplotlib
 matplotlib.use("Agg")  # headless backend for all tests; set before pyplot import
 
 import pytest
-from hypothesis import Verbosity, settings
+from hypothesis import HealthCheck, Verbosity, settings
+
+# The leak guard (tests/_global_state.py): an autouse fixture that fails a
+# test which leaves the working directory, the environment, Hydra's global
+# state, OmegaConf's resolvers, PyYAML's tables or torch's process group
+# changed. A plugin rather than a fixture
+# here, so that it is torn down after every other fixture of the test.
+# pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
+# process of their own, to see the guard fail them.
+pytest_plugins = ["_global_state", "pytester"]
 
 # usage:
 #   pytest tests --hypothesis-profile <profile-name>
@@ -18,6 +27,48 @@ settings.register_profile("ci", deadline=None)
 # failures for any @given test that forgets a per-test override.
 settings.register_profile("fast", max_examples=10, deadline=None)
 settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
+# The nightly property run (.github/workflows/nightly.yml): many more
+# examples than a PR's `fast` run, a fresh random draw each night, and a
+# failure saved to the example database, which the workflow keeps between
+# nights so that the failing example is replayed first until it is fixed.
+# Its parent is Hypothesis's "default" profile, not the current default:
+# under CI (the CI variable set, as on GitHub's runners) Hypothesis loads
+# its built-in "ci" profile, which derandomizes and turns the database off,
+# and a profile registered without a parent inherits from whichever is
+# loaded. derandomize is named anyway, as the point of the run. too_slow
+# is suppressed as the "ci" profile suppresses it, and for the reason the
+# deadline is off: it times the runner as much as the test.
+# max_examples is sized to the two hours the run is meant to take on a
+# 4-core runner (its step stops at 225 minutes). Measured locally: at 500,
+# the Hypothesis tests took 103 CPU-minutes and the rest of the suite about
+# 30, so 1000 should take a little over an hour on 4 cores, leaving room
+# for shrinking a failure and for a slower runner. Check the nightly run's
+# durations before raising it.
+settings.register_profile(
+    "nightly",
+    parent=settings.get_profile("default"),
+    max_examples=1000,
+    deadline=None,
+    derandomize=False,
+    print_blob=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
+
+def pytest_sessionstart(session):
+    """Stop, saying why, when the `eval` extra is missing: the suite imports
+    mushin's evaluation layer throughout (the registry fixture below, for
+    every test), so without it every test would fail on its own. The suite
+    is run with the extra (`uv sync --extra eval`); what a core install
+    needs is checked by the core-only CI job's script. scipy is the probe:
+    the extra's other module, torchmetrics, comes with pytorch-lightning, a
+    core dependency."""
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        pytest.exit(
+            "the test suite needs the eval extra: uv sync --extra eval", returncode=4
+        )
 
 
 @pytest.fixture()
@@ -45,14 +96,15 @@ def _restore_task_registry():
 @pytest.fixture(autouse=True)
 def _forget_zen_launch_config():
     """Tests that call hydra-zen's `launch` directly store their config under
-    its default name, `zen_launch`, without `replace=`, which Hydra 1.4 warns
-    of on the next such test in the process (and raises under
-    HYDRA_DEPRECATION_WARNINGS_AS_ERRORS). `run()` itself replaces its own
-    entry (`mushin._hydra.store_config`)."""
+    its default name, `zen_launch`, without `replace=`, and leave it stored.
+    Removed after each test, as the leak guard requires: left there, the
+    next such test in the process would store it again without `replace=`,
+    which Hydra 1.4 warns of (and raises under
+    HYDRA_DEPRECATION_WARNINGS_AS_ERRORS)."""
     from mushin._hydra import forget_config
 
-    forget_config("zen_launch")
     yield
+    forget_config("zen_launch")
 
 
 @pytest.fixture

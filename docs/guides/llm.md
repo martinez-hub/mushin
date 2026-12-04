@@ -173,6 +173,16 @@ run says nothing about decoding noise) or a 2-D `(n_seeds, n_items)` array, whic
 gives both dimensions. Systems must cover the same items in the same order; call
 once per metric.
 
+Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
+holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a
+complex number, a timedelta or a bytearray, raises a `TypeError` naming the
+system and the item, rather than being read as NaN, a real part, a count of
+units or byte codes. A `np.longdouble` score is read as the nearest float64;
+a finite one past float64's range raises an `OverflowError` naming the system
+and the item, as `float(10**400)` raises one, and so does text `float()` reads
+as infinite though it spells a finite number (`"1e400"`); text that spells an
+infinity (`"inf"`) is refused with NaN, as before.
+
 ## Using another harness (Inspect AI)
 
 You ran the same eval on two models with [Inspect AI](https://inspect.aisi.org.uk).
@@ -251,7 +261,14 @@ not from the log order.
 ### Plain callable
 
 A per-example scorer `(output, reference) -> float`. mushin means the
-per-example scores into one value per `(system, seed)`:
+per-example scores into one value per `(system, seed)`. A score is a number (a
+bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
+tensor. Text is not read as a number, even text that spells one: a scorer that
+returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
+it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
+does. A `np.longdouble` is read as the nearest float64, and a finite number
+past float64's range raises an `OverflowError` rather than scoring as
+infinity.
 
 ```python
 def exact_match(output, reference):
@@ -286,6 +303,8 @@ A metric whose `compute()` returns a **dict** (e.g. `SQuAD` → `exact_match`,
 keeps the raw subkeys → `exact_match`, `f1`. A metric value that is a
 **per-example sequence/tensor** (e.g. `BERTScore`'s per-prediction
 `precision`/`recall`/`f1`) is averaged over the examples to a single trial score.
+Each value it holds must be a number, as a plain callable's score must; text,
+`None` or a complex value raises a `TypeError` naming the metric.
 
 !!! warning "Shape `output`/`reference` to the metric"
     mushin passes your raw `output`s and `reference`s straight to
@@ -343,6 +362,111 @@ metric = llm_judge(my_judge, rubric="Is this answer factually correct?")
 result = compare_llms(systems, data, metric=metric, seeds=range(5))
 ```
 
+The default template asks the judge to "Reply with `yes` or `no`, or
+`score: <a number from 0 to 1>`. A reply read by its verdict or leading number
+is refused if it mentions a score in any other form. One read by its labels is
+refused unless every mention states the score read." The default `parse` reads
+the reply by a small, fixed grammar. The reply is stripped and its line breaks
+(`\r\n`, `\r`, a Unicode line separator) read as `\n`; then the first of these
+rules that applies decides:
+
+1. **JSON.** The whole reply, optionally in one code fence (three backticks,
+   or three backticks and `json`, on the line before it, and three on the line
+   after), is one JSON object (read as `json.loads` with `strict=False` does). A top-level key equal to `score` ignoring case
+   (`Score`, `SCORE`; not `accuracy_score`, nor a `score` nested in another
+   key) holds a JSON number, or a string the number grammar below reads whole
+   (`"8/10"`): that is the score (`{"score": 0.7, "reason": "..."}` reads
+   0.7). Two such keys must agree. Any other
+   JSON-object reply is refused: one with no such key, one that states its
+   `score` key twice, one whose `score` is not one number.
+2. **Labels.** A label is `score` not preceded by a letter or digit
+   (`final_score:` counts; `subscore:` does not), then optional `*`, `_` or
+   `` ` `` marks and blanks, then `:`, `=`, or their fullwidth forms `：`, `＝`
+   (`Score: 0.8`, `**Score**: 0.8`, `score = 0.8` read 0.8). Its value,
+   after whitespace, is a number by the grammar, optionally wrapped once in
+   `()`, `[]`, quotes (straight or curly) or the same run of marks on both
+   sides (`score: (0.8)`, `score: "0.8"`, `score: **0.8**` read 0.8). A label
+   counts only outside braces: inside them it is a mention (below), so
+   `No. The candidate wrote {score: 0.9}.` and `{score: 0.6}` are refused.
+   Braces are counted outside backtick code spans and fences, and an escaped
+   one (`\{`, `\}`) is not counted, so a stray brace in code or in LaTeX
+   leaves the labels after it read (`` `function f() {` `` then `Score: 0.6`
+   reads 0.6); an unclosed `{` elsewhere makes every label after it a
+   mention. If any label's value is
+   not one readable number, the reply is refused (`score: high`,
+   `**Score:** 0.8`, whose `**` closes nothing). If all labels agree (the same
+   value, or the same float: `1/3` and `0.3333333333333333`), that is the
+   score; labels that differ are refused.
+3. **Verdict.** The first word, after optional marks, is `yes` or `no`, a
+   whole word: 1.0 or 0.0, whatever follows (`No. The date is wrong.` reads
+   0.0), unless it mentions a score (below): `No. A score of 1 would need a
+   citation.` is refused.
+4. **Leading number.** The reply opens with a number by the grammar: that is
+   the score (`0.8 because it is mostly right` reads 0.8). A bare integer
+   followed by more text is refused as more likely a count (`0 issues found`,
+   `1. The answer...`).
+5. **Anything else is refused**, with a message that gives these formats.
+
+A **number** is an optional sign (`+`, `-`, `−`), digits with an optional
+point or a point then digits (`0.8`, `.5`, `1.`; any script's decimal digits,
+`０.８`, `٠.٨`), and an optional exponent (`1e-3`), then optionally `/N`, `%`
+or `out of N`, blanks allowed around each (`8/10`, `8 / 10`, `80%`,
+`80 percent`, `8 out of 10`), which is divided out. It is read exactly, never
+in part: it is refused when it runs on, that is when it is followed
+
+- by characters other than whitespace and then a digit (`0,8`, `0.5.3`,
+  `8/10/2`, `1_000`, a superscript: `0.9²`);
+- by an `e` and a sign or a digit, blanks before it or not (`1e-`, `0.8 E5`);
+- by blanks and a number (`0.5 0.9`, `1 000`);
+- by a range: a dash, `to` or `or` and a number (`0.8 - 0.9`, `0.7 to 0.8`),
+  or a dash that ends its line (`0.8 -` with `0.9` on the next), though a
+  list item on the next line is not one (`0.9` then `- 2 issues` reads 0.9);
+- by a list: `,` or `;` and a number that ends its line or that another such
+  pair follows (`0.5, 0.6`; `0.8, 2 minor issues` reads 0.8);
+- by an operator (`x`, `×`, `*`, `+`, `=`) and a number (`0.5 x 2`,
+  `8/10 = 0.8`; `8/10` reads 0.8);
+- by `of` and a number (`1 of 5`, perhaps a rank), or by `out of` and no
+  number it reads (`1 out of ten`).
+
+The score must lie in [0, 1].
+
+The **scale rule**: a reply that names a range other than 0 to 1 (`a 1-10
+scale`, `a 1 to 10 scale`, `a scale of 10` or `a 10-point scale`, read as 1 to
+10, `a scale from 1 to 10`, `scale: 1-10`, `Scale used: 1-10`, or before a
+label's colon, `Score (1-10):`; a JSON key or string counts, as in
+`{"score": 1, "scale": "1-10"}`) may give its score on that scale. A score
+with no `/N`, `%` or `out of N` that lies inside that range is refused
+(`On a 1-10 scale, score: 1`). One outside it is read (`On a 1-10 scale,
+score: 0.8` reads 0.8), as is one that carries its scale (`On a 1-10 scale,
+score: 8/10` reads 0.8) and any score beside a 0-1 scale.
+
+Nothing else is read, but a score the reply mentions in another form must
+not contradict the score read. A reply read by its verdict or leading number
+is refused if it mentions a score in any other form. One read by its labels is
+refused unless every mention states the score read. A **mention** is:
+
+- the word `score` (not preceded by a letter or digit) with a number after it
+  on its line, not as a label: `score 0.9`, `a score of 1`, `the score is
+  0.8`, `Score (1-10): 2`;
+- a `<score>...</score>` element;
+- a Markdown heading that ends in `score` (`### Score`) over a line that
+  opens with a number;
+- a label inside braces.
+
+A mention's number is read by the same grammar, and one that does not read
+(the `1-10` of `Score (1-10): 2`, a run-on number) counts as a different
+score. A reply read by its verdict (rule 3) or its leading number (rule 4) is
+refused beside any mention, even one that states the same score: `Yes, score
+0.2`, `Yes. I give it a score of 1.`, `Yes.` over `### Score` and `0`, and
+`No. A score of 1 would need a citation.` are refused. A reply read by its
+labels is refused beside a mention that states another score
+(`Score: 0.4` then `Overall, the score is 0.9.`, or `Score: 0.4` then
+`<score>0.9</score>`), and
+read beside one that states the same (`Score: 0.8` then `the score is 0.8.`
+reads 0.8). A whole JSON reply (rule 1) is not checked. A judge prompted with
+the default template should reply in one of the forms above; pass your own
+`parse=` for another reply format or scale.
+
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
 ## Hydra-zen system configs
@@ -393,6 +517,12 @@ result = compare_llms(
 The cache stores **outputs only** (not metric scores) so you can freely change
 the metric and re-run without re-calling the systems.
 
+A line of the cache that cannot be read (a write cut off by a crash, or an
+edit) is skipped, with one warning per file naming it and how many lines it
+skipped, and an input whose output was only on such a line is sent to the
+system again. Under `-W error` the warning is logged on the `mushin` logger
+instead of raised.
+
 !!! warning "The cache cannot see inside your system"
     The key is the *dict name* plus seed and input; nothing about what the
     callable actually does. If you change the model, prompt template, or
@@ -429,6 +559,12 @@ the metric and re-run without re-calling the systems.
   `{"squad": SQuAD(), "squad_f1": custom}` produces two `squad_f1`), `compare_llms`
   raises a `ValueError` rather than silently overwriting one score. Rename the
   battery key to disambiguate.
+- **System names must stay distinct as labels.** The result's `method`
+  coordinate holds what numpy makes of the names: it drops trailing NUL
+  characters and turns names of mixed types into strings, so `"a"` and
+  `"a\x00"`, or `1` and `"1"`, would be one system. `compare_llms` raises a
+  `ValueError` naming them before any system runs, and likewise for battery
+  keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
   the input, so distinct inputs never collide: `{1: "x"}` vs `{"1": "x"}`, or a
   tuple vs a list, hash differently (plain JSON would conflate them). Use

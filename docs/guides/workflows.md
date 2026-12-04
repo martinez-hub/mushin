@@ -125,6 +125,81 @@ from mushin import multirun, hydra_list
     - **Output directories:** Hydra writes each job's output to a timestamped
       subdirectory. Pass `working_dir=...` to control the root.
 
+## Where a sweep runs
+
+`working_dir=` names the directory every cell of a sweep runs under (Hydra's
+`hydra.sweep.dir`; each cell gets a numbered subdirectory). Without it,
+Hydra's default holds a time stamp, so a resume or `mushin.collect` needs one.
+
+It may hold an interpolation: `${oc.env:SWEEP_ROOT}/exp`,
+`${hydra:job.name}/sweep`, `${now:%Y-%m-%d}`, a resolver of your own.
+`run()` resolves it once, before the launch, against the sweep's own config
+(whatever `HydraConfig` your process holds, inside a Hydra app too), and the
+sweep runs in the directory it names. A resume, the check for a second
+driver on a running sweep, a dry run's summary and the dict `wait=False`
+returns all read that same directory, so a resume through
+`${oc.env:SWEEP_ROOT}/exp` reuses its cells, and a `${now:...}` names one
+directory for the whole sweep.
+
+Every cell runs under the one directory, so a `working_dir` that writes out
+as it is what only each job's config holds is refused before anything is
+written: `out/lr_${lr}` with `lr` swept, `${hydra:runtime.output_dir}`,
+`${hydra:job.num}`, the job's overrides (`${hydra:overrides.task}`,
+`${hydra_override_dirname:}`, `${hydra:job.override_dirname}`), a swept
+parameter or a field its default in the config declares (`${opt.lr}`,
+`${oc.select:opt.lr,0}`), or a swept config group's choice
+(`${hydra:runtime.choices.model}`) or a field of the option it fills. In the
+sweep's own config, where `run()` resolves the directory, each of these is a
+fixed placeholder, so one written out changed (hashed or cut short to keep a
+long name short, upper-cased) names one directory for the whole sweep, the
+same on every call, by that placeholder, as Hydra names `hydra.sweep.dir` for
+a sweep, and a resume finds it again. A swept dict's placeholder is a
+plain dict holding one in each field its default declares (through a list,
+or a field interpolating another dict, too), whether that default is a
+dataclass's or an empty dict (whose placeholder holds one key), so a
+resolver that hashes the dict as a dict gets a dict and names one
+directory. An entry of a container that types its entries (`opts:
+Dict[str, Opt]` swept as `opts.a=...`, or `opts: List[Opt]` swept as
+`opts.0=...`) keeps its type there, each of its fields holding its
+placeholder as an interpolation, so a hash of it as a dict fails on a
+field that takes no text (`lr: float`) and the sweep is refused; a text
+hash of it names one directory. Where its type takes no placeholder in
+all its fields (it holds a frozen dataclass, or an empty dict keyed by int
+or an Enum, for instance), such an entry takes none, and while it is
+swept a working_dir that reads the sweep's config in any way (any `${...}`
+of a key, absolute or relative, or any resolver but `oc.env`, `now` and
+`hydra`, in an argument of one too) is refused, naming the entry: sweep
+its fields instead (`opts.a.name=a,b`), or read only those three. A
+field the default does not declare (one a swept dict adds), and every
+field of a swept dict the config holds no default for (a `+opt=...`
+sweep), is absent there, as it is where Hydra resolves `hydra.sweep.dir`
+itself: `${oc.select:opt.lr,0}` then takes its fallback and names one
+directory, `0`, for the whole sweep.
+The placeholder of a swept dict with no default is one text, there being
+no default to shape it, so a resolver that takes it as a dict fails there
+and the sweep is refused: give the config a default for it (a text hash
+also works where the field is untyped; on Hydra 1.4 a field a dataclass
+types, left `???` or None, takes no text).
+To name each cell's directory after its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
+it is resolved in each job. One that cannot be resolved (an unset
+environment variable) is refused too, naming why and the swept parameters
+it reads by a path: `${opt.lr}`, one given to `oc.select` or to a
+resolver of your own, or a swept group's choice that Hydra's `hydra`
+resolver reads (`${hydra:runtime.choices.model}`, a path under `hydra`).
+`${hydra:runtime.cwd}` is the directory `run()` is called in, and a
+resolver of your own (a clock, one that makes the directory it names) is
+called once.
+
+Hydra's idiom for one directory per sweep, its overrides with every swept
+key left out, is the same in every job, and runs:
+`${hydra_override_dirname:{exclude_keys:[seed]}}` on Hydra 1.4, or
+`${hydra:job.override_dirname}` with
+`hydra.job.config.override_dirname.exclude_keys` naming every swept key
+(`overrides=["hydra.job.config.override_dirname.exclude_keys=[seed]"]`),
+names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`, as does a resolver
+of your own that leaves the swept overrides out. Leaving out only some of
+the swept keys is refused.
+
 ## Sweep-axis support and limits
 
 `to_xarray` assembles a **Cartesian grid**: every sweep axis must be a discrete
@@ -137,13 +212,35 @@ list of values, and every combination is one cell.
   register your options (e.g. `cs.store(group="model", name="small", ...)`),
   give the workflow `eval_task_cfg=make_config(model=None)`, and sweep
   `model=multirun(["small", "big"])`. The dataset coordinate is the chosen
-  option *name*. On Hydra 1.4, an option chosen through a resolver
-  (`model="${oc.env:MODEL}"`) is refused before launch, fixed or swept: 1.4
-  resolves only another group's choice (`${group}`) there, so the job would
-  fail to compose. Pass the option's name, read in Python (`os.environ`). A
+  option *name*. mushin writes the override as `+model=small`, which adds
+  the group to the defaults list, whatever the field's default (none, a
+  dict, None); when the config's own defaults list names the group
+  (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
+  it writes `model=small`, which replaces that entry. Only the ConfigStore's
+  groups are known as groups: a group only in a config directory on Hydra's
+  search path is taken for a field. On Hydra 1.4, an option chosen through
+  a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
+  swept: 1.4 resolves only another group's choice (`${group}`) there, so the
+  job would fail to compose. Pass the option's name, read in Python
+  (`os.environ`). A
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
-  every job's config first), so `on_error` does not apply.
+  every job's config first), so `on_error` does not apply. A dict swept onto
+  a group's key (`model=multirun([{"width": 8}, {"width": 16}])`, or
+  `overrides=["model=small,{width:8}"]`) is refused before launch, in a dry
+  run too. Where an option of the group is chosen (by the defaults list, by
+  another option's defaults, or by another override such as `+model=small`),
+  the dict merges into it, and every reader gives the cell that option's
+  name, so two such dicts, or one beside that option, would be one cell.
+  mushin cannot tell before launch whether an option will be chosen, so it
+  also refuses a dict on a group's key where none is
+  (`make_config(model=None)`). Sweep the option's fields instead
+  (`model.width=multirun([8, 16])`), store each dict as an option of the
+  group and sweep their names, or give the field a name no group has. A
+  fixed dict is not refused: `overrides=["++model={width:8}"]` beside
+  `model=multirun(["small", "big"])` merges into each job's option, and the
+  cells are `small` and `big`. A group only on a search path is not known
+  as one, so a dict swept onto its key is not refused.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string that would not reach the task as written** is refused
@@ -167,6 +264,38 @@ list of values, and every combination is one cell.
   value too, because Hydra's `choice()` takes no null; the error names the
   raw comma sweep that does (`overrides=["+x=null,1"]`). `None` inside a
   swept list or dict runs.
+- **A cell is named by the value its job received.** A typed field converts
+  what it is given (a `float` field takes `multirun([1, 2])` as `1.0` and
+  `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
+  the task as other values still: a raw `choice(...)` or `shuffle(...)`
+  writes each job's value without its quotes (`'1e3'` reaches a `str` field
+  as `"1000.0"`, `'1.50'` as `"1.5"`, `'null'` an `Optional[str]` field as
+  `None`), and a quoted `'1'` reaches a `float` field as `1.0`, a quoted
+  `' 1'` an `int` field as `1`. An Enum field takes a member's name as the
+  member. Every reader names such a cell by the value its job received, as
+  its record holds it, whatever its type: `to_xarray`'s coordinate (a `None`
+  one is NaN there, as xarray holds it), its reload, `show`, the export,
+  `diff` and the MCP server. A value whose cell has not run keeps its written text as
+  its coordinate until it runs. Two values that would reach the task as one
+  cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
+  `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
+  and `None` and `'None'`, which every reader keys as one cell), are refused
+  before launch, as a repeated value is, unless one is written with `${...}`:
+  each job resolves an interpolation for itself, so
+  `lr=multirun(["${base_lr}", 0.1])` runs. Lists and dicts are compared as
+  written, a dict's keys in any order (a dict written twice, in two key
+  orders, is a repeated value): each job merges a swept dict into what the
+  key holds, so two that their jobs merge into one value
+  (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
+  a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
+  values that reach the task as one (from an earlier mushin), reads as that
+  one cell, with one row, in every reader of cells (the dataset, `show`, the
+  export, `diff`, the MCP server's failures): the cell is the last of its
+  jobs, as the sweep's manifest lists it. The MCP server's `get_metrics`,
+  which lists runs rather than cells, lists both jobs. An axis written with
+  `${...}` in any of its values is the exception: each of its values stays
+  a cell of its own in the dataset, so two that reach the task as one are
+  two cells there, and `show` and the export list both.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
@@ -429,6 +558,16 @@ Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
 behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 `pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
+Two differences. An escaped interpolation in a config value (`\${x}`)
+reaches the task as the text `${x}`, as OmegaConf documents it, where
+hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
+config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
+Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
+otherwise. And a task parameter named like one of the methods of OmegaConf's
+`DictConfig` (`items`, `keys`, `values`, `get`, `pop`, `copy`, `update`, and
+the rest) receives the config's value: mushin's `zen` reads each field by
+key, where hydra-zen's reads it by attribute, which finds the method first
+and hands the task that method.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The
@@ -449,6 +588,54 @@ Code written against hydra-zen's pieces keeps working in this release:
   hydra-zen's `HydraZenValidationError`, so an `except` for that one still
   catches it. Catch `ConfigValidationError`, a `ValueError`.
 
+## Your own logging
+
+Hydra configures logging for each sweep and its jobs: its `[HYDRA]` lines on
+the console, and a log file in each job's directory (`hydra.job_logging`;
+`run(with_log_configuration=False)` leaves logging alone). That file,
+`<job_name>.log`, is opened as Python opens a file: on Windows before
+Python 3.15, in the locale's encoding (its code page), so a line holding a
+character the code page lacks (an emoji, as Lightning's tips print, or most
+non-Latin text) is dropped with a `--- Logging error ---` message. To write
+it in UTF-8, run Python in UTF-8 mode (`PYTHONUTF8=1`, or `python -X utf8`),
+or give the handler its encoding:
+`overrides=["+hydra.job_logging.handlers.file.encoding=utf-8"]`. Under
+`HydraDDP` or `HydraFSDP`, that override reaches rank 0's handler only, and
+the ranks rank 0 starts write the same file with Hydra's default one: run
+Python in UTF-8 mode there, which those ranks take from rank 0
+([Sharded training](sharding.md#how-the-other-ranks-start)). Once `run()`
+returns, your process's logging is as you set it, in a script or in a Hydra
+app, and your handlers stay open through the sweep, so a log file opened in
+mode `"w"` (`logging.basicConfig(filename=..., filemode="w")`) keeps getting
+its lines. Hydra's logging configures the root logger and the loggers its
+config names (`hydra.job_logging.loggers`, `hydra.hydra_logging.loggers`,
+`hydra.verbose`): each gets back the handlers, filters and level it had, and
+no handler Hydra made (its console handler, a job's log file) is left on
+one, so a script that configures no logging of its own does not print its
+`logging.info(...)` lines after `run()`; call
+`logging.basicConfig(level=logging.INFO)` for them. One you had not made
+yourself, such as `my_project` while your code logs through `my_project.sub`,
+is left as a new logger is: level `NOTSET`, propagating, with no filters, so
+`my_project.sub` logs at your level and to your handlers again. Any other
+logger is left alone (a logging config that disables every logger that
+exists, as Hydra's `disabled` does, disables them all, and they are enabled
+again, one first made during the sweep too): a handler you put on one of
+your own, and one the task or a library it imports gives its own logger (a
+`NullHandler`, a `dictConfig` of that logger alone), stays.
+
+## Inside a Hydra app
+
+`run()` can be called from the body of a `@hydra.main` app, as often as you
+like. Each sweep is launched with Hydra's global state set aside, and the
+app's is put back afterwards, an error included: its `HydraConfig`, its
+initialized Hydra (with its config search path), its version base and job
+name (which a later `compose`, and the app's next job in a multirun, read),
+its `ConfigStore` (a config the app stored under `run()`'s `config_name`
+included) and the logging it configured. The app's log handlers are kept
+open through the sweep rather than closed by it, so its own log keeps
+getting its lines, a file opened in mode `"w"` and a buffering handler
+included. Each sweep logs to its jobs' logs as it would outside an app.
+
 ## Hydra 1.4
 
 mushin runs on hydra-core 1.3 and 1.4. `run()` launches each sweep through
@@ -465,18 +652,21 @@ things differ:
 - **Hydra callbacks end cleanly.** `run()` launches through Hydra's own
   multirun, which on 1.4 calls a callback's `on_multirun_end` even when a
   cell raises, where 1.3 calls it only when the sweep returns. A
-  `working_dir` that names `${hydra:...}` is refused on every Hydra: it
-  resolves only inside the launch, and `run()` reads the sweep dir before it
-  (to resume, and to refuse a second driver on a running sweep). Pass the
-  dir itself; `${hydra:runtime.cwd}` is `os.getcwd()`.
+  `working_dir` that names `${hydra:...}` resolves the same on both: `run()`
+  resolves it against the sweep's own config before the launch (see
+  [Where a sweep runs](#where-a-sweep-runs)).
 - **Reading a sweep back.** OmegaConf 2.4.1, which Hydra 1.4 requires, by
   default refuses a YAML file of more than 10,000 nodes, which a config
   holding one long fixed list passes. mushin reads its own sweep files with a
   limit of 10,000,000 nodes instead, unless you set
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
-  than 500 levels deep is refused with a `RecursionError`: OmegaConf raises
-  one past about 80 levels of mappings anyway, but 2.4.1 crashes the process
-  on a file nested some 30,000 levels deep.
+  than 500 levels deep is refused: OmegaConf raises a `RecursionError` past
+  about 80 levels of mappings anyway, but 2.4.1 crashes the process on a
+  file nested some 30,000 levels deep. Any file mushin cannot build a config
+  from (this one, YAML that does not parse, a value its tag cannot
+  construct, a bare scalar at the top, an empty file) raises a `ValueError`
+  naming the file, chained from the parser's own error; a file that cannot
+  be read raises its `OSError`.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
   instantiates a `_target_` that no execution whitelist allows (Hydra 1.5
   refuses it), and it instantiates each `hydra.callbacks` entry that way.

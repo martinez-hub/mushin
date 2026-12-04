@@ -199,6 +199,27 @@ def test_a_value_its_cells_resolve_differently_keys_by_its_text(tmp_path, counte
     assert _values(back) == [0.0, 1.0, 0.0, 1.0] and back.is_complete
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"!!int\n", b"a: [\n", b"\xff\n", b"{a: 1}\n", b'- "x=)("\n'],
+    ids=["bad_tag", "unclosed", "not_utf8", "a_mapping", "unparsable_override"],
+)
+def test_a_reload_reads_past_a_cells_malformed_overrides_file(
+    tmp_path, counter, content
+):
+    """A cell's overrides.yaml that holds no overrides Hydra wrote (YAML the
+    reader refuses, or text Hydra's parser does not take) is read as none:
+    the reload raises nothing, and the other cells keep their results.
+    Before the YAML read raised only `(OSError, YamlReadError)`, a broad
+    except here hid whatever a parser raised."""
+    wf = Seeded()
+    wf.run(x=multirun([counter, "b"]), seed=multirun([0, 1]), working_dir=tmp_path)
+    (wf.multirun_working_dirs[0] / ".hydra" / "overrides.yaml").write_bytes(content)
+    back = Seeded().load_from_dir(tmp_path, "mushin_metrics.json")
+    assert [str(x) for x in back.to_xarray()["x"].values] == [counter, "b"]
+    assert _values(back)[1:] == [1.0, 0.0, 1.0]
+
+
 class Named(MultiRunMetricsWorkflow):
     @staticmethod
     def task(model_name, name):

@@ -8,16 +8,22 @@ that already exists must not crash; and a batching sweeper's nested job list
 must be flattened.
 """
 
+import collections
+import copy
+import dataclasses
+import functools
 import json
 import re
 import string
+from dataclasses import make_dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import hypothesis.strategies as st
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, example, given, settings
+from omegaconf import II, MISSING
 
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
@@ -631,10 +637,16 @@ def test_only_values_written_as_strings_are_read_back(monkeypatch):
     assert seen == [["'x'", "'y'"]]
 
 
-def test_the_config_is_composed_only_for_a_value_read_back_differently(monkeypatch):
-    """Hydra composes the sweep's config only when a value reads back as
-    something else; a sweep of strings Hydra keeps stops at its parser
-    (#319)."""
+def test_the_config_is_composed_once_for_each_check_that_reads_it(monkeypatch):
+    """The check of swept strings composes the sweep's config only when a
+    value reads back as something else (#319), for those keys; the guard on
+    values that reach the task as one composes it once, for every axis of two
+    or more values, as each job takes them (round 13, K2): a sweep of one
+    value composes nothing.
+
+    Regression: unreleased (round 13, K2): the guard composed only for
+    values Hydra reads as one number, so a `bool` field's 'true' and 'yes'
+    (both True) ran as two cells of one value."""
     import mushin.workflows as w
 
     calls = []
@@ -645,11 +657,477 @@ def test_the_config_is_composed_only_for_a_value_read_back_differently(monkeypat
         return compose(*args, **kwargs)
 
     monkeypatch.setattr(w, "_composed_for_launch", counted)
-    _Seen().run(a=multirun(["x", "a b", 1]), b=multirun(["y", "z"]), dry_run=True)
+    _Seen().run(a=multirun(["x"]), b="y", dry_run=True)
     assert calls == []
+    _Seen().run(a=multirun(["x", "a b", 1]), b=multirun(["y", "z"]), dry_run=True)
+    assert calls == [["a", "b"]]
+    calls.clear()
     with pytest.raises(ValueError, match="would reach the task as True"):
         _Seen().run(a=multirun(["x", "y"]), b=multirun(["true", "z"]), dry_run=True)
     assert calls == [["b"]]
+
+
+def test_an_axis_holding_a_list_or_a_dict_is_compared_only_as_written(
+    tmp_path, monkeypatch
+):
+    """The guard on values that reach the task as one leaves out an axis
+    holding a list or a dict, which each job merges into what its key holds:
+    a sweep of such axes alone composes no config for it, a dry run of 200
+    dicts and a real run alike, and beside one it compares the other axes.
+    Two that repeat as written are still refused.
+
+    Regression: unreleased (round 16, P1, P4, P5): the guard read each list
+    or dict as its job merges it, which took a copy of the config per value
+    (200 dicts on a config of 2000 fields took eight seconds to preview, the
+    key's default interpolating) and the config's whole
+    context: a default's interpolation was keyed unresolved, and a missing
+    key was filled from its type's defaults, which interpolate, so two dicts
+    their jobs take as one were let through, where the same pair onto a
+    plain default was refused."""
+    import mushin.workflows as w
+
+    calls = []
+    compose = w._composed_for_launch
+
+    def counted(*args, **kwargs):
+        calls.append(args[2])
+        return compose(*args, **kwargs)
+
+    monkeypatch.setattr(w, "_composed_for_launch", counted)
+    many = [{"k": i} for i in range(200)]
+    assert _Seen().run(a=multirun(many), dry_run=True)["num_cells"] == 200
+    wd = tmp_path / "s"
+    _Seen().run(a=multirun([{"k": 1}, [2]]), working_dir=str(wd))
+    assert calls == []
+    assert _Seen().load_from_dir(wd, "mushin_metrics.json").to_xarray().sizes == {
+        "a": 2
+    }
+    _Seen().run(a=multirun([[1], {"k": 2}, 3]), b=multirun(["y", "z"]), dry_run=True)
+    assert calls == [["b"]]
+    with pytest.raises(ValueError, match=r"`a` has duplicate sweep values"):
+        _Seen().run(a=multirun([{"k": 1}, {"k": 1}]), dry_run=True)
+
+
+#: The dicts `_Optim`'s task ran with, in order.
+_OPTIM_RAN: list = []
+
+
+class _Optim(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        from omegaconf import OmegaConf
+
+        _OPTIM_RAN.append(OmegaConf.to_container(a) if OmegaConf.is_config(a) else a)
+        return dict(v=1.0)
+
+
+def test_a_dict_written_in_two_key_orders_is_a_repeated_value(tmp_path):
+    """A dict swept twice, its keys written in two orders (at any depth,
+    inside a list or another dict too), is a repeated value, refused before
+    launch from a keyword or a raw sweep as two equal scalars are. A list
+    keeps its order, and a value is compared as written: `[1]` and `[1.0]`,
+    `[1, 2]` and `[2, 1]`, `{"a": 1}` and `{"a": 1.0}` are two values. A
+    cell keeps its key as written (`combo_key`, in its record and the
+    manifest), so the cells of a sweep written before keep theirs, and a
+    resume of it reuses them.
+
+    Regression: unreleased (round 17, Q4): the check as written keyed a dict
+    by its text, in the order written, so the pair ran as two cells, which
+    each job received as one value; round 15's guard, which read each job's
+    value, refused it, and round 16's no longer reads a dict."""
+    from mushin._sweep_io import MANIFEST_FILE
+    from mushin.workflows import _scalar_repr
+
+    nested = {"b": 1, "a": {"y": 2, "x": [3, {"q": 1, "p": 2}]}}
+    reordered = {"a": {"x": [3, {"p": 2, "q": 1}], "y": 2}, "b": 1}
+    assert _scalar_repr(nested) == _scalar_repr(reordered)
+    assert _scalar_repr([1]) != _scalar_repr([1.0])
+    assert _scalar_repr([1, 2]) != _scalar_repr([2, 1])
+    for values in (
+        [{"lr": 0.2, "momentum": 0.5}, {"momentum": 0.5, "lr": 0.2}],
+        [[{"x": 1, "y": 2}], [{"y": 2, "x": 1}]],
+        [nested, reordered],
+    ):
+        with pytest.raises(ValueError, match="`a` has duplicate sweep values"):
+            _Seen().run(a=multirun(values), dry_run=True)
+    with pytest.raises(ValueError, match="`a` has duplicate sweep values"):
+        _Seen().run(
+            overrides=["+a={lr:0.2,momentum:0.5},{momentum:0.5,lr:0.2}"],
+            dry_run=True,
+        )
+    for values in ([[1], [1.0]], [[1, 2], [2, 1]], [{"a": 1}, {"a": 1.0}]):
+        assert _Seen().run(a=multirun(values), dry_run=True)["num_cells"] == 2
+    values = [{"b": 1, "a": 2}, {"b": 3, "a": 4}]
+    wd = tmp_path / "s"
+    _OPTIM_RAN.clear()
+    _Optim().run(a=multirun(values), working_dir=str(wd))
+    assert _OPTIM_RAN == values
+    cells = json.loads((wd / MANIFEST_FILE).read_text(encoding="utf-8"))["cells"]
+    assert sorted(cells) == ["a={'b': 1%2C 'a': 2}", "a={'b': 3%2C 'a': 4}"]
+    _OPTIM_RAN.clear()
+    resumed = _Optim()
+    resumed.run(a=multirun(values), working_dir=str(wd), resume=True)
+    assert _OPTIM_RAN == []
+    assert resumed.to_xarray()["a"].values.tolist() == values
+
+
+@pytest.mark.parametrize("ceiling", ["confirm_above", "MUSHIN_MAX_CELLS"])
+def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_read(
+    tmp_path, monkeypatch, ceiling
+):
+    """A sweep above the cell-count ceiling (`confirm_above=` or
+    ``MUSHIN_MAX_CELLS``) is refused before the guard on values that reach
+    the task as one composes the config or writes a value, so a blown-up
+    grid is refused at the cost of counting it. A dry run, which the
+    ceiling lets through, still has its values compared.
+
+    Regression: unreleased (round 14, M7): the guard ran before the
+    ceiling, so a 20000-value axis took seconds to be refused."""
+    import mushin.workflows as w
+
+    calls = []
+
+    def spy(name):
+        real = getattr(w, name)
+
+        def spied(*args, **kwargs):
+            calls.append(name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(w, name, spied)
+
+    for name in ("_composed_for_launch", "_key_apart", "_job_value"):
+        spy(name)
+    if ceiling == "MUSHIN_MAX_CELLS":
+        monkeypatch.setenv("MUSHIN_MAX_CELLS", "3")
+        limit = {}
+    else:
+        limit = {"confirm_above": 3}
+    sweep = dict(a=multirun([1, 2]), b=multirun(["y", "z"]))
+    with pytest.raises(ValueError, match="above the"):
+        _Seen().run(**sweep, working_dir=str(tmp_path / "s"), **limit)
+    assert calls == []
+    assert not (tmp_path / "s").exists()
+    assert _Seen().run(**sweep, dry_run=True, **limit)["num_cells"] == 4
+    assert {"_composed_for_launch", "_key_apart", "_job_value"} <= set(calls)
+    with pytest.raises(ValueError, match="duplicate"):
+        _typed(float, 0.0)().run(a=multirun([1, 1.0, 2, 3]), dry_run=True, **limit)
+
+
+class _Unheld:
+    """A type OmegaConf does not take for a field."""
+
+
+@pytest.mark.parametrize("unheld", [False, True])
+def test_a_sweep_whose_config_does_not_compose_fails_in_launch(
+    tmp_path, monkeypatch, unheld
+):
+    """The guard on values that reach the task as one compares values and
+    is never the first to fail for another reason: a sweep of several
+    values whose config does not compose (an override of a key the config
+    lacks, which Hydra refuses; a field of a type OmegaConf does not take)
+    previews in a dry run, and a real run fails in `launch`, with Hydra's or
+    OmegaConf's own error, as before that guard composed the config.
+
+    Regression: unreleased (round 14): the guard composed the config before
+    the dry-run preview and raised Hydra's error from there, on a dry run
+    too; on Hydra 1.4, a legacy ``version_base="1.1"`` never reached
+    `launch`."""
+    from hydra.errors import ConfigCompositionException
+    from omegaconf.errors import ValidationError
+
+    import mushin.workflows as w
+
+    launched = []
+    launch = w.launch
+
+    def entered(*args, **kwargs):
+        launched.append(True)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(w, "launch", entered)
+    if unheld:
+        config = make_dataclass(
+            "Config",
+            [
+                ("a", str, "x"),
+                ("o", _Unheld, dataclasses.field(default_factory=_Unheld)),
+            ],
+        )
+        workflow, sweep = (lambda: _Seen(config)), dict(a=multirun(["x", "y"]))
+        error, match = ValidationError, "_Unheld"
+    else:
+        workflow, sweep = _Seen, dict(a=multirun(["x", "y"]), overrides=["absent=1"])
+        error, match = ConfigCompositionException, "absent"
+    assert workflow().run(**sweep, dry_run=True)["num_cells"] == 2
+    assert not launched
+    with pytest.raises(error, match=match):
+        workflow().run(**sweep, working_dir=str(tmp_path / "s"))
+    assert launched
+
+
+class _Wide(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a, model):
+        return dict(v=0.0)
+
+
+def test_each_swept_value_is_written_into_a_copy_of_its_keys_parent(monkeypatch):
+    """The guard writes the values of an axis in turn into one copy of the
+    swept key's parent node (the config's root holding that key alone, for
+    a top-level key), never into a copy of the whole config.
+
+    Regression: unreleased (round 14, M7): each list or dict value was
+    written into a copy of the whole composed config, so 200 lists on a
+    config of 2000 fields took eight seconds to preview."""
+    from hydra_zen import make_config
+
+    import mushin.workflows as w
+
+    written = []
+    real = w._job_value
+
+    def spied(cfg, key, value):
+        written.append((key, tuple(sorted(cfg.keys())), id(cfg)))
+        return real(cfg, key, value)
+
+    monkeypatch.setattr(w, "_job_value", spied)
+    config = make_config(
+        a=0, model=dict(w=0, depth=2), **{f"f{i}": i for i in range(5)}
+    )
+    _Wide(config).run(
+        a=multirun([1, 2, 3]), **{"model.w": multirun([1, "x"])}, dry_run=True
+    )
+    assert sorted((key, held) for key, held, _ in written) == sorted(
+        [("a", ("a",))] * 3 + [("w", ("depth", "w"))] * 2
+    )
+    for axis in ("a", "w"):
+        assert len({copy for key, _, copy in written if key == axis}) == 1
+
+
+@dataclasses.dataclass
+class _Inner:
+    a: int = 1
+    b: str = "s"
+    li: list[int] = dataclasses.field(default_factory=lambda: [1, 2])
+
+
+@dataclasses.dataclass
+class _Apart:
+    """A config whose keys a swept value's write reaches in each way
+    `OmegaConf.update` takes a path: typed and untyped fields, a structured
+    node, None and missing ones, a list, and interpolations, of a value and
+    of a container (a write through `dd` lands in `d`), and inside a
+    top-level key's default, absolute (`holds`) or relative (`rel`)."""
+
+    f: float = 0.0
+    s: Optional[str] = None  # noqa: UP045 (OmegaConf 2.3 reads `X | None` as Any)
+    flag: bool = False
+    li: list[int] = dataclasses.field(default_factory=lambda: [1])
+    d: dict[str, int] = dataclasses.field(default_factory=lambda: {"k": 1})
+    dd: dict[str, int] = II("d")
+    inner: _Inner = dataclasses.field(default_factory=_Inner)
+    maybe: Optional[_Inner] = None  # noqa: UP045
+    an: Any = 0
+    opt_d: Optional[dict[str, int]] = None  # noqa: UP045
+    plain: Any = dataclasses.field(
+        default_factory=lambda: {"p": {"q": 1}, "lst": [{"r": 1}, 2]}
+    )
+    ref: Any = "${f}"
+    refd: Any = "${plain}"
+    miss: Any = MISSING
+    msub: _Inner = MISSING
+    holds: Any = dataclasses.field(default_factory=lambda: {"sub": "${inner}"})
+    rel: Any = dataclasses.field(default_factory=lambda: {"sub": "${..inner}"})
+
+
+_APART_KEYS = [
+    *("f", "s", "flag", "li", "li.0", "li.3", "d", "d.k", "d.new", "dd", "dd.k"),
+    *("inner", "inner.a", "inner.b", "inner.li", "inner.li.1", "inner.zz"),
+    *("maybe", "maybe.a", "an", "an.x", "opt_d", "opt_d.k", "plain", "plain.p"),
+    *("plain.p.q", "plain.lst", "plain.lst.0", "plain.lst.0.r", "plain.lst.1.r"),
+    *("ref", "ref.x", "refd", "refd.p", "miss", "miss.x", "msub", "msub.a"),
+    *("new", "new.x.y", "holds", "holds.sub", "holds.sub.a", "rel", "rel.sub"),
+]
+_APART_SCALARS = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-2, 2),
+    st.sampled_from([1.5, "1", "x", "true", "s"]),
+)
+
+
+@functools.cache
+def _apart_config():
+    from mushin.workflows import _VERSION_BASE_DEFAULT, _composed_for_launch
+
+    master, _, _ = _composed_for_launch(
+        _Apart,
+        [],
+        [],
+        to_dictconfig=False,
+        config_name="mushin_workflow",
+        job_name="mushin_workflow",
+        version_base=_VERSION_BASE_DEFAULT,
+    )
+    return master
+
+
+def _read(value):
+    """A value `_job_value` read, as the test compares it."""
+    from omegaconf import OmegaConf
+
+    from mushin.workflows import _NOT_TAKEN
+
+    if value is _NOT_TAKEN:
+        return "not taken"
+    if OmegaConf.is_config(value):
+        return (OmegaConf.get_type(value), str(value))
+    return (type(value), value)
+
+
+def _in_whole_copies(cfg, key, values):
+    """What the guard read before it wrote apart: each of ``values`` swept
+    at ``key`` of ``cfg``, written in turn into one copy of the whole
+    config."""
+    from mushin.workflows import _job_value
+
+    job = copy.deepcopy(cfg)
+    return [_job_value(job, key, v) for v in values]
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    key=st.sampled_from(_APART_KEYS),
+    values=st.lists(_APART_SCALARS, min_size=1, max_size=4),
+)
+@example(key="dd.k", values=[5, "x"])
+@example(key="refd.p", values=[1])
+@example(key="msub.a", values=[2])
+@example(key="maybe.a", values=[1, None])
+@example(key="holds.sub.a", values=[1, "1"])
+@example(key="rel.sub", values=["t", None])
+@example(key="inner", values=[None, 1])
+@example(key="opt_d.k", values=[1, "x"])
+def test_a_value_written_apart_reads_as_in_a_copy_of_the_whole_config(key, values):
+    """Each scalar the guard writes, in turn, into a copy of the swept key's
+    parent (`_as_jobs_take`) reads as it does written in turn into a copy of
+    the whole composed config, which the write never changes, whatever the
+    key's path goes through (a typed field, a structured node, None, a
+    missing value, a list, an interpolation). A list or a dict, which would
+    merge into what the key holds, the guard compares only as written
+    (round 16).
+
+    Regression: unreleased (round 14, M7): the copy was of the whole
+    config, once per list or dict value."""
+    from omegaconf import OmegaConf
+
+    from mushin.workflows import _as_jobs_take
+
+    cfg = _apart_config()
+    before = OmegaConf.to_yaml(cfg)
+    whole = _in_whole_copies(cfg, key, copy.deepcopy(values))
+    apart = _as_jobs_take(cfg, key, copy.deepcopy(values))
+    assert list(map(_read, apart)) == list(map(_read, whole))
+    assert OmegaConf.to_yaml(cfg) == before
+
+
+class _Holding(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(holder):
+        return dict(v=0.0)
+
+
+@pytest.mark.parametrize(
+    "type_, default, sweep",
+    [
+        # OmegaConf 2.3: AttributeError merging a dict into None, which the
+        # check on swept strings does for a string that reads as one.
+        (Optional[dict[str, int]], None, {"holder": ["{k: 1}", "x"]}),  # noqa: UP045
+        # OmegaConf 2.3: AssertionError writing a key under None.
+        (Optional[_Inner], None, {"holder.a": [1, 2]}),  # noqa: UP045
+        # OmegaConf 2.4: AttributeError writing a key under a missing value.
+        (_Inner, MISSING, {"holder.a": [1, 2]}),
+    ],
+)
+def test_a_sweep_omegaconf_cannot_write_previews_and_fails_in_launch(
+    tmp_path, monkeypatch, type_, default, sweep
+):
+    """A sweep whose values OmegaConf fails to write into its field (a
+    swept string that reads as a dict, merged into an ``Optional[dict]``
+    field holding None by the check on swept strings; a key written under
+    an optional structured field holding None or under a missing one, by
+    the guard on values that reach the task as one) previews in a dry run,
+    and a real run reaches `launch`, where Hydra writes each job's override
+    so (and fails there where OmegaConf raises), as before run() wrote each
+    value. OmegaConf raises some of these as errors outside its own (an
+    AttributeError, an AssertionError), which run() takes as a value its
+    field does not take.
+
+    Regression: unreleased (round 14, M6): run() raised them from the
+    guard, on a dry run too."""
+    from hydra.errors import HydraException
+
+    import mushin.workflows as w
+
+    launched = []
+    launch = w.launch
+
+    def entered(*args, **kwargs):
+        launched.append(True)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(w, "launch", entered)
+    config = make_dataclass("Config", [("holder", type_, default)])
+    swept = {k: multirun(v) for k, v in sweep.items()}
+    assert _Holding(config).run(**swept, dry_run=True)["num_cells"] == 2
+    assert not launched
+    try:
+        _Holding(config).run(**swept, working_dir=str(tmp_path / "s"))
+    except (AttributeError, AssertionError, HydraException):
+        pass  # Hydra's write in the job, which differs between releases
+    assert launched
+
+
+@pytest.mark.parametrize("where", ["compose", "write", "compare"])
+def test_a_bug_inside_the_guard_is_raised_not_taken_for_a_refusal(
+    tmp_path, monkeypatch, where
+):
+    """An error that is not Hydra's or OmegaConf's, raised inside the guard
+    on values that reach the task as one (composing the config, writing a
+    value, comparing them), reaches the caller, from a dry run too: taken
+    for a config that does not compose or a value its field does not take,
+    it would switch the guard off with no error anywhere, since `launch`
+    would not fail on it.
+
+    Regression: unreleased (round 14): the guard caught every error of its
+    compose and of each write."""
+    from omegaconf import OmegaConf
+
+    import mushin.workflows as w
+
+    def bug(*args, **kwargs):
+        raise RuntimeError("a bug of mushin's own")
+
+    if where == "compose":
+        monkeypatch.setattr(w, "_composed_for_launch", bug)
+    elif where == "compare":
+        monkeypatch.setattr(w, "_as_jobs_take", bug)
+    else:
+        update = OmegaConf.update
+
+        def buggy(cfg, key, *args, **kwargs):
+            if key == "a":  # the guard's write: Hydra's compose writes no `a`
+                bug()
+            return update(cfg, key, *args, **kwargs)
+
+        monkeypatch.setattr(OmegaConf, "update", staticmethod(buggy))
+    sweep = dict(a=multirun(["x", "y"]))
+    with pytest.raises(RuntimeError, match="a bug"):
+        _Seen().run(**sweep, dry_run=True)
+    with pytest.raises(RuntimeError, match="a bug"):
+        _Seen().run(**sweep, working_dir=str(tmp_path / "s"))
+    assert not (tmp_path / "s").exists()
 
 
 @pytest.mark.parametrize("typed", [False, True])
@@ -783,6 +1261,12 @@ def test_dict_keys_hydra_can_write_reach_the_task(tmp_path):
     ds = wf.to_xarray()
     expected = {"a": 1, 2: "y", "a b": 3, 1.5: "f", True: "t", 7: "n"}
     assert {str(r) for r in ds["d_repr"].values} == {repr(expected)}
+    # Reloaded, the cell is named as the run named it: by the config's dict,
+    # not the record's, whose JSON keeps a key only as its text (round 13).
+    reloaded = _SeenDict().load_from_dir(tmp_path / "s", "mushin_metrics.json")
+    again = reloaded.to_xarray()
+    assert [repr(c) for c in again["d"].values] == [repr(c) for c in ds["d"].values]
+    assert {str(r) for r in again["d_repr"].values} == {repr(expected)}
 
 
 @pytest.mark.parametrize(
@@ -902,3 +1386,51 @@ def test_a_backslash_before_an_interpolation_reaches_the_task(tmp_path, text, re
 
     W().run(x=multirun([1]), base_lr=0.1, path=text, working_dir=tmp_path)
     assert seen == [received]
+
+
+def test_a_cached_read_of_a_job_value_is_a_copy():
+    """A list or dict a job's override text reads back as is cached once per
+    text, but each caller gets its own copy: a caller that changes it cannot
+    change what the next one reads. The cache handed every caller the same
+    dict (on main too); no caller changes one today, so this guards the next
+    that does."""
+    from mushin.workflows import _job_read
+
+    first = _job_read("{a:1,b:[2]}")
+    first["a"] = 99
+    first["b"].append(3)
+    assert _job_read("{a:1,b:[2]}") == {"a": 1, "b": [2]}
+    listed = _job_read("[1,{c:2}]")
+    listed[1]["c"] = 0
+    assert _job_read("[1,{c:2}]") == [1, {"c": 2}]
+    assert _job_read("'1'") == "1"
+
+
+_Pair = collections.namedtuple("_Pair", "x y")
+
+
+class _First(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        return dict(v=float(a[0]))
+
+
+def test_a_sweep_of_namedtuples_runs(tmp_path):
+    """A namedtuple swept as a value, or one inside a swept list or dict, is
+    keyed as written by run()'s duplicate checks (`_in_key_order` rebuilds
+    only a plain list or tuple: a namedtuple's constructor takes its fields,
+    not one iterable), and runs as on main. Regression: unreleased (found in
+    review of 436f3c6): the key rebuilt it from one generator, and run()
+    raised TypeError before launch."""
+    from mushin.workflows import _scalar_repr
+
+    for value in (_Pair(1, 2), [_Pair(1, 2)], {"p": _Pair(1, 2)}):
+        assert _scalar_repr(value) == _scalar_repr(value)
+    assert _scalar_repr(_Pair(1, 2)) != _scalar_repr(_Pair(2, 1))
+    assert (
+        _First().run(a=multirun([_Pair(1, 2), _Pair(3, 4)]), dry_run=True)["num_cells"]
+        == 2
+    )
+    wf = _First()
+    wf.run(a=multirun([_Pair(1, 2), _Pair(3, 4)]), working_dir=str(tmp_path / "s"))
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 3.0]

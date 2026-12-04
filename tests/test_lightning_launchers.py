@@ -14,6 +14,36 @@ from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
 
+@pytest.fixture(autouse=True)
+def _environment_restored():
+    """A launch exports the DDP variables into os.environ (`_set_env`), and
+    several tests here launch without tearing down: restore the environment
+    after each, so no LOCAL_RANK leaks into a later test (with it set,
+    Lightning's environment leaves the ranks to an external launcher)."""
+    from unittest import mock
+
+    with mock.patch.dict(os.environ):
+        yield
+    launchers._MUSHIN_SET_ENV.clear()
+
+
+class _ExitedRank:
+    """Stands in for a child rank's Popen: one that has exited cleanly,
+    which the launch reaps once its stage returns."""
+
+    pid = 0
+    returncode = 0
+
+    def wait(self, timeout=None):
+        return 0
+
+    def poll(self):
+        return 0
+
+    def kill(self):
+        pass
+
+
 def test_teardown_clears_only_mushin_set_vars(monkeypatch):
     # scheduler-owned vars present but NOT set by mushin -> must be preserved
     monkeypatch.setenv("MASTER_ADDR", "scheduler-host")
@@ -85,23 +115,29 @@ def test_global_rank_computation():
 def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatch):
     """The launcher must own its children like PL's base class: track Popen
     handles in self.procs (so kill()/signal forwarding work) and start the
-    process observer (so children are reaped if rank 0 dies)."""
+    process observer over them (so every rank stops if one dies mid-stage).
+    The observer gets a list of its own, which the teardown takes back."""
     import mushin.lightning.launchers as L
 
     fake_procs = []
 
     def fake_subprocess_call(
-        local_rank, global_rank, testing, predicting, validating=False
+        local_rank, global_rank, testing, predicting, validating=False, **stage
     ):
-        proc = object()
+        proc = _ExitedRank()
         fake_procs.append(proc)
         return proc
 
     observed = {}
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
+    # mushin's observer, kept from running: what it was given to watch.
     monkeypatch.setattr(
-        L, "_launch_process_observer", lambda procs: observed.setdefault("obs", procs)
+        L._RankObserver,
+        "start",
+        lambda self: observed.update(
+            obs=self._launcher._in_stage, handed=list(self._launcher._in_stage)
+        ),
     )
     monkeypatch.setattr(
         L,
@@ -118,7 +154,9 @@ def test_call_children_scripts_tracks_procs_and_launch_wires_observer(monkeypatc
 
     assert result == "ran"
     assert launcher.procs == fake_procs and len(launcher.procs) == 2
-    assert observed["obs"] is launcher.procs
+    # It watched the children through the stage; once the stage returned,
+    # they were reaped and taken back from it.
+    assert observed["handed"] == launcher.procs and observed["obs"] == []
     assert observed["threads"] == 3
 
 
@@ -222,15 +260,17 @@ def test_launch_dispatches_validate_as_validating_not_fit(monkeypatch):
 
     captured = []
 
-    def fake_subprocess_call(local_rank, global_rank, testing, predicting, validating):
+    def fake_subprocess_call(
+        local_rank, global_rank, testing, predicting, validating, **stage
+    ):
         captured.append(
             dict(testing=testing, predicting=predicting, validating=validating)
         )
-        return object()
+        return _ExitedRank()
 
     monkeypatch.setattr(L, "_subprocess_call", fake_subprocess_call)
     monkeypatch.setattr(L, "sleep", lambda *_: None)
-    monkeypatch.setattr(L, "_launch_process_observer", lambda procs: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
     monkeypatch.setattr(L, "_set_num_threads_if_needed", lambda num_processes: None)
 
     launcher = L._HydraReattachLauncher(
@@ -307,6 +347,34 @@ def _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, overrides, **entry)
     return captured
 
 
+@pytest.mark.parametrize("unreadable", ["not a config", "no permission"])
+def test_a_saved_config_that_cannot_be_read_back_starts_no_rank(
+    monkeypatch, tmp_path, unreadable
+):
+    """A job's saved config.yaml that `load_yaml` refuses (YamlReadError:
+    what it holds is no config; OSError: it cannot be read) is refused
+    before any child rank starts, naming the file, chained from the cause,
+    and saying how to recover; never as the bare reader error, and never
+    after a rank that would fail has started."""
+    from mushin._hydra import YamlReadError
+
+    cause = (
+        YamlReadError("config.yaml: not a config (IndexError: string index)")
+        if unreadable == "not a config"
+        else PermissionError(13, "Permission denied")
+    )
+
+    def refused(path):
+        raise cause
+
+    monkeypatch.setattr(launchers, "load_from_yaml", refused)
+    with pytest.raises(RuntimeError, match="cannot be read back") as info:
+        _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])
+    assert info.value.__cause__ is cause
+    message = str(info.value)
+    assert "config.yaml" in message and "no other rank was started" in message
+
+
 def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
     # Under version_base >= 1.2 semantics Hydra does NOT chdir into the job
     # dir. The rank re-launcher must locate the job's saved config.yaml and
@@ -329,15 +397,30 @@ def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("entry", [None, "testing", "predicting", "validating"])
 def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
-    """The child rank's argv: the entry module, the job's saved config, one
-    flag per Trainer entry point (only ``entry`` true; none for fit), the
-    local rank, then the job's Hydra settings."""
+    """The child rank's argv: this interpreter, in rank 0's UTF-8 mode (on
+    or off) where the environment sets no PYTHONUTF8, with no cwd on its
+    sys.path (``-P``), the prelude that sets rank 0's sys.path and runs
+    ``_pl_main`` by name, the job's saved config, one flag per Trainer
+    entry point (only ``entry`` true; none for fit), the local rank, then
+    the job's Hydra settings. The prelude is one line with no ``"`` or
+    backslash, so that Windows' quoting of a command line (subprocess's
+    ``list2cmdline``, the child's argv parser) hands it over as it is."""
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
     captured = _run_subprocess_call_in_hydra_job(
         monkeypatch, tmp_path, [], **({entry: True} if entry else {})
     )
-    cmd = captured["command"]
-    assert cmd[:4] == [sys.executable, "-m", "mushin.lightning._pl_main", "-cp"]
-    assert cmd[5:11] == [
+    options = ["-X", f"utf8={sys.flags.utf8_mode}"]
+    assert captured["command"][: len(options) + 5] == [
+        sys.executable,
+        *options,
+        "-P",
+        "-c",
+        launchers._CHILD_PRELUDE,
+        "-cp",
+    ]
+    assert not set('"\\\n\r') & set(launchers._CHILD_PRELUDE)
+    cmd = captured["command"][len(options) + 5 :]  # past `-cp`
+    assert cmd[1:7] == [
         "-cn",
         "config.yaml",
         f"++pl_testing={'true' if entry == 'testing' else 'false'}",
@@ -345,10 +428,24 @@ def test_subprocess_call_argv(monkeypatch, tmp_path, entry):
         f"++pl_validating={'true' if entry == 'validating' else 'false'}",
         "++pl_local_rank=1",
     ]
-    assert cmd[11].startswith("hydra.run.dir=")
-    assert cmd[12] == "hydra.output_subdir=.pl_hydra_rank_5"
-    assert cmd[13].startswith("hydra.job.name=")
-    assert len(cmd) == 14
+    assert cmd[7].startswith("hydra.run.dir=")
+    assert cmd[8] == "hydra.output_subdir=.pl_hydra_rank_5"
+    assert cmd[9].startswith("hydra.job.name=")
+    assert len(cmd) == 10
+
+
+@pytest.mark.parametrize("given", ["1", "0", ""])
+def test_a_pythonutf8_the_child_gets_decides_its_utf8_mode(
+    monkeypatch, tmp_path, given
+):
+    """A PYTHONUTF8 in the child's environment, set and not empty as Python
+    reads one, decides its UTF-8 mode, so the child gets no ``-X utf8``
+    flag, which would outrank it; an empty one, which Python ignores, is
+    none, and the child gets rank 0's mode."""
+    monkeypatch.setenv("PYTHONUTF8", given)
+    command = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])["command"]
+    expected = [] if given else ["-X", f"utf8={sys.flags.utf8_mode}"]
+    assert command[1 : command.index("-P")] == expected
 
 
 def test_subprocess_call_gives_the_child_mushins_node_limit(monkeypatch, tmp_path):
@@ -386,3 +483,284 @@ def test_subprocess_call_unchanged_when_chdir_is_on(monkeypatch, tmp_path):
     job_dir = Path(captured["output_dir"]).resolve()
     assert Path(captured["task_cwd"]).resolve() == job_dir  # chdir happened
     assert Path(captured["cwd"]).resolve() == job_dir
+
+
+def test_the_lifecycle_helper_imports_on_the_installed_lightning():
+    """The launcher mirrors the base launcher's thread cap through a private
+    Lightning helper, imported under a guard so that a Lightning that moves
+    it still imports. This fails on such a release (the latest-deps job
+    runs it against the newest), rather than letting threads go uncapped
+    unnoticed. (Lightning's process observer is not used: it SIGKILLs the
+    driver when a rank fails; mushin's `_RankObserver` replaces it.)"""
+    import mushin.lightning.launchers as L
+
+    assert L._set_num_threads_if_needed is not None
+    assert not hasattr(L, "_launch_process_observer")
+
+
+def test_a_missing_lifecycle_helper_warns_once_per_process(monkeypatch):
+    """When the installed Lightning has not the helper, a launch still runs,
+    and says, once per process, what goes without it."""
+    import warnings
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: _ExitedRank())
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    monkeypatch.setattr(L, "_set_num_threads_if_needed", None)
+    monkeypatch.setattr(L, "_WARNED_MISSING", set())
+    monkeypatch.setattr(L, "_MUSHIN_SET_ENV", set())
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            launcher = L._HydraReattachLauncher(
+                cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+            )
+            assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+            L._teardown()
+    said = sorted(
+        str(w.message) for w in seen if "installed Lightning" in str(w.message)
+    )
+    assert len(said) == 1
+    assert "`_set_num_threads_if_needed`" in said[0] and "not capped" in said[0]
+
+
+@pytest.mark.parametrize("strategy", ["DDPStrategy", "FSDPStrategy"])
+def test_lightnings_strategies_still_take_a_launcher_from_the_hook(
+    monkeypatch, strategy
+):
+    """HydraDDP and HydraFSDP install their launcher by overriding
+    `_configure_launcher` and setting `_launcher`, as Lightning's own
+    strategies do. This fails on a Lightning that renames either (the
+    latest-deps job runs it against the newest), instead of a reattach that
+    sets an attribute nothing reads, and child ranks started from the
+    sweep's argv."""
+    import pytorch_lightning.strategies as strategies
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    # LightningEnvironment leaves the ranks to an external launcher, and the
+    # hook sets no launcher, when LOCAL_RANK is set.
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    cls = getattr(strategies, strategy)
+    instance = cls(
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    assert instance._launcher is None
+    cls._configure_launcher(instance)  # Lightning's own hook, not mushin's
+    assert instance._launcher is not None
+    assert instance.launcher is instance._launcher
+
+
+@pytest.mark.parametrize("stage", ["ended", "failed"])
+def test_a_rank_that_does_not_exit_is_killed_and_reaped(monkeypatch, stage):
+    """A child rank still running when its stage is over is not waited on
+    for ever. After a stage that ended (its function returned on rank 0,
+    every rank past the stage's closing barrier), rank 0 gives it the bound
+    to exit, then kills it, and the stage fails: the launch raises, naming
+    its rank and pid. After one that failed on rank 0, the strategy's
+    teardown kills it at once (it cannot end a stage rank 0 left), and says
+    nothing of it (the failure has its own exception). Either way it has
+    been reaped, and mushin's observer, which watches the children still in
+    the stage, finds nothing there to take for a rank failing mid-stage.
+
+    What the reap waited is read from the timeout it gave `Popen.wait`, not
+    from the wall clock, whose granularity (about 16 ms on Windows) can
+    make a wait end just short of the timeout it was given."""
+    import signal
+    import subprocess
+    import warnings
+
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    started = []
+
+    def a_rank_that_does_not_exit(*args, **kwargs):
+        started.append(
+            subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        )
+        return started[-1]
+
+    waits = []
+    real_wait = subprocess.Popen.wait
+
+    def wait(self, timeout=None):
+        if self in started:
+            waits.append(timeout)
+        return real_wait(self, timeout=timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    observers = []
+    # mushin's observer, kept from running: looked through by hand below.
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: observers.append(self))
+    monkeypatch.setattr(L, "_subprocess_call", a_rank_that_does_not_exit)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    bound = 1.0 if stage == "ended" else L._RANK_EXIT_TIMEOUT
+    monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", bound)
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    strategy._configure_launcher()
+
+    def the_stage():
+        if stage == "failed":
+            raise ValueError("the stage failed on rank 0")
+        return "ran"
+
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            if stage == "failed":
+                with pytest.raises(ValueError, match="failed on rank 0"):
+                    strategy.launcher.launch(the_stage, trainer=None)
+                strategy.teardown()  # as Lightning tears down a failed stage
+            else:
+                with pytest.raises(RuntimeError, match="not cleanly") as failed:
+                    strategy.launcher.launch(the_stage, trainer=None)
+        (child,) = started
+        (observer,) = observers
+        assert child.returncode is not None  # reaped: rank 0 waited on it
+        # The killed rank is no failure it acts on: none is left to watch.
+        assert observer.look() is False and strategy.launcher._failure is None
+    finally:
+        for proc in started:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    if sys.platform != "win32":
+        assert child.returncode == -signal.SIGKILL
+    # The first wait is the bound, or none; the second, the killed rank's.
+    first, after_kill = waits[:2]
+    assert after_kill == L._KILLED_RANK_TIMEOUT
+    said = [str(w.message) for w in seen if "HydraDDP" in str(w.message)]
+    assert said == []
+    if stage == "ended":
+        assert bound - 0.5 < first <= bound
+        message = str(failed.value)
+        assert f"rank 1 (pid {child.pid}) was killed" in message
+        assert f"{bound:g} s after the stage" in message
+    else:
+        assert first == 0  # not the bound: at once
+
+
+@pytest.mark.parametrize(
+    "ckpt_path",
+    [
+        None,
+        "/runs/checkpoints/epoch=0-step=2.ckpt",
+        Path("/runs/it's here/${not.an.interpolation}=last.ckpt"),
+    ],
+)
+@pytest.mark.parametrize("weights_only", [None, True, False])
+def test_a_child_rank_gets_the_stage_checkpoint_as_written(
+    monkeypatch, tmp_path, ckpt_path, weights_only
+):
+    """The checkpoint a child rank's stage restores reaches it in its
+    environment exactly as rank 0 restores it (no override, which OmegaConf
+    would read a `${` in as an interpolation), with the stage's
+    `weights_only`; neither is set where the stage has none, whatever this
+    process inherited."""
+    from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
+
+    monkeypatch.setenv(CKPT_PATH_ENV, "/inherited.ckpt")
+    monkeypatch.setenv(WEIGHTS_ONLY_ENV, "true")
+    env = _run_subprocess_call_in_hydra_job(
+        monkeypatch, tmp_path, [], ckpt_path=ckpt_path, weights_only=weights_only
+    )["env"]
+    assert env.get(CKPT_PATH_ENV) == (None if ckpt_path is None else str(ckpt_path))
+    assert env.get(WEIGHTS_ONLY_ENV) == (
+        None if weights_only is None else str(weights_only).lower()
+    )
+
+
+@pytest.mark.parametrize("entry", ["fit", "validate", "test", "predict"])
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {},
+        {"MUSHIN_PL_CKPT_PATH": "/runs/epoch=0-step=2.ckpt"},
+        {"MUSHIN_PL_CKPT_PATH": "/runs/last.ckpt", "MUSHIN_PL_WEIGHTS_ONLY": "false"},
+        {"MUSHIN_PL_WEIGHTS_ONLY": "true"},
+    ],
+)
+def test_a_child_rank_runs_its_stage_from_the_checkpoint_rank_0_restores(
+    monkeypatch, entry, environment
+):
+    """`_pl_main` runs the child's stage with the checkpoint, and the
+    `weights_only`, its environment names (none where it names none)."""
+    from unittest.mock import MagicMock
+
+    from mushin.lightning._pl_main import task
+    from mushin.lightning.launchers import CKPT_PATH_ENV, WEIGHTS_ONLY_ENV
+
+    for name in (CKPT_PATH_ENV, WEIGHTS_ONLY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    trainer, module = MagicMock(), object()
+    flag = {
+        "validate": "pl_validating",
+        "test": "pl_testing",
+        "predict": "pl_predicting",
+    }
+    task(
+        trainer,
+        module,
+        datamodule=None,
+        **({flag[entry]: True} if entry in flag else {}),
+    )
+    expected = dict(datamodule=None, ckpt_path=environment.get(CKPT_PATH_ENV))
+    if WEIGHTS_ONLY_ENV in environment:
+        expected["weights_only"] = environment[WEIGHTS_ONLY_ENV] == "true"
+    getattr(trainer, entry).assert_called_once_with(module, **expected)
+
+
+def test_a_lightning_without_the_checkpoint_resolution_warns_once(monkeypatch):
+    """Where the installed Lightning has moved its resolution of a stage's
+    `ckpt_path`, a "best" or "last" is not handed on unresolved (a child
+    rank would resolve it from no state of its own): the children restore
+    none, and the launch says so, once per process. A path still goes as
+    given."""
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    monkeypatch.setattr(L, "_WARNED_MISSING", set())
+
+    def _test_impl(model=None, dataloaders=None, ckpt_path=None, weights_only=None):
+        pass
+
+    no_resolution = object()  # a Trainer with no `_checkpoint_connector`
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        for _ in range(2):
+            got = L._stage_checkpoint(
+                no_resolution, _test_impl, (None, None, "best", False), {}
+            )
+            assert got == (None, False)
+        path = "/runs/epoch=0-step=2.ckpt"
+        assert L._stage_checkpoint(
+            no_resolution, _test_impl, (), dict(ckpt_path=path)
+        ) == (
+            path,
+            None,
+        )
+    said = [str(w.message) for w in seen if "installed Lightning" in str(w.message)]
+    assert len(said) == 1 and "_select_ckpt_path" in said[0]

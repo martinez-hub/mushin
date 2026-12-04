@@ -101,7 +101,8 @@ def test_the_guide_code_runs(tmp_path):
     """Every python block, in order, as one script, the way an agent runs it.
     A real script, so `inspect.getsource` works for mushin's fingerprints, and
     Hydra's global state stays out of this process."""
-    pytest.importorskip("scipy")  # the template calls compare_methods
+    import scipy  # noqa: F401 - the template calls compare_methods
+
     blocks = _python_blocks()
     assert blocks, "the guide has no python example"
     (tmp_path / "guide_example.py").write_text("\n".join(blocks), encoding="utf-8")
@@ -275,8 +276,10 @@ def test_the_guide_prose_keywords_exist():
     """The rules name keywords in prose (`confirm_above=N`, `sample=N`,
     `resume=True`, `capture_env=True`...). A renamed one would leave the guide
     telling agents to pass a keyword that `run()` takes as a task override."""
-    pytest.importorskip("scipy")
+    import scipy  # noqa: F401 - declared: must import, not skip
+
     from mushin.benchmark import compare_methods
+    from mushin.llm import llm_judge
 
     tree = ast.parse("\n".join(_python_blocks()))
     task_params = {
@@ -292,6 +295,7 @@ def test_the_guide_prose_keywords_exist():
         | set(inspect.signature(compare_methods).parameters)
         | task_params
         | set(inspect.signature(mushin.best).parameters)  # best(over=)
+        | set(inspect.signature(llm_judge).parameters)  # llm_judge(parse=)
         | PROSE_KEYWORDS_ELSEWHERE
     )
     assert named, "found no keyword in the guide's prose"

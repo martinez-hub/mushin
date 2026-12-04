@@ -186,13 +186,12 @@ def test_discover_last_ckpt_prefers_last_then_newest(tmp_path):
 
 
 def test_resume_context_is_frozen():
+    import dataclasses
+
     rc = ResumeContext(dir=None, is_resume=False, last_ckpt=None, attempt=1)
-    try:
+    with pytest.raises(dataclasses.FrozenInstanceError, match="is_resume"):
         rc.is_resume = True  # type: ignore[misc]
-    except Exception as e:
-        assert "cannot assign" in str(e).lower() or "frozen" in str(e).lower()
-    else:  # pragma: no cover
-        raise AssertionError("ResumeContext must be frozen")
+    assert rc.is_resume is False
 
 
 def test_build_resume_context_combo_match_guard(tmp_path):
@@ -521,23 +520,18 @@ def test_a_checkpoint_staged_with_an_old_time_is_the_cells_own(tmp_path):
     assert rc.last_ckpt is not None and rc.last_ckpt.name == "staged.ckpt"
 
 
-RECIPE = "ModelCheckpoint(dirpath=mushin_resume.dir, save_last=True)"
-
-
 def test_the_guides_lightning_recipe_resumes_from_its_checkpoint(tmp_path):
     """#368: the resilience guide's Lightning recipe writes `last.ckpt` at the
     cell dir's top, where `last_ckpt` looks (and where another cell's
     checkpoints are set aside), so a resumed cell starts from it. Lightning's
-    default folder, `lightning_logs/.../checkpoints/`, is not looked in."""
-    pl = pytest.importorskip("pytorch_lightning")
+    default folder, `lightning_logs/.../checkpoints/`, is not looked in.
+    (tests/test_docs_claims.py checks that the guide shows this recipe.)"""
+    import pytorch_lightning as pl
     from pytorch_lightning.callbacks import ModelCheckpoint
 
     from mushin import multirun
     from mushin.testing.lightning import SimpleLightningModule
     from mushin.workflows import MultiRunMetricsWorkflow
-
-    guide = Path(__file__).parents[1] / "docs" / "guides" / "resilience.md"
-    assert RECIPE in guide.read_text(encoding="utf-8")
 
     seen = []
 
@@ -571,13 +565,22 @@ def test_the_guides_lightning_recipe_resumes_from_its_checkpoint(tmp_path):
     assert resumed.to_xarray()["epochs"].values.tolist() == [2.0]
 
 
-def test_a_reuse_keeps_the_fingerprint_its_metrics_were_computed_under(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("returns_none", [False, True], ids=["metrics", "none"])
+def test_a_resume_whose_config_cannot_be_resolved_runs_the_cell(
+    tmp_path, monkeypatch, returns_none
 ):
-    """A resume whose config cannot be resolved has no fingerprint, reuses
-    the completed cell, and kept writing its record without one; a later
-    resume under another config then had nothing to compare, and reused the
-    old result for it (#396)."""
+    """A resume whose config cannot be resolved has no fingerprint to check
+    a completed cell's result against, so the cell runs (and fails, as its
+    task cannot resolve the config either) instead of being reused, with a
+    warning naming the cause; a later resume under a config that resolves
+    runs it again. So too for a cell whose task returned None (#373).
+
+    Regression: unreleased (E-core-04): the cell was reused in silence, a
+    result presented as current under a config the run could not even
+    compute. Before #396 the reuse also dropped the record's fingerprint,
+    so a later resume under another config reused it unchecked; the record
+    now keeps the one its result was computed under, since it is never
+    reused under none."""
     import warnings
 
     from mushin import multirun
@@ -590,19 +593,90 @@ def test_a_reuse_keeps_the_fingerprint_its_metrics_were_computed_under(
         @staticmethod
         def task(x, lr):
             calls.append(lr)
-            return dict(v=float(lr))
+            return None if returns_none else dict(v=float(lr))
 
-    sweep = dict(x=multirun([1]), working_dir=str(tmp_path))
+    sweep = dict(x=multirun([1]), working_dir=str(tmp_path), on_error="nan")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         T().run(lr=0.1, **sweep)
-        T().run(lr="${oc.env:MUSHIN_TEST_UNSET_VAR}", resume=True, **sweep)
-        record = json.loads((tmp_path / "0" / "mushin_cell_status.json").read_text())
-        assert "config_hash" in record
+    with pytest.warns(UserWarning) as caught:
+        unresolved = T()
+        unresolved.run(lr="${oc.env:MUSHIN_TEST_UNSET_VAR}", resume=True, **sweep)
+    said = [str(w.message) for w in caught]
+    assert any(
+        "its config could not be resolved" in m
+        and "MUSHIN_TEST_UNSET_VAR" in m
+        and "runs instead of being reused" in m
+        for m in said
+    ), said
+    assert calls == [0.1]  # the task never ran: its config did not resolve
+    assert not unresolved.is_complete
+    record = json.loads((tmp_path / "0" / "mushin_cell_status.json").read_text())
+    assert record["status"] == "failed"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
         wf = T()
         wf.run(lr=0.2, resume=True, **sweep)
     assert calls == [0.1, 0.2]
-    assert float(wf.to_xarray()["v"].squeeze()) == 0.2
+    assert wf.is_complete
+    if not returns_none:
+        assert float(wf.to_xarray()["v"].squeeze()) == 0.2
+
+
+@pytest.mark.parametrize("then", ["changed", "unresolved"])
+def test_a_record_without_fingerprints_is_not_reused_over_a_refused_one(
+    tmp_path, monkeypatch, then
+):
+    """A sweep from before fingerprints, resumed by a mushin that records
+    them on a narrower grid (its cell is reused into another dir, under the
+    resume's fingerprint), then resumed under another lr, or one that cannot
+    be resolved: the cell's fingerprinted record is refused, and its older
+    record without fingerprints, which cannot be checked, is not reused in
+    its place. The cell runs (or fails, when its config cannot be
+    resolved), and the refusal is warned about.
+
+    Regression: unreleased (R06): the record without fingerprints was
+    reused, in silence, and stamped with the new lr's fingerprint, so every
+    later resume under that lr kept the old lr's result; and a config that
+    cannot be resolved was reused rather than run (the rule of
+    `test_a_resume_whose_config_cannot_be_resolved_runs_the_cell`)."""
+    import warnings
+
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    monkeypatch.delenv("MUSHIN_TEST_UNSET_VAR", raising=False)
+    calls = []
+
+    class T(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, lr):
+            calls.append((x, lr))
+            return dict(v=x * lr)
+
+    wd = str(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        T().run(x=multirun([1, 2, 3, 4]), lr=1.0, working_dir=wd)
+        for record in tmp_path.glob(f"*/{STATUS_FILE}"):  # before fingerprints
+            data = json.loads(record.read_text())
+            for key in ("config_hash", "code_hash", "code_deps"):
+                data.pop(key, None)
+            record.write_text(json.dumps(data))
+        T().run(x=multirun([4]), lr=1.0, working_dir=wd, resume=True)
+    assert calls == [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)]  # x=4 reused
+    lr = 2.0 if then == "changed" else "${oc.env:MUSHIN_TEST_UNSET_VAR}"
+    wf = T()
+    with pytest.warns(UserWarning) as caught:
+        wf.run(x=multirun([4]), lr=lr, working_dir=wd, resume=True, on_error="nan")
+    said = " ".join(str(w.message) for w in caught)
+    if then == "changed":
+        assert "completed under a different config" in said, said
+        assert calls[-1] == (4, 2.0)
+        assert wf.to_xarray()["v"].values.tolist() == [8.0]
+    else:
+        assert "its config could not be resolved" in said, said
+        assert len(calls) == 4 and not wf.is_complete
 
 
 def test_a_resume_reuses_a_completed_cell_that_returned_none(tmp_path):
@@ -665,33 +739,6 @@ def test_a_job_entry_is_written_as_given(tmp_path):
         tmp_path, status="running", combo={"x": 1}, attempt=1, submitit=entry
     )
     assert read_cell_status(tmp_path)["submitit"] == entry
-
-
-def test_a_reuse_of_a_none_cell_keeps_its_fingerprint(tmp_path, monkeypatch):
-    """The same for a cell whose task returned None (#373): its reuse keeps the
-    fingerprint it was completed under (#396)."""
-    import warnings
-
-    from mushin import multirun
-    from mushin.workflows import MultiRunMetricsWorkflow
-
-    monkeypatch.delenv("MUSHIN_TEST_UNSET_VAR", raising=False)
-    calls = []
-
-    class T(MultiRunMetricsWorkflow):
-        @staticmethod
-        def task(x, lr):
-            calls.append(lr)
-
-    sweep = dict(x=multirun([1]), working_dir=str(tmp_path))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        T().run(lr=0.1, **sweep)
-        T().run(lr="${oc.env:MUSHIN_TEST_UNSET_VAR}", resume=True, **sweep)
-        record = json.loads((tmp_path / "0" / "mushin_cell_status.json").read_text())
-        assert "config_hash" in record
-        T().run(lr=0.2, resume=True, **sweep)
-    assert calls == [0.1, 0.2]
 
 
 # A checkpoint written under one config or task code is not handed to an

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import json
 import re
 import socket
@@ -103,9 +104,12 @@ class _PreTaskWaits(MultiRunMetricsWorkflow):
             marks=needs_launchers,
         ),
         pytest.param(
-            {"launcher": "submitit_local", "working_dir": "${hydra:runtime.cwd}/s"},
+            {
+                "launcher": "submitit_local",
+                "working_dir": "${hydra:runtime.output_dir}/s",
+            },
             "working_dir",
-            id="working_dir resolved only in the launch",
+            id="working_dir only each job resolves",
             marks=needs_launchers,
         ),
         pytest.param(
@@ -169,7 +173,8 @@ def test_a_hydra_zen_multirun_for_wait_is_refused_with_mushins_override(tmp_path
     """hydra-zen's `multirun` given as `wait` is advised as the `choice()`
     sweep run() writes for its own, not as a list, with the deprecation
     the other keywords give."""
-    hydra_zen = pytest.importorskip("hydra_zen")
+    import hydra_zen
+
     wd = tmp_path / "s"
     with (
         pytest.warns(DeprecationWarning, match="mushin.multirun"),
@@ -253,6 +258,8 @@ def _detached(wd: Path, cells, *, executor="slurm", host="login1", detached=True
     values = ",".join(str(n / 10) for n in range(max(nums) + 1))
     (wd / "multirun.yaml").write_text(
         "hydra:\n"
+        "  sweeper:\n"
+        "    _target_: hydra._internal.core_plugins.basic_sweeper.BasicSweeper\n"
         "  job:\n"
         f"    mushin_run_id: '{R}'\n"
         "  overrides:\n"
@@ -452,6 +459,96 @@ def test_collect_refuses_a_run_whose_launch_file_is_gone(tmp_path, sacct):
     _detached(wd, [(1, "100_1")])
     with pytest.raises(RuntimeError, match=r"cells \[0\]"):
         mushin.collect(wd)
+
+
+_BASIC = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
+
+
+@pytest.mark.parametrize(
+    ("edit", "why"),
+    [
+        (lambda t: t.replace("lr=choice(0.0)", "lr=choice(0.0,"), "do not parse"),
+        (lambda t: t.replace("lr=choice(0.0)", "lr=glob(*)"), "do not parse"),
+        (lambda t: t.replace("    - lr=choice(0.0)\n", "    - 3\n"), "no list"),
+        (lambda t: t.replace("  sweeper:\n", "  not_a_sweeper:\n"), "no sweeper"),
+    ],
+    ids=["unparsable", "glob", "not-overrides", "no-sweeper"],
+)
+def test_collect_refuses_a_basic_sweep_whose_grid_cannot_be_counted(
+    tmp_path, edit, why
+):
+    """The grid tells whether a launch file of the trailing cells is gone:
+    one Hydra's basic sweeper ran that cannot be counted from its
+    multirun.yaml is refused, saying why, with nothing written, rather than
+    collected as whole from the launches that are left.
+
+    Regression: unreleased: the count was taken as the highest named cell's,
+    so a removed launch file of the last cells went unseen."""
+    wd = tmp_path / "s"
+    path = _detached(wd, [(0, "100_0")])
+    multirun_yaml = wd / "multirun.yaml"
+    multirun_yaml.write_text(edit(multirun_yaml.read_text()))
+    with pytest.raises(RuntimeError, match="cannot be counted") as caught:
+        mushin.collect(wd)
+    assert why in str(caught.value)
+    assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
+
+
+def test_collect_refuses_a_multirun_yaml_it_cannot_read(tmp_path):
+    """The multirun.yaml names the run to collect: one that cannot be read
+    is refused, naming it, with nothing written."""
+    wd = tmp_path / "s"
+    path = _detached(wd, [(0, "100_0")])
+    (wd / "multirun.yaml").write_text("hydra: {job: [", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="multirun.yaml' cannot be read"):
+        mushin.collect(wd)
+    assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
+
+
+def test_another_sweepers_run_is_checked_for_gaps_only(tmp_path):
+    """Another sweeper decides its own cells, so there is no grid to count:
+    a gap below the highest named cell is refused, and nothing past it can
+    be seen."""
+    from mushin._collect import _refuse_missing, grid_size
+
+    wd = tmp_path / "s"
+    _detached(wd, [(0, "100_0"), (2, "100_2")])
+    text = (wd / "multirun.yaml").read_text().replace(_BASIC, "my_pkg.MySweeper")
+    (wd / "multirun.yaml").write_text(text)
+    from mushin._hydra import load_yaml
+
+    cfg = load_yaml(wd / "multirun.yaml")
+    assert grid_size(cfg) is None
+    (launch,), _ = _jobs.read_launches(wd)
+    with pytest.raises(RuntimeError, match=r"cells \[1\]"):
+        _refuse_missing(wd, [launch], cfg)
+    # Cell 2 alone: what precedes it is a gap too.
+    alone = dataclasses.replace(launch, cells=launch.cells[1:])
+    with pytest.raises(RuntimeError, match=r"cells \[0, 1\]"):
+        _refuse_missing(wd, [alone], cfg)
+    # Cells 0 to 2: no gap, and the cells past them, if any, are unseen.
+    one = dataclasses.replace(launch.cells[0], num=1)
+    _refuse_missing(wd, [dataclasses.replace(launch, cells=(*launch.cells, one))], cfg)
+
+
+def test_grid_size_takes_no_error_of_its_own_for_the_files(tmp_path, monkeypatch):
+    """Only the parser's refusal of what a file holds reads as a grid that
+    cannot be counted; an error of mushin's own (a bug) is raised."""
+    from mushin._collect import grid_size
+    from mushin._hydra import load_yaml
+    from mushin.workflows import BaseWorkflow
+
+    wd = tmp_path / "s"
+    _detached(wd, [(0, "100_0")])
+    cfg = load_yaml(wd / "multirun.yaml")
+    assert grid_size(cfg) == 1
+
+    def broken(overrides):
+        raise TypeError("a bug in the parser's caller")
+
+    monkeypatch.setattr(BaseWorkflow, "_parse_overrides", staticmethod(broken))
+    with pytest.raises(TypeError, match="a bug"):
+        grid_size(cfg)
 
 
 def test_a_detached_launch_file_round_trips(tmp_path):

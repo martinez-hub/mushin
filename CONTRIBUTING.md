@@ -35,6 +35,23 @@ make test               # pytest (fast hypothesis profile)
 make test-py PYTHON=3.12 # run the suite on a specific Python version
 ```
 
+One leg of CI's test matrix runs the tests in a shuffled order, seeded by the
+commit, and a test that leaves global state changed (the working directory,
+an environment variable, Hydra's, OmegaConf's or PyYAML's global state, a
+torch process group) fails wherever it runs; [AGENTS.md](AGENTS.md#commands) says how to replay a shuffled order
+from its seed. A nightly workflow runs a shuffled order and many more
+Hypothesis examples, and files an issue when either fails.
+
+Another CI job runs the suite against a pre-release of Hydra, OmegaConf and
+Hydra's launcher plugins, installed over the lock, with Hydra's deprecation
+warnings raised as errors (`HYDRA_DEPRECATION_WARNINGS_AS_ERRORS=1`). It
+fails a PR that breaks Hydra's coming release, which no user has yet. The
+pre-release is pinned, in the job's `HYDRA_PRERELEASE` env in
+`.github/workflows/ci.yml`, so a new one cannot break your PR: a scheduled
+workflow tries the newest pre-release each day and files an issue when it
+fails. Moving the pin to a newer pre-release is a PR of its own, which fixes
+whatever the new pre-release breaks; [AGENTS.md](AGENTS.md) has the details.
+
 We also provide [pre-commit](https://pre-commit.com/) hooks that run ruff and
 codespell on changed files automatically. They run from the dev environment
 (`uv run`), so they use the same versions CI does; `uv sync` first:
@@ -59,8 +76,9 @@ source of truth.
 4. Add a news fragment under `changes/` (see [Changelog](#changelog) below).
 5. Open a pull request against `main`, filling out the PR template and linking
    any related issue.
-6. CI (lint, the Python test matrix, and the changelog gate) must pass. `main`
-   is protected and merges require a passing CI run.
+6. CI (lint, the Python test matrix, the Hydra pre-release job and the
+   changelog gate) must pass. `main` is protected and merges require a
+   passing CI run.
 
 ### Changelog
 

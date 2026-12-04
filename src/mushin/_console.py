@@ -9,13 +9,18 @@ stdout ASCII. mushin's own text is ASCII (``tests/test_console_encoding.py``
 checks every string literal), but its tables and previews also print user
 data (metric names, swept values, paths) that need not be, and failing a
 whole ``show()`` over one accented metric name is worse than printing it
-escaped."""
+escaped.
+
+``warn_best_effort`` is the same idea for a warning: one that a warnings
+filter turns into an error still reaches the user, through logging."""
 
 from __future__ import annotations
 
 import codecs
 import functools
+import logging
 import sys
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -167,3 +172,26 @@ def echo(
         # every console encoding mushin can meet takes.
         stream.write(shown.encode("ascii", "backslashreplace").decode("ascii"))
     stream.write(end)
+
+
+def warn_best_effort(
+    message: str, category: type[Warning] = UserWarning, stacklevel: int = 2
+) -> None:
+    """Warn with ``message``, as ``warnings.warn(message, category,
+    stacklevel=stacklevel)`` would at the line that calls this; but where a
+    warnings filter turns the warning into an error (``-W error``, or
+    ``PYTHONWARNINGS=error``, which worker processes inherit), log the same
+    text at WARNING on the ``mushin`` logger instead of raising it.
+
+    For a warning about work that goes on regardless (a record taken without
+    a part, a cell settled or submitted, a budget that cannot hold): failing
+    that work over its own notice would turn a degraded guard into a lost
+    result, and dropping the notice would leave the user who asked for the
+    strictest handling with no signal at all. The log line reaches the job's
+    log under Hydra, and stderr through ``logging``'s last-resort handler
+    when nothing is configured. Never raises the warning."""
+    try:
+        # One frame more than the caller's: this function's own.
+        warnings.warn(message, category, stacklevel=stacklevel + 1)
+    except Warning:
+        logging.getLogger("mushin").warning(message)

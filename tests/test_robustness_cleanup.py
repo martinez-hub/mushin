@@ -84,7 +84,7 @@ def test_resume_contextvar_not_leaked_when_status_write_fails(tmp_path, monkeypa
         return None
 
     monkeypatch.setattr(R, "write_cell_status", boom)
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="disk full"):
         W().run(a=multirun([1]), working_dir=str(tmp_path / "s"))
     assert R.current_resume() is None  # contextvar restored, no leak
 
@@ -104,8 +104,8 @@ def test_plot_does_not_leak_figure_on_exception(tmp_path):
     wf.run(epsilon=[0, 1, 2], working_dir=str(tmp_path / "s"))
     before = len(plt.get_fignums())
     for _ in range(3):
-        with pytest.raises(Exception):
-            wf.plot("does_not_exist")  # KeyError inside plotting
+        with pytest.raises(KeyError, match="No variable named 'does_not_exist'"):
+            wf.plot("does_not_exist")
     assert len(plt.get_fignums()) == before  # no accumulated figures
 
 
@@ -193,7 +193,8 @@ def test_mcp_get_provenance_tolerates_wrong_type_record(tmp_path):
 def test_plot_with_ax_saves_that_axes_figure(tmp_path, monkeypatch):
     """plot(ax=..., save_filename=...) must save the figure `ax` belongs to,
     not whatever figure happens to be matplotlib's current one."""
-    matplotlib = pytest.importorskip("matplotlib")
+    import matplotlib
+
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.figure import Figure

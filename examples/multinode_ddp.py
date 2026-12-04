@@ -57,6 +57,10 @@ TrainerConfig = builds(
     enable_checkpointing=False,
     logger=False,
     populate_full_signature=True,
+    # Lightning adds its own callbacks to the list it is given, and Hydra 1.4
+    # hands a target the config's own containers read-only: converted, the
+    # list is the Trainer's own.
+    hydra_convert="all",
 )
 # HydraDDP re-execs each rank against the job's saved config, so `trainer` and
 # `module` must be declarative Hydra config keys (not built imperatively).

@@ -18,6 +18,37 @@ from mushin.workflows import MultiRunMetricsWorkflow, multirun
 TrainFn = Callable[[int], Union[str, "os.PathLike[str]"]]
 
 
+def _method_identities(
+    methods: dict[str, TrainFn],
+) -> tuple[dict[str, str], list[str], dict[str, list[str]]]:
+    """Each method's identity, the methods with none, and what the others'
+    identities do not cover, by name.
+
+    The identity is the one the task's resume guard takes
+    (`mushin._resume.code_identity`): a function's source hash; a
+    functools.partial's function and bound arguments, through any decorator
+    around it; a callable object's class source and state. A plain
+    function's, and a partial's or an object's over plain values, is what
+    this fingerprint always recorded, so a sweep recorded before resumes
+    without re-training. A method with no source is blind (identity "?");
+    one whose identity leaves a bound value out names it. Both are decided
+    by what `code_identity` reports, never by the identity's text, which
+    holds the bound values' own (a URL's "?", say)."""
+    from mushin._resume import code_identity
+
+    identities: dict[str, str] = {}
+    blind: list[str] = []
+    uncovered: dict[str, list[str]] = {}
+    for name, fn in methods.items():
+        identity, missed = code_identity(fn)
+        identities[name] = "?" if identity is None else identity
+        if identity is None:
+            blind.append(name)
+        elif missed:
+            uncovered[name] = missed
+    return identities, blind, uncovered
+
+
 def run_training_sweep(
     methods: dict[str, TrainFn],
     seeds: Sequence[int],
@@ -71,40 +102,28 @@ def run_training_sweep(
     # task as a config value so the per-cell config fingerprint — the resume
     # guard — covers the methods mapping, which the swept (method_index, seed)
     # combo alone cannot see.
-    import functools
     import hashlib
     import warnings
 
-    from mushin._resume import code_fingerprint
-
-    def _method_identity(fn) -> str:
-        """A string that changes when the method's code (or bound arguments)
-        change. Falls back through source-less callables: a functools.partial
-        keys on its wrapped function plus bound args; a callable object keys
-        on its class source plus instance state. '?' means undetectable."""
-        fp = code_fingerprint(fn)
-        if fp is not None:
-            return fp
-        if isinstance(fn, functools.partial):
-            kw = sorted((fn.keywords or {}).items())
-            return f"partial:{_method_identity(fn.func)}:{fn.args!r}:{kw!r}"
-        cls_fp = code_fingerprint(type(fn))
-        if cls_fp is not None:
-            try:
-                state = repr(sorted(vars(fn).items()))
-            except Exception:  # noqa: BLE001 - unorderable/unreprable state
-                state = "?"
-            return f"obj:{cls_fp}:{state}"
-        return "?"
-
-    _identities = {n: _method_identity(methods[n]) for n in names}
-    _blind = sorted(n for n, ident in _identities.items() if "?" in ident)
+    _identities, _blind, _uncovered = _method_identities(methods)
     if _blind:
         warnings.warn(
             f"resume cannot detect code changes for method(s) "
-            f"{', '.join(map(repr, _blind))}: their source is unreadable and no "
-            "fallback identity applies. Re-run from a fresh working_dir after "
-            "editing them.",
+            f"{', '.join(map(repr, sorted(_blind)))}: their source is unreadable "
+            "and no fallback identity applies. Re-run from a fresh working_dir "
+            "after editing them.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if _uncovered:
+        parts = "; ".join(
+            f"{n!r}: {', '.join(what)}" for n, what in sorted(_uncovered.items())
+        )
+        warnings.warn(
+            f"resume cannot detect every change to method(s) {parts}, which "
+            "their fingerprint does not cover: a resume reuses their "
+            "checkpoints across such a change. Re-run from a fresh working_dir "
+            "after changing it.",
             UserWarning,
             stacklevel=2,
         )

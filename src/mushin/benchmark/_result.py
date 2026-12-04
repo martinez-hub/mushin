@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import pandas as pd
 import xarray as xr
 
+from ._aggregate import check_dataset_labels
 from ._stats import confidence_interval
 
 
@@ -34,8 +35,12 @@ class BenchmarkResult:
         """Publication-ready table: per method/metric ``mean`` and CI, with a
         ``"*"`` marker when the method differs significantly from ``reference``
         (default: the first method in ``data``)."""
+        check_dataset_labels(self.data)
+        # Named by str(), as the comparisons are, and selected by position, so
+        # a label of any type selects its own values.
         methods = [str(m) for m in self.data["method"].values]
-        ref = reference if reference is not None else methods[0]
+        # str(), as the methods are: an integer label is passed as itself.
+        ref = str(reference) if reference is not None else methods[0]
         if ref not in methods:
             raise ValueError(
                 f"reference {ref!r} is not one of the compared methods: "
@@ -43,9 +48,9 @@ class BenchmarkResult:
             )
 
         rows = []
-        for method in methods:
+        for i, method in enumerate(methods):
             for metric in self.data.data_vars:
-                vals = self.data[metric].sel({"method": method}).values
+                vals = self.data[metric].isel({"method": i}).values
                 mean, lo, hi = confidence_interval(vals, self.alpha)
                 marker = ""
                 if method != ref:

@@ -158,7 +158,8 @@ def test_a_request_out_of_shape_is_refused(bad):
 
 
 def test_a_whole_float_or_a_numpy_integer_is_taken_as_its_int():
-    np = pytest.importorskip("numpy")
+    import numpy as np
+
     config = mushin.slurm(mem_gb=4.0, cpus=np.int64(2), gpus=np.int32(1))
     assert (config["mem_gb"], config["cpus_per_task"], config["gpus_per_node"]) == (
         4,
@@ -200,7 +201,7 @@ def test_a_braced_variable_in_setup_is_refused(line):
 
 
 def test_every_key_is_a_field_of_the_plugins_slurm_config():
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from hydra_plugins.hydra_submitit_launcher.config import SlurmQueueConf
     from omegaconf import OmegaConf
 
@@ -225,7 +226,7 @@ def test_cells_per_job():
 
 def test_cells_per_job_is_a_field_of_mushins_slurm_config():
     """Not of the plugin's: `run()` routes `submitit_slurm` to mushin's."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinSlurmQueueConf
@@ -241,7 +242,7 @@ def test_the_job_script_runs_one_task_and_the_setup_lines_before_srun(
     """The plugin's translation of the config, rendered by submitit as the
     sbatch script it would submit (submitit wants an `srun` on PATH)."""
     submitit = pytest.importorskip("submitit")
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from hydra_plugins.hydra_submitit_launcher.config import BaseQueueConf
     from omegaconf import OmegaConf
 
@@ -275,7 +276,7 @@ def test_the_job_script_runs_one_task_and_the_setup_lines_before_srun(
 
 def test_the_setup_lines_reach_the_launcher_as_written():
     """Through the override text run() writes, as Hydra composes it."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from hydra import compose, initialize
 
     from mushin.workflows import _to_override_element

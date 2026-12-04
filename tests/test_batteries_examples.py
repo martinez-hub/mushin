@@ -14,10 +14,7 @@ with ``pytest.importorskip`` so they skip cleanly when the extra is absent.
 import batteries
 import pytest
 
-# The metric batteries are part of the optional 'eval' extra.
-pytest.importorskip("torchmetrics")
-
-from mushin.benchmark import BenchmarkResult  # noqa: E402
+from mushin.benchmark import BenchmarkResult
 
 
 def test_run_walkthrough():

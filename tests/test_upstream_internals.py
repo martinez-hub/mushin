@@ -1,13 +1,15 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen
-and submitit, and the helpers in `mushin._hydra` that keep it working across
-their releases.
+"""Where mushin reaches past the public API of Hydra, OmegaConf, hydra-zen,
+submitit, Lightning, torch and the standard library's `logging`, and the
+helpers in `mushin._hydra` that keep it working across their releases.
 
 `src/mushin/_hydra.py` holds those uses where it can. The few that stay
 elsewhere are listed in `ALLOWED`, each with the reason, and the scan below
 fails on any use not listed and on a listed one that is gone, so the next
-upstream release has one list to check.
+upstream release has one list to check. Lightning's and torch's stay in
+`mushin.lightning`: `_hydra.py` is imported by `import mushin`, which must not
+load either.
 """
 
 from __future__ import annotations
@@ -25,15 +27,18 @@ import types
 import warnings
 from pathlib import Path
 
+import hypothesis
 import pytest
 from hydra.experimental.callback import Callback
 from hydra_zen import make_config, zen
+from hypothesis import strategies as st
 
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
     YAML_MAX_NESTING,
     NotSet,
+    YamlReadError,
     check_yaml_nesting,
     forget_config,
     hydra_at_least_14,
@@ -41,6 +46,8 @@ from mushin._hydra import (
     resolve_version_base,
     store_config,
     version_base_kwargs,
+    yaml_config,
+    yaml_data,
     zen_resolves,
 )
 from mushin._zen import zen as mushin_zen
@@ -55,7 +62,22 @@ UPSTREAM = (
     "hydra_zen",
     "submitit",
     "hydra_plugins.hydra_submitit_launcher",
+    "pytorch_lightning",
+    "lightning_fabric",
 )
+
+#: Standard-library modules whose internals count as upstream's. A use is
+#: found by what a name resolves to (``logging._handlerList``, through an
+#: alias or ``from logging import _lock``), never by the attribute name
+#: alone: ``logging``'s classes name their own fields ``_name``, ``_fmt``
+#: and the like, which mushin's objects may use for theirs.
+STDLIB = ("logging",)
+
+#: Packages scanned by resolution alone too, as ``logging`` is: torch's
+#: classes define private fields under names too common to flag off any
+#: object (``_timeout``, ``_world``), so a use is found only by what a name
+#: resolves to (``distributed_c10d._world``).
+BY_RESOLUTION = STDLIB + ("torch",)
 
 #: Each upstream internal used outside `mushin._hydra`, by file, and why it
 #: stays there.
@@ -91,6 +113,45 @@ ALLOWED: dict[str, dict[str, str]] = {
             "reads why one ended (tests/test_submitit_local.py runs them).",
         ),
     },
+    "src/mushin/lightning/launchers.py": {
+        "pytorch_lightning.strategies.launchers.subprocess_script."
+        "_SubprocessScriptLauncher": "HydraDDP and HydraFSDP start their child "
+        "ranks with a subclass of Lightning's own subprocess launcher, which "
+        "they install from `_configure_launcher` as Lightning's strategies "
+        "do: Lightning has no public hook for how a strategy starts its "
+        "ranks (tests/test_lightning_hydra_ddp.py runs it on two ranks).",
+        "lightning_fabric.utilities.distributed._set_num_threads_if_needed": (
+            "The base launcher's thread cap, mirrored: each rank's threads "
+            "capped. Imported under a guard, so a Lightning that moves it "
+            "still imports; the launcher then warns at launch, and "
+            "tests/test_lightning_launchers.py fails on it."
+        ),
+        "self._launcher": "The strategy's launcher, which Lightning's "
+        "strategies set in `_configure_launcher`, the hook a strategy "
+        "overrides to choose how its ranks start; the reattach mixin sets "
+        "its own there (tests/test_lightning_launchers.py fails when DDP's "
+        "or FSDP's strategy stops having either).",
+        "torch.distributed.distributed_c10d._world": "torch's count of the "
+        "process groups a process has named (`_world.group_count`), which "
+        "`init_process_group` advances before its rendezvous and does not "
+        "give back when the rendezvous fails: read before rank 0's group "
+        "forms, and set back when it did not, or the process's next group (a "
+        "sweep's next cell) is named apart from its ranks' and never forms. "
+        "Reached under a guard that warns where it is gone; torch has no "
+        "public way to reset it "
+        "(tests/test_regressions_launchers_lightning.py pins the leak, and "
+        "fails once torch gives the count back itself).",
+        **dict.fromkeys(
+            ("._checkpoint_connector", "._select_ckpt_path"),
+            "Lightning's resolution of a stage's `ckpt_path` (\"best\", "
+            '"last", none), the one call each stage makes, which the '
+            "launcher makes on rank 0 to hand every child rank the checkpoint "
+            "rank 0 restores: Lightning has no public one. Reached under a "
+            "guard that warns where it is gone "
+            "(tests/test_regressions_launchers_lightning.py resolves through "
+            "it on the installed Lightning).",
+        ),
+    },
     "src/mushin/_jobs.py": {
         "submitit.local._local": "The module a submitit_local job's controller "
         "runs, which `show` looks for in the process table to tell whether a "
@@ -100,7 +161,9 @@ ALLOWED: dict[str, dict[str, str]] = {
 
 
 def _is_upstream(module: str) -> bool:
-    return any(module == u or module.startswith(f"{u}.") for u in UPSTREAM)
+    return any(
+        module == u or module.startswith(f"{u}.") for u in UPSTREAM + BY_RESOLUTION
+    )
 
 
 def _private(dotted: str) -> bool:
@@ -126,10 +189,10 @@ def _names_private_module(text: str) -> bool:
     )
 
 
-def _defined_private_names(tree: ast.AST) -> set[str]:
+def _defined_private_names(tree: ast.AST, *, set_on_self: bool = True) -> set[str]:
     """The private attribute names a module's classes define: methods and
-    class attributes in a class body, and attributes set on ``self`` or
-    ``cls``."""
+    class attributes in a class body, and (unless ``set_on_self`` is False)
+    attributes set on ``self`` or ``cls``."""
     names: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
@@ -146,7 +209,8 @@ def _defined_private_names(tree: ast.AST) -> set[str]:
                     targets = []
                 names.update(t for t in targets if _private(t))
         elif (
-            isinstance(node, ast.Attribute)
+            set_on_self
+            and isinstance(node, ast.Attribute)
             and isinstance(node.ctx, ast.Store)
             and isinstance(node.value, ast.Name)
             and node.value.id in ("self", "cls")
@@ -164,25 +228,64 @@ def _package_roots(name: str) -> list[Path]:
     return [Path(p) for p in getattr(module, "__path__", [])]
 
 
+def _defined_in(roots, *, set_on_self: bool = True) -> set[str]:
+    names: set[str] = set()
+    for root in roots:
+        for f in root.rglob("*.py"):
+            try:
+                tree = ast.parse(f.read_bytes())
+            except (SyntaxError, ValueError):
+                continue
+            names |= _defined_private_names(tree, set_on_self=set_on_self)
+    return names
+
+
+@functools.cache
+def _upstream_private_names() -> frozenset[str]:
+    return frozenset(_defined_in(r for name in UPSTREAM for r in _package_roots(name)))
+
+
 @functools.cache
 def _foreign_private_names() -> frozenset[str]:
     """Private attribute names that upstream classes define and mushin's do
     not, so ``obj._name`` with such a name, on an object of any type, reads
     an upstream internal (``job_return._return_value``)."""
+    return _upstream_private_names() - frozenset(_defined_in([SRC]))
 
-    def defined(roots):
-        names: set[str] = set()
-        for root in roots:
-            for f in root.rglob("*.py"):
-                try:
-                    names |= _defined_private_names(ast.parse(f.read_bytes()))
-                except (SyntaxError, ValueError):
-                    pass
-        return names
 
-    upstream = defined(r for name in UPSTREAM for r in _package_roots(name))
-    ours = defined([SRC])
-    return frozenset(upstream - ours)
+@functools.cache
+def _foreign_settable_names() -> frozenset[str]:
+    """Private attribute names that upstream classes define and mushin's
+    classes do not declare (as a method or class attribute), so a class tied
+    to an upstream one (`_upstream_bound`) that sets ``self._name`` sets an
+    upstream internal (``self._launcher`` on a Lightning strategy). Its own
+    writes are not counted as declaring the name, or the rule would excuse
+    itself."""
+    return _upstream_private_names() - frozenset(_defined_in([SRC], set_on_self=False))
+
+
+def _upstream_bound(tree: ast.AST, origins: dict[str, str]) -> list[ast.ClassDef]:
+    """A module's classes whose ``self`` is an upstream object: those with an
+    upstream base, those with such a class of the module as a base, and the
+    mixins listed beside an upstream base (``class HydraDDP(_Mixin,
+    DDPStrategy)``), to a fixed point."""
+    classes = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)}
+    bound: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for name, node in classes.items():
+            local = [
+                b.id for b in node.bases if isinstance(b, ast.Name) and b.id in classes
+            ]
+            upstream = any(_resolved(b, origins) is not None for b in node.bases)
+            if name not in bound and (upstream or bound.intersection(local)):
+                bound.add(name)
+                changed = True
+            if name in bound and not bound.issuperset(local):
+                bound.update(local)  # its mixins share its `self`
+                changed = True
+    return [classes[name] for name in sorted(bound)]
 
 
 def _origins(tree: ast.AST) -> tuple[dict[str, str], set[str]]:
@@ -252,16 +355,32 @@ def _resolved(node: ast.AST, origins: dict[str, str]) -> str | None:
     return dotted
 
 
-def _private_uses(path: Path, foreign: frozenset[str] = frozenset()) -> set[str]:
+def _private_uses(
+    path: Path,
+    foreign: frozenset[str] = frozenset(),
+    settable: frozenset[str] = frozenset(),
+) -> set[str]:
     """Upstream internals ``path`` reaches: a private module or name it
     imports from upstream; a private attribute of anything that resolves to
     an upstream name (`_resolved`: through attribute chains, calls and local
     aliases); a private attribute named in ``foreign`` (one only upstream
     classes define), read off any other object but ``self``/``cls`` or by
-    name (``getattr(job, "_name")``), reported as ``._name``; and a string
-    naming an upstream private module (a ``_target_``)."""
+    name (``getattr(job, "_name")``), reported as ``._name``; a private
+    attribute named in ``settable`` set on ``self``/``cls`` in a class tied
+    to an upstream one (`_upstream_bound`), reported as ``self._name``; and
+    a string naming an upstream private module (a ``_target_``)."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     origins, found = _origins(tree)
+    for cls in _upstream_bound(tree, origins):
+        for node in ast.walk(cls):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and node.value.id in ("self", "cls")
+                and node.attr in settable
+            ):
+                found.add(f"self.{node.attr}")
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and _private(node.attr):
             owner = _resolved(node.value, origins)
@@ -324,8 +443,9 @@ def _sources() -> list[Path]:
 def test_upstream_internals_are_used_only_where_listed():
     found = {}
     foreign = _foreign_private_names()
+    settable = _foreign_settable_names()
     for path in _sources():
-        uses = _private_uses(path, foreign)
+        uses = _private_uses(path, foreign, settable)
         if uses:
             found[path.relative_to(ROOT).as_posix()] = uses
     allowed = {f: set(uses) for f, uses in ALLOWED.items()}
@@ -419,12 +539,145 @@ def test_the_scan_finds_each_kind_of_use(tmp_path):
     }
 
 
+def test_the_scan_finds_a_logging_internal_however_it_is_reached(tmp_path):
+    """The stdlib's ``logging`` internals are reached only through
+    `mushin._hydra` (`_callers_logging`), as Hydra's are: the scan finds one
+    by what the name resolves to, a module, an alias of it or a name
+    imported from it, and leaves a private attribute of any other object
+    alone, one named like a field of ``logging``'s classes included."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import logging
+            import logging.config
+            import logging as lg
+            from logging import _lock
+            from logging.config import _clearExistingHandlers
+
+            logging._handlerList
+            logging.config._handlers
+            lg._handlers
+            handlers = logging
+            handlers._acquireLock()
+            getattr(logging, "_levelToName")
+            logging.getLogger()._cache
+            logging.getLogger("a").handlers
+            formatter._fmt
+            handler._closed
+            self._lock
+            name = "logging._StderrHandler"
+            """
+        )
+    )
+    assert _private_uses(probe, _foreign_private_names()) == {
+        "logging._lock",
+        "logging.config._clearExistingHandlers",
+        "logging._handlerList",
+        "logging.config._handlers",
+        "logging._handlers",
+        "logging._acquireLock",
+        "logging._levelToName",
+        "logging.getLogger()._cache",
+        "logging._StderrHandler",
+    }
+
+
+def test_the_scan_finds_a_torch_internal_by_resolution_alone(tmp_path):
+    """torch joins the scan as ``logging`` does: a private name found by
+    what it resolves to (an import, an attribute chain, a ``getattr``), and
+    a private attribute read off any other object left alone."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            import torch
+            from torch import distributed
+            from torch.distributed import distributed_c10d
+            from torch.distributed.distributed_c10d import _get_default_group
+
+            distributed_c10d._world.group_count
+            getattr(distributed_c10d, "_world", None)
+            distributed.distributed_c10d._store_based_barrier
+            torch._C
+            distributed.is_initialized()
+            strategy._timeout
+            self._world
+            """
+        )
+    )
+    assert _private_uses(probe, _foreign_private_names()) == {
+        "torch.distributed.distributed_c10d._world",
+        "torch.distributed.distributed_c10d._get_default_group",
+        "torch.distributed.distributed_c10d._store_based_barrier",
+        "torch._C",
+    }
+    assert "torch" not in UPSTREAM and _is_upstream("torch.distributed")
+
+
+def test_logging_is_scanned_by_resolution_alone():
+    """``logging`` joins the scan by what names resolve to: the private
+    fields only its classes define are not flagged off any object, as
+    upstream's are (they would flag a ``_fmt`` or ``_closed`` of mushin's
+    own objects)."""
+    assert not set(STDLIB) & set(UPSTREAM)
+    assert _is_upstream("logging.config")
+    assert not _is_upstream("logging_extra")
+    own = _defined_in(r for name in STDLIB for r in _package_roots(name))
+    only_logging = own - _upstream_private_names()
+    assert {"_fmt", "_closed"} <= only_logging
+    assert not only_logging & _foreign_private_names()
+
+
+def test_the_scan_finds_an_upstream_attribute_set_on_self(tmp_path):
+    """A class tied to an upstream one (a subclass, a subclass of one, or a
+    mixin listed beside one) that sets an upstream-only private attribute on
+    ``self`` or ``cls`` sets an upstream internal; a class of mushin's own
+    may use the same name for its own attribute."""
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            """
+            from hydra.core.singleton import Singleton
+
+            class Mixin:
+                def set(self):
+                    self._instances = {}
+                    self._mine = 1
+
+            class Sub(Mixin, Singleton):
+                def go(self):
+                    self._state = None
+
+            class SubSub(Sub):
+                @classmethod
+                def go(cls):
+                    del cls._by_name
+
+            class Unrelated:
+                def go(self):
+                    self._instances = {}
+            """
+        )
+    )
+    settable = frozenset({"_instances", "_state", "_by_name"})
+    assert _private_uses(probe, frozenset(), settable) == {
+        "self._instances",
+        "self._state",
+        "self._by_name",
+    }
+
+
 def test_the_scan_knows_upstreams_private_attributes():
     """The names the scan looks for off any object come from upstream's own
     classes; if that read came back empty, every such use would pass."""
     foreign = _foreign_private_names()
     assert {"_return_value", "_sub_jobs", "_instances"} <= foreign
     assert "_task_resolves" not in foreign  # mushin's own
+    # One mushin sets on a Lightning strategy, and so does not read as
+    # foreign, but does not declare: setting it is still flagged.
+    assert "_launcher" not in foreign
+    assert "_launcher" in _foreign_settable_names()
 
 
 def test_the_boundary_imports_nothing_heavy_at_module_level():
@@ -625,6 +878,226 @@ def test_a_dataclass_config_the_sweep_empties_is_warned_of(launch_in):
         launch_in(Config, empty, "x=1")
 
 
+#: Each Hydra singleton a launch leaves, and what `callers_hydra_state` puts
+#: back in it beside the object itself (see its docstring): GlobalHydra's
+#: Hydra, HydraConfig's config, VersionBase's version base and JobRuntime's
+#: config; the ConfigStore, Plugins and SourcesRegistry keep what Hydra
+#: registers in them.
+_HYDRA_SINGLETONS = {
+    "hydra.core.global_hydra.GlobalHydra",
+    "hydra.core.hydra_config.HydraConfig",
+    "hydra.version.VersionBase",
+    "hydra.core.utils.JobRuntime",
+    "hydra.core.config_store.ConfigStore",
+    "hydra.core.plugins.Plugins",
+    "hydra._internal.sources_registry.SourcesRegistry",
+}
+
+
+@pytest.mark.parametrize("caller", [None, "app"], ids=["no_app", "hydra_app"])
+def test_launch_puts_back_the_hydra_state_a_job_replaces(launch_in, caller):
+    """A job run in the driver's process may install the driver's Singleton
+    state, a deep copy (joblib's in-process job, `execute_job`, does it with
+    `Singleton.set_state(Singleton.get_state())`): `launch` puts the caller's
+    singletons back, the objects themselves (`Singleton._instances`, the
+    table `set_state` replaces), the caller's HydraConfig, VersionBase and
+    JobRuntime as it had them, and OmegaConf's resolver table (which
+    `set_state` replaces too), and Hydra's `initialize` still restores
+    GlobalHydra on its way out, so the next launch can initialize it. Every
+    singleton the launch leaves is one `callers_hydra_state` documents: a
+    Hydra that adds one fails here, until someone decides what of it is put
+    back."""
+    from hydra.conf import HydraConf
+    from hydra.core.global_hydra import GlobalHydra
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.plugins import Plugins
+    from hydra.core.singleton import Singleton
+    from hydra.core.utils import JobRuntime
+    from hydra.version import VersionBase
+    from omegaconf import OmegaConf
+    from omegaconf.basecontainer import BaseContainer
+
+    def as_joblib_runs_a_job(cfg):
+        Singleton.set_state(Singleton.get_state())
+        return cfg.x
+
+    saved = HydraConfig.instance().cfg
+    try:
+        if caller is None:
+            HydraConfig.instance().cfg = None
+        else:
+            app = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+            app.hydra.job.name = caller
+            HydraConfig.instance().set_config(app)
+        callers_cfg = HydraConfig.instance().cfg
+        Plugins.instance()
+        version_base = VersionBase.instance().version_base
+        job_runtime = OmegaConf.to_container(JobRuntime.instance().conf)
+        before = dict(Singleton._instances)
+        resolvers = BaseContainer._resolvers
+        for _ in range(2):  # the second finds GlobalHydra as it was
+            (batch,) = launch_in({"x": 0}, as_joblib_runs_a_job, "x=1,2")
+            assert [job.return_value for job in batch] == [1, 2]
+            for cls, instance in before.items():
+                assert Singleton._instances[cls] is instance, cls
+            assert HydraConfig.instance().cfg is callers_cfg
+            assert VersionBase.instance().version_base == version_base
+            assert OmegaConf.to_container(JobRuntime.instance().conf) == job_runtime
+            assert BaseContainer._resolvers is resolvers
+            assert not GlobalHydra.instance().is_initialized()
+            left = {f"{c.__module__}.{c.__qualname__}" for c in Singleton._instances}
+            assert left <= _HYDRA_SINGLETONS, left - _HYDRA_SINGLETONS
+    finally:
+        HydraConfig.instance().cfg = saved
+
+
+# --- the stdlib's logging -----------------------------------------------------
+
+#: What `_hydra._callers_logging` relies on in the stdlib's private
+#: `logging`, run in a process of its own: `dictConfig` and `shutdown` act on
+#: every handler of the process, pytest's included. It hides three handlers
+#: from `dictConfig` as `_callers_logging` hides the caller's (their weak
+#: references taken out of `logging._handlerList`, under `logging._lock`),
+#: leaves one listed, configures logging, lists one buffer again and leaves
+#: another out, and calls `logging.shutdown()`, as the process's exit does.
+_LOGGING_CONTRACT = """
+import logging, logging.config, logging.handlers, os, sys
+from collections.abc import MutableMapping
+
+out = sys.argv[1]
+
+
+def file_handler(name):
+    return logging.FileHandler(os.path.join(out, name), mode="w")
+
+
+def buffer(name):
+    return logging.handlers.MemoryHandler(
+        capacity=100, flushLevel=logging.CRITICAL, target=file_handler(name)
+    )
+
+
+def emit(handler, msg):
+    handler.handle(logging.makeLogRecord({"msg": msg, "levelno": logging.INFO}))
+
+
+listed = file_handler("listed.log")
+hidden = file_handler("hidden.log")
+relisted = buffer("relisted.log")
+unlisted = buffer("unlisted.log")
+with logging._lock:
+    # The handlers by name, which it copies and fills again.
+    assert isinstance(logging._handlers, MutableMapping)
+    refs = {id(ref()): ref for ref in logging._handlerList}
+    hide = (hidden, relisted.target, relisted, unlisted.target, unlisted)
+    taken = [refs[id(h)] for h in hide]
+    for ref in taken:
+        logging._handlerList.remove(ref)
+for handler in (listed, hidden):
+    emit(handler, "before")
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+for handler in (listed, hidden):
+    emit(handler, "after")
+emit(relisted, "buffered")
+emit(unlisted, "buffered")
+with logging._lock:
+    logging._handlerList[:0] = taken[:3]
+
+# The launch's handlers are what its `dictConfig`s made: each is named, and
+# so in `logging._handlers` while its configuration lasts. The next one
+# closes it and takes it out of that table, but leaves its name on it, and
+# leaves it on a logger the new configuration does not name.
+logging.getLogger("pkg.sub")
+assert isinstance(logging.Logger.manager.loggerDict["pkg"], logging.PlaceHolder)
+logging.config.dictConfig(
+    {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"made": {"class": "logging.NullHandler"}},
+        "loggers": {"pkg": {"handlers": ["made"], "level": "DEBUG"}},
+    }
+)
+pkg = logging.Logger.manager.loggerDict["pkg"]
+assert isinstance(pkg, logging.Logger)
+(made,) = pkg.handlers
+assert made.get_name() == "made" and logging._handlers["made"] is made
+logging.config.dictConfig({"version": 1, "disable_existing_loggers": False})
+assert "made" not in logging._handlers
+assert pkg.handlers == [made] and made.get_name() == "made"
+logging.shutdown()
+"""
+
+
+def test_the_stdlib_logging_internals_callers_logging_relies_on(tmp_path):
+    """`_hydra._callers_logging` keeps the caller's logging working through
+    a launch with the stdlib's private `logging._handlerList` and
+    `logging._lock` (no public API does it); this pins what it relies on,
+    on every Python CI runs. `with logging._lock` works, the list holds a
+    weak reference to each handler made, and `logging._handlers` is a
+    mapping; `dictConfig` closes a listed FileHandler opened in mode 'w',
+    which then drops its lines (it never reopens: bpo-42378), and leaves
+    one taken out of the list writing; `logging.shutdown()`, which the
+    process's exit calls, flushes a MemoryHandler listed again into its
+    target, and not one left out, which is why `_callers_logging` lists the
+    caller's handlers again. And `dictConfig` names each handler it makes,
+    listing it in `logging._handlers` under that name; the next one takes
+    it out of the table and closes it but leaves its name, and leaves it on
+    a logger its own configuration does not name, which is how
+    `_callers_logging` tells the launch's handlers. A Python that changes
+    any of it fails here before a user's log loses a line."""
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _LOGGING_CONTRACT, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+
+    def lines(name):
+        return (tmp_path / name).read_text(encoding="utf-8").splitlines()
+
+    assert lines("listed.log") == ["before"]
+    assert lines("hidden.log") == ["before", "after"]
+    assert lines("relisted.log") == ["buffered"]
+    assert lines("unlisted.log") == []
+
+
+class _Where(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(pid=float(os.getpid()))
+
+
+def test_hydras_joblib_launcher_runs_no_job_on_a_thread(tmp_path):
+    """No hydra-joblib-launcher mushin supports (1.2 on) runs a job on a
+    thread of the caller's process: before 1.4 it replaces the ``threading``
+    backend with loky, whose jobs run in other processes, and 1.4 refuses
+    it. So the jobs that run in the caller's process, whose Hydra state
+    `callers_hydra_state` must put back, are joblib's with ``n_jobs=1``, one
+    after another on the caller's own thread
+    (tests/test_regressions_launchers_misc.py runs them). A release that
+    runs jobs on threads fails here; those tests then need it as a case."""
+    import importlib.metadata
+
+    from packaging.version import Version
+
+    plugin = Version(importlib.metadata.version("hydra-joblib-launcher"))
+    threading = dict(
+        launcher="joblib",
+        launcher_config={"n_jobs": 2, "backend": "threading"},
+        working_dir=str(tmp_path / "s"),
+    )
+    wf = _Where()
+    if plugin >= Version("1.4.0.dev0"):
+        with pytest.raises(ValueError, match="Unsupported Joblib backend 'threading'"):
+            wf.run(x=multirun([1, 2]), **threading)
+    else:
+        wf.run(x=multirun([1, 2]), **threading)
+        pids = wf.to_xarray()["pid"].values.tolist()
+        assert len(pids) == 2
+        assert float(os.getpid()) not in pids
+
+
 def test_run_sweeps_through_hydras_own_multirun(tmp_path):
     """run() launches through Hydra's own multirun on every Hydra, so the
     checks that gate a merge (on the locked 1.3, where hydra-zen's launch
@@ -651,16 +1124,20 @@ def test_run_sweeps_through_hydras_own_multirun(tmp_path):
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale_hydra_config"])
-def test_a_working_dir_only_the_launch_resolves_is_refused(
+def test_a_working_dir_resolves_against_the_sweeps_own_config(
     tmp_path, monkeypatch, stale
 ):
-    """run() reads the sweep dir before the launch (to resume, and to refuse a
-    second driver on a running sweep), so a `${hydra:...}`, which only the
-    launch resolves, is refused before anything is written, on every Hydra.
-    Hydra 1.3 failed it in the launch; 1.4's multirun would resolve it, and a
-    resume then re-ran every cell. Refused by its text: a HydraConfig the
-    process still holds (a Hydra app's, or one an earlier launch left) would
-    resolve it to a dir that is not the sweep's."""
+    """run() reads the sweep dir before the launch (to resume, and to refuse
+    a second driver on a running sweep), so it resolves a `working_dir`
+    once, against the config the launch composes, installed as the
+    HydraConfig as Hydra 1.4's multirun installs it, and launches there, on
+    every Hydra: `${hydra:job.name}` names the sweep's job, not that of a
+    HydraConfig the process still holds (a Hydra app's, or one an earlier
+    launch left). `${hydra:runtime.output_dir}`, which only each job's
+    config sets (Hydra's resolver reads it as None in the sweep's), is
+    refused before anything is written. Hydra 1.3 failed a `${hydra:...}`
+    sweep dir in the launch; 1.4's multirun resolves it there, after run()
+    has read it."""
     from hydra import compose
     from hydra.core.config_store import ConfigStore
     from hydra.core.hydra_config import HydraConfig
@@ -673,7 +1150,11 @@ def test_a_working_dir_only_the_launch_resolves_is_refused(
         ConfigStore.instance().store(name="mushin_test_stale", node={"a": 1})
         from hydra import initialize
 
-        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+        with initialize(
+            config_path=None,
+            job_name="an_app",
+            **version_base_kwargs(VERSION_BASE_DEFAULT),
+        ):
             HydraConfig.instance().set_config(
                 compose("mushin_test_stale", return_hydra_config=True)
             )
@@ -684,12 +1165,16 @@ def test_a_working_dir_only_the_launch_resolves_is_refused(
             return dict(val=float(seed))
 
     try:
-        with pytest.raises(ValueError, match="resolves only inside the launch"):
-            W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.cwd}/s")
+        with pytest.raises(ValueError, match="`hydra.runtime.output_dir`"):
+            W().run(seed=multirun([0, 1]), working_dir="${hydra:runtime.output_dir}/s")
+        assert list(tmp_path.iterdir()) == []
+        wf = W()
+        wf.run(seed=multirun([0, 1]), working_dir="${hydra:job.name}/s")
     finally:
         HydraConfig.instance().cfg = outer
         forget_config("mushin_test_stale")
-    assert list(tmp_path.iterdir()) == []
+    assert wf.working_dir == tmp_path / "mushin_workflow" / "s"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mushin_workflow"]
 
 
 def test_a_working_dir_that_cannot_resolve_is_refused_with_its_reason(
@@ -860,9 +1345,10 @@ def test_the_callers_execution_whitelist_reaches_the_driver_and_the_jobs(
 
     kwargs = {}
     if launcher == "submitit_local":
-        pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
         if sys.platform == "win32":
             pytest.skip("submitit's local executor sends POSIX signals")
+        import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
         # Each job imports this module, the task's, by name from tests/.
         path = [str(Path(__file__).resolve().parent), os.environ.get("PYTHONPATH")]
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
@@ -919,6 +1405,83 @@ class _HoldsConfig:
     value: object = None
 
 
+def test_resolve_in_place_keeps_an_escaped_interpolation_as_text():
+    """`_hydra.resolve_in_place`, which `zen` resolves a job's config with,
+    leaves each value reading as it read before, an escaped interpolation
+    included, whichever node is resolved first; OmegaConf's own resolve
+    does not (below)."""
+    from omegaconf import OmegaConf
+
+    for cfg in (
+        {"base": 1, "b": "\\${base}", "a": "${b}"},
+        {"a": "${b}", "b": "\\${base}", "base": 1},
+    ):
+        expected = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+        resolved = OmegaConf.create(cfg)
+        _hydra.resolve_in_place(resolved)
+        assert OmegaConf.to_container(resolved, resolve=True) == expected
+        assert expected["a"] == expected["b"] == "${base}"
+
+
+#: Where the upstream bug below is described, for the maintainer to file.
+_RESOLVE_UNESCAPES = (
+    "OmegaConf.resolve writes an escaped interpolation back unescaped, as a "
+    "live one, so the config then reads a value where it read text (issue "
+    "drafted, not filed). This flips when upstream fixes it: then zen's own "
+    "resolve (`_hydra.resolve_in_place`) may give way to it."
+)
+
+
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_omegaconf_resolve_keeps_an_escaped_interpolation_as_text():
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"base": 1, "b": "\\${base}"})
+    OmegaConf.resolve(cfg)
+    assert cfg.b == "${base}"
+
+
+def _instantiated_text(**node) -> str:
+    """What Hydra's ``instantiate`` (`_hydra.instantiate`) gives for an
+    escaped interpolation (``\\${base}``) held by a config's field."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {
+            "base": 1,
+            "obj": {"_target_": "builtins.str", "object": "\\${base}", **node},
+        }
+    )
+    assert OmegaConf.to_container(cfg, resolve=True)["obj"]["object"] == "${base}"
+    return _hydra.instantiate(cfg.obj)
+
+
+@pytest.mark.xfail(
+    not hydra_at_least_14(),
+    strict=True,
+    reason="Hydra 1.3's instantiate resolves a copy of the config with "
+    "OmegaConf.resolve before it builds the object, so the escape becomes the "
+    "value (the OmegaConf bug above); Hydra 1.4's resolves eagerly only under "
+    "`_isolate_: true` (pinned below).",
+)
+def test_hydras_instantiate_keeps_an_escaped_interpolation_as_text():
+    """What `zen` hands a task from a field that is a config goes through
+    Hydra's ``instantiate``: on Hydra 1.3 an escaped interpolation there
+    still becomes the value it names, on 1.4 it stays the text."""
+    assert _instantiated_text() == "${base}"
+
+
+@pytest.mark.skipif(
+    not hydra_at_least_14(), reason="Hydra 1.3's instantiate has no `_isolate_`"
+)
+@pytest.mark.xfail(strict=True, reason=_RESOLVE_UNESCAPES)
+def test_hydras_isolated_instantiate_keeps_an_escaped_interpolation_as_text():
+    """Hydra 1.4's ``instantiate`` under ``_isolate_: true`` resolves the
+    copy it builds from with ``OmegaConf.resolve``, so there the escape
+    still becomes the value."""
+    assert _instantiated_text(_isolate_=True) == "${base}"
+
+
 def test_instantiate_takes_a_dataclass_config_holding_an_object():
     """As hydra-zen's did: Hydra 1.4 refuses an object in a structured config
     unless it allows them (hydra-zen#911)."""
@@ -953,10 +1516,10 @@ def test_instantiate_keeps_an_active_whitelist():
         _hydra.instantiate(config, _execution_whitelist_=["collections.*"])
 
 
+@pytest.mark.skipif(not hydra_at_least_14(), reason="Hydra 1.3 has no whitelist")
 def test_an_unreadable_whitelist_counts_as_active(monkeypatch):
     """Where Hydra's private read is gone, mushin does not turn the checks
     off: Hydra applies its own default instead."""
-    pytest.importorskip("hydra._internal.execution_policy")
     from hydra._internal import execution_policy
 
     monkeypatch.delattr(execution_policy, "_get_active_execution_whitelist")
@@ -990,6 +1553,96 @@ def test_the_users_node_limit_decides(tmp_path, monkeypatch):
         assert len(load_yaml(path).ws) == 500
 
 
+_YAML_TEXT = st.text(alphabet="abcxyz019 ._-", max_size=8)
+_YAML_VALUES = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | _YAML_TEXT,
+    lambda inner: (
+        st.lists(inner, max_size=3)
+        | st.dictionaries(
+            st.from_regex(r"[a-z][a-z0-9_]{0,4}", fullmatch=True), inner, max_size=3
+        )
+    ),
+    max_leaves=10,
+)
+
+
+# `given` names a version_base in this module's tests.
+@hypothesis.given(
+    config=st.dictionaries(
+        st.from_regex(r"[a-z][a-z0-9_]{0,4}", fullmatch=True), _YAML_VALUES, max_size=4
+    )
+)
+def test_yaml_data_reads_the_values_omegaconf_builds_its_config_from(config):
+    """`yaml_data` parses a file as `OmegaConf.load` does, by OmegaConf's
+    own loader (moved and rewritten in OmegaConf 2.4.1): a config's values,
+    as the config it builds holds them."""
+    from omegaconf import OmegaConf
+
+    text = OmegaConf.to_yaml(OmegaConf.create(config)).encode()
+    built = OmegaConf.to_container(yaml_config(text, "w"), resolve=False)
+    assert yaml_data(text, "w") == built
+
+
+@pytest.mark.parametrize(
+    "text", ["x: 1e-3\n", "x: [1e5, .5, '1', 0x10, true, null]\n", "{a: {b: [c]}}\n"]
+)
+def test_yaml_data_reads_hand_written_yaml_as_omegaconf_does(text):
+    """OmegaConf's loader reads YAML 1.2's floats (``1e-3``), which PyYAML's
+    own reads as text."""
+    from omegaconf import OmegaConf
+
+    built = OmegaConf.to_container(yaml_config(text.encode(), "w"), resolve=False)
+    assert yaml_data(text.encode(), "w") == built
+
+
+def test_yaml_data_keeps_keys_equal_only_as_text():
+    """Which OmegaConf 2.4.1 builds no config from (2.3 does), and the MCP
+    server serves without those keys."""
+    text = b"1: a\n'1': b\nn: [{0: c, '0': d}]\n"
+    assert yaml_data(text, "w") == {1: "a", "1": "b", "n": [{0: "c", "0": "d"}]}
+    if hydra_at_least_14():  # OmegaConf 2.4.1, which hydra-core 1.4 requires
+        with pytest.raises(YamlReadError, match="KeyValidationError"):
+            yaml_config(text, "w")
+
+
+def test_yaml_data_reads_under_mushins_node_limit_or_the_users(monkeypatch):
+    """As `load_yaml` reads: a long list past OmegaConf 2.4.1's default
+    limit, unless the user set one, which then decides."""
+    from omegaconf import OmegaConf
+
+    text = OmegaConf.to_yaml(OmegaConf.create({"ws": list(range(12_000))})).encode()
+    assert len(yaml_data(text, "w")["ws"]) == 12_000
+    monkeypatch.setenv("OMEGACONF_MAX_YAML_EXPANDED_NODES", "100")
+    if _hydra._load_takes_node_limit():
+        with pytest.raises(YamlReadError, match="(?i)node"):
+            yaml_data(text, "w")
+    else:  # an OmegaConf without the limit reads it
+        assert len(yaml_data(text, "w")["ws"]) == 12_000
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "just a string\n",
+        "",
+        "a: " + "[" * (YAML_MAX_NESTING + 1) + "]" * (YAML_MAX_NESTING + 1) + "\n",
+        "a: 1\na: 2\n",
+    ],
+    ids=["scalar", "empty", "too deep", "duplicate key"],
+)
+def test_yaml_data_refuses_what_yaml_config_refuses(text):
+    """No mapping or list at the top, YAML nested deeper than OmegaConf can
+    build a config from, and a key given twice, which OmegaConf's loader
+    refuses (PyYAML's keeps the last value)."""
+    for read in (yaml_config, yaml_data):
+        with pytest.raises(YamlReadError):
+            read(text.encode(), "w")
+
+
 def _nested(depth: int) -> str:
     return "a: " + "[" * depth + "]" * depth + "\n"
 
@@ -997,8 +1650,9 @@ def _nested(depth: int) -> str:
 def test_a_file_nested_too_deep_is_refused(tmp_path):
     path = tmp_path / "deep.yaml"
     path.write_text(_nested(YAML_MAX_NESTING + 1))
-    with pytest.raises(RecursionError, match="nested more than"):
+    with pytest.raises(YamlReadError, match="nested more than") as refused:
         load_yaml(path)
+    assert isinstance(refused.value.__cause__, RecursionError)
     path.write_text(_nested(50))
     assert load_yaml(path).a is not None
 
@@ -1011,11 +1665,11 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
     path.write_text(_nested(60_000))
     code = (
         "import sys\n"
-        "from mushin._hydra import load_yaml\n"
+        "from mushin._hydra import YamlReadError, load_yaml\n"
         "try:\n"
         "    load_yaml(sys.argv[1])\n"
-        "except RecursionError:\n"
-        "    print('refused')\n"
+        "except YamlReadError as e:\n"
+        "    print(type(e.__cause__).__name__)\n"
     )
     done = subprocess.run(
         [sys.executable, "-c", code, str(path)],
@@ -1024,7 +1678,7 @@ def test_a_file_nested_past_libyamls_limit_raises_rather_than_crashing(tmp_path)
         timeout=120,
     )
     assert done.returncode == 0, done.stderr
-    assert done.stdout.strip() == "refused"
+    assert done.stdout.strip() == "RecursionError"
 
 
 def test_the_nesting_check_stops_at_a_second_document():
@@ -1039,10 +1693,3 @@ def test_the_nesting_check_stops_at_a_second_document():
 def test_the_nesting_check_leaves_bad_yaml_to_the_reader():
     check_yaml_nesting("a: [unclosed", "x.yaml")
     check_yaml_nesting("", "x.yaml")
-
-
-def test_the_workflows_guide_quotes_the_limits():
-    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
-    guide = " ".join(text.split())
-    assert f"limit of {_hydra.YAML_READ_NODE_LIMIT:,} nodes" in guide
-    assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide

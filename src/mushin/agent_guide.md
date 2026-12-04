@@ -140,8 +140,10 @@ rules:
   `mushin.original_cwd() / "data" / "train.csv"`.
 - **Check the size first.** Run with `dry_run=True` before anything expensive.
   `confirm_above=N`, or the `MUSHIN_MAX_CELLS` environment variable, refuses a
-  grid of more than `N` cells. `max_total_seconds=T` stops starting cells `T`
-  seconds after the first cell that computes, and records the rest as skipped.
+  grid of more than `N` cells. A `MUSHIN_MAX_CELLS` that is not a whole number
+  (`1e4`, `10,000`) raises a `ValueError`; empty means unset.
+  `max_total_seconds=T` stops starting cells `T` seconds after the first cell
+  that computes, and records the rest as skipped.
   A later `resume=True` runs them, with no time limit unless it passes
   `max_total_seconds` again, which starts a new clock. Under
   `launcher="joblib"` every worker honors the same deadline, so `T` bounds the
@@ -150,9 +152,10 @@ rules:
   `T` by up to one cell per worker.
 - **Failures.** With `on_error="nan"`, the sweep goes on when a cell raises:
   the cell becomes NaN, `experiment.workflow.failures` lists it, and its
-  traceback is in `mushin_error.txt` in the cell's directory (for a SLURM job
-  that ended without returning, killed or unable to import the task,
-  submitit's message and the path to the job's log). `compare_methods`
+  traceback is in `mushin_error.txt` in the cell's directory, after a first
+  line naming the run (`mushin run: <id>`; for a SLURM job that ended without
+  returning, killed or unable to import the task, a summary line naming the
+  job's log, then submitit's message). `compare_methods`
   then refuses the incomplete grid with `IncompleteSweepError`, unless you pass
   `allow_incomplete=True`. Fix the cause, then rerun the same script with
   `resume=True`.
@@ -166,7 +169,8 @@ rules:
   names as `_target_`, each with its packages' `__init__.py`. An edit anywhere
   in such a file re-runs the cells; a comment, a docstring or formatting
   does not (any edit to the task function's own source does, a comment
-  included). In the driver script, only what the task's definition can
+  included, and so does a change to the arguments a `functools.partial`
+  task binds). In the driver script, only what the task's definition can
   reach by name counts, not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
   an edit. In a notebook, the functions and classes its cells define that
@@ -208,9 +212,13 @@ rules:
   such a
   change, use a new `working_dir`. `cache_dir=` keys on the same fingerprints. Hydra still
   lists every cell when a resume launches; the completed ones return their
-  saved metrics without running.
-- **`compare_methods` needs exactly two dims, `method` and `seed`,** and string
-  `method` values. Select or average away other dims on the Dataset first:
+  saved metrics without running, wherever the new grid puts them. A resume
+  whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
+  it cannot check: each runs again, and fails, with a warning; a later resume
+  under the config that computed a cell's earlier result still reuses it.
+- **`compare_methods` needs exactly two dims, `method` and `seed`,** and
+  `method` labels that stay distinct as text (it names them by `str()`, so an
+  integer id is fine). Select or average away other dims on the Dataset first:
   `ds.sel(lr=0.01)`, or `ds.mean("lr", keep_attrs=True)` (older xarray drops
   attrs in a reduction unless asked). The record of failed cells lives in
   `ds.attrs`, and `compare_methods` checks it there: `ds["score"]`, and
@@ -254,6 +262,14 @@ rules:
   `mushin.best(root, "score", over="seed")` returns the configuration with
   the best mean, counting only configurations with a result at every seed
   another has (older versions: `ds["score"].mean("seed")`).
+- **An LLM judge's reply must be one `llm_judge` reads.** Its default
+  `parse` reads a reply by a fixed grammar (a JSON object with a `score`
+  key, `score: X` labels, a leading `yes` or `no`, a leading number) and
+  raises `ValueError` on any reply it cannot read as one score, rather than
+  guess. A reply read by its verdict or leading number is refused if it
+  mentions a score in any other form. One read by its labels is refused
+  unless every mention states the score read. Pass `parse=` if your judge
+  replies in another format or on another scale.
 - **On Windows, set `PYTHONUTF8=1`** (or run `python -X utf8`) when output is
   captured: a pipe then writes in the ANSI code page (cp1252 on Western
   systems), and printing a character it lacks fails. mushin's own console
@@ -286,9 +302,22 @@ cell whose job is submitted but has not started is `queued`. After the rows
 it prints the latest run's progress, for example `run 3f2a9c1e, started
 2026-11-29 10:02 UTC: 12 of 24 cells done (11 completed, 1 failed), 2
 running, 10 not started; not finished`, and returns it as `.progress`. Go by
-that line, not by counting rows: a reused `working_dir` keeps an earlier
-run's rows, `completed` ones included, until this run reaches each cell, and
-the line counts them as rows from an earlier run, not as done.
+that line, not by counting rows: only the cells this run has reached have
+rows (in a reused `working_dir`, an earlier run's cells are not listed until
+this run reaches each one), and the line counts the cells not started too.
+A row of another run (a record a late job of an earlier run wrote in a dir
+of this run, or a queued cell of an earlier run's launch) comes with a `run`
+column, which names each row's run by the first 8 characters of its id; the
+line counts such rows as from earlier runs, and `best`, `diff`, the export
+and a reload leave a late record out. A cell whose record is missing (its
+job died before recording anything, or a late record took its dir) is still
+a `failed` row when the run's manifest says it failed.
+A last line, when there is one, counts the completed results a resume set
+aside under `.mushin/` that no cell directory records: a later resume
+reuses them, so a cell listed `failed` may still have its result there. A
+cell whose `mushin_metrics.json` is not the file its record wrote (a write
+cut short) is listed `failed`, with a warning; a resume does not reuse that
+file. One beside a record that says its task returned None is ignored.
 
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells
@@ -336,10 +365,14 @@ runs/compare-v1/
   multirun.yaml                the sweep's overrides
   mushin_sweep_manifest.json   every cell's status, written when the run ends
   mushin_jobs/                 submitit launchers: the jobs a run has not waited on or collected
+  .mushin/                     completed results a resume set aside, kept while no cell
+                               directory records them (safe to delete while no run is
+                               under way: a later resume then computes those cells again)
   0/, 1/, ...                  one directory per cell, holding:
     mushin_cell_status.json    completed, failed, skipped or running
     mushin_metrics.json        the dict the task returned (none if it returned None)
-    mushin_error.txt           the traceback or job log path (failed cells, on_error="nan")
+    mushin_error.txt           "mushin run: <id>", then the traceback or job log path
+                               (failed cells, on_error="nan")
     mushin_provenance.json     git commit, package versions, hardware if torch ran (cells that ran)
     mushin_workflow.log, .hydra/
 ```

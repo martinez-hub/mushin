@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import mushin
+from _sweep_files import rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -124,6 +125,16 @@ def _cell_dir(wd, **combo):
         if all(c["combo"].get(k) == v for k, v in combo.items()):
             return c["dir"]
     raise AssertionError(f"no cell dir for {combo}")
+
+
+def _run_id(wd) -> str:
+    """The latest run's id, which a record a test writes for one of its
+    cells names, as each record the run writes does: one that names no run,
+    beside the run's Hydra snapshot, is another run's late record, which
+    `best` does not rank (`show` lists it as that run's row)."""
+    from mushin._resume import read_cell_status
+
+    return read_cell_status(_cell_dir(wd, lr=0.1, seed=0))["run_id"]
 
 
 def _touch_newer_than_manifest(wd, path):
@@ -288,9 +299,11 @@ def test_best_over_treats_skipped_cells_as_unfinished(tmp_path):
 
     wd = tmp_path / "s"
     _run_seeded(wd)
+    run = _run_id(wd)
     for lr in (0.1, 0.2):
         d = _cell_dir(wd, lr=lr, seed=2)
-        write_cell_status(d, status="skipped", combo={"lr": lr, "seed": 2}, attempt=0)
+        combo = {"lr": lr, "seed": 2}
+        write_cell_status(d, status="skipped", combo=combo, attempt=0, run_id=run)
     with pytest.warns(UserWarning, match=r"2 cell\(s\) recorded as skipped"):
         r = mushin.best(wd, "score", over="seed")
     assert r.n == 2
@@ -302,19 +315,27 @@ def test_best_over_on_an_empty_sweep_dir_blames_the_metric_not_over(tmp_path):
         mushin.best(tmp_path / "s", "score", over="seed")
 
 
-def test_best_over_rejects_a_group_with_two_cells_at_one_seed(tmp_path):
-    """A reused working_dir can hold a stale cell and a newer one at the same
-    combo; averaging both would double-weight that seed."""
+def test_best_over_counts_a_copied_cell_once(tmp_path):
+    """A copy of a cell dir holds the same cell as the original; averaging
+    both would double-weight that seed. Every reader reads the cell from
+    one dir (`one_dir_per_cell`), so the copy is warned about and changes
+    nothing."""
     import shutil
 
     wd = tmp_path / "s"
     _run_seeded(wd)
+    alone = mushin.best(wd, "score", over="seed")
     extra = wd / "99"
     shutil.copytree(_cell_dir(wd, lr=0.2, seed=0), extra)
     _touch_newer_than_manifest(wd, extra)
-    with pytest.warns(UserWarning, match="two cells at one value"):
+    with pytest.warns(UserWarning, match="held by more than one dir"):
         r = mushin.best(wd, "score", over="seed")
-    assert r.combo == {"lr": 0.1}
+    assert (r.combo, r.value, r.n, r.dirs) == (
+        alone.combo,
+        alone.value,
+        alone.n,
+        alone.dirs,
+    )
 
 
 def test_best_over_leaves_out_cells_without_the_param(tmp_path):
@@ -329,7 +350,9 @@ def test_best_over_leaves_out_cells_without_the_param(tmp_path):
     _run_seeded(wd)
     extra = wd / "99"
     shutil.copytree(_cell_dir(wd, lr=0.1, seed=2), extra)  # score 10.0, no seed
-    write_cell_status(extra, status="completed", combo={"lr": 0.3}, attempt=1)
+    write_cell_status(
+        extra, status="completed", combo={"lr": 0.3}, attempt=1, run_id=_run_id(wd)
+    )
     _touch_newer_than_manifest(wd, extra)
     assert any(c["combo"] == {"lr": 0.3} for c in mushin._show._read_cells(wd))
 
@@ -407,7 +430,7 @@ def test_best_skips_an_int_metric_beyond_float_range(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     lucky = _cell_dir(wd, lr=0.1, seed=2)  # score 10.0, the single best
-    (lucky / "mushin_metrics.json").write_text(json.dumps({"score": 10**400}))
+    rewrite_metrics(lucky, json.dumps({"score": 10**400}))
     assert mushin.best(wd, "score").combo["lr"] == 0.2
     with pytest.warns(UserWarning, match="skipped 1 of 2"):
         assert mushin.best(wd, "score", over="seed").combo == {"lr": 0.2}
@@ -427,7 +450,9 @@ def test_best_over_with_results_only_in_foreign_cells_raises(tmp_path):
     extra = wd / "99"
     shutil.copytree(_cell_dir(wd, lr=0.1, seed=2), extra)
     (extra / "mushin_metrics.json").write_text(json.dumps({"fresh": 1.0}))
-    write_cell_status(extra, status="completed", combo={"lr": 0.3}, attempt=1)
+    write_cell_status(
+        extra, status="completed", combo={"lr": 0.3}, attempt=1, run_id=_run_id(wd)
+    )
     _touch_newer_than_manifest(wd, extra)
     with pytest.raises(ValueError, match="no group of cells.*left out"):
         mushin.best(wd, "fresh", over="seed")
@@ -445,6 +470,7 @@ def test_best_over_warns_while_a_resumed_cell_is_running(tmp_path):
         status="running",
         combo={"lr": 0.2, "seed": 2},
         attempt=2,
+        run_id=_run_id(wd),
     )
     with pytest.warns(UserWarning, match=r"1 cell\(s\) recorded as running") as rec:
         r = mushin.best(wd, "score", over="seed")
@@ -509,10 +535,10 @@ def test_best_over_skips_a_group_whose_mean_overflows(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     for seed in (0, 1, 2):
-        path = _cell_dir(wd, lr=0.1, seed=seed) / "mushin_metrics.json"
-        payload = json.loads(path.read_text())
+        cell = _cell_dir(wd, lr=0.1, seed=seed)
+        payload = json.loads((cell / "mushin_metrics.json").read_text())
         payload["score"] = 1e308
-        path.write_text(json.dumps(payload))
+        rewrite_metrics(cell, json.dumps(payload))
     with pytest.warns(UserWarning, match="mean overflows"):
         r = mushin.best(wd, "score", over="seed")
     assert r.combo == {"lr": 0.2}
@@ -527,7 +553,9 @@ def test_best_over_does_not_count_foreign_running_cells_as_unfinished(tmp_path):
     _run_seeded(wd)
     extra = wd / "99"
     shutil.copytree(_cell_dir(wd, lr=0.1, seed=2), extra)
-    write_cell_status(extra, status="running", combo={"lr": 0.3}, attempt=1)
+    write_cell_status(
+        extra, status="running", combo={"lr": 0.3}, attempt=1, run_id=_run_id(wd)
+    )
     _touch_newer_than_manifest(wd, extra)
     with pytest.warns(UserWarning, match="left out") as rec:
         r = mushin.best(wd, "score", over="seed")
@@ -542,7 +570,7 @@ def test_best_tolerates_a_metrics_sidecar_past_the_json_digit_limit(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     lucky = _cell_dir(wd, lr=0.1, seed=2)
-    (lucky / "mushin_metrics.json").write_text('{"score": 1' + "0" * 5000 + "}")
+    rewrite_metrics(lucky, '{"score": 1' + "0" * 5000 + "}")
     assert mushin.best(wd, "score").combo["lr"] == 0.2
     assert len(mushin.show(wd).rows) == 6
 
@@ -570,10 +598,10 @@ def test_best_over_omits_a_secondary_metric_whose_mean_overflows(tmp_path):
     wd = tmp_path / "s"
     _run_seeded(wd)
     for seed in (0, 1, 2):
-        path = _cell_dir(wd, lr=0.2, seed=seed) / "mushin_metrics.json"
-        payload = json.loads(path.read_text())
+        cell = _cell_dir(wd, lr=0.2, seed=seed)
+        payload = json.loads((cell / "mushin_metrics.json").read_text())
         payload["loss"] = 1e308
-        path.write_text(json.dumps(payload))
+        rewrite_metrics(cell, json.dumps(payload))
     r = mushin.best(wd, "score", over="seed")
     assert r.combo == {"lr": 0.2} and r.metrics["score"] == pytest.approx(1.0)
     assert "loss" not in r.metrics

@@ -207,7 +207,7 @@ Issues and pull requests are welcome. Local development uses
 
 ```bash
 uv sync
-uv run pytest tests/ --hypothesis-profile fast   # tests (DDP test needs >=2 GPUs)
+uv run pytest tests/ --hypothesis-profile fast   # tests
 uv run ruff check . && uv run ruff format --check .
 ```
 

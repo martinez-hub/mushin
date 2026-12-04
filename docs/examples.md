@@ -55,7 +55,7 @@ than in CI. See the linked guides for the full recipe and validation runbook.
 |---|---|
 | [`gpu_packing.py`](https://github.com/martinez-hub/mushin/blob/main/examples/gpu_packing.py) | Pack several small sweep jobs onto each GPU with `pin_gpu_round_robin` (needs ≥2 GPUs + `hydra-joblib-launcher`). See the [GPU packing guide](guides/packing.md). |
 | [`multinode_ddp.py`](https://github.com/martinez-hub/mushin/blob/main/examples/multinode_ddp.py) | Multi-node DDP with `HydraDDP` + `submitit_slurm_config`: one process per GPU across SLURM nodes, with a fail-fast world-size guard. See the [Multi-node training guide](guides/multinode.md). |
-| [`sharding_fsdp_multirun.py`](https://github.com/martinez-hub/mushin/blob/main/examples/sharding_fsdp_multirun.py) | Shard one model across GPUs with `HydraFSDP` under a Hydra `--multirun` sweep (needs ≥2 GPUs). See the [Sharded training guide](guides/sharding.md). |
+| [`sharding_fsdp_multirun.py`](https://github.com/martinez-hub/mushin/blob/main/examples/sharding_fsdp_multirun.py) | Shard one model across GPUs with `HydraFSDP` under a Hydra `--multirun` sweep, and check that every rank shards the weights rank 0's task loaded (needs ≥2 GPUs). See the [Sharded training guide](guides/sharding.md). |
 
 ## See also
 

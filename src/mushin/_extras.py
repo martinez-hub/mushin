@@ -32,5 +32,5 @@ def require_eval(message: str) -> None:
     try:
         for name in EVAL_MODULES:
             importlib.import_module(name)
-    except ImportError as exc:  # pragma: no cover - exercised by the core-only CI job
+    except ImportError as exc:  # no eval extra: the core-only CI job checks this
         raise ImportError(message) from exc

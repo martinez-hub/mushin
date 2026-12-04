@@ -3,10 +3,16 @@
 # SPDX-License-Identifier: MIT
 
 """
-This script is called from `mushin.lightning.launchers.HydraDDP
+This script is called from `mushin.lightning.launchers.HydraDDP`, run by
+name in each rank past the first, by the prelude that has set rank 0's
+sys.path (`launchers._CHILD_PRELUDE`). It leaves sys.path alone: a spawn
+worker of the rank (a DataLoader's) re-imports it by name, after
+multiprocessing has given the worker the rank's live sys.path, which holds
+what the rank added since it started.
 """
 
 import logging
+import os
 
 import hydra
 from pytorch_lightning import LightningDataModule, LightningModule, Trainer
@@ -18,6 +24,12 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._zen import zen
+from mushin.lightning.launchers import (
+    CKPT_PATH_ENV,
+    WEIGHTS_ONLY_ENV,
+    _append_atomically,
+    _ReportStageFailure,
+)
 
 # A `hydra.main` app in a process of its own: Hydra builds its argument
 # parser, which Python 3.14 refuses on hydra-core 1.3 unpatched, and reads
@@ -39,18 +51,29 @@ def task(
     pl_validating: bool = False,
     pl_local_rank: int = 0,
 ) -> None:
+    # The checkpoint rank 0's stage restores, resolved there ("best", "last"),
+    # and its `weights_only`, from the environment HydraDDP/HydraFSDP started
+    # this rank with (`launchers._subprocess_call`): every rank restores the
+    # same one.
+    # First among its callbacks, so that rank 0 learns of a failed stage
+    # here even when another callback's `on_exception` then waits in a
+    # collective rank 0 is not in.
+    trainer.callbacks.insert(0, _ReportStageFailure())
+    stage = {"ckpt_path": os.environ.get(CKPT_PATH_ENV)}
+    if WEIGHTS_ONLY_ENV in os.environ:
+        stage["weights_only"] = os.environ[WEIGHTS_ONLY_ENV] == "true"
     if pl_testing:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Training.test")
-        trainer.test(module, datamodule=datamodule)
+        trainer.test(module, datamodule=datamodule, **stage)
     elif pl_predicting:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Trainer.predict")
-        trainer.predict(module, datamodule=datamodule)
+        trainer.predict(module, datamodule=datamodule, **stage)
     elif pl_validating:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Trainer.validate")
-        trainer.validate(module, datamodule=datamodule)
+        trainer.validate(module, datamodule=datamodule, **stage)
     else:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Training.fit")
-        trainer.fit(module, datamodule=datamodule)
+        trainer.fit(module, datamodule=datamodule, **stage)
 
 
 # On Hydra 1.4, which deprecates version_base, it is not passed (as in run()).
@@ -58,8 +81,13 @@ def task(
     config_path=None, config_name="config", **version_base_kwargs(VERSION_BASE_DEFAULT)
 )
 def main(cfg):
+    # Hydra has configured this rank's logging, the job's log among it; on
+    # Windows, from here each record goes to the log's end in one step, so
+    # it cannot overwrite another rank's. Before the config is instantiated,
+    # which may log too.
+    _append_atomically()
     zen(task)(cfg)
 
 
-if __name__ == "__main__":  # pragma: no cover
+if __name__ == "__main__":
     main()

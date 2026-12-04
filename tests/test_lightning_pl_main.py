@@ -6,7 +6,10 @@
 
 `HydraDDP` re-launches every rank beyond the first as a fresh interpreter:
 
-    python -m mushin.lightning._pl_main -cp <job>/.hydra -cn config.yaml ...
+    python -P -c <prelude> -cp <job>/.hydra -cn config.yaml ...
+
+(the prelude sets rank 0's sys.path, then runs `mushin.lightning._pl_main`
+by name)
 
 That child re-composes the config from disk, re-configures Hydra job logging,
 and re-instantiates the Trainer/module/datamodule. It is the part of the DDP
@@ -14,11 +17,12 @@ path most exposed to an upstream Hydra change — instantiate authorization and
 logging configuration are both re-run there, in an interpreter that never saw
 the parent process.
 
-Nothing exercised it. `tests/test_lightning_hydra_ddp.py` skips the whole module
-below 2 GPUs, and `tests/test_lightning_launchers.py` monkeypatches
-`_subprocess_call` away, so on every CPU machine and in CI the child entry point
-was covered only by the fact that it imports. These tests close that gap: they
-build a real job directory, then run the real command line `_subprocess_call`
+Nothing exercised it when these tests were written: `tests/test_lightning_hydra_ddp.py`
+skipped the whole module below 2 GPUs (it now runs two CPU ranks), and
+`tests/test_lightning_launchers.py` monkeypatches `_subprocess_call` away, so on
+every CPU machine and in CI the child entry point was covered only by the fact
+that it imports. These tests close that gap on every platform: they build a
+real job directory, then run the real command line `_subprocess_call`
 constructs, as a real subprocess, on CPU.
 
 Surfaced by an adversarial review of the hydra-core 1.3.5 -> 1.3.6 bump (#202),
@@ -38,6 +42,7 @@ from hydra_zen import builds, launch, make_config
 from pytorch_lightning import Trainer
 
 from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+from mushin.lightning import launchers
 from mushin.testing.lightning import SimpleDataModule, SimpleLightningModule
 
 # CPU-only and deliberately tiny: `fast_dev_run` runs a single batch through
@@ -97,8 +102,9 @@ def _run_child(job: Path, tmp_path: Path, *, entry: str = "fit"):
     }[entry]
     command = [
         sys.executable,
-        "-m",
-        "mushin.lightning._pl_main",
+        "-P",
+        "-c",
+        launchers._CHILD_PRELUDE,
         "-cp",
         str(job / ".hydra"),
         "-cn",

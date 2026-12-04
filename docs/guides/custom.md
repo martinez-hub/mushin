@@ -36,7 +36,16 @@ compare(
 ```
 
 Each value must be a `torchmetrics.Metric` instance. The keys become the
-data variable names in `result.data`.
+data variable names in `result.data`. A metric's `compute()` returns one
+number: a scalar, or a tensor, numpy array, list or tuple holding exactly one
+value, in any shape, which mushin reads with `.item()`. A `compute()` that
+returns a dict of such numbers gives one data variable per key. A value
+holding more than one number, or one that is not a number, raises a
+`TypeError` saying so. Text is not a number here, even text that spells one
+(`"0.5"`, `b"0.5"`): convert it with `float()` in `compute()`. A
+`np.longdouble` is read as the nearest float64, and a finite number past
+float64's range (`np.longdouble("1e400")`, `10**400`) raises an
+`OverflowError`, as `float(10**400)` does, rather than scoring as infinity.
 
 ### prob_metrics
 

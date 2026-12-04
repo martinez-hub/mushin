@@ -42,7 +42,9 @@ def _git() -> dict:
                 subprocess.run(a, capture_output=True, timeout=5, **utf8).stdout.strip()
                 or None
             )
-        except Exception:
+        # No git on PATH (FileNotFoundError) or one that cannot run (another
+        # OSError), or a call past its timeout (TimeoutExpired): no answer.
+        except (OSError, subprocess.SubprocessError):
             return None
 
     sha = run("git", "rev-parse", "HEAD")
@@ -57,7 +59,10 @@ def _git() -> dict:
             ("git", "status", "--porcelain"), capture_output=True, timeout=5, **utf8
         )
         dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
-    except Exception:  # noqa: BLE001 - unknown, never "clean"
+    # The failures `run` reads as no answer (a git that cannot run, or a
+    # status past its timeout): unknown, never "clean". Any other error is a
+    # bug, and propagates.
+    except (OSError, subprocess.SubprocessError):
         dirty = None
     return {
         "sha": sha,
@@ -79,8 +84,8 @@ def _versions() -> dict:
 def _apple_chip() -> str | None:
     """The Apple Silicon chip name (e.g. 'Apple M5'), or None off-macOS / on
     failure / on a non-Apple CPU (Intel Macs can expose MPS via a Metal GPU;
-    their x86 brand string must not be recorded as the chip). The lookup is
-    best-effort: provenance must never break a run."""
+    their x86 brand string must not be recorded as the chip). The caller
+    records the CPU architecture instead, as its docstring says."""
     try:
         r = subprocess.run(
             ("sysctl", "-n", "machdep.cpu.brand_string"),
@@ -88,10 +93,12 @@ def _apple_chip() -> str | None:
             text=True,
             timeout=5,
         )
-        s = r.stdout.strip()
-        return s if r.returncode == 0 and s.startswith("Apple") else None
-    except Exception:  # noqa: BLE001 - best-effort
+    # No sysctl off macOS (FileNotFoundError), or one that cannot run or
+    # answer in time: no chip name.
+    except (OSError, subprocess.SubprocessError):
         return None
+    s = r.stdout.strip()
+    return s if r.returncode == 0 and s.startswith("Apple") else None
 
 
 _NO_ACCELERATOR: dict = {"cuda": None, "cudnn": None, "device": None}
@@ -108,6 +115,10 @@ def _loaded_torch():
     return None if _unloaded_lazy(torch) else torch
 
 
+def _reason(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _accelerator() -> dict | None:
     """Accelerator identity: the part of GPU numerics the torch wheel version
     alone cannot reconstruct: CUDA/cuDNN build + device name on NVIDIA, the MPS
@@ -116,7 +127,11 @@ def _accelerator() -> dict | None:
     build (None on a CPU-only build) and ``device`` is None until the task
     initializes CUDA, unless MPS is available. Makes no ``torch.cuda`` call
     unless the task already initialized CUDA: the device is named once the
-    task has (the cuDNN version is a library constant, read without one)."""
+    task has (the cuDNN version is a library constant, read without one).
+
+    A query that raises leaves its field None and adds ``error``, naming
+    each field that failed and why (``"cudnn: RuntimeError: ..."``), so a
+    failed query does not read as a CPU-only build or a missing device."""
     torch = _loaded_torch()
     if torch is None:
         # Never import torch here. Importing it is the dominant cost of a
@@ -128,44 +143,57 @@ def _accelerator() -> dict | None:
         # imported it, wherever the import statement sits.
         return None
     out = dict(_NO_ACCELERATOR)
+    errors = []
+
+    def cudnn():
+        backend = torch.backends.cudnn
+        # The version is the library's: a mismatch between the cuDNN torch was
+        # built with and the one loaded raises RuntimeError here.
+        return backend.version() if backend.is_available() else None
+
+    def device():
+        # No torch.cuda call before the task has initialized CUDA itself:
+        # is_available() alone initializes the driver and fixes the visible
+        # devices, so the next cell's pin_gpu_round_robin in a reused worker
+        # would pass its is_initialized() guard and silently pin nothing,
+        # and get_device_name would create a context (hundreds of MB).
+        # Device 0: the pinned GPU under pin_gpu_round_robin, and the same
+        # answer on every rank of a node (current_device differs per rank,
+        # and per cell in a reused worker).
+        if _cuda_initialized(torch):
+            return torch.cuda.get_device_name(0)
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            # MPS: record the backend + the real Apple chip when known, or
+            # the CPU architecture otherwise — never a hardcoded "Apple
+            # Silicon" claim (Intel Macs can expose MPS via a Metal GPU).
+            return f"mps ({_apple_chip() or platform.machine()})"
+        return None
+
+    for field, query in (("cuda", lambda: torch.version.cuda), ("cudnn", cudnn)):
+        try:
+            out[field] = query()
+        # Any error: a torch that another thread of a threaded launcher is
+        # still importing lacks attributes (AttributeError), a CUDA or cuDNN
+        # that cannot answer raises RuntimeError, and the record is rewritten
+        # in the runner's `finally`, where a raise would replace the task's
+        # own outcome. Recorded, not dropped.
+        except Exception as exc:  # noqa: BLE001 - recorded in the record's `error`
+            errors.append(f"{field}: {_reason(exc)}")
     try:
-        out["cuda"] = torch.version.cuda
-        try:
-            if torch.backends.cudnn.is_available():
-                out["cudnn"] = torch.backends.cudnn.version()
-        except Exception:  # noqa: BLE001 - best-effort
-            pass
-        try:
-            # No torch.cuda call before the task has initialized CUDA itself:
-            # is_available() alone initializes the driver and fixes the visible
-            # devices, so the next cell's pin_gpu_round_robin in a reused worker
-            # would pass its is_initialized() guard and silently pin nothing,
-            # and get_device_name would create a context (hundreds of MB).
-            # Device 0: the pinned GPU under pin_gpu_round_robin, and the same
-            # answer on every rank of a node (current_device differs per rank,
-            # and per cell in a reused worker).
-            if _cuda_initialized(torch):
-                out["device"] = torch.cuda.get_device_name(0)
-            elif (
-                getattr(torch.backends, "mps", None) is not None
-                and torch.backends.mps.is_available()
-            ):
-                # MPS: record the backend + the real Apple chip when known, or
-                # the CPU architecture otherwise — never a hardcoded "Apple
-                # Silicon" claim (Intel Macs can expose MPS via a Metal GPU).
-                out["device"] = f"mps ({_apple_chip() or platform.machine()})"
-        except Exception:  # noqa: BLE001 - best-effort
-            pass
-    except Exception:  # noqa: BLE001 - best-effort: torch may be mid-import
-        pass
+        out["device"] = device()
+    except Exception as exc:  # noqa: BLE001 - recorded in the record's `error`, as above
+        errors.append(f"device: {_reason(exc)}")
+    if errors:
+        out["error"] = "; ".join(errors)
     return out
 
 
 def _cuda_initialized(torch) -> bool:
-    try:
-        return bool(torch.cuda.is_initialized())
-    except Exception:  # noqa: BLE001 - best-effort
-        return False
+    """Whether this process has initialized CUDA. Raises AttributeError for a
+    torch that has no ``cuda`` yet: one that another thread is still
+    importing."""
+    return bool(torch.cuda.is_initialized())
 
 
 # This process's accelerator, per CUDA state (False: before any task
@@ -177,18 +205,20 @@ _ACCELERATOR_SEEN: dict[bool, dict] = {}
 
 def _seen_accelerator() -> dict | None:
     """This process's accelerator, from the cache for its current CUDA state;
-    ``None`` when torch is not loaded."""
+    ``None`` when torch is not loaded. A record that carries an ``error`` is
+    not cached: the query failed, and the next cell asks again."""
     torch = _loaded_torch()
     if torch is None:
         return None
-    state = _cuda_initialized(torch)
+    try:
+        state = _cuda_initialized(torch)
+    except AttributeError as exc:
+        # A torch another thread is still importing: no state to cache by.
+        return {**_NO_ACCELERATOR, "error": f"device: {_reason(exc)}"}
     seen = _ACCELERATOR_SEEN.get(state)
     if seen is None:
         seen = _accelerator()
-        # With CUDA initialized the device is always named, so None there is
-        # a query that failed (a sticky CUDA error, say): not an answer to
-        # keep for every later cell of this worker.
-        if not (state and seen.get("device") is None):
+        if "error" not in seen:
             _ACCELERATOR_SEEN[state] = seen
     # A copy: the record is the caller's to change, the cache is not.
     return dict(seen)
@@ -211,19 +241,36 @@ def record_accelerator(job_dir, written: Any) -> None:
     put in the record before the task: when it is already the answer there is
     nothing to read back, and when that write failed (``NOT_WRITTEN``) there
     is nothing of this cell's to patch, only perhaps a prior sweep's record in
-    a reused directory. Best-effort, like every provenance write."""
+    a reused directory.
+
+    A record that cannot be read back or rewritten (gone, not JSON, a disk
+    that refuses the write) is left as it is, with a warning naming it: it
+    then holds the view from before the task. Never raises for one, since
+    the runner calls this in a ``finally``, where a raise would replace the
+    task's own outcome."""
     seen = _seen_accelerator()
     if seen is None or written is NOT_WRITTEN or written == seen:
         return
     path = Path(job_dir) / "mushin_provenance.json"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict):
+            raise ValueError(f"it holds a {type(record).__name__}, not a record")
         if record.get("accelerator") == seen:
             return
         record["accelerator"] = seen
         _atomic_write_text(path, json.dumps(record, indent=2), mkdir=False)
-    except Exception:  # noqa: BLE001 - provenance is best-effort
-        pass
+    # OSError: the read or the write; ValueError: text that is not a JSON
+    # record (UnicodeDecodeError and JSONDecodeError are ValueErrors).
+    except (OSError, ValueError) as exc:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"provenance: could not record the accelerator the cell's process "
+            f"saw in {path} ({_reason(exc)}); the record keeps the one from "
+            "before the task, which can miss the device the cell ran on or "
+            "name one it never used."
+        )
 
 
 def representative_record(paths) -> dict | None:
@@ -274,15 +321,23 @@ def capture(config: Any = None, base: dict | None = None) -> dict:
     ``capture_base()``; when omitted it is computed fresh (so a standalone call
     still works). ``timestamp``, ``config`` and the accelerator vary per cell:
     the accelerator is this process's view, never another process's (a base
-    from before 0.17 may carry one; it is replaced)."""
+    from before 0.17 may carry one; it is replaced). A config that cannot be
+    read as one is recorded as None, and ``error`` says why
+    (``"config: ValueError: ..."``)."""
     if base is None:
         base = capture_base()
-    return {
+    record = {
         "timestamp": datetime.now(UTC).isoformat(),
         **base,
         "accelerator": _seen_accelerator(),
-        "config": _to_plain(config) if config is not None else None,
+        "config": None,
     }
+    plain = _to_plain(config) if config is not None else None
+    if isinstance(plain, UnreadableConfig):
+        record["error"] = f"config: {plain.reason}"
+    else:
+        record["config"] = plain
+    return record
 
 
 def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> Any:
@@ -327,25 +382,49 @@ def _redact_config(obj: Any) -> Any:
     return _REDACTED if _REDACT_VALUE_RE.search(text) else text
 
 
-def authored_config(cfg):
-    """``cfg`` as written, as plain containers, or None when it cannot be
-    read. Its interpolations are never evaluated (e.g. `${oc.env:SECRET}`,
-    which would bake a resolved secret into the on-disk record), and an Enum
-    is its name (json cannot write the Enum, and the record would be lost).
-    The runner takes it before the task's wrapper runs: ``zen`` (mushin's
-    by default, or hydra-zen's) resolves the job's config in place, so a
-    config read after it holds every resolved value (#383)."""
-    try:
-        from omegaconf import OmegaConf
+class UnreadableConfig:
+    """What `authored_config` gives for a config it cannot read: the reason,
+    for the record's ``error``. Not a config, so a record cannot mistake it
+    for one (a ``{"_unreadable": ...}`` mapping would read as a config with
+    that key)."""
 
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str):
+        self.reason = reason
+
+    def __repr__(self) -> str:
+        return f"UnreadableConfig({self.reason!r})"
+
+
+def authored_config(cfg):
+    """``cfg`` as written, as plain containers, or an `UnreadableConfig`
+    naming why it cannot be read (its record then holds None, and says why).
+    Its interpolations are never evaluated (e.g. `${oc.env:SECRET}`, which
+    would bake a resolved secret into the on-disk record), and an Enum is its
+    name (json cannot write the Enum, and the record would be lost). The
+    runner takes it before the task's wrapper runs: ``zen`` (mushin's by
+    default, or hydra-zen's) resolves the job's config in place, so a config
+    read after it holds every resolved value (#383)."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    try:
         return OmegaConf.to_container(cfg, resolve=False, enum_to_str=True)
-    except Exception:
-        return None
+    # What `to_container` raises: ValueError for an object that is not a
+    # config, OmegaConf's own errors for a node it cannot read. The runner
+    # calls this before the guard around the provenance write, so a raise
+    # would fail the cell over its record; the reason goes into the record.
+    except (ValueError, OmegaConfBaseException) as exc:
+        return UnreadableConfig(_reason(exc))
 
 
 def _to_plain(cfg):
     """The config a record holds: ``cfg`` as written (`authored_config`; a
     dict or list is taken as `authored_config`'s output, plain containers
-    throughout), its literal secret values redacted."""
+    throughout), its literal secret values redacted; an `UnreadableConfig`
+    as it is."""
+    if isinstance(cfg, UnreadableConfig):
+        return cfg
     plain = cfg if isinstance(cfg, (dict, list)) else authored_config(cfg)
-    return None if plain is None else _redact_config(plain)
+    return plain if isinstance(plain, UnreadableConfig) else _redact_config(plain)

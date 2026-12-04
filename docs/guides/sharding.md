@@ -41,9 +41,71 @@ Config = make_config(trainer=TrainerConf, module=...)  # your LightningModule co
 ```
 
 `HydraFSDP` requires Hydra to save a `config.yaml` with `trainer` and `module`
-keys in the job dir (the same contract as `HydraDDP`). See
-`examples/sharding_fsdp_multirun.py` for a runnable 2-GPU sweep (needs real GPUs,
-not run in CI).
+keys in the job dir (the same contract as `HydraDDP`). Its launcher is
+`HydraDDP`'s, which CI runs on two CPU ranks; no automated test runs FSDP
+itself, which needs GPUs (torch's FSDP refuses a process with no accelerator).
+The manual check is a run of `examples/sharding_fsdp_multirun.py` on a host
+with two GPUs: a 2-job sweep whose task loads weights into its module before
+training, and which raises on any rank that does not shard those weights.
+
+## Every rank shards rank 0's module
+
+`HydraFSDP` has FSDP broadcast rank 0's module states to every rank as it
+wraps the module (`sync_module_states=True`, unless you pass
+`sync_module_states` to `HydraFSDP` yourself). So the task may load a
+checkpoint into its module, or initialize or change it, before it trains:
+every rank shards the module rank 0 holds. Without it, FSDP would shard each
+rank's own copy as it is, with no error: on a single node the other ranks
+build their module from the job's config and do not run the task, and under
+SLURM or torchrun each rank runs the task with a seed of its own
+(`seed_everything_per_rank`).
+
+torch broadcasts a module's states only from a GPU (Lightning has FSDP move
+the module to the rank's GPU first). On any device but CUDA, `HydraFSDP`
+refuses a run of more than one rank as its stage starts; `HydraDDP`
+shares rank 0's module states on any device.
+
+## How the other ranks start
+
+On a single node, rank 0 (the process the job runs in) starts each other
+rank as a Python process of its own, with the same interpreter, in the
+job's output dir. Before that rank imports anything else, it takes rank 0's
+`sys.path` as its own, whole and in rank 0's order, so it imports what rank
+0 imports, from where rank 0 does: a module in a file next to your script,
+notebook or `python -c` included (a `""` entry, as `python -c`, IPython and
+a notebook's kernel hold the working dir, and a relative entry are taken
+from the dir you launched the job from). A notebook's dir stays where
+IPython puts it, after the standard library, so a file there named like a
+standard-library module (`random.py`) shadows nothing. The rank's
+`PYTHONPATH` is yours, unchanged, so another Python it starts gets yours
+only.
+
+A rank rank 0 starts takes its UTF-8 mode from the `PYTHONUTF8` it
+inherits, one set in `os.environ` once rank 0 runs (in a notebook) included,
+and where there is none, from rank 0's own mode, on or off
+(`python -X utf8`, `-X utf8=0`, or the default, on in Python 3.15). Every
+rank logs to the job's log, `<job_name>.log`, through Hydra's job logging,
+which a rank rank 0 starts configures as Hydra does by default: an override
+of `hydra.job_logging`, such as
+`+hydra.job_logging.handlers.file.encoding=utf-8`, reaches rank 0's log
+handler only. Where the locale's encoding lacks a character the ranks log
+(on Windows before Python 3.15), run Python in UTF-8 mode for the job's log
+to hold every rank's lines.
+
+Ranks that log at the same moment never overwrite each other's lines in
+the job's log, on any platform, in the log's default mode (`a`, append):
+each record goes to the end of the file in one write. Linux and macOS
+append that way themselves. On Windows, where
+Python appends to a file by seeking to its end, then writing, `HydraDDP`
+and `HydraFSDP` reopen the job's log on every rank to append in one step,
+on rank 0 before it starts the others. This covers each plain
+`logging.FileHandler` on the root logger, where Hydra's job logging puts
+the job's log; another file handler there (a rotating one, say) is left as
+it is, with a warning. An override of the log's mode to `w`
+(`+hydra.job_logging.handlers.file.mode=w`) reaches rank 0's handler only,
+which then writes at its own offset on Linux and macOS, over lines the
+other ranks logged (on Windows, the reopen appends whatever the mode); keep
+the default mode under `HydraDDP` and `HydraFSDP`.
 
 ## Rank-launch stagger
 
@@ -51,6 +113,114 @@ not run in CI).
 avoids dataloader startup contention). For short jobs in large sweeps that
 per-cell tax adds up; set `MUSHIN_DDP_LAUNCH_DELAY=0` (any float works) to
 tune or disable it.
+
+## When a stage ends
+
+Each child rank runs one stage (`fit`, `validate`, `test` or `predict`) and
+exits. The stage ends on every rank together, at a closing step: each rank
+whose stage ended sets a key of its own in the process group's store (which
+rank 0 serves), since rank 0 can be done while another rank is still at work
+(predict has no collective of its own, and its ranks get uneven shares). A
+rank rank 0 started waits for rank 0's key with no time limit, while rank
+0's process lives, then sets its own (rank 0 may close the store once it has
+seen them all); rank 0 sets its key, then waits for theirs within the
+strategy's `timeout` (Lightning's default is 30 minutes). That `timeout`
+bounds how far behind rank 0 another rank may end its stage, not the other
+way round: a rank 0 that ends late (rank-zero-only work at the end of its
+stage) times no one out. For a long, uneven predict, whose slowest rank may lag by more,
+raise it: `builds(HydraDDP, timeout=builds(timedelta, hours=2))`. The
+stage's end hooks (`on_fit_end`, `teardown`) then run on every rank, with
+the process group whole, so a collective in them works as in plain
+Lightning.
+
+Once the stage has returned on rank 0, `HydraDDP`/`HydraFSDP` wait for the
+ranks they started to exit, up to 60 seconds in all, so that none is left
+behind when the next job of a sweep starts in the same process, and destroy
+rank 0's process group alongside (over NCCL a rank's exit can wait for it).
+
+Any rank that does not end cleanly fails the stage, and the job: in a sweep
+under `on_error="nan"`, its cell is recorded failed, naming the rank, and the
+sweep goes on. No rank's failure kills rank 0's process, the sweep's driver:
+mushin watches the ranks it started with an observer of its own, in place of
+Lightning's, which SIGKILLs it.
+
+- A rank that fails before the closing step says so under a key of its own
+  (before any other callback's `on_exception`, which could wait in a barrier
+  rank 0 is not in), and exits. mushin's observer then kills the other ranks
+  and, over NCCL, aborts rank 0's communicators through the public
+  `ProcessGroup.abort` (torch 2.7 and later), so that a collective rank 0
+  waits in raises at once. Rank 0 fails the stage at its next collective, or
+  at the closing step. Over gloo, which has nothing to
+  abort, a collective rank 0 waits in fails when the rank's process is gone:
+  at once over gloo's TCP transport (Linux), at the strategy's `timeout`
+  over its libuv one (Windows, macOS).
+- A rank that fails before it joins the process group (it cannot build the
+  module its config names, say) leaves rank 0 in the group's rendezvous,
+  which waits for every rank up to the strategy's `timeout` (30 minutes by
+  default) and which nothing can cut short; mushin says so as soon as the
+  rank exits, naming it and the bound, and the stage fails when the
+  rendezvous times out. A later job in the same process (a sweep's next
+  cell) forms its group as usual: torch counts the process groups it names,
+  a failed rendezvous advances that count without giving it back, and the
+  next group would then be named apart from its ranks' and never form, so
+  mushin sets the count back. A module in a file next to your script or
+  notebook is no such case: the ranks import it as rank 0 does
+  ([How the other ranks start](#how-the-other-ranks-start)).
+- A rank that passes the closing step, then exits with an error (a failing
+  end hook, a crash at exit), or is still running 60 seconds after the stage
+  returned (it is killed): rank 0 names it, by rank and pid, in the error
+  its stage raises.
+
+When the stage fails on rank 0, the other ranks cannot finish it, and are
+killed at once.
+
+On a torch before 2.7, which has no public `ProcessGroup.abort`, mushin
+aborts nothing (it does not reach for torch's private calls), and rank 0 says
+so once, as its first stage starts, over NCCL: a rank that fails while rank
+0 waits for it in an NCCL collective then releases rank 0 only at NCCL's
+timeout, whose watchdog may end rank 0's process, and under a launcher that
+runs jobs in it (Hydra's basic one), that is the sweep's driver, as before
+this release. torch 2.7 or later lifts this. On an older torch, run such a
+sweep under a submitit launcher (`launcher="submitit_local"` or
+`"submitit_slurm"`), where each cell is a process of its own, so that such
+an end takes one job, not the sweep.
+
+None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
+T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs
+`tests/test_lightning_hydra_ddp.py` on two GPUs.
+
+## Checkpoints
+
+A stage's `ckpt_path` reaches every rank. `HydraDDP` and `HydraFSDP` resolve
+it on rank 0, as Lightning does for the stage (`"best"` and `"last"` from the
+Trainer's checkpoint callback, a path as given), and the ranks they start
+restore that same file, with the stage's `weights_only`. A relative path,
+given or resolved (under a relative `default_root_dir`), that names a file
+from rank 0's working directory is handed on absolute: the other ranks run
+in the job's output dir, which is not rank 0's working directory where Hydra
+does not change into it. So
+`trainer.fit(module, ckpt_path="last")` resumes every rank from the same
+point, `trainer.test(ckpt_path="best")` after a fit tests the best weights on
+every rank, and FSDP, which restores a checkpoint after it wraps the module,
+has every rank load it.
+
+## Several stages in one task
+
+A task can run several stages on one `HydraDDP` Trainer (`fit`, then `test`),
+as in plain Lightning. Each stage starts the other ranks anew, from the job's
+saved config, in that stage's mode, and Lightning gives them rank 0's module
+states as the stage sets up (DDP's wrapper for `fit`, a broadcast for the
+other stages), so they test what the fit trained. Only what the module's
+state dict holds is shared: the other ranks build everything else from the
+config, not from what the task did to rank 0's objects.
+
+A `HydraFSDP` Trainer runs one stage: a second raises a `RuntimeError` before
+it starts any rank. The ranks a stage starts take rank 0's module states as
+FSDP wraps the module, but after the first stage rank 0's module is wrapped
+already, so new ranks would wait for states it does not send. Run each later
+stage in a job of its own, given the checkpoint the fit saved
+(`trainer.test(module, ckpt_path=...)`, which every rank restores), or start
+every rank yourself (SLURM, torchrun), where each rank runs the whole task.
 
 ## DeepSpeed
 

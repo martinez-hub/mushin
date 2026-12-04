@@ -11,6 +11,7 @@ import math
 import pickle
 import statistics
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -19,21 +20,22 @@ import torch
 from omegaconf import OmegaConf
 
 from mushin.__main__ import guide_text
-from mushin._hydra import load_yaml as load_from_yaml
-from mushin._hydra_yaml import read_hydra_job
+from mushin._hydra import YamlReadError, yaml_config, yaml_data
+from mushin._hydra_yaml import load_hydra_record
 from mushin._resume import (
     STATUS_FILE,
     read_cell_status,
-    record_of_another_run,
-    record_predates,
     sidecar_job_fields,
-    snapshot_run_stamp,
 )
 from mushin._sweep_io import (
+    ERROR_FILE,
     MANIFEST_FILE,
     METRICS_FILE,
+    Manifest,
+    _restore_nonfinite,
+    combo_key,
     decode_legacy,
-    read_metrics_sidecar,
+    manifest_is_runs,
 )
 from mushin._utils import Experiment
 
@@ -140,20 +142,137 @@ def _safe_load_pt(path: Path):
     if _TORCH_WEIGHTS_ONLY_SAFE:
         try:
             return torch.load(path, map_location="cpu", weights_only=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - the data-only loader below reads it or raises
             pass
     return _data_only_load(path)
 
 
-def _flatten(value: Any, prefix: str = "") -> dict:
-    """Flatten a nested (already JSON-able) dict into dotted keys."""
-    out: dict[str, Any] = {}
+def _leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+    """Each leaf of a nested payload (a run's metrics, its config) with its
+    path: the keys from the top, as written. A mapping (a dict, a DictConfig)
+    is walked into, and has no leaves when empty; anything else, a list
+    among them, is a leaf."""
+    if OmegaConf.is_dict(value):
+        # resolve=False, as _to_jsonable: never evaluate an interpolation.
+        value = OmegaConf.to_container(value, resolve=False)
     if isinstance(value, dict):
         for k, v in value.items():
-            out.update(_flatten(v, f"{prefix}{k}."))
+            yield from _leaves(v, (*path, k))
     else:
-        out[prefix.rstrip(".")] = value
-    return out
+        yield path, value
+
+
+def _key(path: tuple) -> str:
+    """A leaf's key: its path's keys as ``str()`` gives them, joined with
+    '.', nothing stripped (as `mushin.show` names a column). Two paths can
+    give one key: ``("a.b",)`` and ``("a", "b")``, or ``(1,)`` and
+    ``("1",)``; `_ambiguous` finds those."""
+    return ".".join(str(k) for k in path)
+
+
+def _ambiguous(walks: list[list[tuple[tuple, Any]]]) -> dict[str, list]:
+    """``{key: [path, ...]}`` for each key that two distinct paths give,
+    within one run or across the runs (each walk one run's `_leaves`).
+
+    Such a key names no one leaf, so the tools serve it here rather than
+    under ``metric_keys``, in a filtered ``per_run`` or in ``reduced``,
+    where its values would read as one metric's. Refusing it would let one
+    odd key fail every tool; escaping it would rename every flat key with a
+    dot in it."""
+    paths: dict[str, list[tuple]] = {}
+    for walk in walks:
+        for path, _ in walk:
+            seen = paths.setdefault(_key(path), [])
+            if path not in seen:
+                seen.append(path)
+    return {
+        key: [_to_jsonable(list(path)) for path in found]
+        for key, found in sorted(paths.items())
+        if len(found) > 1
+    }
+
+
+def _clash_reason(payload: Any) -> str | None:
+    """Why the tools serve ``payload`` (a run's config, or one of its
+    metrics files) without some of its entries, or None when they serve it
+    whole: the keys equal only as text that `_to_jsonable` leaves out, and
+    where. It goes in the run's ``errors`` under the file's name, so
+    ``unreadable`` (``config_error`` for a config) says so."""
+    clashes: list = []
+    _to_jsonable(payload, clashes)
+    if not clashes:
+        return None
+    where = "; ".join(
+        f"{', '.join(map(repr, keys))} at {_key(at) or 'its top level'}"
+        for at, keys in clashes
+    )
+    return (
+        "keys equal only as text, which JSON would make one key, are left out "
+        f"(each value is still in the file): {where}"
+    )[:500]
+
+
+def _read_config(cfg_file: Path) -> tuple[Any, str | None]:
+    """A run's config as read (None when it cannot be), and why it is
+    served without it, or without some of its entries (`_clash_reason`),
+    or None when it is served whole.
+
+    OmegaConf 2.4.1 refuses to build a config whose mapping holds keys
+    equal only as text (``1`` beside ``"1"``), which OmegaConf 2.3 builds,
+    so Hydra 1.3 writes such a config. Read on 2.4.1, its YAML's own values
+    are served instead (`_values_beside_clashing_keys`), as 2.3's config
+    is: without those keys, which the reason names."""
+    # Read once (`load_yaml`'s contract): the bytes OmegaConf refuses are
+    # the bytes read as values.
+    try:
+        data = cfg_file.read_bytes()
+    except OSError as error:
+        return None, _reason(error)
+    try:
+        cfg = yaml_config(data, cfg_file)
+    # A config that cannot be read (half-written, too deep, refused by
+    # OmegaConf) must not make the whole experiment unqueryable; its run
+    # reports the error in place of a config.
+    except YamlReadError as error:
+        cfg = _values_beside_clashing_keys(data, cfg_file)
+        if cfg is None:
+            return None, _reason(error)
+    return cfg, _clash_reason(cfg)
+
+
+def _values_beside_clashing_keys(data: bytes, cfg_file: Path) -> Any:
+    """The values the YAML of a config OmegaConf refused holds
+    (`yaml_data`), when the only reason is keys equal only as text: it
+    holds such keys, and OmegaConf builds a config from the rest. Else
+    None, and the file stays unreadable, for OmegaConf's reason."""
+    try:
+        values = yaml_data(data, cfg_file)
+    except YamlReadError:
+        return None
+    if _clash_reason(values) is None:
+        return None
+    try:
+        OmegaConf.create(_without_clashing_keys(values))
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001 - OmegaConf refuses a config with errors of many types; the file is then unreadable, as it was
+        return None
+    return values
+
+
+def _without_clashing_keys(value: Any) -> Any:
+    """``value`` without the entries of any mapping in it whose keys are
+    equal only as text, the rest as it is (keys keep their types)."""
+    if isinstance(value, dict):
+        texts = [str(k) for k in value]
+        return {
+            k: _without_clashing_keys(v)
+            for k, v in value.items()
+            if texts.count(str(k)) == 1
+        }
+    if isinstance(value, list):
+        return [_without_clashing_keys(v) for v in value]
+    return value
 
 
 def _job_sort_key(hydra_dir: Path, root: Path | None = None):
@@ -175,20 +294,41 @@ def _job_sort_key(hydra_dir: Path, root: Path | None = None):
     if _within_root(run_dir / STATUS_FILE, root):
         try:
             fields = sidecar_job_fields(run_dir, hydra_yaml if yaml_in_root else None)
-        except Exception:  # an unreadable sidecar: the run keeps its other keys
+        except OSError:  # an unreadable sidecar: the run keeps its other keys
+            # (the reader takes a corrupt one as no record; only finding the
+            # file, as `Path.exists` does, can raise, for a permission error)
             fields = None
         if fields is not None:
             return (0, fields[0], "")
     if yaml_in_root:
-        try:
-            num, _ = read_hydra_job(hydra_yaml)
-            return (0, int(num), "")
-        except Exception:
-            pass
+        num = _recorded_job_num(hydra_yaml)
+        if num is not None:
+            return (0, num, "")
     name = hydra_dir.parent.name
     if name.isdigit():
         return (0, int(name), "")
     return (1, 0, name)
+
+
+def _recorded_job_num(hydra_yaml: Path) -> int | None:
+    """The job number a run's hydra.yaml records (``hydra.job.num``), as
+    Hydra writes it: an int, not a bool, read as written (an interpolation
+    is not resolved). None for a file that cannot be read or holds no
+    config (`load_yaml`'s contract, which the hydra.yaml reader keeps), or
+    holds no such number: the run is then ordered by its name, as one with
+    no hydra.yaml is."""
+    try:
+        record = load_hydra_record(hydra_yaml)
+    except (OSError, YamlReadError):
+        return None
+    if not isinstance(record, dict):
+        if not OmegaConf.is_dict(record):
+            return None
+        record = OmegaConf.to_container(record, resolve=False)
+    num: Any = record
+    for key in ("hydra", "job", "num"):
+        num = num.get(key) if isinstance(num, dict) else None
+    return num if isinstance(num, int) and not isinstance(num, bool) else None
 
 
 def _within_root(target: Path, root: Path | None) -> bool:
@@ -203,29 +343,132 @@ def _within_root(target: Path, root: Path | None) -> bool:
 
 
 def _metrics_are_its_own(
-    run_dir: Path, hydra_yaml: Path, root: Path | None = None
-) -> bool:
-    """Whether a run dir's ``mushin_metrics.json`` is the result of the job
-    whose ``.hydra/`` snapshot is beside it, as a reload judges it: its
-    record is completed, and is that job's run's, not an earlier run's left
-    when the job died before its first record (#407). A dir with no record
-    (a plain Hydra run, or a sweep from before records) keeps its file.
-    The record and hydra.yaml are read only within ``root`` (resolving
-    symlinks), as `_job_sort_key` reads them: one outside is not read, and
-    the metrics it would vouch for are not served (#409)."""
+    run_dir: Path,
+    hydra_yaml: Path,
+    root: Path | None = None,
+    latest_run: str | None = None,
+    cfg: Any = None,
+) -> tuple[bool, dict | None, str | None, str | None]:
+    """``(serve, record, why, note)``: whether a run dir's
+    ``mushin_metrics.json`` may be served as the result of the job whose
+    ``.hydra/`` snapshot is beside it, as every reader of a sweep judges its
+    record (`judge_record`, with ``latest_run``, the run its sweep dir's
+    multirun.yaml names); the record read; when the file is not served for a
+    reason the run's ``errors`` should give, that reason; and, when it is
+    served beside a config of another run, what the run's ``errors`` say of
+    that config.
+
+    The file is served when the record stands for the snapshot's job and is
+    completed (the caller then checks the file is the one it wrote,
+    `metrics_not_recorded`). A record that does not stand is another run's
+    (an earlier run's job died before its first record, #407, or a late job
+    or a copy that lost its files' times left it beside the latest run's
+    snapshot), and one keyed by its record is of another cell than the
+    snapshot's config (``cfg``, the run's config.yaml as read), unless that
+    config holds the record's cell: neither is paired with a config of
+    another cell (`_config_is_cell`). That config is another run's snapshot,
+    compared on its swept values alone (comparing the rest would need it
+    resolved, which the server does not do), so ``note`` says its other
+    values may not be those that computed the metrics. A dir with no
+    record (a plain Hydra run, or a sweep from before records) keeps its
+    file. The record and hydra.yaml are read only within ``root``
+    (resolving symlinks), as `_job_sort_key` reads them: one outside is not
+    read, and the metrics it would vouch for are not served (#409)."""
+    from mushin._sweep_io import judge_record
+
     if not (
         _within_root(run_dir / STATUS_FILE, root) and _within_root(hydra_yaml, root)
     ):
-        return False
-    record = read_cell_status(run_dir)
+        return False, None, None, None
+    judged = judge_record(run_dir, hydra_yaml, latest_run=latest_run)
+    record = judged.record
     if record is None:
-        return True
+        from mushin._resume import snapshot_run_stamp
+
+        if snapshot_run_stamp(hydra_yaml) is not None:
+            # A run that names itself records every cell it runs: no record
+            # beside its snapshot is a job that died before its first one (or
+            # a record lost since), which a reload counts as not run
+            # (`_sweep_io.read_without_record`). Only a plain Hydra run, or a
+            # sweep from before records, keeps its file without one.
+            return (
+                False,
+                None,
+                "no record of this run's cell is beside it (its job died before "
+                "its first record, or the record was lost or cannot be read), "
+                "so it is not this run's result",
+                None,
+            )
+        return True, None, None, None
+    if not judged.stands:
+        return (
+            False,
+            record,
+            "the record beside it is another run's than this run's snapshot, so "
+            "it is not this run's result",
+            None,
+        )
     if record.get("status") != "completed":
-        return False
-    return not (
-        record_predates(run_dir, hydra_yaml)
-        and record_of_another_run(record, snapshot_run_stamp(hydra_yaml))
+        return False, record, None, None
+    if not judged.keyed_by_record:
+        return True, record, None, None
+    if not _config_is_cell(cfg, record.get("combo")):
+        return (
+            False,
+            record,
+            "the record beside it is of another cell than this run's config (its "
+            "job ended before its runner started), so it is not this run's result",
+            None,
+        )
+    from mushin._resume import snapshot_run_stamp
+
+    note = (
+        f"this config is run {snapshot_run_stamp(hydra_yaml)!r}'s snapshot, while "
+        f"the metrics served with it are run {record.get('run_id')!r}'s, of the "
+        "same cell: its values other than the swept ones may differ from the "
+        "config that computed them"
     )
+    return True, record, None, note
+
+
+def _config_is_cell(cfg: Any, combo: Any) -> bool:
+    """Whether a run's config holds the cell ``combo`` (a record's): each of
+    its swept values at its key, as the config is written (an interpolation
+    is not resolved, and a config-group choice is not in the composed
+    config, so either reads as another cell's, and is not paired)."""
+    from mushin._resume import same_cell
+
+    if cfg is None or not isinstance(combo, dict):
+        return False
+    try:
+        node_of = cfg if isinstance(cfg, dict) else OmegaConf.to_container(cfg)
+        values = {}
+        for key in combo:
+            node = node_of
+            for part in str(key).split("."):
+                node = node[part]
+            values[key] = node
+    except Exception:  # noqa: BLE001 - a key the config lacks, or a list root
+        return False
+    return same_cell(combo, values)
+
+
+def _latest_runs(rootp: Path | None):
+    """A function giving the run a sweep dir's multirun.yaml names (None
+    for none, or one outside ``rootp``), each read once."""
+    from mushin._sweep_io import _read_multirun, _run_stamp
+
+    known: dict[Path, str | None] = {}
+
+    def latest(sweep_dir: Path) -> str | None:
+        if sweep_dir not in known:
+            cfg = None
+            if _within_root(sweep_dir / "multirun.yaml", rootp):
+                cfg = _read_multirun(sweep_dir)
+            known[sweep_dir] = None if cfg is None else _run_stamp(cfg)
+        return known[sweep_dir]
+
+    return latest
 
 
 def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
@@ -235,22 +478,29 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
     job numbers. When ``root`` is set, each discovered config/metric/checkpoint
     is re-checked for containment (resolving symlinks) so artifacts escaping
     ``root`` are refused.
-    """
+
+    A file of a run that cannot be read does not make the experiment
+    unqueryable: the run is served without it, and its ``errors`` say which
+    file and why (`_unreadable` serves them). So is a metrics file that is
+    not the one its run's record wrote (`metrics_not_recorded`: a write cut
+    short, a file rewritten since), which is not the run's result. A cell
+    two run dirs of a sweep hold is served once (`_one_per_cell`)."""
+    from mushin._sweep_io import metrics_not_recorded
+
     if not p.exists():
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
+    latest = _latest_runs(rootp)
     runs: list[Experiment] = []
-    for hydra_dir in sorted(p.glob("**/.hydra"), key=lambda h: _job_sort_key(h, rootp)):
+    for hydra_dir in _one_per_cell(sorted(p.glob("**/.hydra")), rootp):
         run_dir = hydra_dir.parent
+        errors: dict[str, str] = {}
         cfg_file = hydra_dir / "config.yaml"
         cfg = None
         if cfg_file.exists() and _within_root(cfg_file, rootp):
-            try:
-                cfg = load_from_yaml(cfg_file)
-            except Exception:
-                # A half-written config (killed job) must not make the whole
-                # experiment unqueryable; the run just reports no config.
-                cfg = None
+            cfg, why = _read_config(cfg_file)
+            if why is not None:
+                errors[_name(cfg_file, run_dir)] = why
         metrics: dict = {}
         # Only MetricsCallback-style metric files; never model weights (model.pt,
         # state_dict.pt, ...), which the server must not load.
@@ -259,38 +509,147 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                 continue
             try:
                 metrics[f.stem] = _safe_load_pt(f)
-            except Exception:
-                # Fail closed: never fall back to unsafe (pickle-executing)
-                # loading; just skip metrics we cannot safely read.
-                continue
-        # Workflow sweeps store their metrics in a JSON sidecar, not .pt files;
-        # read_metrics_sidecar is corrupt-guarded (returns None) and pure JSON,
-        # so no unpickling is involved.
-        if _within_root(run_dir / METRICS_FILE, rootp) and _metrics_are_its_own(
-            run_dir, hydra_dir / "hydra.yaml", rootp
-        ):
-            sidecar = read_metrics_sidecar(run_dir)
-            if sidecar is not None:
-                metrics[Path(METRICS_FILE).stem] = sidecar
+            # Fail closed: never fall back to unsafe (pickle-executing)
+            # loading. Unpickling bytes the server did not write can raise
+            # any exception (pickle's documentation says so), as can a
+            # damaged zip archive; the run reports it in place of the file.
+            except Exception as error:  # noqa: BLE001 - unpickling raises any type; reported
+                errors[_name(f, run_dir)] = _reason(error)
+            else:
+                # A JSON sidecar's keys are text already, so only a .pt
+                # file's can clash.
+                if (why := _clash_reason(metrics[f.stem])) is not None:
+                    errors[_name(f, run_dir)] = why
+        # Workflow sweeps store their metrics in a JSON sidecar, not .pt files:
+        # pure JSON, so no unpickling is involved.
+        sidecar = run_dir / METRICS_FILE
+        serve, record, why, note = False, None, None, None
+        if _within_root(sidecar, rootp):
+            serve, record, why, note = _metrics_are_its_own(
+                run_dir, hydra_dir / "hydra.yaml", rootp, latest(run_dir.parent), cfg
+            )
+        if why is not None and sidecar.exists():
+            errors[_name(sidecar, run_dir)] = why
+        if serve:
+            try:
+                text = sidecar.read_text(encoding="utf-8")
+                # Read once: the text checked is the text parsed.
+                not_its = metrics_not_recorded(run_dir, record, text)
+                if not_its is not None:
+                    errors[_name(sidecar, run_dir)] = not_its.why
+                else:
+                    metrics[sidecar.stem] = _restore_nonfinite(json.loads(text))
+                    if note is not None:
+                        # After any reason the config already has (keys equal
+                        # only as text, left out): each says something of
+                        # what is served, so neither may hide the other.
+                        name = _name(cfg_file, run_dir)
+                        errors[name] = "; ".join(
+                            why for why in (errors.get(name), note) if why
+                        )
+            except FileNotFoundError:
+                pass  # a run that wrote no metrics file
+            # A file that cannot be read, or is not JSON (bytes that are not
+            # UTF-8 included; RecursionError for one nested too deep). One
+            # its record disowns (bytes that are not text cannot match the
+            # digest it names; a task that returned None wrote no file) says
+            # so instead.
+            except (OSError, ValueError, RecursionError) as error:
+                not_its = metrics_not_recorded(run_dir, record)
+                errors[_name(sidecar, run_dir)] = (
+                    _reason(error) if not_its is None else not_its.why
+                )
         ckpts = [
             str(c.resolve())
             for c in run_dir.glob("**/*.ckpt")
             if _within_root(c, rootp)
         ]
-        runs.append(Experiment(str(run_dir.parent), cfg, ckpts, metrics))
+        runs.append(Experiment(str(run_dir.parent), cfg, ckpts, metrics, errors))
     if not runs:
         raise FileNotFoundError(f"no experiment found at {p} (no .hydra directory)")
     return runs
 
 
+#: A run's config, as its ``errors`` name it (`_load_runs` reads it there).
+_CONFIG_FILE = ".hydra/config.yaml"
+
+
+def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None) -> list[Path]:
+    """``hydra_dirs`` (the runs' ``.hydra`` dirs), in job order
+    (`_job_sort_key`), with one dir per cell of each run of a sweep: where
+    two dirs of one sweep dir hold the same cell of the same run (a copy of
+    a cell dir), the one every reader of the sweep reads
+    (`one_dir_per_cell`) is served. The server serves every run in a
+    reused dir, so the cells of different runs are each served, as before.
+    Only a dir whose record and snapshot lie within --root is judged so;
+    any other is served as it is."""
+    from collections import defaultdict
+
+    from mushin._sweep_io import one_dir_per_cell
+
+    groups: dict[tuple, list[Path]] = defaultdict(list)
+    records: dict[Path, dict | None] = {}
+    for h in hydra_dirs:
+        run_dir = h.parent
+        if _within_root(run_dir / STATUS_FILE, rootp) and _within_root(
+            h / "hydra.yaml", rootp
+        ):
+            record = read_cell_status(run_dir)
+            records[run_dir] = record
+            run = (record or {}).get("run_id")
+            groups[(run_dir.parent, run if isinstance(run, str) else None)].append(
+                run_dir
+            )
+    left_out = set()
+    for (sweep_dir, _), run_dirs in groups.items():
+        kept = one_dir_per_cell(sweep_dir, run_dirs, records=records)
+        left_out.update(set(run_dirs) - set(kept))
+    served = [h for h in hydra_dirs if h.parent not in left_out]
+    return sorted(served, key=lambda h: _job_sort_key(h, rootp))
+
+
+def _name(path: Path, run_dir: Path) -> str:
+    """``path`` as a run's ``errors`` names it: relative to its run dir."""
+    return path.relative_to(run_dir).as_posix()
+
+
+def _reason(error: BaseException) -> str:
+    """Why a file could not be read, in one line: the error's type and text."""
+    text = " ".join(str(error).split())
+    return f"{type(error).__name__}: {text}"[:500]
+
+
+def _unreadable(exps: list[Experiment]) -> dict:
+    """``{job: {file: why}}`` of the runs that have a file the server could
+    not read (``job`` the run's index, as a string), for the tools'
+    responses: a run served without its config or a metrics file says so,
+    rather than reading as one that has none."""
+    return {str(i): dict(e.errors) for i, e in enumerate(exps) if e.errors}
+
+
 def _describe_experiment(path: str | Path, root: str | Path | None = None) -> dict:
-    """Summarize swept params, metric keys, and run/checkpoint counts."""
+    """Summarize swept params, metric keys, and run/checkpoint counts. A key
+    that two distinct paths give (`_ambiguous`) is listed under
+    ``ambiguous_metric_keys`` (``ambiguous_params`` for the config) with
+    those paths, in place of ``metric_keys`` (``swept_params``)."""
     p = _resolve(path, root)
     exps = _load_runs(p, root)
+    metric_walks = [list(_leaves(e.metrics or {})) for e in exps]
+    ambiguous_metrics = _ambiguous(metric_walks)
     metric_keys = sorted(
-        {k for e in exps for k in _flatten(_to_jsonable(e.metrics or {}))}
+        {_key(path) for walk in metric_walks for path, _ in walk}
+        - set(ambiguous_metrics)
     )
-    flats = [_flatten(_to_jsonable(e.cfg)) for e in exps if e.cfg is not None]
+    cfg_walks = [list(_leaves(e.cfg)) for e in exps if e.cfg is not None]
+    ambiguous_params = _ambiguous(cfg_walks)
+    flats = [
+        {
+            _key(path): _to_jsonable(leaf)
+            for path, leaf in walk
+            if _key(path) not in ambiguous_params
+        }
+        for walk in cfg_walks
+    ]
     swept: dict[str, list] = {}
     if flats:
         for k in sorted(set().union(*flats)):
@@ -301,13 +660,21 @@ def _describe_experiment(path: str | Path, root: str | Path | None = None) -> di
                     uniq.append(v)
             if len(uniq) > 1:
                 swept[k] = uniq
-    return {
+    out = {
         "path": str(p),
         "num_runs": len(exps),
         "metric_keys": metric_keys,
         "swept_params": swept,
         "num_checkpoints": [len(e.ckpts) for e in exps],
     }
+    if ambiguous_metrics:
+        out["ambiguous_metric_keys"] = ambiguous_metrics
+    if ambiguous_params:
+        out["ambiguous_params"] = ambiguous_params
+    unreadable = _unreadable(exps)
+    if unreadable:
+        out["unreadable"] = unreadable
+    return out
 
 
 def _as_scalar(value: Any):
@@ -328,20 +695,26 @@ def _as_scalar(value: Any):
     return None
 
 
-def _reduce_metrics(per_run: list[dict], how: str) -> dict:
+def _reduce_metrics(runs: list[list[tuple[tuple, Any]]], how: str) -> dict:
     """Reduce numeric metric leaves across runs by 'mean' or 'std'.
 
-    List-valued leaves (per-epoch sequences from MetricsCallback) are summarized
-    by their final element before reducing across runs.
+    ``runs`` holds each run's leaves as ``(path, leaf)`` (`_leaves`), none of
+    an ambiguous key, so a key names one path in every run: the leaves are
+    grouped by it, never by flattening again. List-valued leaves (per-epoch
+    sequences from MetricsCallback) are summarized by their final element
+    before reducing across runs.
     """
     if how not in {"mean", "std"}:
         raise ValueError(f"unknown reduce '{how}'; use 'mean' or 'std'")
-    flats = [_flatten(r) for r in per_run]
+    by_key: dict[str, list] = {}
+    for walk in runs:
+        for path, leaf in walk:
+            s = _as_scalar(_to_jsonable(leaf))
+            if s is not None:
+                by_key.setdefault(_key(path), []).append(s)
     out: dict[str, float] = {}
-    for k in sorted(set().union(*flats)):
-        vals = [s for f in flats if (s := _as_scalar(f.get(k))) is not None]
-        if not vals:
-            continue
+    for k in sorted(by_key):
+        vals = by_key[k]
         if how == "mean":
             out[k] = sum(vals) / len(vals)
         else:
@@ -357,24 +730,41 @@ def _get_metrics(
 ) -> dict:
     """Return per-run metrics, optionally filtered and reduced across runs.
 
-    ``metrics``, when provided, matches flattened metric leaves by full dotted
-    path (e.g. ``"metrics.accuracy"``) or trailing leaf name (e.g.
-    ``"accuracy"``), not by ``.pt`` filename stems.
+    ``metrics``, when provided, matches a metric leaf by its full key (e.g.
+    ``"fit_metrics.accuracy"``) or by its own key (``"accuracy"``; for a
+    leaf written under the key ``"val.acc"``, that is ``"val.acc"``, not
+    ``"acc"``), not by ``.pt`` filename stems; ``per_run`` then holds each
+    run's matching leaves by full key. A key that two distinct paths give
+    (`_ambiguous`) is left out of a filtered ``per_run`` and of ``reduced``,
+    and listed under ``ambiguous_metric_keys`` with its paths; an
+    unfiltered ``per_run`` holds each run's metrics as written, but for
+    keys equal only as text within one mapping, which `_to_jsonable` leaves
+    out and ``unreadable`` names.
     """
     p = _resolve(path, root)
     exps = _load_runs(p, root)
-    per_run = []
+    walks = [list(_leaves(e.metrics or {})) for e in exps]
+    ambiguous = _ambiguous(walks)
     wanted = set(metrics) if metrics is not None else None
-    for e in exps:
-        m = _to_jsonable(e.metrics or {})
-        if wanted is not None:
-            flat = _flatten(m)
-            m = {
-                k: v
-                for k, v in flat.items()
-                if k in wanted or k.rsplit(".", 1)[-1] in wanted
-            }
-        per_run.append(m)
+    chosen = [
+        [
+            (path, leaf)
+            for path, leaf in walk
+            if _key(path) not in ambiguous
+            and (
+                wanted is None
+                or _key(path) in wanted
+                or (bool(path) and str(path[-1]) in wanted)
+            )
+        ]
+        for walk in walks
+    ]
+    if wanted is None:
+        per_run = [_to_jsonable(e.metrics or {}) for e in exps]
+    else:
+        per_run = [
+            {_key(path): _to_jsonable(leaf) for path, leaf in walk} for walk in chosen
+        ]
     # Reduce over the RAW values, but cap what goes into the response:
     # thousand-point per-epoch curves would otherwise flood the caller's
     # context.
@@ -384,24 +774,78 @@ def _get_metrics(
         "per_run": [_cap_sequences(m) for m in per_run],
     }
     if reduce is not None:
-        result["reduced"] = _reduce_metrics(per_run, reduce)
+        result["reduced"] = _reduce_metrics(chosen, reduce)
+    if ambiguous:
+        result["ambiguous_metric_keys"] = ambiguous
+    unreadable = _unreadable(exps)
+    if unreadable:
+        result["unreadable"] = unreadable
     return result
 
 
-def _read_traceback(path: Path) -> str:
-    """A cell's ``mushin_error.txt``. Runs now write it in UTF-8 on every
+def _read_traceback(path: Path) -> tuple[str | None, str]:
+    """A cell's ``mushin_error.txt``, as ``(run, traceback)``: the run its
+    first line names (`split_error_file`; None in a file from before the
+    line was written), and the rest. Runs now write it in UTF-8 on every
     platform; earlier releases wrote it in the machine's locale encoding
     (cp1252 on Western Windows), where an accented path is not valid UTF-8.
     ``decode_legacy`` tries both, the locale's being the right guess when the
     run and this server share a machine; "replace" keeps whatever is left
     readable rather than failing the tool."""
+    from mushin._sweep_io import split_error_file
 
-    return decode_legacy(path.read_bytes(), errors="replace")
+    return split_error_file(decode_legacy(path.read_bytes(), errors="replace"))
+
+
+def _traceback_is_the_failures(
+    cell: dict, run: str | None, written: float, manifest, manifest_mtime: float
+) -> bool:
+    """Whether a cell's ``mushin_error.txt`` (naming ``run``, None in a file
+    from before it named one, written at ``written``) is the traceback of
+    the failure `get_failures` lists for ``cell`` (a `_scan` row), not
+    another run's: a late job of an earlier run writes its own into a dir
+    the latest run took.
+
+    - A file that names its run: that run is the failure's (the run its
+      record names, or, for a cell only the ``manifest`` calls failed, the
+      manifest's run).
+    - An older file (mushin 0.21 and earlier wrote no run line), by its
+      age alone: the manifest is the failure's run's word (beside a failed
+      record, `manifest_is_runs`; for a cell only the manifest calls failed,
+      ``dated``), and the file dates between the cell's snapshot (the row's
+      ``snapshot_mtime``) and the manifest. The record's and the manifest's
+      run ids say nothing of the file, which names none: a resume does not
+      remove an earlier run's error file, so beside a later failure of the
+      same cell it is that earlier run's. A copy that did not keep the
+      files' times hides it, saying so."""
+    if run is not None:
+        if cell["by_manifest"]:
+            ours = manifest.run_id
+            return run == (ours if isinstance(ours, str) else cell["run_id"])
+        return run == cell["run_id"]
+    if cell["by_manifest"]:
+        words = cell["dated"]
+    else:
+        words = manifest_is_runs(
+            manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
+        )
+    after = cell["snapshot_mtime"] or cell["status_mtime"]  # no snapshot: its record
+    return bool(words) and 0 < after <= written <= manifest_mtime
 
 
 def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
-    """Failed sweep cells from the manifest, with each cell's on-disk
-    traceback (``mushin_error.txt``) when present."""
+    """Failed sweep cells: the cells ``mushin.show`` lists as failed (the
+    latest run's, by the run its ``multirun.yaml`` names: not a row it lists
+    as another run's, a record a late job of an earlier run wrote in a dir
+    of the latest run, which is no cell of it; but a cell of the latest run
+    that no record of it stands for, which its manifest calls failed, as a
+    reload takes it), each with its
+    error as the run's manifest records it (when the manifest describes
+    that attempt) and its on-disk traceback (``mushin_error.txt``) when
+    present. A manifest that cannot be read leaves the errors out, and says
+    so under ``unreadable``; the failures are the cells' own records."""
+
+    from mushin._show import _scan
 
     p = _resolve(path, root)
     if not p.exists():
@@ -409,28 +853,79 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         # mistyped path would read as "the sweep had zero failures".
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
-    failures = []
+    # The same scan as `show`'s: a dir that cannot be listed raises, as one
+    # that is not there does, and so does a cell dir that cannot be read.
+    # Files a symlink would lead out of --root are not read.
+    cells, manifest_mtime = _scan(
+        p, mtimes=True, within=lambda f: _within_root(f, rootp)
+    )
+    out: dict = {"path": str(p)}
+    manifest = Manifest(p, [])
     mf = p / MANIFEST_FILE
-    cells: dict = {}
-    if mf.exists() and _within_root(mf, rootp):
+    if _within_root(mf, rootp):
+        manifest = Manifest.load_or_new(p, [])
         try:
-            loaded = json.loads(mf.read_text(encoding="utf-8"))
-            raw = loaded.get("cells", {}) if isinstance(loaded, dict) else {}
-            cells = raw if isinstance(raw, dict) else {}
-        except (ValueError, OSError):
-            cells = {}
-    for key, v in cells.items():
-        if not isinstance(v, dict) or v.get("status") != "failed":
+            json.loads(mf.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        # What `Manifest.load_or_new` takes for no manifest: say why the
+        # errors are missing rather than leave them out in silence.
+        except (OSError, ValueError, RecursionError) as error:
+            out["unreadable"] = {MANIFEST_FILE: _reason(error)}
+    failures = []
+    for cell in cells:
+        if cell["status"] != "failed" or cell["another_run"]:
             continue
-        entry = {"combo": key, "dir": v.get("dir"), "error": v.get("error")}
-        tb = p / str(v.get("dir") or "") / "mushin_error.txt"
-        if v.get("dir") and tb.exists() and _within_root(tb, rootp):
+        key, where = combo_key(cell["combo"]), cell["dir"]
+        entry = manifest.cells.get(key, {})
+        # The manifest's error, if it describes this attempt, as a reload
+        # takes it: it lists this dir, and is the run's whose record says
+        # failed (`manifest_is_runs`: a run killed before its own manifest
+        # leaves an earlier one), or, for a cell only the manifest calls
+        # failed (no record of it stands), the run's whose snapshot is there
+        # (``dated``, `_show._manifest_row`).
+        if cell["by_manifest"]:
+            current = cell["dated"]
+        else:
+            current = entry.get("dir") == where.name and manifest_is_runs(
+                manifest.run_id, manifest_mtime, cell["run_id"], cell["status_mtime"]
+            )
+        failure = {
+            "combo": key,
+            "dir": where.name,
+            # A completed cell whose metrics file is not its record's has no
+            # result (`_scan`): its reason, as a reload's `failures` give it.
+            "error": cell.get("refused") or (entry.get("error") if current else None),
+        }
+        tb = where / ERROR_FILE
+        if tb.exists() and _within_root(tb, rootp):
             try:
-                entry["traceback"] = _read_traceback(tb)[:4000]
-            except OSError:
-                pass
-        failures.append(entry)
-    return {"path": str(p), "count": len(failures), "failures": failures}
+                run, text = _read_traceback(tb)
+                written = tb.stat().st_mtime
+            except OSError as error:
+                failure["traceback_error"] = _reason(error)
+            else:
+                if _traceback_is_the_failures(
+                    cell, run, written, manifest, manifest_mtime
+                ):
+                    failure["traceback"] = text[:4000]
+                elif run is None:
+                    failure["traceback_error"] = (
+                        "the mushin_error.txt beside it names no run (mushin "
+                        "0.21.0 or earlier wrote it) and does not date between "
+                        "the cell's snapshot and the run's manifest: it is another "
+                        "run's, or a copy did not keep the files' times, so it "
+                        "cannot be shown to be this failure's run's and is not shown"
+                    )
+                else:
+                    failure["traceback_error"] = (
+                        "the mushin_error.txt beside it is another run's (a late "
+                        "job of another run wrote it), or cannot be shown to be "
+                        "this failure's run's, so it is not shown"
+                    )
+        failures.append(failure)
+    out.update(count=len(failures), failures=failures)
+    return out
 
 
 def _get_provenance(
@@ -439,7 +934,9 @@ def _get_provenance(
     include_config: bool = False,
 ) -> dict:
     """Per-run ``mushin_provenance.json`` records (git/packages, and the
-    accelerator when the cell's process imported torch).
+    accelerator when the cell's process imported torch). A record that
+    cannot be read, or is not a JSON object, is listed under
+    ``unreadable`` with why.
 
     The per-run config (as written: interpolations unresolved) is omitted
     unless ``include_config``; it is the bulky part and ``get_config``
@@ -450,19 +947,29 @@ def _get_provenance(
         raise FileNotFoundError(f"{p} not found")
     rootp = Path(root).expanduser().resolve() if root is not None else None
     runs: dict = {}
+    unreadable: dict = {}
     for f in sorted(p.glob("**/mushin_provenance.json")):
         if not _within_root(f, rootp):
             continue
+        where = str(f.parent.relative_to(p))  # "." for the root itself
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+        # A record that cannot be read, or is not JSON (RecursionError for
+        # one nested too deep): its run is listed apart, with why, rather
+        # than left out as a run that recorded none.
+        except (ValueError, OSError, RecursionError) as error:
+            unreadable[where] = _reason(error)
             continue
         if not isinstance(rec, dict):
-            continue  # a wrong-shape record is skipped, not crashed on
+            unreadable[where] = f"not a JSON object: {type(rec).__name__}"
+            continue
         if not include_config:
             rec.pop("config", None)
-        runs[str(f.parent.relative_to(p))] = rec  # "." for the root itself
-    return {"path": str(p), "num_runs": len(runs), "runs": runs}
+        runs[where] = rec
+    out = {"path": str(p), "num_runs": len(runs), "runs": runs}
+    if unreadable:
+        out["unreadable"] = unreadable
+    return out
 
 
 def _get_config(
@@ -471,18 +978,34 @@ def _get_config(
     root: str | Path | None = None,
 ) -> dict:
     """Return the Hydra config for one run (``job``) or all runs, as written:
-    its interpolations are not resolved."""
+    its interpolations are not resolved. A run whose config could not be
+    read has None for it, and the reason beside it: ``config_error`` for
+    one run, ``config_errors`` (by job) for all. A config holding keys equal
+    only as text is served without them, and the reason names them
+    (`_clash_reason`)."""
     p = _resolve(path, root)
-    cfgs = [_to_jsonable(e.cfg) for e in _load_runs(p, root)]
+    exps = _load_runs(p, root)
+    cfgs = [_to_jsonable(e.cfg) for e in exps]
+    why = [e.errors.get(_CONFIG_FILE) for e in exps]
     if job is not None:
         if not 0 <= job < len(cfgs):
             raise ValueError(
                 f"job {job} out of range; experiment has {len(cfgs)} run(s) at {p}"
             )
-        return {"path": str(p), "job": job, "config": cfgs[job]}
+        out = {"path": str(p), "job": job, "config": cfgs[job]}
+        if why[job] is not None:
+            out["config_error"] = why[job]
+        return out
     if len(cfgs) == 1:
-        return {"path": str(p), "config": cfgs[0]}
-    return {"path": str(p), "configs": cfgs}
+        out = {"path": str(p), "config": cfgs[0]}
+        if why[0] is not None:
+            out["config_error"] = why[0]
+        return out
+    out = {"path": str(p), "configs": cfgs}
+    errors = {str(i): w for i, w in enumerate(why) if w is not None}
+    if errors:
+        out["config_errors"] = errors
+    return out
 
 
 def _read_dataset(path: str | Path, root: str | Path | None = None) -> dict:
@@ -554,7 +1077,11 @@ def create_server(root: str | Path | None = None):
 
     @mcp.tool()
     def describe_experiment(path: str) -> dict:
-        """Summarize an experiment: swept params, metric keys, run/ckpt counts."""
+        """Summarize an experiment: swept params, metric keys (each leaf's
+        keys joined with '.'), run/ckpt counts, and under `unreadable` any
+        run file that could not be read, with why. A key two different
+        paths give (`{"a.b": 1}` and `{"a": {"b": 2}}`) is listed under
+        `ambiguous_metric_keys` (`ambiguous_params`) with its paths instead."""
         return _describe_experiment(path, rootp)
 
     @mcp.tool()
@@ -563,13 +1090,19 @@ def create_server(root: str | Path | None = None):
         metrics: list[str] | None = None,
         reduce: str | None = None,
     ) -> dict:
-        """Per-run metrics, optionally reduced ('mean'/'std') across runs."""
+        """Per-run metrics, optionally reduced ('mean'/'std') across runs; a
+        metrics file that could not be read is listed under `unreadable`.
+        `metrics` keeps the leaves whose full key, or own key, it names. A
+        key under `ambiguous_metric_keys` is left out of a filtered
+        `per_run` and of `reduced`."""
         return _get_metrics(path, metrics, reduce, rootp)
 
     @mcp.tool()
     def get_config(path: str, job: int | None = None) -> dict:
         """Hydra config for one run (job index) or all runs, as written:
-        its interpolations are not resolved."""
+        its interpolations are not resolved. A config that could not be read
+        is null, with its reason in `config_error` (`config_errors` by job);
+        keys equal only as text (1 and "1") are left out, and named there."""
         return _get_config(path, job, rootp)
 
     @mcp.tool()
@@ -579,7 +1112,8 @@ def create_server(root: str | Path | None = None):
 
     @mcp.tool()
     def get_failures(path: str) -> dict:
-        """Failed sweep cells (combo, dir, error, traceback) from the manifest."""
+        """Failed cells of the sweep's latest run, as `mushin.show` lists them
+        (combo, dir, the manifest's error, traceback)."""
         return _get_failures(path, rootp)
 
     @mcp.tool()
@@ -619,23 +1153,39 @@ def _cap_sequences(obj: Any, limit: int = 200, head: int = 10) -> Any:
     return obj
 
 
-def _to_jsonable(obj: Any) -> Any:
-    """Convert torch/numpy/omegaconf values into JSON-serializable Python."""
+def _to_jsonable(obj: Any, clashes: list | None = None, at: tuple = ()) -> Any:
+    """Convert torch/numpy/omegaconf values into JSON-serializable Python.
+
+    A mapping's keys become text, as JSON's are. Keys equal only as text
+    (``1`` and ``"1"``, which a ``.pt`` file or a YAML config can hold) would
+    become one key holding one of the two values, a wrong answer for the
+    other: neither entry is kept, and each such set of keys is appended to
+    ``clashes`` with ``at``, the path to the mapping (`_clash_reason` reports
+    them for the run's file)."""
     if isinstance(obj, torch.Tensor):
         obj = obj.detach().cpu()
-        return _to_jsonable(obj.item() if obj.ndim == 0 else obj.tolist())
+        return _to_jsonable(obj.item() if obj.ndim == 0 else obj.tolist(), clashes, at)
     if isinstance(obj, np.generic):
-        return _to_jsonable(obj.item())
+        return _to_jsonable(obj.item(), clashes, at)
     if isinstance(obj, np.ndarray):
-        return _to_jsonable(obj.tolist())
+        return _to_jsonable(obj.tolist(), clashes, at)
     if OmegaConf.is_config(obj):
         # resolve=False: never evaluate interpolations (e.g. ${oc.env:SECRET})
         # in the server process — that could leak secrets across the MCP boundary.
-        return _to_jsonable(OmegaConf.to_container(obj, resolve=False))
+        return _to_jsonable(OmegaConf.to_container(obj, resolve=False), clashes, at)
     if isinstance(obj, dict):
-        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+        by_text: dict[str, list] = {}
+        for k in obj:
+            by_text.setdefault(str(k), []).append(k)
+        if clashes is not None:
+            clashes.extend((at, keys) for keys in by_text.values() if len(keys) > 1)
+        return {
+            str(k): _to_jsonable(v, clashes, (*at, k))
+            for k, v in obj.items()
+            if len(by_text[str(k)]) == 1
+        }
     if isinstance(obj, (list, tuple)):
-        return [_to_jsonable(v) for v in obj]
+        return [_to_jsonable(v, clashes, (*at, i)) for i, v in enumerate(obj)]
     if isinstance(obj, bool) or obj is None or isinstance(obj, (str, int)):
         return obj
     if isinstance(obj, float):

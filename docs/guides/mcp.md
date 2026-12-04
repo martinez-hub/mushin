@@ -48,11 +48,66 @@ Add an entry to your `claude_desktop_config.json`:
 | `get_metrics` | Per-run metrics; optional `mean`/`std` reduction across runs. |
 | `get_config` | The Hydra config for a run (or all runs), as written: interpolations are not resolved. |
 | `read_dataset` | Dimensions, coordinates, data variables, and basic statistics of a saved netCDF file. |
-| `get_failures` | Failed sweep cells from the manifest: combo, directory, error, and the recorded traceback. |
+| `get_failures` | Failed cells of the sweep's latest run, as `mushin.show` lists them: combo, directory, the error the manifest records, and the recorded traceback. |
 | `get_provenance` | Per-run provenance records: git SHA, package versions, accelerator (CUDA/cuDNN/device, when the cell's process imported torch). |
 
 All tools are read-only. The server never writes files, trains models, or
 launches sweeps.
+
+A metric's key is the path of keys to it, each as written, joined with `.`:
+`fit_metrics.accuracy` for the `accuracy` list of `fit_metrics.pt`, and
+`mushin_metrics.val.acc` for a workflow metric named `val.acc`. `get_metrics`'
+`metrics` filter takes a full key, or a leaf's own key (`val.acc`, not
+`acc`). Two different paths can give one key (`{"a.b": 1}` beside
+`{"a": {"b": 2}}`, or the keys `1` and `"1"`), in one run or across runs;
+such a key names no one metric, so `describe_experiment` and `get_metrics` list
+it under `ambiguous_metric_keys` with its paths, and leave it out of
+`metric_keys`, a filtered `per_run` and `reduced`. An unfiltered `per_run`
+still holds each run's metrics as written, with one exception: JSON cannot key
+two entries of one mapping whose keys are equal only as text (`1` and `"1"`,
+which a `.pt` file or a YAML config can hold), so neither is served, and the
+run's `unreadable` (`config_error` for a config) names the file, the keys and
+why. Config keys follow the same rule, with `ambiguous_params` beside
+`swept_params`.
+
+A run whose config or metrics file cannot be read (cut short, damaged, or a
+pickle the server refuses to load) is still served, without that file, and
+says so: `get_config` gives the run's `config_error` (`config_errors`, by
+job, for all runs), and `describe_experiment` and `get_metrics` list such
+files under `unreadable`, by job, each with the reason, as `get_provenance`
+does for a provenance record it cannot read. So is a run whose
+`mushin_metrics.json` is not the file its record wrote (a write cut short,
+or one written over it since), which is not that run's result: it is listed
+under `unreadable` with that reason, and `get_failures` lists its cell as
+failed, with that reason as its `error`, as `mushin.show` does. A run whose
+record is another run's (a copy of the sweep made without its files' times),
+or of another cell than its config (its job ended before its runner
+started, or its run wrote no `.hydra/` snapshot, `hydra.output_subdir=null`,
+so the dir kept an earlier run's), is served without its metrics file,
+which is not that config's result, and `unreadable` says why, whichever
+run is the latest. A run whose record names another run than its snapshot,
+of the same cell, is served its metrics, and `unreadable` notes under its
+`.hydra/config.yaml` that the config is that other run's: only its swept
+values are known to match, so its other values may differ from those that
+computed the metrics. That note follows any other reason given for the
+config (keys equal only as text, left out), joined with `; `.
+`get_failures` reads the cells' own records, so a manifest it cannot read
+leaves out only the errors the manifest holds, and says so under
+`unreadable`. A cell of the latest run that no record of it stands for (its
+job died before recording anything, or a late job of an earlier run wrote
+over its record) is listed when the run's manifest says it failed, with the
+manifest's error, as `mushin.show` and a reload list it. A failure's
+`traceback` is its cell's `mushin_error.txt` only when that file is the
+failure's run's (it names its run on its first line; an older file must
+date between the cell's snapshot and the manifest, which a copy that did
+not keep the files' times no longer shows); otherwise
+`traceback_error` says the file is another run's, or cannot be shown to be
+the failure's. Which cell a dir with no record that stands held is what
+its snapshot's `overrides.yaml` says, a file read only when it is a regular
+one within `--root`. A run dir of a mushin
+sweep with no record beside a snapshot that names a run (its job died
+before recording anything) is served without its metrics file, as a
+reload counts it not run; a plain Hydra run keeps its files.
 
 ## Prompt and resource
 

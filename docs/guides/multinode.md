@@ -137,15 +137,26 @@ Two multi-rank cautions:
   instead. Single-rank jobs, one per cell, share the sweep's deadline; one
   that SLURM preempts and requeues after the deadline still runs, since it
   started before it.
-- Every rank of a cell runs the task function, so per-cell files
-  (status/metrics/provenance sidecars) are written once per rank; the writes
-  are atomic; `MetricsCallback`'s `.pt` files are rank-0-only by design. The
-  cell's result is rank 0's, but the cell fails when the task raises on any
-  rank, or a rank dies, under either `on_error`.
+- Every rank of a cell runs the task function, but only global rank 0
+  writes the cell's status record, its metrics file and its `cache_dir`
+  entry: the cell's result is rank 0's, and what is on disk does not depend
+  on which rank finished last. Each rank still writes its own provenance
+  record and, under `on_error="nan"`, the traceback of a failure of its own;
+  `MetricsCallback`'s `.pt` files are rank-0-only by design. The cell fails
+  when the task raises on any rank, or a rank dies, under either `on_error`.
+- Every rank's `mushin_resume` holds the same `attempt`, `is_resume` and
+  `last_ckpt`: the ones rank 0 decided and recorded in the cell's 'running'
+  record, which the other ranks take. A rank that cannot find the checkpoint
+  rank 0 resumes from raises rather than start from another point. A SLURM
+  requeue, which keeps the job's id, is a new attempt (`SLURM_RESTART_COUNT`).
 
-## Runbook (the merge gate)
+## Runbook (manual check)
 
-To validate a real multi-node run on your cluster:
+No automated test runs multi-node DDP: CI has no cluster. On every CI run
+(Linux, macOS and Windows), `HydraDDP` trains a two-cell sweep on two CPU ranks
+of one node (each cell completes, `MetricsCallback` writes once, from rank 0,
+and the sweep reloads), which covers the single-node launch. To check a real
+multi-node run on your cluster, by hand:
 
 1. `pip install "mushin-py[slurm]"` on the cluster.
 2. Build the launcher config with `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition=<P>, account=<A>)`.
@@ -155,4 +166,5 @@ To validate a real multi-node run on your cluster:
    `load_experiment` aggregates the results, and a mismatched `tasks_per_node`
    raises the fail-fast world-size error rather than hanging.
 
-This is the condition for merging the multi-node branch.
+`examples/multinode_ddp.py` is such a run, with the partition and account to
+fill in.

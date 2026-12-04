@@ -8,10 +8,10 @@ import torch
 pytest.importorskip("torchvision")
 pytest.importorskip("pycocotools")
 
-from mushin.benchmark import BenchmarkResult, compare  # noqa: E402
-from mushin.benchmark._inference import evaluate  # noqa: E402
-from mushin.benchmark._metrics import detection_battery  # noqa: E402
-from mushin.benchmark._predict import default_detection_predict_fn  # noqa: E402
+from mushin.benchmark import BenchmarkResult, compare
+from mushin.benchmark._inference import evaluate
+from mushin.benchmark._metrics import detection_battery
+from mushin.benchmark._predict import default_detection_predict_fn
 
 
 def _box(x0, y0, x1, y1):
@@ -187,9 +187,14 @@ def test_compare_detection_end_to_end():
 
 
 @pytest.mark.real_data
-def test_real_coco_sample_end_to_end():
-    """Manual validation: a pretrained torchvision detector runs end-to-end through
-    compare(task="detection") and yields a plausible mAP. Run with: pytest -m real_data."""
+def test_pretrained_detector_runs_through_compare_smoke():
+    """Smoke test: a pretrained torchvision detector runs through
+    compare(task="detection") without error. The input is random noise with a
+    made-up box, so the mAP value is not checked, only that every scalar of the
+    battery comes back, that mAP is a number in [0, 1], and that the size
+    buckets the target has no box in come back NaN (COCO's -1 sentinel), not -1.
+    It downloads the detector's weights, so addopts deselects it; the
+    latest-deps workflow runs it (pytest -m real_data)."""
     from torchvision.models.detection import (
         FasterRCNN_ResNet50_FPN_Weights,
         fasterrcnn_resnet50_fpn,
@@ -198,9 +203,10 @@ def test_real_coco_sample_end_to_end():
     weights = FasterRCNN_ResNet50_FPN_Weights.DEFAULT
     model = fasterrcnn_resnet50_fpn(weights=weights).eval()
 
-    img = torch.rand(3, 320, 320)
+    img = torch.rand(3, 320, 320, generator=torch.Generator().manual_seed(0))
     tgts = [
         {
+            # 190 x 190 pixels: a "large" COCO box, so no small or medium one.
             "boxes": torch.tensor([[10.0, 10.0, 200.0, 200.0]]),
             "labels": torch.tensor([1]),
         }
@@ -208,5 +214,10 @@ def test_real_coco_sample_end_to_end():
     data = [([img], tgts)]
 
     result = compare({"frcnn": [model]}, data, task="detection", test="welch")
-    m = float(result.data["map"].mean())
-    assert -1.0 <= m <= 1.0  # ran end-to-end on a real detector without error
+    scalars = {"map", "map_50", "map_75", "mar_1", "mar_10", "mar_100"}
+    for size in ("small", "medium", "large"):
+        scalars |= {f"map_{size}", f"mar_{size}"}
+    assert set(result.data.data_vars) == scalars | {"iou", "giou", "ciou", "diou"}
+    assert 0.0 <= float(result.data["map"].mean()) <= 1.0
+    for key in ("map_small", "map_medium", "mar_small", "mar_medium"):
+        assert math.isnan(float(result.data[key].mean())), key

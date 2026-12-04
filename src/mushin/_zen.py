@@ -10,11 +10,12 @@ and with these it no longer imports hydra-zen: hydra-zen stays installed
 with mushin for a release, for the configs users build with it (``builds``,
 ``make_config``), and then becomes the ``zen`` extra. Each piece behaves as
 hydra-zen's did for mushin (hydra-zen 0.17; the tests compare `zen` with
-hydra-zen's while it is installed). Code written against hydra-zen's keeps
-working for a release: ``run()`` takes hydra-zen's markers, with a
-DeprecationWarning (`as_mushin_marker`), and hydra-zen's ``zen`` as a
-wrapper (``_hydra.zen_resolves``); and while hydra-zen is imported, the
-error ``validate()`` raises is hydra-zen's too (`validation_error`).
+hydra-zen's while it is installed), but for the two differences `Zen`
+names. Code written against hydra-zen's keeps working for a release:
+``run()`` takes hydra-zen's markers, with a DeprecationWarning
+(`as_mushin_marker`), and hydra-zen's ``zen`` as a wrapper
+(``_hydra.zen_resolves``); and while hydra-zen is imported, the error
+``validate()`` raises is hydra-zen's too (`validation_error`).
 
 Imports nothing heavy at module level: `import mushin` loads it.
 """
@@ -29,7 +30,7 @@ from collections import UserList
 from collections.abc import Iterable, Sequence
 from typing import Any, TypeVar
 
-from ._hydra import instantiate
+from ._hydra import instantiate, resolve_in_place
 
 T = TypeVar("T")
 
@@ -143,11 +144,28 @@ class Zen:
     config, and a config's ``_args_`` are passed by position. ``run()``
     wraps ``task`` and ``pre_task`` in one by default (`zen`).
 
+    An escaped interpolation (``\\${x}``) reaches the task as the text
+    ``${x}``, as OmegaConf documents and as a plain Hydra task reads it
+    (`mushin._hydra.resolve_in_place`); hydra-zen's ``zen``, which resolves
+    with ``OmegaConf.resolve``, gave the value of ``x``. Inside a field
+    that is a config, Hydra 1.3's ``instantiate``, which resolves it with
+    ``OmegaConf.resolve``, still turns it into the value (an upstream bug),
+    and so does Hydra 1.4's under ``_isolate_: true``; Hydra 1.4's keeps
+    the text otherwise (``tests/test_upstream_internals.py`` pins each).
+
+    A field is read by key (`config_field`), so a parameter named like one
+    of ``DictConfig``'s own attributes (``items``, ``keys``, ``values``,
+    ``get``, ``pop``, ``copy``, ``update``, ...) receives the config's
+    value; hydra-zen's ``zen`` reads each by attribute, and hands such a
+    parameter ``DictConfig``'s method of that name.
+
     hydra-zen's ``zen`` did this for mushin before (hydra-zen 0.17,
-    ``hydra_zen.wrapper.Zen``), and this one behaves the same. hydra-zen's
-    options that mushin never used (``exclude``, ``unpack_kwargs``,
-    ``run_in_context``, ``instantiation_wrapper``, ``hydra_main``) are not
-    here: pass hydra-zen's ``zen`` as ``task_fn_wrapper`` for those.
+    ``hydra_zen.wrapper.Zen``), and this one behaves the same, but for
+    escaped interpolations and fields named like ``DictConfig``'s
+    attributes. hydra-zen's options that mushin never used
+    (``exclude``, ``unpack_kwargs``, ``run_in_context``,
+    ``instantiation_wrapper``, ``hydra_main``) are not here: pass
+    hydra-zen's ``zen`` as ``task_fn_wrapper`` for those.
 
     Attributes
     ----------
@@ -155,8 +173,9 @@ class Zen:
         The wrapped callable.
     resolve_pre_call : bool
         Whether a call resolves the config's interpolations in place before
-        anything reads it (the default), or leaves each to resolve where it
-        is read, after ``pre_call``. ``run()`` reads it
+        anything reads it (the default), each string written back as the
+        text it resolved to, or leaves each to resolve where it is read,
+        after ``pre_call``. ``run()`` reads it
         (``mushin._hydra.zen_resolves``): a wrapper that resolves the job's
         config in place leaves it holding the values the task ran with,
         which a reload then reads (#392).
@@ -229,22 +248,23 @@ class Zen:
     def __call__(self, cfg: Any, /) -> Any:
         import inspect
 
-        from omegaconf import OmegaConf
-
         cfg = _as_dictconfig(cfg)
         if self.resolve_pre_call:
-            OmegaConf.resolve(cfg)  # in place: the job's config is this one
+            # In place: the job's config is this one. Not OmegaConf.resolve,
+            # which turns an escaped `\${x}` into a live interpolation.
+            resolve_in_place(cfg)
         for pre_call in self._pre_calls:
             pre_call(cfg)
-        args = list(getattr(cfg, "_args_", []))
+        args = list(config_field(cfg, "_args_", []))
         # Every field read before any is instantiated, as hydra-zen's does:
         # with `resolve_pre_call=False` a field resolves as it is read, and
-        # instantiating an earlier one could change what it reads.
+        # instantiating an earlier one could change what it reads. By key
+        # (`config_field`), not by attribute as hydra-zen's reads them.
         kwargs = {
             name: (
-                getattr(cfg, name)
+                config_field(cfg, name)
                 if default is inspect.Parameter.empty
-                else getattr(cfg, name, default)
+                else config_field(cfg, name, default)
             )
             for name, default in self._fields.items()
         }
@@ -270,7 +290,7 @@ class Zen:
             ):
                 pre_call.validate(cfg)
         cfg = _as_dictconfig(cfg)
-        args = getattr(cfg, "_args_", [])
+        args = config_field(cfg, "_args_", [])
         if not isinstance(args, Sequence):
             raise validation_error(
                 f"`cfg._args_` must be a sequence type (e.g. a list), got {args}"
@@ -288,7 +308,7 @@ class Zen:
         missing = [
             name
             for name, default in self._fields.items()
-            if not hasattr(cfg, name) and default is inspect.Parameter.empty
+            if not has_config_field(cfg, name) and default is inspect.Parameter.empty
         ]
         if missing:
             raise validation_error(
@@ -335,6 +355,46 @@ def _as_dictconfig(cfg: Any) -> Any:
             f"yaml-string. Got {cfg}"
         )
     return cfg
+
+
+def config_field(cfg: Any, name: str, *default: Any) -> Any:
+    """``getattr(cfg, name, *default)`` for the ``DictConfig`` ``cfg``, but
+    by key: a field named like one of ``DictConfig``'s own attributes
+    (``items``, ``keys``, ``values``, ``get``, ``pop``, ``copy``,
+    ``update``, ``_content``, ...) is the config's value. Attribute access
+    finds the class's attributes before the config's keys, so a task's
+    parameter ``items`` was handed the bound method ``DictConfig.items``,
+    as hydra-zen's ``zen`` still hands it.
+
+    Otherwise as ``getattr``. A field the config holds is ``cfg[name]``,
+    which resolves an interpolation, and raises for a ``???`` or an
+    interpolation that cannot resolve, default or not. Whether it holds
+    one is asked of ``cfg.keys()``: ``name in cfg`` is False for a
+    ``???``, and resolves the value to say, which would call a resolver
+    twice. A field it lacks is ``default``; with none, the
+    ``ConfigAttributeError`` attribute access raises for it (``Missing key
+    x``, or ``Key 'x' is not in struct`` in a job), from
+    ``DictConfig.__getattr__``: OmegaConf's lookup of a key by attribute
+    name, which Python calls only once the class has no attribute of that
+    name, so it reads none of the class's."""
+    if name in cfg.keys():
+        return cfg[name]
+    if default:
+        return default[0]
+    from omegaconf import DictConfig
+
+    return DictConfig.__getattr__(cfg, name)
+
+
+def has_config_field(cfg: Any, name: str) -> bool:
+    """``hasattr(cfg, name)`` for the ``DictConfig`` ``cfg``, by key, as
+    `config_field` reads it. A field the config holds is read, so a ``???``
+    or an interpolation that cannot resolve raises, as ``hasattr`` lets
+    any error but an ``AttributeError`` raise."""
+    if name not in cfg.keys():
+        return False
+    config_field(cfg, name)
+    return True
 
 
 def _instantiated(value: Any) -> Any:

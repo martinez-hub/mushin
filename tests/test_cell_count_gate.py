@@ -76,15 +76,36 @@ def test_explicit_confirm_above_overrides_env(tmp_path, monkeypatch):
     assert counter["n"] == 6
 
 
-def test_malformed_env_is_ignored(tmp_path, monkeypatch):
-    monkeypatch.setenv("MUSHIN_MAX_CELLS", "not-a-number")
+@pytest.mark.parametrize(
+    "value", ["not-a-number", "1e4", "10,000", "5k", "-1", "4.0", " 4x"]
+)
+def test_a_malformed_env_is_refused_not_ignored(tmp_path, monkeypatch, value):
+    """MUSHIN_MAX_CELLS is the gate a shared profile sets against an
+    accidental blow-up: a value that is not a whole number of cells raises,
+    naming it, before anything launches. Read as no gate (as it was, up to
+    this release), it let through the sweep it was set to stop."""
+    monkeypatch.setenv("MUSHIN_MAX_CELLS", value)
     counter = {"n": 0}
     wf = _counting_workflow(counter)()
-    wf.run(
-        lr=multirun([0.1, 0.2]),
-        working_dir=str(tmp_path / "s"),
-    )
-    assert counter["n"] == 2  # malformed env -> no gate
+    with pytest.raises(ValueError, match=r"MUSHIN_MAX_CELLS=.* is not a number"):
+        wf.run(lr=multirun([0.1, 0.2]), working_dir=str(tmp_path / "s"))
+    assert counter["n"] == 0
+
+
+@pytest.mark.parametrize("value", ["", "  "])
+def test_an_empty_env_means_no_ceiling(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("MUSHIN_MAX_CELLS", value)
+    counter = {"n": 0}
+    wf = _counting_workflow(counter)()
+    wf.run(lr=multirun([0.1, 0.2]), working_dir=str(tmp_path / "s"))
+    assert counter["n"] == 2
+
+
+def test_an_env_with_surrounding_space_is_read(tmp_path, monkeypatch):
+    monkeypatch.setenv("MUSHIN_MAX_CELLS", " 1 ")
+    wf = _counting_workflow({"n": 0})()
+    with pytest.raises(ValueError, match="above the MUSHIN_MAX_CELLS limit of 1"):
+        wf.run(lr=multirun([0.1, 0.2]), working_dir=str(tmp_path / "s"))
 
 
 def test_dry_run_bypasses_the_gate(tmp_path):

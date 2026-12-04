@@ -15,6 +15,11 @@ import textwrap
 
 import pytest
 
+# At import, as test_submitit_local.py does, so that the OmegaConf resolvers
+# this helper registers at import (for the submitit jobs, which import it)
+# are registered before any test, on Windows too, where that module skips
+# before importing it: imported by a test, they were that test's leak.
+import _submitit_tasks as tasks
 from mushin.workflows import _route_to_mushin_launchers
 
 
@@ -39,7 +44,7 @@ def test_without_the_plugin_the_module_imports_silently_and_defines_nothing():
 
 
 def test_hydra_finds_both_launchers_and_scans_without_a_warning(recwarn):
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from hydra.core.plugins import Plugins
     from hydra.plugins.launcher import Launcher
 
@@ -53,7 +58,8 @@ def test_mushins_config_has_the_plugins_fields_and_only_another_target():
     config is the plugin's, with another target, plus `cells_per_job`."""
     import dataclasses
 
-    stock = pytest.importorskip("hydra_plugins.hydra_submitit_launcher.config")
+    import hydra_plugins.hydra_submitit_launcher.config as stock
+
     from hydra_plugins.mushin_submitit import launcher as ours
 
     for mine, theirs in [
@@ -73,7 +79,7 @@ def test_the_submission_is_the_plugins_own():
     """mushin copies the plugin's `launch()` up to its submission. A plugin
     release that changes `launch()` fails the digest: compare the new body
     with `_submit`, update the copy, then the digest."""
-    stock = pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher as stock
     from hydra_plugins.hydra_submitit_launcher.submitit_launcher import (
         BaseSubmititLauncher,
     )
@@ -151,7 +157,7 @@ def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatc
     """hydra-submitit-launcher 1.4's `python` (the interpreter a SLURM job
     runs) is an argument of the executor's constructor, which
     `update_parameters` refuses: `_submit` sends it as 1.4's `launch()`."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     import submitit
     from omegaconf import OmegaConf
 
@@ -248,6 +254,7 @@ def test_recording_a_dead_cell_never_fails_the_run(tmp_path):
         on_error="nan",
         prior={},
         run_id="r",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
 
 
@@ -287,6 +294,7 @@ def test_a_dead_cell_records_this_sweeps_combo(tmp_path):
             on_error="raise",
             prior=read_cell_status(tmp_path / "0"),
             run_id="r",
+            launched={"attempt": 1, "config_hash": None, "code_hash": None},
         )
         status = read_cell_status(tmp_path / "0")
         assert status["status"] == "failed" and status["combo"] == recorded
@@ -342,6 +350,8 @@ def test_a_dead_cell_is_recorded_as_350_did_with_its_run_and_job(tmp_path):
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        # What `_launched_attempt` gives for this run's own record.
+        launched={"attempt": 3, "config_hash": "c", "code_hash": "k"},
     )
     status = read_cell_status(cell)
     assert status["status"] == "failed" and status["attempt"] == 3
@@ -377,6 +387,7 @@ def test_a_dead_cell_gets_this_jobs_snapshot_over_an_earlier_runs(tmp_path, earl
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
     assert hydra_run_stamp(load_hydra_record(snapshot / "hydra.yaml")) == "this"
     assert "lr: 0.2" in (snapshot / "config.yaml").read_text()
@@ -397,7 +408,8 @@ def test_a_dead_cell_gets_this_jobs_snapshot_over_an_earlier_runs(tmp_path, earl
     ],
 )
 def test_only_the_submitit_launcher_choices_are_routed(given, routed):
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     assert _route_to_mushin_launchers(given) == routed
 
 
@@ -421,7 +433,8 @@ class _Job:
 def launcher(monkeypatch):
     """mushin's local launcher for a mushin runner, with `_dead_return`
     reduced to a marker."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
     from mushin.workflows import _TaskRunner
 
@@ -514,7 +527,7 @@ def test_an_error_it_cannot_record_is_raised_after_every_job(launcher, monkeypat
 def test_a_long_submitit_message_keeps_its_start_and_end():
     """submitit puts a dead job's whole error stream in its error, which a
     long run can make megabytes long; mushin keeps a bounded copy."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import FailedJobError, UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _bounded
@@ -562,7 +575,7 @@ def _failed_job_error(trace):
 
 
 def test_the_summary_names_what_ended_the_job_and_its_log():
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _summary
@@ -646,28 +659,32 @@ THIS, OTHER = {"lr": 0.2}, {"lr": 0.1}
             "dead",
             False,
         ),
-        # An earlier run's records.
+        # An earlier run's records, whatever they say, this cell's or
+        # another's: this run's attempt replaces them, and the file goes. A
+        # resume submits a cell only when such a record cannot stand for it.
+        # Before, all but a 'running' one stayed, and a reload took the
+        # earlier run's end for the cell this run failed.
         (
             dict(status="completed", run_id="earlier", metrics="OURS"),
             True,
             True,
             "dead",
-            False,
+            True,
         ),
         (
             dict(status="completed", run_id="earlier", combo=OTHER),
             True,
             True,
             "dead",
-            False,
+            True,
         ),
-        (dict(status="failed", run_id="earlier"), False, True, "dead", False),
+        (dict(status="failed", run_id="earlier"), False, True, "dead", True),
         (
             dict(status="failed", run_id="earlier", combo=OTHER),
             False,
             True,
             "dead",
-            False,
+            True,
         ),
         (
             dict(status="running", run_id="earlier", combo=OTHER),
@@ -724,7 +741,8 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
     """Which record a dead job keeps as its own end, and which it records its
     end over or leaves: a 'running' record or none as #350 did, a completed
     one of its own that cannot stand for its result as the run reports it
-    (#406), and another cell's records not at all (#355)."""
+    (#406), any record another run left, and this run's records of another
+    cell not at all (#355)."""
     from hydra.core.utils import JobStatus
 
     from mushin._resume import read_cell_status, write_cell_status
@@ -751,6 +769,7 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=keepable)
     status, value = runner.record_dead_cell(_dead_ret(tmp_path), dead)
 
@@ -779,56 +798,49 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
 
 
 @pytest.mark.parametrize(
-    ("record_run", "combo", "status", "sampled", "interpolated", "snapshot"),
+    ("record_run", "combo", "status", "sampled", "interpolated"),
     [
-        pytest.param("earlier", THIS, "completed", None, False, "this", id="earlier"),
+        pytest.param("earlier", THIS, "completed", None, False, id="earlier"),
+        pytest.param("earlier", THIS, "skipped", None, False, id="earlier-skipped"),
+        pytest.param("earlier", THIS, "failed", None, False, id="earlier-failed"),
         pytest.param(
-            "earlier", THIS, "skipped", None, False, "this", id="earlier-skipped"
+            "earlier", OTHER, "completed", None, False, id="earlier-other-cell"
         ),
         pytest.param(
-            "earlier", OTHER, "completed", None, False, "this", id="earlier-other-cell"
+            "earlier", OTHER, "failed", None, False, id="earlier-other-failed"
         ),
+        pytest.param("earlier", THIS, "failed", None, True, id="earlier-interpolated"),
+        # A cell `sample=` leaves out, over an earlier run's skip.
+        pytest.param("earlier", THIS, "skipped", {1}, False, id="left-out-skipped"),
+        # Guard: this run's record of another cell, in a dir the cells of one
+        # job share, is that cell's: it stays, and so does its snapshot.
         pytest.param(
-            "earlier", OTHER, "failed", None, False, "this", id="earlier-other-failed"
-        ),
-        # A swept value each job resolves for itself: the run's coordinate may
-        # not be the one the earlier record stored, so even a record that says
-        # what the run says gets this run's snapshot (#386).
-        pytest.param(
-            "earlier", THIS, "failed", None, True, "this", id="earlier-interpolated"
-        ),
-        # Guards (they pass before #406 too): the dir already says what the
-        # run says, or its snapshot already names this run.
-        pytest.param(
-            "earlier", THIS, "failed", None, False, "kept", id="guard-earlier-failed"
-        ),
-        pytest.param(
-            "earlier", THIS, "skipped", {1}, False, "kept", id="guard-left-out-skipped"
-        ),
-        pytest.param(
-            "this", OTHER, "completed", None, False, "kept", id="guard-this-runs-other"
+            "this", OTHER, "completed", None, False, id="guard-this-runs-other"
         ),
     ],
 )
-def test_a_dead_job_leaves_this_runs_snapshot_beside_another_runs_end(
-    tmp_path, record_run, combo, status, sampled, interpolated, snapshot
+def test_a_dead_job_replaces_another_runs_end_with_this_runs(
+    tmp_path, record_run, combo, status, sampled, interpolated
 ):
-    """Another run's end in the cell's dir (or another cell's) stays as it is,
-    which a resume may reuse; this run's `.hydra/` snapshot goes beside it, so
-    a reload, which sets aside a record older than a snapshot of another run,
-    takes the cell's end from this run (#406). Not over an end of this cell
-    that already says what the run says (`show` lists that one), and never
-    over a snapshot of this run's."""
+    """Whatever end another run left in the cell's dir, a job of this run
+    that ended without a result replaces it with this run's: its verdict,
+    this run's id, the cell's combo, the attempt counted over that record as
+    the job's runner counts it, and this run's `.hydra/` snapshot; the
+    metrics file goes. A resume submits a cell only when that record cannot
+    stand for it, so a reload, `show` and a later resume must see this run's
+    end. Before, an earlier record that already said 'failed' or 'skipped'
+    stayed (any other kept this run's snapshot beside it), and a reload that
+    did not set it aside reported the cell as the earlier run left it."""
     from hydra.core.utils import JobStatus
 
-    from mushin._resume import snapshot_run_stamp, write_cell_status
+    from mushin._resume import read_cell_status, snapshot_run_stamp, write_cell_status
     from mushin.workflows import _DeadJob, _SkippedRun, _TaskRunner
 
     cell = tmp_path / "0"
     hydra_dir = cell / ".hydra"
     hydra_dir.mkdir(parents=True)
     write_cell_status(
-        cell, status=status, combo=combo, attempt=1, run_id=record_run, job_id="3"
+        cell, status=status, combo=combo, attempt=2, run_id=record_run, job_id="3"
     )
     (cell / "mushin_metrics.json").write_text('{"v": 1.0}')
     (cell / "mushin_error.txt").write_text("boom\n")
@@ -847,22 +859,41 @@ def test_a_dead_job_leaves_this_runs_snapshot_beside_another_runs_end(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], sampled
     runner.on_error, runner.run_id = "nan", "this"
-    dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
+    runner.code_hash = None  # a task without a code fingerprint
+    dead = _DeadJob(
+        RuntimeError("x"),
+        "RuntimeError('died')",
+        unstarted_summary="RuntimeError('died before its runner')",
+    )
     returned, value = runner.record_dead_cell(ret, dead)
 
     assert returned is JobStatus.COMPLETED
+    stamp = snapshot_run_stamp(hydra_dir / "hydra.yaml")
+    if record_run == "this":
+        # Its job wrote nothing of its own either: it never started.
+        assert value.summary == "RuntimeError('died before its runner')"
+        assert {name: (cell / name).read_bytes() for name in ends} == before
+        assert stamp == "this"  # this run's, already
+        return
+    record = read_cell_status(cell)
+    assert (record["run_id"], record["job_id"], record["combo"]) == ("this", "7", THIS)
+    assert stamp == "this"
+    assert (hydra_dir / "config.yaml").read_text() == "lr: 0.2\n"
+    assert not (cell / "mushin_metrics.json").exists()
     if sampled:
         assert isinstance(value, _SkippedRun)
-    else:
-        assert value is dead
-    assert {name: (cell / name).read_bytes() for name in ends} == before
-    stamp = snapshot_run_stamp(hydra_dir / "hydra.yaml")
-    if snapshot == "this":
-        assert stamp == "this"
-        assert (hydra_dir / "config.yaml").read_text() == "lr: 0.2\n"
-    else:
-        assert stamp == record_run
-        assert (hydra_dir / "config.yaml").read_text() == config
+        assert (record["status"], record["attempt"]) == ("skipped", 1)
+        return
+    # No record of its own: the job's runner never started, and says so.
+    assert value.summary == "RuntimeError('died before its runner')"
+    assert record["status"] == "failed"
+    assert record["attempt"] == (3 if combo == THIS else 1)
+    # Its first line names this run (`split_error_file`), then the error.
+    from mushin._sweep_io import split_error_file
+
+    run, error = split_error_file((cell / "mushin_error.txt").read_text())
+    assert run == "this"
+    assert error.startswith("RuntimeError('died before its runner')")
 
 
 def test_a_snapshot_it_cannot_write_never_fails_the_run(tmp_path):
@@ -880,6 +911,7 @@ def test_a_snapshot_it_cannot_write_never_fails_the_run(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
     ret = _dead_ret(tmp_path, output_subdir="blocker/.hydra")
     assert runner.record_dead_cell(ret, dead) == (JobStatus.COMPLETED, dead)
@@ -897,6 +929,7 @@ def test_a_dead_jobs_completed_record_takes_its_cache_entry_with_it(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     runner.cache_dir, runner.cache_ok = str(tmp_path / "cache"), True
     runner.code_hash, runner.code_roots = "k", ()
     deps = {"code": {"pkg/a.py": "1"}}
@@ -1015,9 +1048,11 @@ def test_the_driver_reuses_only_what_it_can_judge_as_the_job_would(
     )
     value, written = _strictly(runner, tmp_path / "1", chash)
     assert (value is not _COMPUTE) is settles
-    assert len(written) == settles
+    # A reuse records 'running' before its metrics file, then 'completed'.
+    assert [w["status"] for w in written] == (
+        ["running", "completed"] if settles else []
+    )
     if settles:
-        assert written[0]["status"] == "completed"
         assert (tmp_path / "1" / "mushin_metrics.json").is_file()
 
 
@@ -1029,7 +1064,8 @@ def test_a_reused_cell_from_before_the_field_takes_the_drivers_record(
     runner = _resuming_runner(tmp_path, monkeypatch, dict(), deps=_AB)
     value, written = _strictly(runner, tmp_path / "1", None)
     assert value == {"v": 1.0}
-    assert written[0]["code_deps"] == _AB
+    assert written[-1]["status"] == "completed"
+    assert written[-1]["code_deps"] == _AB
 
 
 @pytest.mark.parametrize("lacking", [False, True], ids=["comparable", "lacking-a-file"])
@@ -1054,7 +1090,7 @@ def test_a_changed_cell_may_still_be_a_cache_hit_in_the_driver(
         assert (value, written) == (_COMPUTE, [])
     else:
         assert value == {"v": 2.0}
-        assert [w["status"] for w in written] == ["completed"]
+        assert [w["status"] for w in written] == ["running", "completed"]
 
 
 def test_the_driver_composes_cells_only_when_one_may_be_reused(tmp_path):
@@ -1144,19 +1180,6 @@ def test_judging_in_the_driver_keeps_every_warn_once_memory():
         _resume._TRUNCATION_WARNED[:] = before
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
-def test_a_dir_that_cannot_be_resolved_is_taken_as_written(tmp_path):
-    """A symlink loop raises from `Path.resolve` on some Pythons; judging a
-    cell in the driver must not."""
-    import os
-
-    from mushin.workflows import _resolved
-
-    os.symlink(tmp_path / "b", tmp_path / "a")
-    os.symlink(tmp_path / "a", tmp_path / "b")
-    assert _resolved(tmp_path / "a" / "0").is_absolute()
-
-
 @pytest.mark.parametrize("x", [float("inf"), float("nan")], ids=["inf", "nan"])
 def test_a_dead_job_keeps_a_swept_non_finite_cells_own_result(tmp_path, x):
     """The record stores the combo's NaN or inf tagged; the dead job still
@@ -1183,6 +1206,7 @@ def test_a_dead_job_keeps_a_swept_non_finite_cells_own_result(tmp_path, x):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED
@@ -1217,6 +1241,7 @@ def test_a_dead_job_keeps_its_result_when_its_value_resolves_anew(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED and value == {"v": 1.0}
@@ -1241,6 +1266,7 @@ def test_a_dead_jobs_record_keeps_the_combo_its_job_resolved(tmp_path, status):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
+    runner.code_hash = None  # a task without a code fingerprint
     runner.record_dead_cell(ret, _DeadJob(RuntimeError("x"), "died"))
     record = read_cell_status(cell)
     assert record["status"] == "failed" and record["combo"] == {"lr": "t1"}
@@ -1281,6 +1307,7 @@ def test_a_dead_cell_names_its_job_and_only_its_own_host(
         on_error="raise",
         prior=read_cell_status(cell),
         run_id="this",
+        launched={"attempt": 1, "config_hash": None, "code_hash": None},
     )
     entry = read_cell_status(cell)["submitit"]
     assert (entry["job_id"], entry["logs"]) == ("7", "/s/.submitit/7")
@@ -1295,7 +1322,8 @@ def test_a_dead_cell_names_its_job_and_only_its_own_host(
 def test_cells_per_job_is_kept_out_of_the_executors_parameters():
     """submitit's `update_parameters` refuses a key it does not know, and
     `_submit` hands it the launcher's params."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
 
     launcher = MushinLocalLauncher(cells_per_job=3, timeout_min=1)
@@ -1329,7 +1357,7 @@ def test_cells_per_job_refusals(cells_per_job, params, task, match):
     """Refused in `setup`, which Hydra calls before it writes anything for
     the sweep, so a raw `hydra.launcher.cells_per_job=` override is judged
     as `launcher_config` is."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
@@ -1348,7 +1376,7 @@ def test_cells_per_job_refusals(cells_per_job, params, task, match):
 def test_one_cell_per_job_is_never_refused(params, task):
     """A guard: the default, one cell per job, keeps every launch the
     plugin's launcher takes."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from omegaconf import OmegaConf
 
     from hydra_plugins.mushin_submitit.launcher import MushinLocalLauncher
@@ -1362,7 +1390,6 @@ def test_run_refuses_cells_per_job_on_another_launcher(tmp_path):
     """Hydra's own error for a key a launcher's config lacks says to append
     it with `+`, which would only fail later: `run()` names the launchers
     that have the field instead, before anything is written."""
-    import _submitit_tasks as tasks
     from mushin import multirun
 
     wd = tmp_path / "s"
@@ -1402,13 +1429,12 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     cell whose Hydra job raises outside its task, or whose return would not
     load in the driver, is that cell's `_Unreturned`, and the job goes on to
     its next cell; its result stays one the driver can load."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
     import pickle
     import threading
 
     import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
-    import _submitit_tasks as tasks
     from hydra_plugins.mushin_submitit.launcher import (
         _CellGroup,
         _GroupReturns,
@@ -1442,7 +1468,8 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
 def test_a_cell_that_ends_its_process_ends_the_job(stop):
     """submitit's requeue exits with SystemExit, and the local controller
     stops a job with SIGINT: neither is a cell's error."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
     from hydra_plugins.mushin_submitit.launcher import _CellGroup
 
     fake = _Cells({2: stop})
@@ -1455,7 +1482,7 @@ def test_an_error_between_cells_marks_the_rest_not_run():
     """An error outside any cell's Hydra job (a time limit's signal landing
     while the job notes a cell done) stops the job: it returns the cells it
     finished, and the rest as not run."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.core.utils import UncompletedJobError
 
     from hydra_plugins.mushin_submitit.launcher import _CellGroup, _Unreturned
@@ -1486,7 +1513,7 @@ def test_a_checkpoint_carries_the_finished_cells():
     """A requeued job (a preemption, or a time limit with retries left) runs
     again from `checkpoint()`'s submission: it skips the cells it finished
     and runs again the one it was in, as that cell's one-cell job would."""
-    pytest.importorskip("hydra_plugins.hydra_submitit_launcher")
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
     from submitit.helpers import DelayedSubmission
 
     from hydra_plugins.mushin_submitit.launcher import _CellGroup

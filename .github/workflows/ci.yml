@@ -24,7 +24,10 @@ concurrency:
 jobs:
   # Detect whether the change touches code, so docs-only PRs can skip the heavy
   # test matrix. The `ci-ok` summary job (bottom) is the single required status
-  # check, so jobs that are skipped here never block a merge.
+  # check, so jobs that are skipped here never block a merge. scripts/,
+  # README.md, CITATION.cff and the Makefile count as code: the suite tests
+  # scripts/release.py (which the release workflows run), the README's BibTeX,
+  # CITATION.cff, and the Makefile's floor and suite commands.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -47,6 +50,10 @@ jobs:
               - 'pyproject.toml'
               - 'uv.lock'
               - '.github/workflows/**'
+              - 'scripts/**'
+              - 'README.md'
+              - 'CITATION.cff'
+              - 'Makefile'
             notebooks:
               - 'docs/notebooks/**'
             # `notebook-prereqs` builds one venv per distinct install line (each
@@ -93,49 +100,105 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
-        experimental: [false]
         include:
           # macOS (Apple Silicon): researchers' most common dev platform, and its
           # arm64 wheels are exercised nowhere else. Legs on the oldest (3.11)
           # and a recent (3.13) Python, plus 3.14 and 3.15 below. Intel macOS is
           # not supported (no x86_64 macOS torch wheels after 2.2).
-          - { os: macos-latest, python-version: "3.11", experimental: false }
-          - { os: macos-latest, python-version: "3.13", experimental: false }
+          - { os: macos-latest, python-version: "3.11" }
+          - { os: macos-latest, python-version: "3.13" }
           # 3.14 and 3.15 are supported, advertised versions: these legs block
           # like any other.
-          - { os: ubuntu-latest, python-version: "3.14", experimental: false }
-          - { os: windows-latest, python-version: "3.14", experimental: false }
-          - { os: macos-latest, python-version: "3.14", experimental: false }
-          # PyYAML has no 3.15 wheel, so these legs build it from source: with
-          # libyaml on ubuntu (its image has the headers), without it on
-          # windows and macos, so they also cover mushin's hydra.yaml read
-          # without libyaml, which no wheel-installed leg reaches.
-          - { os: ubuntu-latest, python-version: "3.15", experimental: false }
-          - { os: windows-latest, python-version: "3.15", experimental: false }
-          - { os: macos-latest, python-version: "3.15", experimental: false }
-    continue-on-error: ${{ matrix.experimental }}
+          - { os: ubuntu-latest, python-version: "3.14" }
+          - { os: windows-latest, python-version: "3.14" }
+          - { os: macos-latest, python-version: "3.14" }
+          # This leg runs the suite in a shuffled order (the "Choose the test
+          # order" step); every other leg keeps the fixed one.
+          - { os: ubuntu-latest, python-version: "3.15", order: shuffled }
+          - { os: windows-latest, python-version: "3.15" }
+          - { os: macos-latest, python-version: "3.15" }
 
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+      # The macOS legs run on uv's own Python (python-build-standalone), not
+      # on the python.org build the runner image installs, which uv picks
+      # otherwise. On these runners that build waits 35 s on each lookup of
+      # the machine's name or of a loopback address, and torch.distributed
+      # makes such lookups as each process group forms, so a DDP test there
+      # took minutes: tests/test_lightning_hydra_ddp.py ran 110 minutes on a
+      # macOS leg against 9 on Linux, and 16 on uv's Python. The wait is
+      # that build's alone: Apple's python3, a program compiled on the
+      # runner, and the same build run as root all answer at once.
+      - name: Use uv's own Python
+        if: runner.os == 'macOS'
+        run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
       - name: Sync environment (Python ${{ matrix.python-version }})
-        # --extra detection/image/audio exercise the optional batteries. Their
-        # C-extension deps (pycocotools, pystoi) are win32-gated, so on
-        # Windows those metrics are absent and the corresponding tests skip via
-        # importorskip; SSIM/PSNR/MS-SSIM/SI-SDR core paths still run.
+        # --extra detection/image/audio exercise the optional batteries, on
+        # every platform: their deps (torchvision, pycocotools, lpips, pystoi)
+        # all install from wheels on Linux, macOS and Windows.
         run: uv sync --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }}
       - name: Show resolved environment
         run: uv pip list
-      - name: Check that PyYAML has libyaml (ubuntu, 3.15)
-        # The only 3.15 leg that tests the libyaml hydra.yaml read: PyYAML has
-        # no 3.15 wheel, and this leg's source build finds the image's headers.
-        # Without them its libyaml tests would skip and the leg stay green.
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.15'
+      - name: Check that PyYAML has libyaml
+        # PyYAML's wheels bundle libyaml, and the locked release has one for
+        # every leg. A leg that built PyYAML from source without libyaml's
+        # headers would skip its libyaml tests and stay green, so it fails
+        # here instead. The read without libyaml is tested on every leg by
+        # tests/test_no_libyaml.py, which hides libyaml from a subprocess.
         run: uv run --no-sync python -c "import sys, yaml; sys.exit(0 if yaml.__with_libyaml__ else 'PyYAML was built without libyaml')"
+      # One leg shuffles the order of the tests within each test module
+      # (pytest-random-order), so a test that passes only after another one,
+      # or fails after one that leaves state behind, fails here rather than
+      # in the next reordering. The seed comes from the commit under test: a
+      # re-run of the job replays the same order, and each new commit draws
+      # a new one. Serial, like every leg (no xdist), so the order the seed
+      # names is the order the tests ran in. `CI=true` in the reproduce
+      # command: Hypothesis's examples depend on it (under CI it loads its
+      # `ci` profile, derandomized, which `fast` inherits there). The
+      # nightly workflow shuffles across modules too, with a fresh seed.
+      - name: Choose the test order
+        id: order
+        if: matrix.order == 'shuffled'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          seed=$((16#${HEAD_SHA:0:8}))
+          args="--random-order-bucket=module --random-order-seed=$seed"
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "Test order: $args (the seed is the first 8 hex digits of $HEAD_SHA)"
+          echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
+      # Fails the leg if its Python waits on name lookups again (a runner
+      # image or a uv release changing which Python a leg gets, say), rather
+      # than letting the DDP tests take hours.
+      - name: Check that the Python looks names up at once
+        if: runner.os == 'macOS'
+        run: |
+          uv run --no-sync python - <<'EOF'
+          import socket, sys, time
+
+          lookups = {
+              "the machine's name": lambda: socket.getaddrinfo(socket.gethostname(), None),
+              "127.0.0.1": lambda: socket.getnameinfo(("127.0.0.1", 0), socket.NI_NUMERICSERV),
+          }
+          for what, lookup in lookups.items():
+              start = time.monotonic()
+              lookup()
+              took = time.monotonic() - start
+              print(f"{sys.executable} looks up {what} in {took:.1f} s")
+              if took > 5:
+                  sys.exit(
+                      f"Looking up {what} took {took:.0f} s, and torch.distributed"
+                      " makes such lookups as each process group forms, so every"
+                      " DDP test would wait on them: see `Use uv's own Python` in"
+                      " ci.yml."
+                  )
+          EOF
       - name: Run tests
-        run: uv run --extra eval --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+        run: uv run --extra eval --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
 
   inspect-ai-adapter:
     needs: changes
@@ -152,12 +215,15 @@ jobs:
         with:
           enable-cache: true
       - name: Clean-env install (inspect-ai + eval extra) and run the adapter tests
+        # `shell: bash` runs the block with pipefail, so the pipeline below
+        # fails when pytest does, not only when tee does.
+        shell: bash
         run: |
           uv venv /tmp/inspect
           uv pip install --python /tmp/inspect/bin/python \
             inspect-ai pytest hypothesis matplotlib ".[eval]"
-          # -W error::pytest.PytestUnraisableExceptionWarning is not enough: the
-          # point is that these must RUN, so fail if any of them skipped.
+          # These must RUN: fail on any failure (pipefail keeps pytest's status
+          # through tee) and on any skip.
           /tmp/inspect/bin/python -m pytest tests/test_examples_inspect_ai.py \
             -p no:cacheprovider -rs -q | tee /tmp/inspect-out.txt
           if grep -q "skipped" /tmp/inspect-out.txt; then
@@ -171,7 +237,8 @@ jobs:
     # Install the BUILT wheel (not the editable repo) with the battery extras into
     # a fresh environment and run the battery examples against it — catches
     # packaging / optional-extra resolution issues the editable `test` job misses.
-    # Linux only (the C-extension extras pycocotools/pystoi are win32-gated).
+    # Linux only: the battery extras carry no platform markers, so they resolve
+    # alike everywhere, and the `test` job runs the batteries on every platform.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -267,7 +334,10 @@ jobs:
             echo "The PR has the changelog-exempt label, so CHANGELOG.md may be edited."
             exit 0
           fi
-          if git diff --name-only "origin/$BASE_REF...HEAD" -- CHANGELOG.md | grep -q .; then
+          # Taken first, not piped into the test: a failing diff (an unknown
+          # base ref) then fails the step instead of reading as no edit.
+          edited=$(git diff --name-only "origin/$BASE_REF...HEAD" -- CHANGELOG.md)
+          if [ -n "$edited" ]; then
             echo "::error::CHANGELOG.md is assembled from changes/ fragments at release time — don't edit it directly. Add a changes/<id>.<type>.md fragment instead (see changes/README.md). Release PRs (or the towncrier bootstrap): apply the 'changelog-exempt' label."
             exit 1
           fi
@@ -287,18 +357,11 @@ jobs:
         with:
           enable-cache: true
       - name: Sync lowest-direct dependency versions (Python 3.11)
-        # Deliberately NO battery extras here: pycocotools' floor wheel is
-        # ABI-incompatible with the numpy floor at lowest-direct (see the note
-        # above [tool.setuptools.packages.find] in pyproject.toml). The battery
-        # extras are exercised at latest versions by the `test` and
-        # `batteries-clean-install` jobs instead.
-        run: uv sync --resolution lowest-direct --extra eval --python 3.11
-      # Some deps at their floor still `import pkg_resources` at import time; uv's
-      # minimal venv omits setuptools, which typical user environments include.
-      # Provide it so this job tests dependency-version compatibility, not
-      # setuptools presence. Pin < 81: setuptools 81 removed pkg_resources.
-      - name: Provide setuptools (pkg_resources) for old floors
-        run: uv pip install "setuptools<81"
+        # With the battery extras, so the torchvision, pycocotools, lpips and
+        # pystoi floors are tested too. No extra step installs anything: what
+        # this resolves is what a user at the floors gets (setuptools comes in
+        # only as torch's dependency, at a release without pkg_resources).
+        run: uv sync --resolution lowest-direct --extra eval --extra detection --extra image --extra audio --python 3.11
       - name: Show resolved environment
         run: uv pip list
       - name: Run tests
@@ -306,6 +369,123 @@ jobs:
         # default (highest) resolution and silently test latest deps instead of
         # the floors this job exists to validate.
         run: uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+
+  hydra-prerelease:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The suite with Hydra's coming release installed over the lock and
+    # Hydra's deprecations raised as errors, so a PR cannot merge a change
+    # that breaks it. latest-deps.yml runs Hydra's pre-releases too, but daily
+    # on main: a PR that broke the suite on the 1.4 pre-release passed every
+    # leg here, and the breakage surfaced only after it merged. Linux and the
+    # newest Python, as the one shuffled leg of the matrix; serially, as every
+    # leg of the matrix runs.
+    runs-on: ubuntu-latest
+    env:
+      # The pre-releases this job installs, named here and nowhere else: the
+      # four packages latest-deps.yml installs, each pinned exactly. Not the
+      # newest, so a broken new release candidate cannot turn every PR red
+      # (latest-deps.yml chases the newest daily on main and files an issue
+      # instead). Moving a pin is a PR of its own, whose run of this job
+      # tests the new versions. A pin the lock is not behind (Hydra's release
+      # locked) is not installed, which would downgrade: the job then tests
+      # the locked version, still with Hydra's deprecations as errors, and a
+      # notice says the pin is obsolete.
+      HYDRA_PRERELEASE: >-
+        hydra-core==1.4.0rc3
+        omegaconf==2.4.1rc3
+        hydra-submitit-launcher==1.4.0rc3
+        hydra-joblib-launcher==1.4.0rc3
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Sync environment (Python 3.15)
+        run: uv sync --extra eval --extra detection --extra image --extra audio --python 3.15
+      # For each pin, whether the lock is behind it, in packaging's version
+      # order (hydra-core depends on packaging, so the venv has it): a string
+      # compare puts 1.4.0 before 1.4.0rc3, and 1.10 before 1.4. `want` holds an exact version for each package, its pin where
+      # the lock is behind it and its locked version elsewhere, so that
+      # installing the other pins cannot move it.
+      - name: Choose the versions under test
+        id: pins
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from packaging.requirements import Requirement
+          from packaging.version import Version
+
+          install, want = [], []
+          for pin in os.environ["HYDRA_PRERELEASE"].split():
+              req = Requirement(pin)
+              [spec] = req.specifier
+              if spec.operator != "==":
+                  raise SystemExit(f"{pin}: pin an exact version (==)")
+              locked = version(req.name)
+              if Version(locked) < Version(spec.version):
+                  install.append(pin)
+                  want.append(pin)
+              else:
+                  want.append(f"{req.name}=={locked}")
+                  print(
+                      "::notice title=Obsolete Hydra pre-release pin::"
+                      f"{req.name} {locked} is locked, not older than the pinned"
+                      f" {spec.version}, so this job tests {req.name} {locked}"
+                      " (with Hydra's deprecations as errors). The pin is"
+                      " obsolete: move it in ci.yml to Hydra's next"
+                      " pre-release once there is one."
+                  )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"install={' '.join(install)}\n")
+              out.write(f"want={' '.join(want)}\n")
+          PY
+      # Every package at its exact version together, and `explicit` admits
+      # a pre-release only where a pin names one, so a dependency of these
+      # stays on its release (as in latest-deps.yml).
+      - name: Install the pinned pre-releases
+        if: steps.pins.outputs.install != ''
+        env:
+          WANT: ${{ steps.pins.outputs.want }}
+        run: |
+          read -ra want <<< "$WANT"
+          uv pip install --prerelease=explicit "${want[@]}"
+      # The suite must run on what the step above chose: this fails if a pin
+      # did not take, or installing one moved another package.
+      - name: Show resolved environment, and check the versions under test
+        env:
+          WANT: ${{ steps.pins.outputs.want }}
+        run: |
+          uv pip list
+          uv run --no-sync python - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          from packaging.requirements import Requirement
+
+          want = [Requirement(spec) for spec in os.environ["WANT"].split()]
+          if not want:
+              raise SystemExit("no versions to check: the step choosing them wrote none")
+          wrong = [
+              f"{req.name} {version(req.name)}, not {req.specifier}"
+              for req in want
+              if not req.specifier.contains(version(req.name), prereleases=True)
+          ]
+          if wrong:
+              raise SystemExit("Not the versions under test: " + "; ".join(wrong))
+          print("Under test:", ", ".join(f"{r.name} {version(r.name)}" for r in want))
+          PY
+      - name: Run tests
+        # Hydra's own deprecation warnings raise under this (its
+        # `deprecation_warning` reads it), so a new "change this before Hydra
+        # 1.5" in a path mushin uses fails the PR; no other PR leg sets it.
+        # As latest-deps.yml's pre-release run: --no-sync, so `uv run` cannot
+        # sync the pins back to the lock, and the `ci` Hypothesis profile.
+        env:
+          HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: "1"
+        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider
 
   docs:
     runs-on: ubuntu-latest
@@ -330,8 +510,12 @@ jobs:
       # in CI runs Claude Code, and plugins/ is not in the `code` filter, so
       # this is the one place tests/test_plugin.py runs on a plugin-only PR),
       # every public name must have a reference-page directive, llms-full.txt
-      # must hold every page with its includes resolved, and AGENTS.md must
-      # name only real paths, targets and docs tests (this list among them).
+      # must hold every page with its includes resolved, AGENTS.md must name
+      # only real paths, targets and docs tests (this list among them), the
+      # README's BibTeX, CITATION.cff and CHANGELOG.md must name the package
+      # version, and scripts/release.py must still read the changelog and
+      # every fragment in changes/ (which, like CHANGELOG.md, no filter counts
+      # as code).
       # The `test` job skips docs-only PRs, which are the ones most likely to
       # break these, so they run here on every PR as well, after the strict
       # build so a failure here does not hide a build error. --extra eval:
@@ -339,7 +523,7 @@ jobs:
       # guide's render test needs the Markdown extensions, and
       # test_llms_full needs mkdocs, pymdownx and griffe.
       - name: Docs-pinning tests
-        run: uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py -p no:cacheprovider
+        run: uv run --extra eval --group docs pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py tests/test_release_script.py tests/test_release_metadata.py -p no:cacheprovider
 
   core-only:
     # Guards the eval-extra split: a core install (NO extras) must import, run a
@@ -410,7 +594,7 @@ jobs:
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, changelog, min-versions, docs, core-only]
+    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, changelog, min-versions, hydra-prerelease, docs, core-only]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than
@@ -423,6 +607,7 @@ jobs:
       - name: Require every job to have succeeded or been skipped
         env:
           NEEDS: ${{ toJSON(needs) }}
+        shell: bash  # with pipefail: a jq that fails fails the step
         run: |
           bad=$(printf '%s' "$NEEDS" | jq -r '
             to_entries[]

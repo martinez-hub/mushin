@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: MIT
 import inspect
 import json
-import string
 import sys
 import warnings
 from collections.abc import Sequence
@@ -17,7 +16,7 @@ import pytest
 import torch as tr
 import xarray as xr
 from hydra_zen import builds, load_from_yaml, make_config
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis.extra.numpy import array_shapes, arrays
 from numpy.testing import assert_allclose
 from xarray.testing import assert_duckarray_equal, assert_identical
@@ -198,7 +197,7 @@ def test_robustnesscurve_extra_param(fake_param_string: bool):
         task.run(epsilon=[0, 1, 2, 3], fake_param="some_value")
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=BadVal)  # type: ignore
+            task.run(epsilon=[0, 1, 2, 3], fake_param=BadVal)
         return
 
     assert "fake_param" in task.multirun_task_overrides
@@ -219,7 +218,7 @@ def test_robustnesscurve_extra_param_multirun(fake_param_string: bool):
         task.plot("result")
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=[1, 2])  # type: ignore
+            task.run(epsilon=[0, 1, 2, 3], fake_param=[1, 2])
         return
 
     multirun_task_overrides = task.multirun_task_overrides
@@ -595,13 +594,18 @@ def test_raises_on_non_static_method():
 @given(
     int_=st.integers(),
     bool_=st.booleans(),
-    float_=st.floats(-10, 10),
+    # Any float but NaN, which equals nothing (infinities included: run()
+    # writes them as Hydra's `inf`).
+    float_=st.floats(allow_nan=False),
     list_=st.lists(st.integers()),
-    # Exclude tokens that Hydra's override parser reinterprets as non-strings
-    # (e.g. "null" -> None, "inf"/"nan" -> float), which can't round-trip as str.
-    str_=st.text(alphabet=string.ascii_lowercase).filter(
-        lambda x: x not in {"true", "false", "null", "none", "nan", "inf"}
-    ),
+    # Any printable ASCII text, words Hydra's parser reads as other types
+    # ("null", "true", "inf", "1") included: a fixed string is written quoted,
+    # so it reaches the job as written. But '$', which starts an
+    # interpolation the job resolves, and '???', OmegaConf's missing value.
+    str_=st.text(
+        st.characters(codec="ascii", min_codepoint=32, max_codepoint=126)
+    ).filter(lambda x: "$" not in x and x != "???")
+    | st.sampled_from(["null", "none", "nan", "inf", "true", "false", "1", "1e3"]),
     mrun=st.lists(
         st.booleans() | st.lists(st.integers()),
         min_size=2,
@@ -610,6 +614,14 @@ def test_raises_on_non_static_method():
         unique_by=repr,
     ).map(multirun),
 )
+@example(
+    int_=0,
+    bool_=True,
+    float_=float("inf"),
+    str_="null",
+    list_=[],
+    mrun=multirun([True, False]),
+).via("S08: a fixed 'null' and inf were left out of the property since #114")
 def test_overrides_roundtrip(
     int_,
     bool_,
@@ -770,7 +782,7 @@ def test_g5_dict_override_rejected():
 
     wf = Blank()
     with pytest.raises(TypeError):
-        wf.run(x={"a": 1})  # type: ignore
+        wf.run(x={"a": 1})
 
 
 @pytest.mark.usefixtures("cleandir")
@@ -1152,7 +1164,10 @@ def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
     # A caller may pass version_base="1.1" explicitly: it is forwarded verbatim.
     # Hydra 1.3 runs the sweep (hydra-core >= 1.3.5 warns, the caller's
     # concern); Hydra 1.4 removed 1.1's compat mode and raises, which is the
-    # caller's to see rather than mushin's to hide.
+    # caller's to see rather than mushin's to hide: from `launch`, which it
+    # reaches on both. The guard on values that reach the task as one, which
+    # composes the config too, is not the first to fail (round 14), so a dry
+    # run previews on both, as it did before that guard composed.
     import warnings
 
     from hydra.errors import HydraException
@@ -1180,6 +1195,9 @@ def test_run_forwards_an_explicit_legacy_version_base(tmp_path):
         with warnings.catch_warnings():
             # hydra-core >= 1.3.5 warns on 1.1 compat; expected, not under test
             warnings.simplefilter("ignore")
+            preview = W().run(seed=multirun([0, 1]), dry_run=True, version_base="1.1")
+            assert preview["num_cells"] == 2
+            assert captured == {}
             if hydra_at_least_14():
                 with pytest.raises(HydraException, match="1.1"):
                     wf.run(
@@ -1659,10 +1677,12 @@ def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
 def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     """Every job's hydra.yaml is loaded before any field is read, as with the
     full OmegaConf load, so a sweep holding both a file that does not parse
-    and a `???` job number reports the parse error, in either order."""
+    and a `???` job number reports the parse error, in either order: a
+    YamlReadError, from the parser's own error."""
     from omegaconf import OmegaConf
 
     from mushin import multirun
+    from mushin._hydra import YamlReadError
     from mushin.workflows import MultiRunMetricsWorkflow
 
     class W(MultiRunMetricsWorkflow):
@@ -1676,11 +1696,12 @@ def test_load_from_dir_reports_a_broken_file_before_a_bad_field(tmp_path):
     for bad, missing in [(files[0], files[1]), (files[1], files[0])]:
         missing.write_text(unset)
         bad.write_text("hydra: [\n")
-        with pytest.raises(Exception) as err:
+        with pytest.raises(YamlReadError) as err:
             MultiRunMetricsWorkflow().load_from_dir(
                 tmp_path / "s", "mushin_metrics.json"
             )
-        assert type(err.value).__module__.startswith("yaml"), repr(err.value)
+        cause = err.value.__cause__
+        assert type(cause).__module__.startswith("yaml"), repr(err.value)
 
 
 def test_load_from_dir_with_a_mistyped_path_changes_nothing(tmp_path):
@@ -1842,6 +1863,20 @@ def test_a_sweep_loaded_without_metrics_knows_it_is_incomplete(tmp_path):
         assert loader.skipped == [] and loader.is_complete is False
 
 
+def _as_before_status_sidecars(wd) -> None:
+    """``wd``'s sweep as a mushin from before status sidecars left it: no
+    cell records, and no run named in its snapshots or its multirun.yaml
+    (run ids came later still). A dir with no record whose snapshot names a
+    run is instead a job that died before its first record."""
+    import re
+
+    for status_file in wd.glob("*/mushin_cell_status.json"):
+        status_file.unlink()
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        text = path.read_text()
+        path.write_text(re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+
+
 def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     """Such a sweep has only the end-of-run manifest: its failed cell must stay
     a failure, and a completed cell whose metrics file holds `{}` a result."""
@@ -1860,8 +1895,7 @@ def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     wd = tmp_path / "s"
     with pytest.warns(UserWarning, match="failed"):
         W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan")
-    for status_file in wd.glob("*/mushin_cell_status.json"):
-        status_file.unlink()
+    _as_before_status_sidecars(wd)
     (wd / "2" / "mushin_metrics.json").write_text(json.dumps({}))
 
     loader = W().load_from_dir(wd, None)
@@ -1871,8 +1905,7 @@ def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):
     # Loaded with metrics: the `{}` file is a result too.
     wd2 = tmp_path / "s2"
     W().run(a=multirun([1, 3]), working_dir=str(wd2))
-    for status_file in wd2.glob("*/mushin_cell_status.json"):
-        status_file.unlink()
+    _as_before_status_sidecars(wd2)
     loader = W().load_from_dir(wd2, "mushin_metrics.json")
     assert loader.failures == [] and loader.skipped == []
     assert loader.is_complete is True
@@ -2013,31 +2046,45 @@ def test_load_from_dir_counts_a_completed_cell_with_no_metrics_as_done(tmp_path)
 def test_load_from_dir_failure_text_is_not_from_an_older_attempt(tmp_path):
     """The manifest is written at the end of a run, so a resume killed before
     it leaves the previous attempt's error text in place: use it only when the
-    manifest is newer than the cell's status."""
+    manifest is the run's whose record says the cell failed (the run each
+    names; by age only for a record or manifest that names none), even when
+    the two are dated alike (a coarse clock, a copy that lost its times)."""
     import os
-    import time
 
     from mushin import multirun
     from mushin.workflows import MultiRunMetricsWorkflow
 
+    class Stop(BaseException):
+        """A kill: nothing catches it, so the run writes no manifest."""
+
+    attempt = {"n": 1}
+
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(a):
-            if a == 2:
-                raise RuntimeError("first attempt")
+            if a == 3 and attempt["n"] == 2:
+                raise Stop
+            if a in (2, 3):
+                raise RuntimeError(f"attempt {attempt['n']}")
             return dict(m=float(a))
 
     wd = tmp_path / "s"
     with pytest.warns(UserWarning, match="failed"):
-        W().run(a=multirun([1, 2]), working_dir=str(wd), on_error="nan")
+        W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan")
     loader = W().load_from_dir(wd, "mushin_metrics.json")
-    assert "first attempt" in loader.failures[0]["exception"]
+    assert "attempt 1" in loader.failures[0]["exception"]
 
-    later = time.time() + 60  # the cell failed again after the manifest was saved
-    os.utime(wd / "1" / "mushin_cell_status.json", (later, later))
-    loader = W().load_from_dir(wd, "mushin_metrics.json")
-    assert [f["combo"] for f in loader.failures] == ["a=2"]
-    assert loader.failures[0]["exception"] is None
+    attempt["n"] = 2  # a resume: a=2 fails again, and the run is killed at a=3
+    with pytest.raises(Stop), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        W().run(a=multirun([1, 2, 3]), working_dir=str(wd), on_error="nan", resume=True)
+    for dated_alike in (False, True):
+        if dated_alike:
+            t = (wd / "mushin_sweep_manifest.json").stat().st_mtime
+            os.utime(wd / "1" / "mushin_cell_status.json", (t, t))
+        loader = W().load_from_dir(wd, "mushin_metrics.json")
+        assert [f["combo"] for f in loader.failures] == ["a=2"]
+        assert loader.failures[0]["exception"] is None
 
 
 def test_load_from_dir_record_paths_are_absolute(tmp_path, monkeypatch):
@@ -2602,16 +2649,19 @@ def test_a_cell_whose_job_died_is_failed_as_its_runs_manifest_says(tmp_path, man
     assert not loaded.failures
 
 
-def test_a_snapshot_from_before_the_run_stamp_says_nothing(tmp_path):
-    """A snapshot that names no run (written before it was stamped) leaves
-    the record standing, as before. The earlier sweep's value then shows
-    for this cell: a known limit for sweeps from before the stamp, pinned so
-    a change to it is deliberate."""
+def test_a_dir_that_names_no_run_is_not_the_named_runs(tmp_path):
+    """In a sweep whose multirun.yaml names its run, a dir whose snapshot
+    names no run (written before runs were stamped) and whose record names
+    another is not that run's (`latest_run_dirs`): its cell reloads as not
+    run. Before, the record stood, and the earlier sweep's value showed for
+    this cell, a limit this test pinned so that a change to it would be
+    deliberate."""
     first = dict(x=multirun([1, 2]), lr=1.0)
     second = dict(x=multirun([3, 4]), lr=1.0)
     wd = _a_job_died_before_its_first_record(tmp_path, first, second, stamp=False)
     loaded = _ReusedDir().load_from_dir(wd, "mushin_metrics.json")
-    assert loaded.to_xarray()["v"].values.tolist() == [1.0, 4.0]
+    v = loaded.to_xarray()["v"].values.tolist()
+    assert v[0] != v[0] and v[1] == 4.0
 
 
 def test_another_runs_record_is_found_whatever_the_dirs_order(tmp_path):
@@ -2656,9 +2706,9 @@ def test_a_cell_that_completes_after_a_load_counts_on_the_next_read(tmp_path):
     run = hydra_run_stamp(load_hydra_record(wd / "0" / ".hydra" / "hydra.yaml"))
     path = wd / "0" / "mushin_cell_status.json"
     record = json.loads(path.read_text())
-    record.update(run_id=run, combo={"x": 3})
+    written = write_metrics_sidecar(wd / "0", {"v": 3.0})
+    record.update(run_id=run, combo={"x": 3}, metrics=written)
     path.write_text(json.dumps(record))
-    write_metrics_sidecar(wd / "0", {"v": 3.0})
     assert wf.load_metrics("mushin_metrics.json") == {"v": [3.0, 4.0]}
 
 
@@ -2759,7 +2809,7 @@ def test_a_run_that_raises_after_a_load_keeps_the_loads_judgment(tmp_path):
     wd = _a_job_died_before_its_first_record(tmp_path, first, second)
     wf = _ReusedDir()
     wf.load_from_dir(wd, "mushin_metrics.json")
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="boom"):  # the task's own error
         wf.run(x=multirun([13]), lr=1.0, working_dir=str(tmp_path / "fresh"))
     v = wf.to_xarray(metrics_filename="mushin_metrics.json")["v"].values.tolist()
     assert v[0] != v[0] and v[1] == 4.0
@@ -2911,30 +2961,49 @@ def test_a_metrics_file_a_cell_wrote_and_lost_still_raises(tmp_path):
     assert "earlier mushin version" not in str(info.value)
 
 
+#: The fields a cell's record held in 0.19.0 (`write_cell_status` at that
+#: tag): run ids, snapshot stamps, the `no_metrics` flag, the `metrics`
+#: digest and `job_id` all came in 0.20.0.
+_RECORD_FIELDS_0_19 = (
+    "status",
+    "combo",
+    "attempt",
+    "config_hash",
+    "code_hash",
+    "code_deps",
+    "job_num",
+    "choices",
+    "budget_id",
+)
+
+
+def _from_before_runs(wd: Path) -> None:
+    """Make the sweep in ``wd`` one 0.19.0 wrote: no run named in its
+    multirun.yaml or its snapshots, and records of 0.19.0's fields alone (a
+    record that names no run beside a snapshot of the latest run is no
+    record of that run's)."""
+    for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(ln for ln in lines if "mushin_run_id" not in ln))
+    for path in wd.glob("*/mushin_cell_status.json"):
+        record = json.loads(path.read_text())
+        kept = {k: v for k, v in record.items() if k in _RECORD_FIELDS_0_19}
+        path.write_text(json.dumps(kept))
+
+
 def test_a_record_from_before_the_flag_still_raises_with_a_hint(tmp_path):
     """A released version's record says nothing of a task that returned
     None, so it cannot tell that from a lost file: a reload raises, and says
     why."""
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "1" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    for key in ("no_metrics", "run_id"):
-        del record[key]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="No files.*earlier mushin version"):
         _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
 
 
 def test_the_earlier_version_hint_is_only_for_the_sidecar(tmp_path):
-    import json
-
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
-    path = tmp_path / "0" / "mushin_cell_status.json"
-    record = json.loads(path.read_text())
-    del record["run_id"]
-    path.write_text(json.dumps(record))
+    _from_before_runs(tmp_path)
     with pytest.raises(FileNotFoundError, match="fit_metrics.pt") as info:
         _SometimesNone().load_from_dir(
             tmp_path, ["mushin_metrics.json", "fit_metrics.pt"]
@@ -2960,11 +3029,18 @@ def test_the_sidecar_may_be_named_as_a_path(tmp_path):
 
 
 def test_a_none_cell_whose_metrics_file_exists_loads_it(tmp_path):
-    """In a job of several tasks, one returning None can write its record
-    over that of the task that wrote the metrics: a file there still loads."""
+    """In a job of several tasks of 0.20.0 or 0.21.0, one returning None
+    could write its record over that of the task that wrote the metrics: a
+    file there still loads. Such a record has no ``format``: a record of
+    one writer per attempt says its task wrote no file, and one beside it
+    is ignored (`tests/test_recorded_metrics.py`)."""
     from mushin._sweep_io import write_metrics_sidecar
 
     _SometimesNone().run(x=multirun([1, 2]), working_dir=str(tmp_path))
+    path = tmp_path / "1" / "mushin_cell_status.json"
+    record = json.loads(path.read_text())
+    del record["format"]  # as 0.21.0 wrote it
+    path.write_text(json.dumps(record))
     write_metrics_sidecar(tmp_path / "1", {"v": 2.0})
     loaded = _SometimesNone().load_from_dir(tmp_path, "mushin_metrics.json")
     assert loaded.to_xarray()["v"].values.tolist() == [1.0, 2.0]

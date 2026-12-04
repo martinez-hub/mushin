@@ -23,6 +23,10 @@ name: Latest dependencies
 # and a Hydra minor release has changed them: 1.4.0rc3 broke 26 tests here,
 # none of which a release-only job could see until 1.4.0 shipped to users. It
 # files its own issue, so a pre-release failure never hides a release one.
+# CI's `hydra-prerelease` job runs the suite on every PR against one of these
+# pre-releases, pinned in its `HYDRA_PRERELEASE` env; this entry chases the
+# newest, so a new pre-release that breaks mushin files an issue here rather
+# than turning every PR red. Moving CI's pin to it is a PR of its own.
 on:
   schedule:
     # Daily. Weekly would be no faster than the Dependabot bump it exists to beat.
@@ -66,10 +70,12 @@ jobs:
         id: lock
         run: uv lock --upgrade
 
+      # `detection` for the real-data step below (and the detection
+      # battery's tests, which skip without it).
       - name: Show what that resolved to
         id: sync
         run: |
-          uv sync --extra eval --extra viz --extra netcdf
+          uv sync --extra eval --extra viz --extra netcdf --extra detection
           uv pip list
 
       # Over the synced environment, so everything else stays at its latest
@@ -79,6 +85,7 @@ jobs:
       # this files is Hydra's or OmegaConf's.
       - name: Install Hydra's newest pre-releases
         if: matrix.prerelease
+        shell: bash  # with pipefail: a failing `uv pip list` fails the step
         run: |
           uv pip install --prerelease=explicit --upgrade \
             "hydra-core>=0.0.0.dev0" "omegaconf>=0.0.0.dev0" \
@@ -87,14 +94,25 @@ jobs:
 
       # What actually changed versus the committed lock. Printed before the tests
       # so a failure can be read against it without digging through the diff.
+      # The diff is taken into a variable first, so a failing `git diff`
+      # fails the step, and an empty result prints the fallback line (a pipe
+      # into head always succeeded, so its `||` never ran). grep exits 1 when
+      # nothing matched, an unchanged lock; only a status above 1 is an error.
       - name: Diff against the committed lock
+        shell: bash
         run: |
-          echo '### Versions differing from `uv.lock`' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          git diff --no-color -U0 uv.lock \
-            | grep -E '^[+-]version = |^[+-]name = ' \
-            | head -80 >> "$GITHUB_STEP_SUMMARY" || echo '(no version changes)' >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          diff=$(git diff --no-color -U0 uv.lock)
+          changes=$(grep -E '^[+-]version = |^[+-]name = ' <<< "$diff" || [ $? -eq 1 ])
+          {
+            echo '### Versions differing from `uv.lock`'
+            echo '```'
+            if [ -n "$changes" ]; then
+              head -80 <<< "$changes"
+            else
+              echo '(no version changes)'
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run tests
         id: tests
@@ -105,8 +123,25 @@ jobs:
         env:
           HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: ${{ matrix.prerelease && '1' || '' }}
         # --no-sync so this cannot quietly re-resolve back to the committed lock,
-        # the same guard `min-versions` uses in the opposite direction.
-        run: uv run --no-sync pytest tests/ -p no:cacheprovider
+        # the same guard `min-versions` uses in the opposite direction. The
+        # `ci` profile (tests/conftest.py) turns Hypothesis's per-example
+        # deadline off, as every other suite run does: a deadline turns a slow
+        # runner into a DeadlineExceeded failure, which would file an issue
+        # blaming an upstream release.
+        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider
+
+      # The tests marked `real_data`, which addopts deselects everywhere else:
+      # they download a pretrained detector's weights. Run here, where a failed
+      # download files an issue rather than blocking a merge, and even when the
+      # step above failed, so both results show. Not on the pre-release entry,
+      # whose Hydra does not reach them. The import check first: without the
+      # detection extra the test would skip, and the step pass on nothing.
+      - name: Run the real-data tests
+        id: real_data
+        if: ${{ !cancelled() && !matrix.prerelease && steps.sync.outcome == 'success' }}
+        run: |
+          uv run --no-sync python -c "import torchvision, pycocotools"
+          uv run --no-sync pytest tests/ -m real_data --hypothesis-profile ci -p no:cacheprovider
 
       # A scheduled job whose failure only appears in the Actions tab is a job
       # nobody reads. File an issue — and reuse the open one rather than posting a
@@ -122,6 +157,7 @@ jobs:
           LOCK: ${{ steps.lock.outcome }}
           SYNC: ${{ steps.sync.outcome }}
           TESTS: ${{ steps.tests.outcome }}
+          REAL_DATA: ${{ steps.real_data.outcome }}
         run: |
           # Create the label on first use, so this step needs no manual repo
           # setup. --force makes it idempotent: it updates the label if it
@@ -144,6 +180,9 @@ jobs:
           elif [ "$TESTS" = failure ]; then
             stage="the tests"
             cause="**A released upstream version likely breaks mushin.** Anyone installing today may hit it, since our constraints permit that version. The step summary lists which versions differ from \`uv.lock\`."
+          elif [ "$REAL_DATA" = failure ]; then
+            stage="the real-data tests (\`pytest -m real_data\`)"
+            cause="These download a pretrained torchvision detector and run it through \`compare(task=\"detection\")\`. A failed download is transient: re-run the job. Otherwise a torchvision, pycocotools or torchmetrics release likely breaks the detection battery; the step summary lists which versions differ from \`uv.lock\`."
           else
             stage="another step"
             cause="Read the run log."
