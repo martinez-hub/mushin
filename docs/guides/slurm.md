@@ -253,8 +253,6 @@ cases follow from that:
 - A job that dies before its code starts can show `queued` until the driver
   has waited on every job of its submission, or, for a run submitted with
   `wait=False`, until it is collected.
-- A sweep whose `hydra.sweep.subdir` puts each cell more than one directory
-  below `working_dir` lists no cell as `queued`.
 - A login node may see a shared filesystem's files late, so a cell that has
   just started can show `queued` for a few seconds.
 

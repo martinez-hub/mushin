@@ -1059,14 +1059,15 @@ def _lines(lines: list[str]) -> str:
 
 def _recorded_ends(root: Path) -> set[tuple[str, Any]]:
     """``(run id, job id)`` and ``(run id, job number)`` of each record in a
-    direct child of ``root`` (where `show` reads records) that says its
-    job's end, indexed as `show`'s rule 1 indexes a record of a job that
-    ran. A cell's dir further down is not read: its job is asked about."""
+    cell dir of ``root`` (`cell_dirs`, where `show` reads records) that says
+    its job's end, indexed as `show`'s rule 1 indexes a record of a job
+    that ran."""
     from ._resume import read_cell_status
+    from ._sweep_io import cell_dirs
 
     ends: set[tuple[str, Any]] = set()
     try:
-        dirs = [p for p in root.iterdir() if p.is_dir() and p.name != JOBS_DIR]
+        dirs = cell_dirs(root)
     except OSError:
         return ends
     for d in dirs:

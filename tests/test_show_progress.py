@@ -303,8 +303,10 @@ def test_a_manifest_from_before_run_ids_finishes_nothing(tmp_path):
     assert (p.completed, p.finished) == (2, False)
 
 
-def test_cells_in_nested_dirs_give_no_progress(tmp_path):
-    # `show` reads the root's direct children only, so it would count none.
+def test_cells_in_nested_dirs_give_progress(tmp_path):
+    """`show` reads the cells at any depth (`cell_dirs`), so a sweep whose
+    `hydra.sweep.subdir` nests them counts them. Before, its progress was
+    None: the views read the root's direct children only."""
     wd = tmp_path / "s"
     _sweep(wd, [0, 1])
     path = wd / "multirun.yaml"
@@ -313,7 +315,11 @@ def test_cells_in_nested_dirs_give_no_progress(tmp_path):
     path.write_text(
         text.replace("subdir: ${hydra.job.num}", "subdir: a/${hydra.job.num}")
     )
-    assert mushin.show(wd).progress is None
+    (wd / "a").mkdir()
+    for n in ("0", "1"):
+        (wd / n).rename(wd / "a" / n)
+    p = mushin.show(wd).progress
+    assert (p.completed, p.finished) == (2, True)
 
 
 def test_another_sweeper_leaves_the_cell_count_unknown(tmp_path):
@@ -438,8 +444,10 @@ def test_a_record_with_an_odd_status_is_not_counted(tmp_path):
     assert (p.completed, p.finished) == (1, False)
 
 
-def test_override_dirname_over_a_path_gives_no_progress(tmp_path):
-    # Hydra makes one dir per path component of such an override.
+def test_override_dirname_over_a_path_gives_progress(tmp_path):
+    """Hydra makes one dir per path component of such an override, which
+    `show` reads at any depth (`cell_dirs`): its cells are counted. Before,
+    its progress was None, as the views read the root's children only."""
     wd = tmp_path / "s"
     _sweep(wd, [0, 1])
     path = wd / "multirun.yaml"
@@ -454,4 +462,9 @@ def test_override_dirname_over_a_path_gives_no_progress(tmp_path):
     path.write_text(
         text.replace("- +x=choice(0,1)", "- +x=choice(0,1)\n    - +data=/x/y")
     )
-    assert mushin.show(wd).progress is None
+    for n in (0, 1):  # as Hydra lays out `+data=/x/y,+x=<n>`
+        nested = wd / "+data=" / "x" / f"y,+x={n}"
+        nested.parent.mkdir(parents=True, exist_ok=True)
+        (wd / str(n)).rename(nested)
+    p = mushin.show(wd).progress
+    assert (p.completed, p.finished) == (2, True)

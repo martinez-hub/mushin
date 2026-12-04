@@ -55,6 +55,7 @@ from ._sweep_io import (
     SNAPSHOT_OVERRIDES,
     array_like,
     array_scalar,
+    cell_name,
     multirun_path,
     read_multirun,
     snapshot_job_dirs,
@@ -7547,7 +7548,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 job.return_value, _SkippedRun
             ):
                 self.skipped.append({"combo": key, "working_dir": str(wdir)})
-                manifest.mark(job_combo, dir=wdir.name, status="skipped")
+                manifest.mark(
+                    job_combo, dir=cell_name(self.working_dir, wdir), status="skipped"
+                )
                 job_metrics.append(None)
                 continue
 
@@ -7575,13 +7578,20 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                         "working_dir": str(wdir),
                     }
                 )
-                manifest.mark(job_combo, dir=wdir.name, status="failed", error=error)
+                manifest.mark(
+                    job_combo,
+                    dir=cell_name(self.working_dir, wdir),
+                    status="failed",
+                    error=error,
+                )
                 job_metrics.append(None)
             else:
                 job_metrics.append(rv)
                 if rv is not None:
                     self._metrics_by_combo[key] = rv
-                manifest.mark(job_combo, dir=wdir.name, status="completed")
+                manifest.mark(
+                    job_combo, dir=cell_name(self.working_dir, wdir), status="completed"
+                )
 
         self.metrics = self._process_metrics(job_metrics)
 
@@ -8230,7 +8240,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # there is not the cell's status.
                 entry = manifest_cells.get(job_keys.get(key, key), {})
                 current = key in by_manifest or (
-                    entry.get("dir") == dir_.name
+                    entry.get("dir") == cell_name(self.working_dir, dir_)
                     and manifest_is_runs(
                         manifest[0].run_id,
                         manifest[1],
@@ -8569,7 +8579,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             combo = judged[i].record.get("combo")
             if self._manifest is not None and isinstance(combo, dict):
-                self._manifest.mark(combo, dir=dir_.name, status="failed", error=why)
+                self._manifest.mark(
+                    combo,
+                    dir=cell_name(self.working_dir, dir_),
+                    status="failed",
+                    error=why,
+                )
 
     @staticmethod
     def _sanitize_coordinate_for_xarray(
