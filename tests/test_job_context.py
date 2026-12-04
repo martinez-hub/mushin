@@ -39,10 +39,13 @@ def _composed_single_run() -> dict:
     from hydra.core.config_store import ConfigStore
     from hydra.core.global_hydra import GlobalHydra
 
+    from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+
     store = ConfigStore.instance()
     store.store(name="job_context_probe", node={"a": 1})
     try:
-        with initialize(config_path=None, version_base="1.3"):
+        # "1.3" on Hydra 1.3; left out on 1.4, which deprecates the parameter.
+        with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
             cfg = compose("job_context_probe", return_hydra_config=True)
     finally:
         store.repo.pop("job_context_probe.yaml", None)
