@@ -65,12 +65,24 @@ def test_default_pin_path_requires_explicit_in_multirun(monkeypatch):
 
         @staticmethod
         def get():
-            return SimpleNamespace(mode=RunMode.MULTIRUN)
+            return SimpleNamespace(
+                mode=RunMode.MULTIRUN,
+                runtime=SimpleNamespace(output_dir="/tmp/sweep/3"),
+            )
 
     monkeypatch.setattr(hc, "HydraConfig", _FakeHC)
     trainer = SimpleNamespace(default_root_dir="/tmp/root", log_dir=None)
     with pytest.raises(RuntimeError, match="multirun"):
         _default_pin_path(trainer, "mushin_batch_pin.yaml")
+    # The job's own dir, or one inside it, is no other job's.
+    for own in ("/tmp/sweep/3", "/tmp/sweep/3/lightning_logs/version_0"):
+        trainer = SimpleNamespace(default_root_dir=own, log_dir=None)
+        assert _default_pin_path(trainer, "x.yaml") == Path(own) / "x.yaml"
+    # Its sibling, or the sweep root above it, is shared.
+    for shared in ("/tmp/sweep/4", "/tmp/sweep", "/tmp/sweep/30"):
+        trainer = SimpleNamespace(default_root_dir=shared, log_dir=None)
+        with pytest.raises(RuntimeError, match="not the job's own"):
+            _default_pin_path(trainer, "x.yaml")
 
 
 def test_default_pin_path_ok_in_single_run(monkeypatch):
@@ -829,3 +841,36 @@ def test_batch_pin_non_numeric_found_max_raises_friendly(tmp_path):
             num_devices=1,
             pin_path=pin_path,
         )
+
+
+def test_default_pin_path_in_a_run_sweep(tmp_path):
+    """Inside a job of `run()` (on Hydra 1.3, whose multirun mushin launches
+    leaves ``hydra.mode`` None), the trainer's default dir, the job's own,
+    is accepted, and a ``default_root_dir`` every job shares is refused.
+    Before, 1.3 took no such job for a multirun's and let the jobs share a
+    pin, while 1.4 refused the default dir too."""
+    import os
+    from types import SimpleNamespace
+
+    from mushin import MultiRunMetricsWorkflow, multirun
+    from mushin._tuning import _default_pin_path
+
+    shared = str(tmp_path / "shared")
+    outcomes = {}
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            own = SimpleNamespace(default_root_dir=os.getcwd(), log_dir=None)
+            outcomes[(seed, "own")] = _default_pin_path(own, "x.yaml").parent
+            one = SimpleNamespace(default_root_dir=shared, log_dir=None)
+            try:
+                _default_pin_path(one, "x.yaml")
+            except RuntimeError as e:
+                outcomes[(seed, "shared")] = str(e)
+            return dict(val=float(seed))
+
+    W().run(seed=multirun([0, 1]), working_dir=str(tmp_path / "s"))
+    for seed in (0, 1):
+        assert outcomes[(seed, "own")].resolve() == (tmp_path / "s" / str(seed))
+        assert "not the job's own" in outcomes[(seed, "shared")]

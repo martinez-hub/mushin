@@ -115,10 +115,18 @@ class JobContext:
 
     @property
     def multirun(self) -> bool:
-        """Whether the job is one of a multirun (``hydra.mode``)."""
+        """Whether the job is one of a multirun: ``hydra.mode`` says so, or
+        the job has a number (`num`). Hydra 1.4's multirun sets the mode;
+        1.3's leaves it None in a sweep that composes its config itself, as
+        mushin's launch does, and numbers each job all the same, while a
+        single run's job has no number."""
         from hydra.types import RunMode
 
-        return self._hydra.mode == RunMode.MULTIRUN
+        try:
+            mode = self._hydra.mode
+        except Exception:  # noqa: BLE001 - no mode recorded
+            mode = None
+        return mode == RunMode.MULTIRUN or self.num is not None
 
     @property
     def original_cwd(self) -> Any:

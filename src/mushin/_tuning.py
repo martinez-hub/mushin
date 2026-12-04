@@ -36,25 +36,46 @@ class LRPin:
 
 
 def _default_pin_path(trainer, filename: str) -> Path:
-    # Inside a Hydra --multirun sweep the default directory is shared across all
-    # jobs, so distinct configs would clobber (and silently reuse) one another's
-    # pins. Require an explicit, per-config pin_path there instead of guessing.
+    """Where a tuner keeps its pin when given no ``pin_path``: under the
+    trainer's ``default_root_dir``, else its ``log_dir``, else the working
+    directory.
+
+    Inside a job of a sweep, that directory may be one every job shares (a
+    fixed ``default_root_dir`` in the config), where distinct configs would
+    overwrite and silently reuse each other's pins: refused unless it lies
+    inside the job's own directory, which a trainer built in the job has by
+    default (`run()` runs each job in its own directory)."""
     from ._hydra import job_context
 
-    job = job_context()
-    if job is not None and job.multirun:
-        raise RuntimeError(
-            "auto-tuning: no pin_path given inside a Hydra --multirun sweep. The "
-            "default pin directory is shared across sweep jobs, so different "
-            "configs would overwrite and silently reuse each other's pins. Pass "
-            "an explicit per-config pin_path=... (and commit it for reproducibility)."
-        )
     base = (
         getattr(trainer, "default_root_dir", None)
         or getattr(trainer, "log_dir", None)
         or "."
     )
+    job = job_context()
+    if job is not None and job.multirun and not _inside_job_dir(base, job):
+        raise RuntimeError(
+            "auto-tuning: no pin_path given inside a job of a Hydra multirun, "
+            f"and the default pin directory {str(base)!r} is not the job's own "
+            "directory, so the sweep's jobs may share it: different configs "
+            "would overwrite and silently reuse each other's pins. Pass an "
+            "explicit per-config pin_path=... (and commit it for "
+            "reproducibility), or leave the trainer's default_root_dir to "
+            "the job's own directory."
+        )
     return Path(base) / filename
+
+
+def _inside_job_dir(base, job) -> bool:
+    """Whether the directory ``base`` (relative to the working directory)
+    is the running job's own output directory or lies inside it; False when
+    the job's directory cannot be read."""
+    try:
+        own = Path(job.output_dir).resolve()
+    except Exception:  # noqa: BLE001 - unreadable: not known to be its own
+        return False
+    where = Path(base).resolve()
+    return where == own or own in where.parents
 
 
 # What `_pinned` gives when there is no pin file: a first run, which
@@ -207,9 +228,10 @@ def tune_batch_size(
         divisible by ``num_devices``.
     pin_path : str, Path, or None
         Sidecar YAML storing ``found_max_device_batch``. Defaults to
-        ``<trainer.default_root_dir>/mushin_batch_pin.yaml``. Inside a Hydra
-        ``--multirun`` an explicit ``pin_path`` is required (the default dir is
-        shared across jobs).
+        ``<trainer.default_root_dir>/mushin_batch_pin.yaml``. Inside a job of
+        a sweep the default must lie in the job's own directory (a trainer
+        built in the job has it there); one the jobs may share is refused,
+        and an explicit ``pin_path`` is required.
     num_devices : int or None
         Defaults to ``trainer.num_devices * trainer.num_nodes``.
     batch_arg : str
@@ -368,7 +390,9 @@ def tune_learning_rate(
     Parameters
     ----------
     pin_path : str, Path, or None
-        Sidecar YAML. Defaults to ``<trainer.default_root_dir>/mushin_lr_pin.yaml``.
+        Sidecar YAML. Defaults to ``<trainer.default_root_dir>/mushin_lr_pin.yaml``,
+        which inside a job of a sweep must lie in the job's own directory, as
+        for `tune_batch_size`.
     lr_attr : str
         Attribute on the module set to the found learning rate.
     retune : bool
