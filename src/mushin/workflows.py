@@ -8120,9 +8120,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell
-        (an earlier sweep's, left in a reused working_dir): its record's
-        value, else its config read as before, else a value no coordinate
-        has, so it falls outside the grid instead of raising."""
+        (an earlier sweep's, left in a reused working_dir, or one whose
+        snapshot cannot say which cell it ran): its record's value, else
+        its config read as before, else a value no coordinate has, so it
+        falls outside the grid instead of raising. The config is read with
+        no HydraConfig installed (`no_hydra_config`): a ``${hydra:...}``
+        there is the job's, which the reader cannot resolve, and one the
+        process holds (a ``@hydra.main`` app's own) gave the dir the app's
+        value, which could key it as a cell (#450)."""
         from ._resume import read_cell_status
 
         if i is not None:
@@ -8131,9 +8136,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if isinstance(combo, dict) and name in combo:
                 return _restore_tags(combo[name])
         try:
-            return _swept_combo(
-                cfg, [name], choice_of, self._sanitize_coordinate_for_xarray
-            )[name]
+            with no_hydra_config():
+                return _swept_combo(
+                    cfg, [name], choice_of, self._sanitize_coordinate_for_xarray
+                )[name]
         except Exception:  # noqa: BLE001 - e.g. ${hydra:...} offline
             return _UNKEYED
 

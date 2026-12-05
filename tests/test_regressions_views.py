@@ -2292,15 +2292,18 @@ _READING_HYDRA = {
 
 
 @contextlib.contextmanager
-def _an_apps_hydra_config(output_dir: Path):
+def _an_apps_hydra_config(output_dir: Path, cwd: Path | None = None):
     """The HydraConfig a `@hydra.main` app has installed while its body
-    runs, its own output dir ``output_dir``, installed while this lasts;
-    then the one the process held."""
+    runs, its own output dir ``output_dir`` (and its ``runtime.cwd``, the
+    dir it was started in, ``cwd``, when given), installed while this
+    lasts; then the one the process held."""
     from hydra.conf import HydraConf
     from hydra.core.hydra_config import HydraConfig
 
     cfg = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
     cfg.hydra.runtime.output_dir = str(output_dir)
+    if cwd is not None:
+        cfg.hydra.runtime.cwd = str(cwd)
     cfg.hydra.job.name = "an_app"
     installed = HydraConfig.instance()
     saved = installed.cfg
@@ -2401,6 +2404,73 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     said = run(resume=True)
     assert said["values"] == {keys[0]: 5.0, keys[1]: 7.0}
     assert said["complete"]
+
+
+class _InCwd(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(v=1.0 if x == "b" else 1.5)
+
+
+@pytest.mark.parametrize("in_app", [False, True])
+def test_a_dir_that_cannot_say_its_interpolated_cell_names_none_inside_an_app_too(
+    tmp_path, in_app
+):
+    """An axis whose element each job resolves for itself
+    (`${hydra:runtime.cwd}/a`, the dir run() ran in), whose dir then loses
+    its record and holds a snapshot that cannot say which cell it ran (its
+    overrides.yaml damaged, its hydra.yaml without `hydra.overrides.task`):
+    a reload names that dir as no cell's, so the element's cell has no
+    value and no `working_subdir`, and `show` lists no row for it, with or
+    without a HydraConfig installed in the reading process (a `@hydra.main`
+    app's own, started in the dir it called run() from, so that its
+    `runtime.cwd` is the jobs' one). The run in process, which knows each
+    job's own overrides, names the cell as its job did, either way.
+
+    Regression: unreleased (#450, found in its review): the reload read such
+    a dir's config as a last resort (`_unkeyed_value`), resolved against the
+    HydraConfig of the process reading, so inside such an app it took the
+    dir for the cell, and the reload's `working_subdir` named that dir for a
+    cell it gave no value and `show` listed as not run."""
+    from mushin._sweep_io import METRICS_FILE
+
+    cwd = _fresh(tmp_path)
+    wd = cwd / "s"
+    with pytest.MonkeyPatch.context() as mp, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        mp.chdir(cwd)
+        here = Path(os.getcwd())
+        ran = _InCwd()
+        ran.run(x=multirun(["${hydra:runtime.cwd}/a", "b"]), working_dir=str(wd))
+        snapshot = wd / "0" / ".hydra"
+        (wd / "0" / STATUS_FILE).unlink()
+        (snapshot / "overrides.yaml").write_text("{not: [a, list", encoding="utf-8")
+        hydra = snapshot / "hydra.yaml"
+        text = hydra.read_text(encoding="utf-8")
+        hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+        app = (
+            _an_apps_hydra_config(cwd / "an_app", cwd=here)
+            if in_app
+            else contextlib.nullcontext()
+        )
+        with app:
+            reloaded = _InCwd().load_from_dir(wd, METRICS_FILE)
+            said = {
+                name: w.to_xarray(include_working_subdirs_as_data_var=True)
+                for name, w in (("in process", ran), ("reload", reloaded))
+            }
+            rows = [(r["x"], r["status"]) for r in mushin.show(wd).rows]
+    for ds in said.values():
+        assert ds["x"].values.tolist() == [str(here / "a"), "b"]
+    assert said["in process"]["v"].values.tolist() == [1.5, 1.0]
+    assert said["in process"]["working_subdir"].values.tolist() == [
+        str(wd / "0"),
+        str(wd / "1"),
+    ]
+    failed, value = said["reload"]["v"].values.tolist()
+    assert math.isnan(failed) and value == 1.0
+    assert said["reload"]["working_subdir"].values.tolist() == ["", str(wd / "1")]
+    assert rows == [("b", "completed")]
 
 
 #: Trainer defaults keyed by numbers (`id2label`), a dict that does not
