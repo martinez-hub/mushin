@@ -44,6 +44,7 @@ from ._hydra import (
     job_context,
     job_return_value,
     launch,
+    no_hydra_config,
     subdir_depth,
     sweep_dir,
     zen_resolves,
@@ -2043,12 +2044,16 @@ def _node_as_read(node) -> tuple[Any, bool]:
     reader then takes from the job's record. Tried rather than predicted:
     a prediction missed a route through a resolver's argument and read a
     relative ``${.x}`` as written, which the driver resolves (round 18, R2,
-    R6)."""
+    R6). Tried with no HydraConfig installed (`no_hydra_config`): one the
+    process holds is not the job's (a ``@hydra.main`` app's own, inside
+    its body), and resolving against it named such a cell by the app's
+    output dir (#450)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     try:
-        return OmegaConf.to_container(node, resolve=True), False
+        with no_hydra_config():
+            return OmegaConf.to_container(node, resolve=True), False
     except InterpolationResolutionError:
         return OmegaConf.to_container(node, resolve=False), True
 

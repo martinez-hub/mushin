@@ -173,6 +173,31 @@ def job_context() -> JobContext | None:
     return JobContext(HydraConfig.get())
 
 
+@contextlib.contextmanager
+def no_hydra_config() -> Iterator[None]:
+    """No HydraConfig installed while this lasts, as in a process outside
+    any Hydra job, so that Hydra's ``hydra`` resolver (and `job_context`)
+    finds none; the one the process held, if any, is put back after, on an
+    error too.
+
+    For a reader of a job's config outside that job (the driver, a reload):
+    a ``${hydra:...}`` there means the job's HydraConfig, which only the job
+    had, so it must fail to resolve rather than read the process's. Inside a
+    ``@hydra.main`` app's body that is the app's own, and a node resolved
+    against it named a cell by the app's output dir, not its job's (#450).
+    The config the singleton holds is set aside, as `callers_hydra_state`
+    sets it aside for a launch."""
+    from hydra.core.hydra_config import HydraConfig
+
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    hydra_config.cfg = None
+    try:
+        yield
+    finally:
+        hydra_config.cfg = callers_cfg
+
+
 def subdir_depth(hydra: Any) -> int:
     """How many levels below the sweep root ``hydra.sweep.subdir`` puts a
     job's dir, for the ``hydra`` node of a running job (`JobContext`) or of a

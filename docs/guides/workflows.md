@@ -659,6 +659,11 @@ included) and the logging it configured. The app's log handlers are kept
 open through the sweep rather than closed by it, so its own log keeps
 getting its lines, a file opened in mode `"w"` and a buffering handler
 included. Each sweep logs to its jobs' logs as it would outside an app.
+The app's `HydraConfig` is set aside too where `run()`, or a reload in the
+app, reads a cell's config back: a swept dict merged into a default that
+reads Hydra's own resolver (`root_dir: ${hydra:runtime.output_dir}`) names
+its cell by the value its job received, as outside an app, never by the
+app's output directory.
 
 ## Hydra 1.4
 

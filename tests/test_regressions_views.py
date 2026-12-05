@@ -18,6 +18,7 @@ by one rule (`mushin._sweep_io.latest_run_dirs`)."""
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import dataclasses
 import enum
@@ -2290,10 +2291,31 @@ _READING_HYDRA = {
 }
 
 
+@contextlib.contextmanager
+def _an_apps_hydra_config(output_dir: Path):
+    """The HydraConfig a `@hydra.main` app has installed while its body
+    runs, its own output dir ``output_dir``, installed while this lasts;
+    then the one the process held."""
+    from hydra.conf import HydraConf
+    from hydra.core.hydra_config import HydraConfig
+
+    cfg = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+    cfg.hydra.runtime.output_dir = str(output_dir)
+    cfg.hydra.job.name = "an_app"
+    installed = HydraConfig.instance()
+    saved = installed.cfg
+    installed.set_config(cfg)
+    try:
+        yield
+    finally:
+        installed.cfg = saved
+
+
+@pytest.mark.parametrize("in_app", [False, True])
 @pytest.mark.parametrize("via", sorted(_READING_HYDRA))
 @pytest.mark.parametrize("how", ["sample", "resume"])
 def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_did(
-    tmp_path, how, via
+    tmp_path, how, via, in_app
 ):
     """A dict swept onto a key whose default reads Hydra's `hydra` resolver
     (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir,
@@ -2301,14 +2323,23 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     under `sample=`, and under `on_error="nan"` and then a resume, and
     reloads, without raising: each cell is named by the value its job
     received, its own output dir included, as its record holds it, in the
-    dataset in process and on reload alike, for a cell `sample=` left out
-    and a cell a resume reused too, whose config the driver cannot resolve.
+    dataset (its `working_subdir` its own dir), `failures`, `skipped` and
+    the sweep manifest, in process and on reload alike, for a cell
+    `sample=` left out and a cell a resume reused too, whose config the
+    driver cannot resolve; with or without a HydraConfig installed in the
+    process that runs and reloads the sweep (a `@hydra.main` app's own,
+    while its body runs).
 
     Regression (round 17, Q1; round 18, R6): the driver resolved such a
     cell's config, whose `${hydra:...}` reads the HydraConfig of the
     process reading, and there is none, so `run()` and `to_xarray` raised
     "HydraConfig was not set" (on main too); round 17 predicted which nodes
-    reach the resolver, and missed the route through `oc.select`."""
+    reach the resolver, and missed the route through `oc.select`.
+    Regression: unreleased (#450): inside an app, the driver resolved it
+    against the app's HydraConfig, so the cell `sample=` left out and the
+    cell a resume reused were named, in the dataset, `skipped` and the
+    manifest, by the app's output dir, and a reload there found no cell's
+    `working_subdir` (`''`)."""
     from mushin._sweep_io import METRICS_FILE
 
     config = OmegaConf.create(_READING_HYDRA[via])
@@ -2322,9 +2353,15 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
         {"max_epochs": e, "root_dir": str(wd / str(job))}
         for job, e in enumerate((5, 7))
     ]
+    keys = [combo_key({"trainer": r}) for r in received]
+
+    def app():
+        if not in_app:
+            return contextlib.nullcontext()
+        return _an_apps_hydra_config(wd.parent / "an_app")
 
     def run(**extra):
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), app():
             warnings.simplefilter("ignore")
             ran = _Epochs(config)
             ran.run(**sweep, **extra)
@@ -2336,11 +2373,16 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
                 )
                 for w in (ran, reloaded)
             ]
+            subdirs = (reloaded.to_xarray(include_working_subdirs_as_data_var=True))[
+                "working_subdir"
+            ].values.tolist()
         assert said[0] == said[1]
         assert said[0][0] == received
+        assert subdirs == [str(wd / str(job)) for job in range(2)]
+        manifest = json.loads((wd / MANIFEST_FILE).read_text(encoding="utf-8"))
+        assert sorted(manifest["cells"]) == sorted(keys)
         return said[0][1]
 
-    keys = [combo_key({"trainer": r}) for r in received]
     _FAILING_EPOCHS.clear()
     if how == "sample":
         said = run(sample=1, sample_seed=0)
