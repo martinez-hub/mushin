@@ -3416,3 +3416,56 @@ def test_collect_waits_on_a_job_of_several_cells_once(tmp_path, monkeypatch, lef
     pids = ds["pid"].values.tolist()
     assert pids[0] == pids[1] != pids[2] == pids[3]
     assert _launches(wd) == []
+
+
+@pytest.mark.parametrize("mine", [False, True], ids=["submitit's", "mushin's"])
+def test_a_controller_started_before_its_log_folder_is_made(tmp_path, mine):
+    """submitit's executor starts a local job's controller and only then
+    makes the folder the job's logs go in, as it moves the job's pickle
+    there; the controller opens its logs there at once. Here it is started
+    with that folder not yet made, as on a loaded machine it can be:
+    submitit's own controller dies before its task starts, and the cell is
+    lost; mushin's makes the folder and runs the job. When submitit's no
+    longer dies here, submitit makes the folder first: drop mushin's
+    (`launcher._local_executor`)."""
+    import operator
+    import time
+
+    from submitit.core.utils import DelayedSubmission, JobPaths
+
+    from hydra_plugins.mushin_submitit import launcher
+
+    executor = submitit.AutoExecutor(
+        folder=tmp_path / ".submitit" / "%j", cluster="local"
+    )
+    executor.update_parameters(timeout_min=1)
+    if mine:
+        launcher._make_log_folders_first(executor)
+        assert type(executor._executor) is launcher._local_executor()
+    inner = executor._executor
+    # What submitit's executor does before it starts the controller: the
+    # job's pickle, written where no job's id is needed yet.
+    delayed = DelayedSubmission(operator.add, 2, 3)
+    delayed.set_timeout(1, inner.max_num_timeout)
+    pickle = JobPaths.get_first_id_independent_folder(inner.folder) / "job.pkl"
+    pickle.parent.mkdir(parents=True, exist_ok=True)
+    delayed.dump(pickle)
+    job = inner._submit_command(inner._submitit_command_str)
+    process = job._process
+    try:
+        deadline = time.monotonic() + 60
+        while process.poll() is None and not job.paths.stdout.exists():
+            assert time.monotonic() < deadline, "the controller neither ran nor ended"
+            time.sleep(0.02)
+        if not mine:
+            assert process.wait(timeout=60) != 0
+            assert not job.paths.stdout.exists()
+            return
+        # Only now does submitit's executor make the folder, and move the
+        # pickle in, which the job waits for.
+        job.paths.move_temporary_file(pickle, "submitted_pickle")
+        assert job.result() == 5
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()

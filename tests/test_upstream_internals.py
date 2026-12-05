@@ -112,6 +112,21 @@ ALLOWED: dict[str, dict[str, str]] = {
             "submitit's job internals, where the plugin waits on its jobs and "
             "reads why one ended (tests/test_submitit_local.py runs them).",
         ),
+        **dict.fromkeys(
+            (
+                "submitit.AutoExecutor()._executor",
+                "submitit.local.local.LocalExecutor._submit_command",
+                "submitit.local._local",
+            ),
+            "A submitit_local job's controller is submitit's, started as "
+            "submitit's executor starts it, but by mushin's entry, which makes "
+            "the job's log folder before the controller opens its logs there: "
+            "the launcher gives the executor it built a subclass whose "
+            "`_submit_command` is submitit's copied, only where the code it "
+            "copies (read by its source) is the code it was compared with "
+            "(tests/test_submitit_launcher.py pins the copy; "
+            "tests/test_submitit_local.py runs the race it closes).",
+        ),
     },
     "src/mushin/lightning/launchers.py": {
         "pytorch_lightning.strategies.launchers.subprocess_script."

@@ -115,11 +115,16 @@ def test_the_submission_is_the_plugins_own():
         "jobs = executor.map_array",
     )
     original = body(theirs, "import submitit", "jobs = executor.map_array")
-    # mushin's edits, exactly: a cell settled in the driver needs no job;
-    # and (#348) a job of several cells is submitted as `_submit_groups`
-    # submits it, just before the plugin's own submission.
+    # mushin's edits, exactly: a local job's controller makes its log folder
+    # first; a cell settled in the driver needs no job; and (#348) a job of
+    # several cells is submitted as `_submit_groups` submits it, just before
+    # the plugin's own submission.
     lines = copied.splitlines()
     for edit in (
+        [
+            "# mushin's: each local job's controller makes its log folder first.",
+            "_make_log_folders_first(executor)",
+        ],
         [
             "# mushin's: a cell settled in the driver needs no job.",
             "if idx in skip:",
@@ -132,8 +137,8 @@ def test_the_submission_is_the_plugins_own():
         ],
     ):
         at = lines.index(edit[0])
-        assert lines[at : at + 3] == edit
-        del lines[at : at + 3]
+        assert lines[at : at + len(edit)] == edit
+        del lines[at : at + len(edit)]
     assert lines[-1].startswith("jobs = executor.map_array")
     copied = "\n".join(lines)
     # The copy's only edits: names it reaches through the plugin's modules,
@@ -153,6 +158,91 @@ def test_the_submission_is_the_plugins_own():
     assert copied == original
 
 
+def test_a_local_jobs_controller_is_submitits_own():
+    """mushin's launcher starts each `submitit_local` job's controller as
+    submitit does, but as `_controller`, which makes the job's log folder
+    first. A submitit release that changes the code copied, or that
+    `_controller` runs as submitit's entry does, fails the digest: compare
+    it with `_start_controller`, `_local_executor` and `_controller`, update
+    them, then the digests (the launcher then runs submitit's own)."""
+    import importlib
+
+    import submitit
+    from submitit.local import local
+
+    from hydra_plugins.mushin_submitit import launcher as ours
+
+    def code(obj) -> list[str]:
+        # Code lines only: a reformat or a comment does not change what runs.
+        return [
+            line.strip()
+            for line in inspect.getsource(obj).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+
+    def digest(obj) -> str:
+        return hashlib.sha256("\n".join(code(obj)).encode()).hexdigest()
+
+    installed = tuple(
+        digest(obj)
+        for obj in (
+            local.start_controller,
+            local.LocalExecutor._submit_command,
+            local.Controller.__init__,
+            local.Controller.start_tasks,
+            importlib.import_module("submitit.local._local"),
+        )
+    )
+    assert installed in ours._COPIED_CONTROLLER_CODE, (
+        f"submitit {submitit.__version__} changed its local controller"
+    )
+    executor = ours._local_executor()
+    assert executor is not None and executor.__mro__[1] is local.LocalExecutor
+
+    def body(lines, start, end=None) -> str:
+        """From the line that starts with ``start`` to the one that starts
+        with ``end``, or to the last."""
+        i = next(n for n, line in enumerate(lines) if line.startswith(start))
+        j = next(
+            (n for n, line in enumerate(lines) if end and line.startswith(end)),
+            len(lines) - 1,
+        )
+        return "\n".join(lines[i : j + 1])
+
+    def signature(fn) -> list:
+        return [
+            (p.name, p.kind, p.default)
+            for p in inspect.signature(fn).parameters.values()
+        ]
+
+    # The copies' only edits: the controller's module, and the names they
+    # reach submitit's through.
+    assert signature(ours._start_controller) == signature(local.start_controller)
+    theirs = body(code(local.start_controller), "env = ", "return process")
+    assert body(code(ours._start_controller), "env = ", "return process") == (
+        theirs.replace(
+            'proc_cmd: tp.Any = [sys.executable, "-m", "submitit.local._local", '
+            "str(folder)]",
+            "proc_cmd = [sys.executable, _CONTROLLER, str(folder)]",
+        )
+    )
+    theirs = body(code(local.LocalExecutor._submit_command), "ntasks = ", "return job")
+    assert body(code(executor._submit_command), "ntasks = ") == (
+        theirs.replace(
+            "process = start_controller(", "process = _start_controller("
+        ).replace(
+            "job: LocalJob[R] = LocalJob(\nfolder=self.folder, "
+            "job_id=str(process.pid), process=process, tasks=list(range(ntasks))\n)"
+            "\nreturn job",
+            "return local.LocalJob(\nfolder=self.folder,\njob_id=str(process.pid),"
+            "\nprocess=process,\ntasks=list(range(ntasks)),\n)",
+        )
+    )
+    assert signature(executor._submit_command) == signature(
+        local.LocalExecutor._submit_command
+    )
+
+
 def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatch):
     """hydra-submitit-launcher 1.4's `python` (the interpreter a SLURM job
     runs) is an argument of the executor's constructor, which
@@ -167,6 +257,7 @@ def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatc
 
     class Executor:
         def __init__(self, cluster, **kwargs):
+            self.cluster = cluster  # as submitit's AutoExecutor sets it
             seen["init"] = kwargs
 
         def update_parameters(self, **kwargs):

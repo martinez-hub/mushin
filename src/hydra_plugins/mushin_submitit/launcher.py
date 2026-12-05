@@ -40,9 +40,13 @@ mushin's runner.
 
 import contextlib
 import copy
+import functools
 import logging
 import os
 import re
+import shlex
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -302,6 +306,8 @@ if _plugin_launcher is not None:
             )
             init_keys = specific_init_keys | {"submitit_folder"}
             executor = submitit.AutoExecutor(cluster=self._EXECUTOR, **init_params)
+            # mushin's: each local job's controller makes its log folder first.
+            _make_log_folders_first(executor)
 
             # specify resources/parameters
             baseparams = set(OmegaConf.structured(_plugin_config.BaseQueueConf).keys())
@@ -661,6 +667,149 @@ if _plugin_launcher is not None:
         with read_write(env_set):
             for key, value in values.items():
                 env_set[key] = value
+
+    #: The script each `submitit_local` job's controller runs in place of
+    #: submitit's `submitit.local._local`: submitit's own controller, which
+    #: first makes the folder its job's logs go in (`_controller`). Run by
+    #: its path, so a job's process needs only submitit importable, as with
+    #: submitit's own; by its module name, it would need this package too,
+    #: which a driver may reach through a path its jobs do not inherit (then
+    #: the job's own error, in its log, says so).
+    _CONTROLLER = str(Path(__file__).resolve().with_name("_controller.py"))
+
+    #: The submitit code that `_start_controller` and `_LocalExecutor` copy,
+    #: and that `_controller` runs as submitit's own entry does, by the digest
+    #: of its code lines: `start_controller`, `LocalExecutor._submit_command`,
+    #: `Controller.__init__`, `Controller.start_tasks` and the
+    #: `submitit.local._local` module. Where the installed submitit's differs,
+    #: its own controller runs, as before (`_local_executor`).
+    _COPIED_CONTROLLER_CODE = {
+        # submitit 1.5.1 to 1.5.4. 1.5.0 and older start a controller without
+        # `setup`, so the copies would differ from theirs.
+        (
+            "df91a9e3f824a7b8466ae2711814c2d06900c96dc203b5202c8fb7050b1075c6",
+            "ab3ec17a5ae5e41e33b74a617dd96bbe60462c3e849b36f8d59d10f73c9441ee",
+            "24e61e5cd87bbe614c6894fcd4dd2394b3069fb23a4df76c59c3aef08fc37130",
+            "7eab47e306487d2a77633a40b2297ec591871702febc5f8b77ce8c872ce24867",
+            "43fa843d8acb3c8b0ecda65be4e5ba69c0dbe2bfbe47c047ca3593166643df8e",
+        ),
+    }
+
+    def _code_digest(obj) -> str:
+        """The sha256 of ``obj``'s source, its code lines only, so a
+        reformat or a comment does not change it."""
+        import hashlib
+        import inspect
+
+        code = "\n".join(
+            line.strip()
+            for line in inspect.getsource(obj).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    def _start_controller(
+        folder,
+        command,
+        tasks_per_node=1,
+        cuda_devices="",
+        timeout_min=5.0,
+        signal_delay_s=30,
+        stderr_to_stdout=False,
+        setup=(),
+    ):
+        """submitit's `start_controller`, but for what it runs
+        (`_CONTROLLER`); `tests/test_submitit_launcher.py` holds it to
+        submitit's."""
+        env = dict(os.environ)
+        env.update(
+            SUBMITIT_LOCAL_NTASKS=str(tasks_per_node),
+            SUBMITIT_LOCAL_COMMAND=command,
+            SUBMITIT_LOCAL_TIMEOUT_S=str(int(60 * timeout_min)),
+            SUBMITIT_LOCAL_SIGNAL_DELAY_S=str(int(signal_delay_s)),
+            SUBMITIT_LOCAL_NODEID="0",
+            SUBMITIT_LOCAL_JOB_NUM_NODES="1",
+            SUBMITIT_STDERR_TO_STDOUT="1" if stderr_to_stdout else "",
+            SUBMITIT_EXECUTOR="local",
+            CUDA_VISIBLE_DEVICES=cuda_devices,
+            SUBMITIT_LOCAL_WITH_SHELL="1" if setup else "",
+        )
+        proc_cmd = [sys.executable, _CONTROLLER, str(folder)]
+        need_shell = bool(setup)
+        if need_shell:
+            proc_cmd = " && ".join(list(setup) + [shlex.join(proc_cmd)])
+        process = subprocess.Popen(proc_cmd, shell=need_shell, env=env)
+        return process
+
+    @functools.cache
+    def _local_executor():
+        """submitit's `LocalExecutor`, but each job's controller is
+        `_controller`, which makes its job's log folder before it opens a
+        log there; None where the installed submitit is not the one copied
+        here, or its source cannot be read, so its own controller runs.
+
+        submitit's executor starts a job's controller (`_submit_command`)
+        and only then makes that folder, where it moves the job's pickle,
+        while the controller opens its log files there at once: a
+        controller that comes first dies of FileNotFoundError before its
+        task starts, and the cell fails. On a loaded machine it does
+        (submitit 1.5.4). When submitit makes the folder first, drop this,
+        `_controller` and `_make_log_folders_first`."""
+        import importlib
+
+        from submitit.local import local
+
+        try:
+            installed = tuple(
+                _code_digest(code)
+                for code in (
+                    local.start_controller,
+                    local.LocalExecutor._submit_command,
+                    local.Controller.__init__,
+                    local.Controller.start_tasks,
+                    importlib.import_module("submitit.local._local"),
+                )
+            )
+        except (OSError, TypeError):  # no source to compare: submitit's own
+            return None
+        if installed not in _COPIED_CONTROLLER_CODE:
+            return None
+
+        class _LocalExecutor(local.LocalExecutor):
+            def _submit_command(self, command):
+                """submitit's, but its controller is `_start_controller`'s."""
+                ntasks = self.parameters.get("tasks_per_node", 1)
+                n_gpus = self.parameters.get("gpus_per_node", 0)
+                visible_gpus = self.parameters.get("visible_gpus", ())
+                gpus = range(n_gpus) if visible_gpus == () else visible_gpus[:n_gpus]
+                process = _start_controller(
+                    folder=self.folder,
+                    command=command,
+                    tasks_per_node=ntasks,
+                    cuda_devices=",".join(str(k) for k in gpus),
+                    timeout_min=self.parameters.get("timeout_min", 2.0),
+                    signal_delay_s=self.parameters.get("signal_delay_s", 30),
+                    stderr_to_stdout=self.parameters.get("stderr_to_stdout", False),
+                    setup=self.parameters.get("setup", ()),
+                )
+                # Returned as built: bound to a name, it would read to
+                # tests/test_upstream_internals.py's scan as every `job` here.
+                return local.LocalJob(
+                    folder=self.folder,
+                    job_id=str(process.pid),
+                    process=process,
+                    tasks=list(range(ntasks)),
+                )
+
+        return _LocalExecutor
+
+    def _make_log_folders_first(executor) -> None:
+        """Give a `submitit_local` launch's executor `_local_executor`'s
+        jobs, whose controllers make their log folders first. The executor
+        is otherwise submitit's own, its state kept as built."""
+        mine = _local_executor() if executor.cluster == "local" else None
+        if mine is not None:
+            executor._executor.__class__ = mine
 
     def _outcome(job, collects):
         """A job's ``(results, error, ended)``: its results, or the error
