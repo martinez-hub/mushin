@@ -1289,13 +1289,19 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
     each field of a dict or element of a list), added where ``cfg`` lacks
     it (a key a ``+x=...`` sweep appends).
 
-    A dict or list takes the node's place. Where the node's type forbids
+    A dict is merged into the node, and a list takes its place, as Hydra
+    writes each job's value of a swept key (``OmegaConf.update`` with
+    ``merge=True``, which replaces a list whole): a key that another
+    override puts in the dict (one swept, whose mark is placed before this
+    one, or one set for every job) stays there, as it does in each job,
+    whichever comes first in the overrides. Where the node's type forbids
     that (a field a dataclass types, ``model: Small``, takes no plain dict;
     a ``List[int]`` no text), the node is taken out first, from this
-    config, which only resolves the sweep dir, so that the marks stand in
-    an untyped node: a resolver given it then reads text where each job's
-    holds its own value (a hash of ``to_container(resolve=True)`` of it is
-    the same on every call), and a read of a field reads its mark.
+    config, which only resolves the sweep dir, and what a dict held is
+    written back with the marks over it, so that they stand in an untyped
+    node: a resolver given it then reads text where each job's holds its
+    own value (a hash of ``to_container(resolve=True)`` of it is the same
+    on every call), and a read of a field reads its mark.
     Where it cannot be taken out (from a list), or where its parent types
     what it is given too (an entry of a ``Dict[str, Opt]``), the marks are
     merged into it. A typed field that takes no text (``lr: float``,
@@ -1318,8 +1324,15 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
             OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
             return
         parent, last, node = _take_out(cfg, key)
+        if merge and OmegaConf.is_dict(node):
+            try:
+                held = OmegaConf.to_container(node, resolve=False)
+            except Exception:  # noqa: BLE001 - unreadable: the marks alone stand
+                pass
+            else:
+                value = _merged(held, value)
         try:
-            OmegaConf.update(cfg, key, value, merge=merge, force_add=True)
+            OmegaConf.update(cfg, key, value, force_add=True)
         except Exception:
             # A parent that types each key it is given (`Dict[str, Opt]`)
             # refuses the plain dict there too: the node goes back, so that
@@ -1328,11 +1341,10 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
                 parent[last] = node
             raise
 
-    attempts = [lambda: write(_shaped(shape, mark))]
+    attempts = [lambda: write(_shaped(shape, mark), merge=container)]
     if container:
         attempts += [
-            lambda: write(_shaped(shape, mark), untype=True),
-            lambda: write(_shaped(shape, mark), merge=True),
+            lambda: write(_shaped(shape, mark), merge=True, untype=True),
             lambda: write(_shaped(shape, decoded), merge=True),
         ]
     attempts.append(lambda: write(decoded))
@@ -1343,6 +1355,18 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
             continue
         return container and attempt is attempts[-1]
     return container
+
+
+def _merged(held: Any, marks: Any) -> Any:
+    """``marks`` written over ``held``, as OmegaConf merges plain
+    containers: a dict into a dict, key by key; anything else (a list
+    too) replaces what it is written over."""
+    if not (isinstance(held, dict) and isinstance(marks, dict)):
+        return marks
+    out = dict(held)
+    for key, value in marks.items():
+        out[key] = _merged(held[key], value) if key in held else value
+    return out
 
 
 def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
