@@ -78,19 +78,70 @@ jobs:
           uv sync --extra eval --extra lightning --extra viz --extra netcdf --extra detection
           uv pip list
 
-      # Over the synced environment, so everything else stays at its latest
-      # release. The launcher plugins move with hydra-core. `explicit` admits a
-      # pre-release only where a specifier asks for one, so a dependency of
-      # these (PyYAML, submitit, antlr4) stays on its release and an issue
-      # this files is Hydra's or OmegaConf's.
-      - name: Install Hydra's newest pre-releases
+      # The newest version of each of Hydra's packages, pre-release or not,
+      # resolved together so that they fit one another (the launcher plugins
+      # move with hydra-core). Only their four lines of the resolution are
+      # kept: the next step installs exactly those.
+      - name: Find Hydra's newest pre-releases
+        id: newest
         if: matrix.prerelease
-        shell: bash  # with pipefail: a failing `uv pip list` fails the step
+        shell: bash  # with pipefail: a failing `uv pip compile` fails the step
+        env:
+          PACKAGES: hydra-core omegaconf hydra-submitit-launcher hydra-joblib-launcher
         run: |
-          uv pip install --prerelease=explicit --upgrade \
-            "hydra-core>=0.0.0.dev0" "omegaconf>=0.0.0.dev0" \
-            "hydra-submitit-launcher>=0.0.0.dev0" "hydra-joblib-launcher>=0.0.0.dev0"
-          uv pip list | grep -i -E '^(hydra|omegaconf)'
+          read -ra packages <<< "$PACKAGES"
+          resolved=$(printf '%s\n' "${packages[@]}" \
+            | uv pip compile --prerelease=allow --no-header --no-annotate -)
+          want=()
+          for name in "${packages[@]}"; do
+            pin=$(grep -E "^$name==" <<< "$resolved") || {
+              echo "::error::$name is not in the resolution:"
+              echo "$resolved"
+              exit 1
+            }
+            want+=("${pin%% *}")
+          done
+          echo "Newest: ${want[*]}"
+          echo "want=${want[*]}" >> "$GITHUB_OUTPUT"
+
+      # Over the synced environment, so everything else stays at its latest
+      # release. Each package is pinned to the version found above, and
+      # `explicit` admits a pre-release only where a pin names one, so a
+      # dependency of these (PyYAML, submitit, antlr4) stays on its release
+      # and an issue this files is Hydra's or OmegaConf's. Exact pins, because
+      # uv 0.13's `explicit` reads nothing looser as asking for a pre-release:
+      # given `hydra-core>=0.0.0.dev0` it kept the locked release, and this
+      # entry ran the suite on Hydra 1.3.8 and OmegaConf 2.3.1 and passed. So
+      # the step then checks that each package is at the version found.
+      - name: Install Hydra's newest pre-releases
+        id: install_prerelease
+        if: matrix.prerelease
+        shell: bash
+        env:
+          WANT: ${{ steps.newest.outputs.want }}
+        run: |
+          read -ra want <<< "$WANT"
+          if [ ${#want[@]} -eq 0 ]; then
+            echo "::error::no versions to install: the step finding them wrote none"
+            exit 1
+          fi
+          uv pip install --prerelease=explicit "${want[@]}"
+          uv run --no-sync python - "${want[@]}" <<'PY'
+          import sys
+          from importlib.metadata import version
+
+          from packaging.requirements import Requirement
+
+          want = [Requirement(spec) for spec in sys.argv[1:]]
+          wrong = [
+              f"{req.name} {version(req.name)}, not {req.specifier}"
+              for req in want
+              if not req.specifier.contains(version(req.name), prereleases=True)
+          ]
+          if wrong:
+              raise SystemExit("Not the versions under test: " + "; ".join(wrong))
+          print("Under test:", ", ".join(f"{r.name} {version(r.name)}" for r in want))
+          PY
 
       # What actually changed versus the committed lock. Printed before the tests
       # so a failure can be read against it without digging through the diff.
@@ -156,6 +207,8 @@ jobs:
           PRERELEASE: ${{ matrix.prerelease }}
           LOCK: ${{ steps.lock.outcome }}
           SYNC: ${{ steps.sync.outcome }}
+          NEWEST: ${{ steps.newest.outcome }}
+          INSTALL_PRERELEASE: ${{ steps.install_prerelease.outcome }}
           TESTS: ${{ steps.tests.outcome }}
           REAL_DATA: ${{ steps.real_data.outcome }}
         run: |
@@ -174,6 +227,9 @@ jobs:
           elif [ "$SYNC" = failure ]; then
             stage="installing the resolved versions (\`uv sync\`)"
             cause="Read the install error in the run log. A new release may have no wheel for this platform, or its source distribution may fail to build."
+          elif [ "$NEWEST" = failure ] || [ "$INSTALL_PRERELEASE" = failure ]; then
+            stage="finding or installing Hydra's newest pre-releases"
+            cause="Read the step's error in the run log. A new pre-release may need a pre-release of a package other than Hydra's four, which \`explicit\` does not admit, or a package may not be at the version found (the step names it): then the tests would not have run on Hydra's pre-releases."
           elif [ "$TESTS" = failure ] && [ "$PRERELEASE" = true ]; then
             stage="the tests, with Hydra's pre-releases installed"
             cause="If the \`latest\` entry of this run failed too, a released dependency is the likely cause: see that entry's issue. Otherwise **a coming Hydra or OmegaConf release likely breaks mushin**, or one of Hydra's deprecations (raised as errors here) reaches a path mushin uses; no user has it yet, so fix it before it ships. The install step's log lists the pre-release versions."

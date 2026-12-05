@@ -701,12 +701,8 @@ def test_the_hydra_prerelease_job_pins_latest_deps_packages_exactly_in_one_place
     """The four packages latest-deps.yml installs at their newest
     pre-releases, each pinned to one pre-release, in the job's env and
     nowhere else in ci.yml, so moving the pin is a one-line change."""
-    install = _step(
-        _workflow("latest-deps.yml")["jobs"]["latest"]["steps"],
-        name="Install Hydra's newest pre-releases",
-    )
-    latest = re.findall(r'"([\w-]+)>=0\.0\.0\.dev0"', install["run"])
-    assert len(latest) == 4, install["run"]
+    latest = _step(_latest_steps(), id="newest")["env"]["PACKAGES"].split()
+    assert len(latest) == 4, latest
     pins = _pins()
     assert sorted(req.name for req in pins) == sorted(latest)
     for req in pins:
@@ -758,9 +754,12 @@ def test_the_hydra_prerelease_job_raises_hydras_deprecations():
         assert step["env"] == {"WANT": "${{ steps.pins.outputs.want }}"}
 
 
-def _fake_uv(tmp_path: Path, installed: dict[str, str]) -> dict[str, str]:
+def _fake_uv(
+    tmp_path: Path, installed: dict[str, str], compiled: str = ""
+) -> dict[str, str]:
     """An environment in which `uv run --no-sync python` is this Python,
-    seeing `installed` as those packages' versions, and any other `uv`
+    seeing `installed` as those packages' versions, `uv pip compile` keeps
+    its input in `compile.in` and prints `compiled`, and any other `uv`
     command is logged to `uv.log` instead of run."""
     site = tmp_path / "site"
     shutil.rmtree(site, ignore_errors=True)
@@ -772,13 +771,18 @@ def _fake_uv(tmp_path: Path, installed: dict[str, str]) -> dict[str, str]:
         )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
+    (tmp_path / "compiled").write_text(compiled, "utf-8")
     uv = bin_dir / "uv"
     uv.write_text(
         "#!/bin/sh\n"
         'if [ "$1 $2 $3" = "run --no-sync python" ]; then\n'
         f'  shift 3; exec {shlex.quote(sys.executable)} "$@"\n'
         "fi\n"
-        f'echo "uv $*" >> {shlex.quote(str(tmp_path / "uv.log"))}\n',
+        f'echo "uv $*" >> {shlex.quote(str(tmp_path / "uv.log"))}\n'
+        'if [ "$1 $2" = "pip compile" ]; then\n'
+        f"  cat > {shlex.quote(str(tmp_path / 'compile.in'))}\n"
+        f"  cat {shlex.quote(str(tmp_path / 'compiled'))}\n"
+        "fi\n",
         "utf-8",
     )
     uv.chmod(0o755)
@@ -792,11 +796,18 @@ def _fake_uv(tmp_path: Path, installed: dict[str, str]) -> dict[str, str]:
     }
 
 
-def _run_step(name: str, env: dict[str, str], **extra: str):
-    step = _step(_hydra_job()["steps"], name=name)
+def _run_step(
+    name: str, env: dict[str, str], steps: list[dict] | None = None, **extra: str
+):
+    """Runs a step of ci.yml's pre-release job, or of ``steps``, as Actions
+    would: `shell: bash` adds pipefail, and the step's own env applies where
+    it is not an expression (the test passes those in ``extra``)."""
+    step = _step(_hydra_job()["steps"] if steps is None else steps, name=name)
+    flags = "-eo pipefail" if step.get("shell") == "bash" else "-e"
+    own = {k: v for k, v in step.get("env", {}).items() if "${{" not in v}
     return subprocess.run(
-        [shutil.which("bash") or "bash", "-e", "-c", step["run"]],
-        env={**env, **extra},
+        [shutil.which("bash") or "bash", *flags.split(), "-c", step["run"]],
+        env={**env, **own, **extra},
         capture_output=True,
         text=True,
         check=False,
@@ -918,3 +929,129 @@ def test_the_check_fails_when_no_versions_were_chosen(tmp_path):
     done = _check(tmp_path, {}, [])
     assert done.returncode != 0
     assert "no versions to check" in done.stderr
+
+
+# --- latest-deps.yml's pre-release entry ---------------------------------------
+#
+# It asked uv for `hydra-core>=0.0.0.dev0` and the like under
+# `--prerelease=explicit`. uv 0.13 reads no such range as asking for a
+# pre-release, so it kept the releases the lock holds, and the entry ran the
+# suite on Hydra 1.3.8 and OmegaConf 2.3.1 every day and passed. It now finds
+# the newest versions first, installs exactly those, and checks they took.
+
+
+def _latest_steps() -> list[dict]:
+    return _workflow("latest-deps.yml")["jobs"]["latest"]["steps"]
+
+
+# What the step's `uv pip compile` printed with uv 0.13.12 on 2026-12-05:
+# the four packages' dependencies too, which the entry must not install.
+_RESOLVED = """\
+cloudpickle==3.1.3
+hydra-core==1.4.0rc3
+hydra-joblib-launcher==1.4.0rc3
+hydra-submitit-launcher==1.4.0rc3
+joblib==1.6.0
+omegaconf==2.4.1rc4
+pyyaml==6.0.4
+submitit==1.5.4
+typing-extensions==4.16.0
+"""
+_NEWEST = [
+    "hydra-core==1.4.0rc3",
+    "omegaconf==2.4.1rc4",
+    "hydra-submitit-launcher==1.4.0rc3",
+    "hydra-joblib-launcher==1.4.0rc3",
+]
+_LOCKED = {
+    "hydra-core": "1.3.8",
+    "omegaconf": "2.3.1",
+    "hydra-submitit-launcher": "1.2.0",
+    "hydra-joblib-launcher": "1.2.0",
+}
+
+
+def _find_newest(tmp_path: Path, compiled: str):
+    env = _fake_uv(tmp_path, {}, compiled)
+    return env, _run_step("Find Hydra's newest pre-releases", env, _latest_steps())
+
+
+def _install_newest(tmp_path: Path, installed: dict[str, str], want: list[str]):
+    env = _fake_uv(tmp_path, installed)
+    return _run_step(
+        "Install Hydra's newest pre-releases",
+        env,
+        _latest_steps(),
+        WANT=" ".join(want),
+    )
+
+
+def test_latest_deps_runs_the_suite_after_installing_what_it_found():
+    """Both steps run on the pre-release entry alone, in that order, before
+    the suite, with pipefail (`shell: bash`), so a failed resolve fails."""
+    steps = _latest_steps()
+    newest = _step(steps, id="newest")
+    install = _step(steps, id="install_prerelease")
+    tests = _step(steps, id="tests")
+    assert steps.index(newest) < steps.index(install) < steps.index(tests)
+    assert newest["if"] == install["if"] == "matrix.prerelease"
+    assert newest["shell"] == install["shell"] == "bash"
+    assert install["env"] == {"WANT": "${{ steps.newest.outputs.want }}"}
+
+
+@_bash_only
+def test_latest_deps_finds_the_newest_of_each_hydra_package(tmp_path):
+    """Resolved together with pre-releases allowed, and only the four
+    packages kept, each at one exact version, in the order they are named."""
+    env, done = _find_newest(tmp_path, _RESOLVED)
+    assert done.returncode == 0, done.stdout + done.stderr
+    log = (tmp_path / "uv.log").read_text("utf-8")
+    assert log.startswith("uv pip compile --prerelease=allow "), log
+    asked = (tmp_path / "compile.in").read_text("utf-8").split()
+    assert asked == [r.split("==")[0] for r in _NEWEST]
+    output = Path(env["GITHUB_OUTPUT"]).read_text("utf-8")
+    assert output == f"want={' '.join(_NEWEST)}\n"
+
+
+@_bash_only
+def test_latest_deps_fails_when_a_package_is_not_in_the_resolution(tmp_path):
+    """Not a run on three of the four: the step fails and prints what it got."""
+    resolved = _RESOLVED.replace("omegaconf==2.4.1rc4\n", "")
+    env, done = _find_newest(tmp_path, resolved)
+    assert done.returncode != 0
+    assert "::error::omegaconf is not in the resolution" in done.stdout
+    assert not Path(env["GITHUB_OUTPUT"]).exists()
+
+
+@_bash_only
+def test_latest_deps_fails_when_a_pre_release_did_not_take(tmp_path):
+    """The bug: uv installed nothing and the lock's releases stayed, so the
+    suite ran on them. Each version found is installed as an exact pin, and
+    the step fails unless every package is at it.
+
+    Regression: CI only (the entry ran on Hydra 1.3.8 since it was added)."""
+    done = _install_newest(tmp_path, _LOCKED, _NEWEST)
+    assert done.returncode != 0
+    assert "Not the versions under test" in done.stderr
+    assert "hydra-core 1.3.8, not ==1.4.0rc3" in done.stderr
+    assert "omegaconf 2.3.1, not ==2.4.1rc4" in done.stderr
+    log = (tmp_path / "uv.log").read_text("utf-8")
+    assert log == f"uv pip install --prerelease=explicit {' '.join(_NEWEST)}\n"
+    installed = {r.split("==")[0]: r.split("==")[1] for r in _NEWEST}
+    done = _install_newest(tmp_path, installed, _NEWEST)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Under test: hydra-core 1.4.0rc3, omegaconf 2.4.1rc4" in done.stdout
+    # One package moved while the others took.
+    moved = _install_newest(tmp_path, {**installed, "omegaconf": "2.4.1rc3"}, _NEWEST)
+    assert moved.returncode != 0
+    assert "omegaconf 2.4.1rc3, not ==2.4.1rc4" in moved.stderr
+
+
+@_bash_only
+def test_latest_deps_fails_when_no_versions_were_found(tmp_path):
+    """An output the steps misname reads as empty: installing and checking
+    nothing would pass, and the suite run on the releases alone."""
+    done = _install_newest(tmp_path, _LOCKED, [])
+    assert done.returncode != 0
+    assert "no versions to install" in done.stdout
+    assert not (tmp_path / "uv.log").exists()
