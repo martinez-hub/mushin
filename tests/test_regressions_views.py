@@ -1387,11 +1387,12 @@ _SHUFFLED_FAILS: set = set()
 #: Strings a `str` field sweeps that Hydra's choice() and shuffle() write
 #: bare, so each job's override reads back as another type, which the field
 #: takes back as the string ("1" as 1, "True" as True), beside one that
-#: reads back as itself; and two that do not reach the task as written
-#: ("1e3" as "1000.0"; "null" fails in its job), which run() refuses. "0" is
-#: what an earlier run swept, in the `late` layout.
+#: reads back as itself; and two that do not reach the task as written that
+#: way ("1e3" as "1000.0"; "null" fails in its job). run()'s own `multirun`
+#: writes those two quoted, in a comma sweep, so each job gets every one of
+#: them as written. "0" is what an earlier run swept, in the `late` layout.
 _STRINGS = ("0", "1", "1.0", "True", "a1", "1e3", "null")
-_REFUSED = ("1e3", "null")
+_BARE_MISREAD = ("1e3", "null")
 
 
 def _shuffled_value(x) -> float:
@@ -1445,15 +1446,18 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(
     """A sweep over `shuffle(...)`, which Hydra's basic sweeper runs in a
     random order, so its job numbers are no grid positions, or over run()'s
     own `multirun`; of ints, or of strings on a ``str`` field that its jobs
-    read back as numbers or bools (Hydra's choice() and shuffle() write
-    them bare), which the field takes back as strings. One cell fails; its
+    read back as numbers or bools where Hydra's shuffle() writes them bare,
+    which the field takes back as strings (run()'s `multirun` writes those
+    as `choice()` does, and a comma sweep quotes those the field would
+    not get as written). One cell fails; its
     dir then loses its record, or a late job of an earlier run writes its
     own there, or the whole sweep is laid out as a mushin from before
     records left it. Every reader reads each dir as the cell its job's own
     overrides name: the reload's values and failures (with the manifest's
     error) are the cells' own, as `show`, the export, `diff` and the MCP
-    server's `get_failures` list them. A string that would not reach the
-    task as written, run() refuses.
+    server's `get_failures` list them. A raw shuffle() of a string its job
+    would not read back as written is left out: it is Hydra's own grammar,
+    which `_RECEIVED`'s test reads.
 
     Regression: unreleased (round 11, H7): the reload keyed a dir with no
     record that stands by its job number as a grid position, so the failed
@@ -1467,10 +1471,7 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(
 
     strings = isinstance(xs[0], str)
     workflow = _ShuffledStr if strings else _Shuffled
-    if strings and set(xs) & set(_REFUSED):
-        with pytest.raises(ValueError, match="would not reach the task") as refused:
-            workflow().run(x=multirun(xs), working_dir=str(_fresh(tmp_path)))
-        assert all(repr(x) in str(refused.value) for x in set(xs) & set(_REFUSED))
+    if strings and shuffled and set(xs) & set(_BARE_MISREAD):
         return
     failing = xs[pick % len(xs)]
     wd = _fresh(tmp_path) / "s"

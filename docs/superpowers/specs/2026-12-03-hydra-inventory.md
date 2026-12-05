@@ -811,6 +811,21 @@ on the spike's revisit criterion, which #453 did not meet. Steps 4 and 5
 and option (c) are not planned. The contract is not narrowed, and the docs
 stay on hydra-zen.
 
+Step 3 outcome, 2026-12-04: no sweeper was built. Where `choice()` would
+not hand a swept string to its task as written (`'true'`, `'1'`, `"it's"`,
+non-ASCII), which run() refused, an axis of two or more values is written as
+a Hydra comma sweep instead: the basic sweeper keeps a comma sweep's quotes
+in each job's override, so those strings reach the task as themselves, and
+the sweep takes a null, which `choice()` does not. That reaches the goal of
+step 3 for the strings run() refused. Every other axis is still written as
+`choice()`, so every sweep that ran before is written byte for byte as it
+was: writing every axis as a comma sweep would have quoted strings a typed
+field takes only bare (an `Optional[int]` field's `'null'`, an Enum field's
+`'1'`), and sweeps that ran would have failed at launch. Another sweeper is
+handed `choice()`, as before, but for an axis holding None. An axis of one
+value (which a comma sweep cannot hold) and an axis holding `${` (whose text
+the sweep's readers look for) stay `choice()`, with their refusals.
+
 ## 7. Not verified
 
 - No replacement was built or run; sizes are estimates from upstream line

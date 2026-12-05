@@ -321,6 +321,12 @@ def second_task_raises_early(seed):
 
 
 @mushin.sweep
+def seen_repr(a):
+    """Each job's ``a`` as its task received it (`test_submitit_local.py`)."""
+    return dict(a_repr=repr(a))
+
+
+@mushin.sweep
 def scaled(seed, scale):
     return dict(v=float(seed) * scale)
 

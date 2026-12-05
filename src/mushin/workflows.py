@@ -181,11 +181,77 @@ _LIST_TYPES = (list, tuple, range, UserList)
 
 def _override_value(value: Any) -> str:
     """``value`` as run() writes a keyword's value into its override: a
-    `multirun` as a ``choice(...)`` sweep of its elements, any other value
-    as one element (a string quoted, a list in brackets)."""
+    `multirun` as the sweep that hands each job its element (`_sweep_text`),
+    any other value as one element (a string quoted, a list in brackets)."""
     if isinstance(value, multirun):
-        return f"choice({','.join(_to_override_element(item) for item in value)})"
+        return _sweep_text([_to_override_element(item) for item in value])
     return _to_override_element(value)
+
+
+def _sweep_text(written: list[str]) -> str:
+    """A sweep of the elements ``written`` (`_to_override_element`'s) that
+    hands each job its element as written, as an untyped key reads it:
+    ``choice(...)``, as run() wrote every axis before, where that does, else
+    a comma sweep (`_comma_sweep`) keeping the quotes of each string
+    ``choice()`` would not hand over, where the axis can be one
+    (`_writes_choice`).
+
+    Hydra's ``choice()`` drops a top-level element's quotes, and the basic
+    sweeper writes each job's value as that bare text, which the job parses
+    again (#319): ``'true'`` reaches the task as True, ``'1'`` as 1, and
+    ``"it's"`` or a non-ASCII string does not parse; and it takes no null.
+    A comma sweep keeps a quoted element's quotes in its job's override and
+    takes a null. run() writes a keyword axis as ``choice(...)`` but for one
+    holding None, and turns it into a comma sweep only where its check of
+    the swept strings, which asks the field's type, finds one misread. This
+    is the sweep for an untyped key, which a run() keyword's advice is
+    (`_own_keyword_override`), and an axis holding None's own until that
+    check."""
+    if not _writes_choice(written):
+        quoted = [i for i, text in enumerate(written) if text.startswith("'")]
+        reads = _swept_strings_read([written[i] for i in quoted]) if quoted else []
+        keep = {
+            i
+            for i, (text, read) in zip(quoted, reads, strict=True)
+            if not (isinstance(read, str) and read == text)
+        }
+        if keep or "null" in written:
+            return _comma_sweep(written, keep)
+    return f"choice({','.join(written)})"
+
+
+def _comma_sweep(written: list[str], keep: set[int]) -> str:
+    """A comma sweep of the elements ``written`` whose jobs get what those
+    of ``choice(...)`` get, but for the elements at ``keep``, each of which
+    keeps its text as written, quotes and all, so its job gets the string
+    itself. Every other quoted element is written as the job text
+    ``choice()`` gives it, so its job's override is that text, and the empty
+    string keeps its quotes, as an empty element does not parse. Any other
+    element is written as it is: its job text is the same in either sweep.
+    A None element is ``null``, which ``choice()`` does not take."""
+    elements = list(written)
+    bare = [
+        i for i, text in enumerate(written) if text.startswith("'") and i not in keep
+    ]
+    if bare:
+        jobs = _choice_job_texts([written[i] for i in bare])
+        for i, (_, job) in zip(bare, jobs, strict=True):
+            if job:
+                elements[i] = job
+    return ",".join(elements)
+
+
+def _writes_choice(written: list[str]) -> bool:
+    """Whether the axis of elements ``written`` can only be swept through
+    Hydra's ``choice(...)``, so that a string misread there is refused and a
+    None fails to parse, where another axis is written as a comma sweep
+    (`_sweep_text`, `_comma_sweep`): an axis of one value, which a comma
+    sweep cannot hold (a lone value is a fixed override, no longer an axis),
+    and an axis holding ``${``. That one keeps its text, interpolation
+    escapes and all, where every reader of the sweep finds the ``${`` and
+    keys its cells by element (`_axis_coordinates`); a comma sweep would
+    write such an element's bare job text, ``$\\{...\\}``, in its place."""
+    return len(written) < 2 or any("${" in text for text in written)
 
 
 def _is_list_config(item: Any) -> bool:
@@ -273,17 +339,19 @@ def _swept_strings_read(written: list[str]) -> list[tuple[str, Any]]:
     again (#319): ``'true'`` reads back as ``True``, ``'1'`` as ``1``,
     ``"''"`` as ``''``, and ``"it's"`` or a non-ASCII string does not parse.
     This asks Hydra's own sweeper and parser rather than a copy of the
-    grammar: the job's text is what ``sweep_string_iterator`` gives the basic
-    sweeper. ``text`` is the element's text, not the Python one: a ``${``
-    string keeps main's escapes in both. One parse for the axis, then one
-    per job text not read before."""
+    grammar (`_choice_job_texts`). ``text`` is the element's text, not the
+    Python one: a ``${`` string keeps main's escapes in both. One parse for
+    the axis, then one per job text not read before."""
+    return [(text, _job_read(job)) for text, job in _choice_job_texts(written)]
+
+
+def _choice_job_texts(written: list[str]) -> list[tuple[str, str]]:
+    """For each element of a ``choice(...)`` sweep of the quoted strings
+    ``written``, ``(text, job)``: the string a fixed value of it gives, and
+    the text the basic sweeper writes into its job's override, which is
+    what ``sweep_string_iterator`` gives it."""
     sweep = _override_parser().parse_overrides([f"x=choice({','.join(written)})"])[0]
-    return [
-        (text, _job_read(job))
-        for text, job in zip(
-            sweep.value().list, sweep.sweep_string_iterator(), strict=True
-        )
-    ]
+    return list(zip(sweep.value().list, sweep.sweep_string_iterator(), strict=True))
 
 
 def _job_read(job: str) -> Any:
@@ -577,20 +645,30 @@ class _TargetDirs(multirun):
     (#319)."""
 
 
+#: How the refusal of swept strings says a string fails in its job however
+#: it is swept: it does not parse bare, and its field does not take it quoted.
+_NOT_TAKEN_HOW = "would fail in its job, quoted or not: its field does not take it"
+
+
 def _swept_strings_refusal(
     misread: list[tuple[str, str, list[str], bool, list[tuple[Any, str, bool]]]],
 ) -> str:
     """The refusal for swept strings that would not reach the task as
-    written (#319). ``misread`` holds, per axis, its name, its override key,
-    every value as written, whether ``target_job_dirs=`` built it, and each
-    misread value with how it would arrive and whether it would arrive as a
-    number, a bool or None.
+    written (#319): on an axis run() can only write as Hydra's ``choice()``
+    (`_writes_choice`), one of a single value or one holding ``${``, and on
+    any other, a string that does not parse bare, which its field does not
+    take as written either (`_NOT_TAKEN_HOW`).
+    ``misread`` holds, per axis, its name, its override key, every value as
+    written, whether ``target_job_dirs=`` built it, and each misread value
+    with how it would arrive and whether it would arrive as a number, a bool
+    or None.
 
     It names each axis with its first such values, then the ways out: the
-    raw comma sweep that keeps the quotes, written out whole, for an axis of
-    two values or more; the type a value reads as, when the task would get
-    one; and a fixed value for a one-value axis, which no comma sweep keeps
-    swept. A target job directory is told to move or be renamed."""
+    type a value reads as, when the task would get one; for a one-value
+    axis, a fixed value, which keeps its quotes, or a second value, which
+    makes the axis a comma sweep; for an axis holding ``${``, the other
+    strings swept apart from it. A target job directory is told to move or
+    be renamed, or to be targeted beside another."""
     shown = 5
 
     def listed(entries: list[str]) -> str:
@@ -605,20 +683,25 @@ def _swept_strings_refusal(
             for name, _, _, _, found in axes
         )
         parts.append(
-            f"these swept strings would not reach the task as written. {named} "
-            "multirun() sweeps through Hydra's choice(), which writes each "
-            "job's value without its quotes."
+            f"these swept strings would not reach the task as written. {named}"
         )
-        raws = [
-            f"{key}=" + ",".join(written)
-            for _, key, written, _, _ in axes
-            if len(written) > 1
-        ]
-        if raws:
+        if any(_writes_choice(written) for _, _, written, _, _ in axes):
             parts.append(
-                "Sweep the strings through a raw comma sweep instead, whose "
-                f"values keep their quotes: add {raws!r} to run()'s overrides= "
-                "list in place of the multirun argument."
+                "multirun() sweeps a single value, and an axis holding `${`, "
+                "through Hydra's choice(), which writes each job's value "
+                "without its quotes; it sweeps any other axis so that each job "
+                "gets its string as written."
+            )
+        rejecting = [
+            f"`{name}`"
+            for name, _, written, _, _ in axes
+            if not _writes_choice(written)
+        ]
+        if rejecting:
+            parts.append(
+                f"A field that does not take such a string ({', '.join(rejecting)}) "
+                "fails in its job however it is swept, as it does passed fixed: "
+                "sweep values the field takes."
             )
         if any(typed for *_, found in axes for _, _, typed in found):
             parts.append(
@@ -627,16 +710,29 @@ def _swept_strings_refusal(
         single = [f"`{name}`" for name, _, written, _, _ in axes if len(written) == 1]
         if single:
             parts.append(
-                f"A one-value sweep ({', '.join(single)}) has no such form: pass "
-                "the value fixed, which keeps its quotes (it is then not swept)."
+                f"A one-value sweep ({', '.join(single)}) can pass its value "
+                "fixed, which keeps its quotes (it is then not swept), or sweep "
+                "it with a second value."
+            )
+        mixed = [
+            f"`{name}`"
+            for name, _, written, _, _ in axes
+            if len(written) > 1 and _writes_choice(written)
+        ]
+        if mixed:
+            parts.append(
+                f"An axis holding `${{` ({', '.join(mixed)}) keeps its other "
+                "strings as written once they are swept on an axis of their own, "
+                "mapped to the interpolated value in the task."
             )
     for *_, targets, found in misread:
         if targets:
             parts.extend(
-                f"The target job directory {item!r} {how}: Hydra writes each "
-                "job's directory into its override without quotes. Move or "
-                "rename it so its path holds no character Hydra cannot write "
-                "unquoted (such as '#', a quote or a non-ASCII letter)."
+                f"The target job directory {item!r} {how}: Hydra writes a lone "
+                "target's directory into its job's override without quotes. "
+                "Target it beside another directory, or move or rename it so "
+                "its path holds no character Hydra cannot write unquoted (such "
+                "as '#', a quote or a non-ASCII letter)."
                 for item, how, _ in found
             )
     return " ".join(parts)
@@ -1128,18 +1224,19 @@ def _takes_param(fn, name: str) -> bool:
 def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None]:
     """How ``value``, given to run()'s own keyword ``name``, reaches a task
     that takes a ``name`` of its own: ``(override, None)``, the override
-    run() writes for it (``++name=...``, a `multirun` as its ``choice(...)``
-    sweep, any other value as one element), which Hydra hands each job as
-    exactly ``value``, or each of its elements; or ``(None, why)`` where
-    none of run()'s overrides would.
+    run() writes for it (``++name=...``, a `multirun` as its sweep
+    (`_sweep_text`), any other value as one element), which Hydra hands each
+    job as exactly ``value``, or each of its elements; or ``(None, why)``
+    where none of run()'s overrides would.
 
     Asked of Hydra's own parser and sweeper, as run() asks them of a swept
-    string (#319): ``choice()`` drops a swept string's quotes, so ``'INF'``
-    would reach its job as ``inf`` and ``'true'`` as True (run() refuses
-    such a sweep for any task parameter), and it takes no null. run()'s
-    other refusals of a sweep's values hold here too: a repeated value (two
-    cells would share one key) and ``'???'``, which OmegaConf reads as a
-    missing value."""
+    string (#319): a sweep is a comma sweep where ``choice(...)`` would not
+    hand a string over, but a one-value sweep can only be ``choice(...)``,
+    which drops a string's quotes, so ``'INF'`` would reach its job as
+    ``inf`` and ``'true'`` as True (run() refuses such a sweep for any task
+    parameter), and which takes no null. run()'s other refusals of a
+    sweep's values hold here too: a repeated value (two cells would share
+    one key) and ``'???'``, which OmegaConf reads as a missing value."""
     from hydra.errors import OverrideParseException
 
     from ._sweep_io import combo_key
@@ -1150,8 +1247,12 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
         return None, "OmegaConf reads the string '???' as a missing value"
     if swept and len({combo_key({name: v}) for v in intended}) < len(intended):
         return None, "it repeats a value, which would collapse two cells into one"
-    if swept and any(v is None for v in intended):
-        return None, "Hydra's choice(), the sweep run() writes, takes no null"
+    if (
+        swept
+        and any(v is None for v in intended)
+        and _writes_choice([_to_override_element(v) for v in value])
+    ):
+        return None, "Hydra's choice(), the sweep run() writes here, takes no null"
     try:
         override = f"++{name}={_override_value(value)}"
     except ValueError as error:  # a dict key Hydra cannot write
@@ -1169,8 +1270,9 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
             return None, f"{item!r} would not parse in its job"
         if not _same_element(read, item):
             return None, (
-                "Hydra's choice() writes each job's value without its quotes, "
-                f"so {item!r} would reach the task as {read!r}"
+                "Hydra's choice(), the sweep run() writes here, writes its "
+                f"job's value without its quotes, so {item!r} would reach "
+                f"the task as {read!r}"
                 if swept
                 else f"{item!r} would reach the task as {read!r}"
             )
@@ -5193,10 +5295,11 @@ class BaseWorkflow:
         coordinate is the swept value received by the job whose own
         override is the text the sweeper wrote for it (`_written_job_texts`;
         `_cell_override_texts`), where that keys otherwise than the element
-        as written: Hydra's choice() writes a string bare, so ``'1e3'``
-        reaches a ``str`` field as ``'1000.0'``, ``'null'`` reaches an
-        ``Optional[str]`` field as None, and a ``float`` field takes ``'1'``
-        as 1.0. The value is the one the job's record holds, whatever its
+        as written: a ``float`` field takes ``'1'`` as 1.0, and a raw
+        ``choice(...)`` sweep (or a keyword sweep run before #341) writes a
+        string bare, so there ``'1e3'`` reaches a ``str`` field as
+        ``'1000.0'`` and ``'null'`` an ``Optional[str]`` field as None. The
+        value is the one the job's record holds, whatever its
         type (an Enum's member as its record names it), else, for a job
         that died before its record, its config's. The cell is then the one
         its job, its record, the manifest and every view key it by. An
@@ -5794,6 +5897,9 @@ class BaseWorkflow:
         # is written, and whether `target_job_dirs=` built it, for the check
         # on swept strings below (#319).
         swept: list[tuple[str, str, list[Any], list[str], bool]] = []
+        # Where each keyword axis's override is in `launch_overrides`, for the
+        # check of swept strings to rewrite it.
+        axis_at: dict[str, int] = {}
 
         if overrides is not None:
             launch_overrides.extend(overrides)
@@ -5987,35 +6093,48 @@ class BaseWorkflow:
                         "distinct values, or add a separate axis (e.g. seed) for "
                         "repeat trials."
                     )
+                # A Hydra `choice(...)` sweep rather than a comma-joined
+                # string: `choice(...)` always yields a sweep, even of one
+                # element (so a length-1 multirun stays a swept dimension),
+                # and each element is serialized and quoted so that a value
+                # holding a comma, a space or '=' is not re-split by Hydra's
+                # override parser. The check of swept strings below turns an
+                # axis into a comma sweep where `choice()` would not hand a
+                # string to its job as written (#319).
+                written = [_to_override_element(item) for item in v]
                 # Hydra's `choice()` takes no null element (its arguments are
                 # typed), so an axis holding None failed with Hydra's parse
-                # error, in a dry run too, out of the grid count below. A
-                # comma sweep takes one, so the error names it; None inside a
-                # list or dict element is written as `null` there and runs.
-                if any(item is None for item in v):
-                    raw = ",".join(_to_override_element(item) for item in v)
+                # error, in a dry run too, out of the grid count below. It is
+                # written as a comma sweep (`_sweep_text`), which writes None
+                # as `null`, as it is written inside a list or dict element;
+                # the check below then writes its strings as `choice()`
+                # would, but those it would not hand over. One that can only
+                # be `choice()` (`_writes_choice`) is refused.
+                none = any(item is None for item in v)
+                if none and _writes_choice(written):
+                    raw = ",".join(written)
                     which = (
                         "a raw comma sweep"
                         if len(v) > 1
                         # A keyword None is refused by the type check above.
                         else "a raw override (a one-value axis is then fixed)"
                     )
+                    where = (
+                        "for an axis holding `${`" if len(v) > 1 else "for one value"
+                    )
                     raise ValueError(
                         f"`{k}` sweeps None, which Hydra's choice(), the sweep "
-                        f"`multirun` writes, does not accept. Pass it with "
-                        f"{which} in place of `{k}=multirun(...)`: "
+                        f"`multirun` writes {where}, does not accept. Pass it "
+                        f"with {which} in place of `{k}=multirun(...)`: "
                         f"`overrides=[{f'{prefix}{k}={raw}'!r}]`. Each value "
                         "then reaches its job as Hydra reads it there; a "
                         "quoted string keeps its quotes."
                     )
-                # Build a Hydra `choice(...)` sweep rather than a comma-joined
-                # string. `choice(...)` always yields a sweep – even for a
-                # single element (so length-1 multiruns remain swept dimensions)
-                # – and each element is serialized/quoted so that values
-                # containing commas, spaces, or '=' are not silently re-split by
-                # Hydra's override parser.
-                written = [_to_override_element(item) for item in v]
-                launch_overrides.append(f"{prefix}{k}=choice({','.join(written)})")
+                launch_overrides.append(
+                    f"{prefix}{k}="
+                    + (_sweep_text(written) if none else f"choice({','.join(written)})")
+                )
+                axis_at[k] = len(launch_overrides) - 1
                 swept.append(
                     (k, f"{prefix}{k}", list(v), written, isinstance(v, _TargetDirs))
                 )
@@ -6174,9 +6293,14 @@ class BaseWorkflow:
         # A string swept through `choice(...)` reaches its job without its
         # quotes: one that reads as another value ('true', '1', 'null')
         # reached the task as that value, and one Hydra cannot write unquoted
-        # ("it's", a non-ASCII name) failed inside the launch (#319). Both are
-        # refused here, after the duplicate checks (whose message names a
-        # value two cells share) and before the dry-run preview or any write.
+        # ("it's", a non-ASCII name) failed inside the launch (#319). An axis
+        # holding such a string is written as a comma sweep, which keeps its
+        # quotes (`_comma_sweep`), and its other elements as `choice()` writes
+        # them, so its every other job's override is what it was; only an
+        # axis that can only be `choice()` (`_writes_choice`: one value, or
+        # one holding `${`) is refused. Both after the duplicate checks
+        # (whose message names a value two cells share) and before the
+        # dry-run preview or any write, which read the sweep as rewritten.
         # Only a value written quoted can be misread, so an axis of numbers
         # parses nothing, and most sweeps stop at Hydra's parser. What reads
         # back differently is then asked of the config Hydra composes for the
@@ -6184,8 +6308,9 @@ class BaseWorkflow:
         # jobs (another writes them its own way), whether the key is a config
         # group (whose override must name an option), and what its field
         # makes of the value beside the string a fixed value gives (a `str`
-        # field turns 1 back into '1'). A raw `overrides=[...]` sweep is the
-        # user's own Hydra syntax and is left to Hydra.
+        # field turns 1 back into '1', so a `choice()` sweep that ran is kept
+        # as it was). A raw `overrides=[...]` sweep is the user's own Hydra
+        # syntax and is left to Hydra.
         # Hydra 1.4 substitutes only another group's choice (`${group}`) in a
         # config-group choice, and raises on a resolver (`${oc.env:X}`), which
         # 1.3 resolved (#392). Swept, the sweeper's check of the batch raised
@@ -6209,9 +6334,16 @@ class BaseWorkflow:
             }
             if resolving:
                 try:
+                    # Routed to mushin's launchers, as `launch` is: their
+                    # config holds fields the submitit plugin's does not
+                    # (`cells_per_job`).
                     _, groups, _ = _composed_for_launch(
                         self.eval_task_cfg,
-                        [o for o in launch_overrides if not _holds_resolver(o)],
+                        [
+                            o
+                            for o in _route_to_mushin_launchers(launch_overrides)
+                            if not _holds_resolver(o)
+                        ],
                         list(resolving),
                         to_dictconfig=to_dictconfig,
                         config_name=config_name,
@@ -6252,16 +6384,16 @@ class BaseWorkflow:
         odd = []
         for name, key, items, written, targets in swept:
             quoted = [
-                (item, text)
-                for item, text in zip(items, written, strict=True)
+                (i, item, text)
+                for i, (item, text) in enumerate(zip(items, written, strict=True))
                 if text.startswith("'")
             ]
             if not quoted:
                 continue
-            reads = _swept_strings_read([text for _, text in quoted])
+            reads = _swept_strings_read([text for _, _, text in quoted])
             values = [
-                (item, text, read)
-                for (item, _), (text, read) in zip(quoted, reads, strict=True)
+                (i, item, text, read)
+                for (i, item, _), (text, read) in zip(quoted, reads, strict=True)
                 if read is _UNPARSED or read != text
             ]
             if values:
@@ -6269,9 +6401,13 @@ class BaseWorkflow:
         misread = []
         if odd:
             try:
+                # Routed to mushin's launchers, as `launch` is: their config
+                # holds fields the submitit plugin's does not
+                # (`cells_per_job`), which composed unrouted failed here,
+                # for a sweep `launch` runs.
                 master, groups, swept_groups = _composed_for_launch(
                     self.eval_task_cfg,
-                    launch_overrides,
+                    _route_to_mushin_launchers(launch_overrides),
                     [name for name, *_ in odd],
                     to_dictconfig=to_dictconfig,
                     config_name=config_name,
@@ -6290,23 +6426,42 @@ class BaseWorkflow:
             # A copy per axis: a key's value written here must not reach
             # another axis's key below it (`model` and `model.width`).
             job_cfg = copy.deepcopy(master)
-            found = []
-            for item, text, read in values:
+            found, rejected = [], []
+            for i, item, text, read in values:
                 if read is _UNPARSED:
-                    found.append((item, "would not parse in its job", False))
+                    # A comma sweep keeps its quotes, unless its field does
+                    # not take the string either: then it fails in its job
+                    # however it is written, so it is refused here, before
+                    # anything is written, not inside the launch. Not on a
+                    # config group's own axis, whose option Hydra checks at
+                    # launch as it does a mistyped option name, nor for a key
+                    # under a swept group, which each job's option types
+                    # rather than the config composed here.
+                    if (
+                        not _writes_choice(written)
+                        and name not in groups
+                        and not any(
+                            name.startswith(f"{group}.") for group in swept_groups
+                        )
+                        and _job_value(job_cfg, name, text) is _NOT_TAKEN
+                    ):
+                        rejected.append((item, _NOT_TAKEN_HOW, False))
+                    found.append((i, item, "would not parse in its job", False))
                     continue
                 if name in groups:
-                    found.append((item, "would fail in its job", False))
+                    found.append((i, item, "would fail in its job", False))
                     continue
                 if any(name.startswith(f"{group}.") for group in swept_groups):
                     # Each job's option types what lies under a swept group,
                     # and the composed config holds only its default's: the
-                    # field is not judged, so nothing that ran is refused.
+                    # field is not judged, so nothing that ran is changed.
                     continue
                 as_swept = _job_value(job_cfg, name, read)
                 as_fixed = _job_value(job_cfg, name, text)
                 # A string the field does not take fails fixed too: the sweep
-                # is not what changes it.
+                # is not what changes it, and its job gets what `choice()`
+                # gave it (an `Optional[int]` field's 'null' is None there,
+                # where the string itself would fail).
                 if (
                     as_fixed is _NOT_TAKEN
                     or as_swept == as_fixed
@@ -6314,17 +6469,30 @@ class BaseWorkflow:
                 ):
                     continue
                 if as_swept is _NOT_TAKEN:
-                    found.append((item, "would fail in its job", False))
+                    found.append((i, item, "would fail in its job", False))
                 else:
                     found.append(
                         (
+                            i,
                             item,
                             f"would reach the task as {as_swept!r}",
                             not isinstance(as_swept, str),
                         )
                     )
-            if found:
-                misread.append((name, key, written, targets, found))
+            if _writes_choice(written):
+                if found:
+                    misread.append(
+                        (name, key, written, targets, [f[1:] for f in found])
+                    )
+            elif rejected:
+                misread.append((name, key, written, targets, rejected))
+            elif found or "null" in written:
+                # The strings found keep their quotes; every other element is
+                # written as `choice()` wrote it, so an axis holding None
+                # gives its strings what `choice()` would have.
+                launch_overrides[axis_at[name]] = (
+                    f"{key}={_comma_sweep(written, {f[0] for f in found})}"
+                )
         if misread:
             raise ValueError(_swept_strings_refusal(misread))
 
@@ -6389,11 +6557,11 @@ class BaseWorkflow:
         # The duplicate guard again, by the value each element reaches the
         # task as, which is its cell's coordinate (`_received_coordinates`),
         # after the cell-count gate, so a blown-up grid is refused before a
-        # value is read (round 14, M7). Hydra's choice()
-        # writes a swept string bare, so '1.5' and '1.50' both reach a `str`
-        # field as '1.5', and a typed field takes its own way what it is given
-        # (a `float` field '1' and '1.0' as 1.0): two cells, one value, so one
-        # cell's result would be lost. Read as run() reads a swept string: its
+        # value is read (round 14, M7). A typed field takes its own way what
+        # it is given (a `float` field '1' and '1.0' as 1.0), and a raw
+        # `choice(...)` sweep writes a string bare, so '1.5' and '1.50' both
+        # reach a `str` field as '1.5': two cells, one value, so one cell's
+        # result would be lost. Read as run() reads a swept string: its
         # job's text read back (`_job_read`), then what the field makes of it
         # (`_job_value`) in the config Hydra composes for the sweep, under the
         # basic sweeper, which writes the jobs so: every element of every axis
@@ -6413,9 +6581,11 @@ class BaseWorkflow:
         # value read as one cell, the last of its jobs, in every reader, as a
         # sweep that ran with two such values does.
         # After run()'s refusals of a swept '???' and of a swept string that
-        # would not reach the task as written, whose messages say more (a
-        # 'null' beside 'None' reaches the task as None, which keys as
-        # 'None'); and never comparing a '???', OmegaConf's marker of a
+        # a `choice()` axis would not hand over, whose messages say more, and
+        # after an axis holding such a string is written as a comma sweep, so
+        # each value is read as its job gets it (a 'null' beside 'None' then
+        # reaches the task as 'null', a cell of its own); and never comparing
+        # a '???', OmegaConf's marker of a
         # missing value, which a config reads as no value (None), not a value
         # two cells could share. Under a sweeper other than the basic one,
         # chosen by `sweeper=`, nothing is compared, and nothing composed
@@ -7431,8 +7601,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             this way, since ``sample=`` is run()'s: pass it as an override
             (``++sample=<value>`` in ``overrides``). When run() refuses a
             value given to such a keyword, its error gives the override to
-            pass, or says that none passes the value as written (a swept
-            string Hydra's sweeper would retype, such as ``'INF'``). When
+            pass, or says that none passes the value as written (a string
+            swept alone, which Hydra's ``choice()`` would retype, such as
+            ``multirun(["INF"])``). When
             it finds the task's parameter of that name unprovided, which a
             value equal to run()'s default also leaves it (``resume=False``,
             ``sample=None``: run() cannot tell them from no value), its
