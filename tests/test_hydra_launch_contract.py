@@ -24,6 +24,7 @@ from hydra.core.hydra_config import HydraConfig
 from hydra.types import RunMode
 from omegaconf import OmegaConf
 
+from _mutation_run import calls_are_trampolined
 from mushin import _hydra
 from mushin._hydra import (
     NODE_LIMIT_ENV,
@@ -443,8 +444,10 @@ def test_a_sweep_that_empties_its_dataclass_config_warns_naming_the_cause_and_fi
         assert fact in message, fact
     assert warning.category is UserWarning
     # Attributed to the line that called the launch, in this file: neither
-    # to `launch` itself nor to the test runner that called this test.
-    assert warning.filename == __file__
+    # to `launch` itself nor to the test runner that called this test. In a
+    # mutation run, mutmut's trampoline calls `launch`, and is that line.
+    if not calls_are_trampolined():
+        assert warning.filename == __file__
 
 
 # --- the sweep dir run() resolves before the launch ----------------------------------

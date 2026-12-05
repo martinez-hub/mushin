@@ -758,9 +758,18 @@ def _is_the_trampoline_guard(node: ast.AST) -> bool:
     )
 
 
+#: The comment that marks a check of a warning's location which holds in a
+#: mutation run too: it compares the location with the first frame outside
+#: mushin's package, read off the stack at the ``warnings.warn`` call, and
+#: there mutmut's trampoline is that frame.
+READ_OFF_THE_STACK = "# location read off the stack"
+
+
 def _unguarded_location_checks(source: str) -> list[int]:
-    """Lines comparing a warning's ``.filename`` outside the guard."""
+    """Lines comparing a warning's ``.filename`` outside the guard, other
+    than a comparison whose last line carries `READ_OFF_THE_STACK`."""
     tree = ast.parse(source)
+    text = source.splitlines()
     parents = {
         child: parent
         for parent in ast.walk(tree)
@@ -774,6 +783,8 @@ def _unguarded_location_checks(source: str) -> list[int]:
             isinstance(n, ast.Attribute) and n.attr == "filename"
             for n in ast.walk(node)
         ):
+            continue
+        if READ_OFF_THE_STACK in text[node.end_lineno - 1]:
             continue
         ancestor = node
         while ancestor in parents and not _is_the_trampoline_guard(ancestor):
@@ -792,8 +803,10 @@ def test_the_location_scan_finds_an_unguarded_check():
         "    if calls_are_trampolined():\n"
         "        assert (w.filename, w.lineno) == (__file__, 3)\n"
         "    assert {Path(w.filename).name for w in seen} == {'t.py'}\n"
+        f"    assert (w.filename, w.lineno) == outside[0]  {READ_OFF_THE_STACK}\n"
+        "    assert (w.filename, w.lineno) == outside[0]\n"
     )
-    assert _unguarded_location_checks(source) == [2, 6, 7]
+    assert _unguarded_location_checks(source) == [2, 6, 7, 9]
 
 
 @pytest.mark.parametrize("name", sorted(_script().LEGS))

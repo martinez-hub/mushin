@@ -360,7 +360,7 @@ def test_an_environment_that_overrides_an_argument_warns(
     (stack,) = stacks
     assert stack[0][0].startswith(package)  # warn's caller is mushin's
     outside = [frame for frame in stack if not frame[0].startswith(package)]
-    assert (warned.filename, warned.lineno) == outside[0]
+    assert (warned.filename, warned.lineno) == outside[0]  # location read off the stack
     if not calls_are_trampolined():
         assert (warned.filename, warned.lineno) == (__file__, line)
 

@@ -585,6 +585,6 @@ def test_the_deprecation_names_the_first_frame_outside_mushin(monkeypatch):
     assert record.category is DeprecationWarning
     outside = [frame for frame in stack if not frame[0].startswith(package)]
     assert stack[0][0].startswith(package)  # warn's caller is mushin's
-    assert (record.filename, record.lineno) == outside[0]
+    assert (record.filename, record.lineno) == outside[0]  # location read off the stack
     if not calls_are_trampolined():
         assert (record.filename, record.lineno) == (__file__, line)
