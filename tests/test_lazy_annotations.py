@@ -314,9 +314,18 @@ def test_a_script_task_a_parallel_launcher_cannot_send_stops_before_launch(tmp_p
 @lazy
 def test_without_a_top_level_cloudpickle_the_guard_asks_joblibs_copy(monkeypatch):
     """The dev group installs cloudpickle through submitit (#344); a user with
-    only joblib has just the copy joblib bundles, and the guard must ask it."""
-    pytest.importorskip("joblib.externals.cloudpickle")
+    only a joblib before 1.6 has just the copy that joblib bundles, and the
+    guard must ask it. joblib 1.6 and later bundle none (they depend on
+    cloudpickle), so there the top-level module stands in for the copy."""
+    pytest.importorskip("joblib")
     from mushin.workflows import _check_sent_by_value
+
+    try:
+        import joblib.externals.cloudpickle  # noqa: F401 - an earlier joblib's copy
+    except ImportError:
+        import cloudpickle
+
+        monkeypatch.setitem(sys.modules, "joblib.externals.cloudpickle", cloudpickle)
 
     # A script's task: cloudpickle sends a `__main__` function by value.
     namespace = {"__name__": "__main__"}
