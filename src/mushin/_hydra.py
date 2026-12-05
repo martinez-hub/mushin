@@ -1332,7 +1332,13 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
     a ``List[Opt]``'s, which takes no text on OmegaConf 2.3) whose type
     takes no mark in its fields either (a frozen dataclass, or an empty
     dict keyed by ``int`` or an ``Enum``, in it), whose fields then hold a
-    mark in none, or in some."""
+    mark in none, or in some. False, though, where none did under a
+    read-only parent (a field of a frozen dataclass: ``outer.opt`` of a
+    frozen ``outer``). No job takes an override there either: Hydra
+    refuses each with its own error, naming the read-only node, and the
+    launch fails with it, as with a dir that reads no config. Counted, the
+    key was refused instead, with advice to sweep its fields, which fails
+    the same way (#451)."""
     from omegaconf import OmegaConf, open_dict, read_write
 
     decoded = f"${{oc.decode:'{mark}'}}"
@@ -1367,7 +1373,22 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
         except Exception:  # noqa: BLE001 - the next form, or none fits
             continue
         return container and attempt is attempts[-1]
-    return container
+    return container and not _parent_read_only(cfg, key)
+
+
+def _parent_read_only(cfg: Any, key: str) -> bool:
+    """Whether the node holding ``key`` in ``cfg`` is read-only (a frozen
+    dataclass, or a node within one, which inherits the flag), as Hydra
+    finds it when it applies a job's override of ``key``; False where
+    ``cfg`` holds no such node."""
+    from omegaconf import OmegaConf
+
+    head = key.rpartition(".")[0]
+    try:
+        parent = OmegaConf.select(cfg, head) if head else cfg
+    except Exception:  # noqa: BLE001 - no node to read a flag off
+        return False
+    return OmegaConf.is_config(parent) and bool(OmegaConf.is_readonly(parent))
 
 
 def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:

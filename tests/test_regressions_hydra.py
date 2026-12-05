@@ -1020,6 +1020,81 @@ def test_a_dir_reading_no_config_runs_with_an_entry_without_placeholder_swept(
     assert dirs[0].parent.parent == (cwd / "runs" / "root").resolve()
 
 
+@dataclasses.dataclass(frozen=True)
+class _FrozenOuter:
+    opt: dict[str, Any] = dataclasses.field(default_factory=lambda: {"lr": 1})
+    opts: list[Any] = dataclasses.field(default_factory=lambda: [1])
+
+
+@dataclasses.dataclass
+class _HoldingFrozen:
+    outer: _FrozenOuter = dataclasses.field(default_factory=_FrozenOuter)
+    out: str = "x"
+
+
+class _Outer(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(outer, out):
+        return dict(val=1.0)
+
+
+#: A dict and a list field of a frozen dataclass, each swept as a raw
+#: override and as a keyword.
+_FROZEN_FIELD_SWEEPS = {
+    "outer.opt": ("outer.opt={lr:2},{lr:3}", [{"lr": 2}, {"lr": 3}]),
+    "outer.opts": ("outer.opts=[2],[3]", [[2], [3]]),
+}
+
+
+@pytest.mark.parametrize("spelling", ["${out}", "${mushin_regress_hash:${KEY}}"])
+@pytest.mark.parametrize("how", ["raw", "keyword"])
+@pytest.mark.parametrize("key", sorted(_FROZEN_FIELD_SWEEPS))
+def test_a_swept_field_of_a_frozen_dataclass_fails_with_hydras_error_whatever_the_dir(
+    tmp_path, key, how, spelling
+):
+    """A dict or list swept onto a field of a frozen dataclass (`outer.opt`
+    of `outer: Outer`), which no job can override, fails with Hydra's own
+    error, naming the read-only node, whether the working_dir reads the
+    sweep's config (another key, `${out}`, or a hash of the swept one) or
+    reads none: the same error, with the same cause, after the launch has
+    written the same files under the dir it names.
+
+    Regression: unreleased (#451): such a key takes no placeholder in the
+    sweep's config either, so a working_dir reading the config was refused
+    with mushin's "cannot place a placeholder" error, whose advice (sweep
+    the key's fields) fails with Hydra's error too, which it hid."""
+    from hydra.errors import ConfigCompositionException
+    from omegaconf.errors import ReadonlyConfigError
+
+    raw, values = _FROZEN_FIELD_SWEEPS[key]
+
+    def attempt(working_dir: str):
+        cwd = _fresh(tmp_path)
+        with pytest.MonkeyPatch.context() as mp, _test_resolvers(cwd):
+            mp.chdir(cwd)
+            with pytest.raises(ConfigCompositionException) as e:
+                if how == "raw":
+                    _Outer(_HoldingFrozen).run(overrides=[raw], working_dir=working_dir)
+                else:
+                    _Outer(_HoldingFrozen).run(
+                        **{key: multirun(values)}, working_dir=working_dir
+                    )
+        (named,) = (cwd / "runs").iterdir()
+        written = sorted(p.relative_to(named).as_posix() for p in named.rglob("*"))
+        return e.value, written
+
+    failed, written = attempt(f"runs/{spelling.replace('KEY', key)}")
+    expected, expected_written = attempt("runs/fixed")
+    assert isinstance(failed.__cause__, ReadonlyConfigError)
+    assert "Error merging override" in str(failed)
+    assert (type(failed), str(failed)) == (type(expected), str(expected))
+    assert (type(failed.__cause__), str(failed.__cause__)) == (
+        type(expected.__cause__),
+        str(expected.__cause__),
+    )
+    assert written == expected_written
+
+
 @dataclasses.dataclass
 class _TypedOptUnset:
     opt: _TypedOpt = MISSING
