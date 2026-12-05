@@ -3161,25 +3161,38 @@ def test_target_job_dirs_tells_a_file_from_a_missing_dir(tmp_path):
         W().run(target_job_dirs=[tmp_path / "gone"], working_dir=str(tmp_path / "s"))
 
 
-def test_a_target_job_dir_hydra_cannot_write_is_refused_before_launch(tmp_path):
+def test_a_lone_target_job_dir_hydra_cannot_write_is_refused_and_two_run(tmp_path):
     """The job directories are swept as strings, so one Hydra cannot write
     unquoted (a `#`, a non-ASCII name) failed inside the launch, after the
-    sweep directory was made; it is refused before (#319)."""
+    sweep directory was made. A lone one, which only `choice()` can sweep,
+    is refused before; beside another, it is written quoted, and its job
+    gets it as it is (#319)."""
     from mushin.workflows import MultiRunMetricsWorkflow
+
+    class First(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return dict(m=float(x))
+
+    got = []
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(job_dir):
+            got.append(job_dir)
             return dict(m=1.0)
 
-    plain, odd = tmp_path / "plain", tmp_path / "a#b"
-    plain.mkdir()
-    odd.mkdir()
-    with pytest.raises(
-        ValueError, match=r"target job directory '.*a#b' would not parse"
-    ):
-        W().run(target_job_dirs=[plain, odd], working_dir=str(tmp_path / "s"))
+    first = First()
+    first.run(x=multirun([1, 2]), working_dir=str(tmp_path / "a#b"))
+    odd = first.multirun_working_dirs
+    with pytest.raises(ValueError) as err:
+        W().run(target_job_dirs=odd[:1], working_dir=str(tmp_path / "s"))
+    message = str(err.value)
+    assert f"The target job directory {str(odd[0])!r} would not parse" in message
+    assert "Target it beside another directory" in str(err.value)
     assert not (tmp_path / "s").exists()
+    W().run(target_job_dirs=odd, working_dir=str(tmp_path / "t"))
+    assert sorted(map(str, got)) == sorted(map(str, odd))
 
 
 def test_the_target_job_dir_refusal_names_the_other_axes_too(tmp_path):
@@ -3197,7 +3210,7 @@ def test_the_target_job_dir_refusal_names_the_other_axes_too(tmp_path):
     with pytest.raises(ValueError) as err:
         W().run(
             target_job_dirs=[odd],
-            a=multirun(["true", "x"]),
+            a=multirun(["true"]),
             working_dir=str(tmp_path / "s"),
         )
     message = str(err.value)
@@ -3217,7 +3230,7 @@ def test_a_job_dir_parameter_swept_by_hand_gets_the_sweep_advice(tmp_path):
             return dict(m=1.0)
 
     with pytest.raises(ValueError) as err:
-        W().run(job_dir=multirun(["true", "x"]), dry_run=True)
+        W().run(job_dir=multirun(["true"]), dry_run=True)
     message = str(err.value)
     assert "`job_dir`: 'true' would reach the task as True." in message
     assert "target job directory" not in message

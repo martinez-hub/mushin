@@ -477,9 +477,10 @@ def _waits_given(override: str, tmp_path: Path) -> list:
 )
 @given(
     values=st.lists(
-        # Text that a sweep hands its task as written: Hydra's sweeper
-        # re-types some strings ("INF", "true"), which run() refuses for
-        # its own keywords; see the test below.
+        # Text that a sweep hands its task as written: a one-value sweep,
+        # written through Hydra's choice(), re-types some strings ("INF",
+        # "true"), which run() refuses for its own keywords; see the test
+        # below.
         st.integers(-5, 5)
         | st.text(string.ascii_letters, max_size=4).map(lambda t: f"w{t}"),
         min_size=1,

@@ -16,6 +16,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -76,6 +77,73 @@ def test_each_cell_runs_as_its_own_job(tmp_path):
     assert len(set(pids)) == 3  # a process per cell
     assert len(_job_dirs(wd)) == 3  # a job per cell, under the sweep
     assert (wd / "mushin_sweep_manifest.json").is_file()
+
+
+@pytest.mark.parametrize("cells_per_job", [1, 2])
+def test_a_swept_string_choice_misread_reaches_its_job_as_written(
+    tmp_path, cells_per_job
+):
+    """run() writes an axis of two or more holding a string `choice()`
+    would misread as a comma sweep, which keeps that string's quotes in its
+    job's override, and mushin's launcher composes each job from that text:
+    'true', '1', 'null', "it's", a non-ASCII string, '' and None reach their
+    jobs as written (#319), each cell composed in its own job, or in turn in
+    a job of several (`cells_per_job`)."""
+    values = ["1", "true", "null", "it's", "\u00e9", "", None]
+    config = dict(LOCAL["launcher_config"])
+    if cells_per_job > 1:
+        config["cells_per_job"] = cells_per_job
+    ds = tasks.seen_repr.run(
+        a=multirun(values),
+        working_dir=str(tmp_path / "s"),
+        launcher="submitit_local",
+        launcher_config=config,
+    )
+    assert [str(r) for r in ds["a_repr"].values] == [repr(v) for v in values]
+
+
+@dataclass
+class _TakesStr:
+    a: str = "z"
+
+
+class _StrTask(MultiRunMetricsWorkflow):
+    """Never launched: the test below is a dry run."""
+
+    @staticmethod
+    def task(a):
+        return dict(v=0.0)
+
+
+@pytest.mark.parametrize("launcher", ["submitit_local", "submitit_slurm"])
+@pytest.mark.parametrize(
+    "a",
+    [multirun(["1", "2"]), multirun(["true", "x"]), "${oc.env:MUSHIN_TEST_UNSET,x}"],
+    ids=["turned-back", "misread", "resolver"],
+)
+def test_the_checks_before_launch_compose_mushins_launcher(tmp_path, launcher, a):
+    """run()'s checks of a sweep's values compose its config as `launch`
+    does, routed to mushin's launcher, whose config takes `cells_per_job`,
+    which the submitit plugin's does not: that of a swept string Hydra's
+    `choice()` reads as another value, whether its `str` field turns it back
+    (`'1'`) or not (`'true'`, now a comma sweep), and, on Hydra 1.4, that of
+    a value holding a resolver.
+
+    Regression: released in 0.20.0 for the strings (#341 with #412),
+    unreleased for the resolver (#437). The checks composed the plugin's
+    launcher, so these sweeps failed before launch with Hydra's "Could not
+    override 'hydra.launcher.cells_per_job'"."""
+    summary = _StrTask(_TakesStr).run(
+        a=a,
+        working_dir=str(tmp_path / "s"),
+        launcher=launcher,
+        launcher_config={"timeout_min": 1, "cells_per_job": 2},
+        dry_run=True,
+    )
+    if isinstance(a, multirun):
+        assert summary["axes"] == {"a": list(a)}
+    else:
+        assert summary["fixed"] == {"a": a}
 
 
 def test_a_cell_that_raises_raises_its_own_error_by_default(tmp_path):

@@ -166,27 +166,37 @@ def _advised_overrides(message: str) -> list[str]:
     dry_run=st.booleans(),
 )
 @example(others=[1, "x"], at=0, dry_run=True)
+@example(others=[1, "x"], at=0, dry_run=False)
+@example(others=["null", "true", ""], at=1, dry_run=False)
 @example(others=[], at=0, dry_run=False)
-def test_a_swept_none_is_refused_naming_a_sweep_that_runs(
+def test_a_swept_none_reaches_its_job_or_is_refused_with_advice_that_runs(
     tmp_path, others, at, dry_run
 ):
-    """An axis holding None, anywhere and beside any values, is refused
-    before anything is written, a dry run included, and the raw override the
-    error names previews the same axis (or, for None alone, fixes it).
-    Regression: unreleased (39ebbe3, #438): Hydra's choice() takes no null,
-    so the sweep failed with Hydra's parse error, in a dry run too."""
+    """An axis holding None beside other values, anywhere among them, is a
+    comma sweep, which writes it ``null``: a dry run previews the axis as
+    given, and each job gets its own value, None included. None alone, which
+    only Hydra's choice() keeps swept, is refused before anything is
+    written, a dry run included, and the raw override the error names fixes
+    it. Regression: unreleased (39ebbe3, #438): Hydra's choice() takes no
+    null, so the sweep failed with Hydra's parse error, in a dry run too;
+    run() then refused every such axis, naming a raw comma sweep."""
     axis = [*others]
     axis.insert(min(at, len(axis)), None)
     wd = _fresh(tmp_path) / "s"
-    with pytest.raises(ValueError, match=r"`a` sweeps None") as refused:
-        _Echo().run(a=multirun(axis), working_dir=str(wd), dry_run=dry_run)
-    assert not wd.exists()
-    advice = _advised_overrides(str(refused.value))
-    preview = _Echo().run(overrides=advice, dry_run=True)
-    if len(axis) > 1:
-        assert preview["axes"] == {"a": axis}
-    else:
+    if len(axis) == 1:
+        with pytest.raises(ValueError, match=r"`a` sweeps None") as refused:
+            _Echo().run(a=multirun(axis), working_dir=str(wd), dry_run=dry_run)
+        assert not wd.exists()
+        preview = _Echo().run(
+            overrides=_advised_overrides(str(refused.value)), dry_run=True
+        )
         assert preview["fixed"] == {"a": None} and preview["axes"] == {}
+        return
+    if dry_run:
+        assert _Echo().run(a=multirun(axis), dry_run=True)["axes"] == {"a": axis}
+        return
+    _Echo().run(a=multirun(axis), working_dir=str(wd))
+    assert [_seen(wd, job)["a"] for job in range(len(axis))] == axis
 
 
 @_SHARED_TMP
@@ -1355,7 +1365,8 @@ _OWN_KEYWORDS = [
 ]
 
 #: Values a caller may mean for the task: numbers, bools, None, and strings,
-#: some of which Hydra's sweeper would hand a job retyped ('1', 'true', 'INF').
+#: some of which Hydra's choice(), the sweep of a single value, would hand a
+#: job retyped ('1', 'true', 'INF').
 _MEANT = (
     st.integers(-3, 3)
     | st.booleans()

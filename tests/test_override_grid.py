@@ -11,6 +11,7 @@ must be flattened.
 import collections
 import copy
 import dataclasses
+import enum
 import functools
 import json
 import re
@@ -22,6 +23,7 @@ from typing import Any, Optional
 import hypothesis.strategies as st
 import numpy as np
 import pytest
+import yaml
 from hypothesis import HealthCheck, example, given, settings
 from omegaconf import II, MISSING
 
@@ -112,29 +114,52 @@ class _WritesA(MultiRunMetricsWorkflow):
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry_run"])
-def test_a_swept_none_is_refused_before_anything_runs(tmp_path, dry_run):
+def test_a_swept_none_reaches_its_job(tmp_path, dry_run):
     """Hydra's choice() takes no null element, so an axis holding None failed
-    with Hydra's parse error, in a dry run too. It is refused before launch,
-    naming the raw comma sweep that takes it."""
+    with Hydra's parse error, in a dry run too; then run() refused it. An
+    axis of two or more holding None is a comma sweep, which writes it as
+    `null`: each job gets its value, and a dry run previews the axis."""
     wd = tmp_path / "s"
-    with pytest.raises(
-        ValueError,
-        match=re.escape("`a` sweeps None, which Hydra's choice()")
-        + ".*"
-        + re.escape("""overrides=["+a=null,1,'x'"]"""),
-    ):
-        _WritesA().run(a=multirun([None, 1, "x"]), working_dir=str(wd), dry_run=dry_run)
-    assert not wd.exists()
+    out = _WritesA().run(
+        a=multirun([None, 1, "x"]), working_dir=str(wd), dry_run=dry_run
+    )
+    if dry_run:
+        assert out["axes"] == {"a": [None, 1, "x"]}
+        assert not wd.exists()
+        return
+    got = [json.loads(Path(wd, d, "a.json").read_text()) for d in "012"]
+    assert got == [None, 1, "x"]
+    assert _job_overrides(tmp_path, got) == ["- +a=null\n", "- +a=1\n", "- +a=x\n"]
 
 
 def test_a_swept_none_alone_is_refused_with_advice_that_runs(tmp_path):
-    """A one-value axis is told to pass None as a raw override: a keyword
-    `a=None` is refused by run()'s type check, and the override runs."""
+    """A one-value axis is written as Hydra's choice(), which takes no null:
+    it is told to pass None as a raw override, since a keyword `a=None` is
+    refused by run()'s type check, and the override runs."""
     with pytest.raises(ValueError, match=re.escape("`overrides=['+a=null']`")):
         _WritesA().run(a=multirun([None]), working_dir=str(tmp_path / "s"))
     wd = tmp_path / "t"
     _WritesA().run(overrides=["+a=null"], working_dir=str(wd))
     assert json.loads(Path(wd, "0", "a.json").read_text()) is None
+
+
+def test_a_swept_none_beside_an_interpolation_is_refused_with_advice_that_runs(
+    tmp_path,
+):
+    """An axis holding `${` stays Hydra's choice() (`_writes_choice`), which
+    takes no null: it is refused before launch, naming the raw comma sweep,
+    which previews the same axis."""
+    with pytest.raises(ValueError) as refused:
+        _WritesA().run(a=multirun([None, "${now:%Y}"]), working_dir=str(tmp_path / "s"))
+    message = str(refused.value)
+    assert "`a` sweeps None, which Hydra's choice()" in message
+    assert "for an axis holding `${`" in message
+    assert not (tmp_path / "s").exists()
+    raw = "+a=null,'${now:%Y}'"
+    assert f"`overrides=[{raw!r}]`" in message
+    assert _WritesA().run(overrides=[raw], dry_run=True)["axes"] == {
+        "a": [None, "${now:%Y}"]
+    }
 
 
 def test_the_raw_sweep_the_refusal_names_runs(tmp_path):
@@ -307,25 +332,28 @@ def test_interpolations_with_backslashes_resolve_as_written(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     "values, shown",
     [
-        (["true", "x"], "'true' would reach the task as True"),
+        (["true"], "'true' would reach the task as True"),
         (["null"], "'null' would reach the task as None"),
-        (["1", "2"], "'1' would reach the task as 1, '2' would reach the task as 2"),
+        (["1"], "'1' would reach the task as 1"),
         (["1.5"], "'1.5' would reach the task as 1.5"),
-        (["x", "1e3"], "'1e3' would reach the task as 1000.0"),
+        (["1e3"], "'1e3' would reach the task as 1000.0"),
         (["''"], "\"''\" would reach the task as ''"),
         ([np.str_("1")], f"{np.str_('1')!r} would reach the task as 1"),
         (["it's"], '"it\'s" would not parse in its job'),
         (["r\u00e9sum\u00e9"], "'r\u00e9sum\u00e9' would not parse in its job"),
-        # An interpolation string is checked too, in the form it is written.
+        # An axis holding an interpolation stays choice(), and is checked in
+        # the form it is written.
         (["x", "${now:%Y}'s"], '"${now:%Y}\'s" would not parse in its job'),
+        (["1", "${now:%Y}"], "'1' would reach the task as 1"),
     ],
 )
 def test_a_swept_string_hydra_would_not_keep_is_refused(tmp_path, values, shown):
-    """``multirun`` sweeps through Hydra's ``choice()``, which writes each
-    job's value without its quotes: a string that reads as another value
-    reached the task as that value (its cell NaN, or keyed as the string), and
-    one Hydra cannot write unquoted failed inside the launch. Each is refused
-    before launch, a dry run included, naming it (#319)."""
+    """A one-value ``multirun``, and one holding ``${``, sweep through
+    Hydra's ``choice()``, which writes each job's value without its quotes:
+    a string that reads as another value reached the task as that value
+    (its cell NaN, or keyed as the string), and one Hydra cannot write
+    unquoted failed inside the launch. Each is refused before launch, a dry
+    run included, naming it (#319)."""
     with pytest.raises(ValueError, match=re.escape(f"`a`: {shown}")):
         _run(tmp_path, _Seen, a=multirun(values))
     assert not (tmp_path / "s").exists()
@@ -333,46 +361,79 @@ def test_a_swept_string_hydra_would_not_keep_is_refused(tmp_path, values, shown)
         _Seen().run(a=multirun(values), dry_run=True)
 
 
-def test_the_refusal_names_a_quoted_sweep_that_keeps_the_strings(tmp_path):
-    """The refusal's raw comma sweep keeps each value's quotes, so the strings
-    it names reach the task as written, each in its own cell (#319)."""
-    with pytest.raises(ValueError) as err:
-        _run(tmp_path, _Seen, a=multirun(["true", "it's", 2]))
-    raw = "+a='true','it\\'s',2"
-    assert f"add {[raw]!r} to run()'s overrides= list" in str(err.value)
-    wf = _run(tmp_path, _Seen, overrides=[raw])
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["true", "x"],
+        ["null", "None"],
+        ["1", "2"],
+        ["1.5", "1.50"],
+        ["x", "1e3"],
+        ["", "''"],
+        [np.str_("1"), np.str_("2")],
+        ["it's", 'say "hi"', "both ' and \""],
+        ["r\u00e9sum\u00e9", "\U0001f600", "a#b", "~", "tab\there"],
+        ["true", True, None, "null", 2],
+        [" lead", "trail ", "a\\b", "\\"],
+    ],
+)
+def test_a_swept_string_reaches_the_task_as_written(tmp_path, values):
+    """An axis of two or more holding a string Hydra's choice() would write
+    bare, to be read back as another value or not parsed, is a comma sweep,
+    which keeps that string's quotes in its job's override: each reaches the
+    task as written, in its own cell, and its job reads its override back as
+    that value (#319). Before, run() refused them, naming a raw comma
+    sweep."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    wf = _run(tmp_path, _Seen, a=multirun(values))
     ds = wf.to_xarray()
-    assert [str(r) for r in ds["a_repr"].values] == [repr("true"), repr("it's"), "2"]
+    assert [str(r) for r in ds["a_repr"].values] == [repr(_plain(v)) for v in values]
+    parser = OverridesParser.create()
+    for n, value in enumerate(values):
+        (job,) = yaml.safe_load(
+            (tmp_path / "s" / str(n) / ".hydra" / "overrides.yaml").read_text()
+        )
+        assert job.startswith("+a=")
+        read = parser.parse_overrides([job])[0].value()
+        assert type(read) is type(_plain(value)) and read == _plain(value)
 
 
-def test_the_refusal_names_every_axis_and_shortens_a_long_list(tmp_path):
-    """Every refused axis is named, a long one with its first values, and the
-    raw sweep is written out whole: one cut short would not parse (#319)."""
-    values = [str(i) for i in range(8)]
-    with pytest.raises(ValueError) as err:
-        _run(tmp_path, _Seen, a=multirun(values), b=multirun(["x", "null"]))
-    message = str(err.value)
-    assert "`a`: '0' would reach the task as 0" in message
-    assert "'4' would reach the task as 4, and 3 more." in message
-    assert "`b`: 'null' would reach the task as None." in message
-    raws = ["+a=" + ",".join(f"'{v}'" for v in values), "+b='x','null'"]
-    assert f"add {raws!r} to run()'s overrides= list" in message
-    assert "passed as that type" in message
+def _plain(value):
+    """``value`` as its job's config holds it: a NumPy string as its str."""
+    return str(value) if isinstance(value, np.str_) else value
 
 
 def test_a_one_value_sweep_is_told_to_pass_the_value_fixed(tmp_path):
     """A one-value comma "sweep" is a fixed value, which would drop the axis,
-    so a one-value axis is offered the fixed value and the dimension it can
-    keep; a value that does not parse is not offered a type (#319)."""
+    so a one-value axis stays choice() and is offered the fixed value, which
+    keeps its quotes, or a second value; a value that does not parse is not
+    offered a type (#319)."""
     with pytest.raises(ValueError) as err:
         _run(tmp_path, _Seen, a=multirun(["it's"]))
     message = str(err.value)
     assert (
-        "A one-value sweep (`a`) has no such form: pass the value fixed, which "
-        "keeps its quotes (it is then not swept)." in message
+        "A one-value sweep (`a`) can pass its value fixed, which keeps its "
+        "quotes (it is then not swept), or sweep it with a second value." in message
     )
     assert "overrides=" not in message
     assert "passed as that type" not in message
+
+
+def test_the_refusal_names_every_axis_and_shortens_a_long_list(tmp_path):
+    """Every refused axis is named, a long one with its first values, each
+    with its way out: a long axis holds `${`, which keeps it choice(), and
+    is told to sweep its other strings apart (#319)."""
+    values = [str(i) for i in range(8)] + ["${now:%Y}"]
+    with pytest.raises(ValueError) as err:
+        _run(tmp_path, _Seen, a=multirun(values), b=multirun(["null"]))
+    message = str(err.value)
+    assert "`a`: '0' would reach the task as 0" in message
+    assert "'4' would reach the task as 4, and 3 more." in message
+    assert "`b`: 'null' would reach the task as None." in message
+    assert "A one-value sweep (`b`)" in message
+    assert "An axis holding `${` (`a`)" in message
+    assert "passed as that type" in message
 
 
 @pytest.mark.parametrize(
@@ -415,6 +476,14 @@ def _written_by_choice(key, values):
 # `Optional[str]`, not `str | None`: hydra-zen types a field annotated
 # `str | None` as Any, which keeps what Hydra reads.
 OPTIONAL_STR = Optional[str]  # noqa: UP045
+OPTIONAL_INT = Optional[int]  # noqa: UP045
+OPTIONAL_FLOAT = Optional[float]  # noqa: UP045
+OPTIONAL_BOOL = Optional[bool]  # noqa: UP045
+
+
+class _Color(enum.Enum):
+    RED = 1
+    BLUE = 2
 
 
 def _typed(type_, default):
@@ -436,14 +505,26 @@ def _typed(type_, default):
         (int, 0, ["1", "2"], ["1", "2"]),
         # A NaN is the same value swept and fixed, though never equal.
         (float, 0.0, ["nan", "1.5"], ["nan", "1.5"]),
+        # What the field does not take as the string, it takes as what
+        # `choice()` writes, as on main: `null` as None, 1 as an Enum's value.
+        (OPTIONAL_INT, None, ["null", "1"], ["None", "1"]),
+        (OPTIONAL_FLOAT, None, ["null", "1.5"], ["None", "1.5"]),
+        (OPTIONAL_BOOL, None, ["null", "true"], ["None", "True"]),
+        (_Color, _Color.RED, ["1", "2"], [repr(_Color.RED), repr(_Color.BLUE)]),
     ],
 )
 def test_a_string_the_typed_field_turns_back_runs_as_before(
     tmp_path, type_, default, values, task_got
 ):
     """The job's config is the second reader: a `str` field turns Hydra's 1
-    back into '1', and an `int` field takes '1' as 1 whether swept or fixed,
-    so these reach the task as on main, each override as it was (#319)."""
+    back into '1', an `int` field takes '1' as 1 whether swept or fixed, and
+    a field that does not take the string fixed (an `Optional[int]` field's
+    'null', an Enum field's '1') fails there too, so these reach the task as
+    on main, each override as it was, a `choice()` sweep (#319).
+
+    Regression: unreleased (the review of the comma sweeps): every axis of
+    two or more was a comma sweep, whose quoted 'null' an `Optional[int]`
+    field rejects, so sweeps that ran on main failed at launch."""
     # The dry run's preview reads the grid's fixed values after the check.
     summary = _typed(type_, default)().run(a=multirun(values), dry_run=True)
     assert summary["axes"]["a"] == values
@@ -453,27 +534,68 @@ def test_a_string_the_typed_field_turns_back_runs_as_before(
     assert [str(r) for r in wf.to_xarray()["a_repr"].values] == task_got
     prefix = "+" if default is None else ""
     assert _job_overrides(tmp_path, values) == _written_by_choice(prefix + "a", values)
+    spec = yaml.safe_load((tmp_path / "s" / "multirun.yaml").read_text())
+    assert spec["hydra"]["overrides"]["task"] == [
+        f"{prefix}a=choice(" + ",".join(f"'{v}'" for v in values) + ")"
+    ]
 
 
 @pytest.mark.parametrize(
-    "type_, default, values, shown",
+    "type_, default, values",
     [
-        (str, "x", ["true", "x"], "'true' would reach the task as 'True'"),
-        (str, "x", ["x", "1e3"], "'1e3' would reach the task as '1000.0'"),
-        (str, "x", ["null", "x"], "'null' would fail in its job"),
-        (OPTIONAL_STR, None, ["null", "x"], "'null' would reach the task as None"),
-        (str, "x", ["it's", "x"], '"it\'s" would not parse in its job'),
+        (OPTIONAL_INT, None, ["null", "it's"]),
+        (int, 0, ["it's", 1]),
+        (bool, False, ["\u00e9", True]),
+        (_Color, _Color.RED, ["~", "1"]),
     ],
 )
-def test_a_string_the_typed_field_still_changes_is_refused(
-    tmp_path, type_, default, values, shown
+def test_a_string_no_sweep_hands_its_field_is_refused_before_launch(
+    tmp_path, type_, default, values
 ):
-    """What the field still changes is refused, as it arrives (#319)."""
-    with pytest.raises(ValueError, match=re.escape(f"`a`: {shown}")):
+    """A string that does not parse bare, which its field does not take as
+    the string either, fails in its job however it is swept, as it does
+    passed fixed: it is refused before launch, as it was before comma
+    sweeps, and nothing is written, though a comma sweep would keep its
+    quotes (#319).
+
+    Regression: unreleased (the second review of the comma sweeps): such a
+    string was written quoted, and the field's rejection raised out of
+    run() inside the launch, after multirun.yaml was written."""
+    with pytest.raises(ValueError) as refused:
         _typed(type_, default)().run(
             a=multirun(values), working_dir=str(tmp_path / "s")
         )
+    message = str(refused.value)
+    odd = next(v for v in values if isinstance(v, str) and v not in ("null", "1"))
+    assert (
+        f"`a`: {odd!r} would fail in its job, quoted or not: its field does not "
+        "take it." in message
+    )
+    assert "A field that does not take such a string (`a`)" in message
+    assert "choice()" not in message
     assert not (tmp_path / "s").exists()
+
+
+@pytest.mark.parametrize(
+    "type_, default, values, task_got",
+    [
+        (str, "x", ["true", "x"], ["'true'", "'x'"]),
+        (str, "x", ["x", "1e3"], ["'x'", "'1e3'"]),
+        (str, "x", ["null", "x"], ["'null'", "'x'"]),
+        (OPTIONAL_STR, None, ["null", "x"], ["'null'", "'x'"]),
+        (str, "x", ["it's", "x"], ['"it\'s"', "'x'"]),
+    ],
+)
+def test_a_typed_field_gets_each_swept_string_as_written(
+    tmp_path, type_, default, values, task_got
+):
+    """What a typed field still changed when choice() wrote the string bare
+    ('true' as 'True', '1e3' as '1000.0', 'null' as None or a failure, "it's"
+    not parsed) run() refused; a comma sweep hands the field the string as
+    written, which it keeps (#319)."""
+    wf = _typed(type_, default)()
+    wf.run(a=multirun(values), working_dir=str(tmp_path / "s"))
+    assert [str(r) for r in wf.to_xarray()["a_repr"].values] == task_got
 
 
 def test_a_value_only_the_sweep_gives_the_field_is_not_refused():
@@ -491,15 +613,19 @@ def test_a_value_only_the_sweep_gives_the_field_is_not_refused():
 
 def test_a_field_to_dictconfig_untypes_is_checked_as_untyped(tmp_path):
     """`to_dictconfig=True` stores the config without its types, so a `str`
-    field keeps what Hydra reads (1 for '1'): refused, as for an untyped key
-    (#319)."""
+    field keeps what Hydra reads (1 for '1'): a one-value axis, which
+    choice() writes bare, is refused, as for an untyped key (#319); a comma
+    sweep reaches it as written."""
     with pytest.raises(
         ValueError, match=re.escape("`a`: '1' would reach the task as 1")
     ):
         _typed(str, "x")().run(
-            a=multirun(["1", "2"]), to_dictconfig=True, working_dir=str(tmp_path / "s")
+            a=multirun(["1"]), to_dictconfig=True, working_dir=str(tmp_path / "s")
         )
     assert not (tmp_path / "s").exists()
+    wf = _typed(str, "x")()
+    wf.run(a=multirun(["1", "2"]), to_dictconfig=True, working_dir=str(tmp_path / "t"))
+    assert [str(r) for r in wf.to_xarray()["a_repr"].values] == ["'1'", "'2'"]
 
 
 @pytest.mark.config_group("m319")
@@ -573,8 +699,10 @@ def test_a_sweeper_the_defaults_list_names_is_left_to_write_its_jobs():
 @pytest.mark.config_group("g319")
 def test_a_config_group_option_hydra_retypes_would_fail(tmp_path, restore_config_group):
     """A config group's override names an option, which must be a string:
-    an option named '1' would fail in its job, and passing it as a number
-    fails too, so that advice is not given (#319)."""
+    swept alone, through choice(), which writes it bare, an option named '1'
+    would fail in its job, and passing it as a number fails too, so that
+    advice is not given (#319). Swept beside another, the comma sweep keeps
+    its quotes, and the job loads that option."""
     from hydra.core.config_store import ConfigStore
     from hydra_zen import make_config
 
@@ -589,19 +717,23 @@ def test_a_config_group_option_hydra_retypes_would_fail(tmp_path, restore_config
 
     with pytest.raises(ValueError) as err:
         W(make_config(g319=None)).run(
-            g319=multirun(["small", "1"]), working_dir=str(tmp_path / "s")
+            g319=multirun(["1"]), working_dir=str(tmp_path / "s")
         )
     message = str(err.value)
     assert "`g319`: '1' would fail in its job." in message
     assert "passed as that type" not in message
     assert not (tmp_path / "s").exists()
+    wf = W(make_config(g319=None))
+    wf.run(g319=multirun(["small", "1"]), working_dir=str(tmp_path / "t"))
+    assert wf.to_xarray()["v"].values.tolist() == [5.0, 1.0]
 
 
 def test_a_str_field_gets_no_advice_to_pass_a_type(tmp_path):
     """A `str` field turns Hydra's True into 'True', not 'true', and passing
-    True does the same: only the raw comma sweep is offered (#319)."""
+    True does the same: a one-value axis is offered only the fixed value or
+    a second one (#319)."""
     with pytest.raises(ValueError) as err:
-        _typed(str, "x")().run(a=multirun(["true", "x"]), dry_run=True)
+        _typed(str, "x")().run(a=multirun(["true"]), dry_run=True)
     message = str(err.value)
     assert "'true' would reach the task as 'True'" in message
     assert "passed as that type" not in message
@@ -612,29 +744,39 @@ def test_a_str_field_gets_no_advice_to_pass_a_type(tmp_path):
 )
 def test_another_sweeper_is_left_to_write_its_jobs(how):
     """The check models Hydra's basic sweeper; another sweeper writes its
-    jobs its own way, so its sweep is not refused (#319)."""
-    summary = _Seen().run(a=multirun(["true", "x"]), dry_run=True, **how)
-    assert summary["axes"]["a"] == ["true", "x"]
+    jobs its own way, so its sweep is not refused (#319). The basic one,
+    chosen by name, is checked."""
+    summary = _Seen().run(a=multirun(["true"]), dry_run=True, **how)
+    assert summary["axes"]["a"] == ["true"]
     with pytest.raises(ValueError, match="would reach the task as True"):
-        _Seen().run(a=multirun(["true", "x"]), dry_run=True, sweeper="basic")
+        _Seen().run(a=multirun(["true"]), dry_run=True, sweeper="basic")
 
 
 def test_only_values_written_as_strings_are_read_back(monkeypatch):
     """The check reads back only the values written quoted, one call per
-    axis: an axis of numbers costs it nothing (#319)."""
+    axis, and an axis it keeps is written with no other read: an axis of
+    numbers costs it nothing (#319)."""
     import mushin.workflows as w
 
-    seen = []
+    seen, written = [], []
 
-    def read(written):
-        seen.append(written)
-        return [(text[1:-1], text[1:-1]) for text in written]
+    def read(texts):
+        seen.append(texts)
+        return [(text[1:-1], text[1:-1]) for text in texts]
+
+    choice_job_texts = w._choice_job_texts
+
+    def jobs(texts):
+        written.append(texts)
+        return choice_job_texts(texts)
 
     monkeypatch.setattr(w, "_swept_strings_read", read)
+    monkeypatch.setattr(w, "_choice_job_texts", jobs)
     _Seen().run(a=multirun(list(range(1000))), b=multirun([True, 1.5]), dry_run=True)
-    assert seen == []
+    assert seen == written == []
     _Seen().run(a=multirun(["x", 1, "y"]), dry_run=True)
     assert seen == [["'x'", "'y'"]]
+    assert written == []
 
 
 def test_the_config_is_composed_once_for_each_check_that_reads_it(monkeypatch):
@@ -663,7 +805,7 @@ def test_the_config_is_composed_once_for_each_check_that_reads_it(monkeypatch):
     assert calls == [["a", "b"]]
     calls.clear()
     with pytest.raises(ValueError, match="would reach the task as True"):
-        _Seen().run(a=multirun(["x", "y"]), b=multirun(["true", "z"]), dry_run=True)
+        _Seen().run(a=multirun(["x", "y"]), b=multirun(["true"]), dry_run=True)
     assert calls == [["b"]]
 
 

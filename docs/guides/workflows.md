@@ -254,27 +254,40 @@ list of values, and every combination is one cell.
   as one, so a dict swept onto its key is not refused.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
-- **A swept string that would not reach the task as written** is refused
-  before launch. `multirun` sweeps through Hydra's `choice()`, which writes
-  each job's value without its quotes, so `"true"`, `"null"` or `"1"` would
-  reach the task as `True`, `None` or `1`, and a string such as `"it's"` or a
-  non-ASCII one would not parse in its job. A field the composed config
-  types `str` turns some back (`"1"` arrives as `"1"`), and those still run;
-  `to_dictconfig=True` drops those types. To sweep the strings, use a raw
-  comma sweep, whose values keep their quotes, in place of
-  `flag=multirun(...)`: the error names it, such as
-  `overrides=["+flag='true','false'"]`. Each job's override then holds the
-  quotes too, its `override_dirname` among them. A raw `choice(...)` drops
-  them like `multirun`. You can also sweep the values as the type they read
-  as (`multirun([True, False])`), or pass a single one as a fixed value
-  (`flag="true"`). Under a sweeper other than Hydra's basic one, chosen with
-  `sweeper=` or in the config's defaults list, nothing is refused: that
-  sweeper writes its jobs its own way. The string `"???"` is refused under
+- **A swept string reaches the task as written.** `multirun` sweeps through
+  Hydra's `choice()`, which writes each job's value without its quotes, so
+  `"true"`, `"null"` or `"1"` would reach the task as `True`, `None` or `1`,
+  and `"it's"` or a non-ASCII string would not parse in its job. A field the
+  composed config types `str` turns some back (`"1"` arrives as `"1"`), and
+  a field that does not take the string itself gets what `choice()` writes
+  (an `Optional[int]` field's `"null"` arrives as `None`, as it always
+  did); `to_dictconfig=True` drops those types. Where a string would not
+  reach the task as written, an axis of two or more values is written as a
+  Hydra comma sweep instead, which keeps that string's quotes in its job's
+  override (`flag='true'`, its `override_dirname` among them), and its other
+  values as `choice()` writes them, so the string reaches the task as
+  itself. An axis holding `None`, which `choice()` does not take, is a comma
+  sweep too, and its jobs get `None` as `None`. Every other sweep is written
+  as before. A string that does not parse unquoted, which its field does not
+  take as a string either (`"it's"` on an `int` field), would fail in its
+  job however it is swept, so it is still refused before launch. An axis of
+  one value (a comma sweep of one is a fixed value) or
+  one holding `${` can only be swept through `choice()`: there such a string
+  is refused before launch, and the error gives the way out: pass a
+  one-value sweep's string as a fixed value (`flag="true"`) or sweep it with
+  a second value, sweep the other strings of a `${` axis on an axis of their
+  own, or sweep the values as the type they read as
+  (`multirun([True, False])`). `None` on such an axis is refused too; the
+  error names a raw override that takes it, such as `overrides=["+x=null"]`.
+  A raw `overrides=[...]` sweep is your own Hydra syntax: a raw comma sweep
+  keeps its quotes, and a raw `choice(...)` drops them. Under a sweeper
+  other than Hydra's basic one, chosen with `sweeper=` or in the config's
+  defaults list, no swept string is refused or rewritten: that sweeper
+  writes its jobs its own way from the `choice()` it is handed (a comma
+  sweep for an axis holding `None`). The string `"???"` is refused under
   any sweeper: OmegaConf reads it as a missing value wherever a config holds
-  it, so its cell would run with the key unset. `None` is refused as a swept
-  value too, because Hydra's `choice()` takes no null; the error names the
-  raw comma sweep that does (`overrides=["+x=null,1"]`). `None` inside a
-  swept list or dict runs.
+  it, so its cell would run with the key unset. `None` inside a swept list
+  or dict runs.
 - **A cell is named by the value its job received.** A typed field converts
   what it is given (a `float` field takes `multirun([1, 2])` as `1.0` and
   `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
