@@ -13,7 +13,14 @@ import re
 import sys
 import uuid
 from collections import UserList, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from inspect import getattr_static
 from pathlib import Path
 from typing import (
@@ -44,6 +51,9 @@ from ._hydra import (
     job_context,
     job_return_value,
     launch,
+    names_group,
+    no_hydra_config,
+    search_path_plugins,
     subdir_depth,
     sweep_dir,
     zen_resolves,
@@ -397,35 +407,194 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
-def _dict_swept_onto_a_group(overrides: list[str]) -> str | None:
+def _dict_swept_onto_a_group(
+    cfg: Any,
+    overrides: list[str],
+    groups: Collection[str],
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> str | None:
     """Why `run()` refuses the sweep ``overrides``, its override strings,
-    where one gives a config group's key a dict (`_names_config_group`),
-    from a keyword or a raw sweep (`_sweep_job_texts`, each element as its
-    job reads it); else None."""
-    for raw in overrides:
-        key = _override_parser().parse_overrides([raw])[0].get_key_element()
-        group = key.split("+")[-1].split("@")[0]  # `model@pkg` is `model`
-        if not _names_config_group(group):
-            continue
-        for _, texts in _sweep_job_texts([raw]).values():
-            given = [r for r in map(_job_read, texts) if isinstance(r, dict)]
-            if given:
-                field = next((str(f) for d in given for f in d), "width")
-                return (
-                    f"`{group}` is a config group, and its sweep gives it a "
-                    f"dict ({given[0]!r}). Where an option of the group is "
-                    "chosen (by the defaults list, by another option's "
-                    "defaults, or by another override), a dict merges into "
-                    "that option and is named by it, so two such dicts, or "
-                    "one beside that option, would be one cell; mushin "
-                    "cannot tell before launch whether one will be, so it "
-                    "refuses a dict on any group's key. "
-                    f"Sweep the option's fields instead (`{group}.{field}="
-                    "multirun([...])`), or store each dict as an option of "
-                    f"the group (`ConfigStore.instance().store(group="
-                    f"{group!r}, name=..., node=...)`) and sweep their names."
-                )
+    where one sweeps a dict onto a config group's key (one of ``groups``,
+    `_config_groups`), from a keyword or a raw sweep (`_sweep_job_texts`,
+    each element as its job reads it), and the dict's job chooses an option
+    of that group; else None.
+
+    A dict on a group's key is a value, not an option: Hydra merges it into
+    the node the key names and chooses nothing by it. Where its job chooses
+    an option of the group, the dict merges into that option, and every
+    reader names the cell by the option (`_swept_combo`, from the job's
+    ``runtime.choices``), so two such dicts, or one beside that option, are
+    one cell, one job's result lost. Where its job chooses none, the cell
+    is named by the value its job received, and the sweep runs (#449).
+
+    An option is chosen by the task config's defaults list, by another
+    option's defaults (an `experiment` choosing `/model`) or by another
+    override, fixed or swept (`+model=small`, `+experiment=e1`): refusing
+    only the first let the others collapse silently (round 18), and none of
+    them can be read off the overrides. So each dict's jobs are composed
+    as Hydra composes them, and their ``hydra.runtime.choices`` read
+    (`_composed_choices`): the sweep's own config, which leaves every swept
+    override out, with each of its other config-group axes set in turn to
+    each option it sweeps, as each job has one. Only a sweep that gives a
+    group's key a dict composes anything. A config that does not compose
+    is not refused: `launch` composes it from the same overrides and fails
+    there, saying why, and a dry run previews it, as the duplicate guard
+    leaves it; a combination of options that does not compose fails in its
+    jobs, so no dict runs in it."""
+    import itertools
+
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    # Each grid axis: where it is in `overrides`, its key as written
+    # (`+experiment`), its name, and each element's text in its job.
+    axes = [
+        (at, key, name, texts)
+        for at, raw in enumerate(overrides)
+        for name, (key, texts) in _sweep_job_texts([raw]).items()
+    ]
+
+    def group_of(name: str) -> str:
+        return name.split("@")[0]  # `model@pkg` is `model`
+
+    dicts = [
+        (at, name, given)
+        for at, _, name, texts in axes
+        if group_of(name) in groups
+        and (given := [r for r in map(_job_read, texts) if isinstance(r, dict)])
+    ]
+    if not dicts:
+        return None
+    try:
+        with _composed_choices(
+            cfg,
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as choices_of:
+            for at, name, given in dicts:
+                # What each other group axis sets in a dict's jobs: each
+                # option it sweeps, and nothing where it sweeps a dict too
+                # (its override left a sweep, which the compose skips).
+                picks = []
+                for other, key, other_name, texts in axes:
+                    if other == at or group_of(other_name) not in groups:
+                        continue
+                    reads = [_job_read(text) for text in texts]
+                    options = [
+                        (other, f"{key}={text}")
+                        for text, read in zip(texts, reads, strict=True)
+                        if not isinstance(read, dict)
+                    ]
+                    if len(options) < len(texts):
+                        options.append(None)
+                    picks.append(options)
+                for combo in itertools.product(*picks):
+                    job = list(overrides)
+                    for other, text in filter(None, combo):
+                        job[other] = text
+                    chosen = (choices_of(job) or {}).get(name)
+                    if chosen is not None:
+                        return _dict_on_a_chosen_group(
+                            group_of(name),
+                            given,
+                            chosen,
+                            [text for _, text in filter(None, combo)],
+                        )
+    except (HydraException, OmegaConfBaseException):
+        # Hydra cannot be set up for the config (one OmegaConf cannot hold),
+        # which `launch` stores alike, and fails on.
+        return None
     return None
+
+
+def _dict_on_a_chosen_group(
+    group: str, given: list[dict], chosen: Any, where: list[str]
+) -> str:
+    """The refusal of `_dict_swept_onto_a_group`: the dicts ``given`` swept
+    onto the config group ``group``, whose option ``chosen`` their job
+    chooses, in the jobs that the other axes' overrides ``where`` set (in
+    every job, where there are none)."""
+    field = next((str(f) for d in given for f in d), "width")
+    within = ", ".join(f"`{text}`" for text in where)
+    return (
+        f"`{group}` is a config group, and its sweep gives it a dict "
+        f"({given[0]!r}), which merges into the option {chosen!r} that its "
+        "job chooses of the group (by the defaults list, by another option's "
+        "defaults or by another override"
+        + (f"; in the jobs of {within}" if within else "")
+        + "): every reader names the cell by that option, so two such "
+        "dicts, or one beside that option, would be one cell. Sweep the "
+        f"option's fields instead (`{group}.{field}=multirun([...])`), store "
+        "each dict as an option of the group (`ConfigStore.instance().store("
+        f"group={group!r}, name=..., node=...)`) and sweep their names, or "
+        "choose no option of the group, where each dict's cell is named by "
+        "the dict."
+    )
+
+
+@contextlib.contextmanager
+def _composed_choices(
+    cfg: Any,
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> Iterator[Callable[[list[str]], Mapping[str, Any] | None]]:
+    """A function giving the ``hydra.runtime.choices`` of the config Hydra
+    composes from overrides, as `launch` composes a sweep's
+    (`_composed_for_launch`), or None where it does not compose; Hydra set up
+    once for every compose (`mushin._hydra.initialized`), and the caller's
+    state put back after.
+
+    Composed without the launcher first, which chooses no task config's
+    option, so a launcher whose plugin is not installed here fails in
+    `launch` with its install hint, and a dry run previews (round 14, M6);
+    then, where that fails, with the call's launcher routed to mushin's
+    (`_route_to_mushin_launchers`), as `launch` composes it, whose config
+    holds fields the submitit plugin's does not (`cells_per_job`): a
+    config whose defaults list names a launcher not installed here composes
+    only with the one the call picks (round 15, N1). Only Hydra's and
+    OmegaConf's errors mean it does not compose: a bug of mushin's own
+    raises."""
+    from hydra.errors import HydraException
+    from hydra.types import RunMode
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    with initialized(
+        cfg,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
+        job_name=job_name,
+        version_base=version_base,
+    ) as hydra:
+
+        def choices_of(overrides: list[str]) -> Mapping[str, Any] | None:
+            attempts = [_without_launcher(overrides)]
+            if _route_to_mushin_launchers(overrides) != attempts[0]:
+                attempts.append(_route_to_mushin_launchers(overrides))
+            for tried in attempts:
+                try:
+                    composed = hydra.hydra.compose_config(
+                        config_name=config_name,
+                        overrides=tried,
+                        run_mode=RunMode.MULTIRUN,
+                        from_shell=False,
+                        with_log_configuration=False,
+                    )
+                except (HydraException, OmegaConfBaseException):
+                    continue
+                return OmegaConf.to_container(composed.hydra.runtime.choices)
+            return None
+
+        yield choices_of
 
 
 @dataclasses.dataclass
@@ -535,12 +704,18 @@ def _composed_for_launch(
             from_shell=False,
             with_log_configuration=False,
         )
-        loader = hydra.config_loader()
-        groups = {name for name in names if loader.get_group_options(name)}
+        # The run's search path searched too (#448).
+        is_group = functools.partial(
+            names_group,
+            hydra.config_loader(),
+            config_name=config_name,
+            overrides=overrides,
+        )
+        groups = {name for name in names if is_group(name)}
         swept_groups = {
             o.key_or_group.replace("/", ".")
             for o in _override_parser().parse_overrides(list(overrides))
-            if o.is_sweep_override() and loader.get_group_options(o.key_or_group)
+            if o.is_sweep_override() and is_group(o.key_or_group)
         }
     return master, groups, swept_groups
 
@@ -951,7 +1126,7 @@ def _unquote(value: Any) -> Any:
     return value
 
 
-def _cfg_missing_or_none(cfg, key: str) -> bool:
+def _cfg_missing_or_none(cfg, key: str, groups: Collection[str] | None = None) -> bool:
     """True if ``key`` (possibly a dotted path) is absent from ``cfg`` or None.
 
     Drives the Hydra ``+`` append prefix. A dotted path like ``model.width``
@@ -974,19 +1149,21 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
     ``builds`` make, or an instance) is looked up among its fields
     (`_dataclass_missing_or_none`), not its attributes.
 
-    A top-level key that names a config group (`_names_config_group`) is
-    the override of a group, not of a field, whatever field of its name the
-    config declares or key it holds: `+` appends the group to the primary
-    config's defaults list, and without it Hydra overrides the group's entry
-    there, which it refuses when the list names no such group ("Could not
-    override 'model'. No match in the defaults list"). So a group the
-    defaults list names is overridden (`+` there would add it a second
-    time: "appears more than once"), and any other appended, as it was
-    before the field and key look-ups above, which took the `+` away from a
-    group named like a required field, a default_factory or a dict's key.
+    A top-level key that names a config group (one of ``groups``, the run's
+    groups, `_config_groups`; else one the ConfigStore holds,
+    `_names_config_group`) is the override of a group, not of a field,
+    whatever field of its name the config declares or key it holds: `+`
+    appends the group to the primary config's defaults list, and without it
+    Hydra overrides the group's entry there, which it refuses when the list
+    names no such group ("Could not override 'model'. No match in the
+    defaults list"). So a group the defaults list names is overridden (`+`
+    there would add it a second time: "appears more than once"), and any
+    other appended, as it was before the field and key look-ups above,
+    which took the `+` away from a group named like a required field, a
+    default_factory or a dict's key.
     """
     if "." not in key:
-        if _names_config_group(key):
+        if key in groups if groups is not None else _names_config_group(key):
             return not _defaults_name_group(cfg, key)
         if isinstance(cfg, Mapping):
             return key not in cfg.keys() or _holds_none(cfg, key)
@@ -1006,15 +1183,78 @@ def _cfg_missing_or_none(cfg, key: str) -> bool:
 
 def _names_config_group(key: str) -> bool:
     """Whether ``key`` names a config group in Hydra's ConfigStore, where a
-    sweep's groups are stored (``ConfigStore.instance().store(group=...)``).
-    Only the ConfigStore is asked: a group that is only on a search path of
-    files (a config dir a ``hydra.searchpath`` override adds) is not seen,
-    and its override takes the field and key look-ups of
-    `_cfg_missing_or_none`, which may leave out the `+` it needs."""
+    sweep's groups are mostly stored (``ConfigStore.instance().store(group=
+    ...)``). A run asks `_config_groups`, which also knows a group only on
+    the run's search path."""
     from hydra.core.config_store import ConfigStore
     from hydra.core.object_type import ObjectType
 
     return ConfigStore.instance().get_type(key) is ObjectType.GROUP
+
+
+def _config_groups(
+    cfg: Any,
+    names: Iterable[str],
+    overrides: Sequence[str],
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> frozenset[str]:
+    """Which of ``names``, top-level keys of a run's overrides, name a config
+    group, as Hydra finds its groups for the run (#448): those in its
+    ConfigStore (`_names_config_group`), and those in a config dir on the
+    run's search path, which a ``hydra.searchpath`` override among
+    ``overrides`` (a run's own, as the caller wrote them), the task config
+    ``cfg`` (its ``hydra`` node) or an installed ``SearchPathPlugin`` (#464)
+    extends. Asked only the ConfigStore, a group
+    only on a search path was taken for a field: its `+` was decided by the
+    config's field (`_cfg_missing_or_none`), so the override failed where
+    the defaults list names the group and the field holds None, and a dict
+    swept onto it ran where an option of it was chosen, every such cell
+    named by that option (`_dict_swept_onto_a_group`).
+
+    Hydra is set up to ask (`mushin._hydra.initialized`) only where the
+    search path is extended so and a name is not the ConfigStore's: a run
+    whose search path is Hydra's own sets up nothing here. Where Hydra cannot be set up for the config
+    or the search path it is given (a config OmegaConf cannot hold, an
+    override Hydra cannot parse), the ConfigStore's are the groups known:
+    `launch` fails on the same inputs, with Hydra's error."""
+    from hydra.errors import HydraException
+    from omegaconf.errors import OmegaConfBaseException
+
+    names = list(dict.fromkeys(names))
+    found = {name for name in names if _names_config_group(name)}
+    rest = [name for name in names if name not in found]
+    # Hydra reads the search path from one override keyed exactly so (with
+    # a `+` before it, it is another override, which Hydra does not read).
+    searchpath = any(
+        o.partition("=")[0].strip() == "hydra.searchpath" for o in overrides
+    )
+    if not rest or not (
+        searchpath or "hydra" in _config_field_names(cfg) or search_path_plugins()
+    ):
+        return frozenset(found)
+    try:
+        with initialized(
+            cfg,
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as hydra:
+            loader = hydra.config_loader()
+            found.update(
+                name
+                for name in rest
+                if names_group(
+                    loader, name, config_name=config_name, overrides=overrides
+                )
+            )
+    except (HydraException, OmegaConfBaseException):
+        pass
+    return frozenset(found)
 
 
 def _defaults_name_group(cfg: Any, group: str) -> bool:
@@ -2043,12 +2283,16 @@ def _node_as_read(node) -> tuple[Any, bool]:
     reader then takes from the job's record. Tried rather than predicted:
     a prediction missed a route through a resolver's argument and read a
     relative ``${.x}`` as written, which the driver resolves (round 18, R2,
-    R6)."""
+    R6). Tried with no HydraConfig installed (`no_hydra_config`): one the
+    process holds is not the job's (a ``@hydra.main`` app's own, inside
+    its body), and resolving against it named such a cell by the app's
+    output dir (#450)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     try:
-        return OmegaConf.to_container(node, resolve=True), False
+        with no_hydra_config():
+            return OmegaConf.to_container(node, resolve=True), False
     except InterpolationResolutionError:
         return OmegaConf.to_container(node, resolve=False), True
 
@@ -4985,7 +5229,9 @@ class BaseWorkflow:
         values = []
         for i, cfg in enumerate(self.cfgs):
             choices = self._job_choices(i) or {}
-            if name in choices:
+            # A choice of None is no option (the defaults list's `optim:
+            # null`): the job's value is its config's, read below.
+            if choices.get(name) is not None:
                 values.append(choices[name])
                 continue
             if not resolves:
@@ -5337,7 +5583,8 @@ class BaseWorkflow:
             recorded.append(combo if isinstance(combo, dict) else None)
 
         def received(i: int, name: str) -> Any:
-            choices = self._job_choices(i) or {}
+            known = self._job_choices(i)
+            choices = known or {}
             as_written: set[str] = set()
             try:
                 value = _swept_combo(
@@ -5359,10 +5606,20 @@ class BaseWorkflow:
             if in_run:
                 return value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
-                # A job that died before its record: its config's value, but
-                # not a config group's sub-config, read where no choice is
-                # known.
-                return _NOT_TAKEN if isinstance(value, Mapping) else value
+                # A job with no record (it died before its first, or the
+                # record was lost): its config's value, as its snapshot
+                # holds it. A swept dict reads merged into its key's
+                # default, the value the job received, which `show` names
+                # it by from the same snapshot (#447). Not a config group's
+                # sub-config, which a dict may be where the job's choices
+                # are unknown or name an option for ``name``, nor a dict
+                # read as written (`_node_as_read`), which its job resolved
+                # otherwise. A choice of None names none: the defaults
+                # list's `optim: null`, as the driver reads it above.
+                group = known is None or known.get(name) is not None
+                if isinstance(value, Mapping) and (group or as_written):
+                    return _NOT_TAKEN
+                return value
             return self._received_value(value, recorded[i], name)
 
         written_texts: dict[str, list[str]] | None = None
@@ -6036,6 +6293,27 @@ class BaseWorkflow:
                         f"`{near[0]}=` if that was intended."
                     )
 
+        # The top-level keys of the overrides that name a config group, as
+        # Hydra finds its groups for this run, on its search path too (#448):
+        # a group's override takes `+` by the defaults list, not by a field
+        # (`_cfg_missing_or_none`), and a dict swept onto its key is refused
+        # where its job chooses an option (`_dict_swept_onto_a_group`).
+        groups = _config_groups(
+            self.eval_task_cfg,
+            [
+                key
+                for key in (
+                    *workflow_overrides,
+                    *(_override_choice(o)[0] for o in overrides or []),
+                )
+                if "." not in key and key != "hydra" and not key.startswith("hydra/")
+            ],
+            overrides or [],
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        )
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
@@ -6051,7 +6329,7 @@ class BaseWorkflow:
                 )
             value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
-            prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k) else ""
+            prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""
             if (
                 not prefix
                 and isinstance(v, multirun)
@@ -6069,9 +6347,10 @@ class BaseWorkflow:
                 # Only where every value is a dict: Hydra refuses `++` for a
                 # config group's option name ("force-add of config groups is
                 # not supported: '++model=big'"), which an axis holding
-                # anything else may be, on a group run() cannot see (one only
-                # on a search path; a dict swept onto a ConfigStore group's
-                # key is refused below).
+                # anything else may be: an option beside a dict, where the
+                # defaults list names the group but chooses none of its
+                # options (`{"model": None}`; where one is chosen, a dict
+                # on the group's key is refused below).
                 prefix = "++"
 
             if isinstance(v, multirun):
@@ -6267,27 +6546,72 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
-        # A dict swept onto a config group's key merges into the option the
-        # group's entry chose, which its job's `runtime.choices` names, as
-        # every reader names a group axis's cell: so each such cell is named
-        # by that option, and two are one cell, one job's result lost.
-        # Refused on every group's key, also where no option ends up chosen
-        # (`make_config(model=None)`): an option can be chosen by the task
+        # `sample=` bounds what actually COMPUTES; the dry-run preview reports
+        # that. The gate below still fires on the full grid: Hydra enumerates
+        # and composes every cell regardless of sampling, and launches each
+        # (a job dir and, but under mushin's submitit launchers, which usually
+        # submit only the sampled cells, a launch per cell), so the typo'd-grid
+        # rail must cap that cost, not just compute.
+        effective_cells = num_cells if sample is None else min(sample, num_cells)
+
+        # Pre-launch cell-count gate: refuse an over-large sweep before it
+        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
+        # environment variable is the default used when the call doesn't set one
+        # (so a shared cluster/CI profile can cap everything). Preview an
+        # over-limit sweep with dry_run=True (the gate is skipped on a dry run),
+        # or raise the ceiling to proceed. Before every check that composes
+        # the config: the refusal of a dict on a config group below composes
+        # once per combination of the options other swept group axes choose,
+        # and the guard on values reaches every element, so a blown-up grid
+        # is refused at the cost of counting it (round 14, M7).
+        limit = confirm_above
+        limit_src = "confirm_above"
+        if limit is None and not dry_run:
+            limit = _max_cells_from_env()
+            limit_src = "MUSHIN_MAX_CELLS"
+        if not dry_run and limit is not None and num_cells > limit:
+            sample_note = (
+                ""
+                if sample is None
+                else f" `sample={sample}` limits compute but not the grid: all "
+                f"{num_cells} cells are still composed (and, except usually on "
+                "mushin's submitit launchers, launched)."
+            )
+            raise ValueError(
+                f"this sweep has {num_cells} cells, above the {limit_src} limit "
+                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
+                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
+            )
+
+        # A dict swept onto a config group's key merges into the option its
+        # job chooses of the group, if any, which its job's `runtime.choices`
+        # names, as every reader names a group axis's cell: so each such
+        # cell is named by that option, and two are one cell, one job's
+        # result lost. Refused where a dict's job chooses one, by the task
         # config's defaults list, by another option's defaults (an
-        # `experiment` choosing `/model`) or by another override
-        # (`+model=small`), and refusing only the first let the others
-        # collapse silently (round 18's narrowing, reverted after the
-        # thirteenth review). Telling them apart needs the composed choices.
-        # Naming them by the merged value instead made the job's reading
-        # depend on its other overrides (a fixed `++model={...}` beside a
-        # sweep of options) and on what the driver can resolve (round 17,
-        # Q1, Q5). Refused, from a keyword or a raw sweep, under any
-        # sweeper, before any other check that reads the sweep (a
-        # `working_dir` reading the group's choice among them, which a sweep
-        # of dicts alone does not change). Only the ConfigStore's groups are
-        # known here (`_names_config_group`): a group only on a search path
-        # is not.
-        refusal = _dict_swept_onto_a_group(launch_overrides)
+        # `experiment` choosing `/model`) or by another override, fixed or
+        # swept, which only the composed config tells apart (#449): refusing
+        # only where the defaults list chose one let the others collapse
+        # silently (round 18), and refusing every group's key refused a
+        # sweep where none is chosen (`make_config(model=None)`), whose
+        # cells are named by their dicts. Naming a chosen option's cells by
+        # the merged value instead made the job's reading depend on its
+        # other overrides (a fixed `++model={...}` beside a sweep of
+        # options) and on what the driver can resolve (round 17, Q1, Q5).
+        # Refused, from a keyword or a raw sweep, under any sweeper, after
+        # the cell-count gate and before any other check that reads the
+        # sweep (a `working_dir` reading the group's choice among them,
+        # which a sweep of dicts alone does not change). A group only on the
+        # run's search path is known (#448).
+        refusal = _dict_swept_onto_a_group(
+            self.eval_task_cfg,
+            launch_overrides,
+            groups,
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        )
         if refusal is not None:
             raise ValueError(refusal)
 
@@ -6518,41 +6842,6 @@ class BaseWorkflow:
             )
             launch_overrides[sweep_dir_at] = (
                 f"hydra.sweep.dir={_to_override_element(working_dir)}"
-            )
-
-        # `sample=` bounds what actually COMPUTES; the dry-run preview reports
-        # that. The gate below still fires on the full grid: Hydra enumerates
-        # and composes every cell regardless of sampling, and launches each
-        # (a job dir and, but under mushin's submitit launchers, which usually
-        # submit only the sampled cells, a launch per cell), so the typo'd-grid
-        # rail must cap that cost, not just compute.
-        effective_cells = num_cells if sample is None else min(sample, num_cells)
-
-        # Pre-launch cell-count gate: refuse an over-large sweep before it
-        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
-        # environment variable is the default used when the call doesn't set one
-        # (so a shared cluster/CI profile can cap everything). Preview an
-        # over-limit sweep with dry_run=True (the gate is skipped on a dry run),
-        # or raise the ceiling to proceed. Before the guard below, which
-        # composes the config and reads every element, so a blown-up grid is
-        # refused at the cost of counting it (round 14, M7).
-        limit = confirm_above
-        limit_src = "confirm_above"
-        if limit is None and not dry_run:
-            limit = _max_cells_from_env()
-            limit_src = "MUSHIN_MAX_CELLS"
-        if not dry_run and limit is not None and num_cells > limit:
-            sample_note = (
-                ""
-                if sample is None
-                else f" `sample={sample}` limits compute but not the grid: all "
-                f"{num_cells} cells are still composed (and, except usually on "
-                "mushin's submitit launchers, launched)."
-            )
-            raise ValueError(
-                f"this sweep has {num_cells} cells, above the {limit_src} limit "
-                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
-                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
             )
 
         # The duplicate guard again, by the value each element reaches the
@@ -8107,9 +8396,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell
-        (an earlier sweep's, left in a reused working_dir): its record's
-        value, else its config read as before, else a value no coordinate
-        has, so it falls outside the grid instead of raising."""
+        (an earlier sweep's, left in a reused working_dir, or one whose
+        snapshot cannot say which cell it ran): its record's value, else
+        its config read as before, else a value no coordinate has, so it
+        falls outside the grid instead of raising. The config is read with
+        no HydraConfig installed (`no_hydra_config`): a ``${hydra:...}``
+        there is the job's, which the reader cannot resolve, and one the
+        process holds (a ``@hydra.main`` app's own) gave the dir the app's
+        value, which could key it as a cell (#450)."""
         from ._resume import read_cell_status
 
         if i is not None:
@@ -8118,9 +8412,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if isinstance(combo, dict) and name in combo:
                 return _restore_tags(combo[name])
         try:
-            return _swept_combo(
-                cfg, [name], choice_of, self._sanitize_coordinate_for_xarray
-            )[name]
+            with no_hydra_config():
+                return _swept_combo(
+                    cfg, [name], choice_of, self._sanitize_coordinate_for_xarray
+                )[name]
         except Exception:  # noqa: BLE001 - e.g. ${hydra:...} offline
             return _UNKEYED
 

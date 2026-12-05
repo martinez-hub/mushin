@@ -18,6 +18,7 @@ by one rule (`mushin._sweep_io.latest_run_dirs`)."""
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import dataclasses
 import enum
@@ -1918,6 +1919,10 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     assert said["diff"] == sorted(said["show"])
 
 
+#: The `momentum` of each dict a `_Momentum` task ran with, in order.
+_MOMENTUM_RAN: list = []
+
+
 class _Momentum(MultiRunMetricsWorkflow):
     """Takes a swept dict, failing at the jobs `_FAILING_JOBS` names; its
     metric is its job's number plus one, so a reader's value says whose."""
@@ -1927,6 +1932,7 @@ class _Momentum(MultiRunMetricsWorkflow):
         from hydra.core.hydra_config import HydraConfig
 
         num = HydraConfig.get().job.num
+        _MOMENTUM_RAN.append(optim["momentum"])
         if num in _FAILING_JOBS:
             raise RuntimeError(f"boom job {num}")
         return dict(v=float(num + 1))
@@ -1993,6 +1999,107 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     assert exported == [[str(received), status, *([] if failed else ["2.0"])]]
     assert [combo_key({"optim": r["optim"]}) for r in compared] == [cell]
     assert [f["combo"] for f in mcp] == expected["failed"]
+
+
+@pytest.mark.config_group("optim")
+@pytest.mark.parametrize(
+    "group",
+    [False, True],
+    ids=["not a group", "a group the defaults list names with no option"],
+)
+@pytest.mark.parametrize("lr", ["${base_lr}", 0.1], ids=["interpolated", "plain"])
+def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it(
+    tmp_path, restore_config_group, lr, group
+):
+    """A dict that sets only some fields of its key's default
+    (`{'momentum': 0.5}` onto `{lr: 0.1, momentum: 0.9}`, its `lr` written
+    so or as `${base_lr}`), whose cell failed and then lost its status
+    record, is named by the value its job received, the dict merged into
+    the default, which its Hydra snapshot holds: by the reload's coordinate
+    and failures, as in process, and by `show` (that dict, not its text),
+    the export, `diff` and the MCP server's `get_failures`. The other cell,
+    whose record holds its value, is named by it alike. A resume then
+    reruns only the failed cell, in its own dir. So too where the key is a
+    config group's that the defaults list names with no option
+    (`optim: null`), which Hydra records as a choice of None: no option.
+
+    Regression: unreleased (#447): with no record, the reload kept the
+    element as written, `{'momentum': 0.5}`, and `show`, `diff` and the
+    export gave the text of the manifest's key for the merged value. With
+    `optim: null`, the reload and `show` took the choice of None for an
+    option, and did the same (#470 review)."""
+    from hydra.core.config_store import ConfigStore
+
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
+    if group:
+        ConfigStore.instance().store(
+            group="optim", name="sgd", node={"lr": 0.5, "momentum": 0.0}
+        )
+        config.defaults = ["_self_", {"optim": None}]
+    wd = _fresh(tmp_path) / "s"
+    sweep = dict(
+        optim=multirun([{"momentum": 0.5}, {"momentum": 0.7}]),
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    _FAILING_JOBS.clear()
+    _FAILING_JOBS.add(0)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Momentum(config)
+            ran.run(**sweep)
+    finally:
+        _FAILING_JOBS.clear()
+    received = [{"lr": 0.1, "momentum": m} for m in (0.5, 0.7)]
+    failed, done = (combo_key({"optim": r}) for r in received)
+    expected = {
+        "values": {done: 2.0},
+        "failed": [failed],
+        "skipped": [],
+        "complete": False,
+    }
+    assert ran.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(ran, ["optim"]) == expected
+    (wd / "0" / STATUS_FILE).unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = _Momentum().load_from_dir(wd, METRICS_FILE)
+        shown = mushin.show(wd)
+        _, *exported = _csv_rows(export.table(wd))
+        compared = mushin.diff(wd, wd).rows
+        mcp = _get_failures(wd)["failures"]
+    assert reloaded.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(reloaded, ["optim"]) == expected
+    assert [(r["optim"], r["status"]) for r in shown.rows] == [
+        (received[0], "failed"),
+        (received[1], "completed"),
+    ]
+    assert exported == [
+        [str(received[0]), "failed", ""],
+        [str(received[1]), "completed", "2.0"],
+    ]
+    assert [r["optim"] for r in compared] == received
+    assert [f["combo"] for f in mcp] == [failed]
+    # A resume after the reload matches each cell to its dir: it reruns
+    # only the failed cell, in dir 0, and adds no dir.
+    _MOMENTUM_RAN.clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resumed = _Momentum(config)
+        resumed.run(**sweep, resume=True)
+    assert _MOMENTUM_RAN == [0.5]
+    assert sorted(p.name for p in wd.iterdir() if p.is_dir()) == ["0", "1"]
+    assert resumed.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(resumed, ["optim"]) == {
+        **expected,
+        "values": {failed: 1.0, done: 2.0},
+        "failed": [],
+        "complete": True,
+    }
 
 
 @dataclass
@@ -2201,10 +2308,34 @@ _READING_HYDRA = {
 }
 
 
+@contextlib.contextmanager
+def _an_apps_hydra_config(output_dir: Path, cwd: Path | None = None):
+    """The HydraConfig a `@hydra.main` app has installed while its body
+    runs, its own output dir ``output_dir`` (and its ``runtime.cwd``, the
+    dir it was started in, ``cwd``, when given), installed while this
+    lasts; then the one the process held."""
+    from hydra.conf import HydraConf
+    from hydra.core.hydra_config import HydraConfig
+
+    cfg = OmegaConf.create({"hydra": OmegaConf.structured(HydraConf)})
+    cfg.hydra.runtime.output_dir = str(output_dir)
+    if cwd is not None:
+        cfg.hydra.runtime.cwd = str(cwd)
+    cfg.hydra.job.name = "an_app"
+    installed = HydraConfig.instance()
+    saved = installed.cfg
+    installed.set_config(cfg)
+    try:
+        yield
+    finally:
+        installed.cfg = saved
+
+
+@pytest.mark.parametrize("in_app", [False, True])
 @pytest.mark.parametrize("via", sorted(_READING_HYDRA))
 @pytest.mark.parametrize("how", ["sample", "resume"])
 def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_did(
-    tmp_path, how, via
+    tmp_path, how, via, in_app
 ):
     """A dict swept onto a key whose default reads Hydra's `hydra` resolver
     (`root_dir: ${hydra:runtime.output_dir}`, Lightning's usual root dir,
@@ -2212,14 +2343,23 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     under `sample=`, and under `on_error="nan"` and then a resume, and
     reloads, without raising: each cell is named by the value its job
     received, its own output dir included, as its record holds it, in the
-    dataset in process and on reload alike, for a cell `sample=` left out
-    and a cell a resume reused too, whose config the driver cannot resolve.
+    dataset (its `working_subdir` its own dir), `failures`, `skipped` and
+    the sweep manifest, in process and on reload alike, for a cell
+    `sample=` left out and a cell a resume reused too, whose config the
+    driver cannot resolve; with or without a HydraConfig installed in the
+    process that runs and reloads the sweep (a `@hydra.main` app's own,
+    while its body runs).
 
     Regression (round 17, Q1; round 18, R6): the driver resolved such a
     cell's config, whose `${hydra:...}` reads the HydraConfig of the
     process reading, and there is none, so `run()` and `to_xarray` raised
     "HydraConfig was not set" (on main too); round 17 predicted which nodes
-    reach the resolver, and missed the route through `oc.select`."""
+    reach the resolver, and missed the route through `oc.select`.
+    Regression: unreleased (#450): inside an app, the driver resolved it
+    against the app's HydraConfig, so the cell `sample=` left out and the
+    cell a resume reused were named, in the dataset, `skipped` and the
+    manifest, by the app's output dir, and a reload there found no cell's
+    `working_subdir` (`''`)."""
     from mushin._sweep_io import METRICS_FILE
 
     config = OmegaConf.create(_READING_HYDRA[via])
@@ -2233,9 +2373,15 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
         {"max_epochs": e, "root_dir": str(wd / str(job))}
         for job, e in enumerate((5, 7))
     ]
+    keys = [combo_key({"trainer": r}) for r in received]
+
+    def app():
+        if not in_app:
+            return contextlib.nullcontext()
+        return _an_apps_hydra_config(wd.parent / "an_app")
 
     def run(**extra):
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), app():
             warnings.simplefilter("ignore")
             ran = _Epochs(config)
             ran.run(**sweep, **extra)
@@ -2247,11 +2393,16 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
                 )
                 for w in (ran, reloaded)
             ]
+            subdirs = (reloaded.to_xarray(include_working_subdirs_as_data_var=True))[
+                "working_subdir"
+            ].values.tolist()
         assert said[0] == said[1]
         assert said[0][0] == received
+        assert subdirs == [str(wd / str(job)) for job in range(2)]
+        manifest = json.loads((wd / MANIFEST_FILE).read_text(encoding="utf-8"))
+        assert sorted(manifest["cells"]) == sorted(keys)
         return said[0][1]
 
-    keys = [combo_key({"trainer": r}) for r in received]
     _FAILING_EPOCHS.clear()
     if how == "sample":
         said = run(sample=1, sample_seed=0)
@@ -2270,6 +2421,74 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     said = run(resume=True)
     assert said["values"] == {keys[0]: 5.0, keys[1]: 7.0}
     assert said["complete"]
+
+
+class _InCwd(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        return dict(v=1.0 if x == "b" else 1.5)
+
+
+@pytest.mark.parametrize("in_app", [False, True])
+def test_a_dir_that_cannot_say_its_interpolated_cell_names_none_inside_an_app_too(
+    tmp_path, in_app
+):
+    """An axis whose element each job resolves for itself
+    (`${hydra:runtime.cwd}/a`, the dir run() ran in), whose dir then loses
+    its record and holds a snapshot that cannot say which cell it ran (its
+    overrides.yaml damaged, its hydra.yaml without `hydra.overrides.task`):
+    a reload names that dir as no cell's, so the element's cell has no
+    value and no `working_subdir`, and `show` lists no row for it, with or
+    without a HydraConfig installed in the reading process (a `@hydra.main`
+    app's own, started in the dir it called run() from, so that its
+    `runtime.cwd` is the jobs' one). The run in process, which knows each
+    job's own overrides, names the cell as its job did, either way.
+
+    Regression: unreleased (#450, found in its review): the reload read such
+    a dir's config as a last resort (`_unkeyed_value`), resolved against the
+    HydraConfig of the process reading, so inside such an app it took the
+    dir for the cell, and the reload's `working_subdir` named that dir for a
+    cell it gave no value and `show` listed as not run."""
+    from mushin._sweep_io import METRICS_FILE
+
+    cwd = _fresh(tmp_path)
+    wd = cwd / "s"
+    with pytest.MonkeyPatch.context() as mp, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        mp.chdir(cwd)
+        here = Path(os.getcwd())
+        ran = _InCwd()
+        ran.run(x=multirun(["${hydra:runtime.cwd}/a", "b"]), working_dir=str(wd))
+        snapshot = wd / "0" / ".hydra"
+        (wd / "0" / STATUS_FILE).unlink()
+        (snapshot / "overrides.yaml").write_text("{not: [a, list", encoding="utf-8")
+        hydra = snapshot / "hydra.yaml"
+        text = hydra.read_text(encoding="utf-8")
+        hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+        app = (
+            _an_apps_hydra_config(cwd / "an_app", cwd=here)
+            if in_app
+            else contextlib.nullcontext()
+        )
+        with app:
+            reloaded = _InCwd().load_from_dir(wd, METRICS_FILE)
+            said = {
+                name: w.to_xarray(include_working_subdirs_as_data_var=True)
+                for name, w in (("in process", ran), ("reload", reloaded))
+            }
+            rows = [(r["x"], r["status"]) for r in mushin.show(wd).rows]
+    # `${hydra:runtime.cwd}/a` joins the dir with a slash on every platform.
+    for ds in said.values():
+        assert ds["x"].values.tolist() == [f"{here}/a", "b"]
+    assert said["in process"]["v"].values.tolist() == [1.5, 1.0]
+    assert said["in process"]["working_subdir"].values.tolist() == [
+        str(wd / "0"),
+        str(wd / "1"),
+    ]
+    failed, value = said["reload"]["v"].values.tolist()
+    assert math.isnan(failed) and value == 1.0
+    assert said["reload"]["working_subdir"].values.tolist() == ["", str(wd / "1")]
+    assert rows == [("b", "completed")]
 
 
 #: Trainer defaults keyed by numbers (`id2label`), a dict that does not

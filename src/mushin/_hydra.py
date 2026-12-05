@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -173,6 +174,31 @@ def job_context() -> JobContext | None:
     return JobContext(HydraConfig.get())
 
 
+@contextlib.contextmanager
+def no_hydra_config() -> Iterator[None]:
+    """No HydraConfig installed while this lasts, as in a process outside
+    any Hydra job, so that Hydra's ``hydra`` resolver (and `job_context`)
+    finds none; the one the process held, if any, is put back after, on an
+    error too.
+
+    For a reader of a job's config outside that job (the driver, a reload):
+    a ``${hydra:...}`` there means the job's HydraConfig, which only the job
+    had, so it must fail to resolve rather than read the process's. Inside a
+    ``@hydra.main`` app's body that is the app's own, and a node resolved
+    against it named a cell by the app's output dir, not its job's (#450).
+    The config the singleton holds is set aside, as `callers_hydra_state`
+    sets it aside for a launch."""
+    from hydra.core.hydra_config import HydraConfig
+
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    hydra_config.cfg = None
+    try:
+        yield
+    finally:
+        hydra_config.cfg = callers_cfg
+
+
 def subdir_depth(hydra: Any) -> int:
     """How many levels below the sweep root ``hydra.sweep.subdir`` puts a
     job's dir, for the ``hydra`` node of a running job (`JobContext`) or of a
@@ -267,7 +293,37 @@ def resolve_in_place(cfg: Any) -> None:
     (2.2 and 2.3), and raises its error where ``resolve`` raises it (2.4.1;
     `_resolve_refuses_a_missing_interpolation`). Hydra 1.3's ``instantiate`` itself still unescapes, as it
     resolves with ``OmegaConf.resolve``, and Hydra 1.4's does under
-    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both)."""
+    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both).
+
+    A string interpolation of a whole dict or list (``x${c}y``) gives the
+    text ``OmegaConf.resolve`` gives: OmegaConf writes the node out as it
+    stands, and a node in it resolved before as the text it resolved to,
+    ``${`` and all, not as that text's escape (#452). So a string that
+    resolves to text holding ``${`` is written back escaped only once every
+    node is resolved, and until then behind a mark (`_TextMarks`), which a
+    dict's text can be told by, as the escape cannot."""
+    from omegaconf import OmegaConf
+
+    marks = _TextMarks()
+    roots = [cfg]
+    try:
+        _resolve_nodes(cfg, marks, roots)
+    finally:
+        # Even where a node failed to resolve: the config then holds the
+        # escaped text, which reads without the mark's resolver.
+        if marks.texts:
+            try:
+                for root in roots:
+                    marks.remove(root, OmegaConf.to_container(root, resolve=False))
+            finally:
+                _release_mark_resolver()
+
+
+def _resolve_nodes(cfg: Any, marks: _TextMarks, roots: list[Any]) -> None:
+    """`resolve_in_place`'s walk of ``cfg``, writing a string that holds
+    ``${`` back marked (`_TextMarks.text`), and adding each node an
+    interpolation names to ``roots``: it may stand outside ``cfg`` (a
+    resolver's own), and holds marks too."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationToMissingValueError
 
@@ -287,14 +343,141 @@ def resolve_in_place(cfg: Any) -> None:
             if OmegaConf.is_config(value):
                 # Resolved where it sits first, as OmegaConf does, then
                 # copied in (assigning a node copies it).
-                resolve_in_place(value)
+                roots.append(value)
+                _resolve_nodes(value, marks, roots)
                 _set_resolved(cfg, key, value)
             else:
-                _set_resolved(cfg, key, as_config_text(value))
+                _set_resolved(cfg, key, marks.text(value))
         elif not OmegaConf.is_missing(cfg, key):
             child = cfg[key]
             if OmegaConf.is_config(child):
-                resolve_in_place(child)
+                _resolve_nodes(child, marks, roots)
+
+
+#: The resolver of every `_TextMarks` mark, registered while a
+#: `resolve_in_place` call holds a mark.
+_MARK_RESOLVER = "mushin.text"
+
+
+def _no_text() -> str:
+    """The resolver of a `_TextMarks` mark. At module level, so that it
+    pickles by reference while registered: Hydra's joblib launcher pickles
+    OmegaConf's resolvers to its workers."""
+    return ""
+
+
+class _TextMarks:
+    """The marks one `resolve_in_place` call writes a string back behind
+    while it resolves the rest: a string that resolved to text holding
+    ``${`` is held as `mark` and then its escaped text (`as_config_text`).
+
+    A node read alone (``${c.k}``, ``pre-${c.k}``, a resolver's argument)
+    reads the text: the mark resolves to none and the escape to the text.
+    A dict or list a string interpolation writes out (``x${c}y``) holds
+    each of its strings as written, though: its escape, which no reading
+    could tell from a string the config holds escaped itself, but its mark
+    can be told, and is taken out there (`text`).
+
+    A resolver handed a node that holds a mark (``${digest:${c}}``, whose
+    resolver hashes ``str(c)``) sees it, so the mark is the same on every
+    call (`mark`): the same config gives such a resolver the same text each
+    time it is resolved. Its resolver is registered at a call's first mark
+    and cleared when the last call that marked a string ends
+    (`_hold_mark_resolver`): OmegaConf's resolvers are the process's, which
+    mushin leaves as it found them, and a call in another thread (Hydra's
+    joblib launcher may run jobs in threads) or a resolver's own (one may
+    call ``zen``) may still hold marks when one call ends."""
+
+    #: What each string that resolved to text holding ``${`` starts with
+    #: until every node is resolved.
+    mark = "${" + _MARK_RESOLVER + ":}"
+
+    def __init__(self) -> None:
+        #: Each marked string as a dict's text holds it (its ``repr``), and
+        #: the text it stands for, as that holds it.
+        self.texts: dict[str, str] = {}
+
+    def text(self, value: Any) -> Any:
+        """``value`` as `resolve_in_place` writes it back until every node
+        is resolved: a string that holds ``${`` marked, each marked string
+        a dict's text in it holds put back as the text it stands for; any
+        other value as it is."""
+        import re
+
+        if not isinstance(value, str) or "${" not in value:
+            return value
+        if self.texts and self.mark in value:
+            # Longest first: one marked string's repr may end another's.
+            held = sorted(self.texts, key=len, reverse=True)
+            value = re.sub(
+                "|".join(map(re.escape, held)), lambda m: self.texts[m[0]], value
+            )
+        marked = self.mark + as_config_text(value)
+        # Held from the first mark, and released by `resolve_in_place` only
+        # where `texts` holds one: so nothing may fail between the two.
+        if not self.texts:
+            _hold_mark_resolver()
+        self.texts[repr(marked)] = repr(value)
+        return marked
+
+    def remove(self, node: Any, raw: Any) -> None:
+        """Write each marked string in ``node`` back as the escaped text it
+        holds; ``raw`` is ``node`` as ``OmegaConf.to_container(node,
+        resolve=False)`` gives it, which resolves nothing, so a node a
+        failed call left unresolved stays so."""
+        from omegaconf import OmegaConf
+
+        keys = list(node.keys()) if OmegaConf.is_dict(node) else range(len(node))
+        for key in keys:
+            held = raw[key]
+            if isinstance(held, str) and held.startswith(self.mark):
+                _set_resolved(node, key, held[len(self.mark) :])
+            elif isinstance(held, (dict, list, tuple)):
+                self.remove(node[key], held)
+
+
+#: How many `resolve_in_place` calls hold `_MARK_RESOLVER` now (each from
+#: its first mark to its end), and the lock under which a call registers
+#: and clears it: calls in several threads share it.
+_mark_resolver_holders = 0
+_MARK_RESOLVER_LOCK = threading.Lock()
+
+
+def _hold_mark_resolver() -> None:
+    """Register `_MARK_RESOLVER` unless a call holds it already, and count
+    this call among its holders."""
+    global _mark_resolver_holders
+    with _MARK_RESOLVER_LOCK:
+        if not _mark_resolver_holders:
+            _register_resolver(_MARK_RESOLVER, _no_text)
+        _mark_resolver_holders += 1
+
+
+def _release_mark_resolver() -> None:
+    """Count this call out of `_MARK_RESOLVER`'s holders, and clear it once
+    none is left."""
+    global _mark_resolver_holders
+    from omegaconf import OmegaConf
+
+    with _MARK_RESOLVER_LOCK:
+        _mark_resolver_holders -= 1
+        if not _mark_resolver_holders:
+            OmegaConf.clear_resolver(_MARK_RESOLVER)
+
+
+def _register_resolver(name: str, resolver: Callable[..., Any]) -> None:
+    """``OmegaConf.register_resolver``, by the name the installed OmegaConf
+    gives it: before 2.4.1, ``register_resolver`` is 2.0's, deprecated since
+    2.1 for ``register_new_resolver``, which 2.4.1 deprecates in turn for a
+    new ``register_resolver``."""
+    import inspect
+
+    from omegaconf import OmegaConf
+
+    register = OmegaConf.register_resolver
+    if "replace" not in inspect.signature(register).parameters:
+        register = OmegaConf.register_new_resolver
+    register(name, resolver, replace=True)
 
 
 @functools.cache
@@ -1107,7 +1290,14 @@ def sweep_dir(
                 )
             ),
             *_swept_keys(
-                cfg, [override for _, override in swept], global_hydra.config_loader()
+                cfg,
+                [override for _, override in swept],
+                functools.partial(
+                    names_group,
+                    global_hydra.config_loader(),
+                    config_name=config_name,
+                    overrides=overrides,
+                ),
             ),
         ]
         try:
@@ -1307,7 +1497,13 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
     a ``List[Opt]``'s, which takes no text on OmegaConf 2.3) whose type
     takes no mark in its fields either (a frozen dataclass, or an empty
     dict keyed by ``int`` or an ``Enum``, in it), whose fields then hold a
-    mark in none, or in some."""
+    mark in none, or in some. False, though, where none did under a
+    read-only parent (a field of a frozen dataclass: ``outer.opt`` of a
+    frozen ``outer``). No job takes an override there either: Hydra
+    refuses each with its own error, naming the read-only node, and the
+    launch fails with it, as with a dir that reads no config. Counted, the
+    key was refused instead, with advice to sweep its fields, which fails
+    the same way (#451)."""
     from omegaconf import OmegaConf, open_dict, read_write
 
     decoded = f"${{oc.decode:'{mark}'}}"
@@ -1342,7 +1538,22 @@ def _place_mark(cfg: Any, key: str, shape: Any, mark: str) -> bool:
         except Exception:  # noqa: BLE001 - the next form, or none fits
             continue
         return container and attempt is attempts[-1]
-    return container
+    return container and not _parent_read_only(cfg, key)
+
+
+def _parent_read_only(cfg: Any, key: str) -> bool:
+    """Whether the node holding ``key`` in ``cfg`` is read-only (a frozen
+    dataclass, or a node within one, which inherits the flag), as Hydra
+    finds it when it applies a job's override of ``key``; False where
+    ``cfg`` holds no such node."""
+    from omegaconf import OmegaConf
+
+    head = key.rpartition(".")[0]
+    try:
+        parent = OmegaConf.select(cfg, head) if head else cfg
+    except Exception:  # noqa: BLE001 - no node to read a flag off
+        return False
+    return OmegaConf.is_config(parent) and bool(OmegaConf.is_readonly(parent))
 
 
 def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
@@ -1368,12 +1579,54 @@ def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
     return parent, last, node
 
 
-def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, Any]]:
+def names_group(
+    loader: Any, name: str, *, config_name: str, overrides: Sequence[str]
+) -> bool:
+    """Whether ``name`` names a config group that Hydra's config ``loader``
+    finds for a run of the config ``config_name`` with ``overrides``: in the
+    ConfigStore, or on the search path the run gives it (a
+    ``hydra.searchpath`` override among ``overrides``, or the config's
+    own), which the loader asked alone does not search, on Hydra 1.3 or 1.4
+    (#448). A group holding only groups is one, as the ConfigStore says."""
+    # Hydra reads the search path from one override keyed exactly so; every
+    # other override is left out, so one Hydra cannot parse is left to the
+    # compose that reads it.
+    searchpath = [
+        o for o in overrides if o.partition("=")[0].strip() == "hydra.searchpath"
+    ]
+    return bool(
+        loader.get_group_options(
+            name, results_filter=None, config_name=config_name, overrides=searchpath
+        )
+    )
+
+
+def search_path_plugins() -> bool:
+    """Whether Hydra finds a ``SearchPathPlugin`` installed. Hydra adds the
+    paths each one gives to every run's search path when it is set up, so
+    a config group may be only on one of them, which only Hydra set up for
+    the run can name (`names_group`), as for a ``hydra.searchpath``
+    override (#464). The scan of Hydra's plugins is the one its first
+    set-up in a process makes, which every launch makes."""
+    from hydra.core.plugins import Plugins
+    from hydra.plugins.search_path_plugin import SearchPathPlugin
+
+    return bool(Plugins.instance().discover(SearchPathPlugin))
+
+
+def _swept_keys(
+    cfg: Any, swept: Sequence[Any], is_group: Callable[[str], bool]
+) -> list[tuple[str, Any]]:
     """What each job of the sweep composed as ``cfg`` sets from its own
     overrides, given the sweep's swept overrides as Hydra parses them, each
     with the shape its value takes (`_shape`): the key of each swept
-    parameter, and for a swept config group the node it fills (its
-    package, or its path) and its ``hydra.runtime.choices`` entry.
+    parameter, and for a swept config group (``is_group``, `names_group`)
+    the node it fills (its package, or its path) and, unless every value it
+    sweeps is a dict, its ``hydra.runtime.choices`` entry: a dict on a
+    group's key is merged into its node and chooses no option, so a sweep
+    of dicts alone leaves the choice the same in every job (none, where
+    `run()` lets it through: it refuses a dict on a group whose option is
+    chosen).
 
     A parameter or a group's node is shaped as its default in ``cfg`` is,
     which the config fixes: a dict or a list, a mark in each field or
@@ -1385,8 +1638,8 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     default does not declare, or any field of a dict swept where ``cfg``
     holds none (``+opt=...``, one mark), is absent here, as it is in the
     config Hydra's multirun resolves ``hydra.sweep.dir`` from, so a read of
-    it that has a fallback takes it. ``loader`` is Hydra's config loader,
-    which knows the groups."""
+    it that has a fallback takes it."""
+    from hydra.core.override_parser.types import ChoiceSweep
     from omegaconf import OmegaConf
 
     def default(key: str) -> Any:
@@ -1398,8 +1651,13 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     keys: list[tuple[str, Any]] = []
     for override in swept:
         name = override.key_or_group
-        if loader.get_group_options(name):
-            keys.append((f"hydra.runtime.choices.{name}", None))
+        if is_group(name):
+            values = override.value()
+            if not (
+                isinstance(values, ChoiceSweep)
+                and all(isinstance(value, dict) for value in values.list)
+            ):
+                keys.append((f"hydra.runtime.choices.{name}", None))
             package = override.package
             if package and not package.startswith("_global_"):
                 node = package

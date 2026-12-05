@@ -148,7 +148,8 @@ written: `out/lr_${lr}` with `lr` swept, `${hydra:runtime.output_dir}`,
 `${hydra_override_dirname:}`, `${hydra:job.override_dirname}`), a swept
 parameter or a field its default in the config declares (`${opt.lr}`,
 `${oc.select:opt.lr,0}`), or a swept config group's choice
-(`${hydra:runtime.choices.model}`) or a field of the option it fills. In the
+(`${hydra:runtime.choices.model}`; a dict chooses no option, so a sweep of
+dicts alone leaves it as it is) or a field of the option it fills. In the
 sweep's own config, where `run()` resolves the directory, each of these is a
 fixed placeholder, so one written out changed (hashed or cut short to keep a
 long name short, upper-cased) names one directory for the whole sweep, the
@@ -227,9 +228,12 @@ list of values, and every combination is one cell.
   the group to the defaults list, whatever the field's default (none, a
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
-  it writes `model=small`, which replaces that entry. Only the ConfigStore's
-  groups are known as groups: a group only in a config directory on Hydra's
-  search path is taken for a field. On Hydra 1.4, an option chosen through
+  it writes `model=small`, which replaces that entry. A group whose options
+  are YAML files in a config directory on Hydra's search path
+  (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
+  in the task config, or a path an installed Hydra `SearchPathPlugin` adds)
+  is known as a group too, as one in the ConfigStore is.
+  On Hydra 1.4, an option chosen through
   a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
   swept: 1.4 resolves only another group's choice (`${group}`) there, so the
   job would fail to compose. Pass the option's name, read in Python
@@ -239,19 +243,20 @@ list of values, and every combination is one cell.
   every job's config first), so `on_error` does not apply. A dict swept onto
   a group's key (`model=multirun([{"width": 8}, {"width": 16}])`, or
   `overrides=["model=small,{width:8}"]`) is refused before launch, in a dry
-  run too. Where an option of the group is chosen (by the defaults list, by
-  another option's defaults, or by another override such as `+model=small`),
-  the dict merges into it, and every reader gives the cell that option's
-  name, so two such dicts, or one beside that option, would be one cell.
-  mushin cannot tell before launch whether an option will be chosen, so it
-  also refuses a dict on a group's key where none is
-  (`make_config(model=None)`). Sweep the option's fields instead
-  (`model.width=multirun([8, 16])`), store each dict as an option of the
-  group and sweep their names, or give the field a name no group has. A
+  run too, where its job chooses an option of the group: by the defaults
+  list, by another option's defaults (an `experiment` option whose defaults
+  choose `/model`), or by another override, fixed or swept (`+model=small`,
+  `+experiment=e1`). The dict merges into that option, and every reader
+  gives the cell that option's name, so two such dicts, or one beside that
+  option, would be one cell. `run()` composes each dict's job's config to
+  see whether an option is chosen, and the error names it. Sweep the
+  option's fields instead (`model.width=multirun([8, 16])`), store each dict
+  as an option of the group and sweep their names, or choose no option of
+  the group: where none is chosen (`make_config(model=None)`), the sweep
+  runs, and each dict's cell is named by its dict, as on any other key. A
   fixed dict is not refused: `overrides=["++model={width:8}"]` beside
   `model=multirun(["small", "big"])` merges into each job's option, and the
-  cells are `small` and `big`. A group only on a search path is not known
-  as one, so a dict swept onto its key is not refused.
+  cells are `small` and `big`.
 - **`range(1,5)`-style overrides** (e.g. in a sweep dir you re-load) expand to
   their discrete values.
 - **A swept string reaches the task as written.** `multirun` sweeps through
@@ -584,14 +589,20 @@ behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
 Two differences. An escaped interpolation in a config value (`\${x}`)
 reaches the task as the text `${x}`, as OmegaConf documents it, where
-hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
-config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
-Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
-otherwise. And a task parameter named like one of the methods of OmegaConf's
-`DictConfig` (`items`, `keys`, `values`, `get`, `pop`, `copy`, `update`, and
-the rest) receives the config's value: mushin's `zen` reads each field by
-key, where hydra-zen's reads it by attribute, which finds the method first
-and hands the task that method.
+hydra-zen's `zen` gave the value of `x`. So does any value that resolves to
+text holding `${`, such as a string that writes out a dict holding an
+interpolation (`x${c}y`): the task gets that text, where hydra-zen's `zen`
+read it again as an interpolation, or raised "Recursive interpolation
+detected" where the text named the node it was read from. Inside a field
+that is itself a config, Hydra's `instantiate` decides: in a node with
+`_target_`, Hydra 1.4's keeps the text (except under `_isolate_: true`),
+where Hydra 1.3's gives the value (an upstream bug), and a dict or list
+without `_target_` gets the value on both, since `instantiate` rebuilds it
+from what it reads. And a task parameter named like one of
+the methods of OmegaConf's `DictConfig` (`items`, `keys`, `values`, `get`,
+`pop`, `copy`, `update`, and the rest) receives the config's value: mushin's
+`zen` reads each field by key, where hydra-zen's reads it by attribute,
+which finds the method first and hands the task that method.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The
@@ -659,6 +670,11 @@ included) and the logging it configured. The app's log handlers are kept
 open through the sweep rather than closed by it, so its own log keeps
 getting its lines, a file opened in mode `"w"` and a buffering handler
 included. Each sweep logs to its jobs' logs as it would outside an app.
+The app's `HydraConfig` is set aside too where `run()`, or a reload in the
+app, reads a cell's config back: a swept dict merged into a default that
+reads Hydra's own resolver (`root_dir: ${hydra:runtime.output_dir}`) names
+its cell by the value its job received, as outside an app, never by the
+app's output directory.
 
 ## Hydra 1.4
 

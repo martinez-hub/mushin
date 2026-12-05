@@ -21,6 +21,7 @@ import ast
 import copy
 import dataclasses
 import difflib
+import functools
 import inspect
 import json
 import keyword
@@ -38,7 +39,7 @@ import hypothesis.strategies as st
 import numpy as np
 import pytest
 from hypothesis import HealthCheck, assume, example, given, settings
-from omegaconf import MISSING, DictConfig, OmegaConf
+from omegaconf import MISSING, DictConfig, OmegaConf, open_dict
 from omegaconf.errors import MissingMandatoryValue
 
 from mushin import hydra_list, multirun
@@ -889,35 +890,94 @@ _GROUP_PRIMARIES = {
 }
 
 
+def _on_a_search_path(tmp_path, options: dict[str, str]) -> str:
+    """The override that puts a new config dir on Hydra's search path,
+    holding each of ``options`` (``{"model/small": "width: 4"}``) as a YAML
+    file: a config group Hydra finds there, and not in its ConfigStore."""
+    conf = _fresh(tmp_path)
+    for name, text in options.items():
+        (conf / f"{name}.yaml").parent.mkdir(parents=True, exist_ok=True)
+        (conf / f"{name}.yaml").write_text(f"{text}\n", encoding="utf-8")
+    return f"hydra.searchpath=[file://{conf.as_posix()}]"
+
+
+def _added_by_a_plugin(monkeypatch, searchpath: str) -> None:
+    """Makes Hydra find a ``SearchPathPlugin`` that puts the config dir of
+    ``searchpath`` (`_on_a_search_path`'s override) on every run's search
+    path, as an installed plugin does. Only in the test that asks: with a
+    plugin installed for the whole suite, every run would set Hydra up to
+    find its groups, and the path a run without one takes would go
+    untested."""
+    from hydra.core.config_search_path import ConfigSearchPath
+    from hydra.core.plugins import Plugins
+    from hydra.plugins.search_path_plugin import SearchPathPlugin
+
+    path = searchpath.partition("=")[2][1:-1]
+
+    class _Conf(SearchPathPlugin):
+        def manipulate_search_path(self, search_path: ConfigSearchPath) -> None:
+            search_path.append(provider="mushin-test", path=path)
+
+    discover = Plugins.discover
+
+    def discovered(self, supertype=None):
+        found = discover(self, supertype)
+        return [*found, _Conf] if supertype is SearchPathPlugin else found
+
+    monkeypatch.setattr(Plugins, "discover", discovered)
+
+
 @pytest.mark.config_group("model")
+@pytest.mark.parametrize(
+    "source", ["the ConfigStore", "a search path", "a SearchPathPlugin"]
+)
 @pytest.mark.parametrize("swept", [True, False], ids=["swept", "fixed"])
 @pytest.mark.parametrize("kind", list(_GROUP_PRIMARIES))
 def test_a_config_group_is_swept_or_fixed_over_any_primary(
-    tmp_path, restore_config_group, kind, swept
+    tmp_path, restore_config_group, monkeypatch, kind, swept, source
 ):
     """A key that names a config group (`model`, its options in the
-    ConfigStore) is swept or fixed by run() over a primary config that
-    declares a field of its name (required, a default_factory, None, a
-    required parameter of `builds`), holds it as a dict's or DictConfig's
-    key, or names the group in its defaults list in any of Hydra's forms:
-    each cell's task gets the option's config. Its override appends the
-    group (`+model=...`) unless the defaults list names it, where `+` would
-    add it twice ("appears more than once") and the override replaces its
-    entry. Regression: unreleased (found in review of the field and key
-    look-ups above): a declared field or held key took the `+` away, and
-    Hydra refused the override ("Could not override 'model'. No match in
-    the defaults list"), where main ran it; main also appended onto a
-    defaults list that names the group, and refused a DictConfig's key."""
+    ConfigStore, or in a config dir a `hydra.searchpath` override adds) is
+    swept or fixed by run() over a primary config that declares a field of
+    its name (required, a default_factory, None, a required parameter of
+    `builds`), holds it as a dict's or DictConfig's key, or names the group
+    in its defaults list in any of Hydra's forms: each cell's task gets the
+    option's config. Its override appends the group (`+model=...`) unless
+    the defaults list names it, where `+` would add it twice ("appears more
+    than once") and the override replaces its entry. Regression: unreleased
+    (found in review of the field and key look-ups above): a declared field
+    or held key took the `+` away, and Hydra refused the override ("Could
+    not override 'model'. No match in the defaults list"), where main ran
+    it; main also appended onto a defaults list that names the group, and
+    refused a DictConfig's key. Regression: 0.21.0 (#448), for a group only
+    on a search path: run() decided its `+` as a field's, so most of these
+    failed with one of those errors; and #464, for a group only on a path a
+    SearchPathPlugin adds, which run() did not ask Hydra about."""
     from hydra.core.config_store import ConfigStore
 
-    store = ConfigStore.instance()
-    store.store(group="model", name="small", node={"width": 4})
-    store.store(group="model", name="big", node={"width": 8})
-    store.store(group="model/encoder", name="x", node={"depth": 1})
+    overrides = []
+    if source == "the ConfigStore":
+        store = ConfigStore.instance()
+        store.store(group="model", name="small", node={"width": 4})
+        store.store(group="model", name="big", node={"width": 8})
+        store.store(group="model/encoder", name="x", node={"depth": 1})
+    else:
+        searchpath = _on_a_search_path(
+            tmp_path,
+            {
+                "model/small": "width: 4",
+                "model/big": "width: 8",
+                "model/encoder/x": "depth: 1",
+            },
+        )
+        if source == "a search path":
+            overrides.append(searchpath)
+        else:
+            _added_by_a_plugin(monkeypatch, searchpath)
     wd = _fresh(tmp_path) / "s"
     passed = multirun(["small", "big"]) if swept else "big"
     _taking("model", has_default=False)(_primary(kind)).run(
-        model=passed, working_dir=str(wd)
+        model=passed, working_dir=str(wd), overrides=overrides
     )
     widths = [4, 8] if swept else [8]
     seen = [_seen(wd, job) for job in range(len(widths))]
@@ -1014,43 +1074,21 @@ class _GroupByExperiment:
     model: Any = None
 
 
-@pytest.mark.config_group("model", "experiment")
-@pytest.mark.parametrize(
-    "cfg, overrides, swept",
-    [
-        (_GroupByExperiment, [], {"model": multirun([{"width": 8}, {"width": 16}])}),
-        (
-            _GroupUnchosen,
-            ["+experiment=e1"],
-            {"model": multirun([{"width": 8}, {"width": 16}])},
-        ),
-        (_GroupUnchosen, ["+experiment=e1", "model=small,{width:8}"], {}),
-        (_GroupUnchosen, ["+model=small", "model={width:8},{width:16}"], {}),
-        (_GroupUnchosen, [], {"model": multirun([{"width": 8}, {"width": 16}])}),
-    ],
-    ids=[
-        "an experiment in the defaults list chooses it",
-        "a fixed +experiment= chooses it",
-        "a fixed +experiment= beside a raw sweep",
-        "a fixed +model= chooses it",
-        "nothing chooses it",
-    ],
-)
-def test_a_dict_swept_onto_a_group_chosen_outside_the_defaults_list_is_refused(
-    tmp_path, restore_config_group, cfg, overrides, swept
-):
-    """A dict swept onto a config group's key is refused whatever chooses
-    the group's option: an option of another group (an `experiment` whose
-    defaults choose `/model`), a fixed override, or nothing at all, which
-    run() cannot tell apart from the others before launch.
+@dataclasses.dataclass
+class _GroupNamedNull:
+    """A task config whose defaults list names the `model` group with no
+    option (`model: null`), Hydra's place for a choice an override makes."""
 
-    Regression: unreleased (round 18, thirteenth review): run() refused the
-    dict only where the task config's own defaults list chose the group,
-    and the others ran, each dict merged into `small`, which named every
-    cell: two cells were one, `small`, one job's result lost and the cell
-    complete in `show`, `is_complete` and `failures`, with no warning
-    (`small,{width:8}` filed the dict's result under `small`). Main ran
-    them, each dict's cell NaN in the dataset."""
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"model": None}]
+    )
+    model: Any = None
+
+
+def _store_models_and_experiments() -> None:
+    """The `model` group's options, `small` and `big`, and the `experiment`
+    group's (`@package _global_`): `e1`, whose defaults choose `/model`'s
+    `small`, and `e2`, which chooses nothing."""
     from hydra.core.config_store import ConfigStore
 
     store = ConfigStore.instance()
@@ -1062,16 +1100,96 @@ def test_a_dict_swept_onto_a_group_chosen_outside_the_defaults_list_is_refused(
         package="_global_",
         node={"defaults": [{"/model": "small"}]},
     )
+    store.store(group="experiment", name="e2", package="_global_", node={})
+
+
+_DICTS = [{"width": 8}, {"width": 16}]
+
+
+@pytest.mark.config_group("model", "experiment")
+@pytest.mark.parametrize(
+    "cfg, overrides, swept",
+    [
+        (_GroupByExperiment, [], {"model": multirun(_DICTS)}),
+        (_GroupUnchosen, ["+experiment=e1"], {"model": multirun(_DICTS)}),
+        (_GroupUnchosen, ["+experiment=e1", "model=small,{width:8}"], {}),
+        (_GroupUnchosen, ["+model=small", "model={width:8},{width:16}"], {}),
+        (
+            _GroupUnchosen,
+            [],
+            {"experiment": multirun(["e2", "e1"]), "model": multirun(_DICTS)},
+        ),
+        (_GroupUnchosen, ["+experiment=e2,e1", "+model={width:8},{width:16}"], {}),
+    ],
+    ids=[
+        "an experiment in the defaults list chooses it",
+        "a fixed +experiment= chooses it",
+        "a fixed +experiment= beside a raw sweep",
+        "a fixed +model= chooses it",
+        "a swept experiment chooses it in some cells",
+        "a raw sweep of experiments chooses it in some cells",
+    ],
+)
+def test_a_dict_swept_onto_a_group_chosen_outside_the_defaults_list_is_refused(
+    tmp_path, restore_config_group, cfg, overrides, swept
+):
+    """A dict swept onto a config group's key is refused where its job
+    chooses an option of the group, whatever chooses it: an option of
+    another group (an `experiment` whose defaults choose `/model`), from
+    the defaults list, a fixed override or a sweep of that group, or a
+    fixed override of the group itself. The refusal names the option the
+    dict would merge into.
+
+    Regression: unreleased (round 18, thirteenth review): run() refused the
+    dict only where the task config's own defaults list chose the group,
+    and the others ran, each dict merged into `small`, which named every
+    cell: two cells were one, `small`, one job's result lost and the cell
+    complete in `show`, `is_complete` and `failures`, with no warning
+    (`small,{width:8}` filed the dict's result under `small`). Main ran
+    them, each dict's cell NaN in the dataset. Regression: unreleased
+    (#449): an option a swept experiment chooses is seen only where the
+    jobs are composed as each experiment's are."""
+    _store_models_and_experiments()
     wd = _fresh(tmp_path) / "s"
     with pytest.raises(ValueError, match="`model` is a config group") as refused:
         _GroupWidth(cfg).run(overrides=overrides, working_dir=wd.as_posix(), **swept)
-    assert "cannot tell before launch" in str(refused.value)
+    assert "the option 'small'" in str(refused.value)
+    assert not wd.exists()
+
+
+@pytest.mark.config_group("model", "experiment")
+def test_a_dict_swept_onto_a_group_above_the_cell_count_ceiling_composes_nothing(
+    tmp_path, restore_config_group, monkeypatch
+):
+    """The refusal of a dict on a config group composes the jobs' config
+    once per combination of the options the other swept group axes choose,
+    so the cell-count ceiling comes first: a blown-up grid is refused at
+    the cost of counting it, as the guard on values is (round 14, M7).
+
+    Regression: unreleased (#449): the refusal composed ahead of the
+    ceiling."""
+    import mushin.workflows as w
+
+    _store_models_and_experiments()
+
+    def composed(*args, **kwargs):
+        raise AssertionError("composed before the cell-count ceiling")
+
+    monkeypatch.setattr(w, "_composed_choices", composed)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match="has 4 cells, above the confirm_above limit"):
+        _GroupWidth(_GroupUnchosen).run(
+            experiment=multirun(["e2", "e1"]),
+            model=multirun(_DICTS),
+            working_dir=wd.as_posix(),
+            confirm_above=3,
+        )
     assert not wd.exists()
 
 
 class _WidthByKey(MultiRunMetricsWorkflow):
-    """`_GroupWidth` for an option a YAML file holds, which reaches the task
-    as a dict."""
+    """`_GroupWidth` for a value that reaches the task as a dict: an option
+    a YAML file holds, or a dict merged into a field holding None."""
 
     @staticmethod
     def task(model):
@@ -1079,37 +1197,190 @@ class _WidthByKey(MultiRunMetricsWorkflow):
         return dict(v=float(model["width"]))
 
 
-def test_a_group_only_on_a_search_path_takes_an_option_beside_a_dict(tmp_path):
-    """A config group run() does not know as one (its options are YAML
-    files in a config dir a `hydra.searchpath` override adds, which
-    `_names_config_group` does not ask) swept over an option's name and a
-    dict runs both cells, written `model=...`: an axis not all dicts is
-    never written `++`, which Hydra refuses for an option's name. Such a
-    sweep is not refused, as one on a ConfigStore group is.
+@pytest.mark.config_group("model", "experiment")
+@pytest.mark.parametrize(
+    "cfg, overrides, swept",
+    [
+        (_GroupUnchosen, [], {"model": multirun(_DICTS)}),
+        (_GroupUnchosen, ["+model={width:8},{width:16}"], {}),
+        (_GroupNamedNull, [], {"model": multirun(_DICTS)}),
+        (_GroupByExperiment, ["experiment=e2"], {"model": multirun(_DICTS)}),
+        (_GroupUnchosen, ["+experiment=e2"], {"model": multirun(_DICTS)}),
+    ],
+    ids=[
+        "nothing chooses it",
+        "nothing chooses it, a raw sweep",
+        "the defaults list names it with no option",
+        "an override replaces the experiment that chose it",
+        "the experiment chosen chooses none",
+    ],
+)
+def test_a_dict_swept_onto_a_group_where_no_option_is_chosen_runs(
+    tmp_path, restore_config_group, cfg, overrides, swept
+):
+    """A dict swept onto a config group's key where no option of the group
+    is chosen (the task config's defaults list chooses none, names the
+    group with none, or chooses an experiment that an override replaces
+    with one that chooses none) runs: Hydra merges each dict into what the
+    key holds, and each cell is named by its dict, in the dataset in
+    process and on reload.
+
+    Regression: unreleased (#449): run() refused a dict on any group's key,
+    as it could not tell before launch whether an option would be chosen.
+    Main ran the first of these, named so."""
+    _store_models_and_experiments()
+    wd = _fresh(tmp_path) / "s"
+    workflow = _WidthByKey(cfg)
+    workflow.run(overrides=overrides, working_dir=wd.as_posix(), **swept)
+    assert [_seen(wd, job)["width"] for job in range(2)] == [8, 16]
+    for ds in (
+        workflow.to_xarray(),
+        _WidthByKey().load_from_dir(wd, "mushin_metrics.json").to_xarray(),
+    ):
+        assert ds["model"].values.tolist() == _DICTS
+        assert ds["v"].values.tolist() == [8.0, 16.0]
+
+
+#: The options of the group `model`, as YAML files on a search path.
+_MODEL_FILES = {"model/small": "width: 4", "model/big": "width: 32"}
+
+
+@pytest.mark.parametrize("given", ["an override", "the config", "a SearchPathPlugin"])
+@pytest.mark.parametrize("where", ["s", "${oc.select:hydra.runtime.choices.model,x}"])
+@pytest.mark.parametrize(
+    "swept",
+    [
+        {"model": multirun(_DICTS)},
+        {"model": multirun(["big", {"width": 8}])},
+        {"overrides": ["model={width:8},{width:16}"]},
+    ],
+    ids=["dicts", "an option, then a dict", "a raw sweep of dicts"],
+)
+def test_a_dict_swept_onto_a_group_only_on_a_search_path_is_refused(
+    tmp_path, monkeypatch, swept, where, given
+):
+    """A dict swept onto the key of a config group Hydra finds only on a
+    search path (its options YAML files in a config dir that a
+    `hydra.searchpath` override adds, the task config's own, or one an
+    installed SearchPathPlugin adds), whose
+    option `small` the defaults list chooses, is refused before launch, as
+    one on a ConfigStore group is, a working_dir reading the group's choice
+    included: that refusal says why, where the working_dir's would only say
+    the choice is each job's.
+
+    Regression: 0.21.0 (#448): run() asked only the ConfigStore whether the
+    key names a group, and ran the sweep, each dict merged into `small`,
+    which named every cell: the dicts were one cell, one job's result lost
+    (on 0.21.0, each such cell NaN in the dataset). Regression: #464, for
+    a path only a SearchPathPlugin adds, which run() did not ask Hydra
+    about."""
+    searchpath = _on_a_search_path(tmp_path, _MODEL_FILES)
+    keywords = {k: v for k, v in swept.items() if k != "overrides"}
+    overrides = list(swept.get("overrides", []))
+    if given == "an override":
+        cfg = _GroupPrimary
+        overrides.insert(0, searchpath)
+    elif given == "a SearchPathPlugin":
+        cfg = _GroupPrimary
+        _added_by_a_plugin(monkeypatch, searchpath)
+    else:
+        cfg = OmegaConf.structured(_GroupPrimary)
+        with open_dict(cfg):
+            cfg.hydra = {"searchpath": [searchpath.partition("=")[2][1:-1]]}
+    wd = _fresh(tmp_path) / where
+    with pytest.raises(ValueError, match="`model` is a config group") as refused:
+        _WidthByKey(cfg).run(working_dir=wd.as_posix(), overrides=overrides, **keywords)
+    assert "the option 'small'" in str(refused.value)
+    assert "`model.width=multirun([...])`" in str(refused.value)
+    assert not wd.parent.joinpath("s").exists()
+    assert not wd.parent.joinpath("x").exists()
+
+
+@pytest.mark.parametrize(
+    "values", [_DICTS, ["big", {"width": 8}]], ids=["dicts", "an option, then a dict"]
+)
+def test_a_dict_swept_onto_a_group_only_on_a_search_path_runs_where_none_is_chosen(
+    tmp_path, values
+):
+    """A dict swept onto the key of a config group Hydra finds only on a
+    search path, where no option of it is chosen, runs as one on a
+    ConfigStore group does: each dict's cell is named by its dict, in the
+    dataset in process and on reload, and an option's by its name. Each
+    job's override appends (`+model=...`): an axis not all dicts is never
+    written `++`, which Hydra refuses for an option's name ("force-add of
+    config groups is not supported: '++model=big'").
 
     Regression: unreleased (round 17, Q7): a dict among the values made
-    run() write `++model=...`, as onto a field, and the launch failed with
-    "force-add of config groups is not supported: '++model=big'", where
-    main ran it."""
-    from mushin.workflows import _names_config_group
-
-    assert not _names_config_group("model")
-    conf = _fresh(tmp_path)
-    (conf / "model").mkdir()
-    (conf / "model" / "small.yaml").write_text("width: 4\n", encoding="utf-8")
-    (conf / "model" / "big.yaml").write_text("width: 32\n", encoding="utf-8")
+    run() write `++model=...`, as onto a field, and the launch failed, where
+    main ran it. Since #448 run() knows such a group as one, and this
+    sweep still runs: a dict on a group is refused only where an option of
+    it is chosen."""
+    searchpath = _on_a_search_path(tmp_path, _MODEL_FILES)
     wd = _fresh(tmp_path) / "s"
-    _WidthByKey(_GroupPrimary).run(
-        model=multirun(["big", {"width": 8}]),
-        working_dir=str(wd),
-        overrides=[f"hydra.searchpath=[file://{conf.as_posix()}]"],
-    )
-    assert [_seen(wd, job)["width"] for job in range(2)] == [32, 8]
+    workflow = _WidthByKey(_GroupUnchosen)
+    workflow.run(model=multirun(values), working_dir=str(wd), overrides=[searchpath])
+    widths = [32 if v == "big" else v["width"] for v in values]
+    assert [_seen(wd, job)["width"] for job in range(2)] == widths
+    for ds in (
+        workflow.to_xarray(),
+        _WidthByKey().load_from_dir(wd, "mushin_metrics.json").to_xarray(),
+    ):
+        assert ds["model"].values.tolist() == values
+        assert ds["v"].values.tolist() == [float(w) for w in widths]
     for job in range(2):
         (text,) = [
             t for t in _job_overrides(wd, job) if t.lstrip("+").startswith("model=")
         ]
-        assert text.startswith("model="), text
+        assert text.startswith("+model="), text
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
+@pytest.mark.parametrize(
+    "values", [_DICTS, ["big", {"width": 8}]], ids=["dicts", "an option, then a dict"]
+)
+def test_a_working_dir_reading_a_groups_choice_beside_a_sweep_of_dicts(
+    tmp_path, restore_config_group, values, source
+):
+    """A sweep of dicts alone onto a config group's key, where no option of
+    the group is chosen, chooses none in any job, so a working_dir reading
+    the group's choice (`${oc.select:hydra.runtime.choices.model,x}`) names
+    one dir for the whole sweep, its fallback; beside an option's name the
+    choice is each job's, and the working_dir is refused before anything
+    is written, naming it. The same for a group in the ConfigStore and one
+    only on a search path.
+
+    Regression: unreleased (#448, #449): the sweep of dicts was refused on a
+    ConfigStore group (any dict on a group's key was), and a dict's job was
+    taken to choose an option, refusing such a working_dir as reading one;
+    beside an option's name, on a group only on a search path, the
+    working_dir was not refused, and every cell ran under the dir its
+    sweep's config named."""
+    from hydra.core.config_store import ConfigStore
+
+    overrides = []
+    if source == "the ConfigStore":
+        ConfigStore.instance().store(group="model", name="big", node=_GroupBig)
+    else:
+        overrides.append(_on_a_search_path(tmp_path, _MODEL_FILES))
+    root = _fresh(tmp_path)
+    workflow = _WidthByKey(_GroupUnchosen)
+    run = functools.partial(
+        workflow.run,
+        model=multirun(values),
+        working_dir=f"{root.as_posix()}/${{oc.select:hydra.runtime.choices.model,x}}",
+        overrides=overrides,
+    )
+    if values == _DICTS:
+        run()
+        assert workflow.working_dir == (root / "x").resolve()
+        assert workflow.to_xarray()["model"].values.tolist() == _DICTS
+    else:
+        with pytest.raises(
+            ValueError, match="reads `hydra.runtime.choices.model`, which only each"
+        ):
+            run()
+        assert list(root.iterdir()) == []
 
 
 class _Killed(BaseException):
@@ -1125,10 +1396,10 @@ def _appended_by_attribute(monkeypatch):
 
     real = workflows._cfg_missing_or_none
 
-    def before(cfg, key):
+    def before(cfg, key, groups=None):
         if "." not in key and dataclasses.is_dataclass(cfg):
             return not hasattr(cfg, key) or getattr(cfg, key) is None
-        return real(cfg, key)
+        return real(cfg, key, groups)
 
     monkeypatch.setattr(workflows, "_cfg_missing_or_none", before)
 

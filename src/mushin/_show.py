@@ -475,10 +475,11 @@ def _snapshot_combo(
     """The combo of the cell the manifest's ``key`` names in dir ``d``,
     which holds no record of it (`_manifest_row`): its swept values
     as its Hydra snapshot (``d/<sub>/config.yaml``, and ``hydra.yaml``'s
-    config-group choices) writes them, unresolved, when they key as
-    ``key`` does, so they are the cell's own values, as typed as a record's;
-    else (a swept value written as an interpolation, a file that cannot be
-    read or lies outside ``within``) the key's text (`_combo_of_key`).
+    config-group choices) writes them, unresolved but for a swept dict
+    (`_dict_as_received`), when they key as ``key`` does, so they are the
+    cell's own values, as typed as a record's; else (a swept value written
+    as an interpolation, a file that cannot be read or lies outside
+    ``within``) the key's text (`_combo_of_key`).
     Either way in ``order`` (the manifest's ``params``, the grid's order, as
     a record holds them), not the key's, which is sorted by name: the views
     take their columns' order from their rows'."""
@@ -529,14 +530,43 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
             choices = hydra_choices(hydra) or {}
         except Exception:  # noqa: BLE001 - no choices to read: the key's text
             return text
+        # Any other dict is a swept dict merged into its key's default: the
+        # value its job received, its interpolations resolved where they
+        # resolve offline, as a reload reads it from this snapshot
+        # (`workflows._node_as_read`), so the two name the cell alike (#447).
+        # So is a dict on a group the job chose no option of, which Hydra
+        # records as a choice of None (the defaults list's `optim: null`).
         combo = {
-            n: (choices.get(n) if isinstance(v, dict) else v) for n, v in combo.items()
+            n: (
+                (
+                    choices[n]
+                    if choices.get(n) is not None
+                    else _dict_as_received(cfg, n, v)
+                )
+                if isinstance(v, dict)
+                else v
+            )
+            for n, v in combo.items()
         }
     try:
         same = combo_key(combo) == key
     except Exception:  # noqa: BLE001 - a value whose str() raises keys nothing
         same = False
     return combo if same else text
+
+
+def _dict_as_received(cfg: Any, name: str, written: dict) -> Any:
+    """Swept dict ``name`` of a job's snapshot config ``cfg`` as a reload
+    reads it (`workflows._read_swept_value`, `workflows._node_as_read`): its
+    interpolations resolved (a default's ``lr: ${base_lr}``), the value its
+    job received, or, where they do not resolve offline (``${hydra:...}``),
+    as written, which is ``written``."""
+    from .workflows import _node_as_read, _read_swept_value
+
+    try:
+        return _node_as_read(_read_swept_value(cfg, name))[0]
+    except Exception:  # noqa: BLE001 - a node that cannot be read: as written
+        return written
 
 
 def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, within):
@@ -1081,11 +1111,14 @@ def show(
     record of an earlier run took its dir), which the run's manifest calls
     failed, is a ``failed`` row, as a reload lists it, here and in ``diff``,
     the export and the MCP server's ``get_failures``. Its swept values are
-    its Hydra snapshot's (its ``.hydra/config.yaml`` and the config-group
-    choices in its ``hydra.yaml``), or, when those do not give the cell the
-    manifest names (a swept value written as an interpolation), the text
-    of the manifest's key for it, so they are strings; either way in the
-    grid's order. Only its snapshot's own overrides (``overrides.yaml``,
+    its Hydra snapshot's (its ``.hydra/config.yaml``, where a swept dict is
+    merged into its key's default, whose interpolations are resolved, as a
+    reload reads them, and the config-group choices in its ``hydra.yaml``),
+    or, when those do not give the cell the manifest names (a swept value
+    written as an interpolation, or a swept dict whose default reads
+    ``${hydra:...}``, which resolves only in its job), the text of the
+    manifest's key for it, so they are strings; either way in the grid's
+    order. Only its snapshot's own overrides (``overrides.yaml``,
     else ``hydra.overrides.task`` in ``hydra.yaml``) say which cell such a
     dir ran: one whose snapshot cannot say names no cell, has no row, and
     a warning names it, as a reload counts its cell not run. The manifest is the run's word when it names the run the

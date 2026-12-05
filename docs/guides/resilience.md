@@ -115,9 +115,12 @@ which serves no metrics file of that dir. A manifest is the run's word when
 it names the run the dir's snapshot names; only one or the other from
 before runs were named is dated by its time, which a copy that lost its
 files' times (`cp -r`) or a coarse clock can blur. Such a
-row's swept values come from the cell's Hydra snapshot, or are text when
-the snapshot does not give them as the manifest names the cell (a swept
-value written as an interpolation). Which cell such a dir held is what its
+row's swept values come from the cell's Hydra snapshot, as a reload reads
+them there (a swept dict merged into its key's default, the value its job
+received), or are text when the snapshot does not give them as the
+manifest names the cell (a swept value written as an interpolation, or a
+swept dict whose default reads `${hydra:...}`, which resolves only in its
+job). Which cell such a dir held is what its
 job's own overrides in its snapshot say (`overrides.yaml`, or
 `hydra.overrides.task` in `hydra.yaml`), matched as text to the override
 Hydra's sweeper wrote for each swept value, never its job number, which a
