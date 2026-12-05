@@ -154,6 +154,9 @@ LEGS: dict[str, Leg] = {
             "tests/test_no_libyaml.py",
             "tests/test_interpolated_overrides.py",
             "tests/test_multirun_on_installed_hydra.py",
+            "tests/test_hydra_yaml_zen_contract.py",
+            "tests/test_hydra_launch_contract.py",
+            "tests/test_hydra_resolve_contract.py",
         ),
     ),
     "workflows": Leg(
