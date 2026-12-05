@@ -1359,26 +1359,40 @@ class _Model(MultiRunMetricsWorkflow):
     ],
 )
 @pytest.mark.parametrize("swept", ["raw override", "multirun"])
+@pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
 def test_a_working_dir_reading_a_swept_config_group_is_refused(
-    tmp_path, restore_config_group, spelling, reads, swept
+    tmp_path, restore_config_group, spelling, reads, swept, source
 ):
     """A working_dir that reads a config group the sweep sweeps, its
     choice (`hydra.runtime.choices`) or a field of the option it fills,
     whether swept as Hydra's own override over a group the config's
     defaults list chooses or as `multirun` (written `+group=`, the config
     choosing none), is refused before anything is written, naming what it
-    reads: each cell has its own option.
+    reads: each cell has its own option. The same for a group whose options
+    are files in a config dir a `hydra.searchpath` override adds.
 
     Regression: unreleased (found in review of 29dcfb5): a swept group was
     never marked as each job's own, so every cell ran under the dir its
     default named (`small`, `4`), or `None` where the config chose none.
+    Regression: unreleased (#448): a group only on a search path was not
+    seen as one, so its choice was not marked.
     """
     from hydra.core.config_store import ConfigStore
     from hydra_zen import make_config
 
-    store = ConfigStore.instance()
-    store.store(group="mushin_regress_model", name="small", node={"width": 4})
-    store.store(group="mushin_regress_model", name="big", node={"width": 8})
+    overrides = []
+    if source == "the ConfigStore":
+        store = ConfigStore.instance()
+        store.store(group="mushin_regress_model", name="small", node={"width": 4})
+        store.store(group="mushin_regress_model", name="big", node={"width": 8})
+    else:
+        conf = _fresh(tmp_path)
+        (conf / "mushin_regress_model").mkdir()
+        for name, width in (("small", 4), ("big", 8)):
+            (conf / "mushin_regress_model" / f"{name}.yaml").write_text(
+                f"width: {width}\n", encoding="utf-8"
+            )
+        overrides.append(f"hydra.searchpath=[file://{conf.as_posix()}]")
     cwd = _fresh(tmp_path)
     if swept == "raw override":
         workflow = _Model(
@@ -1387,10 +1401,13 @@ def test_a_working_dir_reading_a_swept_config_group_is_refused(
                 mushin_regress_model=None,
             )
         )
-        sweep = {"overrides": ["mushin_regress_model=small,big"]}
+        sweep = {"overrides": [*overrides, "mushin_regress_model=small,big"]}
     else:
         workflow = _Model(make_config(mushin_regress_model=None))
-        sweep = {"mushin_regress_model": multirun(["small", "big"])}
+        sweep = {
+            "mushin_regress_model": multirun(["small", "big"]),
+            "overrides": overrides,
+        }
     with pytest.MonkeyPatch.context() as mp:
         mp.chdir(cwd)
         if swept == "multirun" and spelling.startswith("${oc.select:"):
@@ -2167,6 +2184,40 @@ def test_a_group_choice_through_a_resolver_is_refused_before_anything_is_written
                 seed=multirun([0, 1]),
                 working_dir=str(working_dir),
                 dry_run=dry_run,
+            )
+    assert not working_dir.exists()
+
+
+@pytest.mark.parametrize("swept", [False, True], ids=["fixed", "swept"])
+def test_a_group_only_on_a_search_path_chosen_through_a_resolver_is_refused(
+    tmp_path, swept
+):
+    """A config group whose options are files in a config dir a
+    `hydra.searchpath` override adds, chosen through a resolver, fixed or
+    swept, is refused under Hydra 1.4's rule before anything is written, as
+    a group in the ConfigStore is.
+
+    Regression: unreleased (#448): run() asked Hydra's config loader which
+    keys name a group without the run's search path, so the choice was taken
+    for a field's value and its job failed to compose on Hydra 1.4."""
+    from hydra_zen import make_config
+
+    conf = _fresh(tmp_path)
+    (conf / _GROUP).mkdir()
+    (conf / _GROUP / "small.yaml").write_text("width: 4\n", encoding="utf-8")
+    (conf / _GROUP / "big.yaml").write_text("width: 8\n", encoding="utf-8")
+    choice = "${oc.env:MUSHIN_REGRESS_DB}"
+    working_dir = _fresh(tmp_path) / "s"
+    with pytest.MonkeyPatch.context() as mp:
+        # The refusal is Hydra 1.4's rule; on 1.3 it is switched on.
+        mp.setattr("mushin.workflows.hydra_at_least_14", lambda: True)
+        mp.setenv("MUSHIN_REGRESS_DB", "small")
+        with pytest.raises(ValueError, match=f"`{_GROUP}` is a config group"):
+            _Grouped(make_config(**{_GROUP: None})).run(
+                **{_GROUP: multirun(["big", choice]) if swept else choice},
+                seed=multirun([0, 1]),
+                working_dir=str(working_dir),
+                overrides=[f"hydra.searchpath=[file://{conf.as_posix()}]"],
             )
     assert not working_dir.exists()
 

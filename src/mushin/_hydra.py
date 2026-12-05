@@ -1132,7 +1132,14 @@ def sweep_dir(
                 )
             ),
             *_swept_keys(
-                cfg, [override for _, override in swept], global_hydra.config_loader()
+                cfg,
+                [override for _, override in swept],
+                functools.partial(
+                    names_group,
+                    global_hydra.config_loader(),
+                    config_name=config_name,
+                    overrides=overrides,
+                ),
             ),
         ]
         try:
@@ -1414,12 +1421,41 @@ def _take_out(cfg: Any, key: str) -> tuple[Any, str, Any]:
     return parent, last, node
 
 
-def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, Any]]:
+def names_group(
+    loader: Any, name: str, *, config_name: str, overrides: Sequence[str]
+) -> bool:
+    """Whether ``name`` names a config group that Hydra's config ``loader``
+    finds for a run of the config ``config_name`` with ``overrides``: in the
+    ConfigStore, or on the search path the run gives it (a
+    ``hydra.searchpath`` override among ``overrides``, or the config's
+    own), which the loader asked alone does not search, on Hydra 1.3 or 1.4
+    (#448). A group holding only groups is one, as the ConfigStore says."""
+    # Hydra reads the search path from one override keyed exactly so; every
+    # other override is left out, so one Hydra cannot parse is left to the
+    # compose that reads it.
+    searchpath = [
+        o for o in overrides if o.partition("=")[0].strip() == "hydra.searchpath"
+    ]
+    return bool(
+        loader.get_group_options(
+            name, results_filter=None, config_name=config_name, overrides=searchpath
+        )
+    )
+
+
+def _swept_keys(
+    cfg: Any, swept: Sequence[Any], is_group: Callable[[str], bool]
+) -> list[tuple[str, Any]]:
     """What each job of the sweep composed as ``cfg`` sets from its own
     overrides, given the sweep's swept overrides as Hydra parses them, each
     with the shape its value takes (`_shape`): the key of each swept
-    parameter, and for a swept config group the node it fills (its
-    package, or its path) and its ``hydra.runtime.choices`` entry.
+    parameter, and for a swept config group (``is_group``, `names_group`)
+    the node it fills (its package, or its path) and, unless every value it
+    sweeps is a dict, its ``hydra.runtime.choices`` entry: a dict on a
+    group's key is merged into its node and chooses no option, so a sweep
+    of dicts alone leaves the choice the same in every job (none, where
+    `run()` lets it through: it refuses a dict on a group whose option is
+    chosen).
 
     A parameter or a group's node is shaped as its default in ``cfg`` is,
     which the config fixes: a dict or a list, a mark in each field or
@@ -1431,8 +1467,8 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     default does not declare, or any field of a dict swept where ``cfg``
     holds none (``+opt=...``, one mark), is absent here, as it is in the
     config Hydra's multirun resolves ``hydra.sweep.dir`` from, so a read of
-    it that has a fallback takes it. ``loader`` is Hydra's config loader,
-    which knows the groups."""
+    it that has a fallback takes it."""
+    from hydra.core.override_parser.types import ChoiceSweep
     from omegaconf import OmegaConf
 
     def default(key: str) -> Any:
@@ -1444,8 +1480,13 @@ def _swept_keys(cfg: Any, swept: Sequence[Any], loader: Any) -> list[tuple[str, 
     keys: list[tuple[str, Any]] = []
     for override in swept:
         name = override.key_or_group
-        if loader.get_group_options(name):
-            keys.append((f"hydra.runtime.choices.{name}", None))
+        if is_group(name):
+            values = override.value()
+            if not (
+                isinstance(values, ChoiceSweep)
+                and all(isinstance(value, dict) for value in values.list)
+            ):
+                keys.append((f"hydra.runtime.choices.{name}", None))
             package = override.package
             if package and not package.startswith("_global_"):
                 node = package
