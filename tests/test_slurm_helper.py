@@ -6,14 +6,17 @@ against `scontrol` (#346). No test reaches a real
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import subprocess
 import sys
+import warnings
 
 import pytest
 
 import mushin
+from _mutation_run import calls_are_trampolined
 from mushin import _slurm
 from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 
@@ -328,13 +331,38 @@ def test_the_setup_lines_reach_the_launcher_as_written():
 def test_an_environment_that_overrides_an_argument_warns(
     monkeypatch, given, name, value
 ):
+    """The warning is shown at the line that called ``mushin.slurm``: the
+    first frame outside mushin's package. That frame is read off the stack
+    at the ``warnings.warn`` call, not assumed to be this test's line: in a
+    mutation run, mutmut's trampoline (outside the package) calls each
+    function, so it is the first frame outside, and the line is checked as
+    this file's only outside one (tests/_mutation_run.py). Either way a
+    ``stacklevel`` one off names another frame."""
     monkeypatch.setenv(name, value)
+    package = os.path.dirname(os.path.abspath(_slurm.__file__)) + os.sep
+    real_warn = warnings.warn
+    stacks = []
+
+    def recording_warn(message, category=None, stacklevel=1, **kwargs):
+        frame, stack = sys._getframe(1), []
+        while frame is not None:
+            stack.append((frame.f_code.co_filename, frame.f_lineno))
+            frame = frame.f_back
+        stacks.append(stack)
+        # One frame more than the caller asked for: this one.
+        real_warn(message, category, stacklevel=stacklevel + 1, **kwargs)
+
+    monkeypatch.setattr(warnings, "warn", recording_warn)
     with pytest.warns(UserWarning, match=f"{name}='{value}'.*overrides") as record:
+        line = inspect.currentframe().f_lineno + 1
         mushin.slurm(**given)
-    # Shown at the caller's line, not at mushin's own. Not asserted as this
-    # file: under the mutation run a trampoline frame sits between the two,
-    # and the warning points at it.
-    assert _slurm.__file__ not in {w.filename for w in record}
+    (warned,) = [w for w in record if "overrides" in str(w.message)]
+    (stack,) = stacks
+    assert stack[0][0].startswith(package)  # warn's caller is mushin's
+    outside = [frame for frame in stack if not frame[0].startswith(package)]
+    assert (warned.filename, warned.lineno) == outside[0]
+    if not calls_are_trampolined():
+        assert (warned.filename, warned.lineno) == (__file__, line)
 
 
 @pytest.mark.parametrize(
