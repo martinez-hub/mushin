@@ -1562,6 +1562,19 @@ def names_group(
     )
 
 
+def search_path_plugins() -> bool:
+    """Whether Hydra finds a ``SearchPathPlugin`` installed. Hydra adds the
+    paths each one gives to every run's search path when it is set up, so
+    a config group may be only on one of them, which only Hydra set up for
+    the run can name (`names_group`), as for a ``hydra.searchpath``
+    override (#464). The scan of Hydra's plugins is the one its first
+    set-up in a process makes, which every launch makes."""
+    from hydra.core.plugins import Plugins
+    from hydra.plugins.search_path_plugin import SearchPathPlugin
+
+    return bool(Plugins.instance().discover(SearchPathPlugin))
+
+
 def _swept_keys(
     cfg: Any, swept: Sequence[Any], is_group: Callable[[str], bool]
 ) -> list[tuple[str, Any]]:

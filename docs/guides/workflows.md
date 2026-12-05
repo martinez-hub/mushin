@@ -229,9 +229,10 @@ list of values, and every combination is one cell.
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
   it writes `model=small`, which replaces that entry. A group whose options
-  are YAML files in a config directory on a search path the run gives Hydra
-  (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, or `hydra.searchpath`
-  in the task config) is known as a group too, as one in the ConfigStore is.
+  are YAML files in a config directory on Hydra's search path
+  (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
+  in the task config, or a path an installed Hydra `SearchPathPlugin` adds)
+  is known as a group too, as one in the ConfigStore is.
   On Hydra 1.4, an option chosen through
   a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
   swept: 1.4 resolves only another group's choice (`${group}`) there, so the

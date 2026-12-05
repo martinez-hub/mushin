@@ -53,6 +53,7 @@ from ._hydra import (
     launch,
     names_group,
     no_hydra_config,
+    search_path_plugins,
     subdir_depth,
     sweep_dir,
     zen_resolves,
@@ -1204,18 +1205,19 @@ def _config_groups(
     """Which of ``names``, top-level keys of a run's overrides, name a config
     group, as Hydra finds its groups for the run (#448): those in its
     ConfigStore (`_names_config_group`), and those in a config dir on the
-    search path the run gives it, by a ``hydra.searchpath`` override among
-    ``overrides`` (a run's own, as the caller wrote them) or in the task
-    config ``cfg`` (its ``hydra`` node). Asked only the ConfigStore, a group
+    run's search path, which a ``hydra.searchpath`` override among
+    ``overrides`` (a run's own, as the caller wrote them), the task config
+    ``cfg`` (its ``hydra`` node) or an installed ``SearchPathPlugin`` (#464)
+    extends. Asked only the ConfigStore, a group
     only on a search path was taken for a field: its `+` was decided by the
     config's field (`_cfg_missing_or_none`), so the override failed where
     the defaults list names the group and the field holds None, and a dict
     swept onto it ran where an option of it was chosen, every such cell
     named by that option (`_dict_swept_onto_a_group`).
 
-    Hydra is set up to ask (`mushin._hydra.initialized`) only where the run
-    gives a search path and a name is not the ConfigStore's: a run without
-    one sets up nothing here. Where Hydra cannot be set up for the config
+    Hydra is set up to ask (`mushin._hydra.initialized`) only where the
+    search path is extended so and a name is not the ConfigStore's: a run
+    whose search path is Hydra's own sets up nothing here. Where Hydra cannot be set up for the config
     or the search path it is given (a config OmegaConf cannot hold, an
     override Hydra cannot parse), the ConfigStore's are the groups known:
     `launch` fails on the same inputs, with Hydra's error."""
@@ -1230,7 +1232,9 @@ def _config_groups(
     searchpath = any(
         o.partition("=")[0].strip() == "hydra.searchpath" for o in overrides
     )
-    if not rest or not (searchpath or "hydra" in _config_field_names(cfg)):
+    if not rest or not (
+        searchpath or "hydra" in _config_field_names(cfg) or search_path_plugins()
+    ):
         return frozenset(found)
     try:
         with initialized(

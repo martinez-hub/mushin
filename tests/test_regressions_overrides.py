@@ -901,12 +901,40 @@ def _on_a_search_path(tmp_path, options: dict[str, str]) -> str:
     return f"hydra.searchpath=[file://{conf.as_posix()}]"
 
 
+def _added_by_a_plugin(monkeypatch, searchpath: str) -> None:
+    """Makes Hydra find a ``SearchPathPlugin`` that puts the config dir of
+    ``searchpath`` (`_on_a_search_path`'s override) on every run's search
+    path, as an installed plugin does. Only in the test that asks: with a
+    plugin installed for the whole suite, every run would set Hydra up to
+    find its groups, and the path a run without one takes would go
+    untested."""
+    from hydra.core.config_search_path import ConfigSearchPath
+    from hydra.core.plugins import Plugins
+    from hydra.plugins.search_path_plugin import SearchPathPlugin
+
+    path = searchpath.partition("=")[2][1:-1]
+
+    class _Conf(SearchPathPlugin):
+        def manipulate_search_path(self, search_path: ConfigSearchPath) -> None:
+            search_path.append(provider="mushin-test", path=path)
+
+    discover = Plugins.discover
+
+    def discovered(self, supertype=None):
+        found = discover(self, supertype)
+        return [*found, _Conf] if supertype is SearchPathPlugin else found
+
+    monkeypatch.setattr(Plugins, "discover", discovered)
+
+
 @pytest.mark.config_group("model")
-@pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
+@pytest.mark.parametrize(
+    "source", ["the ConfigStore", "a search path", "a SearchPathPlugin"]
+)
 @pytest.mark.parametrize("swept", [True, False], ids=["swept", "fixed"])
 @pytest.mark.parametrize("kind", list(_GROUP_PRIMARIES))
 def test_a_config_group_is_swept_or_fixed_over_any_primary(
-    tmp_path, restore_config_group, kind, swept, source
+    tmp_path, restore_config_group, monkeypatch, kind, swept, source
 ):
     """A key that names a config group (`model`, its options in the
     ConfigStore, or in a config dir a `hydra.searchpath` override adds) is
@@ -923,7 +951,8 @@ def test_a_config_group_is_swept_or_fixed_over_any_primary(
     it; main also appended onto a defaults list that names the group, and
     refused a DictConfig's key. Regression: 0.21.0 (#448), for a group only
     on a search path: run() decided its `+` as a field's, so most of these
-    failed with one of those errors."""
+    failed with one of those errors; and #464, for a group only on a path a
+    SearchPathPlugin adds, which run() did not ask Hydra about."""
     from hydra.core.config_store import ConfigStore
 
     overrides = []
@@ -933,16 +962,18 @@ def test_a_config_group_is_swept_or_fixed_over_any_primary(
         store.store(group="model", name="big", node={"width": 8})
         store.store(group="model/encoder", name="x", node={"depth": 1})
     else:
-        overrides.append(
-            _on_a_search_path(
-                tmp_path,
-                {
-                    "model/small": "width: 4",
-                    "model/big": "width: 8",
-                    "model/encoder/x": "depth: 1",
-                },
-            )
+        searchpath = _on_a_search_path(
+            tmp_path,
+            {
+                "model/small": "width: 4",
+                "model/big": "width: 8",
+                "model/encoder/x": "depth: 1",
+            },
         )
+        if source == "a search path":
+            overrides.append(searchpath)
+        else:
+            _added_by_a_plugin(monkeypatch, searchpath)
     wd = _fresh(tmp_path) / "s"
     passed = multirun(["small", "big"]) if swept else "big"
     _taking("model", has_default=False)(_primary(kind)).run(
@@ -1214,7 +1245,7 @@ def test_a_dict_swept_onto_a_group_where_no_option_is_chosen_runs(
 _MODEL_FILES = {"model/small": "width: 4", "model/big": "width: 32"}
 
 
-@pytest.mark.parametrize("given", ["an override", "the config"])
+@pytest.mark.parametrize("given", ["an override", "the config", "a SearchPathPlugin"])
 @pytest.mark.parametrize("where", ["s", "${oc.select:hydra.runtime.choices.model,x}"])
 @pytest.mark.parametrize(
     "swept",
@@ -1226,11 +1257,12 @@ _MODEL_FILES = {"model/small": "width: 4", "model/big": "width: 32"}
     ids=["dicts", "an option, then a dict", "a raw sweep of dicts"],
 )
 def test_a_dict_swept_onto_a_group_only_on_a_search_path_is_refused(
-    tmp_path, swept, where, given
+    tmp_path, monkeypatch, swept, where, given
 ):
     """A dict swept onto the key of a config group Hydra finds only on a
     search path (its options YAML files in a config dir that a
-    `hydra.searchpath` override adds, or the task config's own), whose
+    `hydra.searchpath` override adds, the task config's own, or one an
+    installed SearchPathPlugin adds), whose
     option `small` the defaults list chooses, is refused before launch, as
     one on a ConfigStore group is, a working_dir reading the group's choice
     included: that refusal says why, where the working_dir's would only say
@@ -1239,13 +1271,18 @@ def test_a_dict_swept_onto_a_group_only_on_a_search_path_is_refused(
     Regression: 0.21.0 (#448): run() asked only the ConfigStore whether the
     key names a group, and ran the sweep, each dict merged into `small`,
     which named every cell: the dicts were one cell, one job's result lost
-    (on 0.21.0, each such cell NaN in the dataset)."""
+    (on 0.21.0, each such cell NaN in the dataset). Regression: #464, for
+    a path only a SearchPathPlugin adds, which run() did not ask Hydra
+    about."""
     searchpath = _on_a_search_path(tmp_path, _MODEL_FILES)
     keywords = {k: v for k, v in swept.items() if k != "overrides"}
     overrides = list(swept.get("overrides", []))
     if given == "an override":
         cfg = _GroupPrimary
         overrides.insert(0, searchpath)
+    elif given == "a SearchPathPlugin":
+        cfg = _GroupPrimary
+        _added_by_a_plugin(monkeypatch, searchpath)
     else:
         cfg = OmegaConf.structured(_GroupPrimary)
         with open_dict(cfg):
