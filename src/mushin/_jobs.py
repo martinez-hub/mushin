@@ -393,11 +393,14 @@ def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
     return "live" if _any_alive(pids, folder) else "ended"
 
 
-#: The module a submitit_local job's controller runs, as submitit's
+#: What a submitit_local job's controller runs, as submitit's
 #: `start_controller` starts it: `python -m submitit.local._local <folder>`,
 #: the executor's folder (``<working_dir>/.submitit/%j`` by default), which
-#: lies under the launch's ``folder``.
-_LOCAL_CONTROLLER = "submitit.local._local"
+#: lies under the launch's ``folder``. mushin's launcher runs its own
+#: controller script in its place (`python <...>/mushin_submitit/_controller.py
+#: <folder>`) where the installed submitit is the one it copies, and
+#: submitit's elsewhere; a launch an older mushin made runs submitit's.
+_LOCAL_CONTROLLERS = ("submitit.local._local", "mushin_submitit/_controller.py")
 #: How long reading the process table with ``ps`` may take.
 _PS_TIMEOUT_S = 10
 
@@ -497,12 +500,12 @@ def _processes(pids: list[int]) -> dict[int, tuple[str, str]] | None:
 
 
 def _runs_controller(command: str, folder: str) -> bool:
-    """Whether ``command`` runs submitit's local controller on a path under
-    ``folder``. Read as text: ``ps`` joins the arguments with spaces, and
+    """Whether ``command`` runs a submitit_local job's controller on a path
+    under ``folder``. Read as text: ``ps`` joins the arguments with spaces, and
     with submitit's ``setup`` the process is a shell given the controller's
     command as one argument, its folder quoted. On a path boundary, so
     ``/s/.submitit2`` is not under ``/s/.submitit``."""
-    if _LOCAL_CONTROLLER not in command:
+    if not any(module in command for module in _LOCAL_CONTROLLERS):
         return False
     under = re.escape(folder.rstrip("/"))
     return re.search(rf"{under}(?:/|['\"\s]|$)", command) is not None

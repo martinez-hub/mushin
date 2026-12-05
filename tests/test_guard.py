@@ -267,9 +267,10 @@ def test_a_dir_with_no_launch_asks_nothing(tmp_path):
 # submitit_local launches: a job's id is its controller's process id on the
 # host that submitted it.
 
-# A stand-in for submitit's local controller: its command line holds what
-# the real one's does (`python -m submitit.local._local <folder>/%j`), and it
-# runs until the file its first argument names exists.
+# A stand-in for a submitit_local job's controller: its command line holds
+# what the real one's does (`python -m submitit.local._local <folder>/%j`, or
+# mushin's controller script in its place), and it runs until the file its
+# first argument names exists.
 _HOLD = """\
 import pathlib, sys, time
 release = pathlib.Path(sys.argv[1])
@@ -279,14 +280,29 @@ while not release.exists() and time.monotonic() < deadline:
 """
 
 
+#: What a local job's controller runs: submitit's module, and the script
+#: mushin's launcher runs in its place where it copies the installed
+#: submitit (`launcher._local_executor`), by its path in this checkout.
+CONTROLLERS = {
+    "submitit's": ["-m", "submitit.local._local"],
+    "mushin's": [
+        str(
+            Path(mushin.__file__).parents[1]
+            / "hydra_plugins/mushin_submitit/_controller.py"
+        )
+    ],
+}
+
+
 @contextlib.contextmanager
-def _controller(tmp_path: Path, folder: str):
+def _controller(tmp_path: Path, folder: str, runs: str = "submitit's"):
     """A running stand-in controller of jobs under ``folder``, and the file
     that ends it. It is killed and reaped on the way out."""
     release = tmp_path / f"release-{time.monotonic_ns()}"
     proc = subprocess.Popen(
         [sys.executable, "-c", _HOLD, str(release)]
-        + ["-m", "submitit.local._local", f"{folder}/%j"]
+        + CONTROLLERS[runs]
+        + [f"{folder}/%j"]
     )
     try:
         yield proc, release
@@ -334,9 +350,10 @@ def _local(wd: Path, pid: int, host: str | None = None) -> Path:
 
 
 @posix
-def test_a_running_local_job_blocks(tmp_path):
+@pytest.mark.parametrize("runs", CONTROLLERS)
+def test_a_running_local_job_blocks(tmp_path, runs):
     wd = tmp_path / "s"
-    with _controller(tmp_path, _ours(wd)) as (proc, _):
+    with _controller(tmp_path, _ours(wd), runs) as (proc, _):
         path = _local(wd, proc.pid)
         with pytest.raises(ValueError, match="queued or running") as caught:
             _run(wd)
