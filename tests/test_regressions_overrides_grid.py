@@ -394,12 +394,14 @@ class _OverDirs(MultiRunMetricsWorkflow):
 
 
 # Paths Hydra writes unquoted into each job's override, '=' and ',' among
-# them (a '#' or a quote is refused for a target dir, by design, #319).
+# them (a '#' or a quote is refused for a target dir, by design, #319). Not
+# only dots: Windows drops a name's trailing dots, so "..." is the
+# directory it is in there, as "." and ".." are everywhere.
 _UNQUOTED_DIR = st.text(
     st.sampled_from(string.ascii_letters + string.digits + "=,_-."),
     min_size=1,
     max_size=6,
-).filter(lambda s: s not in {".", ".."})
+).filter(lambda s: s.strip("."))
 
 
 # Each example runs two sweeps.

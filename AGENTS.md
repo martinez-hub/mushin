@@ -69,10 +69,11 @@ CI=true uv run --extra eval --extra lightning --extra detection --extra image --
 `CI=true` makes Hypothesis draw what CI drew: under CI it loads its
 derandomized `ci` profile, which `fast` inherits there. The nightly workflow
 also runs the suite in the usual order under the `nightly` Hypothesis profile
-(`tests/conftest.py`: 1000 examples per property, a fresh draw each night), on
-Linux with Python 3.11 and the newest, and on Windows; it keeps Hypothesis's
-example database between nights, so a failing example is tried first until it
-is fixed, and its issue lists every `@reproduce_failure(...)` line. Run that
+(`tests/conftest.py`: many more examples per property than a PR's run, a fresh
+draw each night), on Linux with Python 3.11 and the newest, and on Windows; it
+keeps Hypothesis's example database between nights, so a failing example is
+tried first until it is fixed, and its issue lists every
+`@reproduce_failure(...)` line. Run that
 profile with `--hypothesis-profile nightly -n auto` (pytest-xdist).
 
 Once a week, `.github/workflows/mutation.yml` runs mutmut over the core

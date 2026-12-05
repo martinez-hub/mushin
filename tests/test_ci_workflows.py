@@ -408,7 +408,9 @@ def test_the_nightly_profile():
     from hypothesis.database import DirectoryBasedExampleDatabase
 
     nightly = settings.get_profile("nightly")
-    assert nightly.max_examples == 1000
+    # Sized to the measured run (tests/conftest.py): 1000 took 197 minutes
+    # on 3.15 and ran past the 225-minute step limit on 3.11.
+    assert nightly.max_examples == 400
     assert nightly.deadline is None
     assert nightly.derandomize is False
     assert nightly.print_blob is True
