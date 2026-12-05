@@ -49,6 +49,7 @@ from ._hydra import (
     hydra_at_least_14,
     initialized,
     job_context,
+    job_hydra_config,
     job_return_value,
     launch,
     names_group,
@@ -2233,6 +2234,7 @@ def _swept_combo(
     choice_of: Callable[[str], str | None],
     sanitize: Callable[[Any], Any],
     as_written: set[str] | None = None,
+    job_hydra: Any = None,
 ) -> dict:
     """The sanitized swept-parameter combination of the job config ``cfg``.
 
@@ -2247,7 +2249,9 @@ def _swept_combo(
     from disk records it in its sidecar or hydra.yaml. Any other node is read
     with its interpolations resolved. Given ``as_written``, a set, a reader
     outside the job (the driver, a reload) reads a node it cannot resolve as
-    written instead, and adds its name to the set (`_node_as_read`)."""
+    written instead, and adds its name to the set (`_node_as_read`), against
+    the job's own HydraConfig as its snapshot records it (``job_hydra``,
+    `_hydra.job_hydra_config`), else against none."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -2260,14 +2264,14 @@ def _swept_combo(
             elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
-                val, unresolved = _node_as_read(val)
+                val, unresolved = _node_as_read(val, job_hydra)
                 if unresolved:
                     as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _node_as_read(node) -> tuple[Any, bool]:
+def _node_as_read(node, job_hydra: Any = None) -> tuple[Any, bool]:
     """``node``, a node of a job's config, as a container, its
     interpolations resolved, and False; but as written, unresolved, and True,
     where resolving it raises OmegaConf's InterpolationResolutionError. The
@@ -2286,12 +2290,16 @@ def _node_as_read(node) -> tuple[Any, bool]:
     R6). Tried with no HydraConfig installed (`no_hydra_config`): one the
     process holds is not the job's (a ``@hydra.main`` app's own, inside
     its body), and resolving against it named such a cell by the app's
-    output dir (#450)."""
+    output dir (#450). Given ``job_hydra``, the job's ``hydra.yaml`` as its
+    snapshot records it (`_hydra_yaml.load_hydra_record`), against the
+    job's own HydraConfig instead (`_hydra.job_hydra_config`), so the node
+    reads as the job received it: for a reload of a job whose record of
+    the value is lost, which only its snapshot can then say (#465)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     try:
-        with no_hydra_config():
+        with job_hydra_config(job_hydra):
             return OmegaConf.to_container(node, resolve=True), False
     except InterpolationResolutionError:
         return OmegaConf.to_container(node, resolve=False), True
@@ -5585,17 +5593,22 @@ class BaseWorkflow:
         def received(i: int, name: str) -> Any:
             known = self._job_choices(i)
             choices = known or {}
+
+            def read(as_written: set[str], job_hydra: Any = None) -> Any:
+                try:
+                    return _swept_combo(
+                        cfgs[i],
+                        [name],
+                        lambda n: None if choices.get(n) is None else str(choices[n]),
+                        self._sanitize_coordinate_for_xarray,
+                        as_written,
+                        job_hydra,
+                    )[name]
+                except Exception:  # noqa: BLE001 - a config without it: no reading
+                    return _NOT_TAKEN
+
             as_written: set[str] = set()
-            try:
-                value = _swept_combo(
-                    cfgs[i],
-                    [name],
-                    lambda n: None if choices.get(n) is None else str(choices[n]),
-                    self._sanitize_coordinate_for_xarray,
-                    as_written,
-                )[name]
-            except Exception:  # noqa: BLE001 - a config without it: no reading
-                value = _NOT_TAKEN
+            value = read(as_written)
             if as_written and (in_run or name in (recorded[i] or {})):
                 # A node the driver cannot resolve (`_node_as_read`): as the
                 # job's record holds it, as `_combo_of_cfg` keys the cell,
@@ -5610,12 +5623,20 @@ class BaseWorkflow:
                 # record was lost): its config's value, as its snapshot
                 # holds it. A swept dict reads merged into its key's
                 # default, the value the job received, which `show` names
-                # it by from the same snapshot (#447). Not a config group's
+                # it by from the same snapshot (#447). A node that reads
+                # Hydra's `hydra` resolver (`${hydra:runtime.output_dir}`)
+                # resolves against the job's own HydraConfig, which the
+                # snapshot records too (#465). Not a config group's
                 # sub-config, which a dict may be where the job's choices
                 # are unknown or name an option for ``name``, nor a dict
-                # read as written (`_node_as_read`), which its job resolved
-                # otherwise. A choice of None names none: the defaults
-                # list's `optim: null`, as the driver reads it above.
+                # still read as written (`_node_as_read`), which its job
+                # resolved otherwise. A choice of None names none: the
+                # defaults list's `optim: null`, as the driver reads it
+                # above.
+                job_hydra = self._job_hydra(i) if as_written else None
+                if job_hydra is not None:
+                    as_written = set()
+                    value = read(as_written, job_hydra)
                 group = known is None or known.get(name) is not None
                 if isinstance(value, Mapping) and (group or as_written):
                     return _NOT_TAKEN
@@ -8342,10 +8363,23 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         )
         for n in as_written:
             # A node read as written, which the driver cannot resolve
-            # (`_node_as_read`): as job ``i``'s record holds it.
+            # (`_node_as_read`): as job ``i``'s record holds it; with no
+            # record of it, on a reload, as the job's own HydraConfig, which
+            # its snapshot records, resolves it, as the job did (#465).
             recorded = _NOT_TAKEN if i is None else self._recorded_value(i, n)
             if recorded is not _NOT_TAKEN:
                 combo[n] = recorded
+                continue
+            job_hydra = None if i is None else self._job_hydra(i)
+            if job_hydra is not None:
+                combo[n] = _swept_combo(
+                    cfg,
+                    [n],
+                    choice_of,
+                    self._sanitize_coordinate_for_xarray,
+                    set(),
+                    job_hydra,
+                )[n]
         overrides = self.multirun_task_overrides
         for n, elements in cells.items():
             j = elements[i] if i is not None and i < len(elements) else None
@@ -8393,6 +8427,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if not isinstance(combo, dict) or name not in combo:
             return _NOT_TAKEN
         return self._sanitize_coordinate_for_xarray(_restore_tags(combo[name]))
+
+    def _job_hydra(self, i: int) -> Any:
+        """Job dir ``i``'s ``hydra.yaml`` as its snapshot records it
+        (`_hydra_yaml.load_hydra_record`), for a reload to resolve a node of
+        the job's config that reads Hydra's `hydra` resolver as the job did
+        (`_node_as_read`), or None: in a run, whose driver has each job's
+        record, and where the dir keeps no snapshot that reads. Read only
+        for a node no record of the job holds, which is rare, so not kept."""
+        from ._hydra_yaml import load_hydra_record
+
+        jobs = getattr(self, "jobs", None)
+        dirs = self.multirun_working_dirs
+        cfgs = self.cfgs
+        if jobs and cfgs is not None and len(jobs) == len(cfgs):
+            return None
+        if not dirs or i >= len(dirs) or self.output_subdir is None:
+            return None
+        try:
+            return load_hydra_record(
+                snapshot_path(dirs[i], SNAPSHOT_HYDRA, self.output_subdir)
+            )
+        except Exception:  # noqa: BLE001 - no snapshot that reads: none
+            return None
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell

@@ -2423,6 +2423,107 @@ def test_a_dict_merged_into_a_default_reading_hydra_names_its_cell_as_its_job_di
     assert said["complete"]
 
 
+@pytest.mark.parametrize("in_app", [False, True])
+@pytest.mark.parametrize("via", sorted(_READING_HYDRA))
+def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_received(
+    tmp_path, via, in_app
+):
+    """A dict swept onto a key whose default reads Hydra's `hydra` resolver
+    (`root_dir: ${hydra:runtime.output_dir}`, directly or through
+    `${oc.select:paths.out,/tmp}`), whose cell failed and then lost its
+    status record, is named by the value its job received, its own output
+    dir included, which its Hydra snapshot holds: the reload resolves the
+    job's config against the job's own HydraConfig, as its `hydra.yaml`
+    records it, not against none, nor the reading process's (a
+    `@hydra.main` app's own, while its body runs). So the reload's
+    coordinate and failures, `show` (that dict, not its text), the export,
+    `diff` and the MCP server's `get_failures` all name it as the run did,
+    and a resume reruns only that cell, in its own dir.
+
+    Regression: unreleased (#465): with no record, the reload could not
+    resolve the default's `${hydra:...}` and kept the element as written
+    (`{'max_epochs': 5}`), and `show`, `diff` and the export gave the text
+    of the manifest's key for the received value."""
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    config = OmegaConf.create(_READING_HYDRA[via])
+    wd = _fresh(tmp_path) / "s"
+    sweep = dict(
+        trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    received = [
+        {"max_epochs": e, "root_dir": str(wd / str(job))}
+        for job, e in enumerate((5, 7))
+    ]
+    failed, done = (combo_key({"trainer": r}) for r in received)
+    expected = {
+        "values": {done: 7.0},
+        "failed": [failed],
+        "skipped": [],
+        "complete": False,
+    }
+
+    def app():
+        if not in_app:
+            return contextlib.nullcontext()
+        return _an_apps_hydra_config(wd.parent / "an_app")
+
+    _FAILING_EPOCHS.clear()
+    _FAILING_EPOCHS.add(5)
+    try:
+        with warnings.catch_warnings(), app():
+            warnings.simplefilter("ignore")
+            ran = _Epochs(config)
+            ran.run(**sweep)
+    finally:
+        _FAILING_EPOCHS.clear()
+    assert ran.to_xarray()["trainer"].values.tolist() == received
+    assert _what_a_run_says(ran, ["trainer"]) == expected
+    (wd / "0" / STATUS_FILE).unlink()
+    with warnings.catch_warnings(), app():
+        warnings.simplefilter("ignore")
+        reloaded = _Epochs().load_from_dir(wd, METRICS_FILE)
+        coords = reloaded.to_xarray()["trainer"].values.tolist()
+        said = _what_a_run_says(reloaded, ["trainer"])
+        subdirs = reloaded.to_xarray(include_working_subdirs_as_data_var=True)[
+            "working_subdir"
+        ].values.tolist()
+        shown = mushin.show(wd)
+        _, *exported = _csv_rows(export.table(wd))
+        compared = mushin.diff(wd, wd).rows
+        mcp = _get_failures(wd)["failures"]
+    assert coords == received
+    assert said == expected
+    assert subdirs == [str(wd / str(job)) for job in range(2)]
+    assert [(r["trainer"], r["status"]) for r in shown.rows] == [
+        (received[0], "failed"),
+        (received[1], "completed"),
+    ]
+    assert exported == [
+        [str(received[0]), "failed", ""],
+        [str(received[1]), "completed", "7.0"],
+    ]
+    assert [r["trainer"] for r in compared] == received
+    assert [f["combo"] for f in mcp] == [failed]
+    # A resume after the reload matches each cell to its dir: it reruns
+    # only the failed cell, in dir 0, and adds no dir.
+    with warnings.catch_warnings(), app():
+        warnings.simplefilter("ignore")
+        resumed = _Epochs(config)
+        resumed.run(**sweep, resume=True)
+    assert sorted(p.name for p in wd.iterdir() if p.is_dir()) == ["0", "1"]
+    assert resumed.to_xarray()["trainer"].values.tolist() == received
+    assert _what_a_run_says(resumed, ["trainer"]) == {
+        **expected,
+        "values": {failed: 5.0, done: 7.0},
+        "failed": [],
+        "complete": True,
+    }
+
+
 class _InCwd(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x):
