@@ -131,11 +131,15 @@ def _readers(base: Path) -> dict:
     }
 
 
+# A name every OS keeps as written: Windows drops a name's trailing dots
+# and spaces, so one of nothing else (".", "..", " ", ". .") is the
+# directory it is in, which exists. On Windows the nightly property run
+# drew `parts=[" "]`, a path to the test's own directory.
 _NAMES = st.text(
     st.sampled_from(string.ascii_letters + string.digits + "_-. "),
     min_size=1,
     max_size=8,
-).filter(lambda s: s not in (".", ".."))
+).filter(lambda s: s.strip(". "))
 
 
 @_SETTINGS
