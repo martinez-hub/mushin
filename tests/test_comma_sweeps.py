@@ -287,7 +287,7 @@ def test_a_sweep_beside_a_rewritten_axis_is_written_and_resumes_as_before(
     assert sorted(map(repr, _CALLS)) == sorted(
         map(repr, [(None, "true"), (None, "x"), (1, "true"), (1, "x")])
     )
-    spec = yaml.safe_load(Path(wd, "multirun.yaml").read_text())
+    spec = yaml.safe_load(Path(wd, "multirun.yaml").read_text(encoding="utf-8"))
     assert [o for o in spec["hydra"]["overrides"]["task"] if "sweep" not in o] == [
         "+a=choice('null','1')",
         "b='true',x",

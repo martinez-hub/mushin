@@ -392,7 +392,9 @@ def test_a_swept_string_reaches_the_task_as_written(tmp_path, values):
     parser = OverridesParser.create()
     for n, value in enumerate(values):
         (job,) = yaml.safe_load(
-            (tmp_path / "s" / str(n) / ".hydra" / "overrides.yaml").read_text()
+            (tmp_path / "s" / str(n) / ".hydra" / "overrides.yaml").read_text(
+                encoding="utf-8"
+            )
         )
         assert job.startswith("+a=")
         read = parser.parse_overrides([job])[0].value()
@@ -455,7 +457,9 @@ def test_a_sweep_hydra_keeps_runs_as_before(tmp_path, values):
 
 def _job_overrides(tmp_path, values):
     return [
-        (tmp_path / "s" / str(n) / ".hydra" / "overrides.yaml").read_text()
+        (tmp_path / "s" / str(n) / ".hydra" / "overrides.yaml").read_text(
+            encoding="utf-8"
+        )
         for n in range(len(values))
     ]
 
@@ -534,7 +538,9 @@ def test_a_string_the_typed_field_turns_back_runs_as_before(
     assert [str(r) for r in wf.to_xarray()["a_repr"].values] == task_got
     prefix = "+" if default is None else ""
     assert _job_overrides(tmp_path, values) == _written_by_choice(prefix + "a", values)
-    spec = yaml.safe_load((tmp_path / "s" / "multirun.yaml").read_text())
+    spec = yaml.safe_load(
+        (tmp_path / "s" / "multirun.yaml").read_text(encoding="utf-8")
+    )
     assert spec["hydra"]["overrides"]["task"] == [
         f"{prefix}a=choice(" + ",".join(f"'{v}'" for v in values) + ")"
     ]
