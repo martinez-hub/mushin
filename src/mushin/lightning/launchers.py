@@ -1659,12 +1659,18 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
                 f"HydraDDP/HydraFSDP: rank {rank} (pid {pid}) exited with code "
                 f"{code} during the stage; its own output says why."
             )
-        deadline = monotonic() + (0.0 if failed else _RANK_EXIT_TIMEOUT)
+        bound = 0.0 if failed else _RANK_EXIT_TIMEOUT
+        deadline = monotonic() + bound
         unclean = []
         for proc in children:
             who = f"rank {self._rank_of[proc]} (pid {proc.pid})"
             try:
-                code = proc.wait(timeout=max(0.0, deadline - monotonic()))
+                # What is left of the bound, never more: read off a clock
+                # that has not moved since (Windows' monotonic clock ticks
+                # every 15.6 ms before Python 3.13), `(t + bound) - t` can
+                # round to a hair above `bound`.
+                left = min(bound, max(0.0, deadline - monotonic()))
+                code = proc.wait(timeout=left)
             except subprocess.TimeoutExpired:
                 why = (
                     "the stage it was started for failed"

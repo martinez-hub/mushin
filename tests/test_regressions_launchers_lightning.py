@@ -378,6 +378,51 @@ def test_every_child_rank_is_reaped_when_its_stage_is_over(endings, failed):
         assert (name in message) is (name in failed_ranks)
 
 
+def test_a_child_rank_waits_no_longer_than_the_bound_on_a_clock_that_has_not_moved():
+    """The wait for a child rank after a stage that ended is at most
+    `_RANK_EXIT_TIMEOUT`, read off a clock that has not moved since the
+    deadline was set, as Windows' monotonic clock (which ticks every
+    15.6 ms before Python 3.13) usually has not: ``(t + 60.0) - t`` rounds
+    to above 60.0 for some ``t``, such as 4.001.
+
+    Regression: unreleased (#461's CI, Windows on Python 3.12): the wait was
+    ``deadline - monotonic()``, a hair past the bound, and the property test
+    above failed there now and then."""
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+
+    import mushin.lightning.launchers as L
+    from mushin.lightning import HydraDDP
+
+    assert (4.001 + L._RANK_EXIT_TIMEOUT) - 4.001 > L._RANK_EXIT_TIMEOUT
+    reads = []
+
+    def clock():
+        # Stopped at 4.001. A loop waiting on it would never end, so a read
+        # past a launch's few fails the test instead of hanging it.
+        reads.append(None)
+        assert len(reads) < 50, "the launch read a stopped clock in a loop"
+        return 4.001
+
+    children = []
+
+    def child(local):
+        children.append(_Child(4000 + local, 0, False))
+        return children[-1]
+
+    with _launched_children(child=child), mock.patch.object(L, "monotonic", clock):
+        strategy = HydraDDP(
+            accelerator=CPUAccelerator(),
+            cluster_environment=LightningEnvironment(),
+            parallel_devices=[torch.device("cpu")] * 2,
+        )
+        strategy._configure_launcher()
+        strategy.launcher.launch(lambda: None, trainer=None)
+    ((first, *_),) = [proc.waits for proc in children]
+    assert 0 < first <= L._RANK_EXIT_TIMEOUT
+
+
 @settings(deadline=None)
 @given(
     entries=st.lists(st.sampled_from(_ENTRY_POINTS), min_size=1, max_size=4),
