@@ -229,9 +229,10 @@ list of values, and every combination is one cell.
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
   it writes `model=small`, which replaces that entry. A group whose options
-  are YAML files in a config directory on Hydra's search path
-  (`overrides=["hydra.searchpath=[file:///abs/conf]"]`) is known as a group
-  too, as one in the ConfigStore is. On Hydra 1.4, an option chosen through
+  are YAML files in a config directory on a search path the run gives Hydra
+  (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, or `hydra.searchpath`
+  in the task config) is known as a group too, as one in the ConfigStore is.
+  On Hydra 1.4, an option chosen through
   a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
   swept: 1.4 resolves only another group's choice (`${group}`) there, so the
   job would fail to compose. Pass the option's name, read in Python
@@ -592,9 +593,11 @@ text holding `${`, such as a string that writes out a dict holding an
 interpolation (`x${c}y`): the task gets that text, where hydra-zen's `zen`
 read it again as an interpolation, or raised "Recursive interpolation
 detected" where the text named the node it was read from. Inside a field
-that is itself a config, Hydra 1.3's `instantiate` still gives the value
-(an upstream bug), as Hydra 1.4's does under `_isolate_: true`; Hydra
-1.4's keeps the text otherwise. And a task parameter named like one of
+that is itself a config, Hydra's `instantiate` decides: in a node with
+`_target_`, Hydra 1.4's keeps the text (except under `_isolate_: true`),
+where Hydra 1.3's gives the value (an upstream bug), and a dict or list
+without `_target_` gets the value on both, since `instantiate` rebuilds it
+from what it reads. And a task parameter named like one of
 the methods of OmegaConf's `DictConfig` (`items`, `keys`, `values`, `get`,
 `pop`, `copy`, `update`, and the rest) receives the config's value: mushin's
 `zen` reads each field by key, where hydra-zen's reads it by attribute,

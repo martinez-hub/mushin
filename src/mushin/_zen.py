@@ -153,10 +153,14 @@ class Zen:
     as ``OmegaConf.resolve`` writes it, where hydra-zen's ``zen`` read it
     again as an interpolation, or raised "Recursive interpolation detected"
     where the text named the node it was read from. Inside a field
-    that is a config, Hydra 1.3's ``instantiate``, which resolves it with
-    ``OmegaConf.resolve``, still turns it into the value (an upstream bug),
-    and so does Hydra 1.4's under ``_isolate_: true``; Hydra 1.4's keeps
-    the text otherwise (``tests/test_upstream_internals.py`` pins each).
+    that is a config, Hydra's ``instantiate`` decides. In a node with
+    ``_target_``, Hydra 1.4's keeps the text, except under ``_isolate_:
+    true``, and Hydra 1.3's, which resolves the node with
+    ``OmegaConf.resolve``, turns it into the value (an upstream bug). A
+    dict or list without ``_target_`` gets the value on both:
+    ``instantiate`` rebuilds it from what it reads, which on Hydra 1.4
+    makes the escape a live interpolation again
+    (``tests/test_upstream_internals.py`` pins each).
 
     A field is read by key (`config_field`), so a parameter named like one
     of ``DictConfig``'s own attributes (``items``, ``keys``, ``values``,

@@ -1552,6 +1552,27 @@ def test_hydras_isolated_instantiate_keeps_an_escaped_interpolation_as_text():
     assert _instantiated_text(_isolate_=True) == "${base}"
 
 
+def test_hydras_instantiate_gives_the_value_of_an_escape_in_a_node_without_a_target():
+    """A field that is a dict or list without ``_target_`` builds no
+    object, but ``instantiate`` still rebuilds it from what it reads: on
+    Hydra 1.3 the escape's value, on 1.4 its text, which the rebuilt node
+    holds as a live interpolation again, so that reading it, as `zen`'s
+    ``OmegaConf.to_object`` does, gives the value too. Unlike under
+    ``_target_`` (pinned above), the task gets the value on both, as the
+    `Zen` docstring and the guide say; should Hydra keep the text here,
+    this fails, and they change."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"base": 1, "c": {"k": "\\${base}"}, "u": [1, {"k": "\\${base}"}]}
+    )
+    c, u = _hydra.instantiate(cfg.c), _hydra.instantiate(cfg.u)
+    assert OmegaConf.to_object(c) == {"k": 1}
+    assert OmegaConf.to_object(u) == [1, {"k": 1}]
+    held = OmegaConf.to_container(c, resolve=False)["k"]
+    assert held == ("${base}" if hydra_at_least_14() else 1)
+
+
 def test_instantiate_takes_a_dataclass_config_holding_an_object():
     """As hydra-zen's did: Hydra 1.4 refuses an object in a structured config
     unless it allows them (hydra-zen#911)."""
