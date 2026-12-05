@@ -114,6 +114,34 @@ avoids dataloader startup contention). For short jobs in large sweeps that
 per-cell tax adds up; set `MUSHIN_DDP_LAUNCH_DELAY=0` (any float works) to
 tune or disable it.
 
+## A slow process-group start on macOS
+
+On GitHub's macOS runners, which run headless, the python.org build of
+Python waits 35 seconds on each lookup of the machine's own name, of
+`127.0.0.1` and of `::1`. torch.distributed makes such lookups whenever a
+process group forms: gloo looks up the host's name, and the TCP store looks
+up each peer's address for its logs. A two-rank `HydraDDP` run on CPU spent
+70 to 140 seconds forming its group there, against 0.3 seconds on uv's own
+Python (python-build-standalone). Apple's `python3`, and the python.org
+build run as root, answered the same lookups at once. Setting
+`GLOO_SOCKET_IFNAME=lo0` removes only gloo's lookup, and renaming the host
+or mapping it in `/etc/hosts` did not help.
+
+If `HydraDDP` or `HydraFSDP` on macOS spends tens of seconds before each
+job's ranks start work, time one such lookup with the Python the job runs:
+
+```bash
+python -c "import socket, time; t = time.monotonic(); socket.getnameinfo(('127.0.0.1', 0), 0); print(f'{time.monotonic() - t:.1f} s')"
+```
+
+If it takes seconds, run on another Python: uv's own, for instance
+(`UV_PYTHON_PREFERENCE=only-managed uv sync`), as mushin's macOS CI does.
+Only the python.org build has been seen to wait, and only headless. The
+pattern fits macOS's local network privacy, which asks the user once
+before an app reaches the local network and which no one can answer on a
+headless machine; that is not confirmed, and whether a desktop install of
+that build waits after the prompt is answered has not been checked.
+
 ## When a stage ends
 
 Each child rank runs one stage (`fit`, `validate`, `test` or `predict`) and
