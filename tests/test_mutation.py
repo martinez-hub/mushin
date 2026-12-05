@@ -773,6 +773,11 @@ _posix = pytest.mark.skipif(
 #: loaded runner, and one they are not reached by.
 _CAP_S, _NO_CAP_S = 2.0, 120.0
 
+#: SIGKILL's number, which is 9 on every POSIX system. Windows' `signal` has
+#: no SIGKILL, and the tests below skip there, but pytest builds their
+#: parameters while collecting this file on Windows too.
+_SIGKILL = 9
+
 
 def _stand_in(body: str) -> list[str]:
     return [sys.executable, "-c", "import os, signal, sys, time\n" + body]
@@ -784,7 +789,7 @@ def _stand_in(body: str) -> list[str]:
     [
         ("sys.exit(0)", 0),
         ("sys.exit(3)", 3),
-        ("os.kill(os.getpid(), signal.SIGKILL)", 128 + signal.SIGKILL),
+        ("os.kill(os.getpid(), signal.SIGKILL)", 128 + _SIGKILL),
     ],
     ids=["passes", "fails", "killed"],
 )
