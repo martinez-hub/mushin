@@ -592,6 +592,142 @@ def test_zen_hands_a_task_the_text_resolve_writes_a_dict_out_as():
     assert OmegaConf.to_container(job_cfg, resolve=True) == read
 
 
+#: The name of the resolver behind `zen`'s marks, which none of the tests
+#: below may find registered once their calls end.
+_MARK = "mushin.text"
+
+
+@pytest.fixture
+def digest_resolver():
+    """A resolver that digests the text of the node it is handed, as one
+    deriving an experiment's id or a path from a config would, recording the
+    text it saw."""
+    import hashlib
+
+    seen: list[str] = []
+
+    def digest(node):
+        seen.append(str(node))
+        return hashlib.sha256(str(node).encode()).hexdigest()[:12]
+
+    _hydra._register_resolver("mushin_test_digest", digest)
+    yield seen
+    OmegaConf.clear_resolver("mushin_test_digest")
+
+
+def test_a_resolver_handed_a_dict_holding_text_sees_the_same_text_each_call(
+    digest_resolver,
+):
+    """A resolver handed a dict whose node `zen` has resolved to text
+    holding ``${`` (``${digest:${c}}``) sees that node behind its mark, and
+    the mark is the same on every call: the same config gives the same
+    digest each time `zen` resolves it, in this process or the next.
+
+    Regression: unreleased (Codex on #470): the mark named a resolver unique
+    to each call (``mushin.text<id>``), so a resolver that digested a dict
+    holding one gave a different digest for the same config on each call.
+    """
+    cfg = {"c": {"k": "\\${x}"}, "d": "${mushin_test_digest:${c}}"}
+    digests = [zen(lambda d: d)(OmegaConf.create(cfg)) for _ in range(3)]
+    assert len(set(digests)) == 1
+    assert len(set(digest_resolver)) == 1
+    assert "mushin.text:" in digest_resolver[0]
+    assert not OmegaConf.has_resolver(_MARK)
+
+
+@pytest.fixture
+def nested_zen_resolver():
+    """A resolver that calls `zen` itself, on a config of its own whose node
+    resolves to text holding ``${``, as a resolver building an object from a
+    config may."""
+
+    def nested():
+        return zen(lambda k: k)(OmegaConf.create({"k": "\\${y}"}))
+
+    _hydra._register_resolver("mushin_test_nested_zen", nested)
+    yield
+    OmegaConf.clear_resolver("mushin_test_nested_zen")
+
+
+def test_a_zen_call_inside_a_resolver_leaves_its_callers_marks_readable(
+    nested_zen_resolver,
+):
+    """A `zen` call made by a resolver while an outer call holds marks ends
+    without unregistering the mark's resolver: the outer call reads its
+    marked node afterwards (``${c.k}``), and hands the task what a read of
+    the config gives. Neither leaves the resolver registered.
+    """
+    cfg = {"c": {"k": "\\${x}"}, "n": "${mushin_test_nested_zen:}", "r": "${c.k}"}
+    got = zen(lambda n, r: (n, r))(OmegaConf.create(cfg))
+    assert got == ("${y}", "${x}")
+    assert not OmegaConf.has_resolver(_MARK)
+
+
+@pytest.fixture
+def held_resolver():
+    """A resolver that returns once the event it is given is set, so that a
+    `zen` call resolving it holds its marks meanwhile."""
+    import threading
+
+    other_done = threading.Event()
+
+    def wait():
+        assert other_done.wait(timeout=60), "the other thread's call never ended"
+        return "w"
+
+    _hydra._register_resolver("mushin_test_held", wait)
+    yield other_done
+    OmegaConf.clear_resolver("mushin_test_held")
+
+
+def test_a_zen_call_in_another_thread_leaves_this_calls_marks_readable(
+    held_resolver,
+):
+    """Two `zen` calls in two threads, as Hydra's joblib launcher may run
+    jobs: the second marks a node and ends while the first holds a mark,
+    and the first still reads its marked node after (``${c.k}``). Neither
+    leaves the mark's resolver registered.
+    """
+    import threading
+
+    first_marked = threading.Event()
+    results: dict[str, Any] = {}
+
+    def mark_first():
+        first_marked.set()
+        return "m"
+
+    _hydra._register_resolver("mushin_test_first_marked", mark_first)
+    try:
+        first_cfg = {
+            "c": {"k": "\\${x}"},
+            "m": "${mushin_test_first_marked:}",
+            "h": "${mushin_test_held:}",
+            "r": "${c.k}",
+        }
+
+        def first():
+            try:
+                results["first"] = zen(lambda r: r)(OmegaConf.create(first_cfg))
+            except Exception as e:  # noqa: BLE001 - reported by the assert below
+                results["first"] = e
+
+        thread = threading.Thread(target=first)
+        thread.start()
+        try:
+            assert first_marked.wait(timeout=60)
+            second = zen(lambda k: k)(OmegaConf.create({"k": "\\${y}"}))
+        finally:
+            held_resolver.set()
+            thread.join(timeout=60)
+    finally:
+        OmegaConf.clear_resolver("mushin_test_first_marked")
+    assert not thread.is_alive()
+    assert second == "${y}"
+    assert results["first"] == "${x}"
+    assert not OmegaConf.has_resolver(_MARK)
+
+
 # --- hydra-zen's markers in run(): the wait= refusal ----------------------------------
 
 #: The `wait` values `_Waits` saw.

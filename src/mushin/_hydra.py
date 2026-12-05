@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import threading
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -315,7 +316,7 @@ def resolve_in_place(cfg: Any) -> None:
                 for root in roots:
                     marks.remove(root, OmegaConf.to_container(root, resolve=False))
             finally:
-                OmegaConf.clear_resolver(marks.resolver)
+                _release_mark_resolver()
 
 
 def _resolve_nodes(cfg: Any, marks: _TextMarks, roots: list[Any]) -> None:
@@ -353,6 +354,11 @@ def _resolve_nodes(cfg: Any, marks: _TextMarks, roots: list[Any]) -> None:
                 _resolve_nodes(child, marks, roots)
 
 
+#: The resolver of every `_TextMarks` mark, registered while a
+#: `resolve_in_place` call holds a mark.
+_MARK_RESOLVER = "mushin.text"
+
+
 def _no_text() -> str:
     """The resolver of a `_TextMarks` mark. At module level, so that it
     pickles by reference while registered: Hydra's joblib launcher pickles
@@ -372,19 +378,21 @@ class _TextMarks:
     could tell from a string the config holds escaped itself, but its mark
     can be told, and is taken out there (`text`).
 
-    The mark's resolver is this call's own, registered at its first mark
-    and cleared when the call ends (`resolve_in_place`): OmegaConf's
-    resolvers are the process's, which mushin leaves as it found them, and
-    a call in another thread (Hydra's joblib launcher may run jobs in
-    threads) or a resolver's own (one may call ``zen``) clears only its
-    own."""
+    A resolver handed a node that holds a mark (``${digest:${c}}``, whose
+    resolver hashes ``str(c)``) sees it, so the mark is the same on every
+    call (`mark`): the same config gives such a resolver the same text each
+    time it is resolved. Its resolver is registered at a call's first mark
+    and cleared when the last call that marked a string ends
+    (`_hold_mark_resolver`): OmegaConf's resolvers are the process's, which
+    mushin leaves as it found them, and a call in another thread (Hydra's
+    joblib launcher may run jobs in threads) or a resolver's own (one may
+    call ``zen``) may still hold marks when one call ends."""
+
+    #: What each string that resolved to text holding ``${`` starts with
+    #: until every node is resolved.
+    mark = "${" + _MARK_RESOLVER + ":}"
 
     def __init__(self) -> None:
-        #: The resolver's name, unique to this call while it runs.
-        self.resolver = f"mushin.text{id(self)}"
-        #: What each string that resolved to text holding ``${`` starts
-        #: with until every node is resolved.
-        self.mark = "${" + self.resolver + ":}"
         #: Each marked string as a dict's text holds it (its ``repr``), and
         #: the text it stands for, as that holds it.
         self.texts: dict[str, str] = {}
@@ -404,9 +412,11 @@ class _TextMarks:
             value = re.sub(
                 "|".join(map(re.escape, held)), lambda m: self.texts[m[0]], value
             )
-        if not self.texts:
-            _register_resolver(self.resolver, _no_text)
         marked = self.mark + as_config_text(value)
+        # Held from the first mark, and released by `resolve_in_place` only
+        # where `texts` holds one: so nothing may fail between the two.
+        if not self.texts:
+            _hold_mark_resolver()
         self.texts[repr(marked)] = repr(value)
         return marked
 
@@ -424,6 +434,35 @@ class _TextMarks:
                 _set_resolved(node, key, held[len(self.mark) :])
             elif isinstance(held, (dict, list, tuple)):
                 self.remove(node[key], held)
+
+
+#: How many `resolve_in_place` calls hold `_MARK_RESOLVER` now (each from
+#: its first mark to its end), and the lock under which a call registers
+#: and clears it: calls in several threads share it.
+_mark_resolver_holders = 0
+_MARK_RESOLVER_LOCK = threading.Lock()
+
+
+def _hold_mark_resolver() -> None:
+    """Register `_MARK_RESOLVER` unless a call holds it already, and count
+    this call among its holders."""
+    global _mark_resolver_holders
+    with _MARK_RESOLVER_LOCK:
+        if not _mark_resolver_holders:
+            _register_resolver(_MARK_RESOLVER, _no_text)
+        _mark_resolver_holders += 1
+
+
+def _release_mark_resolver() -> None:
+    """Count this call out of `_MARK_RESOLVER`'s holders, and clear it once
+    none is left."""
+    global _mark_resolver_holders
+    from omegaconf import OmegaConf
+
+    with _MARK_RESOLVER_LOCK:
+        _mark_resolver_holders -= 1
+        if not _mark_resolver_holders:
+            OmegaConf.clear_resolver(_MARK_RESOLVER)
 
 
 def _register_resolver(name: str, resolver: Callable[..., Any]) -> None:

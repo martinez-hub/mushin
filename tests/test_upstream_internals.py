@@ -762,7 +762,7 @@ def test_the_boundary_imports_nothing_heavy_at_module_level():
             else [ast.alias(name=node.module or "")]
         )
     }
-    assert top <= {"__future__", "contextlib", "functools", "os", "typing"}
+    assert top <= {"__future__", "contextlib", "functools", "os", "threading", "typing"}
 
 
 # --- version_base -----------------------------------------------------------
