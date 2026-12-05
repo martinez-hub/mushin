@@ -129,20 +129,17 @@ jobs:
       - name: Write mutmut's configuration
         run: python3 scripts/mutation.py config ${{ matrix.leg }}
 
-      # Capped at five hours by `timeout`, which sends SIGINT: mutmut saves
-      # each verdict as it gets it, and stops cleanly on an interrupt. A leg
-      # cut off there succeeds; the next run goes on where it stopped.
+      # Capped at five hours: the script interrupts mutmut there as Ctrl-C
+      # would (scripts/mutation.py's run_capped). mutmut saves each verdict
+      # as it gets it, and stops on an interrupt. A leg cut off there
+      # succeeds, however its process then ends; the next run goes on where
+      # it stopped. One that has not stopped five minutes later is killed,
+      # and fails.
       - name: Run mutmut
-        shell: bash
-        run: |
-          status=0
-          timeout -s INT --kill-after=5m 300m \
-            uv run --no-sync --with "$MUTMUT" mutmut run || status=$?
-          if [ "$status" -eq 124 ]; then
-            echo "::notice::Leg ${{ matrix.leg }} stopped at its time cap; the next run goes on from here."
-          elif [ "$status" -ne 0 ]; then
-            exit "$status"
-          fi
+        run: >-
+          python3 scripts/mutation.py run ${{ matrix.leg }}
+          --cap-minutes 300 --grace-minutes 5
+          -- uv run --no-sync --with "$MUTMUT" mutmut run
 
       - name: Report the survivors
         if: ${{ !cancelled() && hashFiles('mutants/mutmut-stats.json') != '' }}
