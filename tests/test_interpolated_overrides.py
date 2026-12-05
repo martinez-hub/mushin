@@ -124,6 +124,53 @@ def test_an_interpolation_that_resolves_reads_its_value(tmp_path, swept):
     assert np.ravel(loaded.to_xarray().score.values).tolist() == scores
 
 
+class Momentum(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(optim, x):
+        return dict(score=float(x) + optim["momentum"])
+
+
+@pytest.mark.config_group("optim")
+@pytest.mark.parametrize(
+    "group",
+    [False, True],
+    ids=["not a group", "a group the defaults list names with no option"],
+)
+def test_a_fixed_dict_holding_an_interpolation_reads_as_its_jobs_received_it(
+    tmp_path, restore_config_group, group
+):
+    """A fixed dict override holding an interpolation reads as the value
+    its jobs received, in the run and on a reload, also on the key of a
+    config group that the defaults list names with no option (`optim:
+    null`), which Hydra records as a choice of None: no option.
+
+    Regression: 0.20.0 (#470 review): the run and a reload took the choice
+    of None for the option the jobs chose, and read the dict as None."""
+    from hydra.core.config_store import ConfigStore
+
+    cfg = OmegaConf.create(
+        {"base_lr": 0.1, "x": 0, "optim": {"lr": 0.1, "momentum": 0.9}}
+    )
+    if group:
+        ConfigStore.instance().store(
+            group="optim", name="sgd", node={"lr": 0.5, "momentum": 0.0}
+        )
+        cfg.defaults = ["_self_", {"optim": None}]
+    wf = Momentum(cfg)
+    wf.run(
+        overrides=["optim={lr:${base_lr},momentum:0.5}"],
+        x=multirun([1, 2]),
+        working_dir=tmp_path,
+    )
+    received = {"lr": 0.1, "momentum": 0.5}
+    loaded = Momentum()
+    loaded.load_from_dir(tmp_path, "mushin_metrics.json")
+    for read in (wf, loaded):
+        ds = read.to_xarray()
+        assert ds.attrs["optim"] == received
+        assert ds.score.values.tolist() == [1.5, 2.5]
+
+
 def test_a_swept_interpolation_that_cannot_be_resolved_reads_its_cells(tmp_path):
     # Each job resolves it for itself, to its own dir: main raised reading
     # the sweep back after both cells completed (#353). Its one cell's value

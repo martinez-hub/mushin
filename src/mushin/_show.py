@@ -534,9 +534,15 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
         # value its job received, its interpolations resolved where they
         # resolve offline, as a reload reads it from this snapshot
         # (`workflows._node_as_read`), so the two name the cell alike (#447).
+        # So is a dict on a group the job chose no option of, which Hydra
+        # records as a choice of None (the defaults list's `optim: null`).
         combo = {
             n: (
-                (choices[n] if n in choices else _dict_as_received(cfg, n, v))
+                (
+                    choices[n]
+                    if choices.get(n) is not None
+                    else _dict_as_received(cfg, n, v)
+                )
                 if isinstance(v, dict)
                 else v
             )

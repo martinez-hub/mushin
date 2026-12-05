@@ -2001,9 +2001,15 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     assert [f["combo"] for f in mcp] == expected["failed"]
 
 
+@pytest.mark.config_group("optim")
+@pytest.mark.parametrize(
+    "group",
+    [False, True],
+    ids=["not a group", "a group the defaults list names with no option"],
+)
 @pytest.mark.parametrize("lr", ["${base_lr}", 0.1], ids=["interpolated", "plain"])
 def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it(
-    tmp_path, lr
+    tmp_path, restore_config_group, lr, group
 ):
     """A dict that sets only some fields of its key's default
     (`{'momentum': 0.5}` onto `{lr: 0.1, momentum: 0.9}`, its `lr` written
@@ -2013,15 +2019,26 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
     and failures, as in process, and by `show` (that dict, not its text),
     the export, `diff` and the MCP server's `get_failures`. The other cell,
     whose record holds its value, is named by it alike. A resume then
-    reruns only the failed cell, in its own dir.
+    reruns only the failed cell, in its own dir. So too where the key is a
+    config group's that the defaults list names with no option
+    (`optim: null`), which Hydra records as a choice of None: no option.
 
     Regression: unreleased (#447): with no record, the reload kept the
     element as written, `{'momentum': 0.5}`, and `show`, `diff` and the
-    export gave the text of the manifest's key for the merged value."""
+    export gave the text of the manifest's key for the merged value. With
+    `optim: null`, the reload and `show` took the choice of None for an
+    option, and did the same (#470 review)."""
+    from hydra.core.config_store import ConfigStore
+
     from mushin._sweep_io import METRICS_FILE
     from mushin.mcp.server import _get_failures
 
     config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
+    if group:
+        ConfigStore.instance().store(
+            group="optim", name="sgd", node={"lr": 0.5, "momentum": 0.0}
+        )
+        config.defaults = ["_self_", {"optim": None}]
     wd = _fresh(tmp_path) / "s"
     sweep = dict(
         optim=multirun([{"momentum": 0.5}, {"momentum": 0.7}]),

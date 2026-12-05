@@ -5228,7 +5228,9 @@ class BaseWorkflow:
         values = []
         for i, cfg in enumerate(self.cfgs):
             choices = self._job_choices(i) or {}
-            if name in choices:
+            # A choice of None is no option (the defaults list's `optim:
+            # null`): the job's value is its config's, read below.
+            if choices.get(name) is not None:
                 values.append(choices[name])
                 continue
             if not resolves:
@@ -5609,9 +5611,11 @@ class BaseWorkflow:
                 # default, the value the job received, which `show` names
                 # it by from the same snapshot (#447). Not a config group's
                 # sub-config, which a dict may be where the job's choices
-                # are unknown or give ``name`` no option, nor a dict read as
-                # written (`_node_as_read`), which its job resolved otherwise.
-                group = known is None or name in known
+                # are unknown or name an option for ``name``, nor a dict
+                # read as written (`_node_as_read`), which its job resolved
+                # otherwise. A choice of None names none: the defaults
+                # list's `optim: null`, as the driver reads it above.
+                group = known is None or known.get(name) is not None
                 if isinstance(value, Mapping) and (group or as_written):
                     return _NOT_TAKEN
                 return value
