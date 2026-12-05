@@ -4539,7 +4539,8 @@ def _check_sent_by_value(fns) -> None:
     it by name (a script's or a notebook's), and cloudpickle, which joblib
     and submitit use, reads its annotations to send it, which raises inside
     the launch. Whether it is sent by value is cloudpickle's to say, so it is
-    asked: submitit's, or the copy joblib bundles; without either there is
+    asked: the installed one (submitit and joblib 1.6 and later depend on
+    it), or the copy an earlier joblib bundles; without either there is
     nothing to ask."""
     import sys
 
