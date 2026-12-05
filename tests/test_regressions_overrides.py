@@ -1126,6 +1126,36 @@ def test_a_dict_swept_onto_a_group_chosen_outside_the_defaults_list_is_refused(
     assert not wd.exists()
 
 
+@pytest.mark.config_group("model", "experiment")
+def test_a_dict_swept_onto_a_group_above_the_cell_count_ceiling_composes_nothing(
+    tmp_path, restore_config_group, monkeypatch
+):
+    """The refusal of a dict on a config group composes the jobs' config
+    once per combination of the options the other swept group axes choose,
+    so the cell-count ceiling comes first: a blown-up grid is refused at
+    the cost of counting it, as the guard on values is (round 14, M7).
+
+    Regression: unreleased (#449): the refusal composed ahead of the
+    ceiling."""
+    import mushin.workflows as w
+
+    _store_models_and_experiments()
+
+    def composed(*args, **kwargs):
+        raise AssertionError("composed before the cell-count ceiling")
+
+    monkeypatch.setattr(w, "_composed_choices", composed)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match="has 4 cells, above the confirm_above limit"):
+        _GroupWidth(_GroupUnchosen).run(
+            experiment=multirun(["e2", "e1"]),
+            model=multirun(_DICTS),
+            working_dir=wd.as_posix(),
+            confirm_above=3,
+        )
+    assert not wd.exists()
+
+
 class _WidthByKey(MultiRunMetricsWorkflow):
     """`_GroupWidth` for a value that reaches the task as a dict: an option
     a YAML file holds, or a dict merged into a field holding None."""

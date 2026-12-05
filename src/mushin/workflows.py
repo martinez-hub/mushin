@@ -6537,6 +6537,43 @@ class BaseWorkflow:
                     "repeat trials."
                 )
 
+        # `sample=` bounds what actually COMPUTES; the dry-run preview reports
+        # that. The gate below still fires on the full grid: Hydra enumerates
+        # and composes every cell regardless of sampling, and launches each
+        # (a job dir and, but under mushin's submitit launchers, which usually
+        # submit only the sampled cells, a launch per cell), so the typo'd-grid
+        # rail must cap that cost, not just compute.
+        effective_cells = num_cells if sample is None else min(sample, num_cells)
+
+        # Pre-launch cell-count gate: refuse an over-large sweep before it
+        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
+        # environment variable is the default used when the call doesn't set one
+        # (so a shared cluster/CI profile can cap everything). Preview an
+        # over-limit sweep with dry_run=True (the gate is skipped on a dry run),
+        # or raise the ceiling to proceed. Before every check that composes
+        # the config: the refusal of a dict on a config group below composes
+        # once per combination of the options other swept group axes choose,
+        # and the guard on values reaches every element, so a blown-up grid
+        # is refused at the cost of counting it (round 14, M7).
+        limit = confirm_above
+        limit_src = "confirm_above"
+        if limit is None and not dry_run:
+            limit = _max_cells_from_env()
+            limit_src = "MUSHIN_MAX_CELLS"
+        if not dry_run and limit is not None and num_cells > limit:
+            sample_note = (
+                ""
+                if sample is None
+                else f" `sample={sample}` limits compute but not the grid: all "
+                f"{num_cells} cells are still composed (and, except usually on "
+                "mushin's submitit launchers, launched)."
+            )
+            raise ValueError(
+                f"this sweep has {num_cells} cells, above the {limit_src} limit "
+                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
+                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
+            )
+
         # A dict swept onto a config group's key merges into the option its
         # job chooses of the group, if any, which its job's `runtime.choices`
         # names, as every reader names a group axis's cell: so each such
@@ -6552,10 +6589,11 @@ class BaseWorkflow:
         # the merged value instead made the job's reading depend on its
         # other overrides (a fixed `++model={...}` beside a sweep of
         # options) and on what the driver can resolve (round 17, Q1, Q5).
-        # Refused, from a keyword or a raw sweep, under any sweeper, before
-        # any other check that reads the sweep (a `working_dir` reading the
-        # group's choice among them, which a sweep of dicts alone does not
-        # change). A group only on the run's search path is known (#448).
+        # Refused, from a keyword or a raw sweep, under any sweeper, after
+        # the cell-count gate and before any other check that reads the
+        # sweep (a `working_dir` reading the group's choice among them,
+        # which a sweep of dicts alone does not change). A group only on the
+        # run's search path is known (#448).
         refusal = _dict_swept_onto_a_group(
             self.eval_task_cfg,
             launch_overrides,
@@ -6795,41 +6833,6 @@ class BaseWorkflow:
             )
             launch_overrides[sweep_dir_at] = (
                 f"hydra.sweep.dir={_to_override_element(working_dir)}"
-            )
-
-        # `sample=` bounds what actually COMPUTES; the dry-run preview reports
-        # that. The gate below still fires on the full grid: Hydra enumerates
-        # and composes every cell regardless of sampling, and launches each
-        # (a job dir and, but under mushin's submitit launchers, which usually
-        # submit only the sampled cells, a launch per cell), so the typo'd-grid
-        # rail must cap that cost, not just compute.
-        effective_cells = num_cells if sample is None else min(sample, num_cells)
-
-        # Pre-launch cell-count gate: refuse an over-large sweep before it
-        # launches. `confirm_above=` is the per-call ceiling; the MUSHIN_MAX_CELLS
-        # environment variable is the default used when the call doesn't set one
-        # (so a shared cluster/CI profile can cap everything). Preview an
-        # over-limit sweep with dry_run=True (the gate is skipped on a dry run),
-        # or raise the ceiling to proceed. Before the guard below, which
-        # composes the config and reads every element, so a blown-up grid is
-        # refused at the cost of counting it (round 14, M7).
-        limit = confirm_above
-        limit_src = "confirm_above"
-        if limit is None and not dry_run:
-            limit = _max_cells_from_env()
-            limit_src = "MUSHIN_MAX_CELLS"
-        if not dry_run and limit is not None and num_cells > limit:
-            sample_note = (
-                ""
-                if sample is None
-                else f" `sample={sample}` limits compute but not the grid: all "
-                f"{num_cells} cells are still composed (and, except usually on "
-                "mushin's submitit launchers, launched)."
-            )
-            raise ValueError(
-                f"this sweep has {num_cells} cells, above the {limit_src} limit "
-                f"of {limit}.{sample_note} Preview it with `dry_run=True`, or raise "
-                f"the ceiling (e.g. `confirm_above={num_cells}`) to run it."
             )
 
         # The duplicate guard again, by the value each element reaches the
