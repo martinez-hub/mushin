@@ -147,7 +147,7 @@ def test_run_reads_whether_hydra_zens_zen_resolves_the_config():
     """A caller may pass hydra-zen's ``zen`` as ``task_fn_wrapper`` (and a
     runner pickled by an earlier mushin holds one): whether it resolves the
     job's config before the task reads it is its private ``_resolve``."""
-    hydra_zen = pytest.importorskip("hydra_zen")
+    import hydra_zen  # a core dependency: imported, never skipped
 
     def task(x):
         return x

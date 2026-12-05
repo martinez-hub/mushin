@@ -30,6 +30,7 @@ from pathlib import Path
 import hydra_zen
 import pytest
 import yaml
+from hydra_zen.errors import HydraZenValidationError
 from omegaconf import OmegaConf
 
 import mushin
@@ -464,15 +465,16 @@ def test_a_list_config_is_refused_as_hydra_zen_refuses_it(cfg):
     mapping of fields: the call and validate() refuse it with hydra-zen's
     message, which names what was given."""
 
-    def message(wrapper, use):
+    def message(wrapper, use, error):
         wrapped = wrapper(_take)
-        with pytest.raises(Exception) as raised:
+        with pytest.raises(error) as raised:
             (wrapped if use == "call" else wrapped.validate)(cfg())
         return str(raised.value)
 
     for use in ("call", "validate"):
-        assert message(zen, use) == message(hydra_zen.zen, use)
-        assert message(zen, use).endswith("Got [1, 2]")
+        ours = message(zen, use, ConfigValidationError)
+        assert ours == message(hydra_zen.zen, use, HydraZenValidationError)
+        assert ours.endswith("Got [1, 2]")
 
 
 @dataclasses.dataclass
