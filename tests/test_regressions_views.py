@@ -2477,8 +2477,9 @@ def test_a_dir_that_cannot_say_its_interpolated_cell_names_none_inside_an_app_to
                 for name, w in (("in process", ran), ("reload", reloaded))
             }
             rows = [(r["x"], r["status"]) for r in mushin.show(wd).rows]
+    # `${hydra:runtime.cwd}/a` joins the dir with a slash on every platform.
     for ds in said.values():
-        assert ds["x"].values.tolist() == [str(here / "a"), "b"]
+        assert ds["x"].values.tolist() == [f"{here}/a", "b"]
     assert said["in process"]["v"].values.tolist() == [1.5, 1.0]
     assert said["in process"]["working_subdir"].values.tolist() == [
         str(wd / "0"),
