@@ -120,9 +120,10 @@ def test_the_fields_given_pass_to_the_launcher():
 )
 def test_a_field_the_helper_wrote_is_not_taken_again(given, extra):
     # In `extra` it would override the job of one task, or an argument given,
-    # unchecked.
-    with pytest.raises(ValueError, match="already writes"):
+    # unchecked. The message names the helper a DDP config is built with.
+    with pytest.raises(ValueError, match="already writes") as info:
         mushin.slurm(**given, **extra)
+    assert "mushin.submitit_slurm_config" in str(info.value)
 
 
 def test_other_fields_pass_through_unchecked():
@@ -153,8 +154,21 @@ def test_other_fields_pass_through_unchecked():
     ids=str,
 )
 def test_a_request_out_of_shape_is_refused(bad):
-    with pytest.raises(ValueError, match="must be"):
+    """Refused, and the error starts with the argument's name, as given."""
+    (name,) = bad
+    with pytest.raises(ValueError, match=f"^{name} must be"):
         mushin.slurm(**bad)
+
+
+def test_the_least_of_each_request_is_taken():
+    """One minute, one CPU and one GB, the least the helper takes of each,
+    are taken."""
+    config = mushin.slurm(timeout_min=1, cpus=1, mem_gb=1)
+    assert (config["timeout_min"], config["cpus_per_task"], config["mem_gb"]) == (
+        1,
+        1,
+        1,
+    )
 
 
 def test_a_whole_float_or_a_numpy_integer_is_taken_as_its_int():
@@ -217,6 +231,7 @@ def test_cells_per_job():
     one cell per job is the same as before. The first two asserts pass
     without the argument too (it fell into ``**extra``): guards."""
     assert mushin.slurm(cells_per_job=4)["cells_per_job"] == 4
+    assert mushin.slurm(cells_per_job=2)["cells_per_job"] == 2  # the least
     assert "cells_per_job" not in mushin.slurm()
     assert "cells_per_job" not in mushin.slurm(cells_per_job=1)
     for bad in (0, True, 1.5):
@@ -314,8 +329,12 @@ def test_an_environment_that_overrides_an_argument_warns(
     monkeypatch, given, name, value
 ):
     monkeypatch.setenv(name, value)
-    with pytest.warns(UserWarning, match=f"{name}='{value}'.*overrides"):
+    with pytest.warns(UserWarning, match=f"{name}='{value}'.*overrides") as record:
         mushin.slurm(**given)
+    # Shown at the caller's line, not at mushin's own. Not asserted as this
+    # file: under the mutation run a trampoline frame sits between the two,
+    # and the warning points at it.
+    assert _slurm.__file__ not in {w.filename for w in record}
 
 
 @pytest.mark.parametrize(
@@ -344,8 +363,31 @@ def test_an_unknown_partition_is_refused_with_the_ones_that_fit(cluster):
         mushin.slurm(partition="gpus", timeout_min=60)
     message = str(info.value)
     assert "no partition 'gpus'" in message
-    assert "debug, gpu, night" in message  # 'short' allows 30 minutes
+    assert "(from" not in message  # named here, not by SBATCH_PARTITION
+    # 'short' allows 30 minutes: left out.
+    assert "allows 60 minutes: debug, gpu, night." in message
     assert "check=False" in message
+
+
+def test_a_partition_whose_limit_equals_the_request_fits(cluster):
+    """A partition's MaxTime is the longest it allows: 'short', of 30
+    minutes, is named for a request of exactly 30, and taken."""
+    with pytest.raises(ValueError, match="allows 30 minutes: short, debug, gpu, night"):
+        mushin.slurm(partition="gpus", timeout_min=30)
+    mushin.slurm(partition="short", timeout_min=30)
+
+
+def test_a_partition_that_states_no_time_limit_is_not_judged(monkeypatch):
+    """A record without MaxTime: a request for that partition is not judged
+    on time, and it is not named as one whose limit fits."""
+    records = "\n".join([CLUSTER, "PartitionName=bare State=UP"])
+    monkeypatch.setattr(
+        _slurm, "_partitions", lambda: _slurm._parse_partitions(records)
+    )
+    mushin.slurm(partition="bare", timeout_min=10**6)
+    with pytest.raises(ValueError) as info:
+        mushin.slurm(partition="gpus", timeout_min=60)
+    assert "allows 60 minutes: debug, gpu, night." in str(info.value)
 
 
 def test_a_hidden_partition_counts(cluster):
@@ -353,21 +395,22 @@ def test_a_hidden_partition_counts(cluster):
 
 
 @pytest.mark.parametrize(
-    ("partition", "minutes", "refused"),
+    ("partition", "minutes", "fit"),
     [
-        ("short", 30, False),
-        ("short", 31, True),
-        ("gpu", 2880, False),
-        ("gpu", 2881, True),
-        ("debug", 10**6, False),  # UNLIMITED
+        ("short", 30, None),
+        ("short", 31, "debug, gpu, night"),
+        ("gpu", 2880, None),
+        ("gpu", 2881, "debug"),
+        ("debug", 10**6, None),  # UNLIMITED
     ],
 )
-def test_a_time_past_the_partitions_limit_is_refused(
-    cluster, partition, minutes, refused
-):
-    if refused:
+def test_a_time_past_the_partitions_limit_is_refused(cluster, partition, minutes, fit):
+    """Refused (``fit`` given) with the partitions whose limit allows it, or
+    taken."""
+    if fit is not None:
         with pytest.raises(ValueError, match="past partition") as info:
             mushin.slurm(partition=partition, timeout_min=minutes)
+        assert f"allows {minutes} minutes: {fit}." in str(info.value)
         assert "check=False" in str(info.value)
     else:
         mushin.slurm(partition=partition, timeout_min=minutes)
@@ -436,17 +479,28 @@ def test_an_unparsable_time_limit_is_not_judged(monkeypatch):
         ("INFINITE", math.inf),
         ("30", 30),  # minutes
         ("30:30", 30.5),  # minutes:seconds
+        ("5:30", 5.5),
         ("2:00:00", 120),  # hours:minutes:seconds
         ("00:30:00", 30),
+        ("1:02:30", 62.5),
         ("1-12", 2160),  # days-hours
         ("1-12:30", 2190),  # days-hours:minutes
         ("2-00:00:00", 2880),  # days-hours:minutes:seconds
+        ("1-02:03:30", 1563.5),
         ("NONE", None),
         ("", None),
     ],
 )
 def test_slurms_time_formats(text, minutes):
     assert _slurm._minutes(text) == minutes
+
+
+def test_a_field_splits_at_its_first_equals_sign():
+    """A value may hold "=" (TRES lists its resources so): the key is what
+    comes before the first."""
+    (debug,) = _slurm._parse_partitions(DEBUG)
+    assert debug["PartitionName"] == "debug"
+    assert debug["TRES"] == "cpu=588,mem=1204224M,node=49,billing=49"
 
 
 @pytest.fixture
@@ -500,6 +554,33 @@ def test_scontrol_missing_slow_failing_or_garbled_judges_nothing(
     assert "shell" not in kwargs
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a stand-in scontrol script")
+def test_the_partitions_are_read_from_scontrol_on_path(
+    tmp_path, monkeypatch, real_partitions
+):
+    """A stand-in `scontrol` on PATH, run for real: the check finds it by
+    name, reads what it prints and judges by it. It prints the partitions
+    only when asked as the check asks, so a changed command reads as none."""
+    listing = tmp_path / "partitions.txt"
+    listing.write_text(CLUSTER + "\n", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "scontrol"
+    script.write_text(
+        "#!/bin/sh\n"
+        '[ "$*" = "--all --oneliner show partition" ] || exit 1\n'
+        f'cat "{listing}"\n'
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    names = [p["PartitionName"] for p in _slurm._partitions()]
+    assert names == ["short", "debug", "gpu", "night"]
+    monkeypatch.setattr(_slurm, "_ANSWER", None)
+    with pytest.raises(ValueError, match="allows 60 minutes: debug, gpu, night"):
+        mushin.slurm(partition="gpus", timeout_min=60)
+
+
 def test_an_answer_is_kept_for_a_while(monkeypatch, real_partitions):
     monkeypatch.setattr(_slurm.shutil, "which", lambda name: "/usr/bin/scontrol")
     seen = []
@@ -509,10 +590,12 @@ def test_an_answer_is_kept_for_a_while(monkeypatch, real_partitions):
         return subprocess.CompletedProcess(args[0], 1, "", "")
 
     monkeypatch.setattr(_slurm.subprocess, "run", failing)
-    clock = iter([0.0, 1.0, _slurm._ANSWER_TTL_S + 1.0])
+    # A monotonic clock starts anywhere: what counts is the time since.
+    start = 1000.0
+    clock = iter([start, start + 1.0, start + _slurm._ANSWER_TTL_S])
     monkeypatch.setattr(_slurm.time, "monotonic", lambda: next(clock))
     _slurm._partitions()
     _slurm._partitions()  # within the TTL: not asked again
     assert len(seen) == 1
-    _slurm._partitions()  # past it: asked again
+    _slurm._partitions()  # the TTL over: asked again
     assert len(seen) == 2
