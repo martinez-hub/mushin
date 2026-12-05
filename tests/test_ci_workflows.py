@@ -119,6 +119,37 @@ def test_the_release_starts_its_notebook_refresh_unconditionally():
     assert "||" not in dispatches[0] and "&&" not in dispatches[0], dispatches
 
 
+def test_the_link_check_skips_settings_pages_and_nothing_else():
+    """A repository's settings pages answer 404 to anyone but its admins, the
+    link check's token included, so the weekly check filed them as broken
+    (#446): it skips them, and no other link of the files it reads."""
+    steps = _workflow("link-check.yml")["jobs"]["links"]["steps"]
+    (step,) = [s for s in steps if s.get("id") == "lychee"]
+    args = shlex.split(step["with"]["args"])
+    excludes = [re.compile(args[i + 1]) for i, a in enumerate(args) if a == "--exclude"]
+    files = {
+        path for arg in args if arg.endswith((".md", ".txt")) for path in ROOT.glob(arg)
+    }
+    assert ROOT / "RELEASING.md" in files and ROOT / "docs/llms.txt" in files
+    urls = {
+        url
+        for path in files
+        for url in re.findall(r"https?://[^\s)>\]\"'`]+", path.read_text("utf-8"))
+    }
+    skipped = {url for url in urls if any(e.search(url) for e in excludes)}
+    assert "https://github.com/martinez-hub/mushin/settings/environments" in skipped
+    assert all(
+        re.search(r"^https://github\.com/[^/]+/[^/]+/settings(/|$)", url)
+        for url in skipped
+    )
+    for kept in (
+        "https://github.com/martinez-hub/mushin/blob/main/settings/x.md",
+        "https://github.com/martinez-hub/mushin/settings-guide",
+        "https://example.org/a/b/settings/c",
+    ):
+        assert not any(e.search(kept) for e in excludes), kept
+
+
 @cache
 def _code_filter() -> list[str]:
     steps = _workflow("ci.yml")["jobs"]["changes"]["steps"]

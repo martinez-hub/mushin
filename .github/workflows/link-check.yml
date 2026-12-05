@@ -35,7 +35,10 @@ jobs:
       # http(s) only: links between files are the strict docs build's job.
       # 403 and 429 count as reachable: sites answer automated requests with
       # them while the page is fine, and a dead page answers 404 or 410.
-      # The token raises GitHub's rate limit for the github.com links.
+      # The token raises GitHub's rate limit for the github.com links. A
+      # repository's settings pages (RELEASING.md links the `pypi`
+      # environment's) answer 404 to anyone but its admins, this token
+      # included, so they are not fetched (#446).
       - id: lychee
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
@@ -43,6 +46,7 @@ jobs:
             --no-progress --max-retries 3
             --scheme https --scheme http
             --accept '100..=103,200..=299,403,429'
+            --exclude '^https://github\.com/[^/]+/[^/]+/settings(/|$)'
             README.md CONTRIBUTING.md RELEASING.md
             'docs/**/*.md' docs/llms.txt src/mushin/agent_guide.md
           output: ${{ runner.temp }}/links.md
