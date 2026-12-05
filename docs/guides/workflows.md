@@ -587,14 +587,18 @@ behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 the error `validate()` raises (`mushin.workflows.ConfigValidationError`).
 Two differences. An escaped interpolation in a config value (`\${x}`)
 reaches the task as the text `${x}`, as OmegaConf documents it, where
-hydra-zen's `zen` gave the value of `x`. Inside a field that is itself a
-config, Hydra 1.3's `instantiate` still gives the value (an upstream bug), as
-Hydra 1.4's does under `_isolate_: true`; Hydra 1.4's keeps the text
-otherwise. And a task parameter named like one of the methods of OmegaConf's
-`DictConfig` (`items`, `keys`, `values`, `get`, `pop`, `copy`, `update`, and
-the rest) receives the config's value: mushin's `zen` reads each field by
-key, where hydra-zen's reads it by attribute, which finds the method first
-and hands the task that method.
+hydra-zen's `zen` gave the value of `x`. So does any value that resolves to
+text holding `${`, such as a string that writes out a dict holding an
+interpolation (`x${c}y`): the task gets that text, where hydra-zen's `zen`
+read it again as an interpolation, or raised "Recursive interpolation
+detected" where the text named the node it was read from. Inside a field
+that is itself a config, Hydra 1.3's `instantiate` still gives the value
+(an upstream bug), as Hydra 1.4's does under `_isolate_: true`; Hydra
+1.4's keeps the text otherwise. And a task parameter named like one of
+the methods of OmegaConf's `DictConfig` (`items`, `keys`, `values`, `get`,
+`pop`, `copy`, `update`, and the rest) receives the config's value: mushin's
+`zen` reads each field by key, where hydra-zen's reads it by attribute,
+which finds the method first and hands the task that method.
 
 hydra-zen is still installed with mushin in this release, for the configs
 you build with it (`builds`, `make_config`, as this site's examples do). The

@@ -147,7 +147,12 @@ class Zen:
     An escaped interpolation (``\\${x}``) reaches the task as the text
     ``${x}``, as OmegaConf documents and as a plain Hydra task reads it
     (`mushin._hydra.resolve_in_place`); hydra-zen's ``zen``, which resolves
-    with ``OmegaConf.resolve``, gave the value of ``x``. Inside a field
+    with ``OmegaConf.resolve``, gave the value of ``x``. So does any value
+    that resolves to text holding ``${``, such as a string that writes out
+    a dict holding an interpolation (``x${c}y``): the task gets that text,
+    as ``OmegaConf.resolve`` writes it, where hydra-zen's ``zen`` read it
+    again as an interpolation, or raised "Recursive interpolation detected"
+    where the text named the node it was read from. Inside a field
     that is a config, Hydra 1.3's ``instantiate``, which resolves it with
     ``OmegaConf.resolve``, still turns it into the value (an upstream bug),
     and so does Hydra 1.4's under ``_isolate_: true``; Hydra 1.4's keeps
@@ -161,7 +166,7 @@ class Zen:
 
     hydra-zen's ``zen`` did this for mushin before (hydra-zen 0.17,
     ``hydra_zen.wrapper.Zen``), and this one behaves the same, but for
-    escaped interpolations and fields named like ``DictConfig``'s
+    text holding ``${`` and fields named like ``DictConfig``'s
     attributes. hydra-zen's options that mushin never used
     (``exclude``, ``unpack_kwargs``, ``run_in_context``,
     ``instantiation_wrapper``, ``hydra_main``) are not here: pass

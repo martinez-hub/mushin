@@ -292,7 +292,37 @@ def resolve_in_place(cfg: Any) -> None:
     (2.2 and 2.3), and raises its error where ``resolve`` raises it (2.4.1;
     `_resolve_refuses_a_missing_interpolation`). Hydra 1.3's ``instantiate`` itself still unescapes, as it
     resolves with ``OmegaConf.resolve``, and Hydra 1.4's does under
-    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both)."""
+    ``_isolate_: true`` (`tests/test_upstream_internals.py` pins both).
+
+    A string interpolation of a whole dict or list (``x${c}y``) gives the
+    text ``OmegaConf.resolve`` gives: OmegaConf writes the node out as it
+    stands, and a node in it resolved before as the text it resolved to,
+    ``${`` and all, not as that text's escape (#452). So a string that
+    resolves to text holding ``${`` is written back escaped only once every
+    node is resolved, and until then behind a mark (`_TextMarks`), which a
+    dict's text can be told by, as the escape cannot."""
+    from omegaconf import OmegaConf
+
+    marks = _TextMarks()
+    roots = [cfg]
+    try:
+        _resolve_nodes(cfg, marks, roots)
+    finally:
+        # Even where a node failed to resolve: the config then holds the
+        # escaped text, which reads without the mark's resolver.
+        if marks.texts:
+            try:
+                for root in roots:
+                    marks.remove(root, OmegaConf.to_container(root, resolve=False))
+            finally:
+                OmegaConf.clear_resolver(marks.resolver)
+
+
+def _resolve_nodes(cfg: Any, marks: _TextMarks, roots: list[Any]) -> None:
+    """`resolve_in_place`'s walk of ``cfg``, writing a string that holds
+    ``${`` back marked (`_TextMarks.text`), and adding each node an
+    interpolation names to ``roots``: it may stand outside ``cfg`` (a
+    resolver's own), and holds marks too."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationToMissingValueError
 
@@ -312,14 +342,103 @@ def resolve_in_place(cfg: Any) -> None:
             if OmegaConf.is_config(value):
                 # Resolved where it sits first, as OmegaConf does, then
                 # copied in (assigning a node copies it).
-                resolve_in_place(value)
+                roots.append(value)
+                _resolve_nodes(value, marks, roots)
                 _set_resolved(cfg, key, value)
             else:
-                _set_resolved(cfg, key, as_config_text(value))
+                _set_resolved(cfg, key, marks.text(value))
         elif not OmegaConf.is_missing(cfg, key):
             child = cfg[key]
             if OmegaConf.is_config(child):
-                resolve_in_place(child)
+                _resolve_nodes(child, marks, roots)
+
+
+def _no_text() -> str:
+    """The resolver of a `_TextMarks` mark. At module level, so that it
+    pickles by reference while registered: Hydra's joblib launcher pickles
+    OmegaConf's resolvers to its workers."""
+    return ""
+
+
+class _TextMarks:
+    """The marks one `resolve_in_place` call writes a string back behind
+    while it resolves the rest: a string that resolved to text holding
+    ``${`` is held as `mark` and then its escaped text (`as_config_text`).
+
+    A node read alone (``${c.k}``, ``pre-${c.k}``, a resolver's argument)
+    reads the text: the mark resolves to none and the escape to the text.
+    A dict or list a string interpolation writes out (``x${c}y``) holds
+    each of its strings as written, though: its escape, which no reading
+    could tell from a string the config holds escaped itself, but its mark
+    can be told, and is taken out there (`text`).
+
+    The mark's resolver is this call's own, registered at its first mark
+    and cleared when the call ends (`resolve_in_place`): OmegaConf's
+    resolvers are the process's, which mushin leaves as it found them, and
+    a call in another thread (Hydra's joblib launcher may run jobs in
+    threads) or a resolver's own (one may call ``zen``) clears only its
+    own."""
+
+    def __init__(self) -> None:
+        #: The resolver's name, unique to this call while it runs.
+        self.resolver = f"mushin.text{id(self)}"
+        #: What each string that resolved to text holding ``${`` starts
+        #: with until every node is resolved.
+        self.mark = "${" + self.resolver + ":}"
+        #: Each marked string as a dict's text holds it (its ``repr``), and
+        #: the text it stands for, as that holds it.
+        self.texts: dict[str, str] = {}
+
+    def text(self, value: Any) -> Any:
+        """``value`` as `resolve_in_place` writes it back until every node
+        is resolved: a string that holds ``${`` marked, each marked string
+        a dict's text in it holds put back as the text it stands for; any
+        other value as it is."""
+        import re
+
+        if not isinstance(value, str) or "${" not in value:
+            return value
+        if self.texts and self.mark in value:
+            # Longest first: one marked string's repr may end another's.
+            held = sorted(self.texts, key=len, reverse=True)
+            value = re.sub(
+                "|".join(map(re.escape, held)), lambda m: self.texts[m[0]], value
+            )
+        if not self.texts:
+            _register_resolver(self.resolver, _no_text)
+        marked = self.mark + as_config_text(value)
+        self.texts[repr(marked)] = repr(value)
+        return marked
+
+    def remove(self, node: Any, raw: Any) -> None:
+        """Write each marked string in ``node`` back as the escaped text it
+        holds; ``raw`` is ``node`` as ``OmegaConf.to_container(node,
+        resolve=False)`` gives it, which resolves nothing, so a node a
+        failed call left unresolved stays so."""
+        from omegaconf import OmegaConf
+
+        keys = list(node.keys()) if OmegaConf.is_dict(node) else range(len(node))
+        for key in keys:
+            held = raw[key]
+            if isinstance(held, str) and held.startswith(self.mark):
+                _set_resolved(node, key, held[len(self.mark) :])
+            elif isinstance(held, (dict, list, tuple)):
+                self.remove(node[key], held)
+
+
+def _register_resolver(name: str, resolver: Callable[..., Any]) -> None:
+    """``OmegaConf.register_resolver``, by the name the installed OmegaConf
+    gives it: before 2.4.1, ``register_resolver`` is 2.0's, deprecated since
+    2.1 for ``register_new_resolver``, which 2.4.1 deprecates in turn for a
+    new ``register_resolver``."""
+    import inspect
+
+    from omegaconf import OmegaConf
+
+    register = OmegaConf.register_resolver
+    if "replace" not in inspect.signature(register).parameters:
+        register = OmegaConf.register_new_resolver
+    register(name, resolver, replace=True)
 
 
 @functools.cache

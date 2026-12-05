@@ -8,10 +8,13 @@ on any signature and any config, the two call the task with the same values
 or fail with the same error, `validate()` says the same, and a pre_call is
 refused at construction exactly when hydra-zen refuses it. These are
 differential properties, run while hydra-zen is installed; tests/test_zen.py
-compares the two on hand-picked cases. The one exception is an escaped
-interpolation (`\\${x}`), which mushin's `zen` hands the task as the text
-OmegaConf reads it as, and hydra-zen's as the value of `x`: its own property
-compares mushin's with OmegaConf's reading instead.
+compares the two on hand-picked cases. The one exception is a value that
+resolves to text holding `${`, which hydra-zen's `zen`, resolving with
+``OmegaConf.resolve``, writes back as a live interpolation and then reads
+again, where mushin's hands the task the text: an escaped interpolation
+(`\\${x}`), which hydra-zen's hands over as the value of `x`, or a string
+interpolation of a dict that holds one (`x${c}y`). Their own properties
+compare mushin's with OmegaConf's reading instead.
 
 Last, run() takes hydra-zen's markers as mushin's own, the advice it gives
 when it refuses ``wait=`` included.
@@ -34,7 +37,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from omegaconf import OmegaConf
 
-from mushin import MultiRunMetricsWorkflow, multirun
+from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._zen import zen
 
 P = inspect.Parameter
@@ -173,6 +176,35 @@ def _outcome(call) -> tuple:
         return ("raises", kind, str(error).split("\n", 1)[0])
 
 
+def _resolve_writes_back_text(cfg: dict) -> bool:
+    """Whether ``OmegaConf.resolve``, which hydra-zen's ``zen`` resolves a
+    config with, writes back a string holding ``${`` that ``cfg`` does not
+    hold there (one it writes before it fails counts): hydra-zen's ``zen``
+    then reads it again, as an interpolation (the module's exception)."""
+    from omegaconf.errors import OmegaConfBaseException
+
+    def new_text(given: Any, written: Any) -> bool:
+        if isinstance(written, str):
+            return "${" in written and written != given
+        if isinstance(written, dict):
+            given = given if isinstance(given, dict) else {}
+            return any(new_text(given.get(k), v) for k, v in written.items())
+        if isinstance(written, list):
+            given = given if isinstance(given, list) else []
+            return any(
+                new_text(given[i] if i < len(given) else None, v)
+                for i, v in enumerate(written)
+            )
+        return False
+
+    resolved = OmegaConf.create(cfg)
+    try:
+        OmegaConf.resolve(resolved)
+    except OmegaConfBaseException:
+        pass  # what it wrote before it failed is read back too
+    return new_text(cfg, OmegaConf.to_container(resolved, resolve=False))
+
+
 # --- the call and validate() ---------------------------------------------------
 
 
@@ -202,10 +234,24 @@ def _outcome(call) -> tuple:
     "found on OmegaConf 2.4.1rc3, whose resolve raises for an interpolation to a "
     "missing value, where 2.3's leaves it missing"
 )
+@example(
+    signature=inspect.Signature([P("a", P.POSITIONAL_OR_KEYWORD)]),
+    cfg={"c": {"k": "${a}"}, "a": "x${c}y"},
+    resolve=True,
+).via(
+    "#452: hydra-zen's resolve writes `${a}` back into `a`, live, and its zen "
+    "raises reading it, where mushin's hands over the text"
+)
 def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
     """For any signature and any config, mushin's `zen` returns what
     hydra-zen's returns, or raises the same error with the same message,
-    both when called and from `validate()`.
+    both when called and from `validate()`. Called, but for a config
+    hydra-zen's resolve writes text holding ``${`` back into (the module's
+    exception): hydra-zen's ``zen`` reads that text again, as an
+    interpolation, so there
+    `test_a_string_interpolation_writes_a_resolved_dict_out_as_its_text`
+    and `test_zen_hands_a_task_the_text_resolve_writes_a_dict_out_as`
+    compare mushin's with what OmegaConf reads instead.
 
     Regression: unreleased (856d5c9, #445): `validate()` checked a
     parameter's default before reading its field, so a `???` or an
@@ -231,7 +277,8 @@ def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
             )
         )
 
-    assert call(zen) == call(hydra_zen.zen)
+    if not (resolve and _resolve_writes_back_text(cfg)):
+        assert call(zen) == call(hydra_zen.zen)
     assert validate(zen) == validate(hydra_zen.zen)
 
 
@@ -421,6 +468,128 @@ def test_zen_hands_the_task_what_a_read_of_the_config_gives(b, c, a):
     got = zen(lambda a, b, c: {"a": a, "b": b, "c": c})(job_cfg)
     assert got == expected
     assert OmegaConf.to_container(job_cfg, resolve=True) == expected
+
+
+# --- a dict written out in a string ---------------------------------------------
+
+#: A resolver that resolves to text holding `${`, which OmegaConf reads as text.
+_DOLLAR = "mushin_test_dollar_text"
+
+
+@pytest.fixture
+def dollar_resolver():
+    _hydra._register_resolver(_DOLLAR, lambda: "${x}")
+    yield
+    OmegaConf.clear_resolver(_DOLLAR)
+
+
+# What a dict a string writes out may hold: text that reads as text holding
+# `${` (an escaped interpolation, the resolver's text), an interpolation of
+# another node, backslashes and quotes, which its written-out text escapes.
+_HELD = st.one_of(
+    st.just(1),
+    st.lists(
+        st.sampled_from(
+            [
+                "\\${x}",
+                "${x}",
+                "\\",
+                "\\\\${x}",
+                f"${{{_DOLLAR}:}}",
+                "${",
+                "}",
+                "'",
+                '"',
+            ]
+        ),
+        min_size=1,
+        max_size=4,
+    ).map("".join),
+)
+
+
+@settings(
+    max_examples=50,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(k=_HELD, j=_HELD, after=st.booleans())
+@example(k=f"${{{_DOLLAR}:}}", j=1, after=True).via(
+    "#452: a resolver's text holding `${` came out with its escape's backslash"
+)
+@example(k="\\${x}", j="${x}", after=True).via(
+    "#452: and an escaped interpolation, beside a value the dict resolved"
+)
+def test_a_string_interpolation_writes_a_resolved_dict_out_as_its_text(
+    dollar_resolver, k, j, after
+):
+    """For any dict ``c`` whose values read as text holding ``${``, as
+    another node's value, or as plain text, a string that writes ``c`` out
+    (``<${c}>``, ``<${b}>`` for a copy ``b`` of it, and ``${c}-${c.k}``,
+    which reads one of its nodes too) reaches the task as
+    ``OmegaConf.resolve`` writes it out: after ``c`` resolves, as the
+    ``repr`` of the dict OmegaConf reads ``c`` as, each node as the text or
+    value it reads as; before, as the config holds ``c``, which is what a
+    read of the config gives. The job's config reads the same afterwards.
+
+    Regression: unreleased (dbcb7cf, #453; #452): `zen` wrote a node that
+    resolved to text holding ``${`` back escaped before it resolved the
+    next, so a later string writing out the dict that held it wrote the
+    escape out, a backslash no reading of the config holds.
+    """
+    from omegaconf.errors import OmegaConfBaseException
+
+    held = {"c": {"k": k, "j": j, "l": [k]}, "b": "${c}"}
+    writers = {"s": "<${c}>", "t": "<${b}>", "m": "${c}-${c.k}"}
+    cfg = {"x": 1, **held, **writers} if after else {"x": 1, **writers, **held}
+    try:
+        read = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+    except OmegaConfBaseException:
+        return  # text OmegaConf's grammar refuses: no reading to match
+    if after:
+        c = read["c"]
+        read |= {"s": f"<{c!r}>", "t": f"<{c!r}>", "m": f"{c!r}-{c['k']}"}
+    job_cfg = OmegaConf.create(cfg)
+    got = zen(lambda s, t, m: {"s": s, "t": t, "m": m})(job_cfg)
+    assert got == {name: read[name] for name in writers}
+    assert OmegaConf.to_container(job_cfg, resolve=True) == read
+
+
+def test_zen_hands_a_task_the_text_resolve_writes_a_dict_out_as():
+    """#452's config, where ``a`` writes out the dict ``c``, whose ``k``
+    reads ``a``. It is not recursive: OmegaConf reads each node, and
+    ``OmegaConf.resolve`` resolves them, without error. ``c.k`` resolves
+    first, to ``a``'s text, which writes out ``c`` as the config holds it;
+    then ``a`` writes out ``c`` holding that text. `zen` hands the task
+    that text, as ``OmegaConf.resolve`` writes it (hydra-zen's ``zen``
+    raises "Recursive interpolation detected" there, reading back the text
+    its resolve wrote, which holds ``${a}``). In the other order ``a``
+    writes out ``c`` before ``c.k`` resolves, as a read of the config does;
+    there ``OmegaConf.resolve`` itself raises so, reading ``a``'s text back
+    for ``c.k``.
+
+    Regression: unreleased (dbcb7cf, #453; #452): `zen` handed the task
+    ``x{'k': "x{'k': '\\\\${a}'}y"}y``, with a backslash no reading of the
+    config holds: ``c.k``'s text, written back escaped, written out so.
+    """
+    cfg = {"c": {"k": "${a}"}, "a": "x${c}y"}
+    written = OmegaConf.create(cfg)
+    OmegaConf.resolve(written)
+    expected = OmegaConf.to_container(written, resolve=False)
+    assert expected == {
+        "c": {"k": "x{'k': '${a}'}y"},
+        "a": "x{'k': \"x{'k': '${a}'}y\"}y",
+    }
+    job_cfg = OmegaConf.create(cfg)
+    assert zen(lambda a: a)(job_cfg) == expected["a"]
+    assert OmegaConf.to_container(job_cfg, resolve=True) == expected
+
+    cfg = {"a": "x${c}y", "c": {"k": "${a}"}}
+    read = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
+    assert read == {"a": "x{'k': '${a}'}y", "c": {"k": "x{'k': '${a}'}y"}}
+    job_cfg = OmegaConf.create(cfg)
+    assert zen(lambda a: a)(job_cfg) == read["a"]
+    assert OmegaConf.to_container(job_cfg, resolve=True) == read
 
 
 # --- hydra-zen's markers in run(): the wait= refusal ----------------------------------
