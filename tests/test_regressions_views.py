@@ -1918,6 +1918,10 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     assert said["diff"] == sorted(said["show"])
 
 
+#: The `momentum` of each dict a `_Momentum` task ran with, in order.
+_MOMENTUM_RAN: list = []
+
+
 class _Momentum(MultiRunMetricsWorkflow):
     """Takes a swept dict, failing at the jobs `_FAILING_JOBS` names; its
     metric is its job's number plus one, so a reader's value says whose."""
@@ -1927,6 +1931,7 @@ class _Momentum(MultiRunMetricsWorkflow):
         from hydra.core.hydra_config import HydraConfig
 
         num = HydraConfig.get().job.num
+        _MOMENTUM_RAN.append(optim["momentum"])
         if num in _FAILING_JOBS:
             raise RuntimeError(f"boom job {num}")
         return dict(v=float(num + 1))
@@ -1993,6 +1998,90 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     assert exported == [[str(received), status, *([] if failed else ["2.0"])]]
     assert [combo_key({"optim": r["optim"]}) for r in compared] == [cell]
     assert [f["combo"] for f in mcp] == expected["failed"]
+
+
+@pytest.mark.parametrize("lr", ["${base_lr}", 0.1], ids=["interpolated", "plain"])
+def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it(
+    tmp_path, lr
+):
+    """A dict that sets only some fields of its key's default
+    (`{'momentum': 0.5}` onto `{lr: 0.1, momentum: 0.9}`, its `lr` written
+    so or as `${base_lr}`), whose cell failed and then lost its status
+    record, is named by the value its job received, the dict merged into
+    the default, which its Hydra snapshot holds: by the reload's coordinate
+    and failures, as in process, and by `show` (that dict, not its text),
+    the export, `diff` and the MCP server's `get_failures`. The other cell,
+    whose record holds its value, is named by it alike. A resume then
+    reruns only the failed cell, in its own dir.
+
+    Regression: unreleased (#447): with no record, the reload kept the
+    element as written, `{'momentum': 0.5}`, and `show`, `diff` and the
+    export gave the text of the manifest's key for the merged value."""
+    from mushin._sweep_io import METRICS_FILE
+    from mushin.mcp.server import _get_failures
+
+    config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
+    wd = _fresh(tmp_path) / "s"
+    sweep = dict(
+        optim=multirun([{"momentum": 0.5}, {"momentum": 0.7}]),
+        working_dir=str(wd),
+        on_error="nan",
+    )
+    _FAILING_JOBS.clear()
+    _FAILING_JOBS.add(0)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Momentum(config)
+            ran.run(**sweep)
+    finally:
+        _FAILING_JOBS.clear()
+    received = [{"lr": 0.1, "momentum": m} for m in (0.5, 0.7)]
+    failed, done = (combo_key({"optim": r}) for r in received)
+    expected = {
+        "values": {done: 2.0},
+        "failed": [failed],
+        "skipped": [],
+        "complete": False,
+    }
+    assert ran.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(ran, ["optim"]) == expected
+    (wd / "0" / STATUS_FILE).unlink()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = _Momentum().load_from_dir(wd, METRICS_FILE)
+        shown = mushin.show(wd)
+        _, *exported = _csv_rows(export.table(wd))
+        compared = mushin.diff(wd, wd).rows
+        mcp = _get_failures(wd)["failures"]
+    assert reloaded.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(reloaded, ["optim"]) == expected
+    assert [(r["optim"], r["status"]) for r in shown.rows] == [
+        (received[0], "failed"),
+        (received[1], "completed"),
+    ]
+    assert exported == [
+        [str(received[0]), "failed", ""],
+        [str(received[1]), "completed", "2.0"],
+    ]
+    assert [r["optim"] for r in compared] == received
+    assert [f["combo"] for f in mcp] == [failed]
+    # A resume after the reload matches each cell to its dir: it reruns
+    # only the failed cell, in dir 0, and adds no dir.
+    _MOMENTUM_RAN.clear()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        resumed = _Momentum(config)
+        resumed.run(**sweep, resume=True)
+    assert _MOMENTUM_RAN == [0.5]
+    assert sorted(p.name for p in wd.iterdir() if p.is_dir()) == ["0", "1"]
+    assert resumed.to_xarray()["optim"].values.tolist() == received
+    assert _what_a_run_says(resumed, ["optim"]) == {
+        **expected,
+        "values": {failed: 1.0, done: 2.0},
+        "failed": [],
+        "complete": True,
+    }
 
 
 @dataclass

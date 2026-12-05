@@ -5336,7 +5336,8 @@ class BaseWorkflow:
             recorded.append(combo if isinstance(combo, dict) else None)
 
         def received(i: int, name: str) -> Any:
-            choices = self._job_choices(i) or {}
+            known = self._job_choices(i)
+            choices = known or {}
             as_written: set[str] = set()
             try:
                 value = _swept_combo(
@@ -5358,10 +5359,18 @@ class BaseWorkflow:
             if in_run:
                 return value
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
-                # A job that died before its record: its config's value, but
-                # not a config group's sub-config, read where no choice is
-                # known.
-                return _NOT_TAKEN if isinstance(value, Mapping) else value
+                # A job with no record (it died before its first, or the
+                # record was lost): its config's value, as its snapshot
+                # holds it. A swept dict reads merged into its key's
+                # default, the value the job received, which `show` names
+                # it by from the same snapshot (#447). Not a config group's
+                # sub-config, which a dict may be where the job's choices
+                # are unknown or give ``name`` no option, nor a dict read as
+                # written (`_node_as_read`), which its job resolved otherwise.
+                group = known is None or name in known
+                if isinstance(value, Mapping) and (group or as_written):
+                    return _NOT_TAKEN
+                return value
             return self._received_value(value, recorded[i], name)
 
         written_texts: dict[str, list[str]] | None = None
