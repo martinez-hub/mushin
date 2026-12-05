@@ -121,31 +121,29 @@ def test_the_release_starts_its_notebook_refresh_unconditionally():
 
 def test_the_link_check_skips_settings_pages_and_nothing_else():
     """A repository's settings pages answer 404 to anyone but its admins, the
-    link check's token included, so the weekly check filed them as broken
-    (#446): it skips them, and no other link of the files it reads."""
+    link check's token included, so the weekly check filed the one that
+    RELEASING.md links as broken (#446): it skips them, and no other link.
+    Judged on URLs written here, not on the pages: a docs-only PR, which
+    CI's test job skips, may change what they link."""
     steps = _workflow("link-check.yml")["jobs"]["links"]["steps"]
     (step,) = [s for s in steps if s.get("id") == "lychee"]
     args = shlex.split(step["with"]["args"])
     excludes = [re.compile(args[i + 1]) for i, a in enumerate(args) if a == "--exclude"]
-    files = {
-        path for arg in args if arg.endswith((".md", ".txt")) for path in ROOT.glob(arg)
-    }
-    assert ROOT / "RELEASING.md" in files and ROOT / "docs/llms.txt" in files
-    urls = {
-        url
-        for path in files
-        for url in re.findall(r"https?://[^\s)>\]\"'`]+", path.read_text("utf-8"))
-    }
-    skipped = {url for url in urls if any(e.search(url) for e in excludes)}
-    assert "https://github.com/martinez-hub/mushin/settings/environments" in skipped
-    assert all(
-        re.search(r"^https://github\.com/[^/]+/[^/]+/settings(/|$)", url)
-        for url in skipped
-    )
+    assert excludes
+    for skipped in (
+        "https://github.com/martinez-hub/mushin/settings/environments",
+        "https://github.com/martinez-hub/mushin/settings",
+        "https://github.com/someone/else/settings/secrets/actions",
+    ):
+        assert any(e.search(skipped) for e in excludes), skipped
     for kept in (
+        "https://github.com/martinez-hub/mushin",
+        "https://github.com/martinez-hub/mushin/blob/main/RELEASING.md",
         "https://github.com/martinez-hub/mushin/blob/main/settings/x.md",
         "https://github.com/martinez-hub/mushin/settings-guide",
+        "https://github.com/settings/tokens",
         "https://example.org/a/b/settings/c",
+        "https://pypi.org/project/mushin-py/",
     ):
         assert not any(e.search(kept) for e in excludes), kept
 
