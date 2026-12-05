@@ -96,6 +96,16 @@ class JobContext:
         return num if type(num) is int else None
 
     @property
+    def overrides(self) -> list[str] | None:
+        """``hydra.overrides.task``, the job's own overrides as its sweeper
+        wrote them; None where they are not a list of strings."""
+        try:
+            texts = list(self._hydra.overrides.task)
+        except Exception:  # noqa: BLE001 - none recorded: none
+            return None
+        return texts if all(isinstance(t, str) for t in texts) else None
+
+    @property
     def id(self) -> str | None:
         """``hydra.job.id``, None unless a non-empty string. A submitit
         launcher sets it to the scheduler's job id (an array task's is

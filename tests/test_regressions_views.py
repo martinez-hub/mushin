@@ -2592,6 +2592,294 @@ def test_a_dir_that_cannot_say_its_interpolated_cell_names_none_inside_an_app_to
     assert rows == [("b", "completed")]
 
 
+class _Recorded(MultiRunMetricsWorkflow):
+    """Takes a swept `p`, failing at the jobs `_FAILING_JOBS` names; its
+    metric is its job's number plus one, so a reader's value says whose."""
+
+    @staticmethod
+    def task(p):
+        from hydra.core.hydra_config import HydraConfig
+
+        num = HydraConfig.get().job.num
+        if num in _FAILING_JOBS:
+            raise RuntimeError(f"boom job {num}")
+        return dict(v=float(num + 1))
+
+
+#: `(config, elements)` of axes whose cells a reader names in each way: a
+#: scalar as swept; a dict merged into its key's default, plain, or with an
+#: interpolation the reader resolves (`${base_lr}`) or only the job does
+#: (`${hydra:...}`); an element each job resolves for itself (#353).
+_RECORD_ONLY_AXES = {
+    "scalar": ({"p": 0}, [1, 2]),
+    "merged dict": (
+        {"p": {"lr": 0.1, "momentum": 0.9}},
+        [{"momentum": 0.5}, {"momentum": 0.7}],
+    ),
+    "interpolated default": (
+        {"base_lr": 0.1, "p": {"lr": "${base_lr}", "momentum": 0.9}},
+        [{"momentum": 0.5}, {"momentum": 0.7}],
+    ),
+    "default reading hydra": (
+        {"p": {"momentum": 0.9, "root_dir": "${hydra:runtime.output_dir}"}},
+        [{"momentum": 0.5}, {"momentum": 0.7}],
+    ),
+    "each job's own": ({"p": 0}, ["${hydra:job.num}", 5]),
+}
+
+
+def _run_recorded(wd: Path, axis: str, overrides=()) -> MultiRunMetricsWorkflow:
+    """A two-cell sweep of ``axis`` into ``wd``, job 0 failing."""
+    config, elements = _RECORD_ONLY_AXES[axis]
+    _FAILING_JOBS.clear()
+    _FAILING_JOBS.add(0)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ran = _Recorded(OmegaConf.create(config))
+            ran.run(
+                p=multirun(elements),
+                working_dir=str(wd),
+                on_error="nan",
+                overrides=list(overrides),
+            )
+    finally:
+        _FAILING_JOBS.clear()
+    return ran
+
+
+def _readers_of(wd: Path) -> dict:
+    """What every reader says of ``wd``'s cells (`_every_reader`), with the
+    reload's word on them and the dir it names for each cell."""
+    from mushin._sweep_io import METRICS_FILE
+
+    said = _every_reader(wd, _Recorded, ["p"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        reloaded = _Recorded().load_from_dir(wd, METRICS_FILE)
+        ds = reloaded.to_xarray(include_working_subdirs_as_data_var=True)
+    said["reload_says"] = _what_a_run_says(reloaded, ["p"])
+    said["reload_dirs"] = {
+        combo_key({"p": p}): d
+        for p, d in zip(
+            [
+                None if isinstance(c, float) and c != c else c
+                for c in ds["p"].values.tolist()
+            ],
+            ds["working_subdir"].values.tolist(),
+            strict=True,
+        )
+    }
+    return said
+
+
+def _assert_said_as_run(said: dict, ran) -> None:
+    """Every reader in ``said`` (`_readers_of`) names the cells of the run
+    ``ran`` as it did, with its values, failures and dirs."""
+    in_process = _what_a_run_says(ran, ["p"])
+    ds = ran.to_xarray(include_working_subdirs_as_data_var=True)
+    dirs = {
+        combo_key({"p": p}): d
+        for p, d in zip(
+            ds["p"].values.tolist(), ds["working_subdir"].values.tolist(), strict=True
+        )
+    }
+    assert said["reload_says"] == in_process
+    assert said["reload_dirs"] == dirs
+    done, failed = in_process["values"], in_process["failed"]
+    assert said["show"] == {
+        **{k: ("completed", v) for k, v in done.items()},
+        **{k: ("failed", None) for k in failed},
+    }
+    assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
+    assert said["diff"] == sorted(said["show"])
+    assert said["reload"] == done
+    assert sorted(said["mcp"]) == failed
+
+
+@pytest.mark.parametrize("axis", sorted(_RECORD_ONLY_AXES))
+@pytest.mark.parametrize("cell", [0, 1], ids=["failed cell", "completed cell"])
+@pytest.mark.parametrize("lost", [".hydra", ".hydra/config.yaml"])
+def test_a_cell_whose_snapshot_is_lost_is_read_by_its_record(
+    tmp_path, axis, cell, lost
+):
+    """A cell, failed or completed, whose Hydra snapshot (its `.hydra/`
+    dir, or its `config.yaml`) is lost while its status record stands, is
+    read by that record: every reader, the reload, `show`, the export,
+    `diff` and the MCP server's `get_failures`, names each cell as before
+    the loss, as the run did, with its value, its failure and its dir, on
+    an axis of any kind (`_RECORD_ONLY_AXES`).
+
+    Regression: unreleased (#465): the reload found a cell's dir by its
+    snapshot alone, so it lost a completed cell's result and called the
+    cell not run, and a failed one not run, both keyed by the element as
+    written, while the views read each by its record; with only its
+    config.yaml lost, the reload raised."""
+    wd = _fresh(tmp_path) / "s"
+    ran = _run_recorded(wd, axis)
+    before = _readers_of(wd)
+    _assert_said_as_run(before, ran)
+    target = wd / str(cell) / lost
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    after = _readers_of(wd)
+    _assert_said_as_run(after, ran)
+    assert after == before
+
+
+@pytest.mark.parametrize("axis", sorted(_RECORD_ONLY_AXES))
+def test_a_sweep_that_kept_no_snapshot_reloads_by_its_records(tmp_path, axis):
+    """A sweep run with `hydra.output_subdir=null`, whose jobs keep their
+    status records and metrics but no Hydra snapshot, reloads by its
+    records: every reader names each cell as the run did, with its value
+    and its failure.
+
+    Regression: unreleased (#465): the reload refused such a sweep, saying
+    its jobs kept no record to reload from, while `show` and the export
+    listed its cells and values from their records."""
+    wd = _fresh(tmp_path) / "s"
+    ran = _run_recorded(wd, axis, overrides=["hydra.output_subdir=null"])
+    assert not any(wd.glob("*/.hydra"))
+    _assert_said_as_run(_readers_of(wd), ran)
+
+
+def _strip_record(cell_dir: Path, *fields: str) -> None:
+    """Drop ``fields`` from ``cell_dir``'s status record, as an earlier
+    mushin wrote it without them."""
+    path = cell_dir / STATUS_FILE
+    record = json.loads(path.read_text(encoding="utf-8"))
+    for field in fields:
+        record.pop(field, None)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.parametrize("axis", ["scalar", "merged dict"])
+def test_a_record_from_before_overrides_reloads_only_where_its_value_places_it(
+    tmp_path, axis
+):
+    """A cell whose Hydra snapshot is lost and whose record, written before
+    records held their job's own overrides, holds none: on a scalar axis,
+    its value names its element, so every reader reads it as before the
+    loss; on a dict merged into its key's default, its value names no
+    element, so the reload refuses the sweep, naming the dir and what to
+    do, rather than count a cell that ran as not run (#465)."""
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = _fresh(tmp_path) / "s"
+    ran = _run_recorded(wd, axis)
+    before = _readers_of(wd)
+    _strip_record(wd / "1", "overrides")
+    shutil.rmtree(wd / "1" / ".hydra")
+    if axis == "scalar":
+        assert _readers_of(wd) == before
+        _assert_said_as_run(before, ran)
+        return
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="does not say which cell") as raised:
+            _Recorded().load_from_dir(wd, METRICS_FILE).to_xarray()
+        shown = mushin.show(wd)
+    assert str(wd / "1") in str(raised.value)
+    assert "resume=True" in str(raised.value)
+    assert [r["status"] for r in shown.rows] == ["failed", "completed"]
+
+
+def test_a_record_beside_another_runs_snapshot_names_its_own_dir(tmp_path):
+    """A run with `hydra.output_subdir=null` over a reordered grid, in a
+    working_dir an earlier run left its snapshots in, leaves each record
+    beside the earlier run's snapshot of the other cell: every reader names
+    each cell by its record, and the reload's `working_subdir` gives each
+    cell the dir its record is in, not the one whose snapshot names it.
+
+    Regression: unreleased (#465, found in its review): the reload keyed
+    each dir's `working_subdir` by its snapshot's config, so it swapped the
+    two cells' dirs."""
+    from mushin._resume import read_cell_status
+
+    wd = _fresh(tmp_path) / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Recorded(OmegaConf.create({"p": 0})).run(
+            p=multirun([1, 2]), working_dir=str(wd)
+        )
+        ran = _Recorded(OmegaConf.create({"p": 0}))
+        ran.run(
+            p=multirun([2, 1]),
+            working_dir=str(wd),
+            overrides=["hydra.output_subdir=null"],
+        )
+    assert read_cell_status(wd / "0")["combo"] == {"p": 2}
+    assert yaml.safe_load((wd / "0" / ".hydra" / "config.yaml").read_text()) == {"p": 1}
+    said = _readers_of(wd)
+    _assert_said_as_run(said, ran)
+    assert said["reload_dirs"] == {"p=2": str(wd / "0"), "p=1": str(wd / "1")}
+
+
+def test_two_dirs_of_one_cell_one_of_unknown_order_are_refused(tmp_path):
+    """Two dirs that hold one cell (two dicts their jobs merged into one
+    value), one of which keeps no Hydra snapshot and a record that names no
+    job number: which of their jobs ran last, whose result the cell is, is
+    not known, so the reload refuses the sweep, naming both dirs (#465)."""
+    from mushin._sweep_io import METRICS_FILE
+
+    wd = _fresh(tmp_path) / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Recorded(OmegaConf.create({"p": {"lr": 0.1, "momentum": 0.9}})).run(
+            p=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}]),
+            working_dir=str(wd),
+        )
+        assert _Recorded().load_from_dir(wd, METRICS_FILE).to_xarray()[
+            "v"
+        ].values.tolist() == [2.0]
+    _strip_record(wd / "0", "job_num", "choices")
+    shutil.rmtree(wd / "0" / ".hydra")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="ran last") as raised:
+            _Recorded().load_from_dir(wd, METRICS_FILE).to_xarray()
+    assert str(wd / "0") in str(raised.value)
+    assert str(wd / "1") in str(raised.value)
+
+
+#: The files of a cell's Hydra snapshot one may lose.
+_SNAPSHOT_FILES = (
+    ".hydra",
+    ".hydra/config.yaml",
+    ".hydra/hydra.yaml",
+    ".hydra/overrides.yaml",
+)
+
+
+@_SETTINGS
+@given(
+    axis=st.sampled_from(sorted(_RECORD_ONLY_AXES)),
+    lost=st.lists(
+        st.tuples(st.sampled_from([0, 1]), st.sampled_from(_SNAPSHOT_FILES)),
+        min_size=1,
+        max_size=4,
+    ),
+)
+def test_losing_any_snapshot_files_changes_no_readers_word(tmp_path, axis, lost):
+    """Any of a sweep's cells losing any files of its Hydra snapshot while
+    their status records stand changes nothing any reader says of the
+    sweep: each names each cell as before, as the run did (#465)."""
+    wd = _fresh(tmp_path) / "s"
+    ran = _run_recorded(wd, axis)
+    before = _readers_of(wd)
+    for cell, name in lost:
+        target = wd / str(cell) / name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    after = _readers_of(wd)
+    _assert_said_as_run(after, ran)
+    assert after == before
+
+
 #: Trainer defaults keyed by numbers (`id2label`), a dict that does not
 #: survive JSON as written, beside a node the driver resolves (a relative
 #: `${.max_epochs}`) or one it cannot (`${hydra:...}`).

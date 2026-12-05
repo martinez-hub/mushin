@@ -1208,7 +1208,6 @@ def job_override_texts(
     is not, or that a symlink leads out of the root, is not read, as one
     that cannot be. A ``snapshot_dir`` of None (``hydra.output_subdir=null``:
     the job kept no snapshot) gives neither file."""
-    from hydra.core.override_parser.overrides_parser import OverridesParser
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
 
@@ -1246,9 +1245,7 @@ def job_override_texts(
     for read in (from_overrides_yaml, from_hydra_yaml):
         try:
             texts = read()
-            if not (isinstance(texts, list) and all(isinstance(t, str) for t in texts)):
-                raise ValueError(f"not a list of overrides: {texts!r:.80}")
-            OverridesParser.create().parse_overrides(overrides=texts)
+            _check_override_texts(texts)
             return texts, errors
         # What a damaged file gives: one that cannot be read, or what it
         # holds is not a config (`load_yaml`'s contract), not this shape (a
@@ -1264,6 +1261,35 @@ def job_override_texts(
         ) as error:
             errors.append(error)
     return None, errors
+
+
+def _check_override_texts(texts: Any) -> None:
+    """Raise unless ``texts`` is a list of overrides Hydra's parser takes:
+    a ValueError for any other shape, what the parser raises for an
+    override it does not parse."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    if not (isinstance(texts, list) and all(isinstance(t, str) for t in texts)):
+        raise ValueError(f"not a list of overrides: {texts!r:.80}")
+    OverridesParser.create().parse_overrides(overrides=texts)
+
+
+def recorded_override_texts(record: Any) -> list[str] | None:
+    """The job's own overrides a cell's status ``record`` holds
+    (``write_cell_status``'s ``overrides``), or None where it holds none
+    that Hydra's parser takes: a record from before they were recorded, or
+    a damaged one. The witness `job_override_texts` is for a dir whose
+    snapshot is lost, or was never written (#465)."""
+    from hydra.errors import OverrideParseException
+
+    texts = record.get("overrides") if isinstance(record, dict) else None
+    if texts is None:
+        return None
+    try:
+        _check_override_texts(texts)
+    except (ValueError, OverrideParseException):
+        return None
+    return list(texts)
 
 
 def manifest_entry_of(
