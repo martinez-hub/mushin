@@ -2650,22 +2650,31 @@ def _swept_combo(
     (already-sanitized) coordinate values `to_xarray` builds the grid from.
     Swept names may be nested config paths
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
-    chosen option name, ``choice_of(name)``, not the composed sub-config:
-    inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml. Any other node is read
-    with its interpolations resolved. Given ``as_written``, a set, a reader
-    outside the job (the driver, a reload) reads a node it cannot resolve as
-    written instead, and adds its name to the set (`_node_as_read`)."""
+    chosen option name, ``choice_of(name)``, not by what the config holds at
+    the group's key: inside a job Hydra records the choice in
+    runtime.choices, and a job loaded from disk records it in its sidecar or
+    hydra.yaml. Whatever the key holds: the composed option, nothing at all
+    (an option stored in another package, ``_global_`` or ``opt``, which
+    raised KeyError inside every job, so no cell ran), or a value an option
+    or the task config wrote there, the same for every option (the base
+    config's ``speed: 0``), which keyed every cell alike, one result kept.
+    Any other node is read with its interpolations resolved. Given
+    ``as_written``, a set, a reader outside the job (the driver, a reload)
+    reads a node it cannot resolve as written instead, and adds its name to
+    the set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
     for n in names:
+        # Only a config group has a choice: Hydra reads an override of a
+        # group's name as choosing one of its options, never as a value.
+        choice = choice_of(n)
+        if choice is not None:
+            combo[n] = sanitize(choice)
+            continue
         val = _read_swept_value(cfg, n)
         if OmegaConf.is_config(val):
-            choice = choice_of(n)
-            if choice is not None:
-                val = choice
-            elif as_written is None:
+            if as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
                 val, unresolved = _node_as_read(val)
@@ -6793,13 +6802,20 @@ class BaseWorkflow:
                 near = difflib.get_close_matches(
                     head, sorted(real_targets), n=1, cutoff=0.5
                 )
-                if near and not _fields_read_key(
-                    # Read by another field (`lr: ${lrate}`): no typo.
-                    self.eval_task_cfg,
-                    workflow_overrides,
-                    overrides or [],
-                    head,
-                    run_groups(),
+                # A config group's name is no typo, near a parameter's or
+                # not (`speed` for `seed`): Hydra reads it as choosing one of
+                # the group's options, wherever their package puts them.
+                if (
+                    near
+                    and head not in run_groups()
+                    and not _fields_read_key(
+                        # Read by another field (`lr: ${lrate}`): no typo.
+                        self.eval_task_cfg,
+                        workflow_overrides,
+                        overrides or [],
+                        head,
+                        run_groups(),
+                    )
                 ):
                     raise ValueError(
                         f"override `{head}` does not match any task parameter; "
@@ -6818,8 +6834,9 @@ class BaseWorkflow:
 
         # The config groups the overrides name (`run_groups`): a group's
         # override takes `+` by the defaults list, not by a field
-        # (`_cfg_missing_or_none`), and a dict swept onto its key is refused
-        # where its job chooses an option (`_dict_swept_onto_a_group`).
+        # (`_cfg_missing_or_none`), a dict swept onto its key is refused
+        # where its job chooses an option (`_dict_swept_onto_a_group`), and
+        # its name is never taken for a typo'd parameter's (above).
         groups = run_groups()
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
