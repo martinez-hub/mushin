@@ -28,3 +28,34 @@ def test_the_session_end_stops_joblibs_workers():
 
     assert not any(worker.is_alive() for worker in workers)
     assert executor._flags.shutdown
+
+
+def test_restore_config_group_removes_what_each_path_names_and_only_that():
+    """A top-level name removes its group whole; a path removes the one
+    entry it names inside a group, so a test that stored an option in a
+    group Hydra holds (`hydra/sweeper`) takes away that option and none of
+    Hydra's. The leak guard excuses a config left under `hydra/`, so it
+    would not see an option this left there."""
+    import conftest  # tests/conftest.py: tests/ is on the suite's pythonpath
+
+    repo = {
+        "model": {"small.yaml": 1},
+        "hydra": {
+            "sweeper": {"basic.yaml": 2, "mine.yaml": 3},
+            "launcher": {"basic.yaml": 4},
+            "extra": {"deep": {"a.yaml": 5}},
+        },
+        "mine.yaml": 6,
+    }
+    conftest.forget_config_entries(
+        repo,
+        ["model", "hydra/sweeper/mine", "hydra/extra/deep", "hydra/absent/x", "nope"],
+    )
+    assert repo == {
+        "hydra": {
+            "sweeper": {"basic.yaml": 2},
+            "launcher": {"basic.yaml": 4},
+            "extra": {},
+        },
+        "mine.yaml": 6,
+    }

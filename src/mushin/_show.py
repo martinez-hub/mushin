@@ -180,6 +180,7 @@ def _scan(
     latest: _Latest | None = None,
     stacklevel: int = 3,
     within=None,
+    outside: list | None = None,
 ) -> tuple[list[dict], float]:
     """``_read_cells`` plus the mtime of the sweep's manifest (0.0 when none
     is usable, `_manifest_mtime`), read once so the two never disagree. Each
@@ -211,7 +212,10 @@ def _scan(
     ``within``, when given, is a test of a path (the MCP server's
     ``--root``, which a symlink must not lead out of): a dir it fails, or
     whose record, metrics file or Hydra snapshot it fails, is not read, and
-    is left out as a dir that holds no cell."""
+    is left out as a dir that holds no cell. ``outside``, when given,
+    collects each such dir with the files ``within`` failed (the dir itself
+    among them, when it did), so the server can say which cells it did not
+    judge, and why."""
     from ._resume import STATUS_FILE
     from ._sweep_io import (
         MANIFEST_FILE,
@@ -227,6 +231,7 @@ def _scan(
         read_without_record,
         run_failed_cell,
     )
+    from .workflows import _grid_elements
 
     root = Path(root)
     if not root.is_dir():
@@ -248,7 +253,10 @@ def _scan(
         if within is None:
             return True
         files = [d, d / STATUS_FILE, d / METRICS_FILE, snapshot_of(d)]
-        return all(within(f) for f in files if f is not None)
+        out = [f for f in files if f is not None and not within(f)]
+        if out and outside is not None:
+            outside.append((d, out))
+        return not out
 
     # The sweep's cell dirs at any depth, in number order (`cell_dirs`,
     # which a reload finds its job dirs by too), not the store where a
@@ -268,6 +276,10 @@ def _scan(
     cells: list[dict] = []
     refused: list[str] = []
     unnamed: list[str] = []  # dirs whose snapshot does not say their cell
+    # What each swept element's job ran with, as its sweeper wrote it: a
+    # dir's own overrides name its cell by these, as a reload keys it
+    # (`_grid_elements`). None without a multirun.yaml to read them from.
+    grid = _grid_texts(latest.cfg)
     ignored: list[str] = []
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
@@ -300,6 +312,16 @@ def _scan(
                     unnamed.append(
                         f"{str(d)!r} (overrides.yaml: {_first_line(why[0])}; "
                         f"hydra.yaml: {_first_line(why[1])})"
+                    )
+                elif grid is not None and _grid_elements(texts, grid, grid) is None:
+                    # Overrides that name no cell of the grid (none of an
+                    # axis's elements, or two) name none here either, as in a
+                    # reload; before, the dir was listed by the manifest's
+                    # entry for it, or silently not at all.
+                    names_none = True
+                    unnamed.append(
+                        f"{str(d)!r} (its overrides name no cell of the grid: "
+                        f"{texts!r:.80})"
                     )
         if names_none:
             pass  # no row the manifest gives; a late record keeps its own
@@ -553,6 +575,22 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
     except Exception:  # noqa: BLE001 - a value whose str() raises keys nothing
         same = False
     return combo if same else text
+
+
+def _grid_texts(multirun_cfg: Any) -> dict[str, list[str]] | None:
+    """`workflows._grid_job_texts` of a sweep's multirun.yaml, as `_latest_run`
+    read it; None where it holds no overrides to read them from."""
+    from omegaconf import OmegaConf
+
+    from .workflows import _grid_job_texts
+
+    if multirun_cfg is None:
+        return None
+    try:
+        task = OmegaConf.select(multirun_cfg, "hydra.overrides.task")
+        return None if task is None else _grid_job_texts(task)
+    except Exception:  # noqa: BLE001 - a multirun.yaml that does not say: no grid
+        return None
 
 
 def _dict_as_received(cfg: Any, name: str, written: dict) -> Any:

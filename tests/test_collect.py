@@ -219,6 +219,49 @@ def test_a_runner_pickled_by_an_earlier_mushin_waits():
     assert runner.detached is False and runner.lineage is None
 
 
+# The runner's fields in mushin 0.16.0, the last release before
+# `_TaskRunner.__setstate__` gave the fields added since then a default
+# (#271): a submitit job it queued may start after an upgrade.
+_RUNNER_FIELDS_0_16 = {
+    "_budget_rank_warned",
+    "_deadline",
+    "base_provenance",
+    "cache_dir",
+    "code_hash",
+    "inject_resume",
+    "max_total_seconds",
+    "on_error",
+    "pre_task",
+    "prior_manifest",
+    "sampled_indices",
+    "swept_names",
+    "task",
+}
+
+
+def test_a_runner_pickled_by_mushin_0_16_has_every_field_a_runner_has():
+    """Unpickled from only the fields 0.16.0 pickled, a runner holds every
+    field one built now holds, so a field added without a default fails
+    here, not in a queued job, after its task has run (as `returns_metrics`
+    did: a cell whose task had returned raised AttributeError)."""
+    runner = _TaskRunner(
+        task=None,
+        pre_task=None,
+        swept_names=(),
+        base_provenance={},
+        on_error="raise",
+        inject_resume=False,
+        prior_manifest=None,
+        returns_metrics=True,
+    )
+    state = {k: v for k, v in vars(runner).items() if k in _RUNNER_FIELDS_0_16}
+    state["_deadline"] = None
+    old = _TaskRunner.__new__(_TaskRunner)
+    old.__setstate__(state)
+    assert sorted(set(vars(runner)) - set(vars(old))) == []
+    assert old.returns_metrics is False
+
+
 # Collect with nothing pending: the reload's view, and nothing written.
 
 
