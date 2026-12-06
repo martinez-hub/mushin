@@ -86,7 +86,10 @@ often means you have too few seeds.
 With only one seed per method, there is no within-group variance. scipy tests
 return a NaN p-value in this case. mushin treats NaN as *not significant* rather
 than producing a false positive. NaN p-values are excluded from the Holm
-correction so they cannot corrupt the correction of valid pairs.
+correction so they cannot corrupt the correction of valid pairs. A dataset with
+one seed gets one warning that every pair is masked. `compare_scores` given a
+single run (1-D scores) does not warn: its item-level columns are the
+comparison there.
 
 ## Underpowered-test warning
 
@@ -154,7 +157,10 @@ run in its last bits.
   `p_value` 1.0 (two constant ones are masked, as above).
 - A method constant in every metric warns that it `scored the same on all N
   seeds (to float32 rounding) in every metric`: it is deterministic or
-  ignores the seed.
+  ignores the seed. Under `allow_incomplete=True` the seeds it completed are
+  counted, not the grid's, and a method that completed fewer than two seeds
+  in a metric is warned of as such instead, since that says nothing of the
+  seed.
 
 - **A method scoring `inf`** on every seed (a diverged loss) gets a NaN
   p-value from the t-tests, as scipy gives on such scores, which leaves the
@@ -197,7 +203,8 @@ result.summary()
 ```
 
 - `mean`: average metric value across seeds.
-- `ci_low` / `ci_high`: 95% confidence interval (Student-t based).
+- `ci_low` / `ci_high`: the `1 - alpha` confidence interval of the mean
+  (Student-t based): 95% at the default `alpha=0.05`.
 - `significant_vs_ref`: `"*"` if the method differs significantly from the
   reference (first method listed) after Holm correction.
 

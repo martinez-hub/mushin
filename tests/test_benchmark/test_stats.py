@@ -769,6 +769,119 @@ def test_incomplete_path_judges_constancy_on_the_completed_seeds():
     assert pairs.loc[("det", "stoch"), "p_value"] == pytest.approx(0.125)
 
 
+def _constant_warnings(ds):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="welch", allow_incomplete=True)
+    return [str(w.message) for w in caught if str(w.message).startswith("method ")]
+
+
+def test_the_constant_method_warning_counts_the_seeds_a_method_completed():
+    """Under allow_incomplete, a method constant over the seeds it completed
+    is warned of with those seeds counted, not the grid's.
+
+    Regression: four completed seeds of five were "all 5 seeds"."""
+    ds = xr.Dataset(
+        {
+            "acc": (
+                ("method", "seed"),
+                [[1.0, 1.0, 1.0, np.nan, 1.0], [2.0, 3.0, 4.0, np.nan, 5.0]],
+            ),
+            "f1": (
+                ("method", "seed"),
+                [[0.5, 0.5, 0.5, 0.5, 0.5], [2.0, 3.0, 4.0, 1.0, 5.0]],
+            ),
+        },
+        coords={"method": ["det", "stoch"], "seed": [0, 1, 2, 3, 4]},
+        attrs={"mushin_failures": ["seed=3"]},
+    )
+    (message,) = _constant_warnings(ds)
+    assert message.startswith(
+        "method 'det' scored the same on all 4-5 completed seeds (to float32 "
+        "rounding) in every metric:"
+    )
+    complete = ds.fillna(1.0)
+    (message,) = _constant_warnings(complete)
+    assert message.startswith(
+        "method 'det' scored the same on all 5 seeds (to float32 rounding) in "
+        "every metric:"
+    )
+
+
+def test_a_method_with_too_few_completed_seeds_is_not_called_deterministic():
+    """Fewer than two completed seeds mask a method's comparisons (a pair is
+    judged on the seeds both completed), but say nothing of the seed: the
+    warning says which.
+
+    Regression: a method that completed one seed of three was warned of as
+    "identical scores across all 3 seeds: it is deterministic or ignores the
+    seed"."""
+    nan = np.nan
+    ds = xr.Dataset(
+        {"acc": (("method", "seed"), [[0.4, nan, nan], [0.6, 0.7, 0.65]])},
+        coords={"method": ["sparse", "full"], "seed": [0, 1, 2]},
+        attrs={"mushin_failures": ["method=sparse,seed=1", "method=sparse,seed=2"]},
+    )
+    (message,) = _constant_warnings(ds)
+    assert message.startswith(
+        "method 'sparse' completed fewer than two seeds in every metric: a "
+        "comparison involving it has no sampling distribution and is masked"
+    )
+    assert "deterministic" not in message
+    ds["f1"] = (("method", "seed"), [[0.3, 0.3, 0.3], [0.6, 0.7, 0.65]])
+    (message,) = _constant_warnings(ds)
+    assert message.startswith(
+        "method 'sparse' completed fewer than two seeds in some metrics, and "
+        "scored the same on every seed it completed in the others (to float32 "
+        "rounding): where it completed fewer than two, a comparison involving "
+        "it has no sampling distribution and is masked"
+    )
+
+
+def _messages(call):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        call()
+    return [str(w.message) for w in caught]
+
+
+def test_a_dataset_with_one_seed_gets_one_warning_for_the_grid():
+    """One seed masks every pair because there is one seed, not because of
+    any method: one warning says so.
+
+    Regression: each method was warned of as one that "produced identical
+    scores across all 1 seeds: it is deterministic or ignores the seed"."""
+    ds = xr.Dataset(
+        {
+            "acc": (("method", "seed"), [[0.4], [0.6], [0.5]]),
+            "f1": (("method", "seed"), [[0.3], [0.2], [0.1]]),
+        },
+        coords={"method": ["a", "b", "c"], "seed": [0]},
+    )
+    out = None
+
+    def call():
+        nonlocal out
+        out = compare_methods(ds, test="welch")
+
+    messages = _messages(call)
+    assert messages == [
+        "one seed per method: a seed-based test needs two or more, so every "
+        "comparison is masked (NaN p-value, not significant), not tested. Run "
+        "more seeds to compare the methods."
+    ]
+    assert out["p_value"].isna().all()
+    assert not out["significant"].any()
+
+
+def test_one_method_with_one_seed_has_no_pair_to_warn_of():
+    ds = xr.Dataset(
+        {"acc": (("method", "seed"), [[0.4]])},
+        coords={"method": ["a"], "seed": [0]},
+    )
+    assert _messages(lambda: compare_methods(ds, test="welch")) == []
+
+
 def test_incomplete_path_keeps_infinite_cells():
     """±Inf is a real completed value (e.g. diverged loss), not a missing cell:
     allow_incomplete must only drop NaN (failed/skipped) cells, so an Inf cell

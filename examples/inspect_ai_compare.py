@@ -295,7 +295,8 @@ def _item_verdict(row, scores, a, b, gap, alpha, signed, noun):
         )
         return None, f"no answer — {why}"
     ok = p < alpha
-    interval = f"95% CI [{signed(lo)}, {signed(hi)}] {noun}"
+    # The interval is compare_scores' 1 - alpha one: 95% only at alpha=0.05.
+    interval = f"{100 * (1 - alpha):g}% CI [{signed(lo)}, {signed(hi)}] {noun}"
     return ok, (
         f"holds up (p={p:.4f}, {interval})"
         if ok

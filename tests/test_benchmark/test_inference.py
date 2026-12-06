@@ -852,9 +852,8 @@ def _read_by_each_entry_point(value):
     return read
 
 
-# One system, one seed: compare_methods says so, which is not what is tested.
-# (The mark nearest the function is applied first, so the one above wins.)
-@pytest.mark.filterwarnings("ignore:method .* scored the same on all")
+# Every warning is an error: one seed (one system in compare_llms, a single
+# run in compare_scores) warns of nothing, so it cannot hide behind one.
 @pytest.mark.filterwarnings("error")
 @given(case=_numpy_value())
 # The reported values: each never returned.

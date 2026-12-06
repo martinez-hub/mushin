@@ -415,6 +415,12 @@ _MIN_BOOTSTRAP_UNITS = 20
 _BOOTSTRAP_CELL_BUDGET = 2_000_000
 
 
+#: The start of the warning for a dataset with one seed. `compare_scores`
+#: leaves it out for a single run (1-D scores), whose masked seed columns its
+#: docs describe and whose item-level columns are the comparison.
+_ONE_SEED_WARNING = "one seed per method: "
+
+
 class IncompleteSweepError(RuntimeError):
     """Raised when statistics are requested on a sweep that has failed/missing runs."""
 
@@ -536,7 +542,10 @@ def compare_methods(
     Emits a warning when ``test`` cannot reach ``alpha`` at the dataset's seed
     count for the family of pairs that ``correction`` adjusts (under Holm, the
     three pairs of three methods need a seventh Wilcoxon seed), and when a
-    method is constant in *every* metric.
+    method is constant in *every* metric (over the seeds it completed, under
+    ``allow_incomplete``, where one that completed fewer than two in a metric
+    is warned of as such). A dataset with one seed masks every pair, and gets
+    one warning saying so, not one per method.
 
     ``allow_incomplete`` (default ``False``): when ``True``, an incomplete sweep
     is compared anyway (with a warning) instead of raising, computing stats over
@@ -607,6 +616,10 @@ def compare_methods(
     rows = []
     constant_metric_count: dict[str, int] = {}  # method -> #metrics it is constant in
     pooled_constant: list[int] = []  # seed counts of ttest_ind pairs with one constant
+    # method -> how many seeds it completed in each metric it is constant in,
+    # for the warning's diagnosis: the same score over two or more, or too
+    # few seeds (fewer than two completed, under allow_incomplete).
+    constant_seed_counts: dict[str, list[int]] = {}
     # The family each metric's correction adjusted: masked pairs (NaN p) are
     # outside it, so a constant method shrinks it. The underpowered warning is
     # judged on these after the loop, since with k methods the smallest p-value
@@ -633,6 +646,7 @@ def compare_methods(
         }
         for m in constant:
             constant_metric_count[m] = constant_metric_count.get(m, 0) + 1
+            constant_seed_counts.setdefault(m, []).append(int(completed[m].size))
         recs, pvals = [], []
         for a, b in itertools.combinations(methods, 2):
             va, vb = vals[a], vals[b]
@@ -724,12 +738,59 @@ def compare_methods(
             scope = f" for {noun} " + ", ".join(repr(str(m)) for m in named)
         warnings.warn(head + scope + tail, UserWarning, stacklevel=2)
 
-    # Warn for methods constant across seeds in *every* metric (they ignore the
-    # seed): the seeds are duplicated points, not independent samples.
-    for m in sorted(methods):
-        if families and constant_metric_count.get(m, 0) == len(families):
+    # With one seed in the grid every method is "constant", which says nothing
+    # about any of them: one warning for the grid, when it has a pair to mask.
+    if n_seeds < 2:
+        if families and len(methods) > 1:
             warnings.warn(
-                f"method {m!r} scored the same on all {n_seeds} seeds (to float32 "
+                _ONE_SEED_WARNING + "a seed-based test needs two or more, so "
+                "every comparison is masked (NaN p-value, not significant), not "
+                "tested. Run more seeds to compare the methods.",
+                UserWarning,
+                stacklevel=2,
+            )
+    # Warn for methods constant across seeds in *every* metric (they ignore the
+    # seed): against another constant method nothing is tested, and against a
+    # varying one only that method's spread is.
+    # Under allow_incomplete a method's completed seeds are counted, not the
+    # grid's: one that completed fewer than two in a metric is not shown to
+    # ignore the seed, it has too few seeds to say anything.
+    for m in sorted(methods) if n_seeds >= 2 else ():
+        if families and constant_metric_count.get(m, 0) == len(families):
+            counts = constant_seed_counts[m]
+            if min(counts) < 2:
+                # A pair is judged on the seeds both its methods completed, so
+                # fewer than two masks every comparison in that metric; where
+                # it completed more, it is a constant method like any other.
+                few = (
+                    "a comparison involving it has no sampling distribution "
+                    "and is masked (NaN), not tested"
+                )
+                warnings.warn(
+                    f"method {m!r} completed fewer than two seeds in "
+                    + (
+                        f"every metric: {few}."
+                        if max(counts) < 2
+                        else "some metrics, and scored the same on every seed it "
+                        "completed in the others (to float32 rounding): where it "
+                        f"completed fewer than two, {few}; in the others, its "
+                        "comparisons are masked where the other method is "
+                        "constant too, and the rest measure only the other "
+                        "method's seed variance."
+                    ),
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            seeds = (
+                f"all {n_seeds}"
+                if set(counts) == {n_seeds}
+                else f"all {min(counts)}"
+                + ("" if min(counts) == max(counts) else f"-{max(counts)}")
+                + " completed"
+            )
+            warnings.warn(
+                f"method {m!r} scored the same on {seeds} seeds (to float32 "
                 "rounding) in every metric: it is deterministic or ignores the "
                 "seed. Its comparisons are masked in each metric where the other "
                 "method is constant too; the rest measure only the other "
