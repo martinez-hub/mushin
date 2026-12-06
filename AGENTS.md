@@ -265,7 +265,8 @@ therefore does not cover these, and you should not claim it does.
 - **Notebooks declare their own installs.** Each notebook shows a
   `%pip install ...` line, and `scripts/check_notebook_prereqs.py` runs it in a
   venv holding exactly that, so the line must cover every import. Outputs are
-  committed; the `nbstripout` hook runs with `--keep-output --keep-id`. Execute
+  committed (notebook 08 ships without them); the `nbstripout` hook runs with
+  `--keep-output --keep-id`. Execute
   a notebook against a clean, committed tree so its provenance records
   `dirty=false`. After each release,
   `.github/workflows/notebooks-refresh.yml` re-runs the notebooks that have
