@@ -1,5 +1,7 @@
+import json
 import re
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -128,3 +130,26 @@ def test_compare_methods_refuses_a_dataset_whose_labels_read_alike():
     )
     with pytest.raises(ValueError, match="metric names collide"):
         compare_methods(ds, test="welch")
+
+
+def test_no_code_selects_a_method_with_the_sel_keyword():
+    """Selecting with ``.sel(method=...)`` passes ``method`` as xarray's own
+    keyword (how to match inexact labels), not as the coordinate: it selects
+    nothing and returns every method. Four tests did so, and still passed,
+    reading the first method's value with ``.values.ravel()[0]``; they
+    checked less than they seemed to. Code selects a method with
+    ``.sel({"method": name})``."""
+    root = Path(__file__).resolve().parents[2]
+    keyword = re.compile(r"\.sel\(\s*method\s*=\s*[\"'\w]")
+    offenders = []
+    for top in ("src", "tests", "examples"):
+        for path in sorted((root / top).rglob("*.py")):
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if keyword.search(line):
+                    offenders.append(f"{path.relative_to(root)}:{n}")
+    for path in sorted((root / "docs" / "notebooks").glob("*.ipynb")):
+        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+        for k, cell in enumerate(cells):
+            if cell["cell_type"] == "code" and keyword.search("".join(cell["source"])):
+                offenders.append(f"{path.relative_to(root)} cell {k}")
+    assert offenders == []

@@ -468,13 +468,31 @@ update** scores each query separately: batches must yield `y = (relevance,
 indexes)`, where `indexes` assigns every candidate to a query and `relevance` is
 binary 0/1 (only `ndcg` accepts graded relevance).
 
+!!! warning "Score every candidate above 0"
+    torchmetrics 1.8.1 and later count a candidate scored 0 or below as not
+    retrieved, in `retrieval_map`, `mrr`, `precision` and `recall` (not
+    `ndcg`). A relevant candidate scored so counts for nothing, whatever its
+    rank, and a model whose every score is negative (a negative distance, say)
+    gets 0 in all four, however well it ranks. `compare` warns the first time a
+    model's scores include one. To rank every candidate, score each above 0:
+    `scores.exp()` keeps their order. Earlier torchmetrics releases rank every
+    candidate, so the same scores below 0 give other values there.
+
+With every candidate scored above 0, and no cutoff, `precision` and `recall`
+count every candidate as retrieved: they are the share of a query's candidates
+that are relevant, and 1, whatever the ranking. They tell methods apart only
+when a model scores some candidates 0 or below to leave them out, which
+torchmetrics 1.8.1 and later read as not retrieving them.
+
 ### Real-model recipe
 
 **CLIP** image↔text retrieval is conceptually a grouped ranking: for each query
 (say, a text prompt) you score every candidate (image), then group by query id.
 Keep the model producing a flat score vector and let the battery's grouped update
 do the per-query aggregation: the exact data/grouping contract is what the
-runnable toy below demonstrates:
+runnable toy below demonstrates. CLIP's similarity can be negative, so have the
+model return `similarity.exp()`, which keeps every query's ranking and scores
+each candidate above 0:
 
 ```python
 # Bring your own weights (not run here) — conceptual; see the toy for the exact
@@ -483,7 +501,8 @@ from mushin.benchmark import compare
 
 # Each batch yields (scores, (relevance, indexes)) where, for a flat list of
 # (query, candidate) pairs:
-#   scores    : (P,) CLIP similarity for each pair (model output, passthrough)
+#   scores    : (P,) exp of the CLIP similarity for each pair (model output,
+#               passthrough): above 0, so every candidate is ranked
 #   relevance : (P,) binary 0/1 — is this candidate relevant to its query?
 #   indexes   : (P,) query id per pair, so metrics rank within each query
 result = compare(
@@ -510,21 +529,23 @@ examples/batteries.py:retrieval
 identity retrieval_map 0.750000 0.750000 0.750000
 identity          ndcg 0.815465 0.815465 0.815465
 identity           mrr 0.750000 0.750000 0.750000
-identity     precision 0.500000 0.500000 0.500000
+identity     precision 0.333333 0.333333 0.333333
 identity        recall 1.000000 1.000000 1.000000
-reversed retrieval_map 0.000000 0.000000 0.000000
-reversed          ndcg 0.815465 0.815465 0.815465
-reversed           mrr 0.000000 0.000000 0.000000
-reversed     precision 0.000000 0.000000 0.000000
-reversed        recall 0.000000 0.000000 0.000000
+reversed retrieval_map 0.416667 0.416667 0.416667
+reversed          ndcg 0.565465 0.565465 0.565465
+reversed           mrr 0.416667 0.416667 0.416667
+reversed     precision 0.333333 0.333333 0.333333
+reversed        recall 1.000000 1.000000 1.000000
 ```
 
-`identity` keeps the scores' ranking (query 0 scores AP `0.5`, query 1 AP `1.0`
-→ `retrieval_map 0.75`); `reversed` inverts every ranking, sending the relevant
-docs to the bottom (`retrieval_map`/`mrr` → `0`). `ndcg` is identical (`0.815`)
-for both because the two queries are exact mirror images: reversing the ranking
-swaps which query scores well and which scores poorly, so the two-query average
-is unchanged: a reminder to read what each metric actually measures.
+`identity` keeps the scores' ranking: query 0's relevant doc comes first (AP
+`1.0`) and query 1's second (AP `0.5`), so `retrieval_map` and `mrr` are `0.75`.
+`reversed` (`1 - scores`) inverts each ranking: query 0's relevant doc falls to
+third (AP `1/3`) while query 1's stays second, so both fall to `0.417`, and
+`ndcg` from `0.815` to `0.565`. `precision` and `recall` don't move: every score
+is above 0, so each counts all three candidates of a query as retrieved (one
+relevant in three, and all of the relevant found). The toy prints the same
+under every torchmetrics release, as no score is 0 or below.
 
 ## Image quality
 

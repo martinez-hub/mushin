@@ -285,6 +285,86 @@ def compare_llms(
     item_bootstrap: int = 10_000,
     clusters: Sequence[Any] | None = None,
 ) -> BenchmarkResult:
+    """Run LLM systems on ``data`` over several seeds, score them, and compare.
+
+    Each system is called once per seed on every input, and its outputs are
+    scored by ``metric``. Every pair of systems is then compared, per metric,
+    on two axes in one table: across seeds (would a re-run agree?), by
+    ``compare_methods``; and across items (would another set of questions
+    agree?), by a paired item-level bootstrap. The seed axis measures only
+    decoding and judge noise, so a difference significant there can still
+    have an item interval that includes 0. The LLM evaluation guide walks
+    through reading both.
+
+    Parameters
+    ----------
+    systems : dict[str, System]
+        Each system by name: a callable ``system(inputs, seed) -> outputs``
+        that returns one output per input, in order, or a config (as
+        hydra-zen's ``builds`` makes) that instantiates to one. A config is
+        instantiated once and reused for every seed.
+    data : Sequence[Example]
+        The examples: ``{"input": ..., "reference": ...}`` mappings, or bare
+        inputs when the metric needs no reference.
+    metric : Metric or dict[str, Metric]
+        A per-example scorer ``(output, reference) -> float``, called with
+        ``seed=`` too when it takes one (as ``llm_judge``'s does); a
+        ``torchmetrics.Metric``, updated once with all the outputs and
+        references; or a dict of them, each named by its key. A single
+        scorer is named ``score``, and a single torchmetrics metric by its
+        class name in snake case. A torchmetrics metric that computes a dict
+        gives one metric per entry: ``<name>_<key>`` in a dict, the key
+        alone for a single metric.
+    seeds : Sequence[int]
+        One trial per seed: at least one, none repeated.
+    test : str
+        The seed-axis test: ``"welch"`` (default), ``"ttest_ind"``,
+        ``"ttest_rel"``, ``"wilcoxon"`` or ``"mannwhitney"``.
+    alpha : float
+        The significance level; the intervals on both axes cover
+        ``1 - alpha``.
+    correction : str
+        The multiple-comparison correction, applied within each metric over
+        its system pairs, on both axes: ``"holm"`` (default),
+        ``"bonferroni"``, ``"fdr_bh"`` (Benjamini-Hochberg) or ``"none"``.
+    cache : str or os.PathLike or None
+        A directory that keeps each output by system name, seed and input. A
+        later call replays a kept output instead of calling the system, and
+        calls it only on the inputs not kept. The cache cannot see a change
+        inside a system: give a changed system a new name, or use a new
+        directory. Outputs must be JSON-serializable.
+    item_bootstrap : int
+        The item-level bootstrap's resamples; 0 skips it. Only per-example
+        scorers give per-item scores: a torchmetrics metric's item columns
+        are NaN.
+    clusters : Sequence or None
+        One group label per example. The bootstrap then resamples whole
+        groups, as it must when examples are not independent (several
+        questions about one passage); without it, the item interval of such
+        data is too narrow.
+
+    Returns
+    -------
+    BenchmarkResult
+        ``data`` holds each system's score per metric and seed.
+        ``comparisons`` holds one row per system pair and metric: the
+        seed-axis test, and beside it the item-level ``item_diff``,
+        ``item_ci_low``, ``item_ci_high``, ``item_p`` and
+        ``item_p_corrected``.
+
+    Raises
+    ------
+    ValueError
+        Before any system is called: no systems, no examples, no seeds or a
+        repeated one, an empty metric dict, an unknown ``test`` or
+        ``correction``, a negative ``item_bootstrap``, ``clusters`` of
+        another length than ``data``, or names that read alike. Later: a
+        system that returns another number of outputs than it was given
+        inputs.
+    TypeError
+        Before any system is called: a system that is neither callable nor a
+        config of one, or an ``item_bootstrap`` that is not an int.
+    """
     if not systems:
         raise ValueError("`systems` is empty")
     # Validate up front so a typo'd test name (or any bad value below) fails
