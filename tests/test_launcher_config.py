@@ -203,7 +203,6 @@ def _slurm_config(helper: str):
         return mushin.slurm(additional_parameters={"requeue": True}, check=False)
     if helper == "mapping":
         return {"additional_parameters": {"requeue": True}}
-    pytest.importorskip("pytorch_lightning")
     from mushin.lightning import submitit_slurm_config
 
     return submitit_slurm_config(
