@@ -474,6 +474,51 @@ def test_a_working_dir_reading_a_swept_parameter_is_refused(
     assert list(cwd.iterdir()) == []
 
 
+class _Spelled(MultiRunMetricsWorkflow):
+    """A task of two parameters, each holding a dict, whose keys spell one
+    key's path with ``.`` where the other's has ``_``."""
+
+    @staticmethod
+    def task(a, a_b, x, x_y):
+        return dict(val=float(a["b"] + a_b + x["y_z"] + x_y["z"]))
+
+
+#: Swept keys whose paths differ only in characters other than letters and
+#: digits, with the config that holds them all.
+_SPELLED_ALIKE = [("a.b", "a_b"), ("x.y_z", "x_y.z")]
+
+
+@pytest.mark.parametrize("pair", _SPELLED_ALIKE, ids=" vs ".join)
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_working_dir_reading_one_of_two_keys_spelled_alike_names_that_one(
+    tmp_path, pair, which
+):
+    """Two swept keys whose paths differ only in ``.`` and ``_`` (``a.b``,
+    a dict's field, and ``a_b``): a working_dir that reads one is refused
+    naming that one, and not the other.
+
+    Regression: unreleased (dbcb7cf, #453; found by the mutation run):
+    each key's placeholder wrote every character that is not a letter or
+    digit as ``_``, so ``a.b`` and ``a_b`` had one, and the refusal named
+    whichever of the two took it first.
+    """
+    from hydra_zen import make_config
+
+    read, other = pair[which], pair[1 - which]
+    cwd = _fresh(tmp_path)
+    config = make_config(a=dict(b=0), a_b=0, x=dict(y_z=0), x_y=dict(z=0))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match="which only each job's") as e:
+            _Spelled(config).run(
+                overrides=[f"{pair[0]}=1,2", f"{pair[1]}=3,4"],
+                working_dir=f"runs/${{{read}}}",
+            )
+    assert f"reads `{read}`," in str(e.value)
+    assert f"`{other}`" not in str(e.value)
+    assert list(cwd.iterdir()) == []
+
+
 class _Opt(MultiRunMetricsWorkflow):
     @staticmethod
     def task(opt):

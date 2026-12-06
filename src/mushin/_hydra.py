@@ -1308,13 +1308,17 @@ def sweep_dir(
             excluded = None
         if not {override.key_or_group for _, override in swept} <= set(excluded or ()):
             per_job.append(("hydra.job.override_dirname", None))
-        marks: dict[str, str] = {}
+        marks: dict[str, str] = {_OVERRIDES_MARK: "hydra.overrides.task"}
 
         def mark_for(key: str) -> str:
             """The mark of ``key``: a text no value holds, the same each
             time, ending where no other's would go on (``seed`` and
-            ``seed_x``)."""
-            mark = "mushin-per-job-" + re.sub(r"\W", "_", key) + "-end"
+            ``seed_x``), and no other key's (``a.b`` and ``a_b``): each
+            character a mark cannot hold, and ``_``, is written as its
+            code point between two ``_``, so no key's is `_OVERRIDES_MARK`
+            either."""
+            escaped = re.sub(r"\W|_", lambda c: f"_{ord(c[0]):x}_", key)
+            mark = "mushin-per-job-" + escaped + "-end"
             marks.setdefault(mark, key)
             return mark
 
@@ -1324,9 +1328,7 @@ def sweep_dir(
                 # entry (Hydra's own, or the caller's leaving the swept
                 # ones out) without resolving it.
                 prefix = task[i].partition("=")[0]
-                cfg.hydra.overrides.task[i] = (
-                    f"{prefix}={mark_for('hydra.overrides.task')}"
-                )
+                cfg.hydra.overrides.task[i] = f"{prefix}={_OVERRIDES_MARK}"
             unplaced = [
                 key
                 for key, shape in per_job
@@ -1365,6 +1367,14 @@ def sweep_dir(
         if read:
             raise UnresolvedSweepDir(f"it reads {', '.join(read)}", read)
         return pinned
+
+
+#: What `sweep_dir` writes in place of each swept entry's values in
+#: ``hydra.overrides.task``. A dir that hashes the overrides
+#: (``${hydra:overrides.task}``) resolves, and is named by, the entries with
+#: this text in them: it is fixed, so such a dir stays where it was from one
+#: release to the next, and a resume finds its cells.
+_OVERRIDES_MARK = "mushin-per-job-hydra_overrides_task-end"
 
 
 def _grammar_nodes(text: str) -> list[Any] | None:
