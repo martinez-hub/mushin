@@ -571,6 +571,51 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
 
 
+def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
+    """The guide's worked case (`test_item_bootstrap_contradicts_seed_significance`
+    in tests/test_llm/test_compare.py, rebuilt here) quoted `item_p = 0.22`
+    and "~12% of resampled eval sets reverse the winner": `item_p` had moved
+    from 0.23 and the share had not. `item_p` is two-sided, so the share of
+    resamples that reverse the winner is half of it."""
+    import numpy as np
+
+    from mushin.llm import compare_llms
+
+    rng = np.random.default_rng(7)
+    n = 200
+    adv = rng.choice([1.0, -1.0], size=n, p=[0.55, 0.45])
+    base = rng.random(n)
+
+    def make(sign):
+        def system(inputs, seed):
+            r = np.random.default_rng(1000 + seed)
+            return [
+                float(base[i] + 0.5 * sign * adv[i] + 0.01 * r.standard_normal())
+                for i in inputs
+            ]
+
+        return system
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = compare_llms(
+            {"A": make(+1), "B": make(-1)},
+            data=[{"input": i, "reference": None} for i in range(n)],
+            metric=lambda o, r: o,
+            seeds=range(5),
+            test="welch",
+        )
+    row = res.comparisons.iloc[0]
+    flat = " ".join((ROOT / "docs" / "guides" / "llm.md").read_text().split())
+    quoted = (
+        f"the seed test returns `p = {row['p_value']:.0e}` for a difference "
+        "whose item-level interval straddles 0 "
+        f"(`item_p = {row['item_p']:.2f}`, i.e. ~{round(50 * row['item_p'])}% of "
+        "resampled eval sets reverse the winner)"
+    )
+    assert quoted in flat, quoted
+
+
 def _progress_snippet() -> str:
     """The Python the agent guide's command runs to read a run's progress
     line (``python -c "..."``)."""
