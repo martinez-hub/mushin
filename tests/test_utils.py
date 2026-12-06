@@ -133,6 +133,62 @@ def test_load_from_checkpoint_missing_model_attr_raises(tmp_path):
         load_from_checkpoint(model, ckpt=ckpt, model_attr="no_such_submodule")
 
 
+def test_load_from_checkpoint_names_the_path_it_was_given(tmp_path, monkeypatch):
+    """A missing file was retried under ~/.torch/models, and torch then
+    named only that path, one the caller never gave."""
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    model = torch.nn.Linear(1, 1, bias=False)
+    with pytest.raises(FileNotFoundError, match=r"'nope\.pt' not found") as err:
+        load_from_checkpoint(model, ckpt="nope.pt")
+    assert str(tmp_path / "home" / ".torch" / "models" / "nope.pt") in str(err.value)
+
+
+def test_load_from_checkpoint_looks_under_torch_models(tmp_path, monkeypatch):
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    home = tmp_path / "home"
+    (home / ".torch" / "models").mkdir(parents=True)
+    torch.save({"weight": torch.full((1, 1), 3.0)}, home / ".torch/models/m.pt")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)  # where no m.pt is
+    model = load_from_checkpoint(torch.nn.Linear(1, 1, bias=False), ckpt="m.pt")
+    assert model.weight.item() == 3.0
+
+
+@pytest.mark.parametrize("prefix", ["model", "model."])
+def test_weights_key_strip_loads_only_the_weights_under_the_prefix(tmp_path, prefix):
+    """The docstring said the prefix is removed from each key; the weights
+    without it are left out, as a LightningModule's other weights must be."""
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    ckpt = tmp_path / "m.ckpt"
+    torch.save(
+        {
+            "state_dict": {
+                "model.weight": torch.full((1, 1), 2.0),
+                "model.bias": torch.full((1,), 5.0),
+                "head.weight": torch.zeros(3, 3),  # another module's: left out
+            }
+        },
+        ckpt,
+    )
+    model = load_from_checkpoint(
+        torch.nn.Linear(1, 1),
+        ckpt=ckpt,
+        weights_key="state_dict",
+        weights_key_strip=prefix,
+    )
+    assert (model.weight.item(), model.bias.item()) == (2.0, 5.0)
+
+
 def test_load_experiment_raises_for_a_config_it_cannot_read(tmp_path):
     """A run whose config.yaml holds no config (cut short, damaged) is not
     loaded as a run without one: the error names the file."""

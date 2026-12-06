@@ -694,6 +694,29 @@ def test_cluster_labels_reject_missing_values_of_any_dtype():
         )
 
 
+def test_a_nan_among_string_labels_is_refused():
+    """A list of strings with a NaN among them, as a pandas text column's
+    `tolist()` gives, became a string array, the NaN the label "nan": one
+    more group, never refused."""
+    import pandas as pd
+
+    labels = [f"p{i // 5}" for i in range(30)]
+    labels[7] = float("nan")
+    assert "nan" in np.asarray(labels).tolist()  # what the check used to read
+    for passed in (labels, tuple(labels), pd.Series(labels)):
+        with pytest.raises(ValueError, match="missing label"):
+            paired_item_bootstrap(
+                np.arange(30.0), np.zeros(30), clusters=passed, n_resamples=50
+            )
+    # and a list of datetime64 scalars with a NaT, which only the array holds
+    # as missing (None), is refused still
+    days = [np.datetime64("2020-01-01", "D")] * 29 + [np.datetime64("NaT", "D")]
+    with pytest.raises(ValueError, match="missing label"):
+        paired_item_bootstrap(
+            np.arange(30.0), np.zeros(30), clusters=days, n_resamples=50
+        )
+
+
 def test_object_dtype_labels_without_nan_group_correctly():
     """String/object labels must group by equality, not by numpy's sort order."""
     labels = np.array(["p1", "p1", "p2", "p2", "p3", "p3"] * 5, dtype=object)

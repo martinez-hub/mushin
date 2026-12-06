@@ -5,11 +5,22 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
 import re
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from .._console import warn_best_effort
+
+#: The types whose ``repr`` is their whole value, so it keys them. They key as
+#: they always have: a change here would make every existing cache miss.
+_WHOLE_REPR = (str, int, float, bool, type(None), bytes, complex)
+
+
+def _sha256(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
 
 
 def _canonical(value: Any) -> Any:
@@ -20,18 +31,84 @@ def _canonical(value: Any) -> Any:
     renders tuples and lists the same way. Two distinct inputs hashing alike would
     make the cache replay the wrong output. Tagging every node with its type, and
     sorting dict items by a stable key, keeps distinct inputs distinct while
-    staying independent of dict insertion order."""
+    staying independent of dict insertion order.
+
+    Any other value is keyed by its content (`_content`), never by its
+    ``repr``: numpy and torch shorten the repr of a large array with ``...``,
+    so two images that differ only inside it shared a key, and a replay gave
+    one the other's output."""
     if isinstance(value, dict):
         items = ((_canonical(k), _canonical(v)) for k, v in value.items())
         return ("dict", sorted(items, key=repr))
     if isinstance(value, (list, tuple)):
         return (type(value).__name__, [_canonical(v) for v in value])
-    return (type(value).__name__, value)
+    if isinstance(value, (set, frozenset)):
+        # Sorted, as dict items are: a set of strings iterates in an order
+        # that changes with the interpreter's hash seed, which would make
+        # every run miss.
+        return (type(value).__name__, sorted((_canonical(v) for v in value), key=repr))
+    if type(value) in _WHOLE_REPR:
+        return (type(value).__name__, value)
+    return (type(value).__name__, _content(value))
+
+
+def _content(value: Any) -> tuple:
+    """A digest of everything in ``value``: an array's dtype, shape and bytes,
+    a tensor's likewise, or any other object's pickle.
+
+    numpy and torch are looked up in `sys.modules` rather than imported: an
+    input can only be one of their arrays if its library is loaded already.
+    Raises TypeError for an object that is none of these and cannot be
+    pickled."""
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, (np.ndarray, np.generic)):
+        arr = np.asarray(value)
+        if arr.dtype.hasobject:
+            # The bytes of an object array are pointers, not its values.
+            return ("ndarray", arr.shape, _canonical(arr.tolist()))
+        data = np.ascontiguousarray(arr).tobytes()
+        return ("ndarray", repr(arr.dtype), arr.shape, _sha256(data))
+    torch = sys.modules.get("torch")
+    if torch is not None and isinstance(value, torch.Tensor):
+        t = value.detach()
+        if t.layout != torch.strided:  # a sparse tensor: key its values
+            t = t.to_dense()
+        # Bytes as stored, whatever the dtype (numpy has no bfloat16): a
+        # conjugate or negative view is resolved first, as its storage holds
+        # the values before that. A clone, not `contiguous()`, which keeps a
+        # one-element view's stride (the imaginary part of a complex tensor
+        # has 2), and `view` then refuses it.
+        t = t.resolve_conj().resolve_neg().cpu()
+        flat = t.reshape(-1).clone(memory_format=torch.contiguous_format)
+        data = flat.view(torch.uint8).numpy().tobytes()
+        return ("tensor", str(t.dtype), tuple(t.shape), _sha256(data))
+    try:
+        # Protocol 4 rather than the interpreter's default, which a newer
+        # Python raises: the key must not change with the Python version.
+        blob = pickle.dumps(value, protocol=4)
+    except Exception as err:  # pickling fails with several types: one answer
+        raise TypeError(f"cannot pickle it ({type(err).__name__}: {err})") from err
+    return ("pickle", _sha256(blob))
 
 
 def _key(value: Any) -> str:
-    blob = repr(_canonical(value)).encode()
-    return hashlib.sha256(blob).hexdigest()
+    return _sha256(repr(_canonical(value)).encode())
+
+
+def input_keys(inputs: Sequence[Any]) -> list[str]:
+    """Each input's cache key, raising TypeError for one that has none."""
+    keys = []
+    for i, inp in enumerate(inputs):
+        try:
+            keys.append(_key(inp))
+        except TypeError as err:
+            raise TypeError(
+                f"`cache=` cannot key input {i}, a {type(inp).__qualname__}: "
+                f"{err}. The cache keys an input by its content: JSON data, "
+                "numpy arrays, torch tensors, and objects that can be pickled. "
+                "Pass inputs of those kinds, or call without `cache=`."
+            ) from err
+    return keys
 
 
 #: What `_key` gives: a SHA-256 digest in lowercase hex.
@@ -114,20 +191,39 @@ class OutputCache:
             )
         return out
 
-    def partition(self, system: str, seed: int, inputs: list[Any]):
-        """Return (cached: dict[index -> output], missing: list[(index, input)])."""
+    def partition(
+        self,
+        system: str,
+        seed: int,
+        inputs: list[Any],
+        keys: Sequence[str] | None = None,
+    ):
+        """Return (cached: dict[index -> output], missing: list[(index, input)]).
+
+        ``keys`` are the inputs' keys when the caller has them (`input_keys`),
+        so a sweep over many systems and seeds hashes each input once."""
+        keys = input_keys(inputs) if keys is None else keys
         store = self._load(system, seed)
         cached, missing = {}, []
-        for i, inp in enumerate(inputs):
-            k = _key(inp)
+        for i, (inp, k) in enumerate(zip(inputs, keys, strict=True)):
             if k in store:
                 cached[i] = store[k]
             else:
                 missing.append((i, inp))
         return cached, missing
 
-    def put_many(self, system: str, seed: int, pairs: list[tuple[Any, Any]]):
-        """Append (input, output) pairs to the cache."""
+    def put_many(
+        self,
+        system: str,
+        seed: int,
+        pairs: list[tuple[Any, Any]],
+        keys: Sequence[str] | None = None,
+    ):
+        """Append (input, output) pairs to the cache; ``keys``, when given,
+        are the inputs' keys, as for `partition`."""
+        # Keyed before the file is opened: an input that has no key raises
+        # here, naming the input, and leaves the file as it was.
+        keys = input_keys([inp for inp, _ in pairs]) if keys is None else keys
         path = self._path(system, seed)
         path.parent.mkdir(parents=True, exist_ok=True)
         # A crash mid-append leaves a last line with no newline. Appending after
@@ -141,9 +237,9 @@ class OutputCache:
         with path.open("a", encoding="utf-8") as f:
             if cut_off:
                 f.write("\n")
-            for inp, output in pairs:
+            for (_, output), key in zip(pairs, keys, strict=True):
                 try:
-                    record = json.dumps({"key": _key(inp), "output": output})
+                    record = json.dumps({"key": key, "output": output})
                 except TypeError as e:
                     raise TypeError(
                         f"system {system!r} produced an output that is not "

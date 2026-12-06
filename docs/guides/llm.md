@@ -46,7 +46,7 @@ producing a false positive. That is exactly the same behavior as the torch path.
     is usually both the question you care about and the far larger uncertainty.
     A worked case in this repo's tests has a seed SD of `0.001` against an item
     SD of `1.0` (~1000x): the seed test returns `p = 5e-15` for a difference
-    whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~12% of
+    whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~11% of
     resampled eval sets reverse the winner).
 
     That is why `compare_llms` also runs a **paired item-level bootstrap** and
@@ -148,9 +148,10 @@ omit it; with one item per group the two paths are numerically identical.
     handful of groups the interval is still miscalibrated, measured ~53%
     false-positive rate at 2 clusters and ~15% at 5, against a nominal 5%. What
     counts is the number of **groups**, not items: a 500-item eval set with 4
-    passages is a 4-sample problem. `mushin` warns below ~20 groups. NaN group
-    labels are rejected outright, because an unlabelled item would otherwise be
-    dropped from every resample while still counting toward the point estimate.
+    passages is a 4-sample problem. `mushin` warns below ~20 groups. NaN or
+    `None` group labels are rejected outright, before any system runs, because
+    an unlabelled item would otherwise be dropped from every resample while
+    still counting toward the point estimate.
 
 ## Bring your own scores
 
@@ -325,9 +326,13 @@ Each value it holds must be a number, as a plain callable's score must; text,
 
 !!! note "Extra deps"
     Some torchmetrics text metrics need optional packages. `WordErrorRate`,
-    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras. `ROUGEScore`
-    needs `nltk`; install it separately (`uv add nltk`) and run
-    `nltk.download("punkt")` before use.
+    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras.
+    `ROUGEScore` needs `nltk` (`uv add nltk`) for its default `rougeLsum` key
+    and for `use_stemmer=True`; `ROUGEScore(rouge_keys=("rouge1", "rouge2",
+    "rougeL"))` does without. `rougeLsum` also needs NLTK's sentence
+    tokenizer, which torchmetrics downloads on first use; on a machine
+    without internet, download it beforehand (`nltk.download("punkt_tab")`
+    for current torchmetrics releases).
 
 ### A battery of metrics
 
@@ -566,11 +571,15 @@ instead of raised.
   `ValueError` naming them before any system runs, and likewise for battery
   keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
-  the input, so distinct inputs never collide: `{1: "x"}` vs `{"1": "x"}`, or a
-  tuple vs a list, hash differently (plain JSON would conflate them). Use
-  JSON-friendly inputs (strings, numbers, lists, dicts); arbitrary objects fall
-  back to `repr()`, which may not be stable across runs, so prefer simple strings
-  or dicts as inputs for reliable cache hits.
+  the input's content, so distinct inputs never collide: `{1: "x"}` vs
+  `{"1": "x"}`, or a tuple vs a list, hash differently (plain JSON would
+  conflate them). A numpy array or a torch tensor is keyed by its dtype, shape
+  and every value (two images that differ in one pixel get two keys), and any
+  other object by its pickle. An input that is none of these and cannot be
+  pickled raises a `TypeError` naming it, before any system runs. A pickle
+  can change with the library that makes it (a new pandas, say); a changed
+  key is a cache miss, never another input's output. Strings and dicts of
+  them key the same in every run, so prefer them for reliable cache hits.
 - **Cached outputs must be JSON-serializable.** With `cache=`, system outputs
   are written as JSON; a non-serializable output (e.g. a custom object) raises a
   clear `TypeError`. Return strings or plain JSON-friendly values, or run

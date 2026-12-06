@@ -678,6 +678,36 @@ def paired_item_bootstraps(
     return results  # type: ignore[return-value]
 
 
+def check_cluster_labels_present(clusters) -> None:
+    """Raise ValueError if any of ``clusters`` is missing (NaN or None).
+
+    `compare_llms` and `compare_scores` call this with their other checks,
+    before any system runs: in `_cluster_units` alone, a missing label was
+    found only by the item bootstrap, after every system call, and never with
+    ``item_bootstrap=0`` or a metric that scores no item."""
+    # The labels both as given and as `np.asarray` makes them (which
+    # `_cluster_units` groups). The array alone misses a list of strings with
+    # a NaN among them (what a pandas text column's `tolist()` gives): it
+    # holds strings, the NaN as "nan", one more group. The labels as given
+    # alone miss a list of datetime64 scalars with a NaT, which the array
+    # holds as None.
+    given = clusters.tolist() if isinstance(clusters, np.ndarray) else list(clusters)
+    grouped = np.asarray(clusters).tolist()
+    # Checked dtype-agnostically: `v != v` is True for float, complex and
+    # OBJECT-dtype NaN alike (a float-only `dtype.kind == "f"` test misses
+    # `df.to_numpy()[:, 0]`, which upcasts to object). NaT is excluded
+    # deliberately — datetime64 groups correctly.
+    if any(
+        v is None or (v != v and not isinstance(v, np.datetime64))
+        for v in (*given, *grouped)
+    ):
+        raise ValueError(
+            "`clusters` contains missing label(s) (NaN/None); every item must "
+            "carry a real group id, or it would be excluded from or split out "
+            "of the resampling. Drop or impute those items first."
+        )
+
+
 def _cluster_units(clusters, shape: tuple) -> tuple[np.ndarray, np.ndarray]:
     """``(codes, sizes)`` of the cluster labels: each item's group index and
     each group's item count. ``shape`` is the per-item scores', which the
@@ -687,17 +717,8 @@ def _cluster_units(clusters, shape: tuple) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError(
             f"`clusters` must have one label per item, got {labels.shape} for {shape} items"
         )
-    # Missing labels, checked dtype-agnostically: `v != v` is True for float,
-    # complex and OBJECT-dtype NaN alike (a float-only `dtype.kind == "f"`
-    # test misses `df.to_numpy()[:, 0]`, which upcasts to object). NaT is
-    # excluded deliberately — datetime64 groups correctly.
+    check_cluster_labels_present(clusters)
     flat = labels.tolist()
-    if any(v is None or (v != v and not isinstance(v, np.datetime64)) for v in flat):
-        raise ValueError(
-            "`clusters` contains missing label(s) (NaN/None); every item must "
-            "carry a real group id, or it would be excluded from or split out "
-            "of the resampling. Drop or impute those items first."
-        )
     if labels.dtype.kind == "O":
         # np.unique sorts, and object arrays sort unreliably (mixed types
         # raise; NaN is unorderable), which silently splits equal labels into
