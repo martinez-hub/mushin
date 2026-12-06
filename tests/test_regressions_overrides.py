@@ -331,10 +331,15 @@ def _workflow_of(names: list[str], var_keyword: bool = False):
 @example(names=["lr"], data=None)  # the reported `lrate` for `lr`, below
 def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names, data):
     """An override name one typo away from a task parameter is refused
-    before launch, naming a parameter; every real parameter name, and any
-    name at all for a task taking **kwargs, previews as an axis. Regression:
-    0.10.0 (d8fbe17, #126): `run(lrate=multirun(...))` for a parameter `lr`
-    ran to completion with a phantom constant `lrate` dimension."""
+    before launch, naming a parameter; every real parameter name previews
+    as an axis. So is a near miss for a task taking **kwargs under mushin's
+    `zen`, which passes **kwargs no field; under a wrapper that fills it
+    (hydra-zen's `zen(unpack_kwargs=True)`) any name previews as an axis.
+    Regression: 0.10.0 (d8fbe17, #126): `run(lrate=multirun(...))` for a
+    parameter `lr` ran to completion with a phantom constant `lrate`
+    dimension."""
+    from hydra_zen import zen as hydra_zens_zen
+
     if data is None:
         typo = "lrate"
     else:
@@ -353,10 +358,17 @@ def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names,
     assert not wd.exists()
     real = W().run(**{n: multirun([1, 2]) for n in names}, dry_run=True)
     assert set(real["axes"]) == set(names)
-    loose = _workflow_of(names, var_keyword=True)().run(
-        **{typo: multirun([1, 2])}, dry_run=True
+    loose = _workflow_of(names, var_keyword=True)
+    with pytest.raises(
+        ValueError, match=rf"(?s)override `{typo}` .*`\*\*kwargs` would not take it"
+    ):
+        loose().run(**{typo: multirun([1, 2])}, dry_run=True)
+    unpacked = loose().run(
+        **{typo: multirun([1, 2])},
+        dry_run=True,
+        task_fn_wrapper=functools.partial(hydra_zens_zen, unpack_kwargs=True),
     )
-    assert set(loose["axes"]) == {typo}
+    assert set(unpacked["axes"]) == {typo}
     # The refusal is a near-miss of some target, by the rule it names.
     near = difflib.get_close_matches(typo, [*names, "job_dir"], n=1, cutoff=0.5)
     assert near

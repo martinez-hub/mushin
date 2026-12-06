@@ -230,11 +230,13 @@ def test_a_raw_sweep_repeating_a_quoted_value_is_rejected(raw):
 
 
 @pytest.mark.parametrize(
-    "values, v", [([1, 1.0], [0.0, 1.0]), ([["1"], [1]], [1.0, 0.0])]
+    "values, v", [([[1], [1.0]], [0.0, 1.0]), ([["1"], [1]], [1.0, 0.0])]
 )
 def test_values_that_key_apart_still_run(tmp_path, values, v):
-    """The duplicate check refuses only values that share a cell key: 1 and
-    1.0, or ['1'] and [1], are two cells, each with its own result."""
+    """The duplicate check refuses only values that share a cell key: [1]
+    and [1.0], or ['1'] and [1], are two cells, each with its own result.
+    (1 and 1.0 key apart too, but are refused as equal in Python: a
+    coordinate holds them as one label, `tests/test_swept_value_types.py`.)"""
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
@@ -442,7 +444,7 @@ def test_the_refusal_names_every_axis_and_shortens_a_long_list(tmp_path):
     "values",
     [
         ["x", "a b", "x,y", "a=b", "None", "007", "1a", "C:\\dir\\"],
-        [1, 2.5, True],
+        [1, 2.5, False],
         [["true"], {"k": "null"}],
     ],
 )
@@ -958,8 +960,8 @@ def test_a_sweep_above_the_cell_count_ceiling_is_refused_before_its_values_are_r
     assert not (tmp_path / "s").exists()
     assert _Seen().run(**sweep, dry_run=True, **limit)["num_cells"] == 4
     assert {"_composed_for_launch", "_key_apart", "_job_value"} <= set(calls)
-    with pytest.raises(ValueError, match="duplicate"):
-        _typed(float, 0.0)().run(a=multirun([1, 1.0, 2, 3]), dry_run=True, **limit)
+    with pytest.raises(ValueError, match=r"duplicate .*\(as 1\.5\)"):
+        _typed(float, 0.0)().run(a=multirun([1.5, "1.50", 2, 3]), dry_run=True, **limit)
 
 
 class _Unheld:

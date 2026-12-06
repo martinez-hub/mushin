@@ -59,6 +59,39 @@ and convert a Series with `.to_dict()`.
 Any kwargs passed to `.run(...)` that are **not** wrapped in `multirun(...)` are
 treated as fixed overrides for every run.
 
+The default wrapper (mushin's `zen`) calls the task with the config fields its
+signature names. A `**kwargs` parameter receives none of them, and a
+positional-only parameter (one before a `/`) is filled only from the config's
+`_args_`, never from a field of its name. So `run()` refuses, before launch and
+in a dry run too, an override that names a positional-only parameter, and a
+required one with no `_args_`; and an override whose name is a near miss of a
+parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
+`**kwargs`. The positional-only checks hold under hydra-zen's `zen` too, which
+fills such a parameter the same way. An override named like a positional-only
+parameter is not refused where that function, or the other of the task and
+`pre_task`, takes the whole config (`zen_cfg`), as that one reads the override
+there (`zen_cfg.x`); a required one with no `_args_` still is. Neither check
+applies under a `zen` given a `pre_call`, which runs before `_args_` is read and
+may write it from a field,
+after a `pre_task` that takes the whole config (`zen_cfg`) or has a `pre_call`,
+which runs on the same config before the task, nor where `_args_` reads the
+config (`_args_=["${x}"]`), which hands the parameter the value of an `x=`
+override. Nor is an override of the name refused where another field may read
+it: one that interpolates it (`y: ${x}` hands a task's `y` the value of `x=`),
+or a field of a config group's option the run chooses, which is read only as
+each job composes. A required one is not refused for want of `_args_` where a
+config group may give it: an option the run chooses that stores `_args_`, or
+any option of the base config's defaults list. A `**kwargs` stays open to any
+name where the task can read any field another way: when it takes `zen_cfg`,
+under a `zen` given a `pre_call` (`cfg.lr = cfg.lrate`), after such a
+`pre_task` or one with `**kwargs` under hydra-zen's `zen`, under hydra-zen's
+`zen` (its `unpack_kwargs=True` fills it), and under any other
+`task_fn_wrapper`, which calls the task as it decides. A field of the base
+config is never a typo, whether the config is a dict or a
+dataclass (`make_config`'s), nor is a name another field interpolates
+(`lr: ${lrate}`, from the base config, a keyword or a raw override, or in the
+config group option the run chooses), which reaches the task through it.
+
 ## Getting results
 
 > **Prefer to follow along?** [Notebook 07: Analyzing your results](../notebooks/07_analyzing_results.ipynb)
@@ -333,7 +366,23 @@ list of values, and every combination is one cell.
   which lists runs rather than cells, lists both jobs. An axis written with
   `${...}` in any of its values is the exception: each of its values stays
   a cell of its own in the dataset, so two that reach the task as one are
-  two cells there, and `show` and the export list both.
+  two cells there, and `show` and the export list both. This is about a
+  field converting the values given to it; the next item is about an axis
+  whose values are of different types.
+- **An axis mixing strings with numbers or bools has a text coordinate.** A
+  coordinate holds one type, so `batch_size=multirun([32, "auto"])` gives the
+  labels `"32"` and `"auto"`: select with the text
+  (`ds.sel(batch_size="32")`). `show`, the export and the cells' records keep
+  each value's own type, and the text coordinate saves to netCDF. An axis that
+  holds `None` as well is an object coordinate instead, keeping each value as
+  itself (`[3, "b", None]`), and `to_netcdf` cannot write a coordinate of mixed
+  types. Values that reach the task equal in Python though written differently
+  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch, as
+  a repeated value is: each would run as a cell of its own, but a numeric or
+  object coordinate holds them as one label. They are judged as the task
+  receives them, so a `str` field, which takes `1` and `1.0` as `'1'` and
+  `'1.0'`, sweeps both, and so does an axis with a string among them
+  (`[True, 1, "auto"]`), whose text coordinate labels them `"True"` and `"1"`.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
@@ -341,7 +390,12 @@ list of values, and every combination is one cell.
   be passed this way. The default wrapper (mushin's `zen`) also resolves the
   config before the task runs, so a task may not receive the text `${...}`
   even from the config. To hand a task such text, pass it without the `$` and
-  add the `$` in the task.
+  add the `$` in the task. A `${` that OmegaConf cannot read as an
+  interpolation, as `run()` writes the value for Hydra (an unclosed `"${"`,
+  `"${}"`, a backslash right before an unclosed `${`), is refused before
+  launch, in a dry run too, naming the key and the value: Hydra keeps each
+  job's override in its config, which reads it so, and would fail the whole
+  sweep before any cell runs, with an empty error message.
 - **Not supported:** continuous `interval(...)` syntax and adaptive sweeper
   plugins (Optuna/Nevergrad/Ax). Those sample points instead of forming a
   grid, which `to_xarray` cannot assemble; mushin raises a clear error rather

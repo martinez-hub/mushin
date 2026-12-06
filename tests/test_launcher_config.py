@@ -225,13 +225,19 @@ class _Cluster(MultiRunMetricsWorkflow):
         return dict(v=float(x))
 
 
+#: Two ints a `float` field reads as one value, not equal in Python, which
+#: refuses equal values (True and 1, 1 and 1.0) before the guard composes.
+_AS_ONE = [2**53, 2**53 + 1]
+
+
 def test_the_guard_composes_with_the_launcher_the_call_picks_over_the_configs(
     tmp_path,
 ):
     """A config whose defaults list names a launcher not installed here,
     run with another (`launcher="basic"`): the guard on values that reach
     the task as one composes as `launch` does, with the call's launcher, so
-    1 and 1.0 on a `float` field are refused, on a dry run too, and a sweep
+    2**53 and 2**53 + 1, which a `float` field reads as one value (and
+    Python does not), are refused, on a dry run too, and a sweep
     of distinct values runs. Without the call's launcher the config
     composes neither way, and `launch` says why, as on main, while a dry
     run previews.
@@ -251,7 +257,7 @@ def test_the_guard_composes_with_the_launcher_the_call_picks_over_the_configs(
     for dry_run in (True, False):
         with pytest.raises(ValueError, match="duplicate sweep values"):
             _Cluster().run(
-                x=multirun([1, 1.0]),
+                x=multirun(_AS_ONE),
                 launcher="basic",
                 dry_run=dry_run,
                 working_dir=str(tmp_path / "dup"),
@@ -260,6 +266,6 @@ def test_the_guard_composes_with_the_launcher_the_call_picks_over_the_configs(
     wf = _Cluster()
     wf.run(x=multirun([1, 2]), launcher="basic", working_dir=str(tmp_path / "s"))
     assert wf.is_complete and wf.to_xarray().sizes == {"x": 2}
-    assert _Cluster().run(x=multirun([1, 1.0]), dry_run=True)["num_cells"] == 2
+    assert _Cluster().run(x=multirun(_AS_ONE), dry_run=True)["num_cells"] == 2
     with pytest.raises(MissingConfigException, match="hydra/launcher/rq"):
-        _Cluster().run(x=multirun([1, 1.0]), working_dir=str(tmp_path / "rq"))
+        _Cluster().run(x=multirun(_AS_ONE), working_dir=str(tmp_path / "rq"))

@@ -1862,9 +1862,11 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     from mushin._resume import STATUS_FILE
     from mushin._sweep_io import METRICS_FILE
 
-    # run()'s guard off, as before it: under another sweeper it compares
-    # nothing, so the sweep runs.
+    # run()'s guards off, as before them, so the sweep runs: under another
+    # sweeper the guard on values as their field reads them compares
+    # nothing, and an earlier mushin let values equal in Python through.
     monkeypatch.setattr(workflows, "_BASIC_SWEEPER", "an earlier mushin's")
+    monkeypatch.setattr(workflows, "_equal_in_python", lambda values: [])
     wd = _fresh(tmp_path) / "s"
     _FAILING_JOBS.clear()
     _FAILING_JOBS.update(fails)
