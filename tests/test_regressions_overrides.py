@@ -1000,11 +1000,22 @@ _CHOSEN_BY_DEFAULTS = {
 }
 
 
+#: Each primary with each way its option is chosen: swept or fixed by run(),
+#: or by the primary's own defaults list where it names one.
+_CHOSEN_HOW = [
+    (kind, chosen)
+    for kind in _GROUP_PRIMARIES
+    for chosen in ("swept", "fixed", "by its defaults")
+    if chosen != "by its defaults" or kind in _CHOSEN_BY_DEFAULTS
+]
+
+
 @pytest.mark.config_group("model")
 @pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
 @pytest.mark.parametrize("key", ["width", "depth"], ids=["held", "added"])
-@pytest.mark.parametrize("chosen", ["swept", "fixed", "by its defaults"])
-@pytest.mark.parametrize("kind", list(_GROUP_PRIMARIES))
+@pytest.mark.parametrize(
+    ("kind", "chosen"), _CHOSEN_HOW, ids=[f"{k}-{c}" for k, c in _CHOSEN_HOW]
+)
 def test_a_key_under_a_chosen_config_group_is_set_in_each_cell(
     tmp_path, restore_config_group, kind, chosen, key, source
 ):
@@ -1022,8 +1033,6 @@ def test_a_key_under_a_chosen_config_group_is_set_in_each_cell(
     Hydra's most common override. It now writes `++` there."""
     from hydra.core.config_store import ConfigStore
 
-    if chosen == "by its defaults" and kind not in _CHOSEN_BY_DEFAULTS:
-        pytest.skip("this primary's defaults list chooses no option of `model`")
     overrides = []
     if source == "the ConfigStore":
         store = ConfigStore.instance()
@@ -1250,6 +1259,37 @@ def test_a_dict_swept_onto_a_config_groups_key_is_refused(
     assert "`model.width=multirun([...])`" in str(refused.value)
     assert "store(group='model'" in str(refused.value)
     assert not wd.exists()
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("raw", ["model=big", "+model=big", "++model={width:8}"])
+def test_a_group_chosen_twice_is_refused_and_a_value_merged_into_its_option_is_not(
+    tmp_path, restore_config_group, raw
+):
+    """A config group's key given as run()'s keyword, which chooses its
+    option, and as a raw override that chooses one too (`model=big`,
+    `+model=big`) is refused like any key given twice; a raw `++model=
+    {width:8}` sets a value on the node the chosen option fills, which
+    Hydra merges into each job's option, so it runs.
+
+    Regression: unreleased (review of the refusal above, which refused the
+    merge too: a fixed dict beside a sweep of a group's options is a
+    pattern the views tests pin)."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node=_GroupSmall)
+    store.store(group="model", name="big", node=_GroupBig)
+    wd = _fresh(tmp_path) / "s"
+    run = dict(model=multirun(["small", "big"]), overrides=[raw], working_dir=str(wd))
+    if not raw.startswith("++"):
+        with pytest.raises(ValueError, match="`model` is given twice"):
+            _GroupWidth(_GroupPrimary).run(**run)
+        assert not wd.exists()
+        return
+    _GroupWidth(_GroupPrimary).run(**run)
+    for job in range(2):
+        assert pickle.loads((wd / str(job) / "seen.pkl").read_bytes()) == {"width": 8}
 
 
 @dataclasses.dataclass

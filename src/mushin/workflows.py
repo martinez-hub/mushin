@@ -6460,13 +6460,21 @@ class BaseWorkflow:
             if "=" in o and not o.lstrip().startswith("~")
         }
         for k in workflow_overrides:
-            if k in raw_keys:
-                raise ValueError(
-                    f"`{k}` is given twice: as run()'s keyword and in "
-                    f"`overrides` ({raw_keys[k]!r}). Hydra would apply one "
-                    "and drop the other, or run the raw override's values "
-                    "each set to the keyword's. Give it once."
-                )
+            raw = raw_keys.get(k)
+            if raw is None:
+                continue
+            # A keyword naming a config group chooses its option, and a raw
+            # `++model={width:8}` sets a value on the node that option
+            # fills, merging into each job's option: two things, and Hydra
+            # applies both. A raw `model=big` or `+model=big` chooses too.
+            if k.partition("@")[0] in groups and raw.lstrip().startswith("++"):
+                continue
+            raise ValueError(
+                f"`{k}` is given twice: as run()'s keyword and in "
+                f"`overrides` ({raw!r}). Hydra would apply one "
+                "and drop the other, or run the raw override's values "
+                "each set to the keyword's. Give it once."
+            )
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
