@@ -368,8 +368,11 @@ yourself before the task writes its own there.
 
 Every run (fail-soft or not) writes a per-job provenance record,
 `mushin_provenance.json`, into each job directory *before* the task executes, so
-even a failing cell leaves its lineage behind. It captures the git SHA, key
-package versions, the config as written (an interpolation such as
+even a failing cell leaves its lineage behind. It captures the git state of
+the work tree that holds the task's source (else of the directory you launched
+from): its `root`, the SHA, and whether it was dirty (untracked files count,
+whatever your git config hides), key package versions, the interpreter and platform of the process that
+ran the cell, the config as written (an interpolation such as
 `${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
 file, and a secret-looking value is redacted) and, once the task has returned,
 the accelerator as the cell's process saw it (CUDA and cuDNN build, and the device
@@ -383,8 +386,12 @@ the field and why, so it does not read as a CPU-only build. Records from before
 task that stayed on the CPU, so `diff` against such a sweep reports a device
 change once. A cell killed during its task keeps the view its process had
 before the task, and one whose record cannot be rewritten after its task keeps
-it too, with a warning naming the file. A config that cannot be read as one
-is recorded as `null`, and the record's own `error` says why. A record that
+it too, with a warning naming the file. A value is secret-looking when a word
+of its key names a secret (`api_key`, `hf_token`, `access_token_value`,
+`db_password`, `Authorization`; whole words, so `max_tokens`, `tokenizer`, `author` and a
+tokenizer's `eos_token` are kept) or when it is shaped like a provider token
+(`sk-...`, `hf_...`, `ghp_...`) at the start of a word. A config that cannot
+be read as one is recorded as `null`, and the record's own `error` says why. A record that
 cannot be written at all does not stop the cell: the cell runs without it,
 and its process warns once for each distinct failure, naming it, so a dataset
 missing its `provenance` attr says why:
