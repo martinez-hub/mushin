@@ -467,6 +467,8 @@ def test_a_constant_method_is_tested_against_a_varying_one(test, jitter):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         warnings.filterwarnings("ignore", "method 'a' scored the same")
+        if test == "ttest_ind":  # its pooling against a constant, warned of
+            warnings.filterwarnings("ignore", "test='ttest_ind' compared 1 pair")
         row = compare_methods(_two_methods(constant, varying), test=test).iloc[0]
     assert bool(row["significant"]) and np.isfinite(row["effect_size"])
     if test == "welch":
@@ -495,6 +497,86 @@ def test_item_bootstrap_judges_rounding_against_the_scores():
     shifted = tiny + 1e-10 * np.random.default_rng(2).normal(size=30)
     diff, lo, hi, p = paired_item_bootstrap(tiny + 3e-10, shifted, n_resamples=500)
     assert lo < hi and 0.0 < p < 1.0
+
+
+def test_item_bootstrap_judges_each_item_at_its_own_scale():
+    """Review of the float32 tolerance: one scale for every item, the largest
+    score, let one item scored near 1e6 make the real differences of the
+    other 199 read as rounding (a zero-width interval and p = 1). Each item
+    is now judged against its own scores."""
+    rng = np.random.default_rng(0)
+    b = rng.uniform(1, 2, 200)
+    a = b + rng.uniform(0, 0.3, 200)
+    a[0] = b[0] = 1e6
+    diff, lo, hi, p = paired_item_bootstrap(a, b, n_resamples=2000)
+    assert lo < diff < hi and lo > 0.1 and p < 0.01
+
+
+def test_a_constant_infinite_method_gets_no_t_test_p_value():
+    """Review: a method scoring inf on every seed (a diverged loss) is
+    constant, and the t-tests' from-stats form gave it p = 0 against a varying
+    method, where scipy's own t-tests give NaN. They give NaN now, which
+    leaves the pair out of the correction family; a rank test still orders it.
+    No numpy warning leaks from the effect size."""
+    ds = _two_methods([np.inf] * 5, [1.0, 2.0, 3.0, 4.0, 5.0])
+    for test in ("welch", "ttest_ind"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            warnings.simplefilter("error", RuntimeWarning)
+            (row,) = compare_methods(ds, test=test).itertuples()
+        assert np.isnan(row.p_value) and np.isnan(row.effect_size), test
+        assert not row.significant
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        (row,) = compare_methods(ds, test="mannwhitney").itertuples()
+    assert 0.0 < row.p_value < 0.05
+
+
+def test_ttest_ind_warns_against_a_constant_method():
+    """Review: against a constant method ttest_ind pools a zero variance with
+    the other's, so its statistic is Welch's read at 2n - 2 degrees of freedom
+    instead of n - 1: at 3 seeds a nominal 5% test rejects a true null about
+    10.9% of the time. It warns once per call and names welch; welch does not."""
+    from scipy import stats as scipy_stats
+
+    rate = 2 * scipy_stats.t.sf(scipy_stats.t.isf(0.025, 4), 2)
+    assert f"{rate:.1%}" == "10.9%"
+    ds = xr.Dataset(
+        {
+            "m1": (("method", "seed"), [[0.5] * 3, [0.6, 0.7, 0.95]]),
+            "m2": (("method", "seed"), [[0.5] * 3, [0.6, 0.8, 0.9]]),
+        },
+        coords={"method": ["a", "b"], "seed": [0, 1, 2]},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="ttest_ind")
+    pooled = [str(w.message) for w in caught if "test='ttest_ind'" in str(w.message)]
+    assert pooled == [
+        "test='ttest_ind' compared 2 pair(s) of a method constant across seeds "
+        "with a varying one: it pools their variances as if equal, which a "
+        "constant method breaks, so at 3 seeds it rejects a true null about "
+        "10.9% of the time instead of 5%. Use test='welch' for such pairs."
+    ]
+    for test, data in (
+        ("welch", ds),
+        ("ttest_ind", _two_methods([1, 2, 3], [2, 4, 5])),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compare_methods(data, test=test)
+        assert not [w for w in caught if "pools their variances" in str(w.message)]
+
+
+def test_effect_sizes_judge_equal_means_to_float32_rounding():
+    """Review: `cohens_d` and `cohens_dz` decided between 0 and an infinite
+    effect with `np.isclose`'s 1e-8 absolute floor, unlike compare_methods:
+    two constant groups at 0 and 1e-9 had no effect. They use `_agree` now."""
+    big = 1e6 * (1 + _EPS32)
+    for effect in (cohens_d, cohens_dz):
+        assert effect([1e6] * 3, [big] * 3) == 0.0
+        assert effect([0.0] * 3, [1e-9] * 3) == float("-inf")
+        assert effect([1e-9] * 3, [0.0] * 3) == float("inf")
 
 
 def test_paired_test_reports_paired_effect_size():

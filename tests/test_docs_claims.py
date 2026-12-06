@@ -250,6 +250,28 @@ def test_the_statistics_guide_gives_the_constant_tolerance_the_code_uses():
     assert _is_constant([1.0, 1.0 + 4 * eps]) and not _is_constant([1.0, 1.0 + 5 * eps])
 
 
+def test_the_statistics_guide_gives_ttest_inds_rate_against_a_constant_method():
+    """ "about 11% of the time at a nominal 5% over 3 seeds", as the warning
+    compare_methods emits computes it."""
+    import warnings
+
+    import xarray as xr
+
+    from mushin.benchmark import compare_methods
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "about 11% of the time at a nominal 5% over 3 seeds" in text
+    ds = xr.Dataset(
+        {"m": (("method", "seed"), [[0.5] * 3, [0.6, 0.7, 0.95]])},
+        coords={"method": ["a", "b"], "seed": [0, 1, 2]},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="ttest_ind", alpha=0.05)
+    (pooled,) = [str(w.message) for w in caught if "pools their" in str(w.message)]
+    assert "about 10.9% of the time instead of 5%" in pooled
+
+
 # --- Other pages pinned to the code ------------------------------------------
 # These were checks inside the tests of the code they describe, which CI's
 # `test` job runs and a docs-only PR skips. Here they run in the docs job too.

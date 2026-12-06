@@ -126,15 +126,48 @@ run in its last bits.
   scores AUROC 1.0 on every seed can be found better than one that varies.
   Under `welch` and `ttest_ind` the constant group enters as its mean with no
   spread, so Welch's test is then the one-sample t-test against that mean.
-- **Two methods that agree** to the same rounding at every seed get
-  `p_value` 1.0.
+  `ttest_ind` assumes the two groups' variances are equal, which a constant
+  method breaks: it then rejects a true null more often than `alpha` (about
+  11% of the time at a nominal 5% over 3 seeds), so it warns and names
+  `welch`, the test to use for such a pair. Against a constant method, read
+  `mean_diff` rather than `effect_size`, which divides by the other method's
+  spread alone and can run to the hundreds of thousands.
+- **Two methods that vary but agree** to the same rounding at every seed get
+  `p_value` 1.0 (two constant ones are masked, as above).
 - A method constant in every metric warns that it `scored the same on all N
   seeds (to float32 rounding) in every metric`: it is deterministic or
   ignores the seed.
 
+- **A method scoring `inf`** on every seed (a diverged loss) gets a NaN
+  p-value from the t-tests, as scipy gives on such scores, which leaves the
+  pair out of the correction family. A rank test (`wilcoxon`, `mannwhitney`)
+  can still order it.
+
+The tolerance is a threshold, so it has an edge. A method whose scores differ
+by just over 4 epsilons on one seed counts as varying, and against a constant
+method its test finds the two perfectly separated (a p-value near 0), where
+just under it the pair is masked. Neither reading is wrong: the gap between the
+means is real on every seed, and what changes is whether there is seed variance
+to test it against. The edge matters for a metric near 0 computed by
+cancellation from inputs near 1, such as ECE (per-bin accuracy minus
+confidence) or a loss near 0. Its rounding is about one float32 epsilon in
+absolute terms, which a tolerance relative to the score cannot see, so a method
+that ignores the seed can test as varying there. No tolerance can tell rounding
+from seed variance without knowing how a score was computed. If you know a
+metric's resolution, round it to that before comparing:
+
+```python
+from mushin.benchmark import compare_methods
+
+ds = result.data.copy()
+ds["ece"] = ds["ece"].round(6)  # below 1e-6, ECE here is rounding
+comparisons = compare_methods(ds, test="welch")
+```
+
 The item bootstrap of `compare_llms` and `compare_scores` judges its per-item
-differences the same way, against the size of the scores subtracted: a
-difference that is only rounding reads as no difference.
+differences the same way, each against the size of the two scores it
+subtracts: a difference that is only rounding reads as no difference, and one
+item scored near 1e6 does not hide real differences on the others.
 
 ## Interpreting the summary table
 
