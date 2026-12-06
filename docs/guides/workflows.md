@@ -79,12 +79,15 @@ config (`_args_=["${x}"]`), which hands the parameter the value of an `x=`
 override. Nor is an override of the name refused where another field may read
 it: one that interpolates it (`y: ${x}` hands a task's `y` the value of `x=`),
 or a field of a config group's option the run chooses, which is read only as
-each job composes. A `**kwargs` stays open to any name where the task can read
-any field another way: when it takes `zen_cfg`, under a `zen` given a `pre_call`
-(`cfg.lr = cfg.lrate`), after such a `pre_task` or one with `**kwargs` under
-hydra-zen's `zen`, under hydra-zen's `zen` (its `unpack_kwargs=True` fills it),
-and under any other `task_fn_wrapper`, which calls the task as it decides. A
-field of the base config is never a typo, whether the config is a dict or a
+each job composes. A required one is not refused for want of `_args_` where a
+config group may give it: an option the run chooses that stores `_args_`, or
+any option of the base config's defaults list. A `**kwargs` stays open to any
+name where the task can read any field another way: when it takes `zen_cfg`,
+under a `zen` given a `pre_call` (`cfg.lr = cfg.lrate`), after such a
+`pre_task` or one with `**kwargs` under hydra-zen's `zen`, under hydra-zen's
+`zen` (its `unpack_kwargs=True` fills it), and under any other
+`task_fn_wrapper`, which calls the task as it decides. A field of the base
+config is never a typo, whether the config is a dict or a
 dataclass (`make_config`'s), nor is a name another field interpolates
 (`lr: ${lrate}`, from the base config, a keyword or a raw override, or in the
 config group option the run chooses), which reaches the task through it.

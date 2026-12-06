@@ -1702,10 +1702,51 @@ def _option_reads_key(
     key: str,
 ) -> bool:
     """Whether an option of config group ``group`` that the run chooses
-    may read ``key`` (`reads_key`), its own defaults list too. Read from
-    Hydra's ConfigStore, where a run's groups are mostly stored; one it
-    does not hold (a YAML file on the search path), or a choice that is not
-    a plain list of names (``glob(*)``), may."""
+    may read ``key`` (`reads_key`), its own defaults list too
+    (`_chosen_options`)."""
+    stored = _chosen_options(group, workflow_overrides, overrides)
+    return stored is None or any(reads_key(option, key) for option in stored)
+
+
+def _args_may_be_given(
+    cfg: Any,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    groups: Iterable[str],
+) -> bool:
+    """Whether the job's config may get its ``_args_`` from a config group:
+    from an option the run chooses (``groups``, `_config_groups`) that
+    stores one, or may (`_chosen_options`), or from the base config's
+    defaults list, which cannot be read before the job composes. An option
+    stored in the ``_global_`` package puts its ``_args_`` at the top; one
+    in another package is counted too, as an override may give it the
+    ``_global_`` one (``+args@_global_=fixed``)."""
+    from omegaconf import OmegaConf
+
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if isinstance(base, dict) and "defaults" in base:
+        return True
+    for group in groups:
+        stored = _chosen_options(group, workflow_overrides, overrides)
+        if stored is None or any("_args_" in option for option in stored):
+            return True
+    return False
+
+
+def _chosen_options(
+    group: str,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+) -> list[dict] | None:
+    """The options of config group ``group`` the run chooses, as stored,
+    unresolved; None when one may hold anything: read from Hydra's
+    ConfigStore, where a run's groups are mostly stored, so one it does not
+    hold (a YAML file on the search path), one with a defaults list of its
+    own, or a choice that is not a plain list of names (``glob(*)``),
+    cannot be read before the job composes."""
     from hydra.core.config_store import ConfigStore
     from omegaconf import OmegaConf
 
@@ -1717,21 +1758,21 @@ def _option_reads_key(
         name, value = _override_choice(o)
         if name == group and value:
             if "(" in value or "[" in value:
-                return True
+                return None
             chosen.extend(v.strip() for v in value.split(","))
+    stored_options = []
     for option in chosen:
         if not isinstance(option, str):
-            return True
+            return None
         try:
             node = ConfigStore.instance().load(f"{group}/{option}.yaml").node
             stored = OmegaConf.to_container(node, resolve=False)
-        except Exception:  # noqa: BLE001 - not stored there: may read it
-            return True
+        except Exception:  # noqa: BLE001 - not stored there: may hold anything
+            return None
         if not isinstance(stored, dict) or "defaults" in stored:
-            return True
-        if reads_key(stored, key):
-            return True
-    return False
+            return None
+        stored_options.append(stored)
+    return stored_options
 
 
 def _named_params(fn) -> set[str]:
@@ -7011,7 +7052,15 @@ class BaseWorkflow:
                         positional,
                         overridden=named,
                         taken_by_name=taken,
-                        args_given="_args_" in provided,
+                        # A config group may give `_args_` as the job
+                        # composes (`_args_may_be_given`).
+                        args_given="_args_" in provided
+                        or _args_may_be_given(
+                            self.eval_task_cfg,
+                            workflow_overrides,
+                            overrides or [],
+                            groups,
+                        ),
                     )
                 needed -= set(positional)
             if needed:

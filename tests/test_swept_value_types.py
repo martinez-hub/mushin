@@ -686,6 +686,63 @@ def test_an_override_a_chosen_group_option_may_read_is_not_refused(
     assert CALLS == []
 
 
+class _RequiredPositionalOnly(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, /, seed=0):
+        CALLS.append((x, seed))
+        return dict(score=float(x))
+
+
+@pytest.mark.config_group("args")
+@pytest.mark.parametrize(
+    "chosen", ["defaults list", "raw override", "raw override at _global_"]
+)
+def test_positional_values_a_chosen_group_option_gives_are_not_refused(
+    tmp_path, restore_config_group, chosen
+):
+    """A config group's option may give the config its `_args_` (here in
+    the `_global_` package), so a required positional-only parameter is not
+    refused for want of one when the run chooses such an option, by the
+    base config's defaults list or an override. Regression: refused as
+    failing every cell, though each cell received `_args_` and ran."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    if chosen == "raw override at _global_":
+        store.store(group="args", name="fixed", node={"_args_": [5]})
+        config, overrides = {"x": 0}, ["+args@_global_=fixed"]
+    else:
+        store.store(
+            group="args", name="fixed", node={"_args_": [5]}, package="_global_"
+        )
+        if chosen == "defaults list":
+            config, overrides = {"defaults": ["_self_", {"args": "fixed"}], "x": 0}, []
+        else:
+            config, overrides = {"x": 0}, ["+args=fixed"]
+    _RequiredPositionalOnly(OmegaConf.create(config)).run(
+        seed=multirun([0, 1]), overrides=overrides, working_dir=tmp_path
+    )
+    assert sorted(CALLS) == [(5, 0), (5, 1)]
+
+
+@pytest.mark.config_group("args")
+def test_a_chosen_group_option_without_positional_values_is_still_refused(
+    tmp_path, restore_config_group
+):
+    """An option the run chooses that stores no `_args_` gives the task's
+    required positional-only parameter nothing: every cell would fail."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(
+        group="args", name="none", node={"y": 1}, package="_global_"
+    )
+    with pytest.raises(ValueError, match="every cell would fail for want of it"):
+        _RequiredPositionalOnly(OmegaConf.create({"x": 0})).run(
+            seed=multirun([0, 1]), overrides=["+args=none"], working_dir=tmp_path
+        )
+    assert CALLS == []
+
+
 def test_an_override_beside_fields_that_read_other_keys_is_still_refused(tmp_path):
     """`y: ${z}` reads `z`, not `x`: none of `x=`'s values reach the task."""
     config = OmegaConf.create({"x": 0, "y": "${z}", "z": 1})
