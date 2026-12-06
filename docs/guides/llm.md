@@ -37,8 +37,11 @@ seed and computes a single aggregate score (mean over examples) for that trial.
 The variance **across seeds** is what the significance test operates on.
 
 A deterministic system (same output for every seed) produces zero
-within-system variance. mushin reports this as **not** significant rather than
-producing a false positive. That is exactly the same behavior as the torch path.
+within-system variance. Two such systems have no seed variance to test, so
+their comparison is masked (**not** significant) rather than a false positive.
+A deterministic system against a stochastic one is tested on the stochastic
+one's seed variance. That is exactly the same behavior as the torch path (see
+[Methods constant across seeds](statistics.md#methods-constant-across-seeds)).
 
 !!! danger "Seeds alone answer the *smaller* question"
     Seed variance is decoding/judge noise. It says nothing about the **eval set**,
@@ -118,9 +121,9 @@ Two caveats worth knowing:
   `update(batch)` → `compute()` and expose only an aggregate, so their item
   columns are `NaN`; scoring them per example would change what the metric
   means (corpus BLEU is not the mean of sentence BLEU).
-- **It does not rescue a deterministic system.** Item variance exists at
+- **It does not rescue two deterministic systems.** Item variance exists at
   temperature 0, so the bootstrap still answers the eval-set question there,
-  but the seed-based columns remain masked.
+  but the seed-based columns of their pair remain masked.
 
 Pass `item_bootstrap=0` to skip it, or a different resample count (default
 `10_000`).
@@ -536,8 +539,10 @@ instead of raised.
   ignores the seed (temperature 0, or an API call with no seed param), its
   scores are identical across all seeds: duplicated points, not independent
   samples. Two such systems with different means would otherwise get a tiny
-  p-value (false significance), so `compare_llms` **warns** when it detects a
-  system with identical scores across all seeds. Wire the seed to sampling
+  p-value (false significance), so their comparison is masked, and
+  `compare_llms` **warns** when a system scored the same on all seeds. Against
+  a system that varies, a seed-ignoring one is still tested, but that test
+  measures only the other system's seed variance. Wire the seed to sampling
   (temperature, a provider seed) to get real variance, or treat that system's
   score as a single point estimate rather than a distribution.
 - **Too few seeds for the chosen test.** The rank tests can't reach p < 0.05
