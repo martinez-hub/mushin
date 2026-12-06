@@ -180,6 +180,7 @@ def _scan(
     latest: _Latest | None = None,
     stacklevel: int = 3,
     within=None,
+    outside: list | None = None,
 ) -> tuple[list[dict], float]:
     """``_read_cells`` plus the mtime of the sweep's manifest (0.0 when none
     is usable, `_manifest_mtime`), read once so the two never disagree. Each
@@ -211,7 +212,10 @@ def _scan(
     ``within``, when given, is a test of a path (the MCP server's
     ``--root``, which a symlink must not lead out of): a dir it fails, or
     whose record, metrics file or Hydra snapshot it fails, is not read, and
-    is left out as a dir that holds no cell."""
+    is left out as a dir that holds no cell. ``outside``, when given,
+    collects each such dir with the files ``within`` failed (the dir itself
+    among them, when it did), so the server can say which cells it did not
+    judge, and why."""
     from ._resume import STATUS_FILE
     from ._sweep_io import (
         MANIFEST_FILE,
@@ -248,7 +252,10 @@ def _scan(
         if within is None:
             return True
         files = [d, d / STATUS_FILE, d / METRICS_FILE, snapshot_of(d)]
-        return all(within(f) for f in files if f is not None)
+        out = [f for f in files if f is not None and not within(f)]
+        if out and outside is not None:
+            outside.append((d, out))
+        return not out
 
     # The sweep's cell dirs at any depth, in number order (`cell_dirs`,
     # which a reload finds its job dirs by too), not the store where a
