@@ -117,8 +117,8 @@ result.summary()
 ```
 
 - `mean`: average metric value across seeds.
-- `ci_low` / `ci_high`: Student-t confidence interval at level `1 - alpha`
-  (95% at the default `alpha=0.05`).
+- `ci_low` / `ci_high`: the `1 - alpha` confidence interval of the mean
+  (Student-t based): 95% at the default `alpha=0.05`.
 - `significant_vs_ref`: `"*"` if the method differs significantly from the
   reference (first method listed) after the chosen `correction` (Holm by
   default).
