@@ -241,7 +241,12 @@ list of values, and every combination is one cell.
   are YAML files in a config directory on Hydra's search path
   (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
   in the task config, or a path an installed Hydra `SearchPathPlugin` adds)
-  is known as a group too, as one in the ConfigStore is.
+  is known as a group too, as one in the ConfigStore is. So is a group
+  whose options are stored in another package (`package="_global_"` in
+  `cs.store`, or `# @package _global_` atop an option's YAML): the
+  coordinate is still the option's name, whatever the config holds at the
+  group's key, and the group's name is never refused as a misspelling of a
+  task parameter's (`speed` beside `seed`).
   On Hydra 1.4, an option chosen through
   a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
   swept: 1.4 resolves only another group's choice (`${group}`) there, so the

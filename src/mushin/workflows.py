@@ -2288,22 +2288,31 @@ def _swept_combo(
     (already-sanitized) coordinate values `to_xarray` builds the grid from.
     Swept names may be nested config paths
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
-    chosen option name, ``choice_of(name)``, not the composed sub-config:
-    inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml. Any other node is read
-    with its interpolations resolved. Given ``as_written``, a set, a reader
-    outside the job (the driver, a reload) reads a node it cannot resolve as
-    written instead, and adds its name to the set (`_node_as_read`)."""
+    chosen option name, ``choice_of(name)``, not by what the config holds at
+    the group's key: inside a job Hydra records the choice in
+    runtime.choices, and a job loaded from disk records it in its sidecar or
+    hydra.yaml. Whatever the key holds: the composed option, nothing at all
+    (an option stored in another package, ``_global_`` or ``opt``, which
+    raised KeyError inside every job, so no cell ran), or a value an option
+    or the task config wrote there, the same for every option (the base
+    config's ``speed: 0``), which keyed every cell alike, one result kept.
+    Any other node is read with its interpolations resolved. Given
+    ``as_written``, a set, a reader outside the job (the driver, a reload)
+    reads a node it cannot resolve as written instead, and adds its name to
+    the set (`_node_as_read`)."""
     from omegaconf import OmegaConf
 
     combo = {}
     for n in names:
+        # Only a config group has a choice: Hydra reads an override of a
+        # group's name as choosing one of its options, never as a value.
+        choice = choice_of(n)
+        if choice is not None:
+            combo[n] = sanitize(choice)
+            continue
         val = _read_swept_value(cfg, n)
         if OmegaConf.is_config(val):
-            choice = choice_of(n)
-            if choice is not None:
-                val = choice
-            elif as_written is None:
+            if as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
                 val, unresolved = _node_as_read(val)
@@ -6331,6 +6340,29 @@ class BaseWorkflow:
         if not chdir_given:
             launch_overrides.append("hydra.job.chdir=True")
 
+        # The top-level keys of the overrides that name a config group, as
+        # Hydra finds its groups for this run, on its search path too (#448):
+        # a group's override takes `+` by the defaults list, not by a field
+        # (`_cfg_missing_or_none`), a dict swept onto its key is refused
+        # where its job chooses an option (`_dict_swept_onto_a_group`), and
+        # its name is never taken for a typo'd parameter's (below).
+        groups = _config_groups(
+            self.eval_task_cfg,
+            [
+                key
+                for key in (
+                    *workflow_overrides,
+                    *(_override_choice(o)[0] for o in overrides or []),
+                )
+                if "." not in key and key != "hydra" and not key.startswith("hydra/")
+            ],
+            overrides or [],
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        )
+
         # Catch a typo'd override name BEFORE launching. mushin deliberately
         # allows overrides beyond the task's own parameters (values consumed by
         # `pre_task`, config-group choices, interpolations), so an unknown name is
@@ -6368,7 +6400,10 @@ class BaseWorkflow:
 
             for k in workflow_overrides:
                 head = k.split(".", 1)[0]
-                if head in real_targets:
+                # A config group's name is no typo, near a parameter's or
+                # not (`speed` for `seed`): Hydra reads it as choosing one
+                # of the group's options, wherever their package puts them.
+                if head in real_targets or head in groups:
                     continue
                 # cutoff 0.5 fires on typos (`lrate`~`lr` .57, `epsilonn`~`epsilon`
                 # .93) but clears deliberate extra names (`list_vals`~`epsilon` .13).
@@ -6384,27 +6419,6 @@ class BaseWorkflow:
                         f"`{near[0]}=` if that was intended."
                     )
 
-        # The top-level keys of the overrides that name a config group, as
-        # Hydra finds its groups for this run, on its search path too (#448):
-        # a group's override takes `+` by the defaults list, not by a field
-        # (`_cfg_missing_or_none`), and a dict swept onto its key is refused
-        # where its job chooses an option (`_dict_swept_onto_a_group`).
-        groups = _config_groups(
-            self.eval_task_cfg,
-            [
-                key
-                for key in (
-                    *workflow_overrides,
-                    *(_override_choice(o)[0] for o in overrides or []),
-                )
-                if "." not in key and key != "hydra" and not key.startswith("hydra/")
-            ],
-            overrides or [],
-            to_dictconfig=to_dictconfig,
-            config_name=config_name,
-            job_name=job_name,
-            version_base=version_base,
-        )
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
