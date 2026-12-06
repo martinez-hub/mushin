@@ -235,14 +235,15 @@ def test_a_resolved_value_is_written_back_as_the_nodes_own_resolve_writes_it():
 
 
 class _Groups:
-    """Stands in for Hydra's config loader, of which `_swept_keys` asks only
-    a group's options: each of ``groups`` has some, any other name none."""
+    """Stands in for `names_group` bound to a run, which `_swept_keys` asks
+    whether a swept name is a config group: each of ``groups`` is one, any
+    other name is not."""
 
     def __init__(self, *groups: str) -> None:
         self.groups = groups
 
-    def get_group_options(self, name: str) -> list[str]:
-        return ["a", "b"] if name in self.groups else []
+    def __call__(self, name: str) -> bool:
+        return name in self.groups
 
 
 def test_a_swept_group_marks_its_choice_and_the_node_its_package_names():
