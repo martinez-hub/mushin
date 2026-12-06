@@ -97,9 +97,16 @@ study = Study(
     task="segmentation",
     num_classes=21,
     ignore_index=255,
+    test="welch",  # the default Wilcoxon cannot reach p < 0.05 over 3 seeds
 )
 result = study.run()
 ```
+
+`compare` and `Study` test with the paired Wilcoxon by default, which needs
+at least 6 seeds to reach `alpha=0.05` for two methods (more for more
+methods), and warns when it cannot. Over 3 seeds, as here and in the runnable
+example above, pass `test="welch"`, or train more seeds: see
+[Statistics](statistics.md#underpowered-test-warning).
 
 !!! tip "Pitfalls"
     - **Input shape:** Models must accept `(N, C, H, W)` and return

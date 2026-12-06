@@ -75,13 +75,17 @@ TrainerConfig = builds(
 
 ## Reproducibility
 
-Seed each rank deterministically so a 64-GPU run reproduces a 1-GPU run:
+Seed each rank deterministically, so that a rerun on the same number of GPUs
+reproduces the run:
 
 ```python
 from mushin import seed_everything_per_rank
 
 seed_everything_per_rank(1234)  # each rank: 1234 + global_rank
 ```
+
+Each rank draws from a seed of its own, so a run on another number of GPUs (a
+64-GPU run against a 1-GPU one) draws differently and does not reproduce it.
 
 ## Metrics
 

@@ -102,8 +102,12 @@ pip install hydra-ray-launcher
 
 ```bash
 python train.py --multirun hydra/launcher=ray \
-    hydra.launcher.ray.remote.num_gpus=0.25   # 4 jobs share one GPU
+    +hydra.launcher.ray.remote.num_gpus=0.25   # 4 jobs share one GPU
 ```
+
+The `+` adds the key: the plugin's `remote` options start empty, and Hydra
+refuses to override a key that is not there yet ("Could not override ... To
+append to your config use +").
 
 Ray schedules the fractions for you; use it when you want many jobs truly
 time-slicing a device rather than each pinned to a whole one.
