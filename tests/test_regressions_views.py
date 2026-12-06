@@ -2781,7 +2781,9 @@ def test_a_record_from_before_overrides_reloads_only_where_its_value_places_it(
         with pytest.raises(ValueError, match="does not say which cell") as raised:
             _Recorded().load_from_dir(wd, METRICS_FILE).to_xarray()
         shown = mushin.show(wd)
-    assert str(wd / "1") in str(raised.value)
+    # The message quotes the dir as `repr` does (its backslashes doubled on
+    # Windows), as the other path messages do.
+    assert repr(str(wd / "1")) in str(raised.value)
     assert "resume=True" in str(raised.value)
     assert [r["status"] for r in shown.rows] == ["failed", "completed"]
 
@@ -2840,8 +2842,8 @@ def test_two_dirs_of_one_cell_one_of_unknown_order_are_refused(tmp_path):
         warnings.simplefilter("ignore")
         with pytest.raises(ValueError, match="ran last") as raised:
             _Recorded().load_from_dir(wd, METRICS_FILE).to_xarray()
-    assert str(wd / "0") in str(raised.value)
-    assert str(wd / "1") in str(raised.value)
+    assert repr(str(wd / "0")) in str(raised.value)
+    assert repr(str(wd / "1")) in str(raised.value)
 
 
 #: The files of a cell's Hydra snapshot one may lose.
