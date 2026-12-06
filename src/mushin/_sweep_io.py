@@ -327,6 +327,69 @@ def _json_normalize(
     return str(v)  # datetime, Path, arbitrary objects -> stringify, never crash
 
 
+#: A dict whose keys are not all strings, as `exact_json` keeps it: JSON
+#: writes a key only as its text, so ``{0: 'cat'}`` would read back as
+#: ``{'0': 'cat'}``.
+_ITEMS_TAG = "__mushin_items__"
+
+
+def exact_json(v: Any) -> Any:
+    """``v`` as `_json_normalize` writes it, each NaN tagged, except that a
+    dict with a key other than a string (an ``int``, ``bool`` or finite
+    ``float``, as a YAML config holds ``id2label: {0: cat}``) is kept as
+    its tagged list of ``[key, value]`` items, which `restore_exact` reads
+    back as that dict. A key of another type is written as its text, as
+    `_json_normalize` writes it. A dict whose only key is a tag mushin
+    writes is kept as its items too, so no dict of the user's reads back as
+    another value."""
+    import math
+
+    def key(k: Any) -> Any:
+        if array_scalar(k):
+            k = k.item()
+        if isinstance(k, (str, bool, int)) or (
+            isinstance(k, float) and math.isfinite(k)
+        ):
+            return k
+        return str(k)
+
+    if array_scalar(v):
+        v = v.item()
+    elif array_like(v):
+        return exact_json(v.tolist())
+    if isinstance(v, Mapping):
+        keys = list(v)
+        if all(isinstance(k, str) for k in keys) and keys not in (
+            [_ITEMS_TAG],
+            [_NONFINITE_TAG],
+        ):
+            return {k: exact_json(x) for k, x in v.items()}
+        return {_ITEMS_TAG: [[key(k), exact_json(x)] for k, x in v.items()]}
+    if isinstance(v, (list, tuple)) or _is_list_config(v):
+        return [exact_json(x) for x in v]
+    return _json_normalize(v, tag_nan=True)
+
+
+def restore_exact(v: Any) -> Any:
+    """The value `exact_json` wrote, read back from JSON: each tagged list
+    of items as its dict, each tagged NaN or infinity as its float."""
+    tags = {**_NONFINITE_VALUES, "nan": float("nan")}
+    if isinstance(v, dict):
+        items = v.get(_ITEMS_TAG)
+        if set(v) == {_ITEMS_TAG} and isinstance(items, list):
+            try:
+                return {k: restore_exact(x) for k, x in items}
+            except (TypeError, ValueError):
+                pass  # not the items mushin writes: a value as it reads
+        tag = v.get(_NONFINITE_TAG)
+        if set(v) == {_NONFINITE_TAG} and isinstance(tag, str) and tag in tags:
+            return tags[tag]
+        return {k: restore_exact(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [restore_exact(x) for x in v]
+    return v
+
+
 def _restore_nonfinite(v: Any) -> Any:
     """Inverse of the non-finite mapping in ``_json_normalize``: a ``None``
     in a metrics payload marks a value that was NaN on write (restored to NaN so
@@ -1208,7 +1271,6 @@ def job_override_texts(
     is not, or that a symlink leads out of the root, is not read, as one
     that cannot be. A ``snapshot_dir`` of None (``hydra.output_subdir=null``:
     the job kept no snapshot) gives neither file."""
-    from hydra.core.override_parser.overrides_parser import OverridesParser
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
 
@@ -1246,9 +1308,7 @@ def job_override_texts(
     for read in (from_overrides_yaml, from_hydra_yaml):
         try:
             texts = read()
-            if not (isinstance(texts, list) and all(isinstance(t, str) for t in texts)):
-                raise ValueError(f"not a list of overrides: {texts!r:.80}")
-            OverridesParser.create().parse_overrides(overrides=texts)
+            _check_override_texts(texts)
             return texts, errors
         # What a damaged file gives: one that cannot be read, or what it
         # holds is not a config (`load_yaml`'s contract), not this shape (a
@@ -1264,6 +1324,35 @@ def job_override_texts(
         ) as error:
             errors.append(error)
     return None, errors
+
+
+def _check_override_texts(texts: Any) -> None:
+    """Raise unless ``texts`` is a list of overrides Hydra's parser takes:
+    a ValueError for any other shape, what the parser raises for an
+    override it does not parse."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    if not (isinstance(texts, list) and all(isinstance(t, str) for t in texts)):
+        raise ValueError(f"not a list of overrides: {texts!r:.80}")
+    OverridesParser.create().parse_overrides(overrides=texts)
+
+
+def recorded_override_texts(record: Any) -> list[str] | None:
+    """The job's own overrides a cell's status ``record`` holds
+    (``write_cell_status``'s ``overrides``), or None where it holds none
+    that Hydra's parser takes: a record from before they were recorded, or
+    a damaged one. The witness `job_override_texts` is for a dir whose
+    snapshot is lost, or was never written (#465)."""
+    from hydra.errors import OverrideParseException
+
+    texts = record.get("overrides") if isinstance(record, dict) else None
+    if texts is None:
+        return None
+    try:
+        _check_override_texts(texts)
+    except (ValueError, OverrideParseException):
+        return None
+    return list(texts)
 
 
 def manifest_entry_of(
