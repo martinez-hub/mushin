@@ -7,12 +7,13 @@
 
 mushin's metric batteries and prediction logic are fully replaceable.
 
-!!! note "These are `compare` arguments"
-    `metrics`, `predict_fn`, and `prob_metrics` are per-call arguments to
-    **`compare`**; `Study` does not take them directly. To customize evaluation
-    under `Study`, pass a `Task` object (or a registered task name) as `task=`;
-    it is forwarded to `compare`, and its `battery`/`predict_fn`/`prob_metrics`
-    are honored. See [Define a reusable task](#define-a-reusable-task) below.
+!!! note "`compare` and `Study` both take them"
+    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**,
+    and `Study` (and `Study.from_checkpoints`) take them too and forward them
+    to `compare`. To reuse one evaluation across calls, pass a `Task` object
+    (or a registered task name) as `task=` instead: its
+    `battery`/`predict_fn`/`prob_metrics` are honored. See
+    [Define a reusable task](#define-a-reusable-task) below.
 
 ## Custom metrics dict
 
@@ -51,8 +52,10 @@ float64's range (`np.longdouble("1e400")`, `10**400`) raises an
 
 Some metrics require class probabilities rather than hard predictions (e.g.
 AUROC, ECE). mushin uses a `prob_metrics` frozenset to know which metrics to
-feed probabilities to. The default is the task's built-in set; override it
-when you add probability-based custom metrics:
+feed probabilities to. With the task's own battery, the default is the task's
+built-in set. A `metrics=` dict of your own gets none by default, even for an
+entry named like a built-in one (`"auroc"`), so name every entry that takes
+probabilities:
 
 ```python
 from torchmetrics.classification import MulticlassAUROC, MulticlassAccuracy
@@ -157,7 +160,7 @@ compare(methods=..., data=..., task=acc_only, num_classes=3)
 register_task("acc_only", acc_only)
 compare(methods=..., data=..., task="acc_only", num_classes=3)
 
-list_tasks()  # name-sorted: {"acc_only": "accuracy-only ...", "classification": "...", ...}
+list_tasks()  # name-sorted: {"acc_only": "accuracy-only ...", "audio": "...", ...}
 ```
 
 You can also import a built-in battery and tweak it:
@@ -167,7 +170,14 @@ from mushin import classification_battery
 
 battery = classification_battery(num_classes=10)
 del battery["ece"]  # drop a metric you do not want
-compare(methods=..., data=..., metrics=battery)
+compare(
+    methods=...,
+    data=...,
+    metrics=battery,
+    # A battery passed as metrics= gets no prob_metrics by default:
+    # name the entries that take probabilities.
+    prob_metrics=frozenset({"auroc"}),
+)
 ```
 
 torchmetrics covers many more domains (regression, audio, image quality,

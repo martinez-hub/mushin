@@ -1061,6 +1061,45 @@ def test_compare_scores_single_run_has_no_seed_floor_to_warn_about():
     assert not [c for c in caught if "cannot reach" in str(c.message)]
 
 
+def test_compare_scores_single_run_warns_of_no_seed():
+    """A single run's seed columns are masked as documented; its item-level
+    columns are the comparison. No warning comes about its one seed.
+
+    Regression: each system was warned of as one that "produced identical
+    scores across all 1 seeds: it is deterministic or ignores the seed"."""
+    from mushin.llm import compare_scores
+
+    one = {"a": np.array([1.0, 0.0, 1.0] * 10), "b": np.array([0.0, 1.0, 0.0] * 10)}
+    for scores in (one, {k: v[None, :] for k, v in one.items()}):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = compare_scores(scores)
+        assert [str(c.message) for c in caught] == []
+        assert np.isnan(res.comparisons.iloc[0]["p_value"])
+
+
+def test_compare_llms_with_one_seed_warns_once_that_every_pair_is_masked():
+    """compare_llms has no single-run mode: one seed there is a seed count
+    too small to test, said once for the grid."""
+
+    def system(inputs, seed):
+        return list(inputs)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = compare_llms(
+            {"a": system, "b": system, "c": system},
+            [str(i) for i in range(30)],
+            lambda o, r: float(len(o) % 2),
+            seeds=[0],
+            item_bootstrap=0,
+        )
+    seed_warnings = [str(c.message) for c in caught if "seed" in str(c.message).lower()]
+    assert len(seed_warnings) == 1
+    assert seed_warnings[0].startswith("one seed per method: ")
+    assert res.comparisons["p_value"].isna().all()
+
+
 def test_clusters_validated_before_any_system_call():
     """`clusters` was the only compare_llms argument checked after the token spend."""
     calls = []

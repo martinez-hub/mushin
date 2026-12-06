@@ -1,6 +1,8 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 import enum
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -520,6 +522,87 @@ def test_env_snapshot_falls_back_past_uv_and_raises_past_its_fallback(
     with pytest.warns(UserWarning, match=r"no environment snapshot .*no metadata"):
         _capture_env_snapshot(tmp_path / "c")
     assert not list((tmp_path / "c").glob("mushin_env*.txt"))
+
+
+def test_env_snapshot_asks_for_the_running_interpreters_packages(tmp_path, monkeypatch):
+    """uv is asked about `sys.executable`'s environment, then pip run by it;
+    `uv export`, which exports the lockfile of whatever project the
+    current directory is in, is not asked. The file's first line names the
+    interpreter, its Python version and the tool."""
+    import platform
+    import subprocess
+    import sys
+
+    from mushin.workflows import _write_env_snapshot
+
+    calls = []
+
+    def uv_missing(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[0] == "uv":
+            raise FileNotFoundError("uv")
+        return subprocess.CompletedProcess(cmd, 0, stdout="pkg==1.0\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", uv_missing)
+    _write_env_snapshot(tmp_path / "a")
+    assert calls == [
+        ["uv", "pip", "freeze", "--python", sys.executable],
+        [sys.executable, "-m", "pip", "freeze"],
+    ]
+    assert (tmp_path / "a" / "mushin_env.txt").read_text().splitlines() == [
+        f"# Packages of {sys.executable} (Python {platform.python_version()}), "
+        "listed by pip freeze.",
+        "pkg==1.0",
+    ]
+
+    def uv_lists(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="pkg==2.0\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", uv_lists)
+    _write_env_snapshot(tmp_path / "b")
+    head, body = (tmp_path / "b" / "mushin_env.txt").read_text().splitlines()
+    assert head.endswith("listed by uv pip freeze.")
+    assert body == "pkg==2.0"
+
+    def nothing_listed(cmd, **kwargs):
+        # A venv uv made holds no pip, and an empty listing says nothing.
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", nothing_listed)
+    _write_env_snapshot(tmp_path / "c")
+    lines = (tmp_path / "c" / "mushin_env.txt").read_text().splitlines()
+    assert lines[0].endswith("listed by importlib.metadata.")
+    assert any(line.startswith("omegaconf==") for line in lines)
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv on PATH")
+def test_env_snapshot_lists_the_running_interpreters_packages_not_another_venvs(
+    tmp_path, monkeypatch
+):
+    """Regression: uv, not told which interpreter, described the environment
+    it found itself (``VIRTUAL_ENV`` here; a ``.venv`` near the current
+    directory or a Python it manages elsewhere), so the snapshot of a sweep
+    run with a venv's interpreter, not activated, listed another
+    environment's packages: one, pip, beside 182 installed."""
+    import sysconfig
+    import venv
+
+    from mushin.workflows import _write_env_snapshot
+
+    decoy = tmp_path / "decoy"
+    venv.create(decoy, with_pip=False)
+    site = Path(sysconfig.get_path("purelib", vars={"base": decoy, "platbase": decoy}))
+    dist_info = site / "mushin_decoy-1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: mushin-decoy\nVersion: 1.0\n"
+    )
+    monkeypatch.setenv("VIRTUAL_ENV", str(decoy))
+    monkeypatch.chdir(tmp_path)  # in no project, so no lockfile to export
+    _write_env_snapshot(tmp_path / "s")
+    lines = (tmp_path / "s" / "mushin_env.txt").read_text().splitlines()
+    assert not any("mushin-decoy" in line for line in lines)
+    assert any(line.startswith("omegaconf==") for line in lines)
 
 
 def test_a_sweep_whose_env_snapshot_fails_keeps_its_results_and_warns(

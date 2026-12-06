@@ -257,3 +257,36 @@ def test_a_nested_sweep_s_manifest_is_written_once_per_cell(tmp_path):
     _run(root)
     text = (root / MANIFEST_FILE).read_text()
     assert '"a_1/b_2"' in text and '"a_2/b_2"' in text
+
+
+@pytest.mark.parametrize("launcher", ["basic", "submitit_local"])
+@pytest.mark.parametrize("on_error", ["raise", "nan"])
+def test_a_subdir_that_cannot_be_resolved_fails_the_launch_naming_it(
+    tmp_path, monkeypatch, launcher, on_error
+):
+    """``hydra.sweep.subdir`` is resolved in each job's config, as Hydra
+    resolves it, not checked before the launch (as a ``working_dir`` is):
+    one reading an unset environment variable fails the launch under either
+    `on_error`, with OmegaConf's error naming the subdir and why, before any
+    cell's task runs. The workflows guide said it was refused, a sentence
+    about the ``working_dir`` that had come to follow the subdir's."""
+    from omegaconf.errors import InterpolationResolutionError
+
+    kwargs = {}
+    if launcher != "basic":
+        pytest.importorskip("submitit")
+        kwargs = dict(launcher=launcher, launcher_config={"timeout_min": 1})
+    monkeypatch.delenv("MUSHIN_TEST_UNSET_SUBDIR", raising=False)
+    CALLS.clear()
+    with pytest.raises(InterpolationResolutionError) as err:
+        W().run(
+            a=multirun([1, 2]),
+            b=multirun([3]),
+            working_dir=tmp_path / "s",
+            on_error=on_error,
+            overrides=["hydra.sweep.subdir=a_${a}_${oc.env:MUSHIN_TEST_UNSET_SUBDIR}"],
+            **kwargs,
+        )
+    assert "full_key: hydra.sweep.subdir" in str(err.value)
+    assert "MUSHIN_TEST_UNSET_SUBDIR" in str(err.value)
+    assert CALLS == []
