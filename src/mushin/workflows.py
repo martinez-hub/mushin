@@ -3191,6 +3191,28 @@ _MUSHIN_SUBMITIT = {
 }
 
 
+def _launcher_config_overrides(launcher_config: Mapping[str, Any]) -> list[str]:
+    """The ``hydra.launcher.*`` overrides for ``run()``'s ``launcher_config``,
+    so callers never hand-roll them: values serialized like sweep elements
+    (numbers and booleans bare, strings quoted so a ``,`` or ``=`` inside one
+    cannot re-split it)."""
+    overrides = []
+    for k, v in launcher_config.items():
+        value = _to_override_element(v)
+        if not isinstance(v, Mapping):
+            overrides.append(f"hydra.launcher.{k}={value}")
+            continue
+        # A plain override merges a mapping into the field's node, which is
+        # struct, so a key the node lacks failed the launch: each of
+        # `additional_parameters`' (its default is empty). `++` merges any
+        # key, but would also add a field the launcher lacks, which some
+        # launchers ignore (joblib's): the plain override of an empty mapping
+        # first merges nothing and refuses such a field with Hydra's error.
+        overrides.append(f"hydra.launcher.{k}={{}}")
+        overrides.append(f"++hydra.launcher.{k}={value}")
+    return overrides
+
+
 def _route_to_mushin_launchers(overrides: list[str]) -> list[str]:
     """``overrides`` with the submitit plugin's launcher choice swapped for
     mushin's launcher of the same kind, which waits on every job and returns a
@@ -5149,6 +5171,7 @@ class _TaskRunner:
             write_provenance,
         )
         from ._resume import (
+            _CURRENT_CONFIG,
             _CURRENT_RESUME,
             attempt_identity,
             build_resume_context,
@@ -5342,6 +5365,7 @@ class _TaskRunner:
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
             token = _CURRENT_RESUME.set(rc) if self.inject_resume else None
+            config_token = _CURRENT_CONFIG.set(chash)
             try:
                 result = self.task(cfg)
                 if (
@@ -5371,6 +5395,7 @@ class _TaskRunner:
                 failed_recorded = True
                 raise
             finally:
+                _CURRENT_CONFIG.reset(config_token)
                 if token is not None:
                     _CURRENT_RESUME.reset(token)
                 # The accelerator comes from this process, after the task that
@@ -5884,7 +5909,7 @@ class BaseWorkflow:
         >>>
         >>> wf = WorkFlow()
         >>> wf.run(foo=hydra_list(["val"]), bar=multirun(["a", "b"]), apple=1)
-        >>> wf.multirun_task_overrides
+        >>> wf.multirun_task_overrides  # bar's value is a multirun
         {'foo': ['val'], 'bar': ['a', 'b'], 'apple': 1}
         >>> type(wf.multirun_task_overrides["bar"]).__name__  # a list's repr
         'multirun'
@@ -6753,8 +6778,12 @@ class BaseWorkflow:
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
-            ``scontrol`` gives no answer it can read. Where those jobs cannot
-            be checked (no ``scontrol``), it warns and runs.
+            ``scontrol`` gives no answer it can read or the jobs were sent to
+            other clusters (``--clusters``). Where those jobs cannot be
+            checked (no ``scontrol``, or a ``"submitit_local"`` run of
+            another host), it warns and runs, unless they are a ``wait=False``
+            run's not yet collected: that is a ``RuntimeError``, since running
+            would replace the ``multirun.yaml`` that `mushin.collect` reads.
 
         sweeper: str | None (default: None)
             The configuration name of the Hydra Sweeper to use (i.e., the override for
@@ -6767,7 +6796,8 @@ class BaseWorkflow:
         launcher_config: Mapping[str, Any] | None (default: None)
             Fields for the selected ``launcher``, applied as
             ``hydra.launcher.<key>=<value>`` overrides: no hand-rolled
-            strings. Pair with `mushin.slurm` for cells that each run as
+            strings. A mapping value (``additional_parameters={"requeue":
+            True}``) is merged into the field, whatever keys it has. Pair with `mushin.slurm` for cells that each run as
             one SLURM job, e.g. ``run(launcher="submitit_slurm",
             launcher_config=mushin.slurm(gpus=1, partition="gpu"))``, or
             with `mushin.submitit_slurm_config` for DDP cells, a task per GPU.
@@ -7047,13 +7077,7 @@ class BaseWorkflow:
                     f"several cells per job; launcher={launcher!r} has no such "
                     "field."
                 )
-            # Emit the `hydra.launcher.*` overrides so callers never hand-roll
-            # them (values serialized like sweep elements: numbers/bools bare,
-            # strings quoted so ',' or '=' inside a value cannot re-split).
-            launch_overrides.extend(
-                f"hydra.launcher.{k}={_to_override_element(v)}"
-                for k, v in launcher_config.items()
-            )
+            launch_overrides.extend(_launcher_config_overrides(launcher_config))
             tasks = _tasks_per_cell(launcher_config)
             if max_total_seconds is not None and tasks > 1:
                 # Each task disables the budget for itself and says so in its
@@ -8379,6 +8403,56 @@ class BaseWorkflow:
 
 def _non_str_sequence(x: Any) -> TypeGuard[Sequence[Any]]:
     return isinstance(x, Sequence) and not isinstance(x, str)
+
+
+def _refuse_name_clashes(
+    metric_keys: Sequence[str],
+    *,
+    params: Mapping[str, Any],
+    swept: Sequence[str],
+    working_subdir: bool,
+    working_dir: Any,
+) -> None:
+    """Refuse a metric whose name a dataset coordinate or variable takes.
+
+    A Dataset holds one variable per name, coordinates included. A metric
+    named like a swept parameter failed the Dataset with xarray's own
+    "variables {'lr'} are found in both data_vars and coords", which named
+    neither the metric nor what to do; as ``coord_from_metrics`` it replaced
+    the swept values with its own, silently; and a metric named
+    ``working_subdir`` was replaced by the data variable of that name."""
+    # The cells ran and their records are kept: `show` reads them, labelling
+    # such a metric's column as the metric's.
+    kept = (
+        ""
+        if working_dir is None
+        else f" The cells' results are kept: `mushin.show({str(working_dir)!r})` "
+        "lists them."
+    )
+    clashes = [k for k in metric_keys if k in params]
+    if clashes:
+        kinds = [
+            "swept"
+            if k in swept
+            else "kept as a length-1 dimension by "
+            "`non_multirun_params_as_singleton_dims`"
+            for k in clashes
+        ]
+        named = ", ".join(
+            f"{k!r} ({kind})" for k, kind in zip(clashes, kinds, strict=True)
+        )
+        raise ValueError(
+            f"to_xarray: the task returns a metric named like a parameter of the "
+            f"sweep: {named}. A dataset holds one variable per name, and the "
+            "parameter is the coordinate that labels the metrics. Return the "
+            f"metric under another name (e.g. {clashes[0] + '_out'!r}).{kept}"
+        )
+    if working_subdir and "working_subdir" in metric_keys:
+        raise ValueError(
+            "to_xarray: the task returns a metric named 'working_subdir', the "
+            "name of the data variable `include_working_subdirs_as_data_var=True` "
+            f"adds. Return the metric under another name, or leave that off.{kept}"
+        )
 
 
 def _coerce_list_of_arraylikes(v: list[Any]):
@@ -10402,7 +10476,22 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         results : xarray.Dataset
             A dataset whose dimensions and coordinate-values are determined by the
             quantities over which the multi-run was performed. The data variables
-            correspond to the named results returned by the jobs."""
+            correspond to the named results returned by the jobs.
+
+        Raises
+        ------
+        ValueError
+            When a metric has a name the dataset gives a coordinate or another
+            variable: a swept parameter's (or, with
+            `non_multirun_params_as_singleton_dims`, a fixed one's),
+            ``working_subdir`` with `include_working_subdirs_as_data_var`, or
+            ``<metric>_dim<n>``, the name of another metric's own dimension.
+            The message names it; the cells' records are kept. Also when
+            `coord_from_metrics` is not a metric, or differs between completed
+            cells.
+        RuntimeError
+            When the run was submitted with ``wait=False`` and has not been
+            collected."""
         import xarray as xr
 
         if getattr(self, "_awaiting_collect", False):
@@ -10555,6 +10644,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 col[i] = fill
             return col
 
+        _refuse_name_clashes(
+            metric_keys,
+            params=orig_coords,
+            swept=swept_names,
+            working_subdir=include_working_subdirs_as_data_var,
+            working_dir=self.working_dir,
+        )
         metrics_to_add = {k: _grid_column(k) for k in metric_keys}
         if (
             include_working_subdirs_as_data_var
@@ -10594,7 +10690,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 else:
                     # Create additional arbitrary coordinates as-needed for non-scalar
                     # metrics
-                    k_coords += [f"{k}_dim{n}"]
+                    dim = f"{k}_dim{n}"
+                    if dim in orig_coords or dim in metrics_to_add:
+                        # The name is a parameter's or a metric's already:
+                        # assigning it here would relabel that one.
+                        raise ValueError(
+                            f"to_xarray: metric {k!r} has dimensions of its own, "
+                            f"which are named {k}_dim0, {k}_dim1, ..., and "
+                            f"{dim!r} is already the name of a "
+                            f"{'parameter' if dim in orig_coords else 'metric'}. "
+                            "Rename one of them."
+                        )
+                    k_coords += [dim]
                     coords[f"{k}_dim{n}"] = np.arange(datum.shape[len(orig_coords) + n])
 
             data[k] = (k_coords, datum)
@@ -10723,8 +10830,12 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
-            ``scontrol`` gives no answer it can read. Where those jobs cannot
-            be checked (no ``scontrol``), it warns and runs.
+            ``scontrol`` gives no answer it can read or the jobs were sent to
+            other clusters (``--clusters``). Where those jobs cannot be
+            checked (no ``scontrol``, or a ``"submitit_local"`` run of
+            another host), it warns and runs, unless they are a ``wait=False``
+            run's not yet collected: that is a ``RuntimeError``, since running
+            would replace the ``multirun.yaml`` that `mushin.collect` reads.
 
         sweeper: str | None (default: None)
             The configuration name of the Hydra Sweeper to use (i.e., the override for
@@ -10737,7 +10848,8 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
         launcher_config: Mapping[str, Any] | None (default: None)
             Fields for the selected ``launcher``, applied as
             ``hydra.launcher.<key>=<value>`` overrides: no hand-rolled
-            strings. Pair with `mushin.slurm` for cells that each run as
+            strings. A mapping value (``additional_parameters={"requeue":
+            True}``) is merged into the field, whatever keys it has. Pair with `mushin.slurm` for cells that each run as
             one SLURM job, e.g. ``run(launcher="submitit_slurm",
             launcher_config=mushin.slurm(gpus=1, partition="gpu"))``, or
             with `mushin.submitit_slurm_config` for DDP cells, a task per GPU.
