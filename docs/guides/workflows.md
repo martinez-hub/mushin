@@ -237,7 +237,11 @@ list of values, and every combination is one cell.
   the group to the defaults list, whatever the field's default (none, a
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
-  it writes `model=small`, which replaces that entry. A group whose options
+  it writes `model=small`, which replaces that entry. A key under the
+  group (`**{"model.width": 3}`, fixed or swept) is set in each job whether
+  or not the chosen option holds it: where the config itself does not hold
+  the key, mushin writes `++model.width=3`, which adds it or overrides the
+  option's. A group whose options
   are YAML files in a config directory on Hydra's search path
   (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
   in the task config, or a path an installed Hydra `SearchPathPlugin` adds)

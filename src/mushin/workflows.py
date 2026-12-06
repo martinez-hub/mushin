@@ -1212,6 +1212,16 @@ def _cfg_missing_or_none(cfg, key: str, groups: Collection[str] | None = None) -
     return val is _missing or val is None
 
 
+def _paths_above(key: str) -> list[str]:
+    """The config groups a dotted override ``key`` may lie under, named as
+    Hydra names a group: each path above it, its parts joined by ``/``
+    (``model`` and ``model/encoder`` for ``model.encoder.depth``, where a
+    nested group's option is placed by default). None for a top-level
+    key."""
+    parts = key.split(".")
+    return ["/".join(parts[:n]) for n in range(1, len(parts))]
+
+
 def _names_config_group(key: str) -> bool:
     """Whether ``key`` names a config group in Hydra's ConfigStore, where a
     sweep's groups are mostly stored (``ConfigStore.instance().store(group=
@@ -6399,6 +6409,8 @@ class BaseWorkflow:
                 for key in (
                     *workflow_overrides,
                     *(_override_choice(o)[0] for o in overrides or []),
+                    # The groups a dotted keyword may lie under (`+`, below).
+                    *(path for k in workflow_overrides for path in _paths_above(k)),
                 )
                 if "." not in key and key != "hydra" and not key.startswith("hydra/")
             ],
@@ -6424,6 +6436,19 @@ class BaseWorkflow:
             value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""
+            if prefix and any(path in groups for path in _paths_above(k)):
+                # A key under a config group: the option its job composes
+                # (one the run sweeps or fixes, or the defaults list's) may
+                # hold it, which the task config read above does not show.
+                # `+` appends, which Hydra refuses onto a key the option
+                # holds ("Could not append to config. An item is already at
+                # 'model.depth'"), so `model.depth=3` beside
+                # `model=multirun(["big", "small"])` failed in every job;
+                # with no prefix, Hydra refuses a key the option lacks.
+                # `++` adds the key or overrides the option's, as Hydra's
+                # message advises. Never the group's own key, which Hydra
+                # does not force-add (`++model=big`).
+                prefix = "++"
             if (
                 not prefix
                 and isinstance(v, multirun)

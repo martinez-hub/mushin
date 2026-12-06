@@ -989,6 +989,77 @@ def test_a_config_group_is_swept_or_fixed_over_any_primary(
         assert text.startswith("+") is not _GROUP_PRIMARIES[kind], text
 
 
+#: The primaries whose defaults list chooses an option of `model` itself,
+#: with the width it gives.
+_CHOSEN_BY_DEFAULTS = {
+    "defaults names it": 4,
+    "defaults names it optional": 4,
+    "defaults names it absolute": 4,
+    "defaults names it at a package": 4,
+    "defaults overrides it": 8,
+}
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
+@pytest.mark.parametrize("key", ["width", "depth"], ids=["held", "added"])
+@pytest.mark.parametrize("chosen", ["swept", "fixed", "by its defaults"])
+@pytest.mark.parametrize("kind", list(_GROUP_PRIMARIES))
+def test_a_key_under_a_chosen_config_group_is_set_in_each_cell(
+    tmp_path, restore_config_group, kind, chosen, key, source
+):
+    """A key under a config group (`model.width`), given beside the group's
+    option (swept or fixed by run(), or chosen by the primary's defaults
+    list), reaches each cell's task set, over any primary, whether the
+    option holds the key or not, and wherever Hydra finds the group.
+
+    Regression: 0.21.0 (found in audit 12): run() decided the key's
+    `+` from the primary alone, so where it lacks the key (it names the
+    group in its defaults list, holds None or a dict without it) run()
+    wrote `+model.width=...`, which Hydra refuses onto a key the option
+    holds ("Could not append to config. An item is already at
+    'model.width'"): every job failed, setting a field of a chosen option,
+    Hydra's most common override. It now writes `++` there."""
+    from hydra.core.config_store import ConfigStore
+
+    if chosen == "by its defaults" and kind not in _CHOSEN_BY_DEFAULTS:
+        pytest.skip("this primary's defaults list chooses no option of `model`")
+    overrides = []
+    if source == "the ConfigStore":
+        store = ConfigStore.instance()
+        store.store(group="model", name="small", node={"width": 4})
+        store.store(group="model", name="big", node={"width": 8})
+        store.store(group="model/encoder", name="x", node={"depth": 1})
+    else:
+        overrides.append(
+            _on_a_search_path(
+                tmp_path,
+                {
+                    "model/small": "width: 4",
+                    "model/big": "width: 8",
+                    "model/encoder/x": "depth: 1",
+                },
+            )
+        )
+    wd = _fresh(tmp_path) / "s"
+    given = {"swept": multirun(["small", "big"]), "fixed": "big"}
+    widths = (
+        {"swept": [4, 8], "fixed": [8]}[chosen]
+        if chosen in given
+        else [_CHOSEN_BY_DEFAULTS[kind]]
+    )
+    _taking("model", has_default=False)(_primary(kind)).run(
+        **({"model": given[chosen]} if chosen in given else {}),
+        **{f"model.{key}": 3},
+        working_dir=str(wd),
+        overrides=overrides,
+    )
+    for job, width in enumerate(widths):
+        seen = _seen(wd, job)
+        assert seen["width"] == (3 if key == "width" else width), seen
+        assert seen[key] == 3, seen
+
+
 @dataclasses.dataclass
 class _GroupSmall:
     width: int = 4
