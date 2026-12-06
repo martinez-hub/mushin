@@ -69,11 +69,15 @@ parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 `**kwargs`. The positional-only checks hold under hydra-zen's `zen` too, which
 fills such a parameter the same way. They do not apply under a `zen` given a
 `pre_call`, which runs before `_args_` is read and may write it from a field,
-nor where `_args_` reads the config (`_args_=["${x}"]`), which hands the
-parameter the value of an `x=` override. A `**kwargs` stays open to any name
-under a `zen` given a `pre_call`, which may read any field
-(`cfg.lr = cfg.lrate`), under hydra-zen's `zen` (its `unpack_kwargs=True` fills
-it), and under any other `task_fn_wrapper`, which calls the task as it decides.
+after a `pre_task` that takes the whole config (`zen_cfg`) or has a `pre_call`,
+which runs on the same config before the task, nor where `_args_` reads the
+config (`_args_=["${x}"]`), which hands the parameter the value of an `x=`
+override. A `**kwargs` stays open to any name where the task can read any field
+another way: when it takes `zen_cfg`, under a `zen` given a `pre_call`
+(`cfg.lr = cfg.lrate`), after such a `pre_task`, under hydra-zen's `zen` (its
+`unpack_kwargs=True` fills it), and under any other `task_fn_wrapper`, which
+calls the task as it decides. A field of the base config is never a typo,
+whether the config is a dict or a dataclass (`make_config`'s).
 
 ## Getting results
 

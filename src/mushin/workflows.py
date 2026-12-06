@@ -1545,6 +1545,28 @@ def _has_pre_call(wrapped: Any) -> bool:
     return getattr(wrapped, "pre_call", None) is not None
 
 
+def _reads_any_field(wrapper, fn, prepare) -> bool:
+    """Whether ``fn``, called as ``wrapper`` calls it, can read or write any
+    field of the job's config, not only those its signature names: under a
+    `zen` (`_zen_of`), when ``fn`` takes the whole config (``zen_cfg``,
+    `_whole_config_parameter`) or the zen has a ``pre_call``
+    (`_has_pre_call`); under no wrapper or any other, always, since it calls
+    ``fn`` as it likes. A cell runs ``pre_task`` on the config the task then
+    reads, so one that can write any field may hand the task an override
+    (``cfg.lr = cfg.lrate``) or its ``_args_`` (``cfg._args_ = [cfg.x]``)."""
+    if fn is None:
+        return False
+    return _zen_reads_any_field(_zen_of(wrapper, fn, prepare), fn)
+
+
+def _zen_reads_any_field(wrapped, fn) -> bool:
+    """`_reads_any_field` of ``fn`` as ``wrapped`` (its `_zen_of`) calls it."""
+    if wrapped is None:
+        return True
+    name = getattr(wrapped, "CFG_NAME", None)
+    return _has_pre_call(wrapped) or (name is not None and _takes_param(fn, name))
+
+
 def _args_read_config(
     cfg: Any, workflow_overrides: Mapping[str, Any], overrides: Sequence[str]
 ) -> bool:
@@ -6513,8 +6535,9 @@ class BaseWorkflow:
         # task the fields its signature names), so a typo there still reached
         # no cell. hydra-zen's may fill it (`unpack_kwargs=True`), and any
         # other wrapper calls the task as it likes: those keep the opt-out,
-        # as does a `zen` given a `pre_call`, which runs before the task's
-        # fields are read and may consume any (`cfg.lr = cfg.lrate`).
+        # as does a task that can read any field another way (`zen_cfg`), or
+        # after a `pre_call` or a pre_task that can (`_reads_any_field`),
+        # which may consume any (`cfg.lr = cfg.lrate`).
         jobdir = getattr(self, "_JOBDIR_NAME", None)
         task = getattr(self, "task", None)
         task_targets = _override_name_targets(task)
@@ -6524,26 +6547,28 @@ class BaseWorkflow:
             if task_targets is None and closed is not None
             else None
         )
-        kwargs_unfilled = type(wrapped_task) is Zen and not _has_pre_call(wrapped_task)
+        pre_task = getattr(self, "pre_task", None)
+        # Not when the task can read any field another way: its zen's
+        # `pre_call`, or `zen_cfg`, which hands it the whole config; nor
+        # after a pre_task other than the default no-op that can.
+        kwargs_unfilled = type(wrapped_task) is Zen and not (
+            _zen_reads_any_field(wrapped_task, task)
+            or (
+                pre_task is not BaseWorkflow.pre_task
+                and _reads_any_field(pre_task_fn_wrapper, pre_task, _signed)
+            )
+        )
         if kwargs_unfilled:
             task_targets = closed
         if task_targets is not None:
             # Explicit pre_task params are valid targets too; the default
             # `pre_task(**kwargs)` contributes nothing (targets is None -> set()).
-            pre_targets = _override_name_targets(getattr(self, "pre_task", None))
-            cfg_names: set[str] = set()
-            try:
-                from omegaconf import OmegaConf
-
-                container = (
-                    OmegaConf.to_container(self.eval_task_cfg, resolve=False)
-                    if OmegaConf.is_config(self.eval_task_cfg)
-                    else self.eval_task_cfg
-                )
-                if isinstance(container, Mapping):
-                    cfg_names = {str(key) for key in container}
-            except Exception:  # noqa: BLE001 - unreadable cfg -> signature only
-                cfg_names = set()
+            pre_targets = _override_name_targets(pre_task)
+            # The base config's fields, of a dataclass (`make_config`'s) as of
+            # a mapping: read as a mapping alone, a dataclass config named
+            # none, so an override of one of its fields that a parameter's
+            # name is near (`lrate` beside `lr`) was refused as a typo.
+            cfg_names = _config_field_names(self.eval_task_cfg)
             real_targets = (
                 task_targets
                 | (pre_targets or set())
@@ -6751,9 +6776,26 @@ class BaseWorkflow:
             self.eval_task_cfg, workflow_overrides, overrides or []
         )
         task, pre_task = getattr(self, "task", None), getattr(self, "pre_task", None)
-        for fn, wrapper, prepare, label, other in (
-            (task, task_fn_wrapper, _prepare_task, "the task", pre_task),
-            (pre_task, pre_task_fn_wrapper, _signed, "pre_task", task),
+
+        def pre_task_writes() -> bool:
+            # A cell runs pre_task on the config the task then reads: one
+            # that can write any field may write the task's `_args_`
+            # (`_reads_any_field`). Asked only where it decides a refusal:
+            # wrapping is the launch's.
+            return pre_task is not BaseWorkflow.pre_task and _reads_any_field(
+                pre_task_fn_wrapper, pre_task, _signed
+            )
+
+        for fn, wrapper, prepare, label, other, before in (
+            (
+                task,
+                task_fn_wrapper,
+                _prepare_task,
+                "the task",
+                pre_task,
+                pre_task_writes,
+            ),
+            (pre_task, pre_task_fn_wrapper, _signed, "pre_task", task, lambda: False),
         ):
             needed = _required_params(fn) - provided
             positional = _positional_only_params(fn)
@@ -6763,9 +6805,10 @@ class BaseWorkflow:
                 # `_args_` alone, so an override of a name counted as one,
                 # and `_args_` never did. Not refused under a `pre_call`,
                 # which runs before `_args_` is read and may write it from
-                # a field (`_has_pre_call`), nor where `_args_` reads the
-                # config (`["${x}"]`), which hands it an override's value.
-                if not _has_pre_call(wrapped) and not args_read_config:
+                # a field (`_has_pre_call`), after a pre_task that may
+                # (`before`), nor where `_args_` reads the config
+                # (`["${x}"]`), which hands it an override's value.
+                if not (_has_pre_call(wrapped) or args_read_config or before()):
                     _refuse_positional_only(
                         label,
                         positional,

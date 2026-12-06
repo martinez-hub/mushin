@@ -257,6 +257,52 @@ def test_a_kwargs_task_under_a_zen_with_a_pre_call_takes_any_name(tmp_path):
     assert sorted(lr for lr, _ in CALLS) == [1, 2]
 
 
+class _KwargsTakingTheConfig(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(zen_cfg, lr=0, **kw):
+        CALLS.append((zen_cfg.lrate, kw))
+        return dict(score=float(zen_cfg.lrate))
+
+
+def test_a_kwargs_task_that_takes_the_whole_config_takes_any_name(tmp_path):
+    """Regression: a task taking `zen_cfg` reads any field from it, so its
+    `**kwargs` opt-out holds; the check refused `lrate=` as a typo of
+    `lr`."""
+    _KwargsTakingTheConfig().run(lrate=multirun([1, 2]), working_dir=tmp_path)
+    assert sorted(lrate for lrate, _ in CALLS) == [1, 2]
+
+
+class _KwargsAfterAPreTask(_KwargsWithDefault):
+    @staticmethod
+    def pre_task(zen_cfg):
+        with open_dict(zen_cfg):
+            zen_cfg.lr = zen_cfg.lrate
+
+
+def test_a_kwargs_task_after_a_pre_task_that_takes_the_config_takes_any_name(
+    tmp_path,
+):
+    """Regression: a cell runs `pre_task` on the config the task then reads,
+    so one taking `zen_cfg` may hand the task any field (`cfg.lr =
+    cfg.lrate`); the check refused `lrate=` as a typo of `lr`."""
+    _KwargsAfterAPreTask().run(lrate=multirun([1, 2]), working_dir=tmp_path)
+    assert sorted(lr for lr, _ in CALLS) == [1, 2]
+
+
+def test_a_pre_task_with_its_own_parameters_keeps_the_near_miss_refused(tmp_path):
+    """A `pre_task` that names its parameters reads no other field, so a
+    near miss beside it still reaches no cell."""
+
+    class _Named(_KwargsWithDefault):
+        @staticmethod
+        def pre_task(seed=0):
+            pass
+
+    with pytest.raises(ValueError, match="did you mean 'lr'"):
+        _Named().run(lrate=multirun([1, 2]), working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
 class _PositionalOnly(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x, /, seed):
@@ -338,6 +384,22 @@ def test_a_pre_call_that_writes_args_fills_a_positional_only_parameter(tmp_path,
     assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
 
 
+class _PositionalOnlyAfterAPreTask(_PositionalOnly):
+    @staticmethod
+    def pre_task(zen_cfg):
+        _args_from_x(zen_cfg)
+
+
+def test_a_pre_task_that_writes_args_fills_a_positional_only_parameter(tmp_path):
+    """Regression: a cell runs `pre_task` on the config whose `_args_` the
+    task's `zen` then reads, so one taking `zen_cfg` may write `_args_` from
+    `x`, as a `pre_call` may; `x=` was refused as reaching no cell."""
+    _PositionalOnlyAfterAPreTask().run(
+        x=multirun([1, 2]), seed=multirun([0, 1]), working_dir=tmp_path
+    )
+    assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
 @pytest.mark.parametrize("given", ["config", "keyword", "raw override"])
 def test_an_args_interpolation_hands_a_positional_only_parameter_its_override(
     tmp_path, given
@@ -408,3 +470,54 @@ def test_a_value_whose_interpolation_can_be_read_still_runs(tmp_path, value):
     wf = _Received()
     wf.run(x=multirun([value, "b"]), seed=3, working_dir=tmp_path)
     assert len(CALLS) == 2
+
+
+def _config(kind: str):
+    """A base config holding `lr`, read from `lrate`, as each documented way
+    builds one."""
+    from hydra_zen import make_config
+
+    @dataclasses.dataclass
+    class Config:
+        lr: float = "${lrate}"  # type: ignore[assignment]
+        lrate: float = 0.0
+
+    return {
+        "make_config": lambda: make_config(lr="${lrate}", lrate=0.0),
+        "dataclass": lambda: Config,
+        "dataclass instance": lambda: Config(),
+        "dict": lambda: {"lr": "${lrate}", "lrate": 0.0},
+    }[kind]()
+
+
+class _Lr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr):
+        CALLS.append(lr)
+        return dict(score=float(lr))
+
+
+@pytest.mark.parametrize("workflow", [_Lr, _KwargsWithDefault], ids=["plain", "kwargs"])
+@pytest.mark.parametrize(
+    "kind", ["make_config", "dataclass", "dataclass instance", "dict"]
+)
+def test_an_override_of_a_field_of_the_base_config_is_no_typo(tmp_path, workflow, kind):
+    """Regression: the check read the base config's fields as a mapping
+    alone, so a dataclass config (`make_config`'s) named none, and `lrate=`,
+    a field of it that `lr` reads, was refused as a typo of `lr`."""
+    workflow(_config(kind)).run(lrate=multirun([1, 2]), working_dir=tmp_path)
+    got = [c if workflow is _Lr else c[0] for c in CALLS]
+    assert sorted(got) == [1, 2]
+
+
+@pytest.mark.parametrize("workflow", [_Lr, _KwargsWithDefault], ids=["plain", "kwargs"])
+def test_a_near_miss_of_no_field_of_the_base_config_is_still_refused(
+    tmp_path, workflow
+):
+    from hydra_zen import make_config
+
+    with pytest.raises(ValueError, match="did you mean 'lr'"):
+        workflow(make_config(lr=0.0)).run(
+            lrate=multirun([1, 2]), working_dir=tmp_path / "s"
+        )
+    assert CALLS == []
