@@ -1275,14 +1275,20 @@ def test_a_task_in_no_work_tree_records_the_launch_directorys(tmp_path, monkeypa
 
 def test_the_source_is_the_first_of_the_sweeps_own_code(tmp_path, monkeypatch):
     """mushin's own code (a Study's task) is passed over, a partial is looked
-    through, and code with no file (a notebook cell's) is no source."""
+    through, a ``@mushin.sweep`` task and its workflow class are the
+    project's, and code with no file (a notebook cell's) is no source."""
     import functools
 
-    from mushin import _provenance, show
+    from mushin import _provenance, show, sweep
 
     module = _project_module(tmp_path, "provenance_unit_task", monkeypatch)
     wrapped = functools.partial(module.task, x=1)
     assert _provenance._source_dir((show, wrapped)) == str(tmp_path)
+    # The decorator's copy of the task, and the class it synthesizes, keep
+    # the module of the function they were made from, not mushin's.
+    workflow = sweep(module.task).workflow_cls
+    assert _provenance._source_dir((show, workflow.task)) == str(tmp_path)
+    assert _provenance._source_dir((show, workflow)) == str(tmp_path)
     notebook = {"__name__": "__main__"}
     exec("def task(x=0):\n    return dict(v=x)\n", notebook)
     assert _provenance._source_dir((notebook["task"],)) is None
