@@ -442,6 +442,46 @@ def test_a_required_positional_only_parameter_is_refused_beside_the_config(
     assert CALLS == []
 
 
+class _PositionalOnlyPreTaskBesideTheConfig(MultiRunMetricsWorkflow):
+    @staticmethod
+    def pre_task(x=0, /):
+        CALLS.append(("pre_task", x))
+
+    @staticmethod
+    def task(zen_cfg):
+        CALLS.append(("task", zen_cfg.x))
+        return dict(score=float(zen_cfg.x))
+
+
+def test_a_task_taking_the_config_reads_an_override_named_like_pre_tasks(
+    tmp_path,
+):
+    """The task reads the config `pre_task` ran on, so one taking
+    `zen_cfg` reads `x=` there, though `pre_task`'s positional-only `x` does
+    not (it keeps its default). Regression: refused as reaching no cell."""
+    _PositionalOnlyPreTaskBesideTheConfig().run(
+        x=multirun([1, 2]), working_dir=tmp_path
+    )
+    assert sorted(CALLS) == [("pre_task", 0), ("pre_task", 0), ("task", 1), ("task", 2)]
+
+
+def test_a_required_positional_only_pre_task_parameter_is_refused_beside_the_config(
+    tmp_path,
+):
+    """A task taking `zen_cfg` fills no positional-only parameter of
+    `pre_task`: one that is required, with no `_args_`, still fails every
+    cell."""
+
+    class _Required(_PositionalOnlyPreTaskBesideTheConfig):
+        @staticmethod
+        def pre_task(x, /):
+            CALLS.append(("pre_task", x))
+
+    with pytest.raises(ValueError, match="every cell would fail for want of it"):
+        _Required().run(x=multirun([1, 2]), working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
 class _PositionalOnlyAfterAPreTask(_PositionalOnly):
     @staticmethod
     def pre_task(zen_cfg):

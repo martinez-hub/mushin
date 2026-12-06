@@ -68,9 +68,9 @@ required one with no `_args_`; and an override whose name is a near miss of a
 parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 `**kwargs`. The positional-only checks hold under hydra-zen's `zen` too, which
 fills such a parameter the same way. An override named like a positional-only
-parameter of a function that takes the whole config (`zen_cfg`) is not refused,
-as it reads the override there (`zen_cfg.x`); a required one with no `_args_`
-still is. Neither check applies under a `zen` given a
+parameter is not refused where that function, or the other of the task and
+`pre_task`, takes the whole config (`zen_cfg`), as that one reads the override
+there (`zen_cfg.x`); a required one with no `_args_` still is. Neither check applies under a `zen` given a
 `pre_call`, which runs before `_args_` is read and may write it from a field,
 after a `pre_task` that takes the whole config (`zen_cfg`) or has a `pre_call`,
 which runs on the same config before the task, nor where `_args_` reads the

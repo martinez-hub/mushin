@@ -6799,7 +6799,13 @@ class BaseWorkflow:
                 pre_task_fn_wrapper, pre_task, _signed
             )
 
-        for fn, wrapper, prepare, label, other, before in (
+        def task_reads() -> bool:
+            # The task reads the config pre_task ran on: one that can read
+            # any field may read an override named like pre_task's
+            # positional-only parameter (`zen_cfg.x`).
+            return _reads_any_field(task_fn_wrapper, task, _prepare_task)
+
+        for fn, wrapper, prepare, label, other, before, other_reads in (
             (
                 task,
                 task_fn_wrapper,
@@ -6807,8 +6813,17 @@ class BaseWorkflow:
                 "the task",
                 pre_task,
                 pre_task_writes,
+                pre_task_writes,
             ),
-            (pre_task, pre_task_fn_wrapper, _signed, "pre_task", task, lambda: False),
+            (
+                pre_task,
+                pre_task_fn_wrapper,
+                _signed,
+                "pre_task",
+                task,
+                lambda: False,
+                task_reads,
+            ),
         ):
             needed = _required_params(fn) - provided
             positional = _positional_only_params(fn)
@@ -6822,17 +6837,23 @@ class BaseWorkflow:
                 # (`before`), nor where `_args_` reads the config
                 # (`["${x}"]`), which hands it an override's value.
                 if not (_has_pre_call(wrapped) or args_read_config or before()):
-                    # One that takes the whole config (`zen_cfg`) may read
-                    # an override of the name there (`zen_cfg.x`): only a
-                    # required one with no `_args_` is refused then, as zen
-                    # fails the call before it reads anything.
+                    # An override of the name may be read through the whole
+                    # config (`zen_cfg.x`), by this function or the other
+                    # (`_reads_any_field`): only a required one with no
+                    # `_args_` is refused then, as zen fails the call before
+                    # it reads anything. The other is asked only when an
+                    # override would be refused: wrapping is the launch's.
+                    taken = _named_params(other)
+                    named = overridden
+                    if (set(positional) & (overridden - taken)) and (
+                        _zen_reads_any_field(wrapped, fn) or other_reads()
+                    ):
+                        named = set()
                     _refuse_positional_only(
                         label,
                         positional,
-                        overridden=(
-                            set() if _zen_reads_any_field(wrapped, fn) else overridden
-                        ),
-                        taken_by_name=_named_params(other),
+                        overridden=named,
+                        taken_by_name=taken,
                         args_given="_args_" in provided,
                     )
                 needed -= set(positional)
