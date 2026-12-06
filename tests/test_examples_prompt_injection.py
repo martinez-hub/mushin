@@ -111,9 +111,9 @@ def test_per_attack_rows_are_genuinely_distinct():
 def test_outcome_is_independent_of_batch_composition():
     """Scoring one attack's documents must match scoring all of them together.
 
-    This is the contract mushin's output cache assumes, and it is what makes the
-    sweep breakdown a decomposition of the headline number rather than a second,
-    unrelated measurement.
+    This is the contract any cache of per-item outputs relies on, and it is what
+    makes the sweep breakdown a decomposition of the headline number rather than
+    a second, unrelated measurement.
     """
     suite = inj.injection_suite()
     system = inj._simulated_system(0.7, weak_against="authority")

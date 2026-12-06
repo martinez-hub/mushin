@@ -157,5 +157,5 @@ uv run python examples/sweep_to_dataset.py
 
 - [Workflows & sweeps guide](guides/workflows.md): more on `BaseWorkflow` and `MultiRunMetricsWorkflow`
 - [Comparing methods guide](guides/compare.md): evaluate trained models with statistics
-- [Studies guide](guides/study.md): combine training + compare in one call
+- [Studies guide](guides/study.md): train in a sweep, then compare the trained models (`Study` itself is deprecated)
 - [API Reference: workflows](reference/workflows.md)

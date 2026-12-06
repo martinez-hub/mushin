@@ -44,10 +44,10 @@ from ._types import Metric
 #: only mushin adds, the comparison, is `compare_scores`, which stays.
 DEPRECATION = (
     "mushin.llm.compare_llms is deprecated and will be removed in mushin 0.23: "
-    "score each item yourself (in a mushin sweep over system and seed, or in "
-    "another harness such as inspect-ai) and compare the per-item scores with "
-    "mushin.llm.compare_scores, which runs the same tests, corrections and "
-    "item-level bootstrap."
+    "run each system yourself, once per seed (in a loop, a mushin sweep, or "
+    "another harness such as inspect-ai), score every item, and compare the "
+    "per-item scores with mushin.llm.compare_scores, which runs the same tests, "
+    "corrections and item-level bootstrap."
 )
 
 
@@ -314,14 +314,16 @@ def compare_llms(
     have an item interval that includes 0. The LLM evaluation guide walks
     through reading both.
 
-    Deprecated since 0.22 and removed in 0.23. Score each item yourself (in a
-    mushin sweep over ``system`` and ``seed``, or another harness such as
-    inspect-ai) and pass the scores to `compare_scores`, which runs the same
-    seed-axis test, correction and item-level bootstrap. For a metric with no
-    per-item scores (a torchmetrics corpus metric), sweep ``system`` and
-    ``seed``, return the metric, and compare with
-    ``mushin.benchmark.compare_methods(ds)``. The LLM evaluation guide shows
-    both.
+    Deprecated since 0.22 and removed in 0.23. Run each system yourself, once
+    per seed (in a loop, a mushin sweep, or another harness such as
+    inspect-ai), score every item, and pass the scores to `compare_scores`,
+    which runs the same seed-axis test, correction and item-level bootstrap.
+    It numbers the seed axis 0, 1, ...; label it with your seeds by
+    ``result.data = result.data.assign_coords(seed=list(seeds))``. For a
+    metric with no per-item scores (a torchmetrics corpus metric), sweep
+    ``method`` (the system names) and ``seed`` with a task that returns the
+    metric, and compare with ``mushin.benchmark.compare_methods(ds)``. The LLM
+    evaluation guide shows both.
 
     Parameters
     ----------
@@ -679,8 +681,10 @@ def compare_scores(
     loop, or in a harness such as inspect-ai or lm-eval-harness): this is the
     analysis, a ``BenchmarkResult`` with the seed-based test, its correction and
     the item-level bootstrap. It replaces ``compare_llms``, deprecated in 0.22
-    and removed in 0.23, which ran the systems as well and gave the same result
-    for the same scores.
+    and removed in 0.23, which ran the systems as well. For the same scores it
+    gives what ``compare_llms`` gave, up to floating-point rounding in the
+    means, except that it numbers the seed axis 0, 1, ... where
+    ``compare_llms`` labelled it with the seeds.
 
     ``scores`` maps a system name to either
 

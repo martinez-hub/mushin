@@ -414,25 +414,33 @@ A sweep that trains each method for each seed and saves its models takes the
 same options, so you get fail-soft, resumable *training* runs with the same
 guarantees. Check `is_complete` before comparing the saved models, so an
 incomplete training sweep stops there rather than compare the methods on the
-seeds that trained; the `run` of
-[`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py),
-which [Moving off Study](study.md#moving-off-study) walks through, does:
+seeds that trained. With `train` the sweep from
+[Moving off Study](study.md#moving-off-study), whose task trains one model and
+saves it:
 
 ```python
-from train_then_compare import run  # examples/train_then_compare.py
+import mushin
+from mushin.benchmark import IncompleteSweepError
 
-result = run(
-    "runs/study",
-    test_loader,
+train.run(
+    method=mushin.multirun(["baseline", "ours"]),
+    seed=mushin.multirun([0, 1, 2]),
+    checkpoints="/abs/path/to/checkpoints",  # absolute: each cell has its own dir
+    working_dir="runs/train",
     on_error="nan",  # fail-soft training
     capture_env=True,  # snapshot the environment
-)  # raises IncompleteSweepError if any (method, seed) failed
-# ...fix the cause, then run again with resume=True on the same working_dir:
-result = run("runs/study", test_loader, resume=True)
+)
+if not train.workflow.is_complete:
+    # Fix the cause, then make the same call again with resume=True: it trains
+    # only the (method, seed) runs that failed.
+    raise IncompleteSweepError(f"training failed: {train.workflow.failures}")
 ```
 
-`Study`, deprecated in 0.22 and removed in 0.23, took the same options and
-raised the same way from `Study.run`.
+Then pass the saved models to `mushin.compare`. The `run` of
+[`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py)
+does both steps and passes these options to the sweep. `Study`, deprecated in
+0.22 and removed in 0.23, took the same options and raised the same way from
+`Study.run`.
 
 ## See also
 

@@ -54,16 +54,16 @@ def _fresh_sweep_dir() -> Path:
 
 
 #: Why `Study` warns: it is deprecated in 0.22 and goes in 0.23. It wraps two
-#: steps a user writes in a few lines (a sweep whose task trains and evaluates
-#: each method and seed, then `compare_methods` over its dataset; or `compare`
-#: on models already trained), and it reaches into `compare`'s private
-#: `_prepare` and the resume fingerprint to do so.
+#: steps a user writes in a few lines (a sweep whose task trains and saves the
+#: model of each method and seed, then `compare` on the saved models), and it
+#: reaches into `compare`'s private `_prepare` and the resume fingerprint to
+#: do so.
 DEPRECATION = (
-    "Study is deprecated and will be removed in mushin 0.23: sweep each method "
-    "over seeds with a task that trains the model and returns its metrics on "
-    "your evaluation data, then compare the methods with "
-    "mushin.benchmark.compare_methods(ds); to compare checkpoints already "
-    "trained, call mushin.compare({method: [load_fn(path), ...]}, data, ...)."
+    "Study is deprecated and will be removed in mushin 0.23: train each method "
+    "for each seed in a mushin sweep whose task saves the model, then call "
+    "mushin.compare on the saved models (the Studies guide, 'Moving off "
+    "Study', shows both steps); to compare checkpoints already trained, call "
+    "mushin.compare({method: [load_fn(path), ...]}, data, ...)."
 )
 
 
@@ -74,10 +74,12 @@ class Study:
     ``Study.from_checkpoints`` to compare already-trained checkpoints.
 
     Deprecated since 0.22 and removed in 0.23. To train and compare, sweep
-    ``method`` and ``seed`` with a task that trains the model and returns its
-    metrics on the evaluation data, then compare the methods with
-    ``mushin.benchmark.compare_methods(ds)``. To compare checkpoints already
-    trained, pass the loaded models to `mushin.compare`:
+    ``method`` and ``seed`` with a task that trains one model and saves it at
+    a path named by both, then pass the saved models to `mushin.compare` with
+    the evaluation arguments given here; it numbers the seed axis 0, 1, ...,
+    so label it with your seeds by
+    ``result.data = result.data.assign_coords(seed=list(seeds))``. To compare
+    checkpoints already trained, pass the loaded models to `mushin.compare`:
     ``compare({method: [load_fn(path), ...]}, data, ...)``. The Studies guide
     shows both.
 

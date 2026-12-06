@@ -11,7 +11,8 @@ breaking them.
 A boilerplate-free sweep engine built on Hydra: decorate an experiment, sweep
 its parameters, and get the results back as a labeled `xarray.Dataset`. The core
 install is that sweep -> dataset path. An optional evaluation layer (`compare`,
-the metric batteries, LLM evaluation, `Study`) lives behind the `eval` extra.
+the metric batteries, LLM evaluation, and the deprecated `Study`) lives behind
+the `eval` extra.
 The PyPI distribution is `mushin-py`; the import name is `mushin`.
 
 mushin launches sweeps through Hydra itself and no longer imports hydra-zen,

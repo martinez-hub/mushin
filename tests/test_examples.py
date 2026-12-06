@@ -103,7 +103,7 @@ def test_a_corpus_metric_compared_through_a_sweep_gives_what_compare_llms_gave(
     """The guide's way off compare_llms (deprecated in 0.22) for a metric with
     no per-item scores: a sweep over method and seed, then compare_methods,
     gives the seed-axis comparison compare_llms gave for that metric."""
-    from compare_llms_demo import SEEDS, SYSTEMS, _build_data, run_corpus_metric
+    from compare_llms_demo import SEEDS, SYSTEMS, build_data, run_corpus_metric
     from torchmetrics.text import CharErrorRate
 
     from mushin.llm import compare_llms
@@ -111,7 +111,7 @@ def test_a_corpus_metric_compared_through_a_sweep_gives_what_compare_llms_gave(
     table = run_corpus_metric(8, tmp_path)
     with pytest.warns(DeprecationWarning, match=r"^mushin\.llm\.compare_llms"):
         old = compare_llms(
-            SYSTEMS, _build_data(8), metric=CharErrorRate(), seeds=SEEDS, test="welch"
+            SYSTEMS, build_data(8), metric=CharErrorRate(), seeds=SEEDS, test="welch"
         ).comparisons
     assert len(table) == len(old) == 1
     shared = [c for c in table.columns if c in old.columns]

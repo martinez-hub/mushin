@@ -323,7 +323,7 @@ def test_study_warns_once_when_made_and_says_what_to_use():
     assert rec[0].filename == __file__
     message = str(rec[0].message)
     assert REMOVAL in message
-    assert "mushin.benchmark.compare_methods(ds)" in message
+    assert "then call mushin.compare on the saved models" in message
     assert "mushin.compare({method: [load_fn(path), ...]}" in message
     # from_checkpoints makes its Study through the constructor: one warning,
     # from the line that called from_checkpoints.
@@ -400,6 +400,11 @@ def _exact(output, reference):
     return float(output == reference)
 
 
+def _near(output, reference):
+    """A fractional score, so a run's mean is not exact in floating point."""
+    return 1 / (1 + abs(int(output) - int(reference)))
+
+
 def test_compare_llms_warns_on_every_call_from_the_callers_line():
     from mushin import llm
 
@@ -436,21 +441,25 @@ def test_compare_llms_warns_before_it_checks_or_calls_anything():
 
 def test_compare_scores_over_the_same_items_is_what_compare_llms_gave():
     """The message's advice: score each item, and compare_scores over the
-    (seed, item) scores gives the comparison compare_llms gave, on both axes."""
+    (seed, item) scores gives the comparison compare_llms gave, on both axes,
+    once its seed axis is labelled with the seeds (it numbers them 0, 1, ...)
+    and up to rounding in the means (np.mean sums pairwise, compare_llms
+    summed in order). Seeds other than 0..n-1 and fractional scores, so
+    neither difference can pass unseen."""
     import pandas as pd
     import xarray as xr
 
     from mushin.llm import compare_llms, compare_scores
 
     data = [{"input": i, "reference": str(i)} for i in range(24)]
-    seeds = [0, 1, 2, 3]
+    seeds = [3, 7, 11, 19]
     with pytest.warns(DeprecationWarning):
-        old = compare_llms(_systems(), data, _exact, seeds=seeds, test="welch")
+        old = compare_llms(_systems(), data, _near, seeds=seeds, test="welch")
     inputs = [ex["input"] for ex in data]
     refs = [ex["reference"] for ex in data]
     scores = {
         name: [
-            [_exact(o, r) for o, r in zip(system(inputs, seed), refs, strict=True)]
+            [_near(o, r) for o, r in zip(system(inputs, seed), refs, strict=True)]
             for seed in seeds
         ]
         for name, system in _systems().items()
@@ -458,8 +467,12 @@ def test_compare_scores_over_the_same_items_is_what_compare_llms_gave():
     new = compare_scores(scores, test="welch")
     # A real comparison on both axes, not a masked or degenerate one.
     assert not old.comparisons[["p_value", "item_p"]].isna().any().any()
-    pd.testing.assert_frame_equal(new.comparisons, old.comparisons)
-    xr.testing.assert_equal(new.data, old.data)
+    assert list(new.data["seed"].values) == [0, 1, 2, 3]
+    new.data = new.data.assign_coords(seed=seeds)
+    pd.testing.assert_frame_equal(
+        new.comparisons, old.comparisons, check_exact=False, rtol=1e-12
+    )
+    xr.testing.assert_allclose(new.data, old.data, rtol=1e-12)
 
 
 @pytest.mark.parametrize("name", ["System", "Metric", "Example"])

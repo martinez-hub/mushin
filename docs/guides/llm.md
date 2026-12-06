@@ -53,11 +53,31 @@ limiting; the loop that calls your systems does.
 ## Moving off `compare_llms`
 
 `compare_llms(systems, data, metric, seeds)` ran the Quickstart's loop for you
-and compared the scores as `compare_scores` does, so the loop gives the same
-result: `run(data)` in
+and compared the scores as `compare_scores` does, with the same tests,
+corrections and item-level bootstrap: `run(data)` in
 [`examples/compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py)
-makes the comparison through `compare_llms`, and the test suite checks that the
-two agree. Each of its other arguments has a replacement:
+makes the Quickstart's comparison through `compare_llms`, and the test suite
+checks that the two agree. The loop differs from it in four ways:
+
+- `compare_scores` numbers the runs `0, 1, ...` on its `seed` axis, where
+  `compare_llms` labelled them with your seeds; `run_with_scores` relabels
+  them with `result.data.assign_coords(seed=list(SEEDS))`.
+- `compare_scores` averages a system's item scores with NumPy, where
+  `compare_llms` summed them in order, so a mean can differ in its last
+  digit.
+- `compare_llms` checked its arguments before it called a system: the test and
+  correction names, one `clusters=` label per item, and no seed given twice (a
+  repeated seed is the same trial, not another sample). `compare_scores`
+  checks its own when you call it, after the systems have run, and cannot
+  see your seeds. Keep the scores apart from the comparison, as `score_items`
+  does, or save them, so a mistake in the comparison costs no calls; and give
+  each seed once.
+- `compare_llms` passed each output and reference through JSON before the
+  metric saw them, so a tuple became a list and a dict's integer keys became
+  strings. The loop hands your metric what the system returned; convert there
+  if your metric relied on that.
+
+Each of its other arguments has a replacement:
 
 | `compare_llms` took | in its place |
 | --- | --- |
@@ -66,12 +86,8 @@ two agree. Each of its other arguments has a replacement:
 | `metric=`, a dict of metrics | one `compare_scores` call per metric, with `metric_name=` naming it |
 | `metric=`, a torchmetrics metric | a sweep whose task returns it ([below](#a-metric-with-no-per-item-scores)); `compare_llms` gave it no item statistics either |
 | `test=`, `alpha=`, `correction=`, `item_bootstrap=`, `clusters=` | the same arguments of `compare_scores` |
-| a hydra-zen config as a system | `hydra.utils.instantiate` it once, before the loop, as `compare_llms` did |
+| a hydra-zen config as a system | `hydra_zen.instantiate` it once, before the loop, as `compare_llms` did |
 | `cache=` | keep each system's outputs yourself (a JSON file per system and seed, say) and score from them, or use your harness's cache |
-
-`compare_scores` numbers the runs `0, 1, ...` on its `seed` axis; relabel them
-with `result.data.assign_coords(seed=list(SEEDS))` if you want your seeds
-there.
 
 ### A metric with no per-item scores
 
@@ -89,8 +105,9 @@ examples/compare_llms_demo.py:corpus
 ```
 
 That gives the seed-axis columns `compare_llms` gave for such a metric, which
-the test suite checks too. A sweep also brings its own resume:
-`run(..., resume=True)` runs only the cells a previous run did not finish.
+the test suite checks too. The sweep records each cell's result as it
+finishes, so running it again with `resume=True` runs only the cells a
+previous run did not finish.
 
 ## Seeds and stochasticity
 

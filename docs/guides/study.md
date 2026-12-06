@@ -49,6 +49,14 @@ training run is missing rather than compare the methods on the seeds that
 trained, as `Study.run` did (see the
 [Resilient & resumable sweeps guide](resilience.md)).
 
+`Study.run` checked the evaluation arguments (the method names, `task`,
+`num_classes`, the test and correction names) before it trained anything;
+`compare` checks them when it is called, after training. If it refuses one,
+fix it and call `run` again with `resume=True`: every model is saved, so the
+sweep trains none of them again. `compare` also numbers each method's models
+`0, 1, ...` on its `seed` axis, where `Study` labelled them with the seeds, so
+`run` relabels them.
+
 To compare checkpoints you already have, in place of
 `Study.from_checkpoints(checkpoints, load_fn, data, ...).run()`, call
 `compare` on them:
