@@ -109,6 +109,19 @@ sweep with no record beside a snapshot that names a run (its job died
 before recording anything) is served without its metrics file, as a
 reload counts it not run; a plain Hydra run keeps its files.
 
+A file that a symlink leads out of `--root` is not read, and the tools say
+so where they would for a file that cannot be read: in `config_error`,
+under `unreadable`, or in a failure's `traceback_error`. A record or
+snapshot reached that way says whose a run's metrics are, so the run is
+served without its metrics file too, and `unreadable` names the file that
+led out. `get_failures` lists under `unreadable`, by dir, each cell it did
+not judge because one of its files leads out of the root: `mushin.show`,
+which reads such files, may list that cell as failed.
+
+A tool that cannot answer returns an error whose text says why: the path is
+not found, or is outside `--root` (`RootError`), the `job` is out of range,
+or the file is not a dataset.
+
 ## Prompt and resource
 
 The server also serves mushin's usage guide for AI coding agents, matching
