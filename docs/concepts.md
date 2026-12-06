@@ -87,7 +87,8 @@ mushin structures the evaluation results as an `xarray.Dataset` with dimensions
 
 This structure makes it natural to:
 - Compute per-method means: `ds["accuracy"].mean("seed")`
-- Slice a single method: `ds.sel(method="cnn")`
+- Slice a single method: `ds.sel({"method": "cnn"})` (a dict: `method` is
+  also a keyword of `.sel()`, so `ds.sel(method="cnn")` selects nothing)
 - Export to NetCDF for later analysis: `ds.to_netcdf("results.nc")`
 
 ## Statistical comparison: why seeds + significance

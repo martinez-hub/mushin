@@ -119,6 +119,35 @@ def test_the_release_starts_its_notebook_refresh_unconditionally():
     assert "||" not in dispatches[0] and "&&" not in dispatches[0], dispatches
 
 
+def test_the_link_check_skips_settings_pages_and_nothing_else():
+    """A repository's settings pages answer 404 to anyone but its admins, the
+    link check's token included, so the weekly check filed the one that
+    RELEASING.md links as broken (#446): it skips them, and no other link.
+    Judged on URLs written here, not on the pages: a docs-only PR, which
+    CI's test job skips, may change what they link."""
+    steps = _workflow("link-check.yml")["jobs"]["links"]["steps"]
+    (step,) = [s for s in steps if s.get("id") == "lychee"]
+    args = shlex.split(step["with"]["args"])
+    excludes = [re.compile(args[i + 1]) for i, a in enumerate(args) if a == "--exclude"]
+    assert excludes
+    for skipped in (
+        "https://github.com/martinez-hub/mushin/settings/environments",
+        "https://github.com/martinez-hub/mushin/settings",
+        "https://github.com/someone/else/settings/secrets/actions",
+    ):
+        assert any(e.search(skipped) for e in excludes), skipped
+    for kept in (
+        "https://github.com/martinez-hub/mushin",
+        "https://github.com/martinez-hub/mushin/blob/main/RELEASING.md",
+        "https://github.com/martinez-hub/mushin/blob/main/settings/x.md",
+        "https://github.com/martinez-hub/mushin/settings-guide",
+        "https://github.com/settings/tokens",
+        "https://example.org/a/b/settings/c",
+        "https://pypi.org/project/mushin-py/",
+    ):
+        assert not any(e.search(kept) for e in excludes), kept
+
+
 @cache
 def _code_filter() -> list[str]:
     steps = _workflow("ci.yml")["jobs"]["changes"]["steps"]
