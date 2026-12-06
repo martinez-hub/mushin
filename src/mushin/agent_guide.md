@@ -262,7 +262,8 @@ rules:
   (in the order of `ds["method"]`), which keeps the record of failed cells.
 - **Commit before the final runs.** Each cell's `mushin_provenance.json`
   records the git commit and whether the tree was dirty, and untracked files
-  count. Add `runs/`, `__pycache__/` and any logs to `.gitignore`, commit,
+  count. The tree is the one holding the task's source (`git.root`), else the
+  one you launched from. Add `runs/`, `__pycache__/` and any logs to `.gitignore`, commit,
   and check that `git status --porcelain` prints nothing before the final run.
 - **Record the environment of the final run** with `capture_env=True`: it
   writes the full package list to `mushin_env.txt` in the sweep directory.

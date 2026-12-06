@@ -28,9 +28,9 @@ def test_git_captured_once_per_sweep_not_per_cell(monkeypatch, tmp_path):
     calls = {"n": 0}
     real_git = _provenance._git
 
-    def counting_git():
+    def counting_git(*args):
         calls["n"] += 1
-        return real_git()
+        return real_git(*args)
 
     monkeypatch.setattr(_provenance, "_git", counting_git)
 
@@ -771,7 +771,12 @@ def test_git_that_cannot_answer_is_recorded_as_unknown(monkeypatch, error):
         raise error
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    assert _provenance._git() == {"sha": None, "dirty": None, "branch": None}
+    assert _provenance._git() == {
+        "root": None,
+        "sha": None,
+        "dirty": None,
+        "branch": None,
+    }
 
 
 def test_a_bug_in_the_git_probe_is_not_recorded_as_no_git(monkeypatch):
@@ -1167,7 +1172,9 @@ def test_a_repository_with_no_commit_records_no_commit(tmp_path, monkeypatch):
 
     _git_here("init", "-q", cwd=tmp_path)
     monkeypatch.chdir(tmp_path)
-    assert _provenance._git() == {"sha": None, "dirty": None, "branch": None}
+    git = _provenance._git()
+    assert Path(git.pop("root")).resolve() == tmp_path.resolve()
+    assert git == {"sha": None, "dirty": None, "branch": None}
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
@@ -1188,6 +1195,98 @@ def test_dirty_counts_untracked_files_the_git_config_hides(tmp_path, monkeypatch
     assert clean["sha"] is not None and clean["dirty"] is False
     (tmp_path / "helpers.py").write_text("y = 2\n")
     assert _provenance._git()["dirty"] is True
+
+
+def _project_module(directory, name, monkeypatch):
+    """The project's own module ``directory/<name>.py``, defining ``task``,
+    imported under ``name`` (no bytecode left beside it)."""
+    import importlib.util
+    import sys
+
+    path = directory / f"{name}.py"
+    path.write_text("def task(x=0):\n    return dict(v=float(x))\n")
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, name, module)
+    return module
+
+
+def _sweep_git(task, out):
+    """The git state each cell of a two-cell sweep of ``task`` records."""
+    import json
+
+    from mushin import multirun
+
+    class W(MultiRunMetricsWorkflow):
+        pass
+
+    W.task = staticmethod(task)
+    W().run(x=multirun([0, 1]), working_dir=str(out))
+    records = sorted(out.rglob("mushin_provenance.json"))
+    assert len(records) == 2
+    return [json.loads(record.read_text())["git"] for record in records]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_the_git_state_is_that_of_the_tasks_source(tmp_path, monkeypatch):
+    """``cd data && python ~/code/train.py``: each record names the work tree
+    that holds the task's source, its commit, and its uncommitted work.
+
+    Regression: found in an audit of provenance. git was read in the working
+    directory, so the record named the data directory's tree, and called it
+    clean while the task's own tree was not."""
+    import subprocess
+
+    code, data = tmp_path / "code", tmp_path / "data"
+    for repo in (code, data):
+        repo.mkdir()
+        _git_here("init", "-q", cwd=repo)
+    module = _project_module(code, "provenance_source_task", monkeypatch)
+    _git_here("add", ".", cwd=code)
+    _git_here("commit", "-q", "-m", "code", cwd=code)
+    (code / "helpers.py").write_text("y = 2\n")  # uncommitted work
+    _git_here("commit", "-q", "--allow-empty", "-m", "data", cwd=data)
+    monkeypatch.chdir(data)
+    head = subprocess.run(
+        ("git", "rev-parse", "HEAD"), cwd=code, capture_output=True, text=True
+    ).stdout.strip()
+    for git in _sweep_git(module.task, tmp_path / "out"):
+        assert (git["sha"], git["dirty"]) == (head, True)
+        assert Path(git["root"]).resolve() == code.resolve()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_task_in_no_work_tree_records_the_launch_directorys(tmp_path, monkeypatch):
+    """A task whose source is in no work tree (a script in a scratch
+    directory) records the tree it was launched from, as before."""
+    scratch, data = tmp_path / "scratch", tmp_path / "data"
+    scratch.mkdir()
+    data.mkdir()
+    _git_here("init", "-q", cwd=data)
+    _git_here("commit", "-q", "--allow-empty", "-m", "data", cwd=data)
+    module = _project_module(scratch, "provenance_scratch_task", monkeypatch)
+    monkeypatch.chdir(data)
+    for git in _sweep_git(module.task, tmp_path / "out"):
+        assert Path(git["root"]).resolve() == data.resolve()
+        assert git["sha"] is not None and git["dirty"] is False
+
+
+def test_the_source_is_the_first_of_the_sweeps_own_code(tmp_path, monkeypatch):
+    """mushin's own code (a Study's task) is passed over, a partial is looked
+    through, and code with no file (a notebook cell's) is no source."""
+    import functools
+
+    from mushin import _provenance, show
+
+    module = _project_module(tmp_path, "provenance_unit_task", monkeypatch)
+    wrapped = functools.partial(module.task, x=1)
+    assert _provenance._source_dir((show, wrapped)) == str(tmp_path)
+    notebook = {"__name__": "__main__"}
+    exec("def task(x=0):\n    return dict(v=x)\n", notebook)
+    assert _provenance._source_dir((notebook["task"],)) is None
+    assert _provenance._source_dir((notebook["task"], module.task)) == str(tmp_path)
 
 
 @pytest.mark.parametrize(

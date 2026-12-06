@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 import subprocess
@@ -57,28 +58,42 @@ _REDACT_VALUE_RE = re.compile(
 )
 
 
-def _git() -> dict:
+def _git(where: str | None = None) -> dict:
+    """The git state of the work tree that holds directory ``where`` (the
+    directory of the sweep's own source, `_source_dir`), else of the one
+    that holds this process's working directory: its ``root``, the commit
+    (``sha``), the ``branch``, and whether the tree is ``dirty``. Each is
+    None when git cannot say."""
     # git writes ref names and paths in UTF-8 whatever the locale: decoding
     # them in the locale's encoding recorded a non-ASCII branch as mojibake on
     # Windows, or as None where the decode raised. "replace" keeps a stray
     # byte from losing the field.
     utf8 = {"encoding": "utf-8", "errors": "replace"}
 
-    def run(*a):
+    def run(*a, cwd=None):
         try:
-            done = subprocess.run(a, capture_output=True, timeout=5, **utf8)
+            done = subprocess.run(a, capture_output=True, timeout=5, cwd=cwd, **utf8)
             # A failed call is no answer, whatever it printed: in a repository
             # with no commit yet, `git rev-parse HEAD` exits 128 and prints
             # "HEAD", which was recorded as the commit (and as the branch).
             return (done.stdout.strip() or None) if done.returncode == 0 else None
         # No git on PATH (FileNotFoundError) or one that cannot run (another
-        # OSError), or a call past its timeout (TimeoutExpired): no answer.
+        # OSError, a `cwd` that is gone among them), or a call past its
+        # timeout (TimeoutExpired): no answer.
         except (OSError, subprocess.SubprocessError):
             return None
 
-    sha = run("git", "rev-parse", "HEAD")
+    # The source's work tree, else the working directory's: a task in no
+    # work tree (a script in a scratch directory) records the one it was
+    # launched from, as every sweep did before the source was looked for.
+    root = (
+        None if where is None else run("git", "rev-parse", "--show-toplevel", cwd=where)
+    )
+    if root is None:
+        root = run("git", "rev-parse", "--show-toplevel")
+    sha = None if root is None else run("git", "rev-parse", "HEAD", cwd=root)
     if sha is None:
-        return {"sha": None, "dirty": None, "branch": None}
+        return {"root": root, "sha": None, "dirty": None, "branch": None}
     # `dirty` must distinguish "verified clean" (False) from "could not verify"
     # (None): the shared `run` helper maps a failure AND clean-empty output to
     # None, which would record a confident dirty=False for a status call that
@@ -97,6 +112,7 @@ def _git() -> dict:
             ),
             capture_output=True,
             timeout=5,
+            cwd=root,
             **utf8,
         )
         dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
@@ -106,10 +122,42 @@ def _git() -> dict:
     except (OSError, subprocess.SubprocessError):
         dirty = None
     return {
+        "root": root,
         "sha": sha,
         "dirty": dirty,
-        "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+        "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=root),
     }
+
+
+def _source_dir(roots) -> str | None:
+    """The directory of the file that defines the sweep's own code: the first
+    of ``roots`` (the task, then the code a Study trains, then the workflow
+    class), or a function it wraps (a partial's, a decorator's
+    ``__wrapped__``), whose module is the project's rather than mushin's,
+    the standard library's or a non-editable install's. None when none has a
+    file: a function defined in a notebook, or at an interactive prompt."""
+    import types
+
+    from ._resume import _is_foreign_module, _root_layers
+
+    for root in roots:
+        for layer in _root_layers(root):
+            if isinstance(layer, types.MethodType):
+                layer = layer.__func__
+            if isinstance(layer, types.FunctionType):
+                # The function's own globals: a `@mushin.sweep` task is a copy
+                # under another qualname, and a notebook cell's code names a
+                # temporary file, while its globals hold no `__file__`.
+                name, file = layer.__module__, layer.__globals__.get("__file__")
+            else:
+                cls = layer if isinstance(layer, type) else type(layer)
+                name = cls.__module__
+                file = getattr(sys.modules.get(name), "__file__", None)
+            if not isinstance(name, str) or not isinstance(file, str) or not file:
+                continue
+            if not _is_foreign_module(name, file):
+                return os.path.dirname(os.path.abspath(file))
+    return None
 
 
 def _versions() -> dict:
@@ -341,12 +389,16 @@ def representative_record(paths) -> dict | None:
     return first
 
 
-def capture_base() -> dict:
+def capture_base(roots=()) -> dict:
     """The sweep-constant part of a provenance record: the git state and
     package versions, which are identical for every cell in a sweep but
-    expensive to compute (``_git()`` spawns three git subprocesses), so a
+    expensive to compute (``_git()`` spawns four git subprocesses), so a
     sweep captures it ONCE and reuses it for all cells rather than paying it
-    per cell (3N git subprocesses for an N-cell sweep). It holds the
+    per cell (4N git subprocesses for an N-cell sweep). The git state is
+    that of the work tree holding the source of ``roots`` (`_source_dir`),
+    else of the working directory: ``cd data && python ~/code/train.py``
+    recorded the data directory's tree, or none, and could call it clean
+    while the task's own code was not. It holds the
     python and platform of the process that called ``run()`` too, which
     ``capture`` replaces with the cell's own, as it does the accelerator: a
     cell runs elsewhere under submitit (a compute node, perhaps under another
@@ -354,7 +406,7 @@ def capture_base() -> dict:
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "git": _git(),
+        "git": _git(_source_dir(roots)),
         "packages": _versions(),
     }
 

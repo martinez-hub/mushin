@@ -368,9 +368,10 @@ yourself before the task writes its own there.
 
 Every run (fail-soft or not) writes a per-job provenance record,
 `mushin_provenance.json`, into each job directory *before* the task executes, so
-even a failing cell leaves its lineage behind. It captures the git SHA and
-whether the tree was dirty (untracked files count, whatever your git config
-hides), key package versions, the interpreter and platform of the process that
+even a failing cell leaves its lineage behind. It captures the git state of
+the work tree that holds the task's source (else of the directory you launched
+from): its `root`, the SHA, and whether it was dirty (untracked files count,
+whatever your git config hides), key package versions, the interpreter and platform of the process that
 ran the cell, the config as written (an interpolation such as
 `${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
 file, and a secret-looking value is redacted) and, once the task has returned,
