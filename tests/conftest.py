@@ -80,13 +80,12 @@ def pytest_sessionstart(session):
 def pytest_sessionfinish(session, exitstatus):
     """Stop the workers of joblib's process pool (loky's reusable executor,
     which a `launcher="joblib"` sweep starts) when the session ends. loky
-    stops them from an atexit hook, which a process ended by `os._exit`
-    never runs, and mutmut's fork server ends every mutant's pytest session
-    that way (.github/workflows/mutation.yml). Each session then left its
-    workers behind, idle until joblib's five-minute timeout, some of them
-    750 MB once their task had imported torch. The workflows leg's runner,
-    whose tests run joblib sweeps, was shut down partway through its run;
-    the leg run locally held 6.9 GB in such workers after 1,800 mutants.
+    stops them from an atexit hook, which waits on a worker a test left busy
+    and which a process ended by `os._exit` never runs at all. mutmut's fork
+    server, which mushin's weekly mutation run used, ended every session
+    that way, and each session left its workers behind, idle until joblib's
+    five-minute timeout, some of them 750 MB once their task had imported
+    torch.
 
     The workers are killed, not waited on: a session's end must not hang on
     one that a test left busy. loky keeps the executor in a module global,

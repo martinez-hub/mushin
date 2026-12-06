@@ -1,7 +1,6 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Behaviours of `mushin._hydra` that the weekly mutation run
-(.github/workflows/mutation.yml) found no test of its leg pinned: how
+"""Behaviours of `mushin._hydra` that no other test pinned: how
 `instantiate` builds a config (a dataclass's, under Hydra 1.4's execution
 whitelist), how a job's config is resolved in place (`resolve_in_place`), what
 ``run()`` reads of a task wrapper and a ``version_base`` (`zen_resolves`,
@@ -11,8 +10,7 @@ against (`_swept_keys`, `_shape`, `_place_mark`, `_take_out`, `_keys_read`,
 passes before OmegaConf reads it (`check_yaml_nesting`, `_not_a_container`,
 `_read_yaml`).
 
-Each test runs the helper in this process, as mutmut swaps a mutant in only
-here. Where a behaviour belongs to an upstream release other than the locked
+Each test runs the helper in this process. Where a behaviour belongs to an upstream release other than the locked
 one (Hydra 1.4's whitelist, OmegaConf 2.4's ``TupleConfig``, a PyYAML without
 libyaml), the test stands that release's side in, so that the suite on the
 locked versions still judges mushin's.
