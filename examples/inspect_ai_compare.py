@@ -260,8 +260,8 @@ def _seed_verdict(row, n_runs, a, b):
         why = (
             "only one epoch, so re-run variation is unmeasured"
             if min(n_runs[a], n_runs[b]) < 2
-            else "one model scored identically in every epoch, so it has no "
-            "re-run distribution to test"
+            else "both models scored identically in every epoch, so there is "
+            "no re-run distribution to test"
         )
         return None, f"no answer — {why}"
     ok = bool(row["significant"])
@@ -306,8 +306,9 @@ def _item_verdict(row, scores, a, b, gap, alpha, signed, noun):
 
 def _outcome(seed_ok, item_ok) -> str:
     """Three outcomes, not two: a check that could not be RUN is not a check that
-    FAILED. A temperature-0 model has no re-run distribution, and calling its
-    large, item-significant gap "not defensible" would be wrong."""
+    FAILED. Two temperature-0 models have no re-run distribution between them,
+    and calling their large, item-significant gap "not defensible" would be
+    wrong."""
     if seed_ok is False or item_ok is False:
         return "not a difference you can defend"
     if seed_ok and item_ok:

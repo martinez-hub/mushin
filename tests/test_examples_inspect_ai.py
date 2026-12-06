@@ -310,22 +310,41 @@ def test_non_fractional_scores_are_not_printed_as_percentages(capsys):
 
 
 def test_an_unmeasurable_check_is_reported_as_unproven_not_as_a_refutation(capsys):
-    """A temperature-0 model has no re-run distribution. That is not a failure."""
+    """Two temperature-0 models have no re-run distribution between them.
+    That is not a failure."""
     import scipy  # noqa: F401 - declared: must import, not skip
 
     rng = np.random.default_rng(1)
     items = rng.random(40)
     scores = {
-        # identical every epoch: the seed axis cannot be tested...
+        # both identical every epoch: the seed axis cannot be tested...
         "temp0": np.tile(items + 0.25, (4, 1)),
         # ...but the item axis is decisive.
-        "other": items + rng.normal(scale=0.01, size=(4, 40)),
+        "greedy": np.tile(items + rng.normal(scale=0.01, size=40), (4, 1)),
     }
     out = _report_out(capsys, scores)
     assert "no re-run distribution" in out
     assert "holds up" in out
     assert "UNPROVEN" in out
     assert "not a difference you can defend" not in out
+
+
+def test_a_temperature_0_model_is_tested_against_one_that_varies(capsys):
+    """One deterministic model against a varying one has a re-run
+    distribution, the varying model's: the seed axis is tested, not
+    reported as unmeasurable."""
+    import scipy  # noqa: F401 - declared: must import, not skip
+
+    rng = np.random.default_rng(1)
+    items = rng.random(40)
+    scores = {
+        "temp0": np.tile(items + 0.25, (4, 1)),
+        "other": items + rng.normal(scale=0.01, size=(4, 40)),
+    }
+    out = _report_out(capsys, scores)
+    assert "survives re-running" in out
+    assert "no re-run distribution" not in out
+    assert "a difference worth acting on" in out
 
 
 def test_a_degenerate_item_bootstrap_is_not_blamed_on_missing_scores(capsys):
@@ -341,11 +360,14 @@ def test_a_degenerate_item_bootstrap_is_not_blamed_on_missing_scores(capsys):
 
 
 def test_masked_seed_test_is_not_blamed_on_a_single_epoch(capsys):
-    """A deterministic model masks the seed test even with many epochs."""
+    """Two deterministic models mask the seed test even with many epochs."""
     import scipy  # noqa: F401 - declared: must import, not skip
 
     const = _log("const", [(f"q{i}", ep, 1.0) for ep in (1, 2, 3) for i in range(30)])
-    scores, _ = adapter.scores_from_logs([const, _rows("varies", seed=4)])
+    other = _log(
+        "other", [(f"q{i}", ep, float(i % 2)) for ep in (1, 2, 3) for i in range(30)]
+    )
+    scores, _ = adapter.scores_from_logs([const, other])
     out = _report_out(capsys, scores)
     assert "no re-run distribution" in out
     assert "only one epoch" not in out

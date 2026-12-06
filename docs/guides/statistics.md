@@ -10,16 +10,34 @@ Pass `test=` to `compare` or `Study` to select the pairwise significance test:
 
 | `test=` | Underlying scipy call | Paired? | When to use |
 |---|---|---|---|
-| `"wilcoxon"` | `scipy.stats.wilcoxon` | Yes | Default. Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
+| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default. Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
 | `"ttest_rel"` | `scipy.stats.ttest_rel` | Yes | Paired t-test; approximately normal data, equal variance assumed |
 | `"welch"` | `scipy.stats.ttest_ind(equal_var=False)` | No | Gaussian metrics, unequal variance; good general choice |
 | `"ttest_ind"` | `scipy.stats.ttest_ind(equal_var=True)` | No | Independent t-test, equal variance assumed |
-| `"mannwhitney"` | `scipy.stats.mannwhitneyu` | No | Non-normal, independent samples |
+| `"mannwhitney"` | `scipy.stats.mannwhitneyu`, exact with ties ([below](#ties-in-the-rank-tests)) | No | Non-normal, independent samples |
 
 **Paired vs independent:** Paired tests (`wilcoxon`, `ttest_rel`) compare
 seed-matched values (seed 0 of method A vs seed 0 of method B). Use them when
 the same seeds are used for both methods (the common case in mushin). Independent
 tests (`welch`, `ttest_ind`, `mannwhitney`) treat the two groups as unrelated.
+
+### Ties in the rank tests
+
+Scores tie often: accuracy on a small evaluation set, or a method that scores
+the same on every seed. With a tie, scipy's `mannwhitneyu` takes its normal
+approximation, which at a few seeds is far below the exact p-value: 0.22 for
+`[0, 0]` against `[1, 2]`, where the scores are one of six equally likely
+splits of the seeds and the exact p-value is 1/3. What scipy's `wilcoxon` does
+with tied or zero differences depends on its version. So mushin computes both
+tests' p-values itself where it can count every arrangement of the seeds: it
+counts the rank statistic's distribution over every split of the pooled seeds
+(`mannwhitney`) or every sign pattern of the nonzero differences (`wilcoxon`,
+which drops a zero difference as scipy does), scoring a tie at its mid-rank.
+That is the permutation test scipy recommends for small tied samples.
+`mannwhitney` is exact up to 32 seeds a method and `wilcoxon` up to 50, tied or
+not; past that both use scipy's normal approximation. No tie gives either test
+a p-value below its floor at that number of seeds, the floor the
+[underpowered-test warning](#underpowered-test-warning) reports.
 
 ## Holm–Bonferroni correction
 

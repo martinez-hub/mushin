@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import warnings
 from collections.abc import Hashable, Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -17,13 +19,102 @@ from scipy import stats
 
 from ._aggregate import check_dataset_labels
 
-# name -> (callable returning (statistic, pvalue), is_paired)
+#: Mann-Whitney's exact p-value counts the ways to split the pooled seeds
+#: between the two methods. Past this many, int64 cannot count them and
+#: scipy's normal approximation takes over: at over 32 seeds a method, where
+#: its p-values sit far below any alpha.
+_EXACT_SPLITS = 2**62
+
+#: Wilcoxon's exact p-value counts the 2**n sign patterns of n differences.
+#: scipy computes it exactly up to this many seeds when nothing ties.
+_WILCOXON_EXACT_SEEDS = 50
+
+
+def _exact_two_sided(counts: np.ndarray, observed: int) -> float:
+    """The two-sided p-value of the statistic ``observed`` under a null
+    distribution given as ``counts`` (the equally likely arrangements giving
+    each value): twice its smaller tail, at most 1, as scipy's exact tests
+    give. Divided in integers, so a p-value on a test's floor is the floor
+    `_best_case_p` reports, to the last bit."""
+    total = int(counts.sum())
+    low = int(counts[: observed + 1].sum())
+    high = int(counts[observed:].sum())
+    return min(1.0, float(Fraction(2 * min(low, high), total)))
+
+
+def _mannwhitney_p(a, b) -> float:
+    """Mann-Whitney U's two-sided p-value, exact wherever the splits of the
+    seeds can be counted (`_EXACT_SPLITS`).
+
+    scipy's is exact only for untied scores with at most 8 seeds in a group.
+    With a tie it takes the normal approximation, which at a few seeds is far
+    below the exact value: 0.22 for [0, 0] against [1, 2], where the scores
+    are one of six equally likely splits and p is 1/3. A method constant
+    across seeds ties with itself on every seed, and a metric such as
+    accuracy on a small set ties often. Past 8 seeds scipy approximates
+    untied scores too, and a tie's correction to the approximation took a
+    pair below the floor the underpowered warning reports. Here the rank
+    sum's null distribution is counted over every split of the pooled seeds,
+    a tie scored at its mid-rank: the permutation test scipy's documentation
+    recommends for small tied samples, counted rather than enumerated."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    pooled = np.concatenate([a, b])
+    m = min(a.size, b.size)
+    if np.isnan(pooled).any() or m == 0 or math.comb(pooled.size, m) >= _EXACT_SPLITS:
+        return float(stats.mannwhitneyu(a, b).pvalue)
+    # Mid-ranks are multiples of 1/2, so doubled they count in integers.
+    ranks = np.rint(2 * stats.rankdata(pooled)).astype(np.int64)
+    smaller = ranks[: a.size] if a.size == m else ranks[a.size :]
+    top = int(np.sort(ranks)[-m:].sum())  # the largest sum m seeds' ranks have
+    # ways[j, s]: the ways to choose j of the seeds so far with rank sum s.
+    # At most C(N, m) (m <= N / 2), which _EXACT_SPLITS keeps within int64.
+    ways = np.zeros((m + 1, top + 1), dtype=np.int64)
+    ways[0, 0] = 1
+    for r in ranks:
+        ways[1:, r:] = ways[1:, r:] + ways[:-1, : top + 1 - r]
+    return _exact_two_sided(ways[m], int(smaller.sum()))
+
+
+def _wilcoxon_p(a, b) -> float:
+    """The Wilcoxon signed-rank test's two-sided p-value, exact up to
+    `_WILCOXON_EXACT_SEEDS` seeds whether or not the differences tie.
+
+    scipy's is exact there only when no differences tie and none is zero, and
+    what it does otherwise depends on its version: 1.13 compares tied ranks
+    with the untied distribution (0.3125 for differences 4, 3, 2, 1, -1, -2,
+    whose exact p-value is 0.34375) and takes the normal approximation on a
+    zero difference at any size (0.50 for 1, -1, 2, -2, 3, 0, exactly
+    0.6875), while later releases count the sign patterns at up to 13
+    seeds and approximate past that. A zero difference is dropped, scipy's
+    default (``zero_method="wilcox"``), and the signed-rank sum's null
+    distribution is counted over the sign patterns of the rest, a tie scored
+    at its mid-rank."""
+    d = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    nonzero = d[d != 0]
+    if np.isnan(d).any() or d.size > _WILCOXON_EXACT_SEEDS or nonzero.size == 0:
+        return float(stats.wilcoxon(a, b).pvalue)
+    ranks = np.rint(2 * stats.rankdata(np.abs(nonzero))).astype(np.int64)
+    total = int(ranks.sum())
+    # ways[s]: the sign patterns of the differences so far whose positive
+    # ranks sum to s; at most 2**50.
+    ways = np.zeros(total + 1, dtype=np.int64)
+    ways[0] = 1
+    for r in ranks:
+        ways[r:] = ways[r:] + ways[: total + 1 - r]
+    return _exact_two_sided(ways, int(ranks[nonzero > 0].sum()))
+
+
+# name -> (callable returning the two-sided p-value, is_paired)
 _TESTS = {
-    "wilcoxon": (lambda a, b: stats.wilcoxon(a, b), True),
-    "ttest_rel": (lambda a, b: stats.ttest_rel(a, b), True),
-    "welch": (lambda a, b: stats.ttest_ind(a, b, equal_var=False), False),
-    "ttest_ind": (lambda a, b: stats.ttest_ind(a, b, equal_var=True), False),
-    "mannwhitney": (lambda a, b: stats.mannwhitneyu(a, b), False),
+    "wilcoxon": (_wilcoxon_p, True),
+    "ttest_rel": (lambda a, b: float(stats.ttest_rel(a, b).pvalue), True),
+    "welch": (lambda a, b: float(stats.ttest_ind(a, b, equal_var=False).pvalue), False),
+    "ttest_ind": (
+        lambda a, b: float(stats.ttest_ind(a, b, equal_var=True).pvalue),
+        False,
+    ),
+    "mannwhitney": (_mannwhitney_p, False),
 }
 
 
@@ -224,9 +315,9 @@ def _best_case_p(test: str, n_seeds: int) -> float | None:
     if test not in _TESTS:
         return None
     func, _ = _TESTS[test]
-    # Distinct, same-sign paired differences (i + 1000): identical differences
-    # are ties, which send scipy's Wilcoxon down its asymptotic path at larger
-    # n, where the p-value sits above the exact floor real data reaches.
+    # Distinct, same-sign paired differences (i + 1000) and groups that do not
+    # overlap: with no tie the rank tests' p-value here is their floor, which
+    # a tie cannot get below (`_wilcoxon_p`, `_mannwhitney_p`).
     a = 2.0 * np.arange(n_seeds) + 1000.0
     b = np.arange(n_seeds, dtype=float)
     try:
@@ -236,7 +327,7 @@ def _best_case_p(test: str, n_seeds: int) -> float | None:
             # by scipy version (the floor warns where current scipy does not), so
             # it must never surface to the caller.
             warnings.simplefilter("ignore")
-            _, p = func(a, b)
+            p = func(a, b)
     except ValueError:
         return None  # test could not even run at this n; nothing useful to say
     p = float(p)
@@ -410,8 +501,7 @@ def _test_pair(test: str, va, vb, a_constant: bool, b_constant: bool) -> float:
                 ma, sa, na, mb, sb, nb, equal_var=test == "ttest_ind"
             ).pvalue
         )
-    _, p = _TESTS[test][0](va, vb)
-    return float(p)
+    return _TESTS[test][0](va, vb)
 
 
 def compare_methods(

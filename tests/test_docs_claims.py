@@ -20,6 +20,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import xarray as xr
 
 from _separated import separated, underpowered_warnings
 from mushin.benchmark import compare_methods
@@ -270,6 +271,37 @@ def test_the_statistics_guide_gives_ttest_inds_rate_against_a_constant_method():
         compare_methods(ds, test="ttest_ind", alpha=0.05)
     (pooled,) = [str(w.message) for w in caught if "pools their" in str(w.message)]
     assert "about 10.9% of the time instead of 5%" in pooled
+
+
+def test_the_statistics_guide_says_where_the_rank_tests_are_exact():
+    """The "Ties in the rank tests" section's example and sizes are what the
+    code computes: [0, 0] against [1, 2] is 0.22 by scipy's approximation and
+    1/3 by mushin's count, and the counts are exact up to 32 and 50 seeds."""
+    import math
+
+    from scipy import stats
+
+    from mushin.benchmark import compare_methods
+    from mushin.benchmark._stats import _EXACT_SPLITS, _WILCOXON_EXACT_SEEDS
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "0.22 for `[0, 0]` against `[1, 2]`" in text
+    assert "the exact p-value is 1/3" in text
+    assert (
+        "`mannwhitney` is exact up to 32 seeds a method and `wilcoxon` up to 50" in text
+    )
+    assert f"{stats.mannwhitneyu([0, 0], [1, 2]).pvalue:.2f}" == "0.22"
+    ds = xr.Dataset(
+        {"m": (("method", "seed"), [[0.0, 0.0], [1.0, 2.0]])},
+        coords={"method": ["a", "b"], "seed": [0, 1]},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # two seeds cannot reach alpha
+        rows = compare_methods(ds, test="mannwhitney")
+    assert rows["p_value"].iloc[0] == 1 / 3
+    # Mann-Whitney counts the splits of 2n seeds in int64: up to 32 a method.
+    assert math.comb(64, 32) < _EXACT_SPLITS <= math.comb(66, 33)
+    assert _WILCOXON_EXACT_SEEDS == 50
 
 
 # --- Other pages pinned to the code ------------------------------------------
