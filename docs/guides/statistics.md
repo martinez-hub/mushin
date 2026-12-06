@@ -69,7 +69,10 @@ often means you have too few seeds.
 With only one seed per method, there is no within-group variance. scipy tests
 return a NaN p-value in this case. mushin treats NaN as *not significant* rather
 than producing a false positive. NaN p-values are excluded from the Holm
-correction so they cannot corrupt the correction of valid pairs.
+correction so they cannot corrupt the correction of valid pairs. A dataset with
+one seed gets one warning that every pair is masked. `compare_scores` given a
+single run (1-D scores) does not warn: its item-level columns are the
+comparison there.
 
 ## Underpowered-test warning
 
