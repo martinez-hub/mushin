@@ -5,9 +5,11 @@ checkpoint paths deterministically."""
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import uuid
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Union
@@ -69,8 +71,9 @@ def place_checkpoint(
     """Put the checkpoint a training function returned at ``dest``.
 
     A checkpoint under ``own_dir`` (the cell's own run dir, where the
-    function ran) belongs to the sweep: it is moved, with ``shutil.move``,
-    which copies across devices where a rename cannot. One anywhere else
+    function ran) belongs to the sweep: it is moved, renamed where it can
+    be and, across devices, copied and then removed from where it was. One
+    anywhere else
     belongs to the caller (a pretrained baseline that a method returns for
     every seed, a file in their own models dir): it is copied and left
     where it is. Moving it deleted it there, so the next seed that returned
@@ -81,8 +84,9 @@ def place_checkpoint(
 
     The checkpoint is staged beside ``dest`` and renamed over it, so
     ``dest`` holds either an earlier run's checkpoint or this one, never a
-    partial copy. ``what`` names the call, for the error a missing file
-    raises.
+    partial copy. A placement that fails leaves the checkpoint where the
+    function saved it, whole. ``what`` names the call, for the error a
+    missing file raises.
     """
     given = Path(src)
     if not given.exists():  # through a link, to what it names
@@ -107,13 +111,27 @@ def place_checkpoint(
     # moved.
     moved = source != own_dir and source.is_relative_to(own_dir)
     stage = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    renamed = False  # the source itself is the stage, gone from where it was
     try:
         if moved:
-            shutil.move(str(source), str(stage))
-        elif source.is_dir():
-            shutil.copytree(source, stage)
-        else:
-            shutil.copy2(source, stage)
+            try:
+                os.rename(source, stage)
+                renamed = True
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+        if not renamed:
+            # A copy: the caller's checkpoint, or the run's across devices.
+            # The run's is removed only once `dest` holds the whole copy
+            # (below), not as `shutil.move` does, right after copying: a copy
+            # that fails partway (a full disk) then leaves the source whole,
+            # where restoring the stage over it put the partial copy there.
+            # Links inside a moved directory stay links, as a rename keeps
+            # them (Lightning's relative `last.ckpt`).
+            if source.is_dir():
+                shutil.copytree(source, stage, symlinks=moved)
+            else:
+                shutil.copy2(source, stage)
         # `os.replace` puts a file over a file at once, but cannot replace a
         # directory, nor a file with one: an earlier run's checkpoint (a
         # re-run cell's) of that kind goes first.
@@ -121,18 +139,28 @@ def place_checkpoint(
             _clear(dest)
         os.replace(stage, dest)
     except BaseException:
-        if moved and (stage.exists() or stage.is_symlink()):
-            # Best effort: the checkpoint back where the function saved it.
-            try:
-                shutil.move(str(stage), str(source))
-            except OSError:
-                pass
-        else:
-            try:
+        # Best effort: a renamed checkpoint back where the function saved
+        # it (nothing is there now), and any copy cleared; the source of a
+        # copy was never touched.
+        try:
+            if renamed and (stage.exists() or stage.is_symlink()):
+                os.rename(stage, source)
+            else:
                 _clear(stage)
-            except OSError:
-                pass
+        except OSError:
+            pass
         raise
+    if moved and not renamed:
+        try:
+            _clear(source)
+        except OSError as error:
+            # The checkpoint is in place; what is left is a second copy in
+            # the run's own dir, which costs disk space, not the result.
+            warnings.warn(
+                f"{what}'s checkpoint was copied to {str(dest)!r}, but its "
+                f"original {str(source)!r} could not be removed ({error}).",
+                stacklevel=2,
+            )
 
 
 def run_training_sweep(

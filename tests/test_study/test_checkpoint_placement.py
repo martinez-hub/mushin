@@ -232,3 +232,119 @@ def test_a_checkpoint_already_at_its_place_stays(tmp_path):
     place_checkpoint(dest, dest, tmp_path, "train_fn")
     assert dest.read_text() == "w"
     assert os.listdir(tmp_path) == ["m0__seed0.ckpt"]
+
+
+# --------------------------------------------------------------------------
+# Across devices, where a rename cannot move the run's checkpoint.
+
+
+def _across_devices(monkeypatch):
+    """A rename into the stage fails as it does across filesystems."""
+    import errno
+
+    real = os.rename
+
+    def rename(a, b):
+        if Path(b).name.endswith(".tmp"):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(a, b)
+
+    monkeypatch.setattr(_sweep.os, "rename", rename)
+
+
+def _setup(tmp_path, kind):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    if kind == "file":
+        src = run_dir / "w.bin"
+        src.write_text("whole checkpoint")
+    else:
+        src = run_dir / "ckpts"
+        src.mkdir()
+        (src / "epoch=1.ckpt").write_text("whole checkpoint")
+        (src / "last.ckpt").symlink_to("epoch=1.ckpt")
+    dest = tmp_path / "ck" / "m0__seed0.ckpt"
+    dest.parent.mkdir()
+    return run_dir, src, dest
+
+
+@pytest.mark.parametrize("kind", ["file", "dir"])
+def test_a_move_across_devices_copies_then_removes_the_source(
+    tmp_path, monkeypatch, kind
+):
+    run_dir, src, dest = _setup(tmp_path, kind)
+    _across_devices(monkeypatch)
+    place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert not src.exists()
+    if kind == "file":
+        assert dest.read_text() == "whole checkpoint"
+    else:
+        # A link inside stays a link, as a rename would keep it.
+        assert (dest / "last.ckpt").is_symlink()
+        assert (dest / "last.ckpt").read_text() == "whole checkpoint"
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["m0__seed0.ckpt"]
+
+
+@pytest.mark.parametrize("kind", ["file", "dir"])
+def test_a_copy_across_devices_that_fails_partway_leaves_the_source_whole(
+    tmp_path, monkeypatch, kind
+):
+    """Regression: `shutil.move` copied, failed partway (a full disk) with
+    the source still whole, and the rollback then moved the partial stage
+    back over the source, so the only whole checkpoint was lost."""
+    run_dir, src, dest = _setup(tmp_path, kind)
+    dest.write_text("earlier")
+    _across_devices(monkeypatch)
+
+    def partial_file(a, b, **k):
+        Path(b).write_text("whole")  # a part of it
+        raise OSError(28, "No space left on device")
+
+    def partial_tree(a, b, **k):
+        Path(b).mkdir()
+        (Path(b) / "epoch=1.ckpt").write_text("whole")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(_sweep.shutil, "copy2", partial_file)
+    monkeypatch.setattr(_sweep.shutil, "copytree", partial_tree)
+    with pytest.raises(OSError, match="No space left"):
+        place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    whole = src if kind == "file" else src / "epoch=1.ckpt"
+    assert whole.read_text() == "whole checkpoint"
+    assert dest.read_text() == "earlier"
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["m0__seed0.ckpt"]
+
+
+def test_a_source_that_cannot_be_removed_after_the_copy_warns(tmp_path, monkeypatch):
+    """The checkpoint is in place; the copy left in the run's dir is named,
+    not raised over."""
+    run_dir, src, dest = _setup(tmp_path, "file")
+    _across_devices(monkeypatch)
+    real = _sweep._clear
+
+    def refuse(path):
+        if path == src.resolve():
+            raise PermissionError("read-only")
+        return real(path)
+
+    monkeypatch.setattr(_sweep, "_clear", refuse)
+    with pytest.warns(UserWarning, match="could not be removed"):
+        place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert dest.read_text() == "whole checkpoint"
+    assert src.read_text() == "whole checkpoint"
+
+
+def test_a_failed_rename_other_than_across_devices_is_raised(tmp_path, monkeypatch):
+    run_dir, src, dest = _setup(tmp_path, "file")
+    real = os.rename
+
+    def rename(a, b):
+        if Path(b).name.endswith(".tmp"):
+            raise PermissionError("denied")
+        return real(a, b)
+
+    monkeypatch.setattr(_sweep.os, "rename", rename)
+    with pytest.raises(PermissionError, match="denied"):
+        place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert src.read_text() == "whole checkpoint"
+    assert sorted(p.name for p in dest.parent.iterdir()) == []
