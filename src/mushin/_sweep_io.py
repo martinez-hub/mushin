@@ -649,16 +649,28 @@ def carry_provenance(source, dest) -> None:
     Never raises an ``OSError``: a record of where a result came from is not
     worth the result."""
     src = Path(source) / PROVENANCE_FILE
-    dst = Path(dest) / PROVENANCE_FILE
     try:
-        if os.path.samefile(src.parent, dst.parent):
+        if os.path.samefile(src.parent, dest):
             return  # reused in its own dir, where its record is
     except OSError:
         pass  # one of the two is gone: not the same dir
+    place_provenance(dest, read_provenance_text(source))
+
+
+def read_provenance_text(cell_dir) -> str | None:
+    """The text of ``cell_dir``'s provenance record, or None when it holds
+    none (or none that reads)."""
     try:
-        text = src.read_text(encoding="utf-8")
+        return (Path(cell_dir) / PROVENANCE_FILE).read_text(encoding="utf-8")
     except (OSError, ValueError):
-        text = None  # no record of the result, or none that reads
+        return None
+
+
+def place_provenance(dest, text: str | None) -> None:
+    """Make ``dest``'s provenance record ``text``, or none when it is None
+    (`carry_provenance`, from a record already read). Never raises an
+    ``OSError``."""
+    dst = Path(dest) / PROVENANCE_FILE
     if text is not None:
         try:
             _atomic_write_text(dst, text, mkdir=False)
@@ -673,6 +685,82 @@ def carry_provenance(source, dest) -> None:
             "describe a computation other than the one whose result is "
             "reused there."
         )
+
+
+def publish_cache_entry(entry, metrics: dict[str, Any], record: str | None) -> None:
+    """Publish a ``cache_dir`` entry at ``entry``: the metrics a cell computed
+    and the text of its provenance record (None: the cell has none), whole.
+
+    Both files are written into a dir staged beside ``entry``, which is then
+    renamed to it, so no reader finds one file without the other, nor one
+    computation's metrics beside another's record: two cells of the same key
+    (concurrent sweeps on one ``cache_dir``) each wrote both files in place,
+    and the entry could end up with the metrics of one and the record of the
+    other. An entry already published (one holding its metrics) is kept:
+    either computation's result is the key's, and readers may be reading it.
+    One without metrics (one whose cell failed after it was written, or a
+    computation killed mid-write before this) is set aside and replaced.
+    Raises an ``OSError`` when the entry cannot be published."""
+    import shutil
+
+    entry = Path(entry)
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    stage = entry.with_name(f".{entry.name}.{tag}.tmp")
+    stage.mkdir()
+    try:
+        if record is not None:
+            _atomic_write_text(stage / PROVENANCE_FILE, record, mkdir=False)
+        write_metrics_sidecar(stage, metrics)
+        # Each pass that finds a broken entry sets it aside; a writer that
+        # publishes in between wins, and the next pass keeps its entry.
+        for _ in range(3):
+            try:
+                _while_held(lambda: os.rename(stage, entry))
+                return
+            except OSError:
+                if not entry.exists():
+                    raise  # not a taken name: the rename's own error
+            if read_metrics_sidecar(entry) is not None:
+                return  # published by another cell of this key: kept
+            aside = entry.with_name(f".{entry.name}.{tag}.old")
+            try:
+                _while_held(lambda aside=aside: os.rename(entry, aside))
+            except FileNotFoundError:
+                continue  # another writer set it aside first
+            shutil.rmtree(aside, ignore_errors=True)
+        raise OSError(f"cache entry {entry} kept changing while it was published")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def read_cache_entry(entry) -> tuple[dict, str | None] | None:
+    """The metrics of the ``cache_dir`` entry ``entry`` and the text of its
+    provenance record (None: it has none), read as a pair; None when it
+    holds no metrics that read.
+
+    An entry is published whole (`publish_cache_entry`) and never written in
+    place, so its two files are one computation's while the path names the
+    same entry: the entry's identity is checked before and after both are
+    read, and a pass that saw it replaced reads it again. Taken once, so the
+    record placed in a cell is the one read with its metrics."""
+    entry = Path(entry)
+    for _ in range(3):
+        try:
+            before = os.stat(entry)
+        except OSError:
+            return None
+        metrics = read_metrics_sidecar(entry)
+        if metrics is None:
+            return None
+        record = read_provenance_text(entry)
+        try:
+            after = os.stat(entry)
+        except OSError:
+            return None
+        if (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino):
+            return metrics, record
+    return None
 
 
 def _atomic_write_json(path: Path, payload: Any, as_text: list | None = None) -> str:

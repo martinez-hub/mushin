@@ -3493,9 +3493,9 @@ class _TaskRunner:
         from ._resume import cell_project_record
         from ._sweep_io import (
             METRICS_FILE,
-            carry_provenance,
             combo_key,
-            read_metrics_sidecar,
+            place_provenance,
+            read_cache_entry,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -3564,22 +3564,22 @@ class _TaskRunner:
         # the manifest and an offline load see a normal completed cell.
         cache_key = self._cache_key(chash, deps)
         if cache_key is not None:
-            cache_cell = Path(self.cache_dir) / cache_key
-            cached = read_metrics_sidecar(cache_cell)
-            if cached is not None:
+            entry = read_cache_entry(Path(self.cache_dir) / cache_key)
+            if entry is not None:
+                cached, record = entry
                 combo = self._combo(cfg, self.swept_names)
 
-                def cache_hit(cached=cached, combo=combo):
+                def cache_hit(cached=cached, record=record, combo=combo):
                     # 'running' first, as for a reuse (`_reuse`): the dir may
                     # hold another cell's completed record, which a kill
                     # between the two files must not leave beside this
                     # cell's result.
                     write_status(cwd, status="running", combo=combo, attempt=1)
-                    # The record of the run that computed the result, from the
-                    # entry; an entry from before entries held one has none,
-                    # and the dir then keeps none either, rather than an
-                    # earlier computation's.
-                    carry_provenance(cache_cell, cwd)
+                    # The record of the run that computed the result, read
+                    # from the entry with its metrics; an entry from before
+                    # entries held one has none, and the dir then keeps none
+                    # either, rather than an earlier computation's.
+                    place_provenance(cwd, record)
                     written = write_metrics_sidecar(cwd, cached)
                     write_status(
                         cwd,
@@ -4402,7 +4402,8 @@ class _TaskRunner:
         from ._sweep_io import (
             METRICS_FILE,
             PROVENANCE_FILE,
-            carry_provenance,
+            publish_cache_entry,
+            read_provenance_text,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -4629,19 +4630,17 @@ class _TaskRunner:
                 cache_key = self._cache_key(chash, deps)
                 if cache_key is not None:
                     try:
-                        cache_cell = Path(self.cache_dir) / cache_key
-                        cache_cell.mkdir(parents=True, exist_ok=True)
                         # With the record of the computation that made it,
                         # which a hit carries into its cell's dir: a cell's
                         # record describes its result, wherever it came from.
-                        # A cell that wrote none leaves the entry none. Before
-                        # the metrics file, whose presence makes the entry a
-                        # hit, so no hit takes the entry without its record.
-                        if has_record:
-                            carry_provenance(cwd, cache_cell)
-                        else:
-                            remove_sidecar(cache_cell / PROVENANCE_FILE)
-                        write_metrics_sidecar(cache_cell, metrics)
+                        # A cell that wrote none leaves the entry none.
+                        # Published whole, so no hit takes the metrics
+                        # without their record, nor another computation's.
+                        publish_cache_entry(
+                            Path(self.cache_dir) / cache_key,
+                            metrics,
+                            read_provenance_text(cwd) if has_record else None,
+                        )
                     except OSError:
                         pass
             write_status(
