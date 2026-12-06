@@ -396,7 +396,9 @@ list of values, and every combination is one cell.
   inside a list or dict, and its job reads that text back. A field typed as
   it (`data: Path`, `color: Color` in a dataclass config) makes the value
   again: the task receives the `Path` or the member, and the dataset labels
-  the cell by its text (`"a"`, `"Color.RED"`). An untyped key, which every
+  the cell by its text (`"a"`, `"Color.RED"`). A field of another type
+  converts it as it would the value itself (a `str` field receives a `Path`
+  as its text, as it does an int). An untyped key, which every
   `@mushin.sweep` config's is, would hand the task the text instead, so
   `run()` refuses such a value before launch, in a dry run too, as it does
   one whose text its field does not take (a `StrEnum`, written as its value,

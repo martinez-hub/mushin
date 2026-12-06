@@ -975,12 +975,49 @@ def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
     return [_job_value(job_cfg, at, v) for v in values]
 
 
+def _same(held: Any, value: Any) -> bool:
+    """Whether ``held``, what a job's config holds, is ``value``, by ``==``.
+    A user's ``__eq__`` may raise for an operand it does not expect (a str
+    where it reads an attribute), and an array gives no plain answer: either
+    is not the value."""
+    try:
+        return bool(held == value)
+    except Exception:  # noqa: BLE001 - a user's `__eq__`: not the value
+        return False
+
+
+def _held_at(value: Any, path: tuple) -> Any:
+    """`_at`, or ``_NOT_TAKEN`` where ``value`` has no ``path`` (a key or an
+    index it lacks, a scalar where the path goes on)."""
+    if value is _NOT_TAKEN:
+        return _NOT_TAKEN
+    try:
+        return _at(value, path)
+    except (KeyError, IndexError, TypeError):
+        return _NOT_TAKEN
+
+
+def _without_plugins(overrides: list[str]) -> list[str]:
+    """``overrides`` without the launcher's (`_without_launcher`) and the
+    sweeper's (its choice, ``sweeper=`` or a raw ``hydra/sweeper=``, and its
+    fields, ``hydra.sweeper.*``): neither types a task field, and either may
+    name a plugin that is not installed here, where a dry run previews."""
+    kept = []
+    for o in _without_launcher(overrides):
+        key, _ = _override_choice(o)
+        if key in ("hydra/sweeper", "hydra.sweeper") or key.startswith(
+            "hydra.sweeper."
+        ):
+            continue
+        kept.append(o)
+    return kept
+
+
 def _refuse_values_as_text(
     cfg: Any,
     as_text: dict[str, tuple[int, list[Any], bool]],
     launch_overrides: list[str],
     *,
-    launcher: str | None,
     to_dictconfig: bool,
     config_name: str,
     job_name: str,
@@ -988,8 +1025,8 @@ def _refuse_values_as_text(
 ) -> None:
     """Refuse, before launch, a keyword's value that holds a leaf run()
     writes as its text (`_text_leaves`: a ``Path``, an ``Enum``, any object
-    but None, a bool, an int, a float or a str) where its job would not read
-    the text back as an equal value. ``as_text`` is run()'s (``{name: (its
+    but None, a bool, an int, a float or a str) where its job would not
+    receive what the value is. ``as_text`` is run()'s (``{name: (its
     override's index in launch_overrides, the values its jobs are given,
     swept or not)}``).
 
@@ -997,81 +1034,113 @@ def _refuse_values_as_text(
     (``p: Path``) makes the value of the text again, as the task receives
     it, where an untyped key (every `mushin.sweep` config's) keeps the text,
     so a swept ``Path`` reached its task as a str and an object as its
-    ``str()``, unseen, and a coordinate named a value no cell ran with. The
-    config is composed as `launch` composes it, without these keys'
-    overrides, which each value is then written over as its job writes it
-    (`_job_value`). A config group's override names an option, not a value,
-    and a swept group picks what lies under it in each job, so a value
-    written as text there is refused too: its text is what to pass."""
+    ``str()``, unseen, and a coordinate named a value no cell ran with. Each
+    value's text is written over its key as its job writes it
+    (`_job_value`), and a leaf passes where the config then holds the value,
+    or what its field makes of the value itself, as a ``str`` field makes
+    ``'/data/a'`` of a ``Path`` (and ``'1'`` of an int): the field's type,
+    not run()'s text, decides that.
+
+    A config group's override names an option, and a swept group picks what
+    lies under it in each job, which the config composed here does not
+    hold: a leaf there passes only where its text reads back as the value
+    on its own (a ``StrEnum``, written as its str, an ``IntEnum``, as its
+    int, which are that str's or int's override), and is refused otherwise.
+
+    The config is composed without these keys' overrides, and first without
+    the launcher's and the sweeper's, which type no task field and may name
+    a plugin not installed here, then as `launch` composes it. One that
+    composes neither way fails in `launch` too, from the same inputs, so
+    nothing is judged: `launch` raises Hydra's own error, and a dry run
+    previews, as `run()`'s guard on values that reach the task as one
+    leaves it (round 14, M6; round 15, N1)."""
+    from hydra.errors import HydraException
     from omegaconf import DictConfig, ListConfig, OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
 
     written_at = {at for at, _, _ in as_text.values()}
-    try:
-        # Routed to mushin's launchers, as `launch` is: their config holds
-        # fields the submitit plugin's does not (`cells_per_job`).
-        master, groups, swept_groups = _composed_for_launch(
-            cfg,
-            _route_to_mushin_launchers(
-                [o for i, o in enumerate(launch_overrides) if i not in written_at]
-            ),
-            list(as_text),
-            to_dictconfig=to_dictconfig,
-            config_name=config_name,
-            job_name=job_name,
-            version_base=version_base,
-        )
-    except Exception as e:
-        # It fails where `launch` would, and says so as launch does.
-        amended = _with_launcher_hint(e, launcher)
-        if amended is not None:
-            raise amended from e
-        raise
+    kept = [o for i, o in enumerate(launch_overrides) if i not in written_at]
+    attempts = [_without_plugins(kept)]
+    # Routed to mushin's launchers, as `launch` is: their config holds
+    # fields the submitit plugin's does not (`cells_per_job`).
+    if _route_to_mushin_launchers(kept) != attempts[0]:
+        attempts.append(_route_to_mushin_launchers(kept))
+    composed = None
+    for tried in attempts:
+        try:
+            composed = _composed_for_launch(
+                cfg,
+                tried,
+                list(as_text),
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
+            break
+        except (HydraException, OmegaConfBaseException):
+            continue
+    if composed is None:
+        return
+    master, groups, swept_groups = composed
+    # A group these keys sweep, whose override the compose left out.
+    swept_groups = swept_groups | {
+        name for name, (_, _, swept) in as_text.items() if swept and name in groups
+    }
+
+    def as_held(value: Any) -> Any:
+        if isinstance(value, (DictConfig, ListConfig)):
+            return OmegaConf.to_container(value, resolve=False)
+        return value
+
     for name, (_, values, swept) in as_text.items():
+        group = next(
+            (g for g in sorted(swept_groups) if name.startswith(f"{g}.")), None
+        )
         for value in values:
             leaves = list(_text_leaves(value))
             if not leaves:
                 continue
             text = _to_override_element(value)
-            if name in groups:
-                raise TypeError(
-                    f"`{name}` is a config group, whose override names one of "
-                    f"its options: pass the option's name as a str, not "
-                    f"{value!r}."
-                )
-            group = next(
-                (g for g in sorted(swept_groups) if name.startswith(f"{g}.")), None
-            )
-            if group is not None:
-                raise TypeError(
-                    f"`{name}` lies under the config group `{group}`, which this "
-                    "run sweeps, so run() cannot tell what its job makes of "
-                    f"{leaves[0][1]!r}, written as its text {text!r}: each job's "
-                    "option types what lies under the group. Pass the text: a "
-                    "typed field reads it back as the value."
-                )
             read = _job_read(text)
-            if read is _UNPARSED:
-                got: Any = _NOT_TAKEN
-            else:
-                # The key's own part of the config, copied for each value: a
-                # list or a dict merges into what the key holds, as in its job.
-                base, at = _key_apart(master, name)
-                got = _job_value(copy.deepcopy(base), at, read)
-            if isinstance(got, (DictConfig, ListConfig)):
-                got = OmegaConf.to_container(got, resolve=False)
+            if name in groups or group is not None:
+                # Judged by its text alone: no config here types it.
+                unread = [
+                    (path, leaf)
+                    for path, leaf in leaves
+                    if not _same(_held_at(read, path), leaf)
+                ]
+                if unread and name in groups:
+                    raise TypeError(
+                        f"`{name}` is a config group, whose override names one "
+                        "of its options: pass the option's name as a str, not "
+                        f"{value!r}."
+                    )
+                if unread:
+                    raise TypeError(
+                        f"`{name}` lies under the config group `{group}`, which "
+                        "this run sweeps, so run() cannot tell what its job "
+                        f"makes of {unread[0][1]!r}, written as its text "
+                        f"`{text}`: each job's option types what lies under the "
+                        "group. Pass the text: a typed field reads it back as "
+                        "the value."
+                    )
+                continue
+            # The key's own part of the config, copied for each write: a list
+            # or a dict merges into what the key holds, as in its job.
+            base, at = _key_apart(master, name)
+            got = (
+                _NOT_TAKEN
+                if read is _UNPARSED
+                else as_held(_job_value(copy.deepcopy(base), at, read))
+            )
+            given = as_held(_job_value(copy.deepcopy(base), at, value))
             for path, leaf in leaves:
-                held = got
-                if got is not _NOT_TAKEN:
-                    try:
-                        held = _at(got, path)
-                        same = bool(held == leaf)
-                    except (KeyError, IndexError, TypeError, ValueError):
-                        # Not there (a key or an index the job's value
-                        # lacks, a leaf where it holds a scalar), or no plain
-                        # answer to `==` (an array's): not the value.
-                        same = False
-                    if same:
-                        continue
+                held = _held_at(got, path)
+                if held is not _NOT_TAKEN and (
+                    _same(held, leaf) or _same(_held_at(given, path), held)
+                ):
+                    continue
                 raise TypeError(
                     _as_text_refusal(name, value, swept, path, leaf, text, held)
                 )
@@ -7644,7 +7713,6 @@ class BaseWorkflow:
                 self.eval_task_cfg,
                 as_text,
                 launch_overrides,
-                launcher=launcher,
                 to_dictconfig=to_dictconfig,
                 config_name=config_name,
                 job_name=job_name,

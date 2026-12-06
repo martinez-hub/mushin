@@ -1023,10 +1023,12 @@ def test_a_str_enum_its_enum_field_does_not_take_is_refused(tmp_path):
     assert not (tmp_path / "s").exists()
 
 
-def test_a_number_of_another_type_its_field_does_not_read_back_is_refused(tmp_path):
+def test_a_number_its_field_does_not_take_as_text_is_refused(tmp_path):
     """A Fraction is written as its text, '1/2', which a float field does
-    not take, and a Decimal as '0.1', which it reads as a float unequal to
-    the Decimal: neither reaches the task as passed."""
+    not take: its job failed. A Decimal is written as '0.1', which a float
+    field reads as the float 0.1, not equal to the Decimal (nor does the
+    field take the Decimal itself), and an untyped key as the str '0.1':
+    each is refused before launch."""
     from decimal import Decimal
     from fractions import Fraction
 
@@ -1040,7 +1042,12 @@ def test_a_number_of_another_type_its_field_does_not_read_back_is_refused(tmp_pa
         _Received(_FloatField).run(
             x=multirun([Decimal("0.1")]), working_dir=tmp_path / "s"
         )
+    with pytest.raises(
+        TypeError, match=r"Decimal\('0\.1'\), which would reach the task as '0\.1':"
+    ):
+        _Received().run(x=multirun([Decimal("0.1")]), working_dir=tmp_path / "s")
     assert not (tmp_path / "s").exists()
+    assert CALLS == []
 
 
 def test_a_value_its_untyped_key_reads_back_equal_runs(tmp_path):
@@ -1110,4 +1117,121 @@ def test_a_collection_is_refused_with_its_items_as_a_list(tmp_path):
         _Received().run(x=multirun([{1, 2}]), working_dir=tmp_path / "s")
     with pytest.raises(TypeError, match=r"\(`value\.decode\(\)`\)"):
         _Received().run(x=multirun([b"ab"]), working_dir=tmp_path / "s")
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_field_that_converts_the_value_itself_runs(tmp_path):
+    """A field's type, not run()'s text, decides what the task receives: a
+    `str` field makes '/data/a' of `Path("/data/a")`, as it makes '1' of 1,
+    written as text or not.
+
+    Regression: found in review of the check of values written as text,
+    which refused it, as an untyped key's text."""
+    wf = _Received(_StrField)
+    wf.run(x=multirun([Path("/data/a"), Path("/data/b")]), working_dir=tmp_path)
+    assert sorted(x for x, _ in CALLS) == ["/data/a", "/data/b"]
+    assert wf.to_xarray()["x"].values.tolist() == ["/data/a", "/data/b"]
+
+
+class _Size(enum.StrEnum):
+    BIG = "big"
+    SMALL = "small"
+
+
+class _Depth(enum.IntEnum):
+    DEEP = 3
+
+
+class _Model(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model):
+        CALLS.append((dict(model), 0))
+        return dict(score=float(model["width"]))
+
+
+@pytest.mark.config_group("model")
+def test_a_str_or_int_enum_written_as_its_plain_value_runs_on_a_group(
+    tmp_path, restore_config_group
+):
+    """A StrEnum is written as its str and an IntEnum as its int: the same
+    override as the plain value's, so it names a config group's option, or
+    sets a key under a swept group, as that value does.
+
+    Regression: found in review of the check of values written as text,
+    which refused every such value there, as one written as its text."""
+    from hydra.core.config_store import ConfigStore
+
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="big", node={"width": 2, "depth": 1})
+    cs.store(group="model", name="small", node={"width": 1, "depth": 1})
+    config = OmegaConf.create({"model": None})
+    _Model(config).run(
+        model=multirun([_Size.BIG, _Size.SMALL]), working_dir=tmp_path / "a"
+    )
+    assert sorted(m["width"] for m, _ in CALLS) == [1, 2]
+    CALLS.clear()
+    _Model(config).run(model=_Size.BIG, working_dir=tmp_path / "b")
+    assert [m["width"] for m, _ in CALLS] == [2]
+    CALLS.clear()
+    # A key the config holds, under a group the overrides sweep.
+    _Model(OmegaConf.create({"model": {"width": 0, "depth": 1}})).run(
+        overrides=["+model=big,small"],
+        **{"model.depth": _Depth.DEEP},
+        working_dir=tmp_path / "c",
+    )
+    assert sorted((m["width"], m["depth"]) for m, _ in CALLS) == [(1, 3), (2, 3)]
+
+
+@pytest.mark.parametrize(
+    "plugin",
+    [
+        pytest.param(dict(launcher="rq"), id="launcher"),
+        pytest.param(dict(sweeper="no_such_sweeper"), id="sweeper"),
+    ],
+)
+def test_a_dry_run_of_a_value_written_as_text_previews_without_its_plugin(
+    tmp_path, plugin
+):
+    """A launcher or sweeper types no task field: the check of values
+    written as text composes without it, so a sweep previewed where its
+    plugin is not installed (a cluster sweep on a laptop) previews, as a
+    sweep of plain values does.
+
+    Regression: found in review of that check, which composed with them and
+    raised Hydra's MissingConfigException in a dry run."""
+    try:
+        import hydra_plugins.hydra_rq_launcher  # noqa: F401
+
+        pytest.skip("hydra-rq-launcher installed; missing-plugin path unreachable")
+    except ImportError:
+        pass
+    preview = _Received(_PathField).run(
+        x=multirun([Path("a"), Path("b")]), working_dir=tmp_path, dry_run=True, **plugin
+    )
+    assert preview["num_cells"] == 2
+    assert CALLS == []
+
+
+def test_an_object_whose_equality_raises_is_refused_as_not_the_value(tmp_path):
+    """A user's `__eq__` may raise for the text the job holds (reading an
+    attribute a str lacks): that is not the value, and run() says so.
+
+    Regression: found in review: the AttributeError escaped from run()."""
+
+    class Named:
+        def __init__(self, name):
+            self.name = name
+
+        def __eq__(self, other):
+            return self.name == other.name
+
+        __hash__ = object.__hash__
+
+        def __str__(self):
+            return self.name
+
+    with pytest.raises(TypeError, match=r"would reach the task as 'a'"):
+        _Received().run(
+            x=multirun([Named("a")]), working_dir=tmp_path / "s", dry_run=True
+        )
     assert not (tmp_path / "s").exists()
