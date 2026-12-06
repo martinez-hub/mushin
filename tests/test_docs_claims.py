@@ -571,6 +571,71 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
 
 
+def test_the_concepts_page_says_how_each_task_predicts():
+    """docs/concepts.md's task table describes each default predict_fn.
+
+    Regression: the seventh docs audit. The segmentation row said the softmax
+    ran "over spatial dims"; it runs over the class dim (1), and the argmax
+    then picks one class per pixel."""
+    import torch
+
+    from mushin.benchmark import get_task
+
+    flat = " ".join((ROOT / "docs" / "concepts.md").read_text().split())
+    assert "| softmax over the class dim, argmax per pixel |" in flat
+    assert "| softmax over the last dim, argmax |" in flat
+
+    logits = torch.randn(2, 3, 4, 5)
+    preds, probs = get_task("segmentation").predict_fn(lambda x: x, logits)
+    torch.testing.assert_close(probs.sum(dim=1), torch.ones(2, 4, 5))
+    assert torch.equal(preds, logits.argmax(dim=1))
+
+    logits = torch.randn(6, 3)
+    preds, probs = get_task("classification").predict_fn(lambda x: x, logits)
+    torch.testing.assert_close(probs.sum(dim=-1), torch.ones(6))
+    assert torch.equal(preds, logits.argmax(dim=-1))
+
+
+def test_the_concepts_page_names_each_entry_points_default_test():
+    """docs/concepts.md and the statistics guide say which test each entry point
+    defaults to; the LLM comparisons default to Welch, the rest to Wilcoxon."""
+    import inspect
+
+    from mushin import Study
+    from mushin.benchmark import compare, compare_methods
+    from mushin.llm import compare_llms, compare_scores
+
+    for fn in (compare, compare_methods, Study):
+        assert inspect.signature(fn).parameters["test"].default == "wilcoxon"
+    for fn in (compare_llms, compare_scores):
+        assert inspect.signature(fn).parameters["test"].default == "welch"
+
+    concepts = " ".join((ROOT / "docs" / "concepts.md").read_text().split())
+    assert (
+        "`compare`, `compare_methods` and `Study` default to Wilcoxon, the LLM "
+        "comparisons to Welch" in concepts
+    )
+    guide = " ".join(STATISTICS_GUIDE.read_text().split())
+    assert "Default (`compare_llms` and `compare_scores` default to `welch`)" in guide
+
+
+def test_notebook_03_says_where_a_study_fails_without_the_eval_extra():
+    """Notebook 03's requirements note says when `study.run()` fails without the
+    `eval` extra; `tests/test_lazy_imports.py` checks that it does.
+
+    Regression: the seventh docs audit. It said the failure came when `run()`
+    reached the comparison, after training; it comes as `run()` starts."""
+    import json
+
+    notebook = ROOT / "docs" / "notebooks" / "03_study.ipynb"
+    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+    flat = " ".join("".join(cells[1]["source"]).replace(">", " ").split())
+    assert (
+        "`study.run()` raises an `ImportError` naming `mushin-py[eval]` as it "
+        "starts, before any training." in flat
+    )
+
+
 def _progress_snippet() -> str:
     """The Python the agent guide's command runs to read a run's progress
     line (``python -c "..."``)."""

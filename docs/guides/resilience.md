@@ -133,9 +133,11 @@ reload and `mushin.show` each warn, naming the dir.
 ## Resume: fill only the failed cells
 
 Fix the underlying cause, then re-run against the **same `working_dir`** with
-`resume=True`. mushin reads the prior manifest and short-circuits every cell that
-already `completed` (reusing its cached metrics from disk); only the failed and
-missing cells actually re-execute:
+`resume=True`. mushin reads each cell's own record (`mushin_cell_status.json`,
+written from inside its job, so a run killed before it saved its manifest still
+resumes) and short-circuits every cell that already `completed` (reusing its
+cached metrics from disk); only the failed and missing cells actually
+re-execute:
 
 ```python
 wf = MyWorkflow()
