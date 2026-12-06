@@ -11,11 +11,14 @@ this: **fail-soft** runs, **resume**, and **provenance**.
 
 ## Fail-soft: `on_error="nan"`
 
-By default (`on_error="raise"`) a failing job does not stop the others: Hydra's
-launchers run every cell to its end, and `run()` then re-raises the first failed
-cell's exception instead of returning results (the cells that completed are
-recorded, and a rerun with `resume=True` reuses them). Pass `on_error="nan"`
-instead and mushin returns the results: the failing cell is recorded, its grid
+By default (`on_error="raise"`) a failing job does not stop the others in its
+batch: Hydra's launchers run every job of a batch to its end, and `run()` then
+re-raises the first failed cell's exception instead of returning results (the
+cells that completed are recorded, and a rerun with `resume=True` reuses them).
+A sweep is one batch unless you set `hydra.sweeper.max_batch_size`; then
+Hydra's sweeper raises once the batch holding the failure has run, and the
+batches after it do not run (a rerun with `resume=True` runs them). Pass
+`on_error="nan"` instead and mushin returns the results: the failing cell is recorded, its grid
 position becomes `NaN`, a `UserWarning` is emitted, and every other cell
 completes normally.
 
