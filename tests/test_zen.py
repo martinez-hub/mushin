@@ -414,6 +414,67 @@ def test_the_error_pickles_by_its_message():
     assert error.__notes__ == ["a note"]
 
 
+class _SubclassedError(ConfigValidationError):
+    """A user's own kind of the error, at module level so pickle finds it."""
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: ConfigValidationError(), id="no-argument"),
+        pytest.param(lambda: ConfigValidationError("a", "b"), id="two-arguments"),
+        pytest.param(lambda: _SubclassedError("boom"), id="a-subclass"),
+        pytest.param(lambda: validation_error(), id="dual-no-argument"),
+        pytest.param(lambda: validation_error("a", "b"), id="dual-two-arguments"),
+    ],
+)
+def test_the_error_pickles_and_copies_as_itself(make):
+    """Regression: the error pickled by its message through
+    `validation_error`, which takes one, so an error of none or of two could
+    not be copied or unpickled, and a subclass came back as the base class.
+    Only the class made to be hydra-zen's error too needs that (`_by_message`);
+    the rest pickle as any exception does."""
+    import copy
+
+    _hydra_zen()  # so validation_error makes the dual class
+    sent = make()
+    sent.add_note("a note")
+    for back in (
+        pickle.loads(pickle.dumps(sent)),
+        copy.copy(sent),
+        copy.deepcopy(sent),
+    ):
+        assert type(back) is type(sent)
+        assert back.args == sent.args
+        assert back.__notes__ == ["a note"]
+
+
+def test_the_dual_error_unpickles_without_hydra_zen(tmp_path):
+    """The error a job raises while hydra-zen is imported reaches a driver
+    that never imported it as mushin's own, by its message."""
+    from hydra_zen.errors import HydraZenValidationError
+
+    sent = validation_error("boom", "more")
+    assert isinstance(sent, HydraZenValidationError)
+    code = (
+        "import pickle, sys\n"
+        "from mushin._zen import ConfigValidationError\n"
+        "error = pickle.loads(sys.stdin.buffer.read())\n"
+        "assert type(error) is ConfigValidationError, type(error).__mro__\n"
+        "assert 'hydra_zen' not in sys.modules\n"
+        "print(error.args)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        input=pickle.dumps(sent),
+        capture_output=True,
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr.decode()
+    assert done.stdout.decode().strip() == "('boom', 'more')"
+
+
 def test_without_hydra_zen_the_error_is_mushins_alone(tmp_path):
     """A process that never imports hydra-zen gets mushin's error, and
     raising it imports nothing."""
@@ -459,6 +520,81 @@ def test_the_markers_are_mushins_own_lists():
     assert type(swept + [3]) is mushin.multirun
     assert mushin.multirun[int] is not None  # generic, for annotations
     assert pickle.loads(pickle.dumps(swept)) == swept
+
+
+_TAKEN_APART = {
+    "str": ("relu", "character by character", "multirun(['relu'])"),
+    "user-string": (
+        __import__("collections").UserString("relu"),
+        "character by character",
+        "multirun(['relu'])",
+    ),
+    "bytes": (b"ab", "as the integers (97, 98)", "a list of the values"),
+    "bytearray": (bytearray(b"ab"), "as the integers (97, 98)", "a list"),
+    "dict": ({"a": 1, "b": 2}, "by its keys only ('a', 'b')", "multirun(list(d))"),
+    "mapping-proxy": (
+        __import__("types").MappingProxyType({"a": 1}),
+        "by its keys only",
+        "multirun(list(d.values()))",
+    ),
+    "set": ({"a", "b"}, "hash order", "multirun(sorted(values))"),
+    "frozenset": (frozenset({1, 2}), "hash order", "multirun(sorted(values))"),
+}
+
+
+@pytest.mark.parametrize("marker", ["multirun", "hydra_list"])
+@pytest.mark.parametrize("case", sorted(_TAKEN_APART))
+def test_a_marker_refuses_what_it_would_take_apart(marker, case):
+    """Regression: a marker took any iterable, as a ``UserList`` does, so
+    ``multirun("relu")`` swept 'r', 'e', 'l', 'u', a dict swept its keys
+    alone, and a set swept in its hash order, which for strings changes from
+    one process to the next (so a resume's grid did not match its run's)."""
+    values, how, remedy = _TAKEN_APART[case]
+    with pytest.raises(TypeError) as info:
+        getattr(mushin, marker)(values)
+    message = str(info.value)
+    assert message.startswith(f"{marker}() takes a list of the values to ")
+    assert how in message
+    assert remedy.replace("multirun", marker) in message
+
+
+def test_a_dict_may_be_swept_as_one_value():
+    with pytest.raises(TypeError, match=re.escape("or multirun([d]) to sweep the")):
+        mushin.multirun({"a": 1})
+
+
+def test_a_hydra_list_of_a_string_offers_the_string_itself():
+    with pytest.raises(TypeError, match=r"or pass the string itself without"):
+        mushin.hydra_list("relu")
+
+
+@pytest.mark.parametrize("marker", ["multirun", "hydra_list"])
+def test_a_marker_takes_any_ordered_iterable(marker):
+    import collections
+
+    import numpy as np
+
+    make = getattr(mushin, marker)
+    ordered = {"b": 2, "a": 1}
+    for values, expected in [
+        ([1, 2], [1, 2]),
+        ((1, 2), [1, 2]),
+        (range(2), [0, 1]),
+        ((x for x in (1, 2)), [1, 2]),
+        (ordered.keys(), ["b", "a"]),
+        (ordered.values(), [2, 1]),
+        (ordered.items(), [("b", 2), ("a", 1)]),
+        (collections.UserList([1, 2]), [1, 2]),
+        (np.array([1, 2]), [1, 2]),
+        (["relu"], ["relu"]),
+        ([{"a": 1}], [{"a": 1}]),
+        (None, []),
+    ]:
+        assert make(values) == expected
+        assert type(make(values)) is make
+    assert make() == []
+    # hydra-zen's markers, which run() converts, as they are.
+    assert make(getattr(_hydra_zen(), marker)([1, 2])) == [1, 2]
 
 
 class _Sweep(MultiRunMetricsWorkflow):
