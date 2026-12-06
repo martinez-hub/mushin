@@ -134,7 +134,8 @@ def compare(
         ``"holm"`` (default), ``"bonferroni"``, ``"fdr_bh"``
         (Benjamini-Hochberg FDR), or ``"none"`` for raw p-values.
     ignore_index : int or None
-        Label to exclude from segmentation metrics (e.g. a void/boundary class).
+        Target label whose samples the classification and segmentation
+        batteries leave out (e.g. a void/boundary class).
     device : torch.device or None
         Evaluation device; defaults to the device of each model's parameters.
     """
