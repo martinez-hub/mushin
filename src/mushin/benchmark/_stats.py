@@ -315,6 +315,12 @@ _MIN_BOOTSTRAP_UNITS = 20
 _BOOTSTRAP_CELL_BUDGET = 2_000_000
 
 
+#: The start of the warning for a dataset with one seed. `compare_scores`
+#: leaves it out for a single run (1-D scores), whose masked seed columns its
+#: docs describe and whose item-level columns are the comparison.
+_ONE_SEED_WARNING = "one seed per method: "
+
+
 class IncompleteSweepError(RuntimeError):
     """Raised when statistics are requested on a sweep that has failed/missing runs."""
 
@@ -351,7 +357,12 @@ def compare_methods(
     Emits a warning when ``test`` cannot reach ``alpha`` at the dataset's seed
     count for the family of pairs that ``correction`` adjusts (under Holm, the
     three pairs of three methods need a seventh Wilcoxon seed), and when a
-    method is constant across seeds in *every* metric.
+    method is constant across seeds in *every* metric (over the seeds it
+    completed, under ``allow_incomplete``, where one that completed fewer
+    than two in a metric is warned of as such). A method masked in only some
+    metrics is not warned of: its NaN p-values there say so. A dataset with
+    one seed masks every pair, and gets one warning saying so, not one per
+    method.
 
     ``allow_incomplete`` (default ``False``): when ``True``, an incomplete sweep
     is compared anyway (with a warning) instead of raising, computing stats over
@@ -421,6 +432,10 @@ def compare_methods(
 
     rows = []
     constant_metric_count: dict[str, int] = {}  # method -> #metrics it is constant in
+    # method -> how many seeds it completed in each metric it is constant in,
+    # for the warning's diagnosis: identical scores over two or more, or too
+    # few seeds (fewer than two completed, under allow_incomplete).
+    constant_seed_counts: dict[str, list[int]] = {}
     # The family each metric's correction adjusted: masked pairs (NaN p) are
     # outside it, so a constant method shrinks it. The underpowered warning is
     # judged on these after the loop, since with k methods the smallest p-value
@@ -448,6 +463,7 @@ def compare_methods(
         }
         for m in constant:
             constant_metric_count[m] = constant_metric_count.get(m, 0) + 1
+            constant_seed_counts.setdefault(m, []).append(int(completed[m].size))
         recs, pvals = [], []
         for a, b in itertools.combinations(methods, 2):
             va, vb = vals[a], vals[b]
@@ -531,12 +547,50 @@ def compare_methods(
             scope = f" for {noun} " + ", ".join(repr(str(m)) for m in named)
         warnings.warn(head + scope + tail, UserWarning, stacklevel=2)
 
+    # With one seed in the grid every method is "constant", which says nothing
+    # about any of them: one warning for the grid, when it has a pair to mask.
+    if n_seeds < 2:
+        if families and len(methods) > 1:
+            warnings.warn(
+                _ONE_SEED_WARNING + "a seed-based test needs two or more, so "
+                "every comparison is masked (NaN p-value, not significant), not "
+                "tested. Run more seeds to compare the methods.",
+                UserWarning,
+                stacklevel=2,
+            )
     # Warn for methods constant across seeds in *every* metric (they ignore the
     # seed): the seeds are duplicated points, not independent samples.
-    for m in sorted(methods):
+    # Under allow_incomplete a method's completed seeds are counted, not the
+    # grid's: one that completed fewer than two in a metric is not shown to
+    # ignore the seed, it has too few seeds to say anything.
+    for m in sorted(methods) if n_seeds >= 2 else ():
         if families and constant_metric_count.get(m, 0) == len(families):
+            counts = constant_seed_counts[m]
+            if min(counts) < 2:
+                warnings.warn(
+                    f"method {m!r} completed fewer than two seeds in "
+                    + ("every metric" if max(counts) < 2 else "some metrics")
+                    + (
+                        ""
+                        if max(counts) < 2
+                        else ", and scored the same on every seed it completed "
+                        "in the others"
+                    )
+                    + ": a comparison involving it has no sampling distribution "
+                    "and is masked (NaN), not tested.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                continue
+            seeds = (
+                f"all {n_seeds}"
+                if set(counts) == {n_seeds}
+                else f"all {min(counts)}"
+                + ("" if min(counts) == max(counts) else f"-{max(counts)}")
+                + " completed"
+            )
             warnings.warn(
-                f"method {m!r} produced identical scores across all {n_seeds} "
+                f"method {m!r} produced identical scores across {seeds} "
                 "seeds: it is deterministic or ignores the seed, so seed-based "
                 "significance involving it is not meaningful (the seeds are "
                 "duplicated points, not independent samples).",

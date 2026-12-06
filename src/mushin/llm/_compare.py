@@ -22,6 +22,7 @@ from mushin.benchmark._inference import _as_float, _as_float64
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _CORRECTIONS,
+    _ONE_SEED_WARNING,
     _check_correction,
     _check_test,
     check_cluster_labels_present,
@@ -676,7 +677,15 @@ def compare_scores(
     }
     ds = to_dataset(results)
     ds = ds.assign_coords(seed=list(range(next(iter(depths)))))
-    comparisons = compare_methods(ds, test=test, alpha=alpha, correction=correction)
+    with warnings.catch_warnings():
+        if next(iter(depths)) == 1:
+            # A single run: its seed columns are masked as documented, and the
+            # item-level ones are the comparison, so compare_methods' warning
+            # that one seed masks every pair would come with every call.
+            warnings.filterwarnings(
+                "ignore", message=re.escape(_ONE_SEED_WARNING), category=UserWarning
+            )
+        comparisons = compare_methods(ds, test=test, alpha=alpha, correction=correction)
     if item_bootstrap:
         comparisons = _attach_item_bootstrap(
             comparisons,

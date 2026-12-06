@@ -614,3 +614,61 @@ def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
         "resampled eval sets reverse the winner)"
     )
     assert quoted in flat, quoted
+
+
+def _progress_snippet() -> str:
+    """The Python the agent guide's command runs to read a run's progress
+    line (``python -c "..."``)."""
+    text = AGENT_GUIDE.read_text(encoding="utf-8")
+    found = [
+        m.group(1)
+        for m in re.finditer(r'^python -c "(.*)"$', text, flags=re.MULTILINE)
+        if ".progress" in m.group(1)
+    ]
+    assert len(found) == 1, "the agent guide's progress command moved; update this test"
+    return found[0]
+
+
+def test_the_guides_progress_command_runs_before_during_and_after_a_run(tmp_path):
+    """The command an agent polls a run with: it prints ``False`` while the
+    ``working_dir`` does not exist (before the run launches), ``None``
+    while it holds no run's line, and the run's start and whether it
+    finished once it does.
+
+    Regression: the guide said a fresh ``working_dir`` gave ``.progress``
+    None, but `mushin.show` raises FileNotFoundError for a dir that does not
+    exist, and the command, which did not check, raised it."""
+    import subprocess
+    import sys
+
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    code = _progress_snippet()
+    assert "'runs/compare-v1'" in code
+
+    def poll() -> str:
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        # `show` prints the sweep's table first; the command's own line is last.
+        return done.stdout.strip().splitlines()[-1]
+
+    wd = tmp_path / "runs" / "compare-v1"
+    assert poll() == "False"
+    wd.mkdir(parents=True)
+    assert poll() == "None"
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return {"score": float(x)}
+
+    W().run(x=multirun([1, 2]), working_dir=wd)
+    started, finished = poll().strip("()").split(", ")
+    assert re.fullmatch(r"'\d{4}-\d{2}-\d{2}T[\d:.+]+'", started), started
+    assert finished == "True"
