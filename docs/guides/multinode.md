@@ -85,9 +85,10 @@ seed_everything_per_rank(1234)  # each rank: 1234 + global_rank
 
 ## Metrics
 
-`MetricsCallback` writes its output (`fit_metrics.pt` / `test_metrics.pt`, one per
-stage) only on global rank 0, so the N ranks don't clobber the file on a shared
-filesystem; `load_experiment` reads it back as usual.
+`MetricsCallback` writes its output (`fit_metrics.pt`, `validate_metrics.pt`,
+`test_metrics.pt`, one per stage) only on global rank 0, so the N ranks don't
+clobber the file on a shared filesystem; `load_experiment` reads it back as
+usual.
 
 ## Preemption & resume
 

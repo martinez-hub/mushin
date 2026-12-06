@@ -693,8 +693,12 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
        a resume within a coarse mtime tick (1 s on some filesystems) of the
        run before it has launched after it.
 
-    A launch is not read when it is local, from this host, and none of its
-    jobs' processes lives (a killed driver's). A dir is "``n``" by its
+    A launch is not read when it is local, from this host, none of its
+    jobs' processes lives, and no driver still waits on it (a killed or
+    interrupted driver's: `ended_locally`). A launch of ``run(wait=False)``
+    is always read: its file is left for `mushin.collect`, which records
+    the cells whose jobs ended without a record, so until then such a cell
+    is queued, as a SLURM job's is. A dir is "``n``" by its
     `cell_name`, its path under the root, so a nested subdir's dir whose
     last part is ``n`` is not."""
     from collections import Counter, defaultdict
@@ -714,7 +718,7 @@ def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], s
         )
     newest = {}
     for launch in sorted(launches, key=lambda x: (x.mtime_ns, x.path.name)):
-        if not ended_locally(launch):
+        if launch.detached or not ended_locally(launch):
             for cell in launch.cells:
                 newest[cell.num] = (launch, cell)
     if not newest:

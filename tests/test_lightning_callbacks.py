@@ -36,8 +36,10 @@ def test_metrics_callback(testing):
     if testing:
         assert "test_tensor_metric" in metrics
     else:
-        assert "fit_tensor_metric" in metrics
+        # The fit's file holds its validation rounds: training metrics are
+        # not recorded (`test_a_round_records_only_what_it_logged`).
         assert "val_tensor_metric" in metrics
+        assert "fit_tensor_metric" not in metrics
 
     for k, v in metrics.items():
         assert not isinstance(v, torch.Tensor)
@@ -286,3 +288,102 @@ def test_a_subclass_that_fills_train_metrics_keeps_working(before_super):
         cb.on_train_batch_end()
     with _deprecated():
         assert cb.train_metrics == {"loss": [0.25, 0.5]}
+
+
+# --------------------------------------------------------------------------
+# What a round records, on a real fit: what it logged, and nothing else.
+
+
+class _Logs(SimpleLightningModule):
+    """Logs, per epoch: a training metric on_epoch (its epoch) and one
+    on_step, a validation metric (its epoch), one only in epoch 0's
+    validation, and one of the same value every round."""
+
+    def training_step(self, batch, batch_idx):
+        loss = self.loss(batch, self(batch))
+        self.log("train_ep", float(self.current_epoch), on_step=False, on_epoch=True)
+        self.log("train_step", float(batch_idx), on_step=True, on_epoch=False)
+        return loss
+
+    def validation_step(self, batch, batch_idx):
+        loss = self.loss(batch, self(batch))
+        self.log("val_ep", float(self.current_epoch))
+        if self.current_epoch == 0:
+            self.log("only_first", 5.0)
+        self.log("same", 1.0)
+        return loss
+
+    def test_step(self, batch, batch_idx):
+        self.log("test_x", 7.0)
+
+    def test_dataloader(self):
+        return self.val_dataloader()
+
+
+def _trainer(cb, **kwargs):
+    return Trainer(
+        callbacks=[cb],
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+        limit_train_batches=3,
+        limit_val_batches=2,
+        limit_test_batches=2,
+        **kwargs,
+    )
+
+
+def _nan_safe(series):
+    return ["nan" if isinstance(v, float) and math.isnan(v) else v for v in series]
+
+
+def test_a_round_records_only_what_it_logged(tmp_path):
+    """Regression: a fit's rounds held the training metrics too, an epoch
+    metric one epoch late (``train_ep`` read ``[nan, 0, 1]`` against epochs
+    ``[0, 1, 2]``), and a metric only round 0 logged kept its value in
+    rounds 1 and 2. This also pins the Lightning behaviour `_logged` rests
+    on, so a release that changes it fails here."""
+    cb = MetricsCallback(save_dir=tmp_path)
+    module = _Logs()
+    trainer = _trainer(cb, max_epochs=3)
+    trainer.fit(module)
+    fit = torch.load(tmp_path / "fit_metrics.pt")  # torch's defaults
+    assert type(fit) is dict
+    assert set(fit) == {"epoch", "val_ep", "only_first", "same"}
+    assert fit["epoch"] == [0, 1, 2]
+    assert fit["val_ep"] == [0.0, 1.0, 2.0]
+    assert _nan_safe(fit["only_first"]) == [5.0, "nan", "nan"]
+    assert fit["same"] == [1.0, 1.0, 1.0]
+
+    # A test, then a validate, by the same trainer after the fit (at epoch
+    # 3, so no `only_first`): each holds its own metrics.
+    trainer.test(module)
+    assert torch.load(tmp_path / "test_metrics.pt") == {"test_x": [7.0]}
+    trainer.validate(module)
+    validate = torch.load(tmp_path / "validate_metrics.pt")
+    assert validate == {"epoch": [3], "val_ep": [3.0], "same": [1.0]}
+
+
+def test_rounds_every_other_epoch_hold_no_training_metric(tmp_path):
+    """With ``check_val_every_n_epoch=2`` the training metric of the epoch
+    before was read (``train_ep: [0.0, 2.0]`` against ``epoch: [1, 3]``)."""
+    cb = MetricsCallback(save_dir=tmp_path)
+    _trainer(cb, max_epochs=4, check_val_every_n_epoch=2).fit(_Logs())
+    fit = torch.load(tmp_path / "fit_metrics.pt")
+    assert fit["epoch"] == [1, 3]
+    assert fit["val_ep"] == [1.0, 3.0]
+    assert "train_ep" not in fit and "train_step" not in fit
+
+
+def test_a_saved_file_loads_with_torchs_defaults(tmp_path):
+    """The file was the in-memory defaultdict, which ``torch.load``'s
+    default ``weights_only=True`` refuses (torch 2.6 and later); a
+    non-scalar value was a numpy array, refused too."""
+    cb = MetricsCallback(save_dir=tmp_path)
+    trainer = _make_fake_trainer(
+        {"val_acc": torch.tensor(0.5), "per_class": torch.tensor([0.25, 0.75])}
+    )
+    cb.on_validation_end(trainer, _make_fake_module(current_epoch=0))
+    loaded = torch.load(tmp_path / "fit_metrics.pt", weights_only=True)
+    assert loaded == {"epoch": [0], "val_acc": [0.5], "per_class": [[0.25, 0.75]]}

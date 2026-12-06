@@ -32,7 +32,7 @@ def _warn_train_metrics() -> None:
 
 
 class MetricsCallback(Callback):
-    """Saves validation and test metrics stored in `trainer.callback_metrics`.
+    """Saves the metrics each validation and test round logs.
 
     Parameters
     ----------
@@ -47,10 +47,22 @@ class MetricsCallback(Callback):
     -----
     The callback records a round when a validation or test round ends: a fit's
     file holds its validation rounds, and a fit that runs no validation round
-    writes no ``fit_`` file (it warns at the end of the fit). Each file maps a
-    metric's name to its series, one entry per round, NaN for a round that
-    did not log it; the ``fit_`` and ``validate_`` files also hold the epoch
-    of each round as ``epoch``. Under DDP only global rank 0 writes.
+    writes no ``fit_`` file (it warns at the end of the fit). A round holds the
+    metrics logged during it (``self.log`` in ``validation_step``,
+    ``on_validation_epoch_end``, ``test_step`` and the like), not those of
+    training or of an earlier round or stage: Lightning's
+    ``trainer.callback_metrics`` keeps every metric logged so far, and a
+    training metric logged ``on_epoch`` holds there the previous epoch's
+    value while a fit's validation round runs, as Lightning aggregates the
+    epoch after it. To keep training metrics, use a Lightning logger
+    (``CSVLogger`` writes them per epoch) or log the quantity in
+    ``validation_step``.
+
+    Each file is a plain ``dict`` (``torch.load`` reads it with its
+    defaults) mapping a metric's name to its series, one entry per round,
+    NaN for a round that did not log it; the ``fit_`` and ``validate_``
+    files also hold the epoch of each round as ``epoch``. Under DDP only
+    global rank 0 writes.
 
     Examples
     --------
@@ -81,6 +93,9 @@ class MetricsCallback(Callback):
         # were not backfilled for it.
         self._rounds = dict.fromkeys(_STAGE_SERIES, 0)
         self._fit_rounds_at_start = 0
+        # `trainer.callback_metrics` as a round starts: what it holds then
+        # was logged before the round (`_logged`).
+        self._before: dict | None = None
 
     @property
     def train_metrics(self) -> dict:
@@ -137,11 +152,52 @@ class MetricsCallback(Callback):
         self._rounds[stage] = n_rounds + 1
         return stored
 
+    def _start_round(self, trainer: Trainer) -> None:
+        self._before = dict(trainer.callback_metrics)
+
+    def _logged(self, trainer: Trainer) -> dict:
+        """The metrics the round ending now logged: those of
+        ``trainer.callback_metrics`` whose value is not the one it held as
+        the round started (`_start_round`).
+
+        ``callback_metrics`` keeps every metric logged in the trainer's
+        life, so read whole it gave a validation round the training metrics
+        too (a step metric's last value, an epoch metric's value from the
+        epoch before, which Lightning aggregates only after the epoch's
+        validation), a metric of the round before that this one did not log
+        (its old value, not NaN), and a test after a fit the fit's. While a
+        round runs, Lightning merges into it only that round's results, each
+        computed afresh (a new tensor, even for an unchanged value), so a
+        value that is still the object it held at the start was logged
+        before the round. `tests/test_lightning_callbacks.py` pins this on
+        a real fit, so a Lightning release that changes it fails there.
+        Without a start seen (a round driven by hand), every metric is the
+        round's, as before."""
+        before = self._before or {}
+        self._before = None
+        return {
+            k: v for k, v in trainer.callback_metrics.items() if before.get(k) is not v
+        }
+
+    @staticmethod
+    def _portable(value):
+        """A series entry as ``torch.load``'s defaults read it back: a numpy
+        array (a non-scalar tensor's value) as a list, a numpy scalar as a
+        Python number. ``weights_only=True``, the default since torch 2.6,
+        refuses numpy's types, as it refused the defaultdict saved before."""
+        if hasattr(value, "tolist"):
+            return value.tolist()
+        return value
+
     def _save(self, trainer: Trainer, stored, stage: str) -> None:
         # Under (multi-node) DDP every rank fires this callback; only rank 0 writes
         # so N ranks don't clobber the same file on a shared filesystem.
         if trainer.is_global_zero:
-            torch.save(stored, self._get_filename(stage))
+            # A plain dict of lists, not the defaultdict kept in memory.
+            plain = {
+                k: [self._portable(v) for v in series] for k, series in stored.items()
+            }
+            torch.save(plain, self._get_filename(stage))
 
     def on_fit_start(self, trainer: Trainer, pl_module: LightningModule):
         self._fit_rounds_at_start = self._rounds["fit"]
@@ -161,16 +217,23 @@ class MetricsCallback(Callback):
                 "(a val_dataloader, limit_val_batches > 0) to record its metrics."
             )
 
+    def on_validation_start(self, trainer: Trainer, pl_module: LightningModule):
+        self._start_round(trainer)
+
+    def on_test_start(self, trainer: Trainer, pl_module: LightningModule):
+        self._start_round(trainer)
+
     def on_validation_end(self, trainer: Trainer, pl_module: LightningModule):
         # Make sure PL is not doing its sanity check run
         if trainer.sanity_checking:
+            self._before = None
             return
         # A standalone `trainer.validate(...)` fires this same hook; route it
         # to its own series/file so it can't masquerade as fit-stage history.
         fn = getattr(getattr(trainer, "state", None), "fn", None)
         stage = "validate" if str(getattr(fn, "value", fn)) == "validate" else "fit"
-        stored = self._record(stage, trainer.callback_metrics, pl_module.current_epoch)
+        stored = self._record(stage, self._logged(trainer), pl_module.current_epoch)
         self._save(trainer, stored, stage)
 
     def on_test_end(self, trainer: Trainer, pl_module: LightningModule):
-        self._save(trainer, self._record("test", trainer.callback_metrics), "test")
+        self._save(trainer, self._record("test", self._logged(trainer)), "test")
