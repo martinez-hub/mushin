@@ -252,8 +252,10 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
         ]
     )
     # pytest's own handlers are on the root logger too, as the test found it;
-    # the one the test added is a NullHandler (pytest's is a subclass).
-    (root,) = [line for line in leaky_run.outlines if "  logging: root: " in line]
+    # the one the test added is a NullHandler (pytest's is a subclass). The
+    # teardown error prints the line, and with CI set (as on GitHub's runners)
+    # the short summary repeats the whole message: one line, maybe twice.
+    (root,) = {line for line in leaky_run.outlines if "  logging: root: " in line}
     was, now = (
         side.split("handlers=[")[1].split("]")[0].split(", ")
         for side in root.split(" -> ")
