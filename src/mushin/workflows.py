@@ -2474,6 +2474,28 @@ _MUSHIN_SUBMITIT = {
 }
 
 
+def _launcher_config_overrides(launcher_config: Mapping[str, Any]) -> list[str]:
+    """The ``hydra.launcher.*`` overrides for ``run()``'s ``launcher_config``,
+    so callers never hand-roll them: values serialized like sweep elements
+    (numbers and booleans bare, strings quoted so a ``,`` or ``=`` inside one
+    cannot re-split it)."""
+    overrides = []
+    for k, v in launcher_config.items():
+        value = _to_override_element(v)
+        if not isinstance(v, Mapping):
+            overrides.append(f"hydra.launcher.{k}={value}")
+            continue
+        # A plain override merges a mapping into the field's node, which is
+        # struct, so a key the node lacks failed the launch: each of
+        # `additional_parameters`' (its default is empty). `++` merges any
+        # key, but would also add a field the launcher lacks, which some
+        # launchers ignore (joblib's): the plain override of an empty mapping
+        # first merges nothing and refuses such a field with Hydra's error.
+        overrides.append(f"hydra.launcher.{k}={{}}")
+        overrides.append(f"++hydra.launcher.{k}={value}")
+    return overrides
+
+
 def _route_to_mushin_launchers(overrides: list[str]) -> list[str]:
     """``overrides`` with the submitit plugin's launcher choice swapped for
     mushin's launcher of the same kind, which waits on every job and returns a
@@ -5170,8 +5192,10 @@ class BaseWorkflow:
         >>>
         >>> wf = WorkFlow()
         >>> wf.run(foo=hydra_list(["val"]), bar=multirun(["a", "b"]), apple=1)
-        >>> wf.multirun_task_overrides
-        {'foo': ['val'], 'bar': multirun(['a', 'b']), 'apple': 1}
+        >>> wf.multirun_task_overrides  # bar's value is a multirun
+        {'foo': ['val'], 'bar': ['a', 'b'], 'apple': 1}
+        >>> type(wf.multirun_task_overrides["bar"]).__name__
+        'multirun'
         """
         if not self._multirun_task_overrides:
             self._received_elements = {}
@@ -6020,8 +6044,12 @@ class BaseWorkflow:
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
-            ``scontrol`` gives no answer it can read. Where those jobs cannot
-            be checked (no ``scontrol``), it warns and runs.
+            ``scontrol`` gives no answer it can read or the jobs were sent to
+            other clusters (``--clusters``). Where those jobs cannot be
+            checked (no ``scontrol``, or a ``"submitit_local"`` run of
+            another host), it warns and runs, unless they are a ``wait=False``
+            run's not yet collected: that is a ``RuntimeError``, since running
+            would replace the ``multirun.yaml`` that `mushin.collect` reads.
 
         sweeper: str | None (default: None)
             The configuration name of the Hydra Sweeper to use (i.e., the override for
@@ -6034,7 +6062,8 @@ class BaseWorkflow:
         launcher_config: Mapping[str, Any] | None (default: None)
             Fields for the selected ``launcher``, applied as
             ``hydra.launcher.<key>=<value>`` overrides: no hand-rolled
-            strings. Pair with `mushin.slurm` for cells that each run as
+            strings. A mapping value (``additional_parameters={"requeue":
+            True}``) is merged into the field, whatever keys it has. Pair with `mushin.slurm` for cells that each run as
             one SLURM job, e.g. ``run(launcher="submitit_slurm",
             launcher_config=mushin.slurm(gpus=1, partition="gpu"))``, or
             with `mushin.submitit_slurm_config` for DDP cells, a task per GPU.
@@ -6299,13 +6328,7 @@ class BaseWorkflow:
                     f"several cells per job; launcher={launcher!r} has no such "
                     "field."
                 )
-            # Emit the `hydra.launcher.*` overrides so callers never hand-roll
-            # them (values serialized like sweep elements: numbers/bools bare,
-            # strings quoted so ',' or '=' inside a value cannot re-split).
-            launch_overrides.extend(
-                f"hydra.launcher.{k}={_to_override_element(v)}"
-                for k, v in launcher_config.items()
-            )
+            launch_overrides.extend(_launcher_config_overrides(launcher_config))
             tasks = _tasks_per_cell(launcher_config)
             if max_total_seconds is not None and tasks > 1:
                 # Each task disables the budget for itself and says so in its
@@ -9793,8 +9816,12 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
-            ``scontrol`` gives no answer it can read. Where those jobs cannot
-            be checked (no ``scontrol``), it warns and runs.
+            ``scontrol`` gives no answer it can read or the jobs were sent to
+            other clusters (``--clusters``). Where those jobs cannot be
+            checked (no ``scontrol``, or a ``"submitit_local"`` run of
+            another host), it warns and runs, unless they are a ``wait=False``
+            run's not yet collected: that is a ``RuntimeError``, since running
+            would replace the ``multirun.yaml`` that `mushin.collect` reads.
 
         sweeper: str | None (default: None)
             The configuration name of the Hydra Sweeper to use (i.e., the override for
@@ -9807,7 +9834,8 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
         launcher_config: Mapping[str, Any] | None (default: None)
             Fields for the selected ``launcher``, applied as
             ``hydra.launcher.<key>=<value>`` overrides: no hand-rolled
-            strings. Pair with `mushin.slurm` for cells that each run as
+            strings. A mapping value (``additional_parameters={"requeue":
+            True}``) is merged into the field, whatever keys it has. Pair with `mushin.slurm` for cells that each run as
             one SLURM job, e.g. ``run(launcher="submitit_slurm",
             launcher_config=mushin.slurm(gpus=1, partition="gpu"))``, or
             with `mushin.submitit_slurm_config` for DDP cells, a task per GPU.
