@@ -256,6 +256,18 @@ def test_a_lazy_first_set_variable_is_allowed_only_when_first_set():
     assert removed == [("os.environ", name, "/a", _MISSING)]
 
 
+def test_mkdocs_materials_notice_variable_may_be_set_or_overwritten():
+    """mkdocs-material writes 'true' over the value it finds. Regression: the
+    guard allowed it only where the variable was unset, so a contributor who
+    set it to '1', as material's notice says to, got an error from each
+    docs test that first loaded the theme."""
+    name = "NO_MKDOCS_2_WARNING"
+    unset, set_by_hand = _snapshot(), _snapshot(**{"os.environ": {name: "1"}})
+    by_material = _snapshot(**{"os.environ": {name: "true"}})
+    assert leaks(unset, by_material) == []
+    assert leaks(set_by_hand, by_material) == []
+
+
 def test_hydras_own_resolvers_may_be_registered_and_replaced():
     def resolver():
         return 1

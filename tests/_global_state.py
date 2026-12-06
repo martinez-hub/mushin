@@ -59,6 +59,14 @@ ENVIRON_ALLOWED: dict[str, Allowed] = {
         "after the test",
         ("pytest",),
     ),
+    "NO_MKDOCS_2_WARNING": Allowed(
+        "mkdocs-material sets it to 'true' when its theme is first imported, "
+        "so that its notice prints once (material/templates/__init__.py), "
+        "whatever it was: where it was set to '1', as that notice says to "
+        "set it, it changes too. The docs tests load the theme through "
+        "mkdocs's config",
+        ("material.templates",),
+    ),
 }
 
 #: Environment variables a test may leave set where they were unset (and
@@ -91,12 +99,6 @@ ENVIRON_SET_ALLOWED: dict[str, Allowed] = {
         "Lightning sets it when imported, which mushin does lazily "
         "(lightning_fabric/__init__.py)",
         ("lightning_fabric",),
-    ),
-    "NO_MKDOCS_2_WARNING": Allowed(
-        "mkdocs-material sets it when its theme is first imported, so that "
-        "its notice prints once (material/templates/__init__.py); the docs "
-        "tests load the theme through mkdocs's config",
-        ("material.templates",),
     ),
     "PYDEVD_USE_FRAME_EVAL": Allowed(
         "debugpy sets it, where it is unset, when imported "
