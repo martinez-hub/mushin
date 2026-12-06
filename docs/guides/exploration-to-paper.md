@@ -20,11 +20,13 @@ defend.
 ## Phase 1: explore fast
 
 In exploration you want to cover a lot of configurations cheaply and throw most
-of them away. Four options make that cheap:
+of them away. Five options make that cheap:
 
 - **`sample=K`** runs a random `K`-cell subset of the grid instead of all of it,
   so you can probe a wide space for the price of a handful of runs. The subset is
-  deterministic and resume-safe.
+  deterministic (set `sample_seed=` for another). `sample=` and `resume=True`
+  cannot be combined; a later `resume=True` run without `sample=` keeps the
+  sampled cells and runs the rest of the grid.
 - **`cache_dir=`** is a content-addressed cache shared across directories: a cell
   you already computed (same config, same task code) is reused instead of
   recomputed, even in a brand-new `working_dir`. Refining a coarse grid into a
