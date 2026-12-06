@@ -519,6 +519,17 @@ def test_a_marker_that_cannot_be_locked_is_not_left(tmp_path, monkeypatch):
             with _jobs.waiting_on(path):
                 assert not marker.exists() and _jobs.ended_locally(read)
 
+        # Interrupted while it waits for the lock: no marker is left either.
+        def interrupted(fd, operation):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(
+            _jobs, "fcntl", types.SimpleNamespace(flock=interrupted, LOCK_EX=2)
+        )
+        with pytest.raises(KeyboardInterrupt), _jobs.waiting_on(path):
+            pass
+        assert not marker.exists()
+
 
 @posix
 def test_a_process_table_that_cannot_be_read_counts_as_running(tmp_path, monkeypatch):
