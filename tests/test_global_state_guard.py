@@ -486,6 +486,52 @@ def test_without_the_option_no_allowance_is_judged(allowances_run):
     assert result.ret == pytest.ExitCode.OK
 
 
+_OVERWRITES_TESTS = """
+import os
+
+
+def test_writes_what_the_variable_holds():
+    os.environ["MUSHIN_GUARD_HELD"] = "true"
+
+
+def test_writes_over_the_variable():
+    os.environ["MUSHIN_GUARD_OVERWRITTEN"] = "true"
+"""
+
+
+def test_a_variable_that_already_held_what_is_written_over_it_is_not_stale(
+    allowances_run, pytester, monkeypatch
+):
+    """mkdocs-material writes 'true' over `NO_MKDOCS_2_WARNING`, whatever it
+    holds. Set to 'true' before the session, it never changes, so its
+    allowance never fires: that is not stale. Set to '1', it changes, and
+    the allowance fires as before.
+
+    Regression: an allowance of `ENVIRON_ALLOWED` was judged in every run
+    that imported its module, so such a run reported it stale."""
+    monkeypatch.setenv("MUSHIN_GUARD_HELD", "true")
+    monkeypatch.setenv("MUSHIN_GUARD_OVERWRITTEN", "1")
+    tests = pytester.path / "tests"
+    conftest = tests / "conftest.py"
+    conftest.write_text(
+        conftest.read_text(encoding="utf-8")
+        + "guard.ENVIRON_ALLOWED.update(\n"
+        + "    MUSHIN_GUARD_HELD=guard.Allowed('written over', ('json',)),\n"
+        + "    MUSHIN_GUARD_OVERWRITTEN=guard.Allowed('written over', ('json',)),\n"
+        + ")\n",
+        encoding="utf-8",
+    )
+    (tests / "test_overwrites.py").write_text(_OVERWRITES_TESTS, encoding="utf-8")
+    result = allowances_run("--check-allowances")
+    result.assert_outcomes(passed=4)
+    stale = [
+        line.strip() for line in result.outlines if line.startswith("  os.environ")
+    ]
+    assert stale == ["os.environ (set where unset): MUSHIN_GUARD_STALE"], (
+        result.outlines
+    )
+
+
 # A test of the guard, as those above are: it judges snapshots it made up,
 # in which the stale allowance excuses a change, in the run's own process.
 _JUDGES_SNAPSHOTS = """

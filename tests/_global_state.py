@@ -523,6 +523,11 @@ def _judged() -> dict[str, list[str]]:
             if registry == "ConfigStore":
                 appeared = any(path.startswith(key) for path in after - before)
             elif registry == "os.environ":  # changed by pytest at every test
+                # One set before the session may already hold what its
+                # library writes over it (mkdocs-material's 'true'), so it
+                # need not change: judged only where it did.
+                if key in before and (registry, key) not in FIRED:
+                    continue
                 appeared = False
             elif key in before:
                 continue
