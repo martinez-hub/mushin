@@ -3247,6 +3247,9 @@ class _TaskRunner:
         # Nor did its run leave its jobs to collect (#345).
         self.__dict__.setdefault("detached", False)
         self.__dict__.setdefault("lineage", None)
+        # Nor did it check what its task returned: its cells take the result
+        # as that version took it, rather than fail after the task has run.
+        self.__dict__.setdefault("returns_metrics", False)
 
     def budget_start_path(self, root) -> Path:
         """The file in sweep root ``root`` that holds this run's budget start."""

@@ -169,24 +169,24 @@ def test_another_sweeper_is_not_refused(cfg):
 _OPTUNA = "hydra_plugins.hydra_optuna_sweeper.optuna_sweeper.OptunaSweeper"
 
 
+_STAND_IN = "mushin_stand_in"
+
+
 @pytest.fixture
-def stand_in_optuna():
+def stand_in_optuna(restore_config_group):
     """A sweeper option, ``mushin_stand_in``, whose ``_target_`` is Optuna's
     sweeper, which need not be installed: the refusal reads the composed
-    config, before Hydra imports the sweeper. Removed from the ConfigStore
-    afterwards."""
+    config, before Hydra imports the sweeper. `restore_config_group`
+    removes it afterwards, by the test's `config_group` mark."""
     from hydra.core.config_store import ConfigStore
 
-    store = ConfigStore.instance()
-    store.store(
-        group="hydra/sweeper", name="mushin_stand_in", node={"_target_": _OPTUNA}
+    ConfigStore.instance().store(
+        group="hydra/sweeper", name=_STAND_IN, node={"_target_": _OPTUNA}
     )
-    try:
-        yield "mushin_stand_in"
-    finally:
-        store.repo["hydra"]["sweeper"].pop("mushin_stand_in.yaml", None)
+    return _STAND_IN
 
 
+@pytest.mark.config_group(f"hydra/sweeper/{_STAND_IN}")
 @pytest.mark.parametrize("how", ["keyword", "override", "defaults-list"])
 def test_an_adaptive_sweeper_is_refused_before_any_job_runs(
     tmp_path, stand_in_optuna, how
