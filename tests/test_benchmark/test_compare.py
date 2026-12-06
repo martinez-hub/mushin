@@ -150,6 +150,17 @@ def test_compare_task_object_requires_num_classes():
         compare(methods={"a": []}, data=[], task=task)
 
 
+@pytest.mark.parametrize("task", ["classification", "segmentation"])
+def test_the_num_classes_error_names_the_task_that_needs_it(task):
+    from mushin.benchmark import compare
+
+    # Only the batteries sized by class count need num_classes; the message
+    # used to say it was required whenever `metrics` was not provided, which
+    # the regression, detection and other batteries contradict.
+    with pytest.raises(ValueError, match=f"required for task='{task}' when"):
+        compare(methods={"a": []}, data=[], task=task)
+
+
 def test_compare_detection_does_not_demand_num_classes(monkeypatch):
     import torch
     from torchmetrics import Metric

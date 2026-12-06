@@ -1,6 +1,7 @@
 """The top-level import stays light; peripheral subsystems load on first use."""
 
 import ast
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -312,6 +313,45 @@ def test_all_lists_the_eval_names_when_the_extra_is_installed():
 
     assert {"compare", "llm", "classification_battery"} <= set(mushin.__all__)
     assert sorted(mushin.__all__) == dir(mushin)
+
+
+def test_study_run_without_the_eval_extra_fails_before_training(tmp_path):
+    """Notebook 03 tells a reader where a `Study` fails without the extra: as
+    `run()` starts, naming the extra, before any method trains or anything is
+    written. It used to say the failure came when `run()` reached the
+    comparison, after training."""
+    code = f"""
+import sys
+
+class NoScipy:
+    def find_spec(self, name, path=None, target=None):
+        if name == "scipy" or name.startswith("scipy."):
+            raise ModuleNotFoundError(f"No module named {{name!r}}")
+
+sys.meta_path.insert(0, NoScipy())
+import mushin
+
+trained = []
+study = mushin.Study(
+    {{"a": lambda *args, **kwargs: trained.append(args)}},
+    load_fn=lambda path: None, seeds=[0], data=[], num_classes=2,
+    working_dir={str(tmp_path)!r},
+)
+try:
+    study.run()
+except ImportError as error:
+    print("mushin-py[eval]" in str(error), trained)
+"""
+    assert _fresh_import_probe(code) == "True []"
+    assert not any(tmp_path.iterdir())
+
+    notebook = Path(__file__).resolve().parent.parent / "docs" / "notebooks"
+    cells = json.loads((notebook / "03_study.ipynb").read_text())["cells"]
+    flat = " ".join("".join(cells[1]["source"]).replace(">", " ").split())
+    assert (
+        "`study.run()` raises an `ImportError` naming `mushin-py[eval]` as it "
+        "starts, before any training." in flat
+    )
 
 
 def test_require_eval_raises_the_install_hint(monkeypatch):
