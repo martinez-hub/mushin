@@ -18,6 +18,10 @@ uv run python examples/<name>.py
     raise an install hint; run them with `pip install "mushin-py[eval]"`
     (`uv run` in this repo already includes it). `batteries.py` also wants the
     `detection`/`image`/`audio` extras for those batteries.
+    `compare_classifiers` and `study_mnist` download MNIST with torchvision,
+    which plain `uv run` leaves out: run them with
+    `uv run --extra detection python examples/<name>.py` (an extra that
+    brings torchvision), or `pip install torchvision`.
 
 ## Sweeps → datasets
 

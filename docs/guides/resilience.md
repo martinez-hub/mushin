@@ -11,10 +11,13 @@ this: **fail-soft** runs, **resume**, and **provenance**.
 
 ## Fail-soft: `on_error="nan"`
 
-By default a failing job aborts the whole sweep and re-raises the exception
-(`on_error="raise"`). Pass `on_error="nan"` instead and mushin keeps going: the
-failing cell is recorded, its grid position becomes `NaN`, a `UserWarning` is
-emitted, and every other cell completes normally.
+By default (`on_error="raise"`) a failing job does not stop the others: Hydra's
+launchers run every cell to its end, and `run()` then re-raises the first failed
+cell's exception instead of returning results (the cells that completed are
+recorded, and a rerun with `resume=True` reuses them). Pass `on_error="nan"`
+instead and mushin returns the results: the failing cell is recorded, its grid
+position becomes `NaN`, a `UserWarning` is emitted, and every other cell
+completes normally.
 
 ```python
 from mushin import multirun

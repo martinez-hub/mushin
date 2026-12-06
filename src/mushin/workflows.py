@@ -6049,11 +6049,12 @@ class BaseWorkflow:
             instead of recomputing.
 
         on_error : str (default: "raise")
-            Failure policy for the sweep. ``"raise"`` (the default) preserves the
-            existing behavior: a failing job aborts the sweep and the exception
-            propagates. ``"nan"`` enables fail-soft: a failing job is recorded
-            (in ``self.failures`` and the on-disk sweep manifest), its grid cell
-            becomes NaN, a ``UserWarning`` is emitted, and the sweep completes.
+            Failure policy for the sweep. Under either, every cell runs:
+            Hydra's launchers run each job to its end. ``"raise"`` (the
+            default) then raises the first failing cell's exception.
+            ``"nan"`` enables fail-soft: a failing job is recorded (in
+            ``self.failures`` and the on-disk sweep manifest), its grid cell
+            becomes NaN, a ``UserWarning`` is emitted, and the sweep returns.
 
         wait : bool (default: True)
             ``False`` submits the sweep's jobs and returns without waiting on
@@ -7654,8 +7655,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             post-process completed runs (e.g. evaluate saved checkpoints)
             instead of sweeping parameter values.
         on_error : str (default: "raise")
-            ``"raise"`` propagates the first failing cell. ``"nan"`` records
-            the failure (``self.failures``, the sweep manifest, and a
+            ``"raise"`` propagates the first failing cell's exception, once
+            every cell has run (Hydra's launchers run each job to its end).
+            ``"nan"`` records the failure (``self.failures``, the sweep manifest, and a
             ``mushin_error.txt`` traceback in the cell dir, after a first
             line naming the run), fills that cell's
             metrics with NaN, and keeps sweeping. On the submitit launchers, a

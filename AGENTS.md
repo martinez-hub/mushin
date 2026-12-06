@@ -211,8 +211,8 @@ therefore does not cover these, and you should not claim it does.
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not
   yet); add one with any new floor. The `min-versions` job runs the suite with
-  the core, the `eval`, `detection`, `image` and `audio` extras and the dev
-  group at their floors, and installs nothing beyond that resolution
+  the core, the `eval`, `lightning`, `detection`, `image` and `audio` extras
+  and the dev group at their floors, and installs nothing beyond that resolution
   (`make test-lowest` reproduces it in Docker). The other extras' packages are
   in the dev group or the core, so every floor is floor-tested
   (`tests/test_dependency_floors.py`). No dependency carries a platform

@@ -546,3 +546,26 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         flat = " ".join(text.split())
         assert MENTION_RULE in flat, where
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
+
+
+_NUMBER_WORDS = dict(
+    zip(
+        "one two three four five six seven eight nine ten eleven twelve".split(),
+        range(1, 13),
+    )
+)
+
+
+@pytest.mark.parametrize("page", ["README.md", "docs/index.md"])
+def test_the_notebook_count_is_the_number_of_notebooks(page):
+    """Regression: both pages said "seven runnable" notebooks after the
+    eighth (08_llm_examples) was added, and the README's list of them
+    left it out."""
+    root = Path(__file__).resolve().parent.parent
+    notebooks = sorted((root / "docs" / "notebooks").glob("[0-9][0-9]_*.ipynb"))
+    text = " ".join((root / page).read_text(encoding="utf-8").split())
+    (said,) = re.findall(rf"\b({'|'.join(_NUMBER_WORDS)}) runnable", text)
+    assert _NUMBER_WORDS[said] == len(notebooks), page
+    if page == "README.md":
+        for notebook in notebooks:
+            assert f"/notebooks/{notebook.stem}/" in text, notebook.name

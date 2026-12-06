@@ -91,4 +91,5 @@ A few notes:
   instead (the same results, more slowly when you reload a large sweep).
 - The `detection`, `image` and `audio` extras install from wheels on every
   platform above, Windows included.
-- These floors are enforced by the `min-versions` CI job on every pull request.
+- These floors are enforced by the `min-versions` CI job, which runs the test
+  suite at them (Python 3.11 on Linux) on every pull request that changes code.
