@@ -80,14 +80,14 @@ delete it or pass `retune=True`, before any search runs.
   again) whatever its configs are, and a pin found for one config is wrong for
   another: another model's largest batch, another learning rate. So a pin
   written inside the running job's own directory also records the job's config
-  (a hash of the config Hydra saves for the job or, with
-  `hydra.output_subdir=null`, mushin's own fingerprint of the config). A job of
-  another config warns, searches again and rewrites the pin; a re-run or
-  resume of the same config reuses it. A pin written by mushin 0.21.0 or
-  earlier names no config, so in a job's directory it is searched again once,
-  with the same warning. A pin outside the job's directory (an explicit
-  `pin_path=` you commit) records no config: keeping it in step with the config
-  is yours.
+  (the config fingerprint a resume checks, the same whether or not Hydra saves
+  a snapshot of the config; in a Hydra app that `run()` did not launch, a hash
+  of the snapshot Hydra saves for the job). A job of another config warns,
+  searches again and rewrites the pin; a re-run or resume of the same config
+  reuses it. A pin written by mushin 0.21.0 or earlier names no config, so in
+  a job's directory it is searched again once, with the same warning. A pin
+  outside the job's directory (an explicit `pin_path=` you commit) records no
+  config: keeping it in step with the config is yours.
 - **Reproducibility is preserved by the pin.** Re-runs reuse the recorded device
   batch regardless of hardware. A pinned batch that no longer fits on smaller
   hardware is a deliberate `retune=True` decision, not a silent change.

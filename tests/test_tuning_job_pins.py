@@ -19,8 +19,6 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("pytorch_lightning")
-
 from mushin import MultiRunMetricsWorkflow, multirun
 from mushin._tuning import (
     _job_config,
@@ -113,7 +111,7 @@ def test_a_later_run_of_another_config_searches_again(tmp_path, calls):
     # The pins now belong to scale 2's config.
     pin = _read_pin(Path(wd) / "0" / "mushin_lr_pin.yaml")
     assert pin["learning_rate"] == 0.02
-    assert pin["config"].startswith("hydra:")
+    assert pin["config"].startswith("mushin:")
 
 
 def test_a_rerun_of_the_same_config_reuses_its_pins(tmp_path, calls):
@@ -158,7 +156,7 @@ def test_a_pin_from_an_earlier_mushin_is_searched_again(tmp_path, calls):
     W().run(scale=5, seed=multirun([0]), working_dir=str(wd))
     assert outcomes[0]["lr"] == 0.05
     assert all("names no config" in w for w in outcomes[0]["warned"])
-    assert _read_pin(wd / "0" / "mushin_batch_pin.yaml")["config"].startswith("hydra:")
+    assert _read_pin(wd / "0" / "mushin_batch_pin.yaml")["config"].startswith("mushin:")
 
 
 def test_a_pin_outside_the_job_dir_is_the_callers(tmp_path, calls):
@@ -181,25 +179,26 @@ def test_a_pin_outside_the_job_dir_is_the_callers(tmp_path, calls):
     assert _read_pin(shared) == {"learning_rate": 0.06}
 
 
-def test_a_run_without_hydras_snapshot_ties_its_pins_to_the_cell_record(
-    tmp_path, calls
-):
-    """With ``hydra.output_subdir=null`` the job saves no config, and the
-    dir may hold an earlier run's ``.hydra/config.yaml``: the pin names the
-    config fingerprint mushin's runner records before the task runs, so
-    another config still searches again, and the same one does not."""
+def test_turning_hydras_snapshot_off_or_on_keeps_a_pin(tmp_path, calls):
+    """The pin names the config fingerprint mushin's runner checks on a
+    resume, the same whether or not Hydra saves a snapshot
+    (``hydra.output_subdir=null``, where the dir may hold an earlier run's
+    ``.hydra/config.yaml``): the same config reuses its pin across the
+    switch, and another searches again."""
     wd = str(tmp_path / "wd")
     outcomes = {}
     W = _sweep(calls, outcomes)
-    W().run(scale=8, seed=multirun([0]), working_dir=wd)  # leaves a snapshot
     no_snapshot = ["hydra.output_subdir=null"]
-    for scale, searches in ((9, 1), (9, 1), (8, 2)):
-        W().run(scale=scale, seed=multirun([0]), working_dir=wd, overrides=no_snapshot)
-        assert calls["lr"] == 1 + searches, scale
+    steps = [(8, (), 1), (8, no_snapshot, 1), (9, no_snapshot, 2), (9, (), 2)]
+    for scale, overrides, searches in steps:
+        W().run(
+            scale=scale,
+            seed=multirun([0]),
+            working_dir=wd,
+            overrides=list(overrides),
+        )
+        assert calls["lr"] == calls["batch"] == searches, (scale, overrides)
         assert outcomes[0]["lr"] == scale / 100
-    assert _read_pin(Path(wd) / "0" / "mushin_lr_pin.yaml")["config"].startswith(
-        "mushin:"
-    )
 
 
 def test_a_file_that_is_no_pin_is_still_refused_in_a_job_dir(tmp_path, monkeypatch):
@@ -226,7 +225,23 @@ def _fake_job(monkeypatch, own, config=None, output_subdir=".hydra"):
     monkeypatch.setattr(h, "job_context", lambda: job)
 
 
-def test_job_config_is_the_saved_configs_hash(tmp_path, monkeypatch):
+def test_job_config_is_the_running_cells_fingerprint(tmp_path, monkeypatch):
+    """In a task mushin's runner runs: the fingerprint it set, whatever the
+    snapshot holds or whether there is one."""
+    from mushin._resume import _CURRENT_CONFIG
+
+    for output_subdir in (".hydra", None):
+        _fake_job(monkeypatch, tmp_path, config=b"a: 1\n", output_subdir=output_subdir)
+        token = _CURRENT_CONFIG.set("abc123")
+        try:
+            assert _job_config(tmp_path / "pin.yaml") == "mushin:abc123"
+        finally:
+            _CURRENT_CONFIG.reset(token)
+
+
+def test_job_config_elsewhere_is_the_saved_configs_hash(tmp_path, monkeypatch):
+    """In a Hydra app mushin's runner did not launch: a hash of the config
+    Hydra saved as the job started, and none without a snapshot."""
     _fake_job(monkeypatch, tmp_path, config=b"a: 1\n")
     one = _job_config(tmp_path / "pin.yaml")
     assert one.startswith("hydra:")
@@ -234,6 +249,8 @@ def test_job_config_is_the_saved_configs_hash(tmp_path, monkeypatch):
     assert _job_config(tmp_path / "lightning_logs" / "pin.yaml") == one
     (tmp_path / ".hydra" / "config.yaml").write_bytes(b"a: 2\n")
     assert _job_config(tmp_path / "pin.yaml") not in (None, one)
+    _fake_job(monkeypatch, tmp_path, output_subdir=None)
+    assert _job_config(tmp_path / "pin.yaml") is None
 
 
 def test_job_config_is_none_outside_the_job_and_its_dir(tmp_path, monkeypatch):
@@ -243,17 +260,3 @@ def test_job_config_is_none_outside_the_job_and_its_dir(tmp_path, monkeypatch):
     assert _job_config(tmp_path / "pin.yaml") is None
     _fake_job(monkeypatch, tmp_path / "job", config=b"a: 1\n")
     assert _job_config(tmp_path / "elsewhere" / "pin.yaml") is None
-
-
-def test_job_config_without_a_snapshot_reads_the_cell_record(tmp_path, monkeypatch):
-    """With ``hydra.output_subdir=null`` Hydra saves no config: the config
-    fingerprint in the cell's status record names it instead, and with
-    neither the pin names no config."""
-    from mushin._resume import write_cell_status
-
-    _fake_job(monkeypatch, tmp_path, output_subdir=None)
-    assert _job_config(tmp_path / "pin.yaml") is None
-    write_cell_status(
-        tmp_path, status="running", combo={}, attempt=1, config_hash="abc123"
-    )
-    assert _job_config(tmp_path / "pin.yaml") == "mushin:abc123"

@@ -89,41 +89,40 @@ _CONFIG_KEY = "config"
 def _job_config(pin_path) -> str | None:
     """The identity of the config of the Hydra job whose own directory holds
     ``pin_path``, or None: outside a job, for a pin outside the job's
-    directory, or when the job's config cannot be read.
+    directory, or when the job's config cannot be known.
 
     A job's directory outlives the job: a later run on the same
     ``working_dir`` puts its job ``0`` in the same directory, whatever that
     job's config (another grid, an edited default). A pin there records no
     hardware fact alone but one found for that config (a model's largest
-    batch, its learning rate), so it is tied to the config, read from the
-    copy Hydra saves as the job starts (``<output_subdir>/config.yaml``),
-    else from the config fingerprint mushin's runner records in the cell's
-    status record. A pin elsewhere (an explicit ``pin_path`` the caller
-    commits) is the caller's to keep or retune."""
+    batch, its learning rate), so it is tied to the config. In a task
+    mushin's runner runs, that is the fingerprint a resume checks
+    (`mushin._resume._CURRENT_CONFIG`), the same whether or not Hydra saves
+    a snapshot; in another Hydra app, the config Hydra saved as the job
+    started (``<output_subdir>/config.yaml``). A pin elsewhere (an explicit
+    ``pin_path`` the caller commits) is the caller's to keep or retune."""
     import hashlib
 
     from ._hydra import job_context
+    from ._resume import _CURRENT_CONFIG
+    from ._sweep_io import SNAPSHOT_CONFIG, snapshot_path
 
     job = job_context()
     if job is None or not _inside_job_dir(Path(pin_path).parent, job):
         return None
+    fingerprint = _CURRENT_CONFIG.get()
+    if fingerprint is not None:
+        return f"mushin:{fingerprint}"
     try:
-        own = Path(job.output_dir)
-        subdir = job.output_subdir
+        saved = snapshot_path(job.output_dir, SNAPSHOT_CONFIG, job.output_subdir)
     except Exception:  # noqa: BLE001 - unreadable: not known
         return None
-    if subdir is not None:
-        try:
-            saved = (own / str(subdir) / "config.yaml").read_bytes()
-        except OSError:
-            pass
-        else:
-            return "hydra:" + hashlib.sha256(saved).hexdigest()[:16]
-    from ._resume import read_cell_status
-
-    record = read_cell_status(own)
-    fingerprint = record.get("config_hash") if isinstance(record, dict) else None
-    return f"mushin:{fingerprint}" if isinstance(fingerprint, str) else None
+    if saved is None:  # hydra.output_subdir=null: no snapshot
+        return None
+    try:
+        return "hydra:" + hashlib.sha256(saved.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
 
 
 def _unusable_pin(path, what: str) -> ValueError:
