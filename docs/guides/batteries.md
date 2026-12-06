@@ -85,7 +85,8 @@ strong       ece 0.140488 0.105270 0.175706
 
 `strong` (the first method) is the reference. Each `weak` row carries a `*` in
 `significant_vs_ref`: `weak` differs significantly from `strong` on **every**
-metric. The `mean` ± the `[ci_low, ci_high]` 95% CI is the per-method effect
+metric. The `mean` ± the `[ci_low, ci_high]` 95% CI (`1 - alpha`, at the
+default `alpha=0.05`) is the per-method effect
 size you would report; the CIs for `strong` and `weak` accuracy (`0.824–0.895`
 vs `0.564–0.631`) do not overlap.
 

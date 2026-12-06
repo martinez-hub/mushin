@@ -181,15 +181,20 @@ no default to shape it, so a resolver that takes it as a dict fails there
 and the sweep is refused: give the config a default for it (a text hash
 also works where the field is untyped; on Hydra 1.4 a field a dataclass
 types, left `???` or None, takes no text).
+A `working_dir` that cannot be resolved otherwise (an unset environment
+variable) is refused too, before anything is written, naming why and the
+swept parameters it reads by a path: `${opt.lr}`, one given to `oc.select`
+or to a resolver of your own, or a swept group's choice that Hydra's
+`hydra` resolver reads (`${hydra:runtime.choices.model}`, a path under
+`hydra`). In a `working_dir`, `${hydra:runtime.cwd}` is the directory
+`run()` is called in, and a resolver of your own (a clock, one that makes
+the directory it names) is called once.
+
 To name each cell's directory after its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
-it is resolved in each job. One that cannot be resolved (an unset
-environment variable) is refused too, naming why and the swept parameters
-it reads by a path: `${opt.lr}`, one given to `oc.select` or to a
-resolver of your own, or a swept group's choice that Hydra's `hydra`
-resolver reads (`${hydra:runtime.choices.model}`, a path under `hydra`).
-`${hydra:runtime.cwd}` is the directory `run()` is called in, and a
-resolver of your own (a clock, one that makes the directory it names) is
-called once.
+it is resolved in each job's config, as Hydra resolves it, so `run()` does
+not check it before the launch. One that cannot be resolved (an unset
+environment variable) fails the launch, whatever `on_error` says, with
+OmegaConf's error, which names `hydra.sweep.subdir` and why.
 
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under

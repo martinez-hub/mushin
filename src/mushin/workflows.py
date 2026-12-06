@@ -407,6 +407,37 @@ def _sweep_job_texts(overrides: list[str]) -> dict[str, tuple[str, list[str]]]:
     return texts
 
 
+def _grid_job_texts(task_overrides: Any) -> dict[str, list[str]]:
+    """``{swept name: the override its sweeper wrote for each element}`` of
+    a sweep's ``hydra.overrides.task`` (its multirun.yaml's), in the grid's
+    order (`_sweep_job_texts`): what a job's own overrides are matched
+    against, as text (`_grid_elements`), by a reload and by `mushin.show`."""
+    return {
+        name: [f"{key}={text}" for text in texts]
+        for name, (key, texts) in _sweep_job_texts(
+            _raw_override_texts(task_overrides)
+        ).items()
+    }
+
+
+def _grid_elements(
+    own: Sequence[str], written: Mapping[str, Sequence[str]], names: Iterable[str]
+) -> dict[str, int] | None:
+    """``{name: the element whose override its sweeper wrote is among a
+    job's ``own``}`` for each of ``names``, by `_grid_job_texts`'s
+    ``written``; None where, for one of them, none is, or two are (two
+    elements written as one text): the job names no cell of the grid. The
+    one rule a reload (`_own_grid_keys`) and `mushin.show` key a dir by
+    when no record of its cell stands."""
+    elements: dict[str, int] = {}
+    for name in names:
+        hits = [j for j, text in enumerate(written.get(name, ())) if text in own]
+        if len(hits) != 1:
+            return None
+        elements[name] = hits[0]
+    return elements
+
+
 def _dict_swept_onto_a_group(
     cfg: Any,
     overrides: list[str],
@@ -4873,12 +4904,24 @@ def _capture_env_snapshot(working_dir: Path) -> None:
 
 def _write_env_snapshot(working_dir: Path) -> None:
     """An environment snapshot written to <working_dir>/mushin_env.txt (beside
-    a prior run's, never over it).
+    a prior run's, never over it): the packages installed in the environment
+    of the interpreter running the sweep (`sys.executable`), under a comment
+    line naming that interpreter, its Python version and the tool that
+    listed them.
 
-    Tries `uv export`, then `uv pip freeze`; falls back to an
-    importlib.metadata dump so a record lands even without `uv`. Raises what
-    keeps any snapshot from being written (`_capture_env_snapshot` warns of
-    it)."""
+    Tries ``uv pip freeze --python <sys.executable>``, then
+    ``<sys.executable> -m pip freeze``; falls back to an importlib.metadata
+    dump so a record lands with neither. Each names the interpreter, since
+    left to itself uv describes whichever environment it finds
+    (``VIRTUAL_ENV``, a ``.venv`` in or above the current directory, a
+    Python it manages): one sweep run with a venv's interpreter, not
+    activated, recorded one package (pip) of another environment, beside
+    182 installed. ``uv export``, tried first until then, is not tried: it
+    exports the lockfile of whatever project the current directory is in,
+    which says what a sync would install, not what is installed (an extra
+    not synced, another project's lock). Raises what keeps any snapshot
+    from being written (`_capture_env_snapshot` warns of it)."""
+    import platform
     import subprocess
 
     working_dir = Path(working_dir)
@@ -4901,7 +4944,17 @@ def _write_env_snapshot(working_dir: Path) -> None:
     # undefined, 0x81, 0x8D, 0x8F, 0x90 or 0x9D, as in "A" or "I" with an
     # acute accent and some CJK characters) the snapshot silently fell back
     # to the bare package list below.
-    for cmd in (["uv", "export"], ["uv", "pip", "freeze"]):
+    def header(tool: str) -> str:
+        # A comment, so the file stays a requirements file pip and uv read.
+        return (
+            f"# Packages of {sys.executable} (Python "
+            f"{platform.python_version()}), listed by {tool}.\n"
+        )
+
+    for tool, cmd in (
+        ("uv pip freeze", ["uv", "pip", "freeze", "--python", sys.executable]),
+        ("pip freeze", [sys.executable, "-m", "pip", "freeze"]),
+    ):
         try:
             res = subprocess.run(
                 cmd,
@@ -4911,12 +4964,14 @@ def _write_env_snapshot(working_dir: Path) -> None:
                 timeout=60,
             )
         except (OSError, subprocess.SubprocessError):
-            continue  # no uv here (FileNotFoundError), or it timed out
+            # No uv here (FileNotFoundError), or it timed out. A venv uv
+            # made holds no pip: that one exits non-zero, below.
+            continue
         if res.returncode == 0 and res.stdout.strip():
-            out.write_text(res.stdout, encoding="utf-8")
+            out.write_text(header(tool) + res.stdout, encoding="utf-8")
             return
 
-    # Fallback: dump installed distributions via importlib.metadata.
+    # Fallback: the distributions the running interpreter imports from.
     from importlib.metadata import distributions
 
     lines = sorted(
@@ -4924,7 +4979,9 @@ def _write_env_snapshot(working_dir: Path) -> None:
         for d in distributions()
         if d.metadata["Name"]
     )
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out.write_text(
+        header("importlib.metadata") + "\n".join(lines) + "\n", encoding="utf-8"
+    )
 
 
 class BaseWorkflow:
@@ -5490,16 +5547,13 @@ class BaseWorkflow:
         unread: list[str] = []
         for i in wanted:
             own, errors = self._cell_override_texts(i)
-            combo: dict | None = {} if own is not None else None
-            for n in names if own is not None else ():
-                # The one element whose job text the job ran with; none, or
-                # two that wrote one text, name no cell.
-                hits = [j for j, text in enumerate(written.get(n, [])) if text in own]
-                j = hits[0] if len(hits) == 1 else None
-                if j is None or j >= len(coords[n]):
-                    combo = None
-                    break
-                combo[n] = coords[n][j]  # type: ignore[index]
+            elements = None if own is None else _grid_elements(own, written, names)
+            combo = (
+                None
+                if elements is None
+                or any(j >= len(coords[n]) for n, j in elements.items())
+                else {n: coords[n][j] for n, j in elements.items()}
+            )
             keys[i] = None if combo is None else combo_key(combo)
             if combo is None:
                 why = (
@@ -5526,13 +5580,7 @@ class BaseWorkflow:
         in the grid's order (`_sweep_job_texts`, of the sweep's
         multirun.yaml): what a job's own override is matched against, as
         text (`_own_grid_keys`, `_received_coordinates`)."""
-        loaded = read_multirun(self.working_dir)
-        return {
-            name: [f"{key}={text}" for text in texts]
-            for name, (key, texts) in _sweep_job_texts(
-                _raw_override_texts(loaded.hydra.overrides.task)
-            ).items()
-        }
+        return _grid_job_texts(read_multirun(self.working_dir).hydra.overrides.task)
 
     def _received_coordinates(self, output: dict, raw: list[str]) -> tuple[dict, bool]:
         """`multirun_task_overrides` (``output``) with each element of an
@@ -7762,8 +7810,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             or editing such code, re-run from a fresh ``working_dir`` rather
             than resuming.
         capture_env : bool (default: False)
-            After the sweep, snapshot the environment (``uv export``, falling
-            back to ``uv pip freeze`` then an ``importlib.metadata`` dump) to
+            After the sweep, snapshot the packages installed in the
+            environment of the Python running it (``uv pip freeze`` asked
+            about that interpreter, falling back to its own ``pip freeze``
+            then an ``importlib.metadata`` dump), under a comment line naming
+            the interpreter and its Python version, to
             ``working_dir/mushin_env.txt``, or ``mushin_env.<n>.txt`` if a
             snapshot already exists there (a resume never overwrites the
             original run's snapshot). A snapshot that cannot be written
