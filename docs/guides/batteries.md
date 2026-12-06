@@ -109,8 +109,9 @@ precision   strong     weak   0.261410     6.517591 3.383477e-09 3.383477e-09   
 
 A real, non-NaN verdict: accuracy differs by `+0.262` (Welch's t-test
 `p = 4.27e-09`, Cohen's `d ≈ 6.4`), `significant = True`. `p_corrected` is the
-Holm-adjusted p-value across the six metric comparisons, still far below
-`alpha = 0.05`, so the result survives multiple-comparison correction.
+Holm-adjusted p-value within each metric, over its method pairs (not across
+the six metrics: see [Statistics](statistics.md)). With two methods each
+metric has one pair, so it equals `p_value` here.
 
 ### 4. The underlying per-seed data
 
@@ -143,8 +144,11 @@ The summary reports what each method scores; the CIs quantify how confident that
 estimate is (they shrink as you add seeds). The significance verdict answers the
 *comparative* question: with `strong` accuracy per seed clustered near `0.86` and
 `weak` near `0.60`, and the two bands separated by far more than their
-seed-to-seed jitter, Welch's t-test returns `p = 4.27e-09`, and Holm keeps it
-significant after correcting for the six simultaneous metric tests. The verdict
+seed-to-seed jitter, Welch's t-test returns `p = 4.27e-09`, far below
+`alpha`. Holm corrects within each metric, over its method pairs: with two
+methods it has nothing to correct, and six metrics tested at once are six
+chances of a false positive, so name the metric you care about in advance (or
+correct across the metrics yourself). The verdict
 is trustworthy precisely **because** each method carries real variance across
 seeds: had a method produced identical scores on every seed (a deterministic
 model that ignores the seed), `compare` would warn and refuse to treat the
@@ -447,7 +451,7 @@ method   metric      mean    ci_low   ci_high significant_vs_ref
   good       r2  1.000000  1.000000  1.000000
   good  pearson  1.000000  1.000000  1.000000
   good spearman  1.000000  1.000000  1.000000
-   bad      mse  5.076191  5.076191  5.076191
+   bad      mse  5.076190  5.076190  5.076190
    bad      mae  1.911885  1.911885  1.911885
    bad     rmse  2.253040  2.253040  2.253040
    bad       r2 -0.253489 -0.253489 -0.253489
