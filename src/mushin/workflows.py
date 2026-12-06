@@ -5723,12 +5723,19 @@ class BaseWorkflow:
         the manifest: the jobs' records and snapshots give it on every read.
         The per-element coordinates are kept for `_own_grid_keys`.
 
-        Received and written values are compared by type (`combo_text`), not
-        by their text alone (`combo_key`): a ``str`` field takes ``1`` as
+        A value is received as written only where both its text, as the
+        cell's key holds it (`combo_key`, which keeps a dict's key order: a
+        job merges a swept dict into its default's order), and its type
+        (`combo_text`) are the element's: a ``str`` field takes ``1`` as
         ``'1'``, and an ``int`` field ``'1'`` as 1, values whose text is
-        alike, so compared by text the coordinate kept the type written,
-        and ``ds.sel`` by the value the task received raised KeyError."""
+        alike, so compared by text alone the coordinate kept the type
+        written, and ``ds.sel`` by the value the task received raised
+        KeyError."""
         from ._sweep_io import combo_key, combo_text
+
+        def as_keyed(name: str, value: Any) -> tuple[str, str]:
+            combo = {name: value}
+            return combo_key(combo), combo_text(combo)
 
         dirs, cfgs = self.multirun_working_dirs, self.cfgs
         if not (dirs and cfgs is not None and len(dirs) == len(cfgs)):
@@ -5797,9 +5804,9 @@ class BaseWorkflow:
         for name, elements in list(output.items()):
             if name in interpolated or not isinstance(elements, multirun):
                 continue
-            written = [combo_text({name: self._element_coord(e)}) for e in elements]
+            written = [as_keyed(name, self._element_coord(e)) for e in elements]
             values = [received(i, name) for i in range(len(cfgs))]
-            got = {combo_text({name: v}) for v in values if v is not _NOT_TAKEN}
+            got = {as_keyed(name, v) for v in values if v is not _NOT_TAKEN}
             if got <= set(written) and len(got) == len(written):
                 continue  # every element ran, each received as written
             if written_texts is None:
@@ -5811,7 +5818,7 @@ class BaseWorkflow:
             coords = []
             for j, text in enumerate(texts):
                 ran = {
-                    combo_text({name: values[i]}): values[i]
+                    as_keyed(name, values[i]): values[i]
                     for i in range(len(cfgs))
                     if own[i] is not None  # type: ignore[index]
                     and text in own[i]  # type: ignore[index]

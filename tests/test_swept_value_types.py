@@ -13,6 +13,7 @@ import functools
 import io
 
 import pytest
+from omegaconf import OmegaConf
 
 import mushin
 from mushin import hydra_list, multirun
@@ -121,6 +122,33 @@ def test_a_typed_field_labels_each_cell_by_the_value_its_task_received(
     assert reloaded.to_xarray()["x"].values.tolist() == received
 
 
+class _Optim(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(optim):
+        CALLS.append(dict(optim))
+        return dict(score=float(optim["lr"]) + float(optim["momentum"]))
+
+
+def test_a_dict_written_in_another_key_order_than_its_default_reads_its_cells(
+    tmp_path,
+):
+    """A job merges a swept dict into its default's key order, which keys
+    its cell, so a coordinate compared by type alone (`combo_text` sorts a
+    dict's keys) kept the order written and named no cell: every value NaN.
+    Received values are compared by their key's text and their type both."""
+    config = OmegaConf.create({"optim": {"lr": 0.1, "momentum": 0.9}})
+    wf = _Optim(config)
+    wf.run(
+        optim=multirun([{"momentum": 0.5, "lr": 0.1}, {"momentum": 0.9, "lr": 0.2}]),
+        working_dir=tmp_path,
+    )
+    ds = wf.to_xarray()
+    assert [list(c) for c in ds["optim"].values.tolist()] == [["lr", "momentum"]] * 2
+    assert ds["score"].values.tolist() == pytest.approx([0.6, 1.1])
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(tmp_path, "mushin_metrics.json")
+    assert reloaded.to_xarray()["score"].values.tolist() == pytest.approx([0.6, 1.1])
+
+
 @pytest.mark.parametrize(
     "values",
     [[True, 1], [1, 1.0], [0, -0.0], [False, 0.0], [2, "b", 2.0]],
@@ -190,8 +218,9 @@ def test_a_near_miss_is_refused_for_a_task_whose_kwargs_zen_leaves_empty(tmp_pat
 def test_a_kwargs_task_under_hydra_zens_unpack_kwargs_takes_any_name(tmp_path):
     """hydra-zen's `zen(unpack_kwargs=True)` fills `**kwargs`, so a task it
     wraps keeps the opt-out."""
-    hydra_zen = pytest.importorskip("hydra_zen")
-    wrapper = functools.partial(hydra_zen.zen, unpack_kwargs=True)
+    from hydra_zen import zen as hydra_zens_zen
+
+    wrapper = functools.partial(hydra_zens_zen, unpack_kwargs=True)
     wf = _Kwargs()
     wf.run(
         lr=multirun([0.1, 0.2]),
