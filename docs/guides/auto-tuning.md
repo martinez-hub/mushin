@@ -31,8 +31,9 @@ The raw hardware probe (the largest batch that fit) is written to
 `<trainer.default_root_dir>/mushin_batch_pin.yaml` (override with `pin_path=`);
 commit it to make re-runs deterministic. On a later run the probe is read, the
 search is skipped, and `device_batch`/accumulation are re-derived for that run's
-`effective_batch_size`/`num_devices`, so the same pin works unchanged across
-different GPU counts. Pass `retune=True` to search again.
+`effective_batch_size`/`num_devices`, so the same pin works unchanged on any
+number of GPUs that divides `effective_batch_size` (any other number is refused
+with a `ValueError`, pin or not). Pass `retune=True` to search again.
 
 Pick a rounder `effective_batch_size` (256/512/1024, each with many divisors) for the best
 GPU utilization; a near-prime target may force a small device batch, and the
@@ -74,6 +75,19 @@ delete it or pass `retune=True`, before any search runs.
   share would let distinct configs clobber each other's pins, so inside a job of
   a sweep the helpers refuse a default pin directory outside the job's own and
   ask for an explicit, per-config `pin_path=` (commit it) rather than guess one.
+- **A pin in a job's directory belongs to the job's config.** A later run on
+  the same `working_dir` reuses the job directories (its job `0` runs in `0/`
+  again) whatever its configs are, and a pin found for one config is wrong for
+  another: another model's largest batch, another learning rate. So a pin
+  written inside the running job's own directory also records the job's config
+  (a hash of the config Hydra saves for the job or, with
+  `hydra.output_subdir=null`, mushin's own fingerprint of the config). A job of
+  another config warns, searches again and rewrites the pin; a re-run or
+  resume of the same config reuses it. A pin written by mushin 0.21.0 or
+  earlier names no config, so in a job's directory it is searched again once,
+  with the same warning. A pin outside the job's directory (an explicit
+  `pin_path=` you commit) records no config: keeping it in step with the config
+  is yours.
 - **Reproducibility is preserved by the pin.** Re-runs reuse the recorded device
   batch regardless of hardware. A pinned batch that no longer fits on smaller
   hardware is a deliberate `retune=True` decision, not a silent change.

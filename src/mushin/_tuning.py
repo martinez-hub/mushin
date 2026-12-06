@@ -82,6 +82,49 @@ def _inside_job_dir(base, job) -> bool:
 # searches. Not None, which a pin can hold (`learning_rate: null`).
 _NO_PIN = object()
 
+# The key of a pin that names the config of the job it was tuned in.
+_CONFIG_KEY = "config"
+
+
+def _job_config(pin_path) -> str | None:
+    """The identity of the config of the Hydra job whose own directory holds
+    ``pin_path``, or None: outside a job, for a pin outside the job's
+    directory, or when the job's config cannot be read.
+
+    A job's directory outlives the job: a later run on the same
+    ``working_dir`` puts its job ``0`` in the same directory, whatever that
+    job's config (another grid, an edited default). A pin there records no
+    hardware fact alone but one found for that config (a model's largest
+    batch, its learning rate), so it is tied to the config, read from the
+    copy Hydra saves as the job starts (``<output_subdir>/config.yaml``),
+    else from the config fingerprint mushin's runner records in the cell's
+    status record. A pin elsewhere (an explicit ``pin_path`` the caller
+    commits) is the caller's to keep or retune."""
+    import hashlib
+
+    from ._hydra import job_context
+
+    job = job_context()
+    if job is None or not _inside_job_dir(Path(pin_path).parent, job):
+        return None
+    try:
+        own = Path(job.output_dir)
+        subdir = job.output_subdir
+    except Exception:  # noqa: BLE001 - unreadable: not known
+        return None
+    if subdir is not None:
+        try:
+            saved = (own / str(subdir) / "config.yaml").read_bytes()
+        except OSError:
+            pass
+        else:
+            return "hydra:" + hashlib.sha256(saved).hexdigest()[:16]
+    from ._resume import read_cell_status
+
+    record = read_cell_status(own)
+    fingerprint = record.get("config_hash") if isinstance(record, dict) else None
+    return f"mushin:{fingerprint}" if isinstance(fingerprint, str) else None
+
 
 def _unusable_pin(path, what: str) -> ValueError:
     """The error for a pin file no tuner wrote: what is wrong, and how to
@@ -117,17 +160,45 @@ def _read_pin(path) -> dict | list | None:
     return OmegaConf.to_container(config, resolve=False)
 
 
-def _pinned(path, key: str):
+def _pinned(path, key: str, config: str | None = None):
     """The value the pin file at ``path`` records under ``key``, or `_NO_PIN`
     when there is no file. A file that is not a mapping holding ``key``
     raises `_unusable_pin`'s ValueError, as an unreadable one does
-    (`_read_pin`); the caller checks the value itself."""
+    (`_read_pin`); the caller checks the value itself.
+
+    With ``config`` (`_job_config`), a pin that was not found for that
+    config is `_NO_PIN` too, with a warning: one another config wrote in a
+    job directory a later run reused, or one that names no config (written
+    by mushin 0.21.0 or earlier), which cannot be told apart from it. The
+    search then runs again and the pin is rewritten for this config. A file
+    with no ``key`` is still refused first: it is no tuner's pin, so it is
+    not the tuner's to overwrite."""
     pin = _read_pin(path)
     if pin is None:
         return _NO_PIN
     if not isinstance(pin, dict) or key not in pin:
         raise _unusable_pin(path, f"is missing {key!r}")
+    if config is not None and pin.get(_CONFIG_KEY) != config:
+        found_for = (
+            "names no config, so it may have been tuned for another"
+            if _CONFIG_KEY not in pin
+            else "was tuned for another config"
+        )
+        warnings.warn(
+            f"auto-tuning: the pin {str(path)!r} in this job's directory "
+            f"{found_for} (a later run reuses a job's directory, whatever its "
+            "config): searching again for this job's config, and pinning that.",
+            UserWarning,
+            stacklevel=3,
+        )
+        return _NO_PIN
     return pin[key]
+
+
+def _pin_record(key: str, value, config: str | None) -> dict:
+    """What a pin file holds: the value, and the config it was found for
+    when the pin is a job's (`_job_config`)."""
+    return {key: value} if config is None else {key: value, _CONFIG_KEY: config}
 
 
 def _positive_finite(value) -> float | None:
@@ -231,7 +302,10 @@ def tune_batch_size(
         ``<trainer.default_root_dir>/mushin_batch_pin.yaml``. Inside a job of
         a sweep the default must lie in the job's own directory (a trainer
         built in the job has it there); one the jobs may share is refused,
-        and an explicit ``pin_path`` is required.
+        and an explicit ``pin_path`` is required. A pin inside the running
+        job's own directory also records the job's config, and is reused
+        only by a job of that config: a later run reuses the job's
+        directory whatever its config.
     num_devices : int or None
         Defaults to ``trainer.num_devices * trainer.num_nodes``.
     batch_arg : str
@@ -249,13 +323,31 @@ def tune_batch_size(
     Raises
     ------
     ValueError
-        When the file at ``pin_path`` is not a pin a tuner wrote (unreadable,
-        not YAML, or not a mapping whose ``found_max_device_batch`` is an
-        integer >= 1): the error names it and says to delete it or pass
-        ``retune=True``.
+        When ``effective_batch_size`` or ``num_devices`` is below 1, or
+        ``num_devices`` does not divide ``effective_batch_size``; when the
+        trainer has a ``GradientAccumulationScheduler`` or
+        ``BatchSizeFinder`` callback, which would overwrite what this sets;
+        when neither the module nor the datamodule exposes ``batch_arg``;
+        and when the file at ``pin_path`` is not a pin a tuner wrote
+        (unreadable, not YAML, or not a mapping whose
+        ``found_max_device_batch`` is an integer >= 1): that error names it
+        and says to delete it or pass ``retune=True``.
+    RuntimeError
+        When no ``pin_path`` is given inside a job of a sweep and the
+        default pin directory is not the job's own; and when
+        ``Tuner.scale_batch_size`` finds no batch size >= 1.
     ImportError
         When torch or PyTorch Lightning is not installed: the `lightning`
         extra installs both (``pip install "mushin-py[lightning]"``).
+
+    Warns
+    -----
+    UserWarning
+        When the pin in the job's own directory was found for another
+        config, or names none (one written by mushin 0.21.0 or earlier):
+        the search runs again and the pin is rewritten. Also when the
+        chosen ``device_batch`` is at most half of what fits, because no
+        larger divisor of the per-device target does.
     """
     require_lightning("tune_batch_size")
     from pytorch_lightning.callbacks import (
@@ -313,7 +405,8 @@ def tune_batch_size(
     if pin_path is None:
         pin_path = _default_pin_path(trainer, "mushin_batch_pin.yaml")
 
-    pinned = _NO_PIN if retune else _pinned(pin_path, "found_max_device_batch")
+    config = _job_config(pin_path)
+    pinned = _NO_PIN if retune else _pinned(pin_path, "found_max_device_batch", config)
     if pinned is not _NO_PIN:
         # An integer, as the tuner writes it: int() of a float or a string
         # would truncate 64.5 or accept "64", neither of which a tuner wrote.
@@ -335,7 +428,7 @@ def tune_batch_size(
                 f"'{batch_arg}' attribute, or pass an explicit pin file."
             )
         found_max = int(found_max)
-        _write_pin(pin_path, {"found_max_device_batch": found_max})
+        _write_pin(pin_path, _pin_record("found_max_device_batch", found_max, config))
 
     device_batch = _largest_divisor_leq(per_device_total, found_max)
     accumulate = per_device_total // device_batch  # exact: device_batch divides target
@@ -392,7 +485,8 @@ def tune_learning_rate(
     pin_path : str, Path, or None
         Sidecar YAML. Defaults to ``<trainer.default_root_dir>/mushin_lr_pin.yaml``,
         which inside a job of a sweep must lie in the job's own directory, as
-        for `tune_batch_size`.
+        for `tune_batch_size`. A pin inside the running job's own directory
+        also records the job's config, as for `tune_batch_size`.
     lr_attr : str
         Attribute on the module set to the found learning rate.
     retune : bool
@@ -407,16 +501,27 @@ def tune_learning_rate(
     Raises
     ------
     ValueError
-        When the file at ``pin_path`` is not a pin a tuner wrote (unreadable,
-        not YAML, or not a mapping whose ``learning_rate`` is a finite number
-        > 0): the error names it and says to delete it or pass
-        ``retune=True``.
+        When the trainer has a ``LearningRateFinder`` callback, which would
+        re-run its range test at fit; when the module does not expose
+        ``lr_attr``; and when the file at ``pin_path`` is not a pin a tuner
+        wrote (unreadable, not YAML, or not a mapping whose
+        ``learning_rate`` is a finite number > 0): that error names it and
+        says to delete it or pass ``retune=True``.
     RuntimeError
-        When ``Tuner.lr_find`` gives no suggestion (too few steps for its
-        curve, for one).
+        When no ``pin_path`` is given inside a job of a sweep and the
+        default pin directory is not the job's own; and when
+        ``Tuner.lr_find`` gives no suggestion (too few steps for its curve,
+        for one).
     ImportError
         When torch or PyTorch Lightning is not installed: the `lightning`
         extra installs both (``pip install "mushin-py[lightning]"``).
+
+    Warns
+    -----
+    UserWarning
+        When the pin in the job's own directory was found for another
+        config, or names none (one written by mushin 0.21.0 or earlier):
+        the range test runs again and the pin is rewritten.
     """
     require_lightning("tune_learning_rate")
     from pytorch_lightning.callbacks import LearningRateFinder
@@ -447,7 +552,8 @@ def tune_learning_rate(
     if pin_path is None:
         pin_path = _default_pin_path(trainer, "mushin_lr_pin.yaml")
 
-    pinned = _NO_PIN if retune else _pinned(pin_path, "learning_rate")
+    config = _job_config(pin_path)
+    pinned = _NO_PIN if retune else _pinned(pin_path, "learning_rate", config)
     if pinned is not _NO_PIN:
         lr = _positive_finite(pinned)
         if lr is None:
@@ -469,7 +575,7 @@ def tune_learning_rate(
                 "Widen the range (min_lr/max_lr) or increase num_training."
             )
         lr = float(lr)
-        _write_pin(pin_path, {"learning_rate": lr})
+        _write_pin(pin_path, _pin_record("learning_rate", lr, config))
 
     _set_attr(module, lr_attr, lr)
     return LRPin(learning_rate=lr)
