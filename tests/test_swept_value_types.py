@@ -13,7 +13,7 @@ import functools
 import io
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 
 import mushin
 from mushin import hydra_list, multirun
@@ -285,6 +285,31 @@ def test_a_positional_only_parameter_takes_args(tmp_path):
     wf = _PositionalOnly()
     wf.run(_args_=hydra_list([5]), seed=multirun([0, 1]), working_dir=tmp_path)
     assert sorted(CALLS) == [(5, 0), (5, 1)]
+
+
+def _args_from_x(cfg):
+    """A `pre_call` that hands the swept `x` to the task by position."""
+    with open_dict(cfg):
+        cfg._args_ = [cfg.x]
+
+
+@pytest.mark.parametrize("which", ["mushin", "hydra-zen"])
+def test_a_pre_call_that_writes_args_fills_a_positional_only_parameter(tmp_path, which):
+    """A `zen` runs its `pre_call`s before it reads `_args_`, so one may
+    write `_args_` from a field: `x=` then reaches the positional-only `x`,
+    and the sweep is not refused (it cannot be told before launch)."""
+    from hydra_zen import zen as hydra_zens_zen
+
+    from mushin.workflows import zen as mushins_zen
+
+    base = mushins_zen if which == "mushin" else hydra_zens_zen
+    _PositionalOnly().run(
+        x=multirun([1, 2]),
+        seed=multirun([0, 1]),
+        working_dir=tmp_path,
+        task_fn_wrapper=functools.partial(base, pre_call=_args_from_x),
+    )
+    assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
 
 
 @pytest.mark.parametrize(

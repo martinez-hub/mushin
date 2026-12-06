@@ -1502,6 +1502,17 @@ def _refuse_positional_only(
     )
 
 
+def _has_pre_call(wrapped: Any) -> bool:
+    """Whether a `Zen` (`_zen_of`) calls a ``pre_call`` with the config
+    before it reads ``_args_``: one may write ``_args_`` from a field
+    (``cfg._args_ = [cfg.x]``), so which positional-only parameters a cell
+    fills cannot be told before launch. mushin's keeps them in
+    ``_pre_calls``; hydra-zen's ``pre_call`` is public, None for none."""
+    if isinstance(wrapped, Zen):
+        return bool(wrapped._pre_calls)
+    return getattr(wrapped, "pre_call", None) is not None
+
+
 def _named_params(fn) -> set[str]:
     """The parameters of ``fn`` that ``zen`` fills from config fields of
     their names: neither positional-only nor ``*args``/``**kwargs``."""
@@ -6666,17 +6677,21 @@ class BaseWorkflow:
         ):
             needed = _required_params(fn) - provided
             positional = _positional_only_params(fn)
-            if positional and _zen_of(wrapper, fn, prepare) is not None:
+            wrapped = _zen_of(wrapper, fn, prepare) if positional else None
+            if wrapped is not None:
                 # Judged here, not by name below: `zen` fills them from
                 # `_args_` alone, so an override of a name counted as one,
-                # and `_args_` never did.
-                _refuse_positional_only(
-                    label,
-                    positional,
-                    overridden=overridden,
-                    taken_by_name=_named_params(other),
-                    args_given="_args_" in provided,
-                )
+                # and `_args_` never did. Not refused under a `pre_call`,
+                # which runs before `_args_` is read and may write it from
+                # a field (`_has_pre_call`).
+                if not _has_pre_call(wrapped):
+                    _refuse_positional_only(
+                        label,
+                        positional,
+                        overridden=overridden,
+                        taken_by_name=_named_params(other),
+                        args_given="_args_" in provided,
+                    )
                 needed -= set(positional)
             if needed:
                 # zen's `zen_cfg` receives the whole config, not a field of

@@ -67,9 +67,10 @@ in a dry run too, an override that names a positional-only parameter, and a
 required one with no `_args_`; and an override whose name is a near miss of a
 parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 `**kwargs`. The positional-only checks hold under hydra-zen's `zen` too, which
-fills such a parameter the same way; a `**kwargs` stays open to any name there
-(its `unpack_kwargs=True` fills it), and under any other `task_fn_wrapper`,
-which calls the task as it decides.
+fills such a parameter the same way, but not under a `zen` given a `pre_call`,
+which runs before `_args_` is read and may write it from a field. A `**kwargs`
+stays open to any name under hydra-zen's `zen` (its `unpack_kwargs=True` fills
+it), and under any other `task_fn_wrapper`, which calls the task as it decides.
 
 ## Getting results
 
