@@ -69,8 +69,10 @@ def _content(value: Any) -> tuple:
     if np is not None and (type(value) is np.ndarray or isinstance(value, np.generic)):
         arr = np.asarray(value)
         if arr.dtype.hasobject:
-            # The bytes of an object array are pointers, not its values.
-            return ("ndarray", arr.shape, _canonical(arr.tolist()))
+            # The bytes of an object array are pointers, not its values. Its
+            # dtype too: `tolist` drops a structured dtype's field names and
+            # types, so two records alike but for them would share a key.
+            return ("ndarray", repr(arr.dtype), arr.shape, _canonical(arr.tolist()))
         data = np.ascontiguousarray(arr).tobytes()
         return ("ndarray", repr(arr.dtype), arr.shape, _sha256(data))
     torch = sys.modules.get("torch")

@@ -350,6 +350,25 @@ def test_equal_arrays_key_alike_however_they_are_stored():
     assert _key(t) != _key(t.double())
 
 
+def test_object_arrays_alike_but_for_their_dtype_get_their_own_keys():
+    """An array holding objects is keyed by its values and its dtype.
+
+    Regression: the key held only `tolist()`, which drops a structured
+    dtype's field names and types, so records alike but for them (a
+    ``prompt`` field and a ``context`` one) shared a key, and a replay gave
+    one the other's output."""
+    import numpy as np
+
+    def record(dtype):
+        return np.array([("x", 1)], dtype=dtype)
+
+    prompt = record([("prompt", object), ("n", "i4")])
+    assert _key(prompt) != _key(record([("context", object), ("n", "i4")]))
+    assert _key(prompt) != _key(record([("prompt", object), ("n", "i8")]))
+    assert _key(prompt[0]) != _key(record([("context", object), ("n", "i4")])[0])
+    assert _key(prompt) == _key(record([("prompt", object), ("n", "i4")]))
+
+
 def test_an_array_subclass_is_keyed_with_what_it_adds():
     """A subclass adds state to its values: a masked array its mask, a tensor
     subclass its attributes. Arrays alike but for that state get two keys;
