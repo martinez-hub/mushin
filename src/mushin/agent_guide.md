@@ -236,7 +236,9 @@ rules:
   yours if needed (`ds.rename({"model": "method"})`). To pick one method, use
   `ds.sel({"method": "new"})`: `ds.sel(method="new")` does not select, since
   `method` is also a keyword of `sel`. A method whose score is the same for
-  every seed gets NaN for its pairs, with a warning.
+  every seed in a metric gets NaN for its pairs in that metric, and
+  `significant` False: untested, not a tie. `compare_methods` warns only
+  when that holds in every metric, so check the NaN p-values.
 - **Seeds.** With `k` methods there are `m = k * (k - 1) / 2` pairs, and with
   Wilcoxon a pair can only be significant at 0.05 if
   `m * 2 ** (1 - n) < 0.05` for `n` seeds. So use at least 6 seeds for 2
@@ -331,13 +333,15 @@ file. One beside a record that says its task returned None is ignored.
 The line describes the run your script started only once its `started` time
 is no earlier than the time you noted. Before the script launches its cells
 (while it imports and checks its arguments), the line is still the previous
-run's, which may read `finished`; with a fresh `working_dir` there is no
-line yet, and `.progress` is `None`. If the script exits before its run
-appears, it failed before launching: its log says why. The run has finished
-once it has written its manifest:
+run's, which may read `finished`. A fresh `working_dir` does not exist
+until the run launches its cells, and `mushin.show` raises
+`FileNotFoundError` for a directory that does not exist, so check for it
+first; until the run's line is written there, `.progress` is `None`. If the
+script exits before its run appears, it failed before launching: its log
+says why. The run has finished once it has written its manifest:
 
 ```bash
-python -c "import mushin; p = mushin.show('runs/compare-v1').progress; print(p and (p.started.isoformat(), p.finished))"
+python -c "import os, mushin; d = 'runs/compare-v1'; p = os.path.isdir(d) and mushin.show(d).progress; print(p and (p.started.isoformat(), p.finished))"
 ```
 
 If the process has exited and `finished` is `False`, the run stopped early:

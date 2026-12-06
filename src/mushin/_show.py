@@ -227,6 +227,7 @@ def _scan(
         read_without_record,
         run_failed_cell,
     )
+    from .workflows import _grid_elements
 
     root = Path(root)
     if not root.is_dir():
@@ -268,6 +269,10 @@ def _scan(
     cells: list[dict] = []
     refused: list[str] = []
     unnamed: list[str] = []  # dirs whose snapshot does not say their cell
+    # What each swept element's job ran with, as its sweeper wrote it: a
+    # dir's own overrides name its cell by these, as a reload keys it
+    # (`_grid_elements`). None without a multirun.yaml to read them from.
+    grid = _grid_texts(latest.cfg)
     ignored: list[str] = []
     for d in dirs:
         # The judgement every reader takes (`judge_record`): a cell is the
@@ -300,6 +305,16 @@ def _scan(
                     unnamed.append(
                         f"{str(d)!r} (overrides.yaml: {_first_line(why[0])}; "
                         f"hydra.yaml: {_first_line(why[1])})"
+                    )
+                elif grid is not None and _grid_elements(texts, grid, grid) is None:
+                    # Overrides that name no cell of the grid (none of an
+                    # axis's elements, or two) name none here either, as in a
+                    # reload; before, the dir was listed by the manifest's
+                    # entry for it, or silently not at all.
+                    names_none = True
+                    unnamed.append(
+                        f"{str(d)!r} (its overrides name no cell of the grid: "
+                        f"{texts!r:.80})"
                     )
         if names_none:
             pass  # no row the manifest gives; a late record keeps its own
@@ -553,6 +568,22 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
     except Exception:  # noqa: BLE001 - a value whose str() raises keys nothing
         same = False
     return combo if same else text
+
+
+def _grid_texts(multirun_cfg: Any) -> dict[str, list[str]] | None:
+    """`workflows._grid_job_texts` of a sweep's multirun.yaml, as `_latest_run`
+    read it; None where it holds no overrides to read them from."""
+    from omegaconf import OmegaConf
+
+    from .workflows import _grid_job_texts
+
+    if multirun_cfg is None:
+        return None
+    try:
+        task = OmegaConf.select(multirun_cfg, "hydra.overrides.task")
+        return None if task is None else _grid_job_texts(task)
+    except Exception:  # noqa: BLE001 - a multirun.yaml that does not say: no grid
+        return None
 
 
 def _dict_as_received(cfg: Any, name: str, written: dict) -> Any:

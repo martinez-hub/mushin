@@ -834,18 +834,24 @@ def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
     assert row["x"] == f"{cell.absolute()}/a" and row["k"] == str(failing)
 
 
+@pytest.mark.parametrize("damage", ["unreadable", "no grid cell", "two grid cells"])
 @pytest.mark.parametrize("how", ["lost record", "late record"])
-def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how):
+def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how, damage):
     """x=2 failed in dir 0, which then holds no record of it that stands,
-    and whose Hydra snapshot cannot say which cell it ran (its
-    overrides.yaml is damaged, and its hydra.yaml holds no
-    ``hydra.overrides.task``). It names no cell in any reader: the reload
-    counts x=2 not run, `show`, the export, `diff` and `get_failures` list
-    no row the manifest gives, and each warns, naming the dir as unreadable.
-    Nothing is guessed from its position or its config.
+    and whose Hydra snapshot cannot say which cell it ran: its
+    overrides.yaml is damaged and its hydra.yaml holds no
+    ``hydra.overrides.task``, or its overrides name no element of the grid
+    (``+x=99``), or two (``+x=2`` and ``+x=5``). It names no cell in any
+    reader: the reload counts x=2 not run, `show`, the export, `diff` and
+    `get_failures` list no row the manifest gives, and each warns, naming
+    the dir as unreadable. Nothing is guessed from its position or its
+    config.
 
     Regression: unreleased (round 11, H7): the reload keyed such a dir by
-    its job number, the views by the manifest's entry for it."""
+    its job number, the views by the manifest's entry for it. Overrides
+    naming no element, or two: the reload named no cell and warned, while
+    `show` listed a row by the manifest's entry for the dir, or warned of
+    none, though the resilience guide said both warn."""
     import warnings
 
     from mushin._resume import STATUS_FILE
@@ -861,10 +867,17 @@ def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how):
     else:
         t = (snapshot / "hydra.yaml").stat().st_mtime_ns + 10**9
         _put_back(wd / "0", late, t)
-    (snapshot / "overrides.yaml").write_text("{not: [a, list", encoding="utf-8")
-    hydra = snapshot / "hydra.yaml"
-    text = hydra.read_text(encoding="utf-8")
-    hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+    overrides = snapshot / "overrides.yaml"
+    if damage == "unreadable":
+        overrides.write_text("{not: [a, list", encoding="utf-8")
+        hydra = snapshot / "hydra.yaml"
+        text = hydra.read_text(encoding="utf-8")
+        hydra.write_text(text.replace("    task:", "    tasks:", 1), encoding="utf-8")
+    else:
+        own = overrides.read_text(encoding="utf-8")
+        assert own.count("- +x=2\n") == 1, own
+        named = "- +x=99\n" if damage == "no grid cell" else "- +x=2\n- +x=5\n"
+        overrides.write_text(own.replace("- +x=2\n", named), encoding="utf-8")
 
     said = _what_readers_say(wd)
     assert said["show"] == [("x=5", "completed")]
