@@ -64,13 +64,14 @@ examples/study_mnist.py:run
 | `prob_metrics` | The battery entries fed probabilities instead of hard predictions. |
 | `working_dir` | Directory of the training sweep, with the checkpoints in its `study_checkpoints`. Default: a new `multirun/<date>/<time>` under the current directory. |
 | `on_error` | `"raise"` (default) raises a failed training run's error; `"nan"` records it, and `run()` then raises `IncompleteSweepError`. Under either, every other run still trains. |
-| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest, unless the methods changed (see below). |
+| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest, unless the methods changed (see below); it requires `working_dir`. |
 | `capture_env` | `True` writes a full dependency snapshot alongside the per-run provenance. |
 
 After `study.run()`, the checkpoint paths are stored at `study.checkpoints`
 (`dict[str, list[str]]`) and `study.working_dir` names the directory the sweep
-ran in, resolved. It is set as soon as training starts, so after a run that
-failed it names the directory to resume.
+ran in, as an absolute path: the one given, resolved, or the new one. It is set
+as soon as training starts, so after a run that failed it names the directory
+to resume.
 
 ### Resilient and resumable studies
 

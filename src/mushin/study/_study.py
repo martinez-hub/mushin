@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,28 +18,38 @@ if TYPE_CHECKING:
     from mushin.benchmark import BenchmarkResult, Task
 
 
-def _fresh_working_dir() -> Path:
-    """The directory a training Study given no ``working_dir`` runs in:
-    where Hydra puts a sweep by default (``multirun/<date>/<time>`` under
-    the current directory), resolved, and made on the spot so that a
-    second Study started in the same second takes ``<time>-1`` instead of
-    sharing it. Chosen here, not by Hydra, so the checkpoints go inside it
-    and ``Study.working_dir`` names it: they went to
-    ``./study_checkpoints``, shared by every such Study in the directory, so
-    one overwrote another's, and ``working_dir`` named the current
-    directory, not the sweep's."""
-    now = datetime.now()
-    day = Path("multirun", now.strftime("%Y-%m-%d")).resolve()
-    stamp = now.strftime("%H-%M-%S")
-    n = 0
+def _fresh_sweep_dir() -> Path:
+    """A new directory for the training sweep of a Study given no
+    ``working_dir``: ``multirun/<date>/<time>`` under the current directory,
+    the one Hydra names for a sweep given none, made here, before the sweep,
+    so that the sweep, its checkpoints (``study_checkpoints/``) and
+    ``Study.working_dir`` are the one directory.
+
+    Before, the checkpoints went to ``./study_checkpoints``, the sweep to
+    Hydra's timestamped directory, and ``working_dir`` named the current
+    directory, where no sweep was: a reload of it raised FileNotFoundError,
+    and every such Study run there moved its checkpoints into the one
+    ``study_checkpoints/``, over those of the Study before it, which its
+    sweep's records still named. A second Study started within the same
+    second takes ``<time>_2`` (``_3``, ...) rather than the first's."""
+    import time
+
+    now = time.localtime()
+    base = (
+        Path.cwd().resolve()
+        / "multirun"
+        / time.strftime("%Y-%m-%d", now)
+        / time.strftime("%H-%M-%S", now)
+    )
+    candidate, n = base, 1
     while True:
-        candidate = day / (stamp if n == 0 else f"{stamp}-{n}")
         try:
             candidate.mkdir(parents=True)
         except FileExistsError:
             n += 1
-            continue
-        return candidate
+            candidate = base.with_name(f"{base.name}_{n}")
+        else:
+            return candidate
 
 
 class Study:
@@ -249,13 +258,6 @@ class Study:
         from mushin.benchmark.compare import _prepare
 
         if self._methods is not None:
-            if self._resume and self.working_dir is None:
-                # Before any training, and before a directory is chosen: a
-                # new one would hold nothing to resume.
-                raise ValueError(
-                    "`resume=True` requires `working_dir`: the directory of the "
-                    "study to resume (`study.working_dir` of the run that failed)."
-                )
             # Before any training: `compare` refuses names that would share a
             # `method` label, a typo'd test, correction or task, a missing
             # num_classes or a one-shot `data` too, but only once every method
@@ -272,15 +274,22 @@ class Study:
                 correction=self._correction,
                 ignore_index=self._ignore_index,
             )
-            base = (
-                _fresh_working_dir()
-                if self.working_dir is None
-                else Path(self.working_dir).resolve()
-            )
-            # Set before the sweep, so that after a failed one it names the
-            # directory to resume.
-            self.working_dir = str(base)
+            if self.working_dir is not None:
+                base = Path(self.working_dir).resolve()
+            elif self._resume:
+                raise ValueError(
+                    "`resume=True` requires `working_dir`: a Study resumes the "
+                    "training sweep in that directory, and one given none "
+                    "trains in a new directory each run. Pass the "
+                    "`working_dir` of the Study to resume."
+                )
+            else:
+                base = _fresh_sweep_dir()
             ckpt_dir = base / "study_checkpoints"
+            # The directory the sweep, its checkpoints included, runs in;
+            # recorded first, so a Study whose training sweep raises (an
+            # `IncompleteSweepError`) still names the directory to resume.
+            self.working_dir = str(base)
             # `run_training_sweep` raises `IncompleteSweepError` itself (see
             # mushin/study/_sweep.py) when the underlying MultiRunMetricsWorkflow
             # finishes with `is_complete` False (recorded failures under
@@ -290,7 +299,7 @@ class Study:
                 self._methods,
                 self._seeds,
                 ckpt_dir,
-                self.working_dir,
+                str(base),
                 on_error=self._on_error,
                 resume=self._resume,
                 capture_env=self._capture_env,

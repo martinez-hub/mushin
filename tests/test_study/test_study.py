@@ -391,119 +391,147 @@ def test_a_misconfigured_comparison_is_refused_before_any_training(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
-def _saves_here(name):
-    """Saves in the run's own directory (the current one while it runs)."""
-
+def _saving_train(tmp_path, name):
     def train(seed):
         torch.manual_seed(hash((name, seed)) % 1000)
-        p = f"{name}_seed{seed}.pt"
+        p = tmp_path / f"{name}_seed{seed}_raw.pt"
         torch.save(torch.nn.Linear(4, 3), p)
-        return p
+        return str(p)
 
     return train
 
 
-def test_studies_given_no_working_dir_each_get_their_own(cleandir):
-    """Regression: with no `working_dir` every Study in a directory put its
-    checkpoints in `./study_checkpoints`, so a second overwrote the first's,
-    and `study.working_dir` named the current directory, not the sweep's."""
-    from pathlib import Path
-
-    studies = []
-    for _ in range(2):  # in one second, as often as not: the names still differ
-        study = Study(
-            {"m1": _saves_here("m1"), "m2": _saves_here("m2")},
-            load_fn=lambda p: torch.load(p, weights_only=False),
-            seeds=[0, 1],
-            data=_loader(),
-            num_classes=3,
-            test="welch",
-        )
-        study.run()
-        studies.append(study)
-
-    first, second = (Path(s.working_dir) for s in studies)
-    assert first != second
-    for study, wd in zip(studies, (first, second)):
-        assert wd.is_absolute()
-        assert wd.parent.parent == cleandir.resolve() / "multirun"
-        # The sweep ran there: its cells' dirs, and the checkpoints beside them.
-        assert (wd / "0" / ".hydra").is_dir()
-        for paths in study.checkpoints.values():
-            assert all(Path(p).parent == wd / "study_checkpoints" for p in paths)
-    assert not (cleandir / "study_checkpoints").exists()
-
-
-def test_a_fresh_working_dir_is_never_one_already_there(cleandir, monkeypatch):
-    from datetime import datetime
-
-    from mushin.study import _study
-
-    class _Frozen(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return datetime(2026, 1, 2, 3, 4, 5)
-
-    monkeypatch.setattr(_study, "datetime", _Frozen)
-    made = [_study._fresh_working_dir() for _ in range(3)]
-    day = cleandir.resolve() / "multirun" / "2026-01-02"
-    assert made == [day / "03-04-05", day / "03-04-05-1", day / "03-04-05-2"]
-    assert all(d.is_dir() for d in made)
-
-
-def test_resume_without_a_working_dir_is_refused_before_anything(cleandir):
-    """run() refuses it too, but only after Study had made a directory for
-    the checkpoints; a new directory would hold nothing to resume."""
-    import pytest
-
-    def train(seed):
-        raise AssertionError("trained before the resume was checked")
-
-    study = Study(
-        {"m": train},
-        load_fn=lambda p: p,
-        seeds=[0],
+def _study(tmp_path, **kwargs):
+    return Study(
+        methods={
+            "m1": _saving_train(tmp_path, "m1"),
+            "m2": _saving_train(tmp_path, "m2"),
+        },
+        load_fn=lambda p: torch.load(p, weights_only=False),
+        seeds=[5, 9],
         data=_loader(),
         num_classes=3,
+        test="welch",
+        **kwargs,
+    )
+
+
+def test_a_study_given_no_working_dir_records_the_one_its_sweep_ran_in(cleandir):
+    """Given none, a Study trains in a new ``multirun/<date>/<time>``
+    directory, Hydra's for a sweep given none: the sweep, its checkpoints
+    and ``study.working_dir`` are that directory, which reloads.
+
+    Regression: ``working_dir`` named the current directory, which held no
+    sweep (a reload raised FileNotFoundError); the sweep ran in Hydra's
+    timestamped directory, and the checkpoints went to the current
+    directory's ``study_checkpoints/``, which every such Study run there
+    shared, the next one's moved over the last one's."""
+    import re
+    from pathlib import Path
+
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    study = _study(cleandir)
+    study.run()
+    wd = Path(study.working_dir)
+    assert wd.is_absolute()
+    relative = wd.relative_to(cleandir.resolve()).as_posix()
+    assert re.fullmatch(
+        r"multirun/\d{4}-\d{2}-\d{2}/\d{2}-\d{2}-\d{2}(_\d+)?", relative
+    )
+    assert (wd / "multirun.yaml").is_file()
+    assert not (cleandir / "study_checkpoints").exists()
+    paths = [Path(p) for ps in study.checkpoints.values() for p in ps]
+    assert paths and all(p.parent == wd / "study_checkpoints" for p in paths)
+    assert all(p.is_file() for p in paths)
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(wd, "mushin_metrics.json")
+    assert reloaded.is_complete
+    # A second Study, given none either, trains in a directory of its own:
+    # it keeps the first's checkpoints as they were.
+    before = {p: p.read_bytes() for p in paths}
+    second = _study(cleandir)
+    second.run()
+    assert second.working_dir != study.working_dir
+    assert {p: p.read_bytes() for p in paths} == before
+
+
+def test_two_studies_started_within_one_second_take_two_directories(
+    cleandir, monkeypatch
+):
+    import time
+
+    from mushin.study._study import _fresh_sweep_dir
+
+    frozen = time.localtime()
+    monkeypatch.setattr(time, "localtime", lambda *args: frozen)
+    first, second, third = (_fresh_sweep_dir() for _ in range(3))
+    assert second == first.with_name(f"{first.name}_2")
+    assert third == first.with_name(f"{first.name}_3")
+    assert all(d.is_dir() for d in (first, second, third))
+
+
+def test_a_study_resumed_without_a_working_dir_is_refused_before_training(cleandir):
+    """A Study given no `working_dir` trains in a new directory each run,
+    so there is nothing for ``resume=True`` to resume: refused before any
+    training or directory, as `run()` refuses ``resume=True`` without one."""
+    import pytest
+
+    trained = []
+
+    def train(seed):
+        trained.append(seed)
+        return None
+
+    study = Study(
+        methods={"m1": train, "m2": train},
+        load_fn=lambda p: p,
+        seeds=[5, 9],
+        data=_loader(),
+        num_classes=3,
+        test="welch",
         resume=True,
     )
-    with pytest.raises(ValueError, match="`resume=True` requires `working_dir`"):
+    with pytest.raises(ValueError, match=r"`resume=True` requires `working_dir`"):
         study.run()
-    assert study.working_dir is None
+    assert trained == []
     assert list(cleandir.iterdir()) == []
+    assert study.working_dir is None
 
 
-def test_a_failed_study_names_the_directory_to_resume(cleandir):
+def test_a_study_whose_sweep_fails_still_names_its_directory(cleandir):
+    """An incomplete training sweep raises; ``study.working_dir`` names the
+    directory it ran in, which a Study given it and ``resume=True`` resumes."""
     import pytest
 
     from mushin.benchmark import IncompleteSweepError
 
-    fail = {"now": True}
+    calls = []
 
     def flaky(seed):
-        if fail["now"] and seed == 1:
+        calls.append(seed)
+        if seed == 9 and calls.count(9) == 1:
             raise RuntimeError("boom")
-        return _saves_here("m")(seed)
+        return _saving_train(cleandir, "m1")(seed)
 
-    kwargs = dict(
-        load_fn=lambda p: torch.load(p, weights_only=False),
-        seeds=[0, 1],
-        data=_loader(),
-        num_classes=3,
-        test="welch",
-        on_error="nan",
-    )
-    study = Study({"m": flaky, "n": _saves_here("n")}, **kwargs)
+    def make(**kwargs):
+        return Study(
+            methods={"m1": flaky, "m2": _saving_train(cleandir, "m2")},
+            load_fn=lambda p: torch.load(p, weights_only=False),
+            seeds=[5, 9],
+            data=_loader(),
+            num_classes=3,
+            test="welch",
+            on_error="nan",
+            **kwargs,
+        )
+
+    study = make()
     with pytest.raises(IncompleteSweepError) as raised:
         study.run()
     assert study.working_dir is not None
     assert f"working_dir={study.working_dir!r}" in str(raised.value)
-
-    fail["now"] = False
-    resumed = Study(
-        {"m": flaky, "n": _saves_here("n")},
-        working_dir=study.working_dir,
-        resume=True,
-        **kwargs,
-    )
-    assert resumed.run().data.sizes == {"method": 2, "seed": 2}
+    resumed = make(working_dir=study.working_dir, resume=True)
+    result = resumed.run()
+    assert resumed.working_dir == study.working_dir
+    assert calls == [5, 9, 9]  # only the failed cell trained again
+    assert result.data.sizes == {"method": 2, "seed": 2}
