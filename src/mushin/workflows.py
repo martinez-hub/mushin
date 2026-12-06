@@ -6464,16 +6464,19 @@ class BaseWorkflow:
         # mushin's `zen` wraps it: that hands `**kwargs` no field (it passes a
         # task the fields its signature names), so a typo there still reached
         # no cell. hydra-zen's may fill it (`unpack_kwargs=True`), and any
-        # other wrapper calls the task as it likes: those keep the opt-out.
+        # other wrapper calls the task as it likes: those keep the opt-out,
+        # as does a `zen` given a `pre_call`, which runs before the task's
+        # fields are read and may consume any (`cfg.lr = cfg.lrate`).
         jobdir = getattr(self, "_JOBDIR_NAME", None)
         task = getattr(self, "task", None)
         task_targets = _override_name_targets(task)
         closed = _override_name_targets(task, open_kwargs=False)
-        kwargs_unfilled = (
-            task_targets is None
-            and closed is not None
-            and type(_zen_of(task_fn_wrapper, task, _prepare_task)) is Zen
+        wrapped_task = (
+            _zen_of(task_fn_wrapper, task, _prepare_task)
+            if task_targets is None and closed is not None
+            else None
         )
+        kwargs_unfilled = type(wrapped_task) is Zen and not _has_pre_call(wrapped_task)
         if kwargs_unfilled:
             task_targets = closed
         if task_targets is not None:

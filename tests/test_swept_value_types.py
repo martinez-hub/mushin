@@ -231,6 +231,32 @@ def test_a_kwargs_task_under_hydra_zens_unpack_kwargs_takes_any_name(tmp_path):
     assert sorted(kw["lrate"] for _, kw in CALLS) == [1, 1, 2, 2]
 
 
+class _KwargsWithDefault(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr=0, **kw):
+        CALLS.append((lr, kw))
+        return dict(score=float(lr))
+
+
+def _lr_from_lrate(cfg):
+    """A `pre_call` that reads a field no parameter names."""
+    with open_dict(cfg):
+        cfg.lr = cfg.lrate
+
+
+def test_a_kwargs_task_under_a_zen_with_a_pre_call_takes_any_name(tmp_path):
+    """A `zen`'s `pre_call` runs before the task's fields are read and may
+    consume any field, so a `**kwargs` task it wraps keeps the opt-out."""
+    from mushin.workflows import zen as mushins_zen
+
+    _KwargsWithDefault().run(
+        lrate=multirun([1, 2]),
+        working_dir=tmp_path,
+        task_fn_wrapper=functools.partial(mushins_zen, pre_call=_lr_from_lrate),
+    )
+    assert sorted(lr for lr, _ in CALLS) == [1, 2]
+
+
 class _PositionalOnly(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x, /, seed):

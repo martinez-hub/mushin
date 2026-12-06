@@ -70,8 +70,9 @@ parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 fills such a parameter the same way. They do not apply under a `zen` given a
 `pre_call`, which runs before `_args_` is read and may write it from a field,
 nor where `_args_` reads the config (`_args_=["${x}"]`), which hands the
-parameter the value of an `x=` override. A `**kwargs`
-stays open to any name under hydra-zen's `zen` (its `unpack_kwargs=True` fills
+parameter the value of an `x=` override. A `**kwargs` stays open to any name
+under a `zen` given a `pre_call`, which may read any field
+(`cfg.lr = cfg.lrate`), under hydra-zen's `zen` (its `unpack_kwargs=True` fills
 it), and under any other `task_fn_wrapper`, which calls the task as it decides.
 
 ## Getting results
