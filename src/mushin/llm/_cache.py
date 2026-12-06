@@ -54,14 +54,19 @@ def _canonical(value: Any) -> Any:
 
 def _content(value: Any) -> tuple:
     """A digest of everything in ``value``: an array's dtype, shape and bytes,
-    a tensor's likewise, or any other object's pickle.
+    a tensor's likewise (with a subclass's own attributes), or any other
+    object's pickle.
 
     numpy and torch are looked up in `sys.modules` rather than imported: an
     input can only be one of their arrays if its library is loaded already.
     Raises TypeError for an object that is none of these and cannot be
-    pickled."""
+    pickled, and for a tensor whose values cannot be read as a plain one's."""
     np = sys.modules.get("numpy")
-    if np is not None and isinstance(value, (np.ndarray, np.generic)):
+    # Only a plain ndarray by its bytes: `np.asarray` drops what a subclass
+    # adds to them (a masked array's mask), so two masked arrays alike but
+    # for their masks shared a key. A subclass goes to its pickle below,
+    # which numpy writes the same for equal arrays and which holds the mask.
+    if np is not None and (type(value) is np.ndarray or isinstance(value, np.generic)):
         arr = np.asarray(value)
         if arr.dtype.hasobject:
             # The bytes of an object array are pointers, not its values.
@@ -70,18 +75,32 @@ def _content(value: Any) -> tuple:
         return ("ndarray", repr(arr.dtype), arr.shape, _sha256(data))
     torch = sys.modules.get("torch")
     if torch is not None and isinstance(value, torch.Tensor):
-        t = value.detach()
-        if t.layout != torch.strided:  # a sparse tensor: key its values
-            t = t.to_dense()
-        # Bytes as stored, whatever the dtype (numpy has no bfloat16): a
-        # conjugate or negative view is resolved first, as its storage holds
-        # the values before that. A clone, not `contiguous()`, which keeps a
-        # one-element view's stride (the imaginary part of a complex tensor
-        # has 2), and `view` then refuses it.
-        t = t.resolve_conj().resolve_neg().cpu()
-        flat = t.reshape(-1).clone(memory_format=torch.contiguous_format)
-        data = flat.view(torch.uint8).numpy().tobytes()
-        return ("tensor", str(t.dtype), tuple(t.shape), _sha256(data))
+        try:
+            # A subclass read as a plain tensor: its values, and below its
+            # attributes (where it keeps what it adds to them, a bounding
+            # box's canvas size, say). Not its pickle, which torch writes
+            # differently for equal tensors, so every run would miss.
+            t = value.detach()
+            if t.layout != torch.strided:  # a sparse tensor: key its values
+                t = t.to_dense()
+            if type(t) is not torch.Tensor:
+                t = t.as_subclass(torch.Tensor)
+            # Bytes as stored, whatever the dtype (numpy has no bfloat16): a
+            # conjugate or negative view is resolved first, as its storage
+            # holds the values before that. A clone, not `contiguous()`,
+            # which keeps a one-element view's stride (the imaginary part of
+            # a complex tensor has 2), and `view` then refuses it.
+            t = t.resolve_conj().resolve_neg().cpu()
+            flat = t.reshape(-1).clone(memory_format=torch.contiguous_format)
+            data = flat.view(torch.uint8).numpy().tobytes()
+        except Exception as err:  # no storage to read (a masked or meta tensor)
+            raise TypeError(
+                f"cannot read its values as a plain tensor's "
+                f"({type(err).__name__}: {err})"
+            ) from err
+        key = ("tensor", str(t.dtype), tuple(t.shape), _sha256(data))
+        state = vars(value)  # empty for a plain tensor or a Parameter
+        return (*key, _canonical(dict(state))) if state else key
     try:
         # Protocol 4 rather than the interpreter's default, which a newer
         # Python raises: the key must not change with the Python version.

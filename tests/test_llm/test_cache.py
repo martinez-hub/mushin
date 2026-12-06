@@ -350,6 +350,52 @@ def test_equal_arrays_key_alike_however_they_are_stored():
     assert _key(t) != _key(t.double())
 
 
+def test_an_array_subclass_is_keyed_with_what_it_adds():
+    """A subclass adds state to its values: a masked array its mask, a tensor
+    subclass its attributes. Arrays alike but for that state get two keys;
+    alike in it too, one.
+
+    Regression: the key read a masked array through `np.asarray`, which drops
+    the mask, so [1, --] and [--, 2] (the same data, the masks swapped)
+    shared a key, and a replay gave one the other's output."""
+    import numpy as np
+    import torch
+
+    def masked(mask):
+        return np.ma.array([1, 2], mask=mask)
+
+    assert _key(masked([False, True])) != _key(masked([True, False]))
+    assert _key(masked([False, True])) == _key(masked([False, True]))
+    assert _key(masked([False, False])) != _key(np.array([1, 2]))
+
+    class Boxes(torch.Tensor):
+        pass
+
+    def boxes(canvas_size):
+        b = torch.tensor([0.0, 1.0]).as_subclass(Boxes)
+        b.canvas_size = canvas_size
+        return b
+
+    assert _key(boxes((4, 4))) != _key(boxes((8, 8)))
+    assert _key(boxes((4, 4))) == _key(boxes((4, 4)))
+
+
+def test_a_tensor_whose_values_cannot_be_read_is_refused():
+    """A tensor subclass with no storage of its own (a masked tensor) cannot
+    be read as a plain tensor: refused, naming it, rather than keyed by less
+    than it holds."""
+    import torch
+    from torch.masked import masked_tensor
+
+    from mushin.llm._cache import input_keys
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # torch.masked is a prototype
+        mt = masked_tensor(torch.tensor([1.0, 2.0]), torch.tensor([True, False]))
+    with pytest.raises(TypeError, match="input 0, a MaskedTensor: cannot read its"):
+        input_keys([mt])
+
+
 def test_other_objects_are_keyed_by_their_whole_content():
     """A pandas Series' repr shows its head and tail: two that differ in
     the middle read alike and shared a key."""

@@ -133,6 +133,23 @@ def test_load_from_checkpoint_missing_model_attr_raises(tmp_path):
         load_from_checkpoint(model, ckpt=ckpt, model_attr="no_such_submodule")
 
 
+def _set_home(monkeypatch, home) -> None:
+    """Point ``Path.home()`` at ``home``: through ``HOME`` on POSIX, and
+    ``USERPROFILE`` on Windows, where Python reads that and not ``HOME``."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def test_set_home_moves_path_home_on_every_platform(tmp_path, monkeypatch):
+    """What the checkpoint tests below rely on, checked where they run, and
+    as Windows reads it (`ntpath`) wherever they run."""
+    import ntpath
+
+    _set_home(monkeypatch, tmp_path / "home")
+    assert Path.home() == tmp_path / "home"
+    assert ntpath.expanduser("~") == str(tmp_path / "home")
+
+
 def test_load_from_checkpoint_names_the_path_it_was_given(tmp_path, monkeypatch):
     """A missing file was retried under ~/.torch/models, and torch then
     named only that path, one the caller never gave."""
@@ -140,7 +157,7 @@ def test_load_from_checkpoint_names_the_path_it_was_given(tmp_path, monkeypatch)
 
     from mushin._utils import load_from_checkpoint
 
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _set_home(monkeypatch, tmp_path / "home")
     model = torch.nn.Linear(1, 1, bias=False)
     with pytest.raises(FileNotFoundError, match=r"'nope\.pt' not found") as err:
         load_from_checkpoint(model, ckpt="nope.pt")
@@ -155,7 +172,7 @@ def test_load_from_checkpoint_looks_under_torch_models(tmp_path, monkeypatch):
     home = tmp_path / "home"
     (home / ".torch" / "models").mkdir(parents=True)
     torch.save({"weight": torch.full((1, 1), 3.0)}, home / ".torch/models/m.pt")
-    monkeypatch.setenv("HOME", str(home))
+    _set_home(monkeypatch, home)
     monkeypatch.chdir(tmp_path)  # where no m.pt is
     model = load_from_checkpoint(torch.nn.Linear(1, 1, bias=False), ckpt="m.pt")
     assert model.weight.item() == 3.0

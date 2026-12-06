@@ -574,8 +574,9 @@ instead of raised.
   the input's content, so distinct inputs never collide: `{1: "x"}` vs
   `{"1": "x"}`, or a tuple vs a list, hash differently (plain JSON would
   conflate them). A numpy array or a torch tensor is keyed by its dtype, shape
-  and every value (two images that differ in one pixel get two keys), and any
-  other object by its pickle. An input that is none of these and cannot be
+  and every value (two images that differ in one pixel get two keys), a tensor
+  subclass with its attributes too, and any other object, a numpy masked
+  array included, by its pickle. An input that is none of these and cannot be
   pickled raises a `TypeError` naming it, before any system runs. A pickle
   can change with the library that makes it (a new pandas, say); a changed
   key is a cache miss, never another input's output. Strings and dicts of
