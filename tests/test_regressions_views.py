@@ -2891,9 +2891,10 @@ _KEYED_BY_NUMBERS = {
 }
 
 
+@pytest.mark.parametrize("lost", ["nothing", "its config", "its snapshot"])
 @pytest.mark.parametrize("default", sorted(_KEYED_BY_NUMBERS))
 def test_a_dict_merged_into_a_default_keyed_by_numbers_reloads_as_it_ran(
-    tmp_path, default
+    tmp_path, default, lost
 ):
     """A dict swept onto a default keyed by numbers
     (`id2label: {0: 'cat', 1: 'dog'}`), one of its cells failing, reads on
@@ -2908,7 +2909,16 @@ def test_a_dict_merged_into_a_default_keyed_by_numbers_reloads_as_it_ran(
     interpolation might reach the `hydra` resolver and read it as written,
     and a reload took the record of such a cell only if its value as
     written survived JSON, which a dict keyed by numbers does not, so on
-    reload every cell was NaN and none failed."""
+    reload every cell was NaN and none failed.
+
+    Each cell's value reads as its job received it, numbers as numbers,
+    whether the reload reads it from the cell's config or from its record:
+    beside `${hydra:...}`, or once the completed cell's config or whole
+    snapshot is lost. Regression: the record's JSON keeps a dict's keys only
+    as text, so such a cell read ``{'0': 'cat', '1': 'dog'}`` (beside
+    `${hydra:...}`, on main too), and a cell whose snapshot was lost read so
+    beside its neighbours' numbers; the record now keeps the exact value
+    too (``combo_exact``)."""
     from mushin._sweep_io import METRICS_FILE
 
     labels = {0: "cat", 1: "dog"}
@@ -2933,11 +2943,18 @@ def test_a_dict_merged_into_a_default_keyed_by_numbers_reloads_as_it_ran(
                 working_dir=str(wd),
                 on_error="nan",
             )
+            if lost == "its config":
+                (wd / "1" / ".hydra" / "config.yaml").unlink()
+            elif lost == "its snapshot":
+                shutil.rmtree(wd / "1" / ".hydra")
             reloaded = _Epochs().load_from_dir(wd, METRICS_FILE)
             for w in (ran, reloaded):
                 failed, value = w.to_xarray()["v"].values.tolist()
                 assert math.isnan(failed) and value == 7.0
                 assert len(w.failures) == 1
+            coords = [w.to_xarray()["trainer"].values.tolist() for w in (ran, reloaded)]
+            assert coords[0] == coords[1]
+            assert all(c["id2label"] == labels for c in coords[1])
             if default == "relative":
                 said = [_what_a_run_says(w, ["trainer"]) for w in (ran, reloaded)]
                 assert said[0] == said[1]

@@ -98,9 +98,22 @@ class JobContext:
     @property
     def overrides(self) -> list[str] | None:
         """``hydra.overrides.task``, the job's own overrides as its sweeper
-        wrote them; None where they are not a list of strings."""
+        wrote them; None where they are not a list of strings.
+
+        Read without resolving them, as a job's snapshot is
+        (`job_override_texts`): an element is a string OmegaConf takes for
+        an interpolation, which iterating the list resolves, so an override
+        reading a credential (``token=${oc.env:TOKEN}``) gave its value, and
+        the cell's status record saved it."""
+        from omegaconf import ListConfig, OmegaConf
+
         try:
-            texts = list(self._hydra.overrides.task)
+            task = self._hydra.overrides.task
+            texts = (
+                OmegaConf.to_container(task, resolve=False)
+                if isinstance(task, ListConfig)
+                else list(task)
+            )
         except Exception:  # noqa: BLE001 - none recorded: none
             return None
         return texts if all(isinstance(t, str) for t in texts) else None

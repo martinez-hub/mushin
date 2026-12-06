@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ._console import warn_best_effort
-from ._sweep_io import _atomic_write_json, _json_normalize
+from ._sweep_io import _atomic_write_json, _json_normalize, exact_json
 
 STATUS_FILE = "mushin_cell_status.json"
 
@@ -147,6 +147,15 @@ def write_cell_status(
         # One writer per cell attempt (`RECORD_FORMAT`).
         "format": RECORD_FORMAT,
     }
+    # The combo as the job received it, where its JSON form above is not:
+    # a dict keyed by numbers keeps its keys there only as text. A reload
+    # that reads a cell's value from its record (its snapshot lost, or a
+    # value the driver cannot resolve, `${hydra:...}`) reads it from here
+    # (`workflows._record_combo`); the combo stays the key every reader
+    # matches cells by.
+    exact = exact_json(combo)
+    if exact != payload["combo"]:
+        payload["combo_exact"] = exact
     if config_hash is not None:
         payload["config_hash"] = config_hash
     if code_hash is not None:

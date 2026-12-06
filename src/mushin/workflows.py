@@ -2040,6 +2040,27 @@ def _restore_tags(value: Any) -> Any:
     return value
 
 
+def _record_combo(record: Any) -> dict | None:
+    """A status record's combo with each value as its job received it, or
+    None where the record holds none: its exact form where it keeps one
+    (``combo_exact``, `exact_json`: a dict keyed by numbers, whose keys its
+    JSON combo holds only as text, so ``{0: 'cat'}`` read ``{'0': 'cat'}``),
+    else its combo, NaN and infinities restored either way. An exact form
+    that is not the combo's (a record edited by hand) is not taken: the
+    combo is what every reader keys the cell by."""
+    from ._sweep_io import _json_normalize, restore_exact
+
+    combo = record.get("combo") if isinstance(record, dict) else None
+    if not isinstance(combo, dict):
+        return None
+    exact = record.get("combo_exact")
+    if isinstance(exact, dict):
+        restored = restore_exact(exact)
+        if _json_normalize(restored, tag_nan=True) == combo:
+            return restored
+    return {k: _restore_tags(v) for k, v in combo.items()}
+
+
 def _tag_nan(value: Any) -> Any:
     """A coordinate or fixed value as the manifest keeps it: each NaN in it
     tagged, inside a list or dict too, as a null would read back as None
@@ -5451,9 +5472,9 @@ class BaseWorkflow:
             return None
         if run_id is not None and record.get("run_id") != run_id:
             return None
-        combo = record.get("combo")
-        if isinstance(combo, dict):
-            record = dict(record, combo={k: _restore_tags(v) for k, v in combo.items()})
+        combo = _record_combo(record)
+        if combo is not None:
+            record = dict(record, combo=combo)
         return record
 
     def _cell_overrides(self, i: int) -> dict:
@@ -5651,8 +5672,7 @@ class BaseWorkflow:
         for i in range(0 if in_run else len(cfgs)):
             judged = self._judged(i)
             record = judged.record if judged.stands else None
-            combo = record.get("combo") if isinstance(record, dict) else None
-            recorded.append(combo if isinstance(combo, dict) else None)
+            recorded.append(_record_combo(record))
 
         def received(i: int, name: str) -> Any:
             known = self._job_choices(i)
@@ -8472,8 +8492,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         may not say what the job received (an Enum's member is written as
         its name). Not a value of an axis each job resolved for itself,
         whose cell keys by its element (#353)."""
-        recorded = record.get("combo")
-        if not isinstance(recorded, dict):
+        recorded = _record_combo(record)
+        if recorded is None:
             return combo
         interpolated = self._interpolated_names()
         return {
@@ -8498,11 +8518,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         none (a job that died before its record)."""
         from ._resume import read_cell_status
 
-        record = read_cell_status(self.multirun_working_dirs[i]) or {}
-        combo = record.get("combo")
-        if not isinstance(combo, dict) or name not in combo:
+        combo = _record_combo(read_cell_status(self.multirun_working_dirs[i])) or {}
+        if name not in combo:
             return _NOT_TAKEN
-        return self._sanitize_coordinate_for_xarray(_restore_tags(combo[name]))
+        return self._sanitize_coordinate_for_xarray(combo[name])
 
     def _of_the_latest_run(self, record: Any) -> bool:
         """Whether a status ``record`` names the latest run of the loaded
@@ -8579,10 +8598,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._resume import read_cell_status
 
         if i is not None:
-            record = read_cell_status(self.multirun_working_dirs[i]) or {}
-            combo = record.get("combo")
-            if isinstance(combo, dict) and name in combo:
-                return _restore_tags(combo[name])
+            combo = _record_combo(read_cell_status(self.multirun_working_dirs[i])) or {}
+            if name in combo:
+                return combo[name]
         try:
             with no_hydra_config():
                 return _swept_combo(
