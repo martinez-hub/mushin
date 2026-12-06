@@ -81,10 +81,13 @@ it: one that interpolates it (`y: ${x}` hands a task's `y` the value of `x=`),
 or a field of a config group's option the run chooses, which is read only as
 each job composes. A `**kwargs` stays open to any name where the task can read
 any field another way: when it takes `zen_cfg`, under a `zen` given a `pre_call`
-(`cfg.lr = cfg.lrate`), after such a `pre_task`, under hydra-zen's `zen` (its
-`unpack_kwargs=True` fills it), and under any other `task_fn_wrapper`, which
-calls the task as it decides. A field of the base config is never a typo,
-whether the config is a dict or a dataclass (`make_config`'s).
+(`cfg.lr = cfg.lrate`), after such a `pre_task` or one with `**kwargs` under
+hydra-zen's `zen`, under hydra-zen's `zen` (its `unpack_kwargs=True` fills it),
+and under any other `task_fn_wrapper`, which calls the task as it decides. A
+field of the base config is never a typo, whether the config is a dict or a
+dataclass (`make_config`'s), nor is a name another field interpolates
+(`lr: ${lrate}`, from the base config, a keyword or a raw override, or in the
+config group option the run chooses), which reaches the task through it.
 
 ## Getting results
 

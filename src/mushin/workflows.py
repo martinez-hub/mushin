@@ -1592,11 +1592,29 @@ def _reads_any_field(wrapper, fn, prepare) -> bool:
 
 
 def _zen_reads_any_field(wrapped, fn) -> bool:
-    """`_reads_any_field` of ``fn`` as ``wrapped`` (its `_zen_of`) calls it."""
+    """`_reads_any_field` of ``fn`` as ``wrapped`` (its `_zen_of`) calls it.
+    Under hydra-zen's `zen`, also when ``fn`` takes ``**kwargs``, which its
+    ``unpack_kwargs=True`` fills with every field (kept on the wrapper
+    privately, so not asked: as for a task's ``**kwargs``, it may)."""
     if wrapped is None:
         return True
     name = getattr(wrapped, "CFG_NAME", None)
-    return _has_pre_call(wrapped) or (name is not None and _takes_param(fn, name))
+    return (
+        _has_pre_call(wrapped)
+        or (name is not None and _takes_param(fn, name))
+        or (not isinstance(wrapped, Zen) and _takes_var_keyword(fn))
+    )
+
+
+def _takes_var_keyword(fn) -> bool:
+    """Whether ``fn`` has a ``**kwargs`` parameter."""
+    import inspect
+
+    try:
+        params = _task_signature(fn)[0].parameters
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _args_read_config(
@@ -1636,12 +1654,14 @@ def _fields_read_key(
     (``y: ${x}`` hands a task's ``y`` the value of ``x=``, though not its
     positional-only ``x``): one of the base config (``cfg``), a ``run()``
     keyword or a raw override that interpolates it (`reads_key`), or one of
-    a config group's option, which the base config's defaults list or an
-    override (``groups``, `_config_groups`) chooses and which cannot be read
-    before the job composes."""
+    a config group's option an override chooses (``groups``,
+    `_config_groups`; `_option_reads_key`), or one the base config's
+    defaults list may, which cannot be read before the job composes."""
     from omegaconf import OmegaConf
 
-    if groups:
+    if any(
+        _option_reads_key(group, workflow_overrides, overrides, key) for group in groups
+    ):
         return True
     try:
         base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
@@ -1673,6 +1693,45 @@ def _fields_read_key(
         if "=" in o and o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] != key
     )
     return any(reads_key(value, key) for value in given)
+
+
+def _option_reads_key(
+    group: str,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    key: str,
+) -> bool:
+    """Whether an option of config group ``group`` that the run chooses
+    may read ``key`` (`reads_key`), its own defaults list too. Read from
+    Hydra's ConfigStore, where a run's groups are mostly stored; one it
+    does not hold (a YAML file on the search path), or a choice that is not
+    a plain list of names (``glob(*)``), may."""
+    from hydra.core.config_store import ConfigStore
+    from omegaconf import OmegaConf
+
+    chosen: list[Any] = []
+    if group in workflow_overrides:
+        value = workflow_overrides[group]
+        chosen.extend(value if _non_str_sequence(value) else [value])
+    for o in overrides:
+        name, value = _override_choice(o)
+        if name == group and value:
+            if "(" in value or "[" in value:
+                return True
+            chosen.extend(v.strip() for v in value.split(","))
+    for option in chosen:
+        if not isinstance(option, str):
+            return True
+        try:
+            node = ConfigStore.instance().load(f"{group}/{option}.yaml").node
+            stored = OmegaConf.to_container(node, resolve=False)
+        except Exception:  # noqa: BLE001 - not stored there: may read it
+            return True
+        if not isinstance(stored, dict) or "defaults" in stored:
+            return True
+        if reads_key(stored, key):
+            return True
+    return False
 
 
 def _named_params(fn) -> set[str]:
@@ -6621,6 +6680,30 @@ class BaseWorkflow:
         # as does a task that can read any field another way (`zen_cfg`), or
         # after a `pre_call` or a pre_task that can (`_reads_any_field`),
         # which may consume any (`cfg.lr = cfg.lrate`).
+        @functools.cache
+        def run_groups() -> frozenset[str]:
+            # The top-level keys of the overrides that name a config group,
+            # as Hydra finds its groups for this run, on its search path too
+            # (#448). Asked by the typo check only for a near miss.
+            return _config_groups(
+                self.eval_task_cfg,
+                [
+                    key
+                    for key in (
+                        *workflow_overrides,
+                        *(_override_choice(o)[0] for o in overrides or []),
+                    )
+                    if "." not in key
+                    and key != "hydra"
+                    and not key.startswith("hydra/")
+                ],
+                overrides or [],
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
+
         jobdir = getattr(self, "_JOBDIR_NAME", None)
         task = getattr(self, "task", None)
         task_targets = _override_name_targets(task)
@@ -6669,7 +6752,14 @@ class BaseWorkflow:
                 near = difflib.get_close_matches(
                     head, sorted(real_targets), n=1, cutoff=0.5
                 )
-                if near:
+                if near and not _fields_read_key(
+                    # Read by another field (`lr: ${lrate}`): no typo.
+                    self.eval_task_cfg,
+                    workflow_overrides,
+                    overrides or [],
+                    head,
+                    run_groups(),
+                ):
                     raise ValueError(
                         f"override `{head}` does not match any task parameter; "
                         f"did you mean {near[0]!r}? A mismatched name is appended "
@@ -6685,27 +6775,11 @@ class BaseWorkflow:
                         )
                     )
 
-        # The top-level keys of the overrides that name a config group, as
-        # Hydra finds its groups for this run, on its search path too (#448):
-        # a group's override takes `+` by the defaults list, not by a field
+        # The config groups the overrides name (`run_groups`): a group's
+        # override takes `+` by the defaults list, not by a field
         # (`_cfg_missing_or_none`), and a dict swept onto its key is refused
         # where its job chooses an option (`_dict_swept_onto_a_group`).
-        groups = _config_groups(
-            self.eval_task_cfg,
-            [
-                key
-                for key in (
-                    *workflow_overrides,
-                    *(_override_choice(o)[0] for o in overrides or []),
-                )
-                if "." not in key and key != "hydra" and not key.startswith("hydra/")
-            ],
-            overrides or [],
-            to_dictconfig=to_dictconfig,
-            config_name=config_name,
-            job_name=job_name,
-            version_base=version_base,
-        )
+        groups = run_groups()
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic

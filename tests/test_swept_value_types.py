@@ -356,6 +356,86 @@ def test_a_pre_task_with_its_own_parameters_keeps_the_near_miss_refused(tmp_path
     assert CALLS == []
 
 
+def test_a_kwargs_task_after_a_pre_task_hydra_zen_unpacks_takes_any_name(tmp_path):
+    """hydra-zen's `zen(unpack_kwargs=True)` hands a `pre_task(**kwargs)`
+    every field, so it may consume `lrate=`. Regression: refused as a typo of
+    `lr`."""
+    from hydra_zen import zen as hydra_zens_zen
+
+    class _Unpacked(_KwargsWithDefault):
+        @staticmethod
+        def pre_task(**kwargs):
+            CALLS.append(("pre_task", kwargs.get("lrate")))
+
+    _Unpacked().run(
+        lrate=multirun([1, 2]),
+        working_dir=tmp_path,
+        pre_task_fn_wrapper=functools.partial(hydra_zens_zen, unpack_kwargs=True),
+    )
+    assert sorted(v for k, v in CALLS if k == "pre_task") == [1, 2]
+
+
+class _PlainLr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr=0):
+        CALLS.append((lr, {}))
+        return dict(score=float(lr))
+
+
+@pytest.mark.parametrize(
+    "workflow", [_KwargsWithDefault, _PlainLr], ids=["kwargs", "plain"]
+)
+@pytest.mark.parametrize("given", ["config", "keyword", "raw override"])
+def test_a_near_miss_another_field_interpolates_is_no_typo(tmp_path, workflow, given):
+    """`lr: ${lrate}` hands the task's `lr` the value of `lrate=`, whether
+    `lr` comes from the base config, a `run()` keyword or a raw override, so
+    `lrate` is no typo. Regression: refused as a near miss of `lr` (on
+    `main` too, for a task with no `**kwargs`)."""
+    config = {"lr": 0}
+    kw: dict = {}
+    if given == "config":
+        config["lr"] = "${lrate}"
+    elif given == "keyword":
+        kw["lr"] = "${lrate}"
+    else:
+        kw["overrides"] = ["lr=${lrate}"]
+    workflow(OmegaConf.create(config)).run(
+        lrate=multirun([1, 2]), working_dir=tmp_path, **kw
+    )
+    assert sorted(lr for lr, _ in CALLS) == [1, 2]
+
+
+class _OptimGroup(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr=0, optim=None):
+        CALLS.append((optim["lr"], {}))
+        return dict(score=float(optim["lr"]))
+
+
+@pytest.mark.config_group("optim")
+def test_a_near_miss_a_chosen_group_option_reads_is_no_typo(
+    tmp_path, restore_config_group
+):
+    """A field of the config group option the run chooses may read the
+    name (`lr: ${lrate}`); an option that reads no such field leaves the
+    near miss refused."""
+    from hydra.core.config_store import ConfigStore
+
+    cs = ConfigStore.instance()
+    cs.store(group="optim", name="fast", node={"lr": "${lrate}"})
+    cs.store(group="optim", name="fixed", node={"lr": 0.5})
+    config = OmegaConf.create({"lr": 0, "optim": None})
+    _OptimGroup(config).run(optim="fast", lrate=multirun([1, 2]), working_dir=tmp_path)
+    assert sorted(lr for lr, _ in CALLS) == [1, 2]
+
+    CALLS.clear()
+    with pytest.raises(ValueError, match="did you mean 'lr'"):
+        _OptimGroup(config).run(
+            optim="fixed", lrate=multirun([1, 2]), working_dir=tmp_path / "s"
+        )
+    assert CALLS == []
+
+
 class _PositionalOnly(MultiRunMetricsWorkflow):
     @staticmethod
     def task(x, /, seed):
@@ -595,6 +675,15 @@ def test_an_override_a_chosen_group_option_may_read_is_not_refused(
         model="small", x=multirun([1, 2]), working_dir=tmp_path
     )
     assert sorted(CALLS) == [(0, 1), (0, 2)]
+
+    # An option that reads no `x` hands the task none of its values.
+    ConfigStore.instance().store(group="model", name="fixed", node={"width": 3})
+    CALLS.clear()
+    with pytest.raises(ValueError, match="no cell would receive the value given"):
+        _Grouped(OmegaConf.create({"x": 0, "model": None})).run(
+            model="fixed", x=multirun([1, 2]), working_dir=tmp_path / "s"
+        )
+    assert CALLS == []
 
 
 def test_an_override_beside_fields_that_read_other_keys_is_still_refused(tmp_path):
