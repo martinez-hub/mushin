@@ -7372,6 +7372,56 @@ def _non_str_sequence(x: Any) -> TypeGuard[Sequence[Any]]:
     return isinstance(x, Sequence) and not isinstance(x, str)
 
 
+def _refuse_name_clashes(
+    metric_keys: Sequence[str],
+    *,
+    params: Mapping[str, Any],
+    swept: Sequence[str],
+    working_subdir: bool,
+    working_dir: Any,
+) -> None:
+    """Refuse a metric whose name a dataset coordinate or variable takes.
+
+    A Dataset holds one variable per name, coordinates included. A metric
+    named like a swept parameter failed the Dataset with xarray's own
+    "variables {'lr'} are found in both data_vars and coords", which named
+    neither the metric nor what to do; as ``coord_from_metrics`` it replaced
+    the swept values with its own, silently; and a metric named
+    ``working_subdir`` was replaced by the data variable of that name."""
+    # The cells ran and their records are kept: `show` reads them, labelling
+    # such a metric's column as the metric's.
+    kept = (
+        ""
+        if working_dir is None
+        else f" The cells' results are kept: `mushin.show({str(working_dir)!r})` "
+        "lists them."
+    )
+    clashes = [k for k in metric_keys if k in params]
+    if clashes:
+        kinds = [
+            "swept"
+            if k in swept
+            else "kept as a length-1 dimension by "
+            "`non_multirun_params_as_singleton_dims`"
+            for k in clashes
+        ]
+        named = ", ".join(
+            f"{k!r} ({kind})" for k, kind in zip(clashes, kinds, strict=True)
+        )
+        raise ValueError(
+            f"to_xarray: the task returns a metric named like a parameter of the "
+            f"sweep: {named}. A dataset holds one variable per name, and the "
+            "parameter is the coordinate that labels the metrics. Return the "
+            f"metric under another name (e.g. {clashes[0] + '_out'!r}).{kept}"
+        )
+    if working_subdir and "working_subdir" in metric_keys:
+        raise ValueError(
+            "to_xarray: the task returns a metric named 'working_subdir', the "
+            "name of the data variable `include_working_subdirs_as_data_var=True` "
+            f"adds. Return the metric under another name, or leave that off.{kept}"
+        )
+
+
 def _coerce_list_of_arraylikes(v: list[Any]):
     if v and hasattr(v[0], "__array__"):
         return [np.asarray(i) for i in v]
@@ -9393,7 +9443,22 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         results : xarray.Dataset
             A dataset whose dimensions and coordinate-values are determined by the
             quantities over which the multi-run was performed. The data variables
-            correspond to the named results returned by the jobs."""
+            correspond to the named results returned by the jobs.
+
+        Raises
+        ------
+        ValueError
+            When a metric has a name the dataset gives a coordinate or another
+            variable: a swept parameter's (or, with
+            `non_multirun_params_as_singleton_dims`, a fixed one's),
+            ``working_subdir`` with `include_working_subdirs_as_data_var`, or
+            ``<metric>_dim<n>``, the name of another metric's own dimension.
+            The message names it; the cells' records are kept. Also when
+            `coord_from_metrics` is not a metric, or differs between completed
+            cells.
+        RuntimeError
+            When the run was submitted with ``wait=False`` and has not been
+            collected."""
         import xarray as xr
 
         if getattr(self, "_awaiting_collect", False):
@@ -9546,6 +9611,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 col[i] = fill
             return col
 
+        _refuse_name_clashes(
+            metric_keys,
+            params=orig_coords,
+            swept=swept_names,
+            working_subdir=include_working_subdirs_as_data_var,
+            working_dir=self.working_dir,
+        )
         metrics_to_add = {k: _grid_column(k) for k in metric_keys}
         if (
             include_working_subdirs_as_data_var
@@ -9585,7 +9657,18 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 else:
                     # Create additional arbitrary coordinates as-needed for non-scalar
                     # metrics
-                    k_coords += [f"{k}_dim{n}"]
+                    dim = f"{k}_dim{n}"
+                    if dim in orig_coords or dim in metrics_to_add:
+                        # The name is a parameter's or a metric's already:
+                        # assigning it here would relabel that one.
+                        raise ValueError(
+                            f"to_xarray: metric {k!r} has dimensions of its own, "
+                            f"which are named {k}_dim0, {k}_dim1, ..., and "
+                            f"{dim!r} is already the name of a "
+                            f"{'parameter' if dim in orig_coords else 'metric'}. "
+                            "Rename one of them."
+                        )
+                    k_coords += [dim]
                     coords[f"{k}_dim{n}"] = np.arange(datum.shape[len(orig_coords) + n])
 
             data[k] = (k_coords, datum)
