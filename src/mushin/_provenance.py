@@ -11,6 +11,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +20,40 @@ from ._sweep_io import _atomic_write_text
 _PKGS = ("mushin-py", "torch", "numpy", "pytorch-lightning", "hydra-core", "hydra-zen")
 
 _REDACTED = "***REDACTED***"
-# Config keys whose values are secrets (redacted regardless of their content).
-_REDACT_KEY_RE = re.compile(
-    r"(?i)(api[_-]?key|secret|token|password|passwd|credential|auth)"
+# The words of a config key that name a secret, whose value is redacted
+# whatever it holds (`_secret_key`). Whole words of the key, not text inside
+# one: as text, `token` and `auth` redacted `max_tokens`, `tokenizer`,
+# `pad_token_id` and `author`, so a swept `max_tokens` left the records
+# unable to tell its cells apart.
+_SECRET_WORDS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "credential",
+        "credentials",
+        "auth",
+        "oauth",
+        "authorization",
+        "authentication",
+        "apikey",
+        "apikeys",
+    }
 )
-# Secret-shaped values that may hide under an innocent key (provider tokens).
+# Two words that name a secret together (`api_key`, `apiKey`, `private_key`).
+_SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key")})
+# A key ending in `token` names one (`hf_token`, `AUTH_TOKEN`), but a
+# tokenizer's special tokens are named so too (`pad_token: "<pad>"`).
+_SPECIAL_TOKENS = frozenset(
+    {"pad", "eos", "bos", "unk", "sep", "cls", "mask", "stop", "start", "end"}
+)
+# Secret-shaped values that may hide under an innocent key (provider tokens),
+# at the start of a word: inside one (`mask-rcnn_R_50`, `task-classification`,
+# `dataset_hf_mirror`) the prefix is the word's text, not a token's.
 _REDACT_VALUE_RE = re.compile(
-    r"(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
+    r"(?<![A-Za-z0-9_])(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
 )
 
 
@@ -38,10 +66,11 @@ def _git() -> dict:
 
     def run(*a):
         try:
-            return (
-                subprocess.run(a, capture_output=True, timeout=5, **utf8).stdout.strip()
-                or None
-            )
+            done = subprocess.run(a, capture_output=True, timeout=5, **utf8)
+            # A failed call is no answer, whatever it printed: in a repository
+            # with no commit yet, `git rev-parse HEAD` exits 128 and prints
+            # "HEAD", which was recorded as the commit (and as the branch).
+            return (done.stdout.strip() or None) if done.returncode == 0 else None
         # No git on PATH (FileNotFoundError) or one that cannot run (another
         # OSError), or a call past its timeout (TimeoutExpired): no answer.
         except (OSError, subprocess.SubprocessError):
@@ -54,9 +83,21 @@ def _git() -> dict:
     # (None): the shared `run` helper maps a failure AND clean-empty output to
     # None, which would record a confident dirty=False for a status call that
     # timed out (plausible on a large repo / slow cluster filesystem).
+    # Untracked files and submodules counted whatever the user's git config
+    # says: `status.showUntrackedFiles=no`, common in a large repository,
+    # hid an uncommitted module the task imports, and the record said clean.
     try:
         st = subprocess.run(
-            ("git", "status", "--porcelain"), capture_output=True, timeout=5, **utf8
+            (
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ),
+            capture_output=True,
+            timeout=5,
+            **utf8,
         )
         dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
     # The failures `run` reads as no answer (a git that cannot run, or a
@@ -301,13 +342,15 @@ def representative_record(paths) -> dict | None:
 
 
 def capture_base() -> dict:
-    """The sweep-constant part of a provenance record: python/platform plus the
-    git state and package versions, which are identical for every cell in a
-    sweep but expensive to compute (``_git()`` spawns three git subprocesses),
-    so a sweep captures it ONCE and reuses it for all cells rather than paying
-    it per cell (3N git subprocesses for an N-cell sweep). The accelerator is
-    not part of it: it belongs to the process that runs the cell (``capture``,
-    then ``record_accelerator`` once the task has run)."""
+    """The sweep-constant part of a provenance record: the git state and
+    package versions, which are identical for every cell in a sweep but
+    expensive to compute (``_git()`` spawns three git subprocesses), so a
+    sweep captures it ONCE and reuses it for all cells rather than paying it
+    per cell (3N git subprocesses for an N-cell sweep). It holds the
+    python and platform of the process that called ``run()`` too, which
+    ``capture`` replaces with the cell's own, as it does the accelerator: a
+    cell runs elsewhere under submitit (a compute node, perhaps under another
+    interpreter), and its record named the login node's."""
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -319,9 +362,10 @@ def capture_base() -> dict:
 def capture(config: Any = None, base: dict | None = None) -> dict:
     """A full provenance record. ``base`` is the sweep-constant part from
     ``capture_base()``; when omitted it is computed fresh (so a standalone call
-    still works). ``timestamp``, ``config`` and the accelerator vary per cell:
-    the accelerator is this process's view, never another process's (a base
-    from before 0.17 may carry one; it is replaced). A config that cannot be
+    still works). ``timestamp``, ``config``, the python, the platform and the
+    accelerator vary per cell: each is this process's view, never another
+    process's (a base from before 0.17 may carry an accelerator; it is
+    replaced). A config that cannot be
     read as one is recorded as None, and ``error`` says why
     (``"config: ValueError: ..."``)."""
     if base is None:
@@ -329,6 +373,10 @@ def capture(config: Any = None, base: dict | None = None) -> dict:
     record = {
         "timestamp": datetime.now(UTC).isoformat(),
         **base,
+        # This process's: the base's are those of the process that called
+        # run(), which need not be where the cell runs (`capture_base`).
+        "python": platform.python_version(),
+        "platform": platform.platform(),
         "accelerator": _seen_accelerator(),
         "config": None,
     }
@@ -363,15 +411,16 @@ def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> A
 def _redact_config(obj: Any) -> Any:
     """Redact secret-shaped config values before they are written to disk.
 
-    A value under a secret-named key (``api_key``, ``token``, ...) is redacted
-    wholesale; a provider-token-shaped string (``sk-...``, ``hf_...``) is
-    redacted even under an innocent key. Structure and non-secret values are
-    preserved so the record stays useful. A value json cannot write (a Path)
-    is taken as its text, and redacted as a string is (#398).
+    A value under a secret-named key (``api_key``, ``hf_token``, ...;
+    `_secret_key`) is redacted wholesale; a provider-token-shaped string
+    (``sk-...``, ``hf_...``) is redacted even under an innocent key.
+    Structure and non-secret values are preserved so the record stays
+    useful. A value json cannot write (a Path) is taken as its text, and
+    redacted as a string is (#398).
     """
     if isinstance(obj, dict):
         return {
-            k: (_REDACTED if _REDACT_KEY_RE.search(str(k)) else _redact_config(v))
+            k: (_REDACTED if _secret_key(k) else _redact_config(v))
             for k, v in obj.items()
         }
     if isinstance(obj, list):
@@ -380,6 +429,43 @@ def _redact_config(obj: Any) -> Any:
         return obj
     text = obj if isinstance(obj, str) else str(obj)
     return _REDACTED if _REDACT_VALUE_RE.search(text) else text
+
+
+# The words `_secret_key` reads, which a part of a key spelled in a case of
+# its own (`toKeN`, `aPi`) still is, rather than humps.
+_KEY_WORDS = _SECRET_WORDS | {w for pair in _SECRET_PAIRS for w in pair} | {"token"}
+
+
+def _key_words(key: str) -> list[str]:
+    """The words of a config key, lower-cased: split at every character that
+    is not a letter or a digit, and a camel-cased part at its humps
+    (``hfToken``, ``APIKey``), unless the part is itself one of the words a
+    secret is named by (`_KEY_WORDS`), in whatever case."""
+    words: list[str] = []
+    for part in re.split(r"[^A-Za-z0-9]+", key):
+        if not part:
+            continue
+        lowered = part.lower()
+        humps = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", part)
+        if len(humps) > 1 and lowered not in _KEY_WORDS:
+            words.extend(h.lower() for h in humps)
+        else:
+            words.append(lowered)
+    return words
+
+
+def _secret_key(key: Any) -> bool:
+    """Whether config key ``key`` names a secret: one of its words is a
+    secret word, two of them name one together, or it ends in ``token``
+    (``hf_token``), but for a tokenizer's special token (``eos_token``)."""
+    words = _key_words(str(key))
+    if any(w in _SECRET_WORDS for w in words):
+        return True
+    if any(pair in _SECRET_PAIRS for pair in pairwise(words)):
+        return True
+    if words and words[-1] == "token":
+        return len(words) == 1 or words[-2] not in _SPECIAL_TOKENS
+    return False
 
 
 class UnreadableConfig:

@@ -1145,3 +1145,136 @@ def test_a_bug_in_the_git_status_probe_is_not_recorded_as_unknown(monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     with pytest.raises(TypeError, match="a bug in the status call"):
         _provenance._git()
+
+
+def _git_here(*args, cwd):
+    import subprocess
+
+    subprocess.run(
+        ("git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args),
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_repository_with_no_commit_records_no_commit(tmp_path, monkeypatch):
+    """`git rev-parse HEAD` exits 128 there but prints "HEAD", which the
+    record took for the commit and the branch. Regression: found in an
+    audit of provenance."""
+    from mushin import _provenance
+
+    _git_here("init", "-q", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert _provenance._git() == {"sha": None, "dirty": None, "branch": None}
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_dirty_counts_untracked_files_the_git_config_hides(tmp_path, monkeypatch):
+    """With `status.showUntrackedFiles=no` (common in a large repository),
+    `git status --porcelain` lists no untracked file, so a task importing an
+    uncommitted module was recorded clean. Regression: found in an audit of
+    provenance."""
+    from mushin import _provenance
+
+    _git_here("init", "-q", cwd=tmp_path)
+    (tmp_path / "train.py").write_text("x = 1\n")
+    _git_here("add", "train.py", cwd=tmp_path)
+    _git_here("commit", "-q", "-m", "first", cwd=tmp_path)
+    _git_here("config", "status.showUntrackedFiles", "no", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+    clean = _provenance._git()
+    assert clean["sha"] is not None and clean["dirty"] is False
+    (tmp_path / "helpers.py").write_text("y = 2\n")
+    assert _provenance._git()["dirty"] is True
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "max_tokens",
+        "maxNewTokens",
+        "tokenizer",
+        "pad_token_id",
+        "eos_token",
+        "author",
+        "authority",
+        "sort_key",
+    ],
+)
+def test_a_key_holding_a_secret_word_inside_another_word_is_kept(key):
+    """A secret is named by a whole word of its key: `max_tokens`,
+    `tokenizer` or `author` holds `token` or `auth` only as text inside a
+    word, and a tokenizer's special token (`eos_token`) is no credential.
+    Regression: found in an audit of provenance (each was redacted, so a
+    swept `max_tokens` left the records unable to tell its cells apart)."""
+    from mushin._provenance import capture
+
+    assert capture(config={key: 128, "lr": 0.1})["config"] == {key: 128, "lr": 0.1}
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "api_key",
+        "apiKey",
+        "APIKey",
+        "API-KEY",
+        "hf_token",
+        "HF_TOKEN",
+        "hfToken",
+        "token",
+        "client_secret",
+        "db_password",
+        "credentials",
+        "Authorization",
+        "private_key",
+    ],
+)
+def test_a_key_naming_a_secret_by_a_word_is_redacted(key):
+    from mushin._provenance import capture
+
+    assert capture(config={key: "plainvalue"})["config"] == {key: "***REDACTED***"}
+
+
+@pytest.mark.parametrize(
+    "value, redacted",
+    [
+        ("mask-rcnn_R_50_FPN_3x", False),
+        ("glue-task-classification", False),
+        ("/data/dataset_hf_mirror_v2", False),
+        ("Bearer sk-ABCDEFGHIJKLMNOP", True),
+        ("https://host/x?token=hf_abcdefghijklmn", True),
+        ("/secrets/ghp_abcdefghijklmn", True),
+    ],
+)
+def test_a_token_shape_is_read_at_the_start_of_a_word(value, redacted):
+    """`mask-rcnn` holds `sk-` and `task-` too, as text inside a word;
+    a provider token starts one. Regression: found in an audit of
+    provenance (each such model or dataset name was redacted)."""
+    from mushin._provenance import capture
+
+    recorded = capture(config={"name": value})["config"]["name"]
+    assert recorded == ("***REDACTED***" if redacted else value)
+
+
+def test_the_record_names_the_cells_own_interpreter_and_platform():
+    """The base a sweep captures once comes from the process that called
+    run(), a login node under submitit; the cell runs on a compute node,
+    perhaps under another interpreter, and its record named the login
+    node's. Regression: found in an audit of provenance."""
+    import platform
+
+    from mushin._provenance import capture
+
+    base = {
+        "python": "2.7.18",
+        "platform": "LOGIN-NODE",
+        "git": {"sha": "abc", "dirty": False, "branch": "main"},
+        "packages": {},
+    }
+    record = capture(config={"x": 1}, base=base)
+    assert record["python"] == platform.python_version()
+    assert record["platform"] == platform.platform()
+    assert record["git"] == base["git"]
