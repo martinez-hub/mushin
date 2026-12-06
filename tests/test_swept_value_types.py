@@ -172,6 +172,30 @@ def test_values_equal_in_python_are_refused_in_a_raw_sweep(tmp_path):
     assert CALLS == []
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_values_equal_in_python_that_a_str_field_receives_apart_run(tmp_path, dry_run):
+    """A `str` field takes 1 and 1.0 as '1' and '1.0', two labels, so the
+    sweep is judged by those, not as written. Regression: refused as equal
+    in Python."""
+    wf = _Received(_StrField)
+    wf.run(x=multirun([1, 1.0]), working_dir=tmp_path, dry_run=dry_run)
+    if dry_run:
+        assert CALLS == []
+        return
+    assert sorted(x for x, _ in CALLS) == ["1", "1.0"]
+    assert wf.to_xarray()["x"].values.tolist() == ["1", "1.0"]
+
+
+def test_values_a_field_receives_equal_in_python_are_refused(tmp_path):
+    """Judged as received: a `float` field takes 1 and '1.0' as 1.0 both,
+    one value, and an untyped field keeps True and 1, equal in Python."""
+    with pytest.raises(ValueError, match="reaches the task as the same value"):
+        _Received(_FloatField).run(x=multirun([1, "1.0"]), working_dir=tmp_path / "f")
+    with pytest.raises(ValueError, match=r"equal in Python though written.*True, 1"):
+        _Received().run(x=multirun([True, 1]), working_dir=tmp_path / "u")
+    assert CALLS == []
+
+
 @pytest.mark.parametrize("values", [[32, "32"], [True, "True"], [1.0, "1.0"]], ids=repr)
 def test_values_whose_label_is_alike_as_text_are_refused(tmp_path, values):
     """An axis mixing strings with numbers has a text coordinate, so a
@@ -382,6 +406,40 @@ def test_a_pre_call_that_writes_args_fills_a_positional_only_parameter(tmp_path,
         task_fn_wrapper=functools.partial(base, pre_call=_args_from_x),
     )
     assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
+class _PositionalOnlyReadFromTheConfig(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x=0, /, *, zen_cfg):
+        CALLS.append(zen_cfg.x)
+        return dict(score=float(zen_cfg.x))
+
+
+def test_a_task_taking_the_config_reads_an_override_of_its_positional_name(
+    tmp_path,
+):
+    """`zen_cfg` hands the task the whole config, so `x=` reaches it there
+    (`zen_cfg.x`), though not its positional-only `x`. Regression: refused
+    as reaching no cell."""
+    _PositionalOnlyReadFromTheConfig().run(x=multirun([1, 2]), working_dir=tmp_path)
+    assert sorted(CALLS) == [1, 2]
+
+
+def test_a_required_positional_only_parameter_is_refused_beside_the_config(
+    tmp_path,
+):
+    """Taking `zen_cfg` fills no positional-only parameter: one that is
+    required, with no `_args_`, still fails every cell."""
+
+    class _Required(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, /, *, zen_cfg):
+            CALLS.append(x)
+            return dict(score=float(x))
+
+    with pytest.raises(ValueError, match="every cell would fail for want of it"):
+        _Required().run(x=multirun([1, 2]), working_dir=tmp_path / "s")
+    assert CALLS == []
 
 
 class _PositionalOnlyAfterAPreTask(_PositionalOnly):

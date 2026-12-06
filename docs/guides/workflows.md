@@ -67,7 +67,10 @@ in a dry run too, an override that names a positional-only parameter, and a
 required one with no `_args_`; and an override whose name is a near miss of a
 parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 `**kwargs`. The positional-only checks hold under hydra-zen's `zen` too, which
-fills such a parameter the same way. They do not apply under a `zen` given a
+fills such a parameter the same way. An override named like a positional-only
+parameter of a function that takes the whole config (`zen_cfg`) is not refused,
+as it reads the override there (`zen_cfg.x`); a required one with no `_args_`
+still is. Neither check applies under a `zen` given a
 `pre_call`, which runs before `_args_` is read and may write it from a field,
 after a `pre_task` that takes the whole config (`zen_cfg`) or has a `pre_call`,
 which runs on the same config before the task, nor where `_args_` reads the
@@ -363,10 +366,11 @@ list of values, and every combination is one cell.
   each value's own type, and the text coordinate saves to netCDF. An axis that
   holds `None` as well is an object coordinate instead, keeping each value as
   itself (`[3, "b", None]`), and `to_netcdf` cannot write a coordinate of mixed
-  types. Values equal in Python though written differently (`True` and `1`,
-  `1` and `1.0`, `0` and `-0.0`) are refused before launch, as a repeated value
-  is: each would run as a cell of its own, but a coordinate holds them as one
-  label.
+  types. Values that reach the task equal in Python though written differently
+  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch, as
+  a repeated value is: each would run as a cell of its own, but a coordinate
+  holds them as one label. They are judged as the task receives them, so a
+  `str` field, which takes `1` and `1.0` as `'1'` and `'1.0'`, sweeps both.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

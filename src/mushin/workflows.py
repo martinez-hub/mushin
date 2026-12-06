@@ -25,6 +25,7 @@ from inspect import getattr_static
 from pathlib import Path
 from typing import (
     Any,
+    NoReturn,
     Self,
     TypeAlias,
     TypeGuard,
@@ -1159,6 +1160,18 @@ def _equal_in_python(values: Sequence[Any]) -> list[Any]:
         ):
             groups.setdefault(value, []).append(value)  # True, 1, 1.0: one key
     return next((group for group in groups.values() if len(group) > 1), [])
+
+
+def _refuse_equal_in_python(key: str, shown: Sequence[str]) -> NoReturn:
+    """Refuse axis ``key`` for values its cells receive equal in Python
+    (`_equal_in_python`), each ``shown`` as written (and as received)."""
+    raise ValueError(
+        f"`{key}` sweeps values that are equal in Python though written "
+        f"differently: {', '.join(shown)}. Each would run as a cell of its own, "
+        "but a coordinate holds them as one label, so the dataset would give "
+        "two cells one label and `ds.sel` could not tell them apart. Use "
+        "distinct values."
+    )
 
 
 def _in_key_order(value: Any) -> Any:
@@ -6809,10 +6822,16 @@ class BaseWorkflow:
                 # (`before`), nor where `_args_` reads the config
                 # (`["${x}"]`), which hands it an override's value.
                 if not (_has_pre_call(wrapped) or args_read_config or before()):
+                    # One that takes the whole config (`zen_cfg`) may read
+                    # an override of the name there (`zen_cfg.x`): only a
+                    # required one with no `_args_` is refused then, as zen
+                    # fails the call before it reads anything.
                     _refuse_positional_only(
                         label,
                         positional,
-                        overridden=overridden,
+                        overridden=(
+                            set() if _zen_reads_any_field(wrapped, fn) else overridden
+                        ),
                         taken_by_name=_named_params(other),
                         args_given="_args_" in provided,
                     )
@@ -6888,6 +6907,7 @@ class BaseWorkflow:
         # not called here, as `BaseWorkflow` does not define it.
         from ._sweep_io import combo_key
 
+        equal_as_written: dict[str, list[str]] = {}
         for k, vals in axes.items():
             keys = [combo_key({k: _in_key_order(v)}) for v in vals]
             if len(set(keys)) != len(keys):
@@ -6906,14 +6926,10 @@ class BaseWorkflow:
                 )
             alike = _equal_in_python(vals)
             if alike:
-                raise ValueError(
-                    f"`{k}` sweeps values that are equal in Python though "
-                    f"written differently: {', '.join(map(repr, alike))}. Each "
-                    "would run as a cell of its own, but a coordinate holds "
-                    f"them as one label ({alike[0]!r} == {alike[1]!r}), so the "
-                    "dataset would give two cells one label and `ds.sel` "
-                    "could not tell them apart. Use distinct values."
-                )
+                # Refused below: by the values its jobs receive, where they
+                # can be read (a `str` field takes 1 and 1.0 as '1' and
+                # '1.0', two labels), else as written.
+                equal_as_written[k] = [repr(v) for v in alike]
 
         # `sample=` bounds what actually COMPUTES; the dry-run preview reports
         # that. The gate below still fires on the full grid: Hydra enumerates
@@ -7334,8 +7350,22 @@ class BaseWorkflow:
                 reads = _as_jobs_take(master, k, reads)
             if any(r is _NOT_TAKEN for r in reads):
                 continue
+            # Judged by the values received, not as written.
+            equal_as_written.pop(k, None)
             keys = [combo_key({k: r}) for r in reads]
             if len(set(keys)) == len(keys):
+                alike = _equal_in_python(reads)
+                if alike:
+                    _refuse_equal_in_python(
+                        k,
+                        [
+                            repr(item)
+                            if repr(item) == repr(r)
+                            else f"{item!r} (as {r!r})"
+                            for item, r in zip(elements, reads, strict=True)
+                            if any(r is a for a in alike)
+                        ],
+                    )
                 continue
             dupes = sorted(
                 f"{item!r} (as {r!r})"
@@ -7348,6 +7378,9 @@ class BaseWorkflow:
                 "collapses to a single cell. Use distinct values, or add a "
                 "separate axis (e.g. seed) for repeat trials."
             )
+
+        for k, shown in equal_as_written.items():
+            _refuse_equal_in_python(k, shown)
 
         if dry_run:
             # Preview the grid and return WITHOUT launching (also the intended
