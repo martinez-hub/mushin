@@ -536,6 +536,49 @@ def test_a_function_run_with_no_wrapper_must_take_the_config(tmp_path, which):
     assert not wd.exists()
 
 
+def test_only_the_task_is_handed_mushin_resume(tmp_path):
+    """run() passes `mushin_resume` to a task that takes it, never to
+    pre_task. A pre_task run with no wrapper whose one parameter is named
+    `mushin_resume` takes the job's config there, and runs; one under
+    `zen` reads a field of that name, which run() refuses a sweep that
+    gives none for, as it does any required field.
+
+    Regression: found in review of #501 (Codex): both checks set the name
+    aside for pre_task as for the task, so the first sweep was refused as
+    one whose pre_task cannot take the config, and the second launched
+    every cell to fail."""
+    seen = []
+
+    class Raw(_TakesTheConfig):
+        @staticmethod
+        def pre_task(mushin_resume):
+            seen.append(mushin_resume.lr)
+
+    Raw().run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "raw"),
+        task_fn_wrapper=None,
+        pre_task_fn_wrapper=None,
+    )
+    assert sorted(seen) == [1, 2]
+
+    class Zenned(MultiRunMetricsWorkflow):
+        @staticmethod
+        def pre_task(mushin_resume):
+            pass
+
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    wd = _fresh(tmp_path) / "zen"
+    with pytest.raises(
+        ValueError, match=r"pre_task requires parameter\(s\) 'mushin_resume'"
+    ):
+        Zenned().run(lr=multirun([1]), working_dir=str(wd))
+    assert not wd.exists()
+
+
 def test_a_wrapper_of_ones_own_may_supply_a_parameter(tmp_path):
     """A wrapper other than `zen` calls the task as it likes: one that hands
     the task a parameter no config field holds (a logger it makes) runs.

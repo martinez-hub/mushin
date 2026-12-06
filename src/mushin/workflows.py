@@ -1787,9 +1787,10 @@ def _format_dry_run(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _required_params(fn) -> set[str]:
+def _required_params(fn, *, resume_injected: bool = True) -> set[str]:
     """Named parameters of ``fn`` that have no default: the ones a run must
-    supply. Ignores ``*args``/``**kwargs`` and the injected ``mushin_resume``."""
+    supply. Ignores ``*args``/``**kwargs``, and ``mushin_resume`` where
+    run() passes it (``resume_injected``: the task's, never pre_task's)."""
     import inspect
 
     try:
@@ -1801,7 +1802,9 @@ def _required_params(fn) -> set[str]:
     return {
         name
         for name, p in params.items()
-        if p.kind not in skip and p.default is empty and name != "mushin_resume"
+        if p.kind not in skip
+        and p.default is empty
+        and not (resume_injected and name == "mushin_resume")
     }
 
 
@@ -1829,12 +1832,14 @@ def _refuse_unwrapped_call(label: str, fn, keyword: str) -> None:
     (``keyword``, its ``task_fn_wrapper`` or ``pre_task_fn_wrapper``, None)
     when its signature cannot take the one call each cell makes of it: with
     the job's config alone, ``fn(cfg)`` (and ``mushin_resume``, which run()
-    passes a task that takes it). Every cell would fail so, after launch."""
+    passes a task that takes it, and never pre_task). Every cell would fail
+    so, after launch."""
     try:
         sig = _task_signature(fn)[0]
     except (TypeError, ValueError):  # no signature to read: let the call say
         return
-    params = [p for name, p in sig.parameters.items() if name != "mushin_resume"]
+    injected = "mushin_resume" if keyword == "task_fn_wrapper" else None
+    params = [p for name, p in sig.parameters.items() if name != injected]
     try:
         sig.replace(parameters=params).bind(None)
     except TypeError as error:
@@ -7436,7 +7441,9 @@ class BaseWorkflow:
                     fn,
                     "task_fn_wrapper" if label == "the task" else "pre_task_fn_wrapper",
                 )
-            needed = _required_params(fn) - provided
+            needed = (
+                _required_params(fn, resume_injected=label == "the task") - provided
+            )
             positional = _positional_only_params(fn)
             wrapped = _zen_of(wrapper, fn, prepare) if positional else None
             if wrapped is not None:
