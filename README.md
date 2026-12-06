@@ -34,7 +34,10 @@ labeled `xarray.Dataset`, not rows in a dashboard you have to export.
   durably after a hard kill or cluster preemption, and auto-tuning pins a
   hardware-independent effective batch size.
 - **Scalable:** the *same* task runs in-process, across cores, or on a multi-node
-  SLURM cluster (validated on real GPU hardware); change only the launcher.
+  SLURM cluster; change only the launcher. The cluster path was validated on
+  real GPU hardware with mushin 0.7.0; mushin's own SLURM launcher, used since
+  0.20.0, has not yet run on a cluster
+  ([#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **Framework-agnostic:** your task just returns a `dict`, so scikit-learn,
   XGBoost, or any Python model works, not only PyTorch.
 
@@ -128,7 +131,8 @@ Each links to a guide with a runnable example:
   `run(..., launcher="joblib")` or submitit; stdlib-picklable dispatch.
 - **[Multi-node & sharded training](https://martinez-hub.github.io/mushin/guides/multinode/)**:
   `HydraDDP` / `HydraFSDP` and `pin_gpu_round_robin` GPU packing, validated on a real
-  SLURM cluster.
+  SLURM cluster with mushin 0.7.0 (not since; see
+  [#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **[Auto-tuning](https://martinez-hub.github.io/mushin/guides/auto-tuning/)**:
   `tune_batch_size` / `tune_learning_rate`, pinned for reproducibility.
 - **[Analyze from Claude Code (MCP)](https://martinez-hub.github.io/mushin/guides/mcp/)**:
