@@ -460,17 +460,23 @@ def _agree(a, b) -> bool:
 def _units_constant(values, scales) -> bool:
     """Whether the per-unit differences ``values`` agree to float32 rounding,
     each judged at its own ``scales`` entry (the size of the scores it
-    subtracts): every unit lies within ``_FLOAT32_ULPS`` times its scale of
-    the unit with the smallest scale. One unit scored near 1e6 so cannot hide
-    real differences on the others, as one scale for all did. Not pairwise:
-    two large-scale units may differ by up to twice their tolerance and still
-    count as constant, a slack of rounding size."""
+    subtracts): whether one difference lies within ``_FLOAT32_ULPS`` times
+    each unit's scale of that unit's value, i.e. the intervals
+    ``value +/- tolerance`` share a point. One unit scored near 1e6 so cannot
+    hide real differences on the others, as one scale for all did: its wide
+    interval holds them, but theirs must share a point too.
+
+    The units' order plays no part. Comparing every unit with the first of
+    the smallest scale did not hold for every order: rounding is not
+    transitive, so differences of 0, +3 and -3 float32 ulps (each within 4
+    of 0, the last two 6 apart) were constant with the 0 first and not with
+    a +3 first."""
     values = np.asarray(values, dtype=float)
     scales = np.asarray(scales, dtype=float)
     if np.all(values == values[0]):
         return True
-    ref = int(np.argmin(scales))
-    return bool(np.all(np.abs(values - values[ref]) <= _FLOAT32_ULPS * scales))
+    tolerance = _FLOAT32_ULPS * scales
+    return bool(np.max(values - tolerance) <= np.min(values + tolerance))
 
 
 def _test_pair(test: str, va, vb, a_constant: bool, b_constant: bool) -> float:
@@ -950,15 +956,17 @@ def _bootstrap_prelude(d, observed: float, codes, sizes, stacklevel: int, *, sca
     unit_scales = (
         scales if codes is None else np.bincount(codes, weights=scales) / sizes
     )
+    if np.all(np.abs(unit_values) <= _FLOAT32_ULPS * unit_scales):
+        # Every unit's difference is rounding at its own scale: no difference
+        # (p=1), whether or not the units agree with each other. Asked first,
+        # so it does not depend on whether they are judged constant. Not the
+        # mean of the scales, which let one item scored near 1e9 make a
+        # difference of 1 on 199 items scored near 2 read as rounding.
+        return (observed, observed, observed, 1.0), None
     if _units_constant(unit_values, unit_scales):
         # Point-mass resample: naively a zero-width interval and the floor
-        # p-value at any n. Indistinguishable -> p=1, constant-but-nonzero ->
-        # masked, as compare_methods masks two constant methods. Zero only
-        # where every unit's difference is rounding at its own scale: the
-        # mean of the scales let one item scored near 1e9 make a difference
-        # of 1 on 199 items scored near 2 read as rounding.
-        if np.all(np.abs(unit_values) <= _FLOAT32_ULPS * unit_scales):
-            return (observed, observed, observed, 1.0), None
+        # p-value at any n. Constant but nonzero -> masked, as
+        # compare_methods masks two constant methods.
         warnings.warn(
             f"every {unit[:-1]} shows an identical difference of {observed:g}, so "
             "the bootstrap has no sampling distribution and cannot bound the "

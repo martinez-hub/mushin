@@ -11,6 +11,7 @@ from mushin.benchmark._aggregate import to_dataset
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _best_case_p,
+    _bootstrap_prelude,
     cohens_d,
     cohens_dz,
     compare_methods,
@@ -537,6 +538,71 @@ def test_a_constant_difference_is_zero_only_where_every_item_rounds_to_it(
             near * (1 + _EPS32), near, n_resamples=200, clusters=clusters
         )
     assert rounding[3] == 1.0
+
+
+def _rounding_pair(ulps, scales=None):
+    """Scores whose differences are ``ulps`` float32 ulps of ``scales``
+    (1 by default), each pair of scores of that size."""
+    ulps = np.asarray(ulps, dtype=float)
+    scales = np.ones_like(ulps) if scales is None else np.asarray(scales, float)
+    d = ulps * _EPS32 * scales
+    a = np.where(d >= 0, scales, scales + d)
+    b = np.where(d >= 0, scales - d, scales)
+    return a, b
+
+
+@pytest.mark.parametrize("clustered", [False, True])
+@pytest.mark.parametrize("first", [0, 3, -3])
+def test_rounding_differences_read_as_none_whatever_the_item_order(clustered, first):
+    """Review of the float32 tolerance: differences of 0, +3 and -3 float32
+    ulps are each rounding (within 4 of 0), but +3 and -3 are 6 apart.
+    Judged against the first item of the smallest scale, they were constant
+    with the 0 first (p = 1) and not with a +3 first, where the resampling
+    found them significant (p ~ 0.001). Each is rounding at its own scale,
+    so the pair reads as no difference in any order."""
+    ulps = [0.0] + [3.0] * 189 + [-3.0] * 10
+    ulps.remove(first)
+    ulps.insert(0, first)
+    a, b = _rounding_pair(ulps)
+    clusters = np.arange(200) // 2 if clustered else None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        diff, lo, hi, p = paired_item_bootstrap(
+            a, b, n_resamples=200, clusters=clusters
+        )
+    assert p == 1.0 and lo == hi == diff
+
+
+def _judged(d, scales):
+    """What the bootstrap's checks make of these per-item differences:
+    ``"none"`` (p = 1), ``"constant"`` (warned, NaN bounds) or
+    ``"resampled"``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        done, _ = _bootstrap_prelude(d, float(d.mean()), None, None, 2, scales=scales)
+    if done is None:
+        return "resampled"
+    return "none" if done[3] == 1.0 else "constant"
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    items=st.lists(
+        st.tuples(st.integers(-9, 9), st.sampled_from([0.5, 1.0, 2.0, 1e6])),
+        min_size=2,
+        max_size=12,
+    ),
+    data=st.data(),
+)
+def test_the_bootstrap_judges_rounding_whatever_the_item_order(items, data):
+    """For any per-item differences of a few float32 ulps at mixed scales,
+    whether the bootstrap reads no difference, a constant one, or resamples
+    does not depend on the order of the items."""
+    ulps, scales = (np.array(column, dtype=float) for column in zip(*items))
+    a, b = _rounding_pair(ulps, scales)
+    order = np.array(data.draw(st.permutations(range(len(items)))))
+    d, size = a - b, np.maximum(np.abs(a), np.abs(b))
+    assert _judged(d, size) == _judged(d[order], size[order])
 
 
 def test_a_constant_infinite_method_gets_no_t_test_p_value():
