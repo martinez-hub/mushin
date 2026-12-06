@@ -155,6 +155,15 @@ def _configs(draw) -> dict:
     return cfg
 
 
+#: The reason of the error a call raises for a required parameter its config
+#: holds no field for: mushin's names the function and the parameter, and how
+#: to give it, where hydra-zen's raises OmegaConf's own for the same key.
+_MISSING_FIELD = re.compile(
+    r"^(?:.*\(\) requires `(?P<ours>[^`]+)`, which its config does not hold"
+    r"|Missing key (?P<theirs>\S+)$)"
+)
+
+
 def _outcome(call) -> tuple:
     """What a call did: its return, or its error's kind and message. The two
     libraries' validation errors are each their own class (mushin's is also
@@ -166,14 +175,27 @@ def _outcome(call) -> tuple:
     ``zen`` does not give, since ``OmegaConf.resolve``, which it calls,
     leaves it out on OmegaConf 2.3 (2.4.1 adds it there too).
     `test_zen_names_the_node_an_interpolation_fails_in` pins mushin's whole
-    message."""
+    message.
+
+    A required parameter with no field in the config raises the same
+    ``ConfigAttributeError`` from both, for the same key, with a reason
+    that differs by design (`_MISSING_FIELD`): hydra-zen's is OmegaConf's
+    (``Missing key b``, or ``Key 'b' not in '_EmptyConfig'`` on run()'s
+    default config), and mushin's says which parameter needs it and how to
+    give it, which tests/test_zen.py pins. Those count as one."""
     try:
         return ("returns", call())
     except Exception as error:  # noqa: BLE001 - the error is the outcome
         kind = type(error).__name__
         if kind in ("ConfigValidationError", "HydraZenValidationError"):
             kind = "validation"
-        return ("raises", kind, str(error).split("\n", 1)[0])
+        reason = str(error).split("\n", 1)[0]
+        missing = (
+            _MISSING_FIELD.match(reason) if kind == "ConfigAttributeError" else None
+        )
+        if missing:
+            reason = f"no field for {missing['ours'] or missing['theirs']}"
+        return ("raises", kind, reason)
 
 
 def _resolve_writes_back_text(cfg: dict) -> bool:
@@ -241,6 +263,16 @@ def _resolve_writes_back_text(cfg: dict) -> bool:
 ).via(
     "#452: hydra-zen's resolve writes `${a}` back into `a`, live, and its zen "
     "raises reading it, where mushin's hands over the text"
+)
+@example(
+    signature=inspect.Signature(
+        [P("a", P.POSITIONAL_ONLY), P("b", P.POSITIONAL_OR_KEYWORD)]
+    ),
+    cfg={},
+    resolve=False,
+).via(
+    "found locally after 882bfca on #501, which words the missing-field error "
+    "anew: hydra-zen's says `Missing key b`"
 )
 def test_zen_calls_and_validates_as_hydra_zens_does(signature, cfg, resolve):
     """For any signature and any config, mushin's `zen` returns what
