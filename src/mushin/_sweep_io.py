@@ -817,7 +817,11 @@ class Manifest:
 
     @classmethod
     def from_cell_status(
-        cls, root, params: list[str], output_subdir: Any = SNAPSHOT_DIR
+        cls,
+        root,
+        params: list[str],
+        output_subdir: Any = SNAPSHOT_DIR,
+        lost: list | None = None,
     ) -> Manifest:
         """Reconstruct a manifest, kill-durably, by scanning per-cell status
         sidecars in the sweep's cell dirs (`cell_dirs`, at any depth, by
@@ -844,7 +848,15 @@ class Manifest:
         the newest, ``others`` the rest, each by its `cell_name`. A resume's job reuses the first
         whose fingerprints match its own (`_TaskRunner._settle`): only the
         job can take them. A cell with no completed record takes its newest
-        record's status."""
+        record's status.
+
+        Only a manifest of a sweep from before runs were named seeds a
+        completed cell whose dir holds no record. One that names its run was
+        written by a mushin that records every cell, so such a cell lost its
+        record since (`lost_records`), and the metrics file beside it is no
+        result any reader takes: the resume runs it again, unless another
+        record names it completed. ``lost``, when given, collects ``(key,
+        dir)`` of each such cell that none does, for the resume to name."""
         from ._resume import read_cell_status
 
         root = Path(root)
@@ -869,6 +881,13 @@ class Manifest:
         for key, entry in list(m.cells.items()):
             if held.get(str(entry.get("dir")), key) != key:
                 del m.cells[key]
+        # A completed cell of a run that names itself, whose dir holds no
+        # record: not a sweep from before records, whose manifest alone says
+        # where a cell completed. A record of the cell elsewhere (an earlier
+        # run's dir, an entry set aside) still names it below.
+        gone = lost_records(m, m.run_id)
+        for key, _ in gone:
+            del m.cells[key]
         store = _displaced_root(root)
         for key, wheres in displaced_records(root).items():
             for where in wheres:
@@ -886,6 +905,14 @@ class Manifest:
             else:
                 _, where, status = records[0]
                 m.cells[key] = {"dir": where, "status": status}
+        if lost is not None:
+            # Only those no other record names completed: one that does (an
+            # earlier run's dir in a reused working_dir) is reused from it.
+            lost.extend(
+                (key, where)
+                for key, where in gone
+                if m.cells.get(key, {}).get("status") != "completed"
+            )
         return m
 
     def mark(
@@ -1502,6 +1529,64 @@ def read_without_record(
         found[0],
         found[1],
         dated=manifest_is_snapshots(manifest.run_id, manifest_mtime, snapshot),
+    )
+
+
+def lost_records(
+    manifest: Manifest, run_id: Any, *, within=None
+) -> list[tuple[str, str]]:
+    """``(key, dir)`` of each cell the sweep ``manifest`` lists completed
+    whose dir holds no status record (or is gone), when the manifest is run
+    ``run_id``'s. A run that names itself records every cell it runs in the
+    cell's dir before it writes its manifest, so a completed cell with no
+    record there has lost it since: removed by hand, left out of a copy or a
+    sync, or a write that failed. No reader takes a metrics file no record
+    vouches for (`read_without_record`, `latest_run_dirs`): the cell counts
+    as not run, and a resume runs it again. Each reader says so, naming the
+    cells (`lost_records_text`), rather than drop a completed cell in
+    silence.
+
+    Empty when the manifest names no run (a sweep from before runs were
+    named, whose cells may have no record) or another than ``run_id``. A
+    record ``within`` fails (the MCP server's ``--root``) is not looked
+    for."""
+    from ._resume import STATUS_FILE
+
+    if not isinstance(run_id, str) or manifest.run_id != run_id:
+        return []
+    lost = []
+    for key, entry in manifest.cells.items():
+        where = entry.get("dir")
+        if (
+            entry.get("status") != "completed"
+            or not isinstance(where, str)
+            or is_displaced(where)
+        ):
+            continue
+        record = Path(manifest.root) / where / STATUS_FILE
+        if within is not None and not within(record):
+            continue
+        # A record that is there but cannot be read is another case, which
+        # each reader names as it reads it; a dangling link is there too.
+        if not os.path.lexists(record):
+            lost.append((key, where))
+    return lost
+
+
+def lost_records_text(root, lost: list[tuple[str, str]]) -> str:
+    """The start of a reader's warning of the cells `lost_records` found in
+    the sweep at ``root``: how many, and the first five, each by its key and
+    dir. The reader says what it does with them."""
+    from ._resume import STATUS_FILE
+
+    named = "; ".join(
+        f"cell {key!r} in {str(Path(root) / where)!r}" for key, where in lost[:5]
+    )
+    return (
+        f"{len(lost)} cell(s) the run in {str(root)!r} completed, by its "
+        f"manifest, have no status record ({STATUS_FILE}) in their dir: {named}"
+        + (" ..." if len(lost) > 5 else "")
+        + ". No record vouches for a metrics file there"
     )
 
 
