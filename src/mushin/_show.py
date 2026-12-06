@@ -438,8 +438,15 @@ def _scan(
         )
     # A completed cell of the run whose record is gone has no row above (no
     # reader takes a metrics file no record vouches for), and the run's
-    # manifest still counts it completed: said, not dropped in silence.
-    gone = lost_records(manifest, latest.run_id, within=within)
+    # manifest still counts it completed: said, not dropped in silence. One
+    # that has a row after all is not lost: a record in another dir names
+    # it (its dir moved since, or an earlier run's in a reused working_dir).
+    listed = {combo_key(c["combo"]) for c in cells if c.get("combo")}
+    gone = [
+        (key, where)
+        for key, where in lost_records(manifest, latest.run_id, within=within)
+        if key not in listed
+    ]
     if lost is not None:
         lost.extend(key for key, _ in gone)
     if gone:

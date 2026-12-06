@@ -231,6 +231,33 @@ def test_a_failed_cell_whose_record_is_lost_is_failed_by_its_manifest(swept):
     assert [f["combo"] for f in wf.failures] == ["a=3,seed=1"]
 
 
+def test_a_cell_whose_dir_moved_with_its_record_is_not_lost(swept):
+    """The manifest names each cell's dir as the run left it; moved since
+    (as a nested ``hydra.sweep.subdir`` lays it out), with its record, a
+    cell is read from where it is, so no reader calls it lost.
+
+    Regression (of this fix, before it shipped): `show` warned of every
+    such cell and counted it not started, beside the row it listed."""
+    path = swept / "multirun.yaml"
+    text = path.read_text()
+    assert "subdir: ${hydra.job.num}" in text
+    path.write_text(
+        text.replace("subdir: ${hydra.job.num}", "subdir: a/${hydra.job.num}")
+    )
+    (swept / "a").mkdir()
+    for n in range(6):
+        (swept / str(n)).rename(swept / "a" / str(n))
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        shown = mushin.show(swept)
+        wf = _Grid().load_from_dir(swept, METRICS_FILE)
+    assert _lost_warnings(record) == []
+    assert len(shown.rows) == 6
+    assert (shown.progress.completed, shown.progress.failed) == (5, 1)
+    assert wf.skipped == []
+    assert float(wf.to_xarray()["score"].sel(a=1, seed=0)) == 10.0
+
+
 def _manifest(root: Path, cells: dict, run_id="r1") -> Manifest:
     return Manifest(root, ["x"], cells=cells, run_id=run_id)
 

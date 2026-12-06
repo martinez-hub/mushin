@@ -9360,7 +9360,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         is the warning's from the caller of this method."""
         from ._sweep_io import lost_records, lost_records_text
 
-        gone = lost_records(manifest, self._latest_run_id)
+        # Only a cell the load counts not run: one whose record is in
+        # another dir (its dir moved since, or an earlier run's in a reused
+        # working_dir) loaded from there.
+        skipped = {s["combo"] for s in self.skipped}
+        gone = [
+            (key, where)
+            for key, where in lost_records(manifest, self._latest_run_id)
+            if key in skipped
+        ]
         if not gone:
             return
         from ._console import warn_best_effort
