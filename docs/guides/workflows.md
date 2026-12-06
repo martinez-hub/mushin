@@ -52,6 +52,10 @@ examples/sweep_to_dataset.py:workflow
 ```
 
 The dict returned from `task` becomes the data variables in the output dataset.
+A task may return any mapping of metric names to values, or `None` to record no
+metric. Any other result (a bare number, a list, a pandas Series) fails its
+cell with a `TypeError` that says so: return one number as `{"score": value}`,
+and convert a Series with `.to_dict()`.
 Any kwargs passed to `.run(...)` that are **not** wrapped in `multirun(...)` are
 treated as fixed overrides for every run.
 
@@ -336,9 +340,13 @@ list of values, and every combination is one cell.
 - **Not supported:** continuous `interval(...)` syntax and adaptive sweeper
   plugins (Optuna/Nevergrad/Ax). Those sample points instead of forming a
   grid, which `to_xarray` cannot assemble; mushin raises a clear error rather
-  than producing an all-NaN dataset. To use a searcher, run it as a separate
-  step and feed the winners to a mushin grid; see
-  [Hyperparameter search](#hyperparameter-search). A `glob(...)` sweep of
+  than producing an all-NaN dataset. It refuses those sweepers before any job
+  runs, whether `sweeper=`, a `hydra/sweeper=` override or the config's
+  defaults list chooses one: each reads one number back from each job, where
+  a task returns a dict of metrics. (A `dry_run=True` preview composes no
+  sweeper, so it previews such a sweep; its run is refused.) To use a
+  searcher, run it as a separate step and feed the winners to a mushin grid;
+  see [Hyperparameter search](#hyperparameter-search). A `glob(...)` sweep of
   config-group options is not supported either; list the options instead.
 
 ## Using mushin alongside your experiment tracker

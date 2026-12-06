@@ -40,6 +40,20 @@ if TYPE_CHECKING:
 #: mushin models the way it writes each job's overrides, and counts its grid.
 BASIC_SWEEPER = "hydra._internal.core_plugins.basic_sweeper.BasicSweeper"
 
+#: The sweepers that pick each next job from the results of the last (Hydra's
+#: Optuna, Nevergrad and Ax plugins), as a config's ``hydra.sweeper._target_``
+#: names each, with the name ``hydra/sweeper=`` chooses it by. Each reads one
+#: number back from each job, where a mushin task returns a dict of metrics,
+#: and the jobs it picks form no grid: `launch` refuses them before any job
+#: runs (`refuse_adaptive_sweeper`).
+ADAPTIVE_SWEEPERS = {
+    "hydra_plugins.hydra_optuna_sweeper.optuna_sweeper.OptunaSweeper": "optuna",
+    "hydra_plugins.hydra_nevergrad_sweeper.nevergrad_sweeper.NevergradSweeper": (
+        "nevergrad"
+    ),
+    "hydra_plugins.hydra_ax_sweeper.ax_sweeper.AxSweeper": "ax",
+}
+
 
 @functools.cache
 def hydra_at_least_14() -> bool:
@@ -1145,7 +1159,7 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        with _noting_loggers(hydra, launch_logging):
+        with _reading_the_sweep_config(hydra, launch_logging):
             jobs = hydra.multirun(
                 config_name=config_name,
                 task_function=task_function,
@@ -1769,12 +1783,43 @@ def _unset_keys(node: Any, key: str) -> Iterator[str]:
         yield key
 
 
+def refuse_adaptive_sweeper(cfg: Any) -> None:
+    """Raise when the sweep's config ``cfg`` chooses a sweeper that picks
+    each next job from the results of the last (`ADAPTIVE_SWEEPERS`). Such
+    a sweeper reads one number back from each job, where a mushin task
+    returns a dict of metrics: with that dict it failed every trial and
+    then raised that no trial had completed, and with a number the trials
+    it picked ran (a point it picked twice ran twice), and run() then
+    failed on the None it returns in place of its jobs' results. Read off
+    the composed config, so a sweeper chosen by ``sweeper=``, a raw
+    ``hydra/sweeper=`` override or the config's own defaults list is
+    refused alike, before any job runs. A dry run composes no sweeper (it
+    previews a sweep whose plugins are not installed where it runs), so
+    it previews such a sweep, and its run is refused."""
+    from omegaconf import OmegaConf
+
+    target = OmegaConf.select(cfg, "hydra.sweeper._target_", default=None)
+    name = ADAPTIVE_SWEEPERS.get(target)
+    if name is None:
+        return
+    raise ValueError(
+        f"run() cannot sweep with Hydra's {name} sweeper "
+        f"(hydra/sweeper={name}): it picks each next job from the results of "
+        "the last, reading one number back from each, while a mushin task "
+        "returns a dict of metrics, and the jobs it picks form no grid for the "
+        "dataset. Run the search as a step of its own, then sweep the points "
+        "it finds with run(): see 'Hyperparameter search' in the workflows "
+        "guide."
+    )
+
+
 @contextlib.contextmanager
-def _noting_loggers(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
-    """``hydra`` (the Hydra `initialized` made) noting in ``noted``, as
-    ``Hydra.multirun`` composes the sweep's config, what that config's
-    logging configures (`LaunchLogging.note`), for
-    `_callers_logging` to leave as new loggers once the launch is over.
+def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
+    """``hydra`` (the Hydra `initialized` made) reading the sweep's config
+    as ``Hydra.multirun`` composes it, before it builds the sweeper: noting
+    in ``noted`` what that config's logging configures (`LaunchLogging.note`),
+    for `_callers_logging` to leave as new loggers once the launch is over,
+    and refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`).
 
     Read off the config ``multirun`` composes, through its own
     ``compose_config``, rather than composed a second time, which would
@@ -1786,13 +1831,14 @@ def _noting_loggers(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
     tests/test_regressions_launchers_misc.py fails on it."""
     compose = hydra.compose_config
 
-    def compose_noting(*args: Any, **kwargs: Any) -> Any:
+    def compose_reading(*args: Any, **kwargs: Any) -> Any:
         vars(hydra).pop("compose_config", None)
         cfg = compose(*args, **kwargs)
         noted.note(cfg)
+        refuse_adaptive_sweeper(cfg)
         return cfg
 
-    hydra.compose_config = compose_noting
+    hydra.compose_config = compose_reading
     try:
         yield
     finally:

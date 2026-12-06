@@ -135,7 +135,14 @@ To pass a list as one value instead, use `mushin.hydra_list([...])`. The other
 rules:
 
 - **Return a dict of numbers.** The values are converted to JSON into each
-  cell's `mushin_metrics.json`.
+  cell's `mushin_metrics.json`. Any other result (a bare number, a list, a
+  pandas Series) fails its cell with a `TypeError`; return one number as
+  `{"score": value}`, or `None` when the cell records no metric.
+- **Sweep with Hydra's basic sweeper** (the default). `run()` refuses the
+  Optuna, Nevergrad and Ax sweepers before any job runs: they pick each trial
+  from the last one's result, and their trials form no grid. Run such a
+  search as its own step, then sweep the points it finds (the workflows
+  guide's "Hyperparameter search").
 - **Each cell runs in its own directory**, so a relative path in the task
   resolves there, not in the project. Build input paths from
   `mushin.original_cwd()`, for example
