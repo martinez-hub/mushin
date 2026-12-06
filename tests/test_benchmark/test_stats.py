@@ -304,38 +304,49 @@ def test_compare_methods_without_a_family_correction_keeps_the_single_pair_floor
     assert _compare_underpowered(separated(3, 6), correction="bonferroni")
 
 
+def _constant_from(ds: xr.Dataset, metric: str, first: int) -> None:
+    """Make every method of ``metric`` from ``m{first}`` on constant across
+    seeds, each at its own score above every varying one: their pairs are
+    masked, and each is tested against the varying methods."""
+    for i in range(first, ds.sizes["method"]):
+        ds[metric].loc[{"method": f"m{i}"}] = 100.0 * i
+
+
 def test_compare_methods_judges_the_family_without_masked_pairs():
-    """A method constant across seeds is masked (NaN p), which takes its pairs
-    out of the Holm family: three methods with one constant correct one pair."""
-    ds = separated(3, 6)
-    ds["score"].loc[{"method": "m2"}] = 1.0
+    """A pair of two methods constant across seeds is masked (NaN p), which
+    takes it out of the Holm family: four methods correct six pairs, which
+    seven Wilcoxon seeds cannot carry, but with three constant the three
+    masked pairs leave three, which they can."""
+    assert _compare_underpowered(separated(4, 7))
+    ds = separated(4, 7)
+    _constant_from(ds, "score", 1)
     assert _compare_underpowered(ds) == []
 
 
 @pytest.mark.parametrize("order", [("full", "masked"), ("masked", "full")])
 def test_compare_methods_judges_the_family_per_metric(order):
-    """One metric masks a method (family of one pair, which can reach alpha),
-    the other corrects all three pairs (which cannot): the warning names the
-    metric it holds for, in either order, and the masked metric's pair is
+    """One metric masks three pairs (family of three, which can reach alpha),
+    the other corrects all six (which cannot): the warning names the metric
+    it holds for, in either order, and the masked metric's other pairs are
     still significant."""
-    ds = separated(3, 6, metrics=order)
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    ds = separated(4, 7, metrics=order)
+    _constant_from(ds, "masked", 1)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         df = compare_methods(ds)
     msgs = [str(c.message) for c in caught if "cannot reach alpha" in str(c.message)]
     (msg,) = msgs
-    assert "over 3 method pairs under correction='holm' for metric 'full' (" in msg
+    assert "over 6 method pairs under correction='holm' for metric 'full' (" in msg
     assert "'masked'" not in msg
-    masked = df[(df["metric"] == "masked") & (df["method_b"] == "m1")]
-    assert masked["significant"].tolist() == [True]
+    masked = df[(df["metric"] == "masked") & (df["method_a"] == "m0")]
+    assert masked["significant"].tolist() == [True, True, True]
 
 
 def test_compare_methods_names_every_metric_a_family_puts_out_of_reach():
     """Two metrics share one family that cannot reach alpha while a third's can:
     one warning names the two, not one warning per metric."""
-    ds = separated(3, 6, metrics=("a", "b", "masked"))
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    ds = separated(4, 7, metrics=("a", "b", "masked"))
+    _constant_from(ds, "masked", 1)
     (msg,) = _compare_underpowered(ds)
     assert "for metrics 'a', 'b' (" in msg
 
@@ -344,7 +355,7 @@ def test_compare_methods_blames_the_seeds_once_for_every_metric():
     """Below the single-pair floor the family does not matter, so metrics with
     different families share one unnamed warning."""
     ds = separated(3, 3, metrics=("full", "masked"))
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    _constant_from(ds, "masked", 1)
     (msg,) = _compare_underpowered(ds)
     assert "with 3 seeds (best-case p=0.25)" in msg
 
@@ -376,8 +387,114 @@ def test_compare_methods_warns_on_method_constant_in_every_metric():
         {"acc": (("method", "seed"), np.array([[1.0, 1.0, 1.0], [0.6, 0.7, 0.65]]))},
         coords={"method": ["det", "stoch"], "seed": [0, 1, 2]},
     )
-    with pytest.warns(UserWarning, match="identical scores across all"):
-        compare_methods(ds, test="welch")
+    with pytest.warns(UserWarning, match="scored the same on all 3 seeds"):
+        row = compare_methods(ds, test="welch").iloc[0]
+    # Against a varying method it is tested all the same.
+    assert 0.0 < row["p_value"] < 1.0
+
+
+def _two_methods(a, b) -> xr.Dataset:
+    return xr.Dataset(
+        {"m": (("method", "seed"), np.array([a, b], dtype=float))},
+        coords={"method": ["a", "b"], "seed": np.arange(len(a))},
+    )
+
+
+_EPS32 = float(np.finfo(np.float32).eps)
+
+
+@pytest.mark.parametrize("scale", [1e6, 1.0, 1e-12])
+def test_a_seed_spread_is_tested_at_any_scale(scale):
+    """Regression (audit 6, B3): `np.allclose` called a method constant when
+    its seed spread was within a relative 1e-5 of its size, or an absolute
+    1e-8, and masked it as "identical": a metric near 1e6 varying by 3 seeds
+    apart, or any metric below 1e-8. The same data gives the same p at any
+    scale."""
+    rng = np.random.default_rng(0)
+    a = 1.0 + rng.normal(scale=3e-6, size=7)
+    b = a + 4e-5  # every paired difference positive
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        row = compare_methods(_two_methods(a * scale, b * scale)).iloc[0]
+    assert row["p_value"] == pytest.approx(0.015625)  # 7 seeds' exact floor
+    assert bool(row["significant"])
+
+
+def test_scores_that_differ_only_in_float32_rounding_are_constant():
+    """Four float32 epsilons of the scores' size is rounding: two such methods
+    are masked, and two varying methods that agree to it at every seed get
+    p=1. A spread just past it is tested."""
+    base = 0.5
+    rounding = [base * (1 + k * _EPS32) for k in (0, 1, 2, 4)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        masked = compare_methods(_two_methods(rounding, [0.8] * 4)).iloc[0]
+        a = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+        agree = compare_methods(_two_methods(a, a * (1 + 2 * _EPS32))).iloc[0]
+    assert np.isnan(masked["p_value"])
+    assert agree["p_value"] == 1.0
+    past = [base * (1 + k * _EPS32) for k in (0, 3, 6, 9)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tested = compare_methods(_two_methods(past, [0.8] * 4), test="welch")
+    assert not np.isnan(tested["p_value"].iloc[0])
+
+
+def test_all_equal_infinities_are_constant():
+    """A diverged loss that is inf on every seed is constant, not NaN-spread."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_methods(_two_methods([np.inf] * 4, [np.inf] * 4)).iloc[0]
+    assert np.isnan(row["p_value"]) and not bool(row["significant"])
+
+
+@pytest.mark.parametrize(
+    "test", ["wilcoxon", "ttest_rel", "welch", "ttest_ind", "mannwhitney"]
+)
+@pytest.mark.parametrize("jitter", [0.0, 1.0])
+def test_a_constant_method_is_tested_against_a_varying_one(test, jitter):
+    """Regression (audit 6, B3): a method constant across seeds masked every
+    pair it was in, so one scoring AUROC 1.0 on every seed could never be
+    found better than one that varies. Its pair is a valid test: the
+    differences, or the other group, vary. A constant group that agrees only
+    to float32 rounding (``jitter``) gets the same p, with no precision-loss
+    warning from scipy's t-tests."""
+    from scipy import stats
+
+    rng = np.random.default_rng(1)
+    varying = np.clip(0.9 + rng.normal(scale=0.02, size=7), 0, 0.99)
+    constant = 1.0 - jitter * _EPS32 * np.array([0, 1, 0, 1, 0, 1, 0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", "method 'a' scored the same")
+        row = compare_methods(_two_methods(constant, varying), test=test).iloc[0]
+    assert bool(row["significant"]) and np.isfinite(row["effect_size"])
+    if test == "welch":
+        # Against a constant, Welch's statistic is the one-sample test's
+        # against the constant group's mean.
+        one_sample = stats.ttest_1samp(varying, constant.mean()).pvalue
+        assert row["p_value"] == pytest.approx(one_sample)
+    if test == "wilcoxon":
+        assert row["p_value"] == pytest.approx(0.015625)
+
+
+def test_item_bootstrap_judges_rounding_against_the_scores():
+    """The per-item differences are judged constant, or zero, against the
+    size of the scores subtracted, not their own: differences of two systems
+    near 1e6 that are only float32 rounding read as no difference, and real
+    differences between scores below 1e-8 are resampled. `np.allclose` read
+    the first as a masked shift and the second as no difference."""
+    big = 1e6 + np.arange(30.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rounding = paired_item_bootstrap(
+            big, big * (1 + _EPS32 * (np.arange(30) % 2)), n_resamples=200
+        )
+    assert rounding[3] == 1.0
+    tiny = 1e-9 * np.linspace(1, 2, 30)
+    shifted = tiny + 1e-10 * np.random.default_rng(2).normal(size=30)
+    diff, lo, hi, p = paired_item_bootstrap(tiny + 3e-10, shifted, n_resamples=500)
+    assert lo < hi and 0.0 < p < 1.0
 
 
 def test_paired_test_reports_paired_effect_size():
@@ -448,26 +565,33 @@ def test_compare_methods_unknown_correction_raises():
         compare_methods(_three_method_ds(), correction="fdr_by")
 
 
-def test_incomplete_path_masks_constant_methods_too():
-    """Under allow_incomplete=True the zero-variance mask must be computed over
-    the COMPLETED seeds — a method constant across every completed seed has no
-    sampling distribution, and NaN-contaminated rows must not sneak it past the
-    mask into a reported significance."""
+def test_incomplete_path_judges_constancy_on_the_completed_seeds():
+    """Under allow_incomplete=True constancy is judged over the COMPLETED
+    seeds: a NaN row must not hide that two methods are constant, which would
+    sneak their pair past the mask into a reported significance. A constant
+    method against a varying one is tested as usual."""
     ds = xr.Dataset(
         {
             "acc": (
                 ("method", "seed"),
-                [[1.0, 1.0, 1.0, np.nan, 1.0], [2.0, 3.0, 4.0, np.nan, 5.0]],
+                [
+                    [1.0, 1.0, 1.0, np.nan, 1.0],
+                    [2.0, 2.0, 2.0, np.nan, 2.0],
+                    [2.0, 3.0, 4.0, np.nan, 5.0],
+                ],
             )
         },
-        coords={"method": ["det", "stoch"], "seed": [0, 1, 2, 3, 4]},
+        coords={"method": ["det", "det2", "stoch"], "seed": [0, 1, 2, 3, 4]},
         attrs={"mushin_failures": ["seed=3"]},
     )
     with pytest.warns(UserWarning):
-        row = compare_methods(ds, test="wilcoxon", allow_incomplete=True).iloc[0]
-    assert np.isnan(row["p_value"])
-    assert np.isnan(row["effect_size"])
-    assert not bool(row["significant"])
+        rows = compare_methods(ds, test="wilcoxon", allow_incomplete=True)
+    pairs = rows.set_index(["method_a", "method_b"])
+    masked = pairs.loc[("det", "det2")]
+    assert np.isnan(masked["p_value"]) and np.isnan(masked["effect_size"])
+    assert not bool(masked["significant"])
+    # Four paired differences of -1, -2, -3, -4: the exact Wilcoxon p.
+    assert pairs.loc[("det", "stoch"), "p_value"] == pytest.approx(0.125)
 
 
 def test_incomplete_path_keeps_infinite_cells():

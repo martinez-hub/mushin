@@ -237,6 +237,19 @@ def test_statistics_guide_quotes_the_warnings_the_code_emits():
     assert quoted == emitted
 
 
+def test_the_statistics_guide_gives_the_constant_tolerance_the_code_uses():
+    """The guide's "4 float32 epsilons" is the tolerance `_is_constant` uses."""
+    import numpy as np
+
+    from mushin.benchmark._stats import _FLOAT32_ULPS, _is_constant
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "at most 4 float32 epsilons of their largest magnitude" in text
+    eps = float(np.finfo(np.float32).eps)
+    assert _FLOAT32_ULPS == 4 * eps
+    assert _is_constant([1.0, 1.0 + 4 * eps]) and not _is_constant([1.0, 1.0 + 5 * eps])
+
+
 # --- Other pages pinned to the code ------------------------------------------
 # These were checks inside the tests of the code they describe, which CI's
 # `test` job runs and a docs-only PR skips. Here they run in the docs job too.

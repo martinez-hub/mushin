@@ -1,0 +1,9 @@
+`compare_methods`, and so `compare`, `compare_llms`, `compare_scores` and `Study`, now judge a method constant across seeds to float32 rounding and mask only the comparisons that have no seed variance to test:
+
+- **A method is constant** on a metric when its scores' peak-to-peak spread is at most 4 float32 epsilons of their largest magnitude, or fewer than two seeds completed. The check used before (`np.allclose`) called a real seed spread constant: a metric near 1e6 varying by 3, or any spread under 1e-8, such as that of a metric near 1e-9.
+- **Only a pair of two constant methods is masked** (NaN `p_value`, `p_corrected` and `effect_size`; `significant` False; left out of the correction family). A constant method against a varying one is now tested: the test measures the varying method's seed variance against the constant score, so a model that scores AUROC 1.0 on every seed can be found better than one that varies. Under `welch` and `ttest_ind` the constant group enters as its mean with no spread.
+- **Two methods that agree** to float32 rounding at every seed get `p_value` 1.0, judged with the same tolerance.
+- **The warning** for a method constant in every metric now reads "scored the same on all N seeds (to float32 rounding) in every metric" and says which of its comparisons are masked.
+- **The item bootstrap** of `compare_llms` and `compare_scores` judges its per-item differences against the size of the scores subtracted, so a difference that is only rounding reads as no difference.
+
+Migration: a comparison of a deterministic method against a stochastic one used to be NaN and is now a p-value, which can be significant. Results that relied on that row being masked, or code that matched the old warning text ("produced identical scores across all"), need updating; the statistics guide's new section "Methods constant across seeds" describes the rules.

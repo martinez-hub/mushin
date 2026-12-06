@@ -319,13 +319,66 @@ class IncompleteSweepError(RuntimeError):
     """Raised when statistics are requested on a sweep that has failed/missing runs."""
 
 
-def _is_constant(values) -> bool:
-    """True if values have no meaningful within-group variance (``np.allclose`` to
-    the first), so they form no sampling distribution. Mirrors the between-group
-    ``np.allclose`` short-circuit below; sub-epsilon float jitter counts as
-    constant rather than leaking into a catastrophic-cancellation p-value."""
+#: Scores that differ by at most this many float32 epsilons of their size are
+#: the same score: metrics are mostly computed in float32 (torchmetrics), and a
+#: GPU reduction can round a deterministic method's score differently from run
+#: to run in its last bits. ``np.allclose``'s 1e-5 relative tolerance, used
+#: before, called a real seed spread "identical" (a metric near 1e6 varying by
+#: 3), and its 1e-8 absolute floor did the same to any spread under 1e-8 (a
+#: metric near 1e-9).
+_FLOAT32_ULPS = 4 * float(np.finfo(np.float32).eps)
+
+
+def _is_constant(values, scale: float | None = None) -> bool:
+    """Whether ``values`` agree to float32 rounding: all equal (all-equal
+    infinities included), or a peak-to-peak spread of at most
+    ``_FLOAT32_ULPS`` times ``scale``, by default their largest magnitude.
+    Purely relative, so a metric's units do not decide it. A caller judging
+    differences passes the size of the scores subtracted as ``scale``, since a
+    difference's own size says nothing of the rounding in it."""
     arr = np.asarray(values, dtype=float)
-    return bool(np.allclose(arr, arr[0]))
+    if np.all(arr == arr[0]):
+        return True
+    if not np.isfinite(arr).all():
+        return False
+    if scale is None:
+        scale = float(np.max(np.abs(arr)))
+    return bool(np.ptp(arr) <= _FLOAT32_ULPS * scale)
+
+
+def _agree(a, b) -> bool:
+    """Whether two methods' per-seed scores agree to float32 rounding at
+    every seed (`_is_constant`'s tolerance, relative to the larger score)."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    with np.errstate(invalid="ignore"):  # inf - inf, judged equal or not below
+        gap = np.abs(a - b)
+    tol = _FLOAT32_ULPS * np.maximum(np.abs(a), np.abs(b))
+    return bool(np.all((a == b) | (np.isfinite(gap) & (gap <= tol))))
+
+
+def _test_pair(test: str, va, vb, a_constant: bool, b_constant: bool) -> float:
+    """``test``'s p-value for one pair whose methods are not both constant.
+    Against a constant method the paired tests and Mann-Whitney run as usual
+    (the differences, or the other group, still vary). The unpaired t-tests
+    take the constant group as its mean with no spread: scipy's own warn of
+    a precision loss on a group that agrees only to rounding, and its
+    statistic then equals the one-sample test against that mean."""
+    if test in ("welch", "ttest_ind") and (a_constant or b_constant):
+
+        def moments(values, constant):
+            sd = 0.0 if constant else float(np.std(values, ddof=1))
+            return float(np.mean(values)), sd, values.size
+
+        ma, sa, na = moments(va, a_constant)
+        mb, sb, nb = moments(vb, b_constant)
+        return float(
+            stats.ttest_ind_from_stats(
+                ma, sa, na, mb, sb, nb, equal_var=test == "ttest_ind"
+            ).pvalue
+        )
+    _, p = _TESTS[test][0](va, vb)
+    return float(p)
 
 
 def compare_methods(
@@ -342,16 +395,19 @@ def compare_methods(
     raw p-values) is applied **per metric** across the method pairs; the
     family is one metric's pairs, not the whole battery, so scanning for
     "significant on any metric" across a large battery still inflates
-    family-wise error. A method whose
-    scores are constant across all seeds (for a metric) has no sampling
-    distribution, so comparisons involving it are masked; ``p_value``,
-    ``p_corrected`` and ``effect_size`` become ``NaN`` and ``significant`` is
-    ``False``, rather than reporting a duplicated-point p-value of ~0 and a
-    meaningless ±huge effect size; Holm is then applied over the surviving pairs.
+    family-wise error. A method is constant on a metric when its completed
+    scores agree to float32 rounding (peak-to-peak at most 4 float32 epsilons
+    of their largest magnitude), or when fewer than two seeds completed. A
+    pair of two constant methods is masked: ``p_value``, ``p_corrected`` and
+    ``effect_size`` are NaN, ``significant`` is False, and the pair is left
+    out of the correction family. A constant method is tested against a
+    varying one as usual. With ``allow_incomplete=True`` a pair is judged on
+    the seeds both its methods completed. Two methods whose scores agree to
+    the same rounding at every seed get ``p_value`` 1.0.
     Emits a warning when ``test`` cannot reach ``alpha`` at the dataset's seed
     count for the family of pairs that ``correction`` adjusts (under Holm, the
     three pairs of three methods need a seventh Wilcoxon seed), and when a
-    method is constant across seeds in *every* metric.
+    method is constant in *every* metric.
 
     ``allow_incomplete`` (default ``False``): when ``True``, an incomplete sweep
     is compared anyway (with a warning) instead of raising, computing stats over
@@ -414,7 +470,7 @@ def compare_methods(
     check_dataset_labels(ds)
     correct = _CORRECTIONS[correction]
     n_seeds = int(ds.sizes["seed"])
-    func, is_paired = _TESTS[test]
+    _, is_paired = _TESTS[test]
     # Rows name methods by str(); values are selected by position, so a label
     # of any type (an integer method id from a sweep) selects its own row.
     methods = [str(m) for m in ds["method"].values]
@@ -428,10 +484,9 @@ def compare_methods(
     families: dict[Hashable, int] = {}  # keyed by the data variable itself
     for metric in ds.data_vars:
         vals = {m: ds[metric].isel({"method": i}).values for i, m in enumerate(methods)}
-        # A method with no within-group variance has no sampling distribution.
-        # Constancy is judged over the COMPLETED (non-NaN) seeds, so the mask
-        # holds on the allow_incomplete path too — NaN would defeat allclose
-        # and let a deterministic method leak into a reported significance.
+        # Constancy is judged over the COMPLETED (non-NaN) seeds, as NaN
+        # would defeat the comparison; this set counts the metrics a method
+        # is constant in, for the warning below.
         completed = {
             m: (lambda f: f[~np.isnan(f)])(np.asarray(vals[m], dtype=float))
             for m in methods
@@ -477,22 +532,26 @@ def compare_methods(
             # Match the effect size to the test: paired tests get d_z over the
             # per-seed differences; unpaired tests get the pooled-variance d.
             eff = cohens_dz(va, vb) if is_paired else cohens_d(va, vb)
-            if a in constant or b in constant:
-                # A method with zero within-group variance has no valid sampling
-                # distribution, so any comparison involving it is masked (regardless
-                # of whether the means happen to match). NaN p excludes this pair
-                # from the Holm family (see holm_correction), so survivors are
-                # corrected over the reduced set; the meaningless ±huge effect size
-                # is NaN'd too.
+            # Judged on the seeds this pair compares: on the allow_incomplete
+            # path, those both methods completed.
+            a_constant = np.size(va) < 2 or _is_constant(va)
+            b_constant = np.size(vb) < 2 or _is_constant(vb)
+            if a_constant and b_constant:
+                # Two methods with no seed variance have no sampling
+                # distribution to test, whether or not their scores match. NaN
+                # p leaves this pair out of the correction family (see
+                # holm_correction), so the rest are corrected over the reduced
+                # set; the meaningless ±huge effect size is NaN'd too. One
+                # constant method against a varying one is a valid test (the
+                # differences, or the other group, vary), so it is not masked:
+                # a method scoring AUROC 1.0 on every seed can be found better.
                 p = float("nan")
                 eff = float("nan")
-            elif np.allclose(va, vb):
-                # Indistinguishable methods that DO have within-group variance:
-                # no difference -> p=1.0.
+            elif _agree(va, vb):
+                # Indistinguishable methods that DO vary: no difference.
                 p = 1.0
             else:
-                _, p = func(va, vb)
-                p = float(p)
+                p = _test_pair(test, va, vb, a_constant, b_constant)
             recs.append(
                 {
                     "metric": str(metric),
@@ -536,10 +595,10 @@ def compare_methods(
     for m in sorted(methods):
         if families and constant_metric_count.get(m, 0) == len(families):
             warnings.warn(
-                f"method {m!r} produced identical scores across all {n_seeds} "
-                "seeds: it is deterministic or ignores the seed, so seed-based "
-                "significance involving it is not meaningful (the seeds are "
-                "duplicated points, not independent samples).",
+                f"method {m!r} scored the same on all {n_seeds} seeds (to float32 "
+                "rounding) in every metric: it is deterministic or ignores the "
+                "seed. Its comparisons with other such methods are masked; the "
+                "rest measure only the other method's seed variance.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -662,7 +721,12 @@ def paired_item_bootstraps(
             continue
         if clusters is not None and codes is None:
             codes, sizes = _cluster_units(clusters, d.shape)
-        done, values = _bootstrap_prelude(d, observed, codes, sizes, _stacklevel)
+        # The size of the scores subtracted, against which the differences'
+        # rounding is judged (a difference's own size says nothing of it).
+        scale = float(max(np.max(np.abs(a)), np.max(np.abs(b))))
+        done, values = _bootstrap_prelude(
+            d, observed, codes, sizes, _stacklevel, scale=scale
+        )
         if done is not None:
             results.append(done)
             continue
@@ -713,10 +777,14 @@ def _cluster_units(clusters, shape: tuple) -> tuple[np.ndarray, np.ndarray]:
     return codes, np.bincount(codes).astype(float)
 
 
-def _bootstrap_prelude(d, observed: float, codes, sizes, stacklevel: int):
+def _bootstrap_prelude(
+    d, observed: float, codes, sizes, stacklevel: int, *, scale: float
+):
     """The checks before resampling one pair. Returns ``(result, None)`` when
     the pair needs no resampling, else ``(None, values)``: the per-item
-    differences, or with clusters the per-cluster sums of them."""
+    differences, or with clusters the per-cluster sums of them. ``scale`` is
+    the largest magnitude of the two systems' scores, against which the
+    differences are judged constant or zero (`_is_constant`)."""
     # Resolve the resampling unit first: with clusters the effective sample size
     # is the number of GROUPS, not items, and both the degeneracy and small-n
     # checks below must be judged on that unit.
@@ -729,16 +797,15 @@ def _bootstrap_prelude(d, observed: float, codes, sizes, stacklevel: int):
 
     # Degeneracy is a property of the RESAMPLED distribution. Un-clustered that
     # means every item difference identical; clustered it means every cluster
-    # MEAN identical, which the item-level ptp() would miss.
-    # np.allclose, not exact equality: _is_constant already treats sub-epsilon
-    # jitter as constant on the seed axis, and exact `ptp == 0` would let
-    # rounding-degenerate values through into a zero-width interval.
+    # MEAN identical, which the item-level ptp() would miss. Judged to float32
+    # rounding of the scores subtracted, as on the seed axis, so a difference
+    # that is only rounding does not pass into a zero-width interval.
     unit_values = d if codes is None else sums / sizes
-    if _is_constant(unit_values):
+    if _is_constant(unit_values, scale):
         # Point-mass resample: naively a zero-width interval and the floor
-        # p-value at any n. Mirror how compare_methods treats the seed axis —
-        # indistinguishable -> p=1, constant-but-nonzero -> masked.
-        if np.isclose(observed, 0.0):
+        # p-value at any n. Indistinguishable -> p=1, constant-but-nonzero ->
+        # masked, as compare_methods masks two constant methods.
+        if abs(observed) <= _FLOAT32_ULPS * scale:
             return (observed, observed, observed, 1.0), None
         warnings.warn(
             f"every {unit[:-1]} shows an identical difference of {observed:g}, so "

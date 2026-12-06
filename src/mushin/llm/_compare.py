@@ -354,9 +354,9 @@ def compare_llms(
 
     ds = to_dataset(results)
     ds = ds.assign_coords(seed=list(seeds))  # use the actual seed values, not 0..n-1
-    # compare_methods masks zero within-group-variance comparisons (a system
-    # constant across seeds has no sampling distribution), re-Holms the survivors,
-    # and warns for systems constant in every metric — so the LLM and torch paths
+    # compare_methods masks the pair of two systems constant across seeds
+    # (neither has a sampling distribution), corrects over the other pairs, and
+    # warns for systems constant in every metric, so the LLM and torch paths
     # handle deterministic systems identically.
     comparisons = compare_methods(ds, test=test, alpha=alpha, correction=correction)
     if item_bootstrap:

@@ -91,11 +91,11 @@ UserWarning: test='wilcoxon' cannot reach alpha=0.05 with 3 seeds
 That floor is for one pair. With `k` methods there are `m = k * (k - 1) / 2`
 pairs, and the Holm (or Bonferroni) correction makes the smallest p-value clear
 `alpha / m`, so Wilcoxon needs at least 6 seeds for 2 methods, 7 for 3 and 8
-for 4. The warning counts the pairs the correction adjusts, per metric: a method
-that is constant across seeds in one metric is masked there and leaves that
-metric's family, so the warning names the metrics it holds for when it does not
-hold for all of them. When the pairs are what puts `alpha` out of reach, it says
-so:
+for 4. The warning counts the pairs the correction adjusts, per metric: a pair
+of two methods constant across seeds in one metric is masked there and leaves
+that metric's family (see below), so the warning names the metrics it holds for
+when it does not hold for all of them. When the pairs are what puts `alpha` out
+of reach, it says so:
 
 ```
 UserWarning: test='wilcoxon' cannot reach alpha=0.05 with 6 seeds over 3 method
@@ -105,6 +105,36 @@ seeds, compare fewer methods, or a parametric test such as test='welch'.
 
 `correction="fdr_bh"` and `correction="none"` leave the bar at `alpha`, so the
 single-pair floor applies however many methods there are.
+
+## Methods constant across seeds
+
+A method is constant on a metric when its completed scores agree to float32
+rounding: a peak-to-peak spread of at most 4 float32 epsilons of their largest
+magnitude (all-equal infinities count too), or fewer than two completed seeds.
+The tolerance is relative, so a metric's units do not decide it. It is float32
+rounding because metrics are mostly computed in float32 (torchmetrics), and a
+GPU reduction can round a deterministic method's score differently from run to
+run in its last bits.
+
+- **A pair of two constant methods is masked**: `p_value`, `p_corrected` and
+  `effect_size` are NaN, `significant` is False, and the pair is left out of
+  the correction family. Neither has a sampling distribution, whether or not
+  their scores match.
+- **A constant method against a varying one is tested as usual.** The paired
+  differences, or the other group, still vary, so the test measures the
+  varying method's seed variance against the constant score: a model that
+  scores AUROC 1.0 on every seed can be found better than one that varies.
+  Under `welch` and `ttest_ind` the constant group enters as its mean with no
+  spread, so Welch's test is then the one-sample t-test against that mean.
+- **Two methods that agree** to the same rounding at every seed get
+  `p_value` 1.0.
+- A method constant in every metric warns that it `scored the same on all N
+  seeds (to float32 rounding) in every metric`: it is deterministic or
+  ignores the seed.
+
+The item bootstrap of `compare_llms` and `compare_scores` judges its per-item
+differences the same way, against the size of the scores subtracted: a
+difference that is only rounding reads as no difference.
 
 ## Interpreting the summary table
 
