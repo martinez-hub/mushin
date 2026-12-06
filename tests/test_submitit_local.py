@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from _global_state import logging_kept
+
 # The platform limit first: the dev group installs the plugin and submitit
 # everywhere, so past it they must import.
 if sys.platform == "win32":
@@ -379,7 +381,8 @@ def test_a_plain_hydra_task_on_mushins_launcher_sees_the_plugins_error(
 
     warned = []
     monkeypatch.setattr(mushin_local.log, "warning", warned.append)
-    with pytest.raises(submitit.core.utils.UncompletedJobError):
+    # Hydra's own launch configures its logging and puts nothing back.
+    with pytest.raises(submitit.core.utils.UncompletedJobError), logging_kept():
         launch(
             make_config(seed=0),
             zen(tasks.die_plainly),
