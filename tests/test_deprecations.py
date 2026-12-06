@@ -16,8 +16,6 @@ import warnings
 
 import pytest
 
-pytest.importorskip("torchmetrics")
-
 REMOVAL = "will be removed in mushin 0.23"
 
 GOING = {  # deprecated battery -> the extra it needs, which goes with it
@@ -270,7 +268,6 @@ def test_robustness_curves_migration_gives_the_same_curve(tmp_path):
 
 
 def test_create_server_warns_and_tells_the_client(tmp_path):
-    pytest.importorskip("mcp")
     from mushin.mcp.server import create_server
 
     with pytest.warns(DeprecationWarning, match=r"^mushin's MCP server") as rec:
@@ -284,7 +281,6 @@ def test_create_server_warns_and_tells_the_client(tmp_path):
 def test_the_console_script_says_it_once_on_stderr(monkeypatch, capsys):
     """`mushin-mcp` prints one DEPRECATION line on stderr (stdout carries the
     protocol) and silences create_server's own warning."""
-    pytest.importorskip("mcp")
     from mushin.mcp import __main__ as cli
     from mushin.mcp import server
 
