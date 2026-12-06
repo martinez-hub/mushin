@@ -2174,6 +2174,21 @@ def _index_of(elements: list, value: Any) -> int | None:
     return None
 
 
+def _not_metrics(result: Any) -> str:
+    """Why ``result``, which a task returned, is not its metrics: a task
+    returns a Mapping of metric names to values, or None for none."""
+    shown = repr(result)
+    if len(shown) > 80:
+        shown = shown[:77] + "..."
+    return (
+        f"The task returned a {type(result).__name__} ({shown}), which run() "
+        "cannot record: a task returns a dict of metric names to numbers, "
+        "such as {'score': 0.9}, or None when it records none. Return one "
+        "number as {'score': value}, and convert a pandas Series with "
+        ".to_dict()."
+    )
+
+
 def _as_metrics(result: Mapping) -> dict:
     """A task's Mapping result as the dict its metrics file holds: a
     DictConfig with its interpolations resolved, any other Mapping by its
@@ -3122,6 +3137,7 @@ class _TaskRunner:
         script_entries=None,
         detached=False,
         lineage=None,
+        returns_metrics=False,
     ):
         self.task = task  # zen(_ResumeInjector(fn)) or zen(fn)
         self.pre_task = pre_task  # zen(self.pre_task)
@@ -3131,6 +3147,11 @@ class _TaskRunner:
         self.inject_resume = inject_resume
         self.prior_manifest = prior_manifest
         self.code_hash = code_hash  # hash of the task source (resume guard)
+        # Whether the run takes each result as the cell's metrics (a
+        # MultiRunMetricsWorkflow's does), so a result that is neither a
+        # Mapping nor None fails its cell (`_not_metrics`). A BaseWorkflow
+        # subclass's own jobs_post_process reads whatever its task returns.
+        self.returns_metrics = returns_metrics
         # The roots of the project-code record (the task, Study's training
         # functions, pre_task): the project files their modules import. The
         # record is taken in each cell's own process (cell_project_record),
@@ -4572,6 +4593,20 @@ class _TaskRunner:
             token = _CURRENT_RESUME.set(rc) if self.inject_resume else None
             try:
                 result = self.task(cfg)
+                if (
+                    self.returns_metrics
+                    and result is not None
+                    and not isinstance(result, Mapping)
+                ):
+                    # Raised as the task's own failure, so the cell is
+                    # recorded failed, with an error that says what to
+                    # return, and the run raises it or records the cell NaN
+                    # as on_error says. Taken as it was, such a result wrote
+                    # no metrics file and recorded the cell completed: the
+                    # run raised an AttributeError once every cell had run
+                    # (a number, a list), or kept nothing of it and reported
+                    # no failure (a pandas Series, whose `items` is read).
+                    raise TypeError(_not_metrics(result))
             except Exception:  # durable failed status, then re-raise
                 try:
                     write_status(cwd, status="failed", combo=combo, attempt=rc.attempt)
@@ -4952,6 +4987,11 @@ class BaseWorkflow:
     """
 
     _REQUIRED_STATIC_METHODS = ("task", "pre_task")
+
+    # Whether run() takes each task's result as its cell's metrics, failing a
+    # cell whose task returns neither a Mapping nor None (`_TaskRunner`): a
+    # subclass's own `jobs_post_process` reads whatever its task returns.
+    _task_returns_metrics = False
 
     cfgs: list[Any]
     metrics: dict[str, list[Any]]
@@ -7117,6 +7157,7 @@ class BaseWorkflow:
             script_entries=driver_script_entries((*_code_roots, self.pre_task)),
             detached=detach,
             lineage=_lineage,
+            returns_metrics=self._task_returns_metrics,
         )
 
         self._capture_env = capture_env
@@ -7199,9 +7240,13 @@ class BaseWorkflow:
                         # The environment is this driver's either way.
                         _capture_env_snapshot(self.working_dir)
                     return summary
-            _job_nums = [j.hydra_cfg.hydra.job.num for j in jobs]
-            # ensure jobs are always sorted by job-num
-            jobs = _sort_x_by_k(jobs, _job_nums)
+            if all(isinstance(j, JobReturn) for j in jobs):
+                # ensure jobs are always sorted by job-num. Results of another
+                # kind, from a sweeper of another kind, go to
+                # `jobs_post_process` as they came: a BaseWorkflow subclass's
+                # reads them, and a MultiRunMetricsWorkflow's refuses them.
+                _job_nums = [j.hydra_cfg.hydra.job.num for j in jobs]
+                jobs = _sort_x_by_k(jobs, _job_nums)
 
         # launch() returned, so every cell of this run is done with its budget
         # start: remove it from the sweep root. Only on a normal return of the
@@ -7481,6 +7526,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return representative_record(Path(d) / "mushin_provenance.json" for d in dirs)
 
     _JOBDIR_NAME: str = "job_dir"
+    # Each task's result is its cell's metrics (`BaseWorkflow`).
+    _task_returns_metrics = True
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
     # Per swept axis whose elements a job received otherwise than written,
     # each element's coordinate (`_received_coordinates`), set with
@@ -7513,9 +7560,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
     multirun_working_dirs: list[Path] | None = None
 
     @staticmethod
-    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any]:
+    def task(*args: Any, **kwargs: Any) -> Mapping[str, Any] | None:
         """Abstract `staticmethod` for users to define the task that is configured and
-        launched by the workflow"""
+        launched by the workflow.
+
+        It returns its cell's metrics, as a mapping of metric names to
+        values, or None to record none. Any other result fails its cell with
+        a ``TypeError``."""
         raise NotImplementedError()
 
     @staticmethod
@@ -8049,8 +8100,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return dict(found)
 
     def jobs_post_process(self):
+        if not isinstance(self.jobs, list) or not all(
+            isinstance(job, JobReturn) for job in self.jobs
+        ):
+            # Hydra's basic sweeper returns its jobs' results (a list of each
+            # batch's, which run() flattens). A sweeper that returns none in
+            # their place (Optuna's returns None) leaves nothing to assemble
+            # once its jobs have run, and an assert here named nothing.
+            given = "None" if self.jobs is None else f"a {type(self.jobs).__name__}"
+            raise RuntimeError(
+                f"The sweeper returned {given} rather than its jobs' results, "
+                "which run() assembles into the dataset. Use Hydra's basic "
+                "sweeper (the default), or one that returns each job's result "
+                "as it does."
+            )
         assert len(self.jobs) > 0
-        assert isinstance(self.jobs[0], JobReturn)
         self.jobs: list[JobReturn]
 
         self.multirun_working_dirs = []

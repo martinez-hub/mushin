@@ -261,6 +261,29 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
 
 
+def test_the_adaptive_sweeper_refusal_names_a_section_of_the_workflows_guide():
+    """run()'s refusal of the Optuna, Nevergrad and Ax sweepers sends the
+    reader to a section of the workflows guide by its title: the section
+    exists, and the guide names each sweeper it refuses."""
+    from omegaconf import OmegaConf
+
+    from mushin._hydra import ADAPTIVE_SWEEPERS, refuse_adaptive_sweeper
+
+    target = next(iter(ADAPTIVE_SWEEPERS))
+    cfg = OmegaConf.create({"hydra": {"sweeper": {"_target_": target}}})
+    with pytest.raises(ValueError) as err:
+        refuse_adaptive_sweeper(cfg)
+    [section] = re.findall(r"see '([^']+)' in the workflows guide", str(err.value))
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    assert f"\n## {section}\n" in text
+    guide = " ".join(text.split())
+    assert "adaptive sweeper plugins (Optuna/Nevergrad/Ax)" in guide
+    assert "It refuses those sweepers before any job runs" in guide
+    assert {name.lower() for name in ("Optuna", "Nevergrad", "Ax")} == set(
+        ADAPTIVE_SWEEPERS.values()
+    )
+
+
 def test_the_workflows_guide_gives_the_job_log_override_a_test_runs():
     """The override the workflows guide gives to write a job's log in UTF-8
     ("Your own logging") is, as written there, the one that
