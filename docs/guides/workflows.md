@@ -153,9 +153,11 @@ from mushin import multirun, hydra_list
   values are passed as a list to one job.
 
 !!! tip "Pitfalls"
-    - **task must return a dict:** `MultiRunMetricsWorkflow` collects the
-      returned dict as metrics. Returning `None` or a non-dict silently breaks
-      `to_xarray()`.
+    - **task returns a dict of numbers:** `MultiRunMetricsWorkflow` collects
+      the returned dict as metrics. Any other result (a bare number, a list)
+      fails its cell with a `TypeError`; return one number as
+      `{"score": value}`. A task that returns `None` records no metric, and a
+      sweep of such cells has a dataset with no data variables.
     - **Fixed vs swept args:** Only `multirun(...)`-wrapped args become dataset
       dimensions; fixed args are recorded in the Hydra config but not in the
       xarray dims.
@@ -388,14 +390,27 @@ list of values, and every combination is one cell.
   receives them, so a `str` field, which takes `1` and `1.0` as `'1'` and
   `'1.0'`, sweeps both, and so does an axis with a string among them
   (`[True, 1, "auto"]`), whose text coordinate labels them `"True"` and `"1"`.
+- **A value of another type than `None`, a bool, an int, a float or a str is
+  written as its text.** A Hydra override is text, so `run()` writes a
+  `Path`, an `Enum` or any other object as its `str()`, fixed, swept or
+  inside a list or dict, and its job reads that text back. A field typed as
+  it (`data: Path`, `color: Color` in a dataclass config) makes the value
+  again: the task receives the `Path` or the member, and the dataset labels
+  the cell by its text (`"a"`, `"Color.RED"`). An untyped key, which every
+  `@mushin.sweep` config's is, would hand the task the text instead, so
+  `run()` refuses such a value before launch, in a dry run too, as it does
+  one whose text its field does not take (a `StrEnum`, written as its value,
+  on an Enum field, which reads a member by its name). Pass the text
+  (`str(path)`, `member.name`) and make the value in the task, or type the
+  field. A config group's key takes an option's name, as a str.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
   as `outputs\${now:%Y}` resolves as written, and an escaped `\${...}` cannot
-  be passed this way. The default wrapper (mushin's `zen`) also resolves the
-  config before the task runs, so a task may not receive the text `${...}`
-  even from the config. To hand a task such text, pass it without the `$` and
-  add the `$` in the task. A `${` that OmegaConf cannot read as an
+  be passed this way. The config can hold such text: a value written
+  `\${name}` in it (OmegaConf's escape) reaches the task as `${name}`. To
+  hand a task such text from `run()`, put it in the config so, or pass it
+  without the `$` and add the `$` in the task. A `${` that OmegaConf cannot read as an
   interpolation, as `run()` writes the value for Hydra (an unclosed `"${"`,
   `"${}"`, a backslash right before an unclosed `${`), is refused before
   launch, in a dry run too, naming the key and the value: Hydra keeps each

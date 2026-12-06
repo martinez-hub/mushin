@@ -192,6 +192,110 @@ def _to_override_element(item: Any) -> str:
 #: The sequences written as a Hydra list (``_to_override_element``).
 _LIST_TYPES = (list, tuple, range, UserList)
 
+#: The types a value run() writes into an override reaches its job as, by
+#: its type alone (``type(x) in``, so a subclass of one, an Enum among them,
+#: is not one): None too, and NumPy's and torch's scalars, which are written
+#: as the Python scalar they hold (`_to_override_element`).
+_PLAIN_TYPES = (bool, int, float, str)
+
+
+def _text_leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+    """``(path, leaf)`` for each leaf of ``value`` that run() writes into its
+    override as its text (`_to_override_element`'s ``str()``), not as itself:
+    one that is not None, a bool, an int, a float or a str, at any depth of a
+    list or a dict, with the indices and keys that lead to it. Its job reads
+    the text back, and a ``Path`` or an ``Enum`` field (``p: Path``) makes
+    the value of it again, where an untyped key keeps the text
+    (`_as_text_refusal`)."""
+    if array_scalar(value):
+        value = value.item()
+    if value is None or type(value) in _PLAIN_TYPES:
+        return
+    if array_like(value) and getattr(value, "ndim", 0) >= 1:
+        value = value.tolist()
+    if _is_list_config(value):
+        from omegaconf import OmegaConf
+
+        value = OmegaConf.to_container(value, resolve=False)
+    if isinstance(value, _LIST_TYPES):
+        for i, item in enumerate(value):
+            yield from _text_leaves(item, (*path, i))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _text_leaves(item, (*path, key))
+    else:
+        yield path, value
+
+
+def _at(value: Any, path: tuple) -> Any:
+    """What ``value``, a job's value as plain lists and dicts, holds at
+    ``path`` (`_text_leaves`'): a dict key the override wrote as its text
+    is read back as a str."""
+    for step in path:
+        if isinstance(value, Mapping) and step not in value:
+            step = str(step)
+        value = value[step]
+    return value
+
+
+def _as_text_refusal(
+    name: str,
+    value: Any,
+    swept: bool,
+    path: tuple,
+    leaf: Any,
+    text: str,
+    got: Any,
+) -> str:
+    """Why run() refuses ``leaf``, of ``value`` given to ``name``, that its
+    job would not read back as an equal value from ``text``, the override's
+    text of ``value``: ``got`` is what the job's config holds at the leaf,
+    or ``_NOT_TAKEN`` when its field does not take the text."""
+    import enum
+    from pathlib import PurePath
+
+    at = ""
+    if path:
+        whole = "an element" if swept else "the value"
+        at = f" (at {list(path)!r} of {whole} {value!r})"
+    subject = (
+        f"`{name}` sweeps {leaf!r}{at}, which"
+        if swept
+        else f"`{name}`'s value {leaf!r}{at}"
+    )
+    if got is _NOT_TAKEN:
+        how = (
+            f"{subject} would fail in its job: run() writes it as its text "
+            f"`{text}`, which the field `{name}` does not take. Pass a value "
+            "the field takes."
+        )
+        if isinstance(leaf, enum.Enum):
+            how += f" An Enum field reads a member by its name: {leaf.name!r}."
+        return how
+    how = (
+        f"{subject} would reach the task as {got!r}: run() writes a value that "
+        "is not None, a bool, an int, a float or a str into Hydra's override "
+        f"as its text (`{text}`), which its job reads back as it reads text, "
+        "unless the field's type makes the value of it again. "
+    )
+    if isinstance(leaf, PurePath):
+        return how + (
+            "Pass the text (`str(path)`) and make the path in the task, or "
+            f"type the field (`{name.rsplit('.', 1)[-1]}: Path` in a dataclass "
+            "config), which reads the text back as a Path."
+        )
+    if isinstance(leaf, enum.Enum):
+        return how + (
+            "Pass the member's name (`member.name`) and look it up in the "
+            f"task, or type the field (`{name.rsplit('.', 1)[-1]}: "
+            f"{type(leaf).__name__}` in a dataclass config), which reads a "
+            "member's name back as the member."
+        )
+    return how + (
+        "Pass a name for it (a str) and look the object up in the task, or "
+        "make it a config group whose options build it."
+    )
+
 
 def _override_value(value: Any) -> str:
     """``value`` as run() writes a keyword's value into its override: a
@@ -847,6 +951,108 @@ def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
     base, at = _key_apart(cfg, key)
     job_cfg = copy.deepcopy(base)
     return [_job_value(job_cfg, at, v) for v in values]
+
+
+def _refuse_values_as_text(
+    cfg: Any,
+    as_text: dict[str, tuple[int, list[Any], bool]],
+    launch_overrides: list[str],
+    *,
+    launcher: str | None,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> None:
+    """Refuse, before launch, a keyword's value that holds a leaf run()
+    writes as its text (`_text_leaves`: a ``Path``, an ``Enum``, any object
+    but None, a bool, an int, a float or a str) where its job would not read
+    the text back as an equal value. ``as_text`` is run()'s (``{name: (its
+    override's index in launch_overrides, the values its jobs are given,
+    swept or not)}``).
+
+    The job's config is the reader: a ``Path`` or an ``Enum`` field
+    (``p: Path``) makes the value of the text again, as the task receives
+    it, where an untyped key (every `mushin.sweep` config's) keeps the text,
+    so a swept ``Path`` reached its task as a str and an object as its
+    ``str()``, unseen, and a coordinate named a value no cell ran with. The
+    config is composed as `launch` composes it, without these keys'
+    overrides, which each value is then written over as its job writes it
+    (`_job_value`). A config group's override names an option, not a value,
+    and a swept group picks what lies under it in each job, so a value
+    written as text there is refused too: its text is what to pass."""
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+
+    written_at = {at for at, _, _ in as_text.values()}
+    try:
+        # Routed to mushin's launchers, as `launch` is: their config holds
+        # fields the submitit plugin's does not (`cells_per_job`).
+        master, groups, swept_groups = _composed_for_launch(
+            cfg,
+            _route_to_mushin_launchers(
+                [o for i, o in enumerate(launch_overrides) if i not in written_at]
+            ),
+            list(as_text),
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        )
+    except Exception as e:
+        # It fails where `launch` would, and says so as launch does.
+        amended = _with_launcher_hint(e, launcher)
+        if amended is not None:
+            raise amended from e
+        raise
+    for name, (_, values, swept) in as_text.items():
+        for value in values:
+            leaves = list(_text_leaves(value))
+            if not leaves:
+                continue
+            text = _to_override_element(value)
+            if name in groups:
+                raise TypeError(
+                    f"`{name}` is a config group, whose override names one of "
+                    f"its options: pass the option's name as a str, not "
+                    f"{value!r}."
+                )
+            group = next(
+                (g for g in sorted(swept_groups) if name.startswith(f"{g}.")), None
+            )
+            if group is not None:
+                raise TypeError(
+                    f"`{name}` lies under the config group `{group}`, which this "
+                    "run sweeps, so run() cannot tell what its job makes of "
+                    f"{leaves[0][1]!r}, written as its text {text!r}: each job's "
+                    "option types what lies under the group. Pass the text: a "
+                    "typed field reads it back as the value."
+                )
+            read = _job_read(text)
+            if read is _UNPARSED:
+                got: Any = _NOT_TAKEN
+            else:
+                # The key's own part of the config, copied for each value: a
+                # list or a dict merges into what the key holds, as in its job.
+                base, at = _key_apart(master, name)
+                got = _job_value(copy.deepcopy(base), at, read)
+            if isinstance(got, (DictConfig, ListConfig)):
+                got = OmegaConf.to_container(got, resolve=False)
+            for path, leaf in leaves:
+                held = got
+                if got is not _NOT_TAKEN:
+                    try:
+                        held = _at(got, path)
+                        same = bool(held == leaf)
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        # Not there (a key or an index the job's value
+                        # lacks, a leaf where it holds a scalar), or no plain
+                        # answer to `==` (an array's): not the value.
+                        same = False
+                    if same:
+                        continue
+                raise TypeError(
+                    _as_text_refusal(name, value, swept, path, leaf, text, held)
+                )
 
 
 class _TargetDirs(multirun):
@@ -5553,7 +5759,9 @@ class BaseWorkflow:
         >>> wf = WorkFlow()
         >>> wf.run(foo=hydra_list(["val"]), bar=multirun(["a", "b"]), apple=1)
         >>> wf.multirun_task_overrides
-        {'foo': ['val'], 'bar': multirun(['a', 'b']), 'apple': 1}
+        {'foo': ['val'], 'bar': ['a', 'b'], 'apple': 1}
+        >>> type(wf.multirun_task_overrides["bar"]).__name__  # a list's repr
+        'multirun'
         """
         if not self._multirun_task_overrides:
             self._received_elements = {}
@@ -6497,6 +6705,15 @@ class BaseWorkflow:
             (`mushin.multirun`, `mushin.hydra_list`); hydra-zen's are
             taken as mushin's, with a ``DeprecationWarning``.
 
+            A value of another type than None, a bool, an int, a float or a
+            str (a ``Path``, an ``Enum``), fixed, swept or inside a list or
+            dict, is written into the override as its text, which run()
+            checks its job's config reads back as the value before launch: a
+            field typed as it (``p: Path`` in a dataclass config) does, and
+            the task receives the value; an untyped key (every
+            ``mushin.sweep`` config's) would hand it the text, and run()
+            refuses the value then.
+
             These values will be appended to the `overrides` for the Hydra job.
             A task parameter named like one of run()'s own keywords cannot be
             passed this way: pass it as an override, ``++name=<value>`` in
@@ -6651,6 +6868,12 @@ class BaseWorkflow:
         # Where each keyword axis's override is in `launch_overrides`, for the
         # check of swept strings to rewrite it.
         axis_at: dict[str, int] = {}
+        # Each keyword whose value holds a leaf run() writes as its text
+        # (`_text_leaves`): where its override is in `launch_overrides`, the
+        # values its jobs are given (an axis's elements, or the one value),
+        # and whether it is swept, for the check that its job reads the
+        # text back as the value.
+        as_text: dict[str, tuple[int, list[Any], bool]] = {}
 
         if overrides is not None:
             launch_overrides.extend(overrides)
@@ -6869,7 +7092,10 @@ class BaseWorkflow:
                     f"single (non-swept) argument value, use "
                     f"`mushin.hydra_list({list(v)!r})`."
                 )
-            value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
+            if [path for path, _ in _text_leaves(v)] != [()]:
+                # A value written as its text (a `Path`, an `Enum`) is
+                # judged below by what its job reads back, not by its type.
+                value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""
             if (
@@ -6970,6 +7196,8 @@ class BaseWorkflow:
                 swept.append(
                     (k, f"{prefix}{k}", list(v), written, isinstance(v, _TargetDirs))
                 )
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, list(v), True)
             elif isinstance(v, hydra_list):
                 # A single non-swept list value passed to one job, each element
                 # written as a sweep element is (#321): its own str is Python's
@@ -6977,6 +7205,8 @@ class BaseWorkflow:
                 text = _to_override_element(list(v))
                 _refuse_unreadable_interpolation(k, v, text)
                 launch_overrides.append(f"{prefix}{k}={text}")
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, [list(v)], False)
             else:
                 # Scalar value: serialize like a multirun element so a fixed
                 # string containing ',' / '=' stays a single string (not an
@@ -6985,6 +7215,8 @@ class BaseWorkflow:
                 text = _to_override_element(v)
                 _refuse_unreadable_interpolation(k, v, text)
                 launch_overrides.append(f"{prefix}{k}={text}")
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, [v], False)
 
         for _name in self._REQUIRED_STATIC_METHODS:
             if not isinstance(getattr_static(self, _name), staticmethod):
@@ -7387,6 +7619,17 @@ class BaseWorkflow:
                     "string in its place, and map it to '???' in the task if "
                     "that is the value meant."
                 )
+        if as_text:
+            _refuse_values_as_text(
+                self.eval_task_cfg,
+                as_text,
+                launch_overrides,
+                launcher=launcher,
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
         odd = []
         for name, key, items, written, targets in swept:
             quoted = [

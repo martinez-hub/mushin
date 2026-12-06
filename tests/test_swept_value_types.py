@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import enum
 import functools
 import io
+from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf, open_dict
@@ -894,3 +896,201 @@ def test_a_near_miss_of_no_field_of_the_base_config_is_still_refused(
             lrate=multirun([1, 2]), working_dir=tmp_path / "s"
         )
     assert CALLS == []
+
+
+# --- values run() writes as their text ---------------------------------------
+
+
+class _Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+
+
+class _Shade(enum.StrEnum):
+    LIGHT = "light"
+
+
+@dataclasses.dataclass
+class _PathField:
+    x: Path = Path(".")
+
+
+@dataclasses.dataclass
+class _ColorField:
+    x: _Color = _Color.RED
+
+
+@dataclasses.dataclass
+class _ShadeField:
+    x: _Shade = _Shade.LIGHT
+
+
+@pytest.mark.parametrize(
+    "config, values, labels",
+    [
+        (_PathField, [Path("a"), Path("b/c")], ["a", "b/c"]),
+        (_ColorField, [_Color.RED, _Color.BLUE], ["_Color.RED", "_Color.BLUE"]),
+    ],
+    ids=["path", "enum"],
+)
+def test_a_typed_field_reads_a_value_written_as_its_text_back(
+    tmp_path, config, values, labels
+):
+    """run() writes a Path or an Enum into its override as its text, which a
+    field typed as it (`x: Path`) reads back as the value: the task receives
+    the value, swept or fixed, and the dataset labels it by its text.
+    Regression: a fixed one was refused by its type, though its job read it
+    back."""
+    wf = _Received(config)
+    wf.run(x=multirun(values), working_dir=tmp_path / "swept")
+    assert [x for x, _ in CALLS] == values
+    assert all(type(x) is type(v) for (x, _), v in zip(CALLS, values, strict=True))
+    assert wf.to_xarray()["x"].values.tolist() == labels
+
+    CALLS.clear()
+    wf.run(x=multirun(values), working_dir=tmp_path / "swept", resume=True)
+    assert CALLS == []  # each cell is found again by its label
+
+    wf.run(x=values[1], working_dir=tmp_path / "fixed")
+    assert CALLS == [(values[1], 0)]
+    assert type(CALLS[0][0]) is type(values[1])
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        pytest.param(lambda: multirun([Path("a"), Path("b")]), id="swept"),
+        pytest.param(lambda: Path("a"), id="fixed"),
+        pytest.param(lambda: hydra_list([Path("a")]), id="in-a-list"),
+        pytest.param(lambda: multirun([{"p": Path("a")}]), id="in-a-dict"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_path_an_untyped_key_would_hand_the_task_as_text_is_refused(
+    tmp_path, given, dry_run
+):
+    """Regression: found in an audit of the zen wrapper. run() wrote a swept
+    Path as its text, which an untyped key (every `mushin.sweep` config's)
+    hands the task as a str, unseen: `p.exists()` raised in each cell, or
+    `p / "f"` did. Refused before launch, with what to pass."""
+    with pytest.raises(TypeError) as info:
+        _Received().run(x=given(), working_dir=tmp_path / "s", dry_run=dry_run)
+    message = str(info.value)
+    assert "PosixPath('a')" in message
+    assert "would reach the task as 'a'" in message
+    assert "Pass the text (`str(path)`)" in message
+    assert "type the field (`x: Path`" in message
+    assert CALLS == []
+    assert not (tmp_path / "s").exists()
+
+
+def test_an_enum_an_untyped_key_would_hand_the_task_as_text_is_refused(tmp_path):
+    with pytest.raises(
+        TypeError,
+        match=r"^`x` sweeps <_Color\.RED: 1>, which would reach the task as "
+        r"'_Color\.RED'.*Pass the member's name \(`member\.name`\).*`x: _Color`",
+    ):
+        _Received().run(x=multirun([_Color.RED]), working_dir=tmp_path / "s")
+    assert not (tmp_path / "s").exists()
+
+
+def test_an_object_written_as_its_text_is_refused(tmp_path):
+    """An object of no type a field reads text back as reached the task as
+    its `str()`, and labelled its cell so."""
+
+    class Model:
+        def __str__(self):
+            return "Model"
+
+    with pytest.raises(
+        TypeError,
+        match=r"would reach the task as 'Model'.*Pass a name for it .*config group",
+    ):
+        _Received().run(x=multirun([Model()]), working_dir=tmp_path / "s")
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_str_enum_its_enum_field_does_not_take_is_refused(tmp_path):
+    """A StrEnum is written as its value (`'light'`), which an Enum field,
+    reading a member by its name, does not take: its job failed. Refused
+    before launch, naming the name to pass."""
+    with pytest.raises(
+        TypeError, match=r"would fail in its job.*by its name: 'LIGHT'\.$"
+    ):
+        _Received(_ShadeField).run(
+            x=multirun([_Shade.LIGHT]), working_dir=tmp_path / "s"
+        )
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_number_of_another_type_its_field_does_not_read_back_is_refused(tmp_path):
+    """A Fraction is written as its text, '1/2', which a float field does
+    not take, and a Decimal as '0.1', which it reads as a float unequal to
+    the Decimal: neither reaches the task as passed."""
+    from decimal import Decimal
+    from fractions import Fraction
+
+    with pytest.raises(TypeError, match=r"Fraction\(1, 2\).*would fail in its job"):
+        _Received(_FloatField).run(
+            x=multirun([Fraction(1, 2)]), working_dir=tmp_path / "s"
+        )
+    with pytest.raises(
+        TypeError, match=r"Decimal\('0\.1'\), which would reach the task as 0\.1:"
+    ):
+        _Received(_FloatField).run(
+            x=multirun([Decimal("0.1")]), working_dir=tmp_path / "s"
+        )
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_value_its_untyped_key_reads_back_equal_runs(tmp_path):
+    """A str-mixin Enum is written as its value, which an untyped key hands
+    the task as a str equal to the member: the rule is the value read back,
+    not its type."""
+    wf = _Received()
+    wf.run(x=multirun([_Shade.LIGHT]), working_dir=tmp_path)
+    assert CALLS == [("light", 0)]
+
+
+@pytest.mark.config_group("model")
+def test_a_value_written_as_text_for_a_config_group_is_refused(
+    tmp_path, restore_config_group
+):
+    """A config group's override names one of its options."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(group="model", name="big", node={"width": 2})
+    config = OmegaConf.create({"x": 0, "model": None})
+    with pytest.raises(
+        TypeError,
+        match=r"^`model` is a config group, whose override names one of its "
+        r"options: pass the option's name as a str, not PosixPath\('big'\)",
+    ):
+        _Received(config).run(model=Path("big"), working_dir=tmp_path / "s")
+    assert not (tmp_path / "s").exists()
+
+
+@pytest.mark.config_group("model")
+def test_a_value_written_as_text_under_a_swept_group_is_refused(
+    tmp_path, restore_config_group
+):
+    """Each job's option types what lies under a swept group, and the
+    config composed before launch holds only its default's: what a job
+    makes of the text is not known there."""
+    from hydra.core.config_store import ConfigStore
+
+    cs = ConfigStore.instance()
+    cs.store(group="model", name="big", node={"path": "a"})
+    cs.store(group="model", name="small", node={"path": "b"})
+    config = OmegaConf.create({"x": 0, "model": None})
+    with pytest.raises(
+        TypeError,
+        match=r"^`model\.path` lies under the config group `model`, which this "
+        r"run sweeps",
+    ):
+        _Received(config).run(
+            model=multirun(["big", "small"]),
+            **{"model.path": Path("c")},
+            working_dir=tmp_path / "s",
+        )
+    assert not (tmp_path / "s").exists()
