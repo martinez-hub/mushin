@@ -138,12 +138,18 @@ def _cross_device(real):
 @given(
     payloads=st.lists(st.binary(max_size=64), min_size=1, max_size=4),
     n_methods=st.integers(1, 2),
+    where=st.sampled_from(["run dir", "elsewhere"]),
 )
-@example(payloads=[b"weights", b"\x00\xff"], n_methods=1)
-def test_checkpoints_are_relocated_across_filesystems(tmp_path, payloads, n_methods):
+@example(payloads=[b"weights", b"\x00\xff"], n_methods=1, where="run dir")
+@example(payloads=[b"weights", b"\x00\xff"], n_methods=1, where="elsewhere")
+def test_checkpoints_are_relocated_across_filesystems(
+    tmp_path, payloads, n_methods, where
+):
     """When the training functions save on another filesystem than the
     checkpoint directory (a rename there fails with EXDEV), every checkpoint
-    still arrives byte for byte, and its source is gone.
+    still arrives byte for byte. One saved in the run's own directory is
+    moved, its source gone; one saved elsewhere is the caller's, copied and
+    kept.
 
     Regression: 0.4.0 (cf10162, #49): checkpoints were moved with os.replace,
     which raises on a cross-device move."""
@@ -155,9 +161,13 @@ def test_checkpoints_are_relocated_across_filesystems(tmp_path, payloads, n_meth
 
     def train_as(i):
         def train(seed):
-            path = src_dir / f"m{i}_s{seed}.bin"
+            # Under the run's own dir, a subdir of the other filesystem's
+            # name: mushin's own writes in the run dir rename as usual.
+            parent = Path(_XDEV) if where == "run dir" else src_dir
+            parent.mkdir(exist_ok=True)
+            path = parent / f"m{i}_s{seed}.bin"
             path.write_bytes(payloads[seed])
-            sources.append(path)
+            sources.append(path.resolve())
             return str(path)
 
         return train
@@ -174,7 +184,11 @@ def test_checkpoints_are_relocated_across_filesystems(tmp_path, payloads, n_meth
         )
     for paths in ckpts.values():
         assert [Path(p).read_bytes() for p in paths] == payloads
-    assert sources and not any(p.exists() for p in sources)
+    assert sources
+    if where == "run dir":
+        assert not any(p.exists() for p in sources)
+    else:
+        assert sorted(p.read_bytes() for p in sources) == sorted(payloads * n_methods)
 
 
 # --- The resume fingerprint of the methods mapping ------------------------------

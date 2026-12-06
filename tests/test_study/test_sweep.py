@@ -1,4 +1,4 @@
-import shutil
+import os
 from pathlib import Path
 
 import pytest
@@ -50,28 +50,33 @@ def test_run_training_sweep_handles_hydra_scalar_method_names(tmp_path):
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_run_training_sweep_uses_shutil_move(tmp_path, monkeypatch):
-    """Confirm that shutil.move (not os.replace) is used to relocate checkpoints.
+def test_run_training_sweep_moves_checkpoints_across_devices(tmp_path, monkeypatch):
+    """A checkpoint saved in the run's own directory reaches ``ckpt_dir``
+    when the two are on different filesystems (a tmpfs or NFS run dir),
+    where a rename raises ``EXDEV``: it is copied, then removed from the
+    run's dir."""
+    import errno
+    import re
 
-    This matters because os.replace raises OSError on cross-device moves (e.g. when
-    train_fn saves to a tmpfs/NFS mount and ckpt_dir is on another filesystem).
-    shutil.move falls back to copy+unlink in that case.
-    """
     import mushin.study._sweep as sweep_mod
 
-    move_calls = []
-    real_move = shutil.move
+    real = os.rename
+    refused = []
 
-    def spy_move(src, dst):
-        move_calls.append((src, dst))
-        return real_move(src, dst)
+    def rename(a, b):
+        if re.fullmatch(r"\.m\d+__seed\d+\.ckpt\.[0-9a-f]+\.tmp", Path(b).name):
+            refused.append(a)
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(a, b)
 
-    monkeypatch.setattr(sweep_mod.shutil, "move", spy_move)
+    monkeypatch.setattr(sweep_mod.os, "rename", rename)
 
     methods = {"a": _make_train("a")}
-    run_training_sweep(methods, seeds=[0, 1], ckpt_dir=tmp_path / "ck")
+    out = run_training_sweep(methods, seeds=[0, 1], ckpt_dir=tmp_path / "ck")
 
-    assert len(move_calls) == 2, "shutil.move should be called once per (method, seed)"
+    assert len(refused) == 2
+    assert [Path(p).read_text() for p in out["a"]] == ["a-0", "a-1"]
+    assert not any(Path(a).exists() for a in refused)
 
 
 @pytest.mark.usefixtures("cleandir")
@@ -96,9 +101,10 @@ def test_run_training_sweep_raises_incomplete_sweep_error_on_failures(tmp_path):
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_run_training_sweep_on_error_raise_still_aborts_immediately(tmp_path):
-    """Default on_error="raise" behavior is unchanged: the original exception
-    propagates rather than being swallowed into a failures list."""
+def test_run_training_sweep_on_error_raise_raises_the_runs_own_error(tmp_path):
+    """Default on_error="raise": the original exception propagates rather
+    than being swallowed into a failures list, once every run has trained
+    (Hydra's launchers run each job to its end)."""
 
     def flaky(seed):
         if seed == 1:
@@ -110,15 +116,15 @@ def test_run_training_sweep_on_error_raise_still_aborts_immediately(tmp_path):
     methods = {"a": flaky}
     with pytest.raises(RuntimeError, match="boom"):
         run_training_sweep(methods, seeds=[0, 1, 2], ckpt_dir=tmp_path / "ck")
+    assert (tmp_path / "ck" / "m0__seed2.ckpt").read_text() == "flaky2-2"
 
 
 @pytest.mark.usefixtures("cleandir")
 def test_run_training_sweep_relocates_from_separate_tmp_dir(tmp_path):
     """Train fn saves to a separate temp directory; sweep must still land checkpoints.
 
-    This exercises the relocation path when src and dest are in different
-    directories (same filesystem here, but covers the shutil.move code path that
-    also handles cross-device moves).
+    A checkpoint outside the run's own directory is the caller's: it is
+    copied, and left where it was saved.
     """
     import tempfile
 
@@ -139,6 +145,8 @@ def test_run_training_sweep_relocates_from_separate_tmp_dir(tmp_path):
     for s, p in enumerate(ckpts["a"]):
         assert Path(p).exists(), f"checkpoint for seed={s} not found at {p}"
         assert Path(p).read_text() == f"a-{s}"
+    saved = sorted(p.read_text() for p in (tmp_path / "train_tmp").rglob("*.bin"))
+    assert saved == ["a-0", "a-1"]
 
 
 def _train_v1(seed):
