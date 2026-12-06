@@ -2518,11 +2518,13 @@ def _record_dead_cell(
     run's in a reused dir, which names another run or none) gets the one
     ``run_job`` would have written, so a reload finds this job's config
     beside its record. A metrics file a prior attempt left is removed,
-    unless ``keep_metrics`` (another job's, in a dir two cells share), and
-    a failed cell under ``on_error="nan"`` gets mushin_error.txt: the line
-    naming this run (`_sweep_io.error_file_text`), the one-line summary,
-    which names the job's log, then submitit's message (under ``"raise"``
-    the raised error carries submitit's message alone).
+    unless ``keep_metrics`` (another job's, in a dir two cells share), as
+    is a provenance record where ``prior`` is not this run's (the job never
+    started, so the record is an earlier run's). A failed cell under
+    ``on_error="nan"`` gets mushin_error.txt: the line naming this run
+    (`_sweep_io.error_file_text`), the one-line summary, which names the
+    job's log, then submitit's message (under ``"raise"`` the raised error
+    carries submitit's message alone).
 
     The record is written first: it is what a reload, a resume and a later
     run read, and over the job's own completed record (#406) it must say
@@ -2536,7 +2538,7 @@ def _record_dead_cell(
     from omegaconf import OmegaConf
 
     from ._resume import STATUS_FILE, write_cell_status
-    from ._sweep_io import METRICS_FILE, remove_sidecar
+    from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, remove_sidecar
 
     try:
         cell_dir = _job_dir(ret)
@@ -2601,6 +2603,13 @@ def _record_dead_cell(
     # that is not this job's success reads as one.
     if not keep_metrics and not remove_sidecar(cell_dir / METRICS_FILE):
         stays.append(cell_dir / METRICS_FILE)
+    # A provenance record is this job's once its runner wrote this run's
+    # 'running' (which removed an earlier run's, `_TaskRunner.__call__`);
+    # one in a dir the job never recorded in is an earlier run's, which
+    # `wf.provenance` would take for this run's. Nothing reads it as the
+    # cell's result, so one that cannot be removed is not warned about.
+    if not keep_metrics and run_id is not None and prior.get("run_id") != run_id:
+        remove_sidecar(cell_dir / PROVENANCE_FILE)
     if status == "failed" and on_error == "nan":
         try:
             # UTF-8 whatever the locale: the error stream is the job's output.
@@ -3493,6 +3502,7 @@ class _TaskRunner:
         from ._resume import cell_project_record
         from ._sweep_io import (
             METRICS_FILE,
+            PROVENANCE_FILE,
             combo_key,
             place_provenance,
             read_cache_entry,
@@ -3525,8 +3535,11 @@ class _TaskRunner:
                     # A skipped cell has no valid metrics; drop any sidecar a
                     # prior sweep left in this reused dir so show/export don't
                     # list old metrics on a 'skipped' row while to_xarray
-                    # NaN-fills it.
+                    # NaN-fills it. Nor a provenance record: one there is the
+                    # prior sweep's, which `wf.provenance` and the dataset's
+                    # attrs took for this run's.
                     remove_sidecar(cwd / METRICS_FILE)
+                    remove_sidecar(cwd / PROVENANCE_FILE)
 
                 return _SkippedRun("not sampled"), None, skipped
 
@@ -4513,6 +4526,7 @@ class _TaskRunner:
                 )
                 # Same reused-dir hygiene as the sampling skip above.
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
                 return _SkippedRun()
 
         # (2) fail-soft wraps everything below, only when on_error == "nan"
@@ -4544,12 +4558,15 @@ class _TaskRunner:
             # reused dir, #355) is not this cell's result: this attempt writes
             # its own or none, so a reload must not take that one for it. The
             # task that records the cell removes it, before its 'running'
-            # write. A runner pickled before `run_id` existed (an array queued
-            # before an upgrade) has none, and leaves the file, as before
-            # this rule.
+            # write, and the provenance record beside it, which describes
+            # that result: this attempt writes its own, and one that fails
+            # before it can leaves none, not the earlier sweep's. A runner
+            # pickled before `run_id` existed (an array queued before an
+            # upgrade) has none, and leaves the files, as before this rule.
             earlier = read_cell_status(cwd) or {}
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -4570,16 +4587,13 @@ class _TaskRunner:
             # resolves the job's config in place, and a config read after
             # that holds every resolved `${oc.env:...}` value (#383).
             authored = authored_config(cfg)
-            self.pre_task(cfg)
-            if rc.is_resume:
-                # pre_task may stage a checkpoint into the cell dir (the
-                # resilience guide's pattern), so the checkpoint is looked for
-                # after it, as it was when the hook ran first.
-                rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
             written = NOT_WRITTEN
             # The first task's alone, as the status record is: every task
             # wrote one to the same file, so the record in the dir (and the
             # one a cache entry copies) was whichever task wrote last.
+            # Written before pre_task, so a cell whose pre_task raises (a
+            # seeding hook, a config its wrapper cannot resolve) leaves its
+            # lineage too, as the task's failure does.
             if first:
                 try:
                     written = write_provenance(cwd, authored, base=self.base_provenance)
@@ -4590,6 +4604,12 @@ class _TaskRunner:
                     # warning says.
                     remove_sidecar(cwd / PROVENANCE_FILE)
             has_record = written is not NOT_WRITTEN
+            self.pre_task(cfg)
+            if rc.is_resume:
+                # pre_task may stage a checkpoint into the cell dir (the
+                # resilience guide's pattern), so the checkpoint is looked for
+                # after it, as it was when the hook ran first.
+                rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.

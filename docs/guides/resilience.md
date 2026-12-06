@@ -367,8 +367,8 @@ yourself before the task writes its own there.
 ## Provenance
 
 Every run (fail-soft or not) writes a per-job provenance record,
-`mushin_provenance.json`, into each job directory *before* the task executes, so
-even a failing cell leaves its lineage behind. It captures the git SHA, key
+`mushin_provenance.json`, into each job directory *before* the task executes
+(and before `pre_task`), so even a failing cell leaves its lineage behind. It captures the git SHA, key
 package versions, the config as written (an interpolation such as
 `${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
 file, and a secret-looking value is redacted) and, once the task has returned,
@@ -396,7 +396,11 @@ result, copied into its directory: a `cache_dir` entry keeps the record of the
 cell that made it. An entry made by a mushin from before entries kept one has
 none, so a hit on it leaves the cell no record rather than another
 computation's. The cell's status record (`reused`) tells a reused cell from one
-that ran.
+that ran. A cell that computes nothing and reuses nothing (left out by
+`sample=`, skipped once `max_total_seconds` ran out, or one whose job died
+before it started) holds no record: one an earlier run left in a reused
+directory is removed, so `wf.provenance` and the dataset's `provenance` attr
+describe this run's cells.
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}

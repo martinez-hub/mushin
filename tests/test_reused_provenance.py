@@ -240,3 +240,143 @@ def test_a_task_other_than_the_first_writes_no_record(tmp_path, monkeypatch):
     _Double().run(x=multirun([1, 2]), working_dir=str(wd))
     for cell in cells:
         assert (cell / PROVENANCE_FILE).read_text() == '{"from": "task 0"}'
+
+
+class _Labelled(MultiRunMetricsWorkflow):
+    """Records ``label`` in its config, so a record names its sweep."""
+
+    SLOW: set = set()
+
+    @staticmethod
+    def task(x, label):
+        if x in _Labelled.SLOW:
+            import time
+
+            time.sleep(0.3)
+        return dict(v=float(x))
+
+
+def _labels(wd: Path) -> dict[str, str | None]:
+    """``{cell dir: the label its provenance record names, or None}``."""
+    out = {}
+    for d in sorted(wd.iterdir()):
+        if d.name.isdigit():
+            path = d / PROVENANCE_FILE
+            out[d.name] = (
+                json.loads(path.read_text())["config"]["label"]
+                if path.exists()
+                else None
+            )
+    return out
+
+
+@pytest.mark.parametrize("how", ["sample", "budget"])
+def test_a_cell_this_run_skips_keeps_no_earlier_sweeps_record(tmp_path, how):
+    """A cell left out by ``sample=`` or skipped once the budget ran out
+    computes nothing, so it holds no record; one an earlier sweep left in
+    the reused dir stood, and stood for the sweep (``wf.provenance``, the
+    dataset's attrs), naming that sweep's config, git state and packages
+    as this run's. Regression: found in an audit of provenance."""
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Labelled().run(x=multirun([1, 2, 3]), label="first", working_dir=str(wd))
+        assert set(_labels(wd).values()) == {"first"}
+        wf = _Labelled()
+        if how == "sample":
+            # Which cells the sample takes is the same on every run of the
+            # grid; whichever they are, the others are skipped.
+            wf.run(
+                x=multirun([1, 2, 3]),
+                label="second",
+                working_dir=str(wd),
+                sample=1,
+                sample_seed=0,
+            )
+        else:
+            _Labelled.SLOW.add(1)  # the first cell outlasts the budget
+            try:
+                wf.run(
+                    x=multirun([1, 2, 3]),
+                    label="second",
+                    working_dir=str(wd),
+                    max_total_seconds=0.1,
+                )
+            finally:
+                _Labelled.SLOW.clear()
+        ds = wf.to_xarray()
+    status = {
+        d.name: read_cell_status(d)["status"] for d in wd.iterdir() if d.name.isdigit()
+    }
+    assert sorted(status.values()) == ["completed", "skipped", "skipped"]
+    assert _labels(wd) == {
+        name: ("second" if s == "completed" else None) for name, s in status.items()
+    }
+    assert wf.provenance["config"]["label"] == "second"
+    assert json.loads(ds.attrs["provenance"])["config"]["label"] == "second"
+
+
+def test_a_cell_whose_pre_task_raises_records_its_own_provenance(tmp_path):
+    """The record is written before ``pre_task``, so a cell whose hook
+    raises leaves its lineage as one whose task raises does, and not the
+    record an earlier sweep left in the reused dir. Regression: found in
+    an audit of provenance (no record was written; the earlier one stood)."""
+
+    class Hooked(_Labelled):
+        @staticmethod
+        def pre_task(x, label):
+            if x == 2:
+                raise RuntimeError("hook failed")
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Labelled().run(x=multirun([1, 2]), label="first", working_dir=str(wd))
+        Hooked().run(
+            x=multirun([1, 2]), label="second", working_dir=str(wd), on_error="nan"
+        )
+    assert read_cell_status(wd / "1")["status"] == "failed"
+    assert _labels(wd) == {"0": "second", "1": "second"}
+
+
+def test_a_dead_job_that_never_started_keeps_no_earlier_record(tmp_path):
+    """A job that died before its runner recorded anything leaves the dir
+    an earlier sweep's record; the run records the cell failed, and drops
+    that record, which is not this run's. A record beside this run's
+    'running' is the job's own, and stays."""
+    from hydra.core.utils import JobReturn
+    from omegaconf import OmegaConf
+
+    from mushin._resume import write_cell_status
+    from mushin.workflows import _DeadJob, _record_dead_cell
+
+    cell = tmp_path / "0"
+    ret = JobReturn()
+    ret.working_dir = "0"
+    ret.hydra_cfg = OmegaConf.create(
+        {
+            "hydra": {
+                "runtime": {"cwd": str(tmp_path)},
+                "output_subdir": None,
+                "job": {"num": 0},
+            }
+        }
+    )
+    dead = _DeadJob(RuntimeError("x"), "RuntimeError('x')")
+    for prior_run, stays in (("earlier", False), ("this", True)):
+        write_cell_status(
+            cell, status="running", combo={"x": 1}, attempt=1, run_id=prior_run
+        )
+        (cell / PROVENANCE_FILE).write_text('{"config": {"x": 1}}')
+        _record_dead_cell(
+            ret,
+            dead,
+            combo={"x": 1},
+            status="failed",
+            on_error="raise",
+            prior=read_cell_status(cell),
+            run_id="this",
+            launched={"attempt": 1, "config_hash": None, "code_hash": None},
+        )
+        assert read_cell_status(cell)["status"] == "failed"
+        assert (cell / PROVENANCE_FILE).exists() is stays
