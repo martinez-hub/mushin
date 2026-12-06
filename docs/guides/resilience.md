@@ -387,7 +387,16 @@ it too, with a warning naming the file. A config that cannot be read as one
 is recorded as `null`, and the record's own `error` says why. A record that
 cannot be written at all does not stop the cell: the cell runs without it,
 and its process warns once for each distinct failure, naming it, so a dataset
-missing its `provenance` attr says why:
+missing its `provenance` attr says why; a record an earlier run left in the
+directory is removed, not kept as the cell's.
+
+A cell whose result is reused rather than computed (a completed cell a resume
+keeps, a `cache_dir` hit) holds the record of the run that computed that
+result, copied into its directory: a `cache_dir` entry keeps the record of the
+cell that made it. An entry made by a mushin from before entries kept one has
+none, so a hit on it leaves the cell no record rather than another
+computation's. The cell's status record (`reused`) tells a reused cell from one
+that ran.
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}

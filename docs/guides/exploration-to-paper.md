@@ -194,7 +194,9 @@ needs. To hand it off:
 
 - **Per-cell provenance:** every cell's `mushin_provenance.json` records the git
   commit, dirty flag, package versions, and the config as written
-  (interpolations unresolved). `wf.provenance` reads a representative one.
+  (interpolations unresolved). A cell reused from `cache_dir` or by a resume
+  holds the record of the run that computed its result. `wf.provenance` reads a
+  representative one.
 - **Environment snapshot:** `capture_env=True` wrote `mushin_env.txt` (a pinned
   dependency list) at the sweep root.
 - **A flat results table:** `mushin.export.table("runs/paper/main-result",

@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 METRICS_FILE = "mushin_metrics.json"
+#: A cell's provenance record (`_provenance.write_provenance`).
+PROVENANCE_FILE = "mushin_provenance.json"
 MANIFEST_FILE = "mushin_sweep_manifest.json"
 #: A failed cell's error text (under ``on_error="nan"``), its first line
 #: naming the run that wrote it (`error_file_text`).
@@ -632,6 +634,47 @@ def remove_sidecar(path: Path) -> bool:
     return True
 
 
+def carry_provenance(source, dest) -> None:
+    """Make the provenance record in ``dest`` the one in ``source``: a copy
+    of it, or none when ``source`` holds none (or none that reads).
+
+    A cell reused from another dir (by a resume) or from a ``cache_dir``
+    entry carries the record of the run that computed its result, as a cell
+    that computes holds its own; and the cell's result going into the cache
+    takes its record with it. ``dest`` may hold another cell's record (a dir
+    the grid moved to it) or an earlier computation's (a reused
+    ``working_dir``): left there, it would describe a computation that is not
+    the result's. A copy that cannot be written leaves no record rather than
+    that one, and one that cannot be removed either is named in a warning.
+    Never raises an ``OSError``: a record of where a result came from is not
+    worth the result."""
+    src = Path(source) / PROVENANCE_FILE
+    dst = Path(dest) / PROVENANCE_FILE
+    try:
+        if os.path.samefile(src.parent, dst.parent):
+            return  # reused in its own dir, where its record is
+    except OSError:
+        pass  # one of the two is gone: not the same dir
+    try:
+        text = src.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        text = None  # no record of the result, or none that reads
+    if text is not None:
+        try:
+            _atomic_write_text(dst, text, mkdir=False)
+            return
+        except OSError:
+            pass
+    if not remove_sidecar(dst):
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"provenance: {dst} could be neither replaced nor removed; it may "
+            "describe a computation other than the one whose result is "
+            "reused there."
+        )
+
+
 def _atomic_write_json(path: Path, payload: Any, as_text: list | None = None) -> str:
     # Normalize every sidecar to strict-JSON-native values (nested numpy,
     # non-finite floats -> None, non-native -> str) so a write never emits
@@ -887,9 +930,10 @@ def is_displaced(where: str) -> bool:
 
 def set_aside(root, key: str, where: str) -> str:
     """Set aside the completed cell ``key`` whose record is in ``root /
-    where``, before a resume launches any job: its status record and
-    metrics file, as they are now, go into an entry of their own, whose
-    path (relative to ``root``) the resume then reads the cell from.
+    where``, before a resume launches any job: its status record, metrics
+    file and provenance record, as they are now, go into an entry of their
+    own, whose path (relative to ``root``) the resume then reads the cell
+    from.
 
     A resume runs its cells in grid order, each job writing its own dir
     first; a completed cell the grid moved (a value prepended to an axis)
@@ -925,7 +969,11 @@ def set_aside(root, key: str, where: str) -> str:
     # so entries of one time sort the same way on every listing, the
     # earlier first (`_newest_first`).
     prefix = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
-    files = [f for f in (METRICS_FILE, STATUS_FILE) if (source / f).exists()]
+    # The provenance record too, which a resume that reuses the cell from
+    # the entry carries into the cell's dir (`carry_provenance`).
+    files = [
+        f for f in (METRICS_FILE, STATUS_FILE, PROVENANCE_FILE) if (source / f).exists()
+    ]
     numbers = [-1]
     for entry in sorted(store.glob(f"{prefix}-*")) if store.exists() else ():
         number = entry.name[len(prefix) + 1 :]
@@ -959,7 +1007,11 @@ def _holds_the_same(entry: Path, source: Path, files: list[str]) -> bool:
 
     from ._resume import STATUS_FILE
 
-    held = [f for f in (METRICS_FILE, STATUS_FILE) if (entry / f).exists()]
+    # An entry made before the provenance record was set aside holds none,
+    # and is not the same as one that does: the new one is made beside it.
+    held = [
+        f for f in (METRICS_FILE, STATUS_FILE, PROVENANCE_FILE) if (entry / f).exists()
+    ]
     if held != files:
         return False
     try:
