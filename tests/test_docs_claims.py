@@ -606,7 +606,9 @@ def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
             test="welch",
         )
     row = res.comparisons.iloc[0]
-    flat = " ".join((ROOT / "docs" / "guides" / "llm.md").read_text().split())
+    flat = " ".join(
+        (ROOT / "docs" / "guides" / "llm.md").read_text(encoding="utf-8").split()
+    )
     quoted = (
         f"the seed test returns `p = {row['p_value']:.0e}` for a difference "
         "whose item-level interval straddles 0 "
