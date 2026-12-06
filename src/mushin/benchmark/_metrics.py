@@ -113,10 +113,13 @@ def retrieval_battery(
     accepts graded relevance. For graded judgments, use a custom Task with just the
     graded-capable metrics (e.g. ``RetrievalNormalizedDCG``).
 
-    Score every candidate above 0 (``scores.exp()`` keeps their order):
-    torchmetrics 1.8.1 and later count a candidate scored 0 or below as not
-    retrieved in ``retrieval_map``, ``mrr``, ``precision`` and ``recall``, and
-    ``compare`` warns when a model's scores include one. With no cutoff,
+    Score every candidate above 0, by a map that keeps their order such as
+    ``torch.where(s >= 0, 1 + s, 1 / (1 - s))`` (``s.exp()`` keeps it only
+    between about -87 and 88 in float32, where it neither underflows to 0
+    nor overflows): torchmetrics 1.8.1 and later count a candidate scored 0
+    or below as not retrieved in ``retrieval_map``, ``mrr``, ``precision``
+    and ``recall``, and ``compare`` warns when a model's scores include one.
+    With no cutoff,
     ``precision`` and ``recall`` count every candidate scored above 0 as
     retrieved."""
     return {
@@ -158,7 +161,10 @@ def retrieval_update(battery, preds, probs, target):
         f"as not retrieved, so in {', '.join(map(repr, changed))} a relevant "
         "candidate scored 0 or below counts for nothing, whatever its rank "
         "(where every score is 0 or below, each is 0). To rank every "
-        "candidate, score each above 0: `scores.exp()` keeps their order.",
+        "candidate, score each above 0 with a map that keeps their order: "
+        "`torch.where(s >= 0, 1 + s, 1 / (1 - s))`. `s.exp()` keeps it only "
+        "while every score is between about -87 and 88 (in float32): beyond, "
+        "it underflows to 0 or overflows to inf, and those scores tie.",
         UserWarning,
         stacklevel=2,
     )

@@ -478,8 +478,12 @@ binary 0/1 (only `ndcg` accepts graded relevance).
     `ndcg`). A relevant candidate scored so counts for nothing, whatever its
     rank, and a model whose every score is negative (a negative distance, say)
     gets 0 in all four, however well it ranks. `compare` warns the first time a
-    model's scores include one. To rank every candidate, score each above 0:
-    `scores.exp()` keeps their order. Earlier torchmetrics releases rank every
+    model's scores include one. To rank every candidate, score each above 0
+    with a map that keeps their order: `torch.where(s >= 0, 1 + s, 1 / (1 - s))`
+    (for a negative distance `-d`, that is `1 / (1 + d)`). `s.exp()` keeps the
+    order only while every score is between about -87 and 88 in float32 (-708
+    and 709 in float64): beyond, it underflows to 0 or overflows to inf, and
+    the scores it maps there tie. Earlier torchmetrics releases rank every
     candidate, so the same scores below 0 give other values there.
 
 With every candidate scored above 0, and no cutoff, `precision` and `recall`
@@ -495,8 +499,9 @@ torchmetrics 1.8.1 and later read as not retrieving them.
 Keep the model producing a flat score vector and let the battery's grouped update
 do the per-query aggregation: the exact data/grouping contract is what the
 runnable toy below demonstrates. CLIP's similarity can be negative, so have the
-model return `similarity.exp()`, which keeps every query's ranking and scores
-each candidate above 0:
+model return it mapped above 0 by `torch.where(s >= 0, 1 + s, 1 / (1 - s))`,
+which keeps every query's ranking at any scale (`exp` would overflow on CLIP's
+logit-scaled similarities, which reach 100):
 
 ```python
 # Bring your own weights (not run here) — conceptual; see the toy for the exact
@@ -505,8 +510,8 @@ from mushin.benchmark import compare
 
 # Each batch yields (scores, (relevance, indexes)) where, for a flat list of
 # (query, candidate) pairs:
-#   scores    : (P,) exp of the CLIP similarity for each pair (model output,
-#               passthrough): above 0, so every candidate is ranked
+#   scores    : (P,) the CLIP similarity of each pair, mapped above 0 (model
+#               output, passthrough), so every candidate is ranked
 #   relevance : (P,) binary 0/1 — is this candidate relevant to its query?
 #   indexes   : (P,) query id per pair, so metrics rank within each query
 result = compare(

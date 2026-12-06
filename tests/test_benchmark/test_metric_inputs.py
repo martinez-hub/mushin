@@ -36,6 +36,8 @@ from mushin.benchmark import compare, retrieval_battery
 from mushin.benchmark._metrics import _drops_non_positive, retrieval_update
 
 _DROPPED = ["retrieval_map", "mrr", "precision", "recall"]
+#: The map the warning recommends, as it quotes it: the tests run this text.
+_ABOVE_0 = "torch.where(s >= 0, 1 + s, 1 / (1 - s))"
 
 
 class _Queries(Dataset):
@@ -113,7 +115,7 @@ def test_scores_at_or_below_0_warn_once_per_compare_naming_what_changes():
     assert message.startswith("retrieval: a model scored 6 of 6 candidates")
     assert ", ".join(map(repr, _DROPPED)) in message
     assert "ndcg" not in message
-    assert "`scores.exp()` keeps their order" in message
+    assert f"`{_ABOVE_0}`" in message
     for metric in _DROPPED:
         assert _value(result, metric, "shifted") == 0
     assert _value(result, "ndcg", "shifted") == _value(result, "ndcg", "identity")
@@ -146,6 +148,40 @@ def test_scores_above_0_rank_alike_under_every_torchmetrics():
 class _Exp(torch.nn.Module):
     def forward(self, scores):
         return scores.exp()
+
+
+class _AboveZero(torch.nn.Module):
+    """The map the warning recommends, run from the text it quotes."""
+
+    def forward(self, scores):
+        return eval(_ABOVE_0, {"torch": torch}, {"s": scores})
+
+
+@pytest.mark.parametrize("by", [-1000.0, 100.0])
+def test_the_recommended_map_keeps_a_ranking_exp_loses(by):
+    """`exp` keeps a ranking only while every score is between about -87 and
+    88 in float32: a negative distance of 1000 underflows to 0 and a logit of
+    100 overflows to inf, so the candidates tie. The map the warning
+    recommends keeps the ranking at either scale, with every score above 0.
+
+    Regression: the warning recommended `scores.exp()`, which turned such a
+    ranking into ties."""
+    shifted = torch.tensor([0.9, 0.5, 0.1]) + by
+    assert len(set(shifted.exp().tolist())) == 1  # exp ties all three
+    mapped = _AboveZero()(shifted)
+    assert bool((mapped > 0).all())
+    assert torch.equal(mapped.argsort(), shifted.argsort())
+
+    methods = {
+        "identity": [torch.nn.Identity()],
+        "mapped": [torch.nn.Sequential(_Shift(by), _AboveZero())],
+    }
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        result = compare(methods, data=_loader(), task="retrieval")
+    assert _retrieval_warnings(record) == []
+    for metric in _DROPPED + ["ndcg"]:
+        assert _value(result, metric, "mapped") == _value(result, metric, "identity")
 
 
 def test_the_warning_mechanics_where_torchmetrics_drops_them(monkeypatch):
