@@ -594,3 +594,20 @@ def test_the_concepts_page_names_each_entry_points_default_test():
     )
     guide = " ".join(STATISTICS_GUIDE.read_text().split())
     assert "Default (`compare_llms` and `compare_scores` default to `welch`)" in guide
+
+
+def test_notebook_03_says_where_a_study_fails_without_the_eval_extra():
+    """Notebook 03's requirements note says when `study.run()` fails without the
+    `eval` extra; `tests/test_lazy_imports.py` checks that it does.
+
+    Regression: the seventh docs audit. It said the failure came when `run()`
+    reached the comparison, after training; it comes as `run()` starts."""
+    import json
+
+    notebook = ROOT / "docs" / "notebooks" / "03_study.ipynb"
+    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
+    flat = " ".join("".join(cells[1]["source"]).replace(">", " ").split())
+    assert (
+        "`study.run()` raises an `ImportError` naming `mushin-py[eval]` as it "
+        "starts, before any training." in flat
+    )

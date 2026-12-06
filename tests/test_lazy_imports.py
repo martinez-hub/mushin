@@ -1,7 +1,6 @@
 """The top-level import stays light; peripheral subsystems load on first use."""
 
 import ast
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -316,10 +315,10 @@ def test_all_lists_the_eval_names_when_the_extra_is_installed():
 
 
 def test_study_run_without_the_eval_extra_fails_before_training(tmp_path):
-    """Notebook 03 tells a reader where a `Study` fails without the extra: as
-    `run()` starts, naming the extra, before any method trains or anything is
-    written. It used to say the failure came when `run()` reached the
-    comparison, after training."""
+    """A `Study` without the extra fails as `run()` starts, naming the extra,
+    before any method trains or anything is written, as notebook 03 says
+    (`tests/test_docs_claims.py` pins its sentence). It used to say the
+    failure came when `run()` reached the comparison, after training."""
     code = f"""
 import sys
 
@@ -344,14 +343,6 @@ except ImportError as error:
 """
     assert _fresh_import_probe(code) == "True []"
     assert not any(tmp_path.iterdir())
-
-    notebook = Path(__file__).resolve().parent.parent / "docs" / "notebooks"
-    cells = json.loads((notebook / "03_study.ipynb").read_text())["cells"]
-    flat = " ".join("".join(cells[1]["source"]).replace(">", " ").split())
-    assert (
-        "`study.run()` raises an `ImportError` naming `mushin-py[eval]` as it "
-        "starts, before any training." in flat
-    )
 
 
 def test_require_eval_raises_the_install_hint(monkeypatch):
