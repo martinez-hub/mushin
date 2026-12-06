@@ -104,9 +104,9 @@ result = study.run()
 !!! tip "Pitfalls"
     - **Input shape:** Models must accept `(N, C, H, W)` and return
       `(N, num_classes, H, W)` logits. A 1×1 `Conv2d` is the minimal example.
-    - **ignore_index:** Not supported by AUROC/ECE, but the segmentation
-      battery has neither; `ignore_index` works correctly for all five
-      segmentation metrics.
+    - **ignore_index:** Every metric of the segmentation battery leaves out
+      the pixels whose target is `ignore_index`, as every metric of the
+      classification battery leaves out such samples.
     - **Dict-output models:** Always wrap them with a `predict_fn`; passing
       a dict to the default `predict_fn` will raise an error.
 

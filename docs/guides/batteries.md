@@ -531,7 +531,7 @@ is unchanged: a reminder to read what each metric actually measures.
 Paired (full-reference) image quality: `ssim`, `psnr`, `ms_ssim`, `lpips`. **No
 `num_classes`.** The passthrough predict_fn feeds `model(x)` (the generated /
 restored image) to the metrics against the reference target. Images are
-`(N, C, H, W)` in `[0, 1]`; `ms_ssim` needs `H, W > 160`. Requires the image
+`(N, C, H, W)` in `[0, 1]`; `ms_ssim` needs `H, W >= 176`. Requires the image
 extra:
 
 ```

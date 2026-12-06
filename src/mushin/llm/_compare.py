@@ -6,7 +6,7 @@ import json
 import os
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -36,7 +36,10 @@ from ._types import Metric
 def _normalize_examples(data: Sequence[Any]) -> tuple[list[Any], list[Any]]:
     inputs, refs = [], []
     for ex in data:
-        if isinstance(ex, dict) and "input" in ex:
+        # Any mapping, not just a dict: examples written in a Hydra config are
+        # OmegaConf `DictConfig`s, which a dict check took for bare inputs, so
+        # the system got the whole mapping and every reference was None.
+        if isinstance(ex, Mapping) and "input" in ex:
             inputs.append(ex["input"])
             refs.append(ex.get("reference"))
         else:
