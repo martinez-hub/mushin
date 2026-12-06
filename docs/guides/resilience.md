@@ -372,16 +372,20 @@ even a failing cell leaves its lineage behind. It captures the git SHA, key
 package versions, the config as written (an interpolation such as
 `${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
 file, and a secret-looking value is redacted) and, once the task has returned,
-the accelerator as the cell's process saw it (CUDA and cuDNN build, and the device
-once the task initialized CUDA or when MPS is available). It is `null` when
-that process never imported torch. With torch loaded, `cuda` and `cudnn` are
-the wheel's build (`null` on a CPU-only build) and `device` is `null` until the
-task initializes CUDA; a query that fails (a cuDNN that does not match the one
-torch was built with, say) leaves its field `null` and adds an `error` naming
-the field and why, so it does not read as a CPU-only build. Records from before
-0.17 named a present GPU even for a
-task that stayed on the CPU, so `diff` against such a sweep reports a device
-change once. A cell killed during its task keeps the view its process had
+the accelerator as the cell's process saw it (the CUDA build, the cuDNN version
+and the device once the task initialized CUDA, or the device when MPS is
+available). It is `null` when that process never imported torch. With torch
+loaded, `cuda` is the wheel's build (`null` on a CPU-only build), and `cudnn`
+and `device` are `null` until the task initializes CUDA. Provenance makes no
+CUDA call before then, since one would fix the process's visible devices
+before `pin_gpu_round_robin` could choose them, and a recent torch reads
+cuDNN's version only after asking every device for its compute capability. A
+query that fails (a cuDNN that does not match the one torch was built with,
+say) leaves its field `null` and adds an `error` naming the field and why, so
+it does not read as a CPU-only build. Records from before 0.17 named a present
+GPU, and records from 0.21 and earlier the cuDNN version, even for a task that
+stayed on the CPU, so `diff` against such a sweep reports that change once. A
+cell killed during its task keeps the view its process had
 before the task, and one whose record cannot be rewritten after its task keeps
 it too, with a warning naming the file. A config that cannot be read as one
 is recorded as `null`, and the record's own `error` says why. A record that

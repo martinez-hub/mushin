@@ -169,9 +169,10 @@ print("torch" in sys.modules, json.dumps(prov["accelerator"]))
 def test_record_accelerator_rewrites_only_that_field(tmp_path, monkeypatch):
     """The cell's process rewrites the record's accelerator, keeping every
     other field, atomically, and does nothing when the record is missing (the
-    best-effort write before the task failed). It never initializes CUDA: the
-    device is named only once the task has, and each CUDA state's answer is
-    queried once per process."""
+    best-effort write before the task failed). It never initializes CUDA:
+    the device is named, and cuDNN's version read (which a recent torch does
+    by asking every device for its compute capability), only once the task
+    has, and each CUDA state's answer is queried once per process."""
     import json
 
     import torch
@@ -198,6 +199,17 @@ def test_record_accelerator_rewrites_only_that_field(tmp_path, monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "get_device_name", get_device_name)
     monkeypatch.setattr(torch.cuda, "is_available", is_available)
+
+    # cuDNN as a recent torch has it: its version reads every device's
+    # compute capability first, through is_available, which initializes CUDA.
+    def cudnn_version():
+        if torch.cuda.is_available():
+            torch.cuda.get_device_capability(0)
+        return 91000
+
+    monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.cudnn, "version", cudnn_version)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (9, 0))
     # A plain write leaves no residue either; the atomic one is observed by
     # the writer it goes through.
     atomic = []
@@ -215,6 +227,7 @@ def test_record_accelerator_rewrites_only_that_field(tmp_path, monkeypatch):
     assert after["git"] == {"sha": "x"}
     assert set(after["accelerator"]) == {"cuda", "cudnn", "device"}
     assert after["accelerator"]["device"] is None  # CUDA not initialized: no name
+    assert after["accelerator"]["cudnn"] is None  # nor a version, read through it
     assert named == []  # get_device_name would have initialized it
     assert probed == []  # is_available alone fixes the visible devices
     # Cached for the uninitialized state only: a later cell may initialize it.
@@ -227,6 +240,7 @@ def test_record_accelerator_rewrites_only_that_field(tmp_path, monkeypatch):
     _provenance.record_accelerator(tmp_path, None)
     after = json.loads((tmp_path / "mushin_provenance.json").read_text())
     assert after["accelerator"]["device"] == "NVIDIA H100 #0"
+    assert after["accelerator"]["cudnn"] == 91000
     assert named == [0]
     assert _provenance._ACCELERATOR_SEEN[True] == after["accelerator"]
     assert atomic == [tmp_path / "mushin_provenance.json"] * 2  # both rewrites

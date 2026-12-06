@@ -1740,7 +1740,7 @@ def _diff_provenance(a: dict | None, b: dict | None) -> dict:
     # A null accelerator means "not recorded": the cell's process never
     # imported torch, so a torch sweep against a scikit-learn sweep on the same
     # box is no hardware change. A dict is recorded whenever torch was loaded
-    # (its cuda and cudnn are the wheel's build, its device None until the
+    # (its cuda is the wheel's build, its cudnn and device None until the
     # task initialized CUDA) and still compares, so a CPU-only torch build
     # against a GPU box is reported, as it always was.
     if _accelerator_unrecorded(a) or _accelerator_unrecorded(b):
