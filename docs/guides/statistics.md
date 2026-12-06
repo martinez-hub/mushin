@@ -6,7 +6,7 @@ is reliable* given the seed-to-seed variance of training.
 
 ## The tests
 
-Pass `test=` to `compare` or `Study` to select the pairwise significance test:
+Pass `test=` to `compare`, `compare_methods` or `compare_scores` to select the pairwise significance test:
 
 | `test=` | Underlying scipy call | Paired? | When to use |
 |---|---|---|---|
@@ -32,7 +32,7 @@ stored in `result.comparisons["p_corrected"]`.
 
 The family-wise error rate is controlled at your chosen `alpha` (default 0.05).
 
-Pass `correction=` to `compare`/`compare_methods`/`compare_llms` to choose the
+Pass `correction=` to `compare`/`compare_methods`/`compare_scores` to choose the
 scheme: `"holm"` (default, family-wise error control), `"bonferroni"` (more
 conservative), `"fdr_bh"` (Benjamini–Hochberg false-discovery-rate control,
 less strict, common for large method×metric grids), or `"none"` for raw

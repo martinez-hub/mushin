@@ -1,11 +1,11 @@
 # Segmentation
 
 !!! note "Requires the `eval` extra"
-    `compare` and `Study` are mushin's optional evaluation layer; install them
-    with `pip install "mushin-py[eval]"`. Importing them without it raises a
+    `compare` is part of mushin's optional evaluation layer; install it with
+    `pip install "mushin-py[eval]"`. Using it without the extra raises a
     clear install hint. See [Installation](../install.md#optional-extras).
 
-`compare` and `Study` support semantic segmentation via `task="segmentation"`.
+`compare` supports semantic segmentation via `task="segmentation"`.
 Models receive `(N, C, H, W)` input tensors and must produce `(N, num_classes, H, W)`
 logit tensors; the default `predict_fn` takes the argmax over classes and softmax
 probabilities for you.
@@ -84,22 +84,24 @@ where `predictions` is a `(N, H, W)` long tensor of class indices and
     (`return preds, preds`). For `task="segmentation"`, `prob_metrics` is
     already empty, so the duplicate is never used.
 
-## Using Study for segmentation
+## Training, then comparing, for segmentation
+
+Train each method across seeds in a sweep that saves its models, as
+[Moving off Study](study.md#moving-off-study) shows, then pass the segmentation
+arguments to `compare`:
 
 ```python
-from mushin import Study
-
-study = Study(
-    methods={"fcn": train_fcn, "deeplab": train_deeplab},
-    load_fn=lambda p: torch.load(p, weights_only=False),
-    seeds=[0, 1, 2],
-    data=val_loader,
+result = mushin.compare(
+    models,  # {"fcn": [...], "deeplab": [...]}, one model per seed
+    val_loader,
     task="segmentation",
     num_classes=21,
     ignore_index=255,
 )
-result = study.run()
 ```
+
+`Study`, which took the same arguments, is deprecated in 0.22 and removed in
+0.23.
 
 !!! tip "Pitfalls"
     - **Input shape:** Models must accept `(N, C, H, W)` and return

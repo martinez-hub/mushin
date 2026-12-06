@@ -65,8 +65,8 @@ what makes a resume possible.
 ## Statistics refuse an incomplete sweep
 
 You cannot compare methods on a grid that has holes in it: the missing cells are
-*missing data*, not measurements. Both `compare` (`compare_methods`) and `Study`
-detect the completeness signal and refuse:
+*missing data*, not measurements. `compare_methods` detects the completeness
+signal and refuses:
 
 ```python
 from mushin.benchmark import compare_methods, IncompleteSweepError
@@ -312,7 +312,7 @@ calling `run()`.
 run(on_error="nan")  ──►  inspect wf.failures  ──►  fix the cause
         ▲                                                │
         │                                                ▼
-   compare / Study  ◄── run(working_dir=…, resume=True) ◄┘
+      compare       ◄── run(working_dir=…, resume=True) ◄┘
    (once is_complete)
 ```
 
@@ -408,31 +408,31 @@ sweep's results stand:
 wf.run(..., working_dir="runs/experiment", capture_env=True)
 ```
 
-## Using it from `Study`
+## Training runs, then compare
 
-`Study` threads the same options through to its training sweep, so you get
-fail-soft, resumable *training* runs with the same guarantees: an incomplete
-training sweep raises `IncompleteSweepError` from `Study.run` rather than
-comparing partially-trained checkpoints:
+A sweep that trains each method for each seed and saves its models takes the
+same options, so you get fail-soft, resumable *training* runs with the same
+guarantees. Check `is_complete` before comparing the saved models, so an
+incomplete training sweep stops there rather than compare the methods on the
+seeds that trained; the `run` of
+[`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py),
+which [Moving off Study](study.md#moving-off-study) walks through, does:
 
 ```python
-from mushin import Study
+from train_then_compare import run  # examples/train_then_compare.py
 
-study = Study(
-    methods={"cnn": train_cnn, "mlp": train_mlp},
-    load_fn=load_model,
-    seeds=[0, 1, 2, 3, 4],
-    data=test_loader,
-    num_classes=10,
-    working_dir="runs/study",
+result = run(
+    "runs/study",
+    test_loader,
     on_error="nan",  # fail-soft training
     capture_env=True,  # snapshot the environment
-)
-study.run()  # raises IncompleteSweepError if any (method, seed) failed
-# ...fix the cause, then re-run with resume=True on the same working_dir:
-study = Study(..., working_dir="runs/study", resume=True)
-result = study.run()
+)  # raises IncompleteSweepError if any (method, seed) failed
+# ...fix the cause, then run again with resume=True on the same working_dir:
+result = run("runs/study", test_loader, resume=True)
 ```
+
+`Study`, deprecated in 0.22 and removed in 0.23, took the same options and
+raised the same way from `Study.run`.
 
 ## See also
 

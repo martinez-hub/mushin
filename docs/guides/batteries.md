@@ -29,7 +29,7 @@ from mushin.benchmark import list_tasks
 list_tasks()  # {name: description} for every registered task
 ```
 
-Every battery flows through the same [`compare`](compare.md) / [`Study`](study.md)
+Every battery flows through the same [`compare`](compare.md)
 machinery: the same pairwise significance tests, Holm correction, and the
 resilient [`IncompleteSweepError`](resilience.md) resume path. Pass the task name
 as `task="<name>"`; mushin runs each model over your `data` loader (which yields

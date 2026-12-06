@@ -11,8 +11,9 @@ uv run python examples/<name>.py
 ```
 
 !!! note "Some examples need the `eval` extra"
-    The comparison/Study/battery/LLM examples (`compare_classifiers`,
-    `study_mnist`, `segmentation_demo`, `compare_llms_demo`, `batteries`,
+    The comparison/battery/LLM examples (`compare_classifiers`,
+    `train_then_compare`, `study_mnist`, `segmentation_demo`,
+    `compare_llms_demo`, `batteries`,
     `inspect_ai_compare`, `prompt_injection_eval`, `llm_prompt_sweep`) use
     mushin's optional evaluation layer. On a plain `pip install mushin-py` they
     raise an install hint; run them with `pip install "mushin-py[eval]"`
@@ -28,14 +29,15 @@ uv run python examples/<name>.py
 | [`sklearn_sweep.py`](https://github.com/martinez-hub/mushin/blob/main/examples/sklearn_sweep.py) | The sweep layer is **framework-agnostic**: a scikit-learn `LogisticRegression` sweep (no torch) still returns a labeled dataset. |
 | [`parallel_sweep.py`](https://github.com/martinez-hub/mushin/blob/main/examples/parallel_sweep.py) | Submit a sweep **out-of-process**: `run(..., launcher="joblib")` runs cells across worker processes (needs `hydra-joblib-launcher`); the docstring shows the submitit/SLURM variant. |
 
-## Compare & Study, with statistics
+## Compare, with statistics
 
 | Example | What it shows |
 |---|---|
 | [`compare_classifiers.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_classifiers.py) | `compare(...)` two classifiers across seeds on MNIST with significance (`BenchmarkResult`). |
-| [`study_mnist.py`](https://github.com/martinez-hub/mushin/blob/main/examples/study_mnist.py) | `Study`: a multi-seed training sweep routed straight into `compare`, in one call. |
+| [`train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py) | Train each method across seeds in a sweep that saves the models, then `compare` them: what `Study` ran, written out. |
+| [`study_mnist.py`](https://github.com/martinez-hub/mushin/blob/main/examples/study_mnist.py) | `Study` (deprecated in 0.22, removed in 0.23): a multi-seed training sweep routed straight into `compare`, in one call. |
 | [`segmentation_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/segmentation_demo.py) | `compare(task="segmentation")` on synthetic masks (mIoU, Dice, …). |
-| [`compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py) | `llm.compare_llms`: compare LLM systems across reproducible seeds with significance. |
+| [`compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py) | Compare LLM systems across reproducible seeds with significance: score each item and pass the scores to `llm.compare_scores`, or run a corpus-level metric in a sweep and use `compare_methods`; also the same comparison through `llm.compare_llms` (deprecated in 0.22, removed in 0.23). |
 
 ## Benchmark batteries
 
@@ -61,7 +63,7 @@ than in CI. See the linked guides for the full recipe and validation runbook.
 ## See also
 
 - [Quickstart](quickstart.md): the flagship example, run end-to-end.
-- [Guides](guides/workflows.md): workflows, compare, Study, resilience, and more.
+- [Guides](guides/workflows.md): workflows, compare, resilience, and more.
 
 ### `inspect_ai_compare.py`: is that eval gap real?
 

@@ -21,7 +21,7 @@ rows in a dashboard you have to export.
       (`HydraDDP` / `HydraFSDP`, GPU packing), validated on real cluster hardware.
       See [multi-node training](guides/multinode.md).
     - **Lean core, opt-in eval:** the evaluation layer (`compare`, the batteries,
-      LLM eval, `Study`) is the optional
+      LLM eval) is the optional
       [`eval` extra](install.md#optional-extras); a plain install is just the
       sweep → dataset core.
 
@@ -42,10 +42,11 @@ multiple-comparison correction (Holm by default; also Bonferroni/FDR/none).
 The result is a `BenchmarkResult` with a paper-ready
 `.summary()`, tidy `.comparisons` DataFrame, and a labeled `.data` dataset.
 
-**`Study`.**
-`Study` orchestrates the full pipeline (multi-seed training sweep via Hydra,
-then straight into `compare`) in one call. `Study.from_checkpoints` handles
-the eval-only case when you already have checkpoints.
+**Train, then compare.**
+A sweep that trains each method for each seed saves its models, and `compare`
+scores them: the two pillars above, joined, in a few lines
+([Moving off Study](guides/study.md#moving-off-study) shows them). `Study`,
+which ran both in one call, is deprecated in 0.22 and removed in 0.23.
 
 ## Quick example
 
@@ -81,8 +82,8 @@ ds["accuracy"].mean("seed")  # average over seeds, per learning rate
 - [Tutorial](tutorial.md): a longer guided pass through a real sweep
 - [Core concepts](concepts.md): the mental model behind workflows and datasets
 - [Example notebooks](notebooks/01_sweep_to_dataset.ipynb): seven runnable
-  notebooks, executed in CI: sweeps → datasets, compare & batteries, studies,
+  notebooks, executed in CI: sweeps → datasets, compare & batteries, train then compare,
   resilient sweeps, LLM eval, scikit-learn, and analyzing results
-- [Guides](guides/workflows.md): workflows, compare, Study, segmentation, and
-  the MCP server (deprecated in 0.22, removed in 0.23)
+- [Guides](guides/workflows.md): workflows, compare, segmentation, and `Study`
+  and the MCP server (both deprecated in 0.22, removed in 0.23)
 - [API Reference](reference/benchmark.md): full auto-generated docs

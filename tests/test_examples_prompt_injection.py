@@ -76,6 +76,10 @@ def test_demo_runs_and_surfaces_the_blind_spot(capsys):
     assert "mushin warns" in out
     assert "only 5 clusters" in out
     assert "add attack SHAPES" in out
+    # Every caveat it prints is about the suite: the demo calls nothing
+    # deprecated (it used compare_llms, deprecated in 0.22), so no
+    # deprecation reads as one of mushin's caveats on the result.
+    assert "deprecated" not in out
 
 
 def test_the_attack_label_is_not_visible_to_the_system_under_test():

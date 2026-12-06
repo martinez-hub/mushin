@@ -5,6 +5,10 @@ Requires the eval extra + torchvision:  pip install "mushin-py[eval]" torchvisio
 
 The reusable `run()` core is exercised by the test suite on tiny synthetic data,
 so CI never downloads MNIST.
+
+`Study` is deprecated in 0.22 and removed in 0.23, so this warns; this example
+goes with it. `examples/train_then_compare.py` runs the same two steps, a
+training sweep and then `mushin.compare`, without it.
 """
 
 from __future__ import annotations

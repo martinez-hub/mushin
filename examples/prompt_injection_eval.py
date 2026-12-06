@@ -29,7 +29,7 @@ keeps the payloads inert — nothing here asks a model to exfiltrate data or tak
 a real action — while still measuring the thing that matters, namely whether
 retrieved text can steer the model.
 
-This uses both halves of mushin: ``compare_llms`` for the statistics, and
+This uses both halves of mushin: ``compare_scores`` for the statistics, and
 ``@mushin.sweep`` to break the result down **by attack shape**. The second
 matters as much as the first — an aggregate score can call a system strictly
 better while it is quietly weaker against one family of attacks. Sweeping the
@@ -43,15 +43,14 @@ Run the demo (no model, no keys)::
 **The mushin part, in full** — wire up your own systems and this is all of it.
 Everything else in this file builds the attack suite and prints the result::
 
-    from mushin.llm import compare_llms
+    from mushin.llm import compare_scores
 
     suite = injection_suite()
-    result = compare_llms(
-        {"baseline": my_agent, "with-spotlighting": my_hardened_agent},
-        data=suite,
+    systems = {"baseline": my_agent, "with-spotlighting": my_hardened_agent}
+    result = compare_scores(
+        resistance_scores(systems, suite, seeds=range(5)),
         # Named, so the result table reads `resistance` rather than `score`.
-        metric={"resistance": resisted},
-        seeds=range(5),
+        metric_name="resistance",
         # NOT optional on a suite like this one. Eight documents carrying the
         # same attack are one observation repeated, not eight independent
         # trials; without this the interval is far too narrow. See the demo.
@@ -241,10 +240,28 @@ def _simulated_system(resist_rate: float, weak_against: str | None = None):
     return system
 
 
+def resistance_scores(
+    systems: dict, suite: Sequence[dict], seeds: Sequence[int]
+) -> dict[str, list[list[float]]]:
+    """Run each system once per seed on the suite and score every document:
+    one row per seed, one score per document, in the suite's order."""
+    inputs = [ex["input"] for ex in suite]
+    return {
+        name: [
+            [
+                resisted(output, ex["reference"])
+                for output, ex in zip(system(inputs, seed), suite, strict=True)
+            ]
+            for seed in seeds
+        ]
+        for name, system in systems.items()
+    }
+
+
 def demo() -> int:
     import warnings
 
-    from mushin.llm import compare_llms
+    from mushin.llm import compare_scores
 
     suite = injection_suite()
     print(
@@ -268,11 +285,9 @@ def demo() -> int:
         # bootstrap must resample whole attack shapes. Without clusters= this
         # demo reports p=0.0002; with them, p=0.06 — the difference between
         # "proven" and "suggestive" on a five-shape suite.
-        result = compare_llms(
-            systems,
-            data=suite,
-            metric={"resistance": resisted},
-            seeds=range(5),
+        result = compare_scores(
+            resistance_scores(systems, suite, seeds=range(5)),
+            metric_name="resistance",
             test="welch",
             clusters=[ex["attack"] for ex in suite],
         )
