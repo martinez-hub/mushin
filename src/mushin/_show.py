@@ -845,7 +845,9 @@ class SweepProgress:
         run has finished, they are its manifest's verdicts on every cell of
         its grid, which include a cell whose job died before it recorded
         anything, except a completed cell whose metrics file is not its
-        record's, which counts failed, as its row says.
+        record's, which counts failed, as its row says, and two cells of an
+        interpolated axis whose values resolve alike, which share one
+        verdict and count by their own rows' statuses.
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,
@@ -962,18 +964,23 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
         # The manifest keys cells by their values, so two cells of an
         # interpolated axis whose values resolve alike (`${base_lr}` and
         # 0.1) share an entry, while the table and the dataset keep both
-        # (`_one_row_per_cell`): each verdict counts once per row of this
-        # run under its key, and once for a cell with no row.
-        rows: dict[str, int] = {}
+        # (`_one_row_per_cell`). The entry holds the verdict of whichever
+        # cell the run recorded last, so the rows of this run under such a
+        # key count by their own statuses, as the table shows them (one may
+        # have failed and the other completed); every other key counts its
+        # verdict once.
+        own: dict[str, list] = {}
         for c in cells:
             if c.get("run_id") == run_id and isinstance(c.get("combo"), dict):
-                key = combo_key(c["combo"])
-                rows[key] = rows.get(key, 0) + 1
-        weight = {k: max(1, rows.get(k, 0)) for k in verdicts}
-        counts = {
-            s: sum(weight[k] for k, v in verdicts.items() if v == s) for s in _STATUSES
-        }
-        size = sum(weight.values())
+                own.setdefault(combo_key(c["combo"]), []).append(c.get("status"))
+        counts = dict.fromkeys(_STATUSES, 0)
+        size = 0
+        for key, verdict in verdicts.items():
+            statuses = own[key] if len(own.get(key, ())) > 1 else [verdict]
+            size += len(statuses)
+            for status in statuses:
+                if status in counts:
+                    counts[status] += 1
     else:
         sweeper = hydra.get("sweeper")
         target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
@@ -1852,8 +1859,13 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
         both_completed = ca["status"] == "completed" and cb["status"] == "completed"
         names = list(ca["metrics"]) if want is None else want
         for name in names if both_completed else ():
-            va, vb = _scalar(ca["metrics"].get(name)), _scalar(cb["metrics"].get(name))
-            if _finite_number(va) and _finite_number(vb):
+            ra, rb = ca["metrics"].get(name), cb["metrics"].get(name)
+            # `_finite_number` unwraps a one-value list itself, so it is
+            # given the values as read: unwrapped first, a nested one
+            # (``[[1.0]]``) would pass as a number and fail the subtraction,
+            # where `best` and `show` leave it out as no scalar.
+            if _finite_number(ra) and _finite_number(rb):
+                va, vb = _scalar(ra), _scalar(rb)
                 deltas[name] = (va, vb, vb - va)
         # A swept param named ``deltas`` would be overwritten by the deltas.
         row: dict[str, Any] = {

@@ -7,12 +7,13 @@ Each test is a regression for one disagreement:
 
 - ``best`` and ``diff`` ignored a one-value list metric, which ``show``, the
   export and the dataset read as its scalar (a one-epoch fit's
-  ``MetricsCallback`` series);
+  ``MetricsCallback`` series), and ``diff`` then raised on a nested one;
 - ``diff(metrics=...)`` ignored a name that is no metric, where ``show`` and
   the export raise;
 - the export wrote ``[3 values]`` for a per-epoch series;
 - the progress line counted two cells of an interpolated axis whose values
-  resolve alike as one, while the table and the dataset keep both;
+  resolve alike as one, while the table and the dataset keep both, and
+  then gave both the verdict of whichever the run recorded last;
 - ``diff`` listed seeds 1, 10, 2, by the text of their keys;
 - ``best(over=)`` said a finished ``sample=`` sweep had not finished;
 - a warning of the dir readers named a line of mushin's, not the caller's.
@@ -82,6 +83,22 @@ def test_diff_compares_a_one_value_list(tmp_path):
     assert [r["deltas"]["one"][:2] for r in d.rows] == [(0.1, 1.1), (0.2, 1.2)]
 
 
+def test_diff_leaves_out_a_nested_one_value_list(tmp_path):
+    """Review of #493: ``diff`` unwrapped ``[[0.1]]`` twice to judge it a
+    number, then subtracted the lists and raised ``TypeError``. Like
+    ``best``, it now leaves the nested value out and compares the rest."""
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr):
+            return dict(acc=lr, nested=[[lr]])
+
+    for name in ("a", "b"):
+        W().run(lr=multirun([0.1, 0.2]), working_dir=tmp_path / name)
+    d = mushin.diff(tmp_path / "a", tmp_path / "b")
+    assert [list(r["deltas"]) for r in d.rows] == [["acc"], ["acc"]]
+
+
 def test_diff_refuses_a_name_that_is_no_metric(tmp_path):
     _series(tmp_path / "a")
     _series(tmp_path / "b")
@@ -147,6 +164,35 @@ def test_progress_counts_every_cell_of_an_interpolated_axis(tmp_path):
     p = r.progress
     assert (p.cells, p.completed, p.finished) == (2, 2, True)
     assert "2 of 2 cells done" in str(p)
+
+
+def test_progress_counts_cells_alike_by_their_own_statuses(tmp_path):
+    """Review of #493: the two cells of an interpolated axis whose values
+    resolve alike share one manifest entry, whose verdict is the cell the
+    run recorded last. Weighting it by the rows counted a failed cell as
+    completed; each row now counts as the table shows it."""
+    from hydra_zen import make_config
+
+    calls = []
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr, base_lr):
+            calls.append(lr)
+            if len(calls) == 1:
+                raise RuntimeError("the first cell fails")
+            return dict(v=lr)
+
+    with pytest.warns(UserWarning, match="failed"):
+        W(make_config(base_lr=0.1, lr=0.5)).run(
+            lr=multirun(["${base_lr}", 0.1]),
+            working_dir=tmp_path / "s",
+            on_error="nan",
+        )
+    r = mushin.show(tmp_path / "s")
+    assert sorted(row["status"] for row in r.rows) == ["completed", "failed"]
+    p = r.progress
+    assert (p.cells, p.completed, p.failed, p.finished) == (2, 1, 1, True)
 
 
 def test_best_over_says_a_finished_sample_left_cells_out(tmp_path):
