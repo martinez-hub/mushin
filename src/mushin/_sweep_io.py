@@ -260,11 +260,18 @@ def array_like(v: Any) -> bool:
 
 
 def _scalar(v: Any) -> Any:
-    """Best-effort convert numpy/torch scalars & arrays to JSON-native values."""
+    """Best-effort convert numpy/torch scalars & arrays to JSON-native values.
+
+    A dict's keys become their text, as a cell's record holds them (JSON
+    keys are text): the job keyed a swept ``{1: "a"}`` by its live value
+    and the resume's map of the prior cells by its record's ``{"1": "a"}``,
+    so the two never met and a resume ran every such cell again."""
     if array_like(v):  # numpy scalar/array, torch tensor
         return v.tolist()
     if isinstance(v, (list, tuple)):
         return [_scalar(x) for x in v]
+    if isinstance(v, Mapping):
+        return {str(k): _scalar(x) for k, x in v.items()}
     return v
 
 

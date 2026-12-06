@@ -1409,6 +1409,21 @@ def _grammar_nodes(text: str) -> list[Any] | None:
     return nodes
 
 
+def interpolation_error(text: str) -> str | None:
+    """Why OmegaConf's grammar cannot read ``text`` as a config value (an
+    unclosed ``${``, an interpolation of no key such as ``${}``), else None.
+    Hydra keeps each job's override text in the job's config, which reads
+    a ``${`` in it so; one it cannot read failed the whole sweep, before
+    any cell ran (`run()` asks this first)."""
+    from omegaconf import grammar_parser
+
+    try:
+        grammar_parser.parse(text)
+    except Exception as error:  # noqa: BLE001 - OmegaConf's grammar errors
+        return (str(error).splitlines() or [""])[0] or type(error).__name__
+    return None
+
+
 #: Resolvers whose arguments are no config path: an environment variable's
 #: name, text to decode or to build a config from, a time format.
 _NO_PATH_RESOLVERS = frozenset({"oc.env", "oc.decode", "oc.create", "now"})

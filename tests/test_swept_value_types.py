@@ -1,0 +1,297 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Swept values of unusual types, from `run()` through the job to the
+dataset, `show` and a resume: each cell is named by the value its task
+received, a pair the dataset cannot tell apart is refused before launch, and
+so is a value no cell could receive."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import functools
+import io
+
+import pytest
+
+import mushin
+from mushin import hydra_list, multirun
+from mushin.workflows import MultiRunMetricsWorkflow
+
+CALLS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _no_calls():
+    CALLS.clear()
+    yield
+    CALLS.clear()
+
+
+def _quiet_show(root):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return mushin.show(root)
+
+
+class _Received(MultiRunMetricsWorkflow):
+    """Records what each cell's task received."""
+
+    @staticmethod
+    def task(x, seed=0):
+        CALLS.append((x, seed))
+        return dict(score=float(seed), got=repr(x))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [{1: "a"}, {2: "b"}],
+        [{True: "a"}, {False: "b"}],
+        [{1.5: "a"}, {2.5: "b"}],
+        [{"a": {1: "x"}}, {"a": {2: "y"}}],
+    ],
+    ids=["int", "bool", "float", "nested"],
+)
+def test_a_resume_reuses_cells_swept_as_dicts_with_number_keys(tmp_path, values):
+    """Regression: a cell's record holds its combo as JSON, whose keys are
+    text, so the resume's map of the prior cells keyed `{1: "a"}` as
+    `{"1": "a"}` while the job looked it up as `{1: "a"}`: every such cell
+    ran again, with no warning, on every resume."""
+    first = _Received()
+    first.run(x=multirun(values), seed=multirun([0, 1]), working_dir=tmp_path)
+    assert len(CALLS) == 4
+    ds = first.to_xarray()
+
+    CALLS.clear()
+    again = _Received()
+    again.run(
+        x=multirun(values), seed=multirun([0, 1]), working_dir=tmp_path, resume=True
+    )
+    assert CALLS == []
+    assert again.to_xarray().identical(ds)
+
+
+@dataclasses.dataclass
+class _StrField:
+    x: str = "a"
+    seed: int = 0
+
+
+@dataclasses.dataclass
+class _IntField:
+    x: int = 0
+    seed: int = 0
+
+
+@dataclasses.dataclass
+class _FloatField:
+    x: float = 0.0
+    seed: int = 0
+
+
+@pytest.mark.parametrize(
+    "cfg, swept, received",
+    [
+        (_StrField, [1, 2], ["1", "2"]),
+        (_StrField, [True, False], ["True", "False"]),
+        (_IntField, ["1", "2"], [1, 2]),
+        (_FloatField, ["1.5", "2.5"], [1.5, 2.5]),
+    ],
+    ids=["str<-int", "str<-bool", "int<-str", "float<-str"],
+)
+def test_a_typed_field_labels_each_cell_by_the_value_its_task_received(
+    tmp_path, cfg, swept, received
+):
+    """Regression: received and written values were compared by their text,
+    which is alike for `1` and `'1'`, so the coordinate kept the type
+    written while the task, its record and `show` had the field's: `ds.sel`
+    by the value the task received raised KeyError."""
+    wf = _Received(cfg)
+    wf.run(x=multirun(swept), seed=multirun([0, 1]), working_dir=tmp_path)
+    assert sorted({x for x, _ in CALLS}, key=repr) == sorted(received, key=repr)
+    ds = wf.to_xarray()
+    labels = ds["x"].values.tolist()
+    assert labels == received
+    assert [type(v) for v in labels] == [type(v) for v in received]
+    for value in received:
+        assert ds["got"].sel(x=value, seed=0).item() == repr(value)
+    rows = _quiet_show(tmp_path).rows
+    assert sorted({repr(r["x"]) for r in rows}) == sorted(map(repr, received))
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(tmp_path, "mushin_metrics.json")
+    assert reloaded.to_xarray()["x"].values.tolist() == received
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[True, 1], [1, 1.0], [0, -0.0], [False, 0.0], [2, "b", 2.0]],
+    ids=["True-1", "1-1.0", "0--0.0", "False-0.0", "2-b-2.0"],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_values_equal_in_python_are_refused_as_a_repeat(tmp_path, values, dry_run):
+    """Regression: each ran as a cell of its own (their keys hold their
+    text), but numpy built the coordinate `[True, 1]` as `[1, 1]`: two cells
+    under one label, which `ds.sel` could not find (`[0, -0.0]` gave two
+    labels equal to each other)."""
+    with pytest.raises(ValueError, match="equal in Python though written"):
+        _Received().run(x=multirun(values), working_dir=tmp_path / "s", dry_run=dry_run)
+    assert CALLS == []
+    assert not (tmp_path / "s").exists()
+
+
+def test_values_equal_in_python_are_refused_in_a_raw_sweep(tmp_path):
+    with pytest.raises(ValueError, match=r"True, 1\b"):
+        _Received().run(overrides=["+x=True,1"], working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
+@pytest.mark.parametrize("values", [[32, "32"], [True, "True"], [1.0, "1.0"]], ids=repr)
+def test_values_whose_label_is_alike_as_text_are_refused(tmp_path, values):
+    """An axis mixing strings with numbers has a text coordinate, so a
+    number and its text would be one label: refused as a repeat."""
+    with pytest.raises(ValueError, match="duplicate sweep values"):
+        _Received().run(x=multirun(values), working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
+def test_an_axis_mixing_text_and_numbers_has_a_text_coordinate(tmp_path):
+    """As the workflows guide says: the coordinate holds one type, so the
+    labels are text, and `show` keeps each value's own type."""
+    wf = _Received()
+    wf.run(x=multirun([32, "auto"]), working_dir=tmp_path)
+    ds = wf.to_xarray()
+    assert ds["x"].values.tolist() == ["32", "auto"]
+    assert ds["got"].sel(x="32").item() == "32"
+    rows = _quiet_show(tmp_path).rows
+    assert {(type(r["x"]), r["x"]) for r in rows} == {(int, 32), (str, "auto")}
+
+
+class _Kwargs(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr, **kw):
+        CALLS.append((lr, kw))
+        return dict(score=float(lr))
+
+
+def test_a_near_miss_is_refused_for_a_task_whose_kwargs_zen_leaves_empty(tmp_path):
+    """Regression: a task with `**kwargs` opted out of the typo check, but
+    mushin's `zen` hands `**kwargs` no field, so `lrate=` reached no cell:
+    four cells ran with `kw == {}` and the dataset grew a phantom `lrate`
+    dimension."""
+    with pytest.raises(ValueError) as caught:
+        _Kwargs().run(
+            lr=multirun([0.1, 0.2]), lrate=multirun([1, 2]), working_dir=tmp_path
+        )
+    message = str(caught.value)
+    assert "did you mean 'lr'?" in message
+    assert "`**kwargs` would not take it" in message
+    assert CALLS == []
+
+
+def test_a_kwargs_task_under_hydra_zens_unpack_kwargs_takes_any_name(tmp_path):
+    """hydra-zen's `zen(unpack_kwargs=True)` fills `**kwargs`, so a task it
+    wraps keeps the opt-out."""
+    hydra_zen = pytest.importorskip("hydra_zen")
+    wrapper = functools.partial(hydra_zen.zen, unpack_kwargs=True)
+    wf = _Kwargs()
+    wf.run(
+        lr=multirun([0.1, 0.2]),
+        lrate=multirun([1, 2]),
+        working_dir=tmp_path,
+        task_fn_wrapper=wrapper,
+    )
+    assert sorted(kw["lrate"] for _, kw in CALLS) == [1, 1, 2, 2]
+
+
+class _PositionalOnly(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, /, seed):
+        CALLS.append((x, seed))
+        return dict(score=float(x + seed))
+
+
+class _PositionalOnlyWithDefault(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x=0, /, *, seed):
+        CALLS.append((x, seed))
+        return dict(score=float(x + seed))
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [_PositionalOnly, _PositionalOnlyWithDefault],
+    ids=["required", "default"],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_an_override_of_a_positional_only_parameter_is_refused(
+    tmp_path, workflow, dry_run
+):
+    """Regression: `x=` counted as providing the task's positional-only `x`,
+    which `zen` fills only from `_args_`: with no default every cell failed
+    ("missing 1 required positional argument"), and with one every cell ran
+    with the default while the dataset labelled it by the swept value."""
+    with pytest.raises(ValueError) as caught:
+        workflow().run(
+            x=multirun([1, 2]),
+            seed=multirun([0, 1]),
+            working_dir=tmp_path / "s",
+            dry_run=dry_run,
+        )
+    message = str(caught.value)
+    assert "the task's parameter 'x' is positional-only" in message
+    assert "no cell would receive the value given for it" in message
+    assert CALLS == []
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_required_positional_only_parameter_with_no_args_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="every cell would fail for want of it"):
+        _PositionalOnly().run(seed=multirun([0, 1]), working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
+def test_a_positional_only_parameter_takes_args(tmp_path):
+    """The way the error gives: `_args_` fills it. Regression: the check of
+    required parameters, which counts them by name, refused it as not
+    provided."""
+    wf = _PositionalOnly()
+    wf.run(_args_=hydra_list([5]), seed=multirun([0, 1]), working_dir=tmp_path)
+    assert sorted(CALLS) == [(5, 0), (5, 1)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["${", "a${", "${ab", "${}", "${a b}", "${a}${", "\\${a"],
+    ids=repr,
+)
+@pytest.mark.parametrize("how", ["swept", "fixed", "dry run"])
+def test_a_value_whose_interpolation_cannot_be_read_is_refused(tmp_path, value, how):
+    """Regression: Hydra keeps each job's override in its config, which reads
+    a `${` in it as an interpolation, and one it could not read failed the
+    whole sweep before any cell ran, with a ConfigCompositionException whose
+    message was empty; a dry run previewed it."""
+    kw = (
+        dict(x=value, seed=multirun([0, 1]))
+        if how == "fixed"
+        else dict(x=multirun([value, "b"]))
+    )
+    with pytest.raises(ValueError) as caught:
+        _Received().run(**kw, working_dir=tmp_path / "s", dry_run=how == "dry run")
+    message = str(caught.value)
+    assert f"`x`'s value {value!r} holds a `${{` that OmegaConf cannot read" in message
+    assert CALLS == []
+
+
+@pytest.mark.parametrize(
+    "value", [hydra_list(["${", "b"]), multirun([{"k": "${"}, {"k": "b"}])], ids=repr
+)
+def test_an_unreadable_interpolation_inside_a_list_or_dict_is_refused(tmp_path, value):
+    with pytest.raises(ValueError, match="holds a `\\$\\{` that OmegaConf cannot read"):
+        _Received().run(x=value, working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
+@pytest.mark.parametrize("value", ["${seed}", "a$b", "x}${seed}", "${oc.env:HOME,x}"])
+def test_a_value_whose_interpolation_can_be_read_still_runs(tmp_path, value):
+    wf = _Received()
+    wf.run(x=multirun([value, "b"]), seed=3, working_dir=tmp_path)
+    assert len(CALLS) == 2
