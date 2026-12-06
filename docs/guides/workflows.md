@@ -245,8 +245,11 @@ list of values, and every combination is one cell.
   the config's defaults list names one, mushin writes a key the config
   itself does not hold as `++model.width=3`, which adds it or overrides the
   option's. A key given both as a keyword and in `overrides` is refused,
-  since Hydra would apply one and drop the other. A group whose options
-  are YAML files in a config directory on Hydra's search path
+  since Hydra would apply one and drop the other; so is a group chosen
+  both ways (`model=` beside `overrides=["model=big"]`). A raw
+  `++model={width: 8}` beside the `model` keyword is not refused: it sets
+  a value in the option each job chooses, and Hydra applies both. A group
+  whose options are YAML files in a config directory on Hydra's search path
   (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
   in the task config, or a path an installed Hydra `SearchPathPlugin` adds)
   is known as a group too, as one in the ConfigStore is. So is a group
