@@ -512,6 +512,33 @@ def test_item_bootstrap_judges_each_item_at_its_own_scale():
     assert lo < diff < hi and lo > 0.1 and p < 0.01
 
 
+@pytest.mark.parametrize("clustered", [False, True])
+def test_a_constant_difference_is_zero_only_where_every_item_rounds_to_it(
+    clustered,
+):
+    """Review of the float32 tolerance: a difference the same on every item
+    was judged zero against the mean of the items' scales, so one item
+    scored near 1e9 made a difference of 1 on 199 items scored near 2 read
+    as rounding (p = 1 and a zero-width interval). It is a constant nonzero
+    difference: the bootstrap warns and bounds nothing. A difference that is
+    rounding on every item, the one near 1e9 included, still reads as none."""
+    a = np.array([2.0] * 199 + [1e9 + 1])
+    b = np.array([1.0] * 199 + [1e9])
+    clusters = np.arange(200) // 2 if clustered else None
+    with pytest.warns(UserWarning, match="identical difference of 1"):
+        diff, lo, hi, p = paired_item_bootstrap(
+            a, b, n_resamples=200, clusters=clusters
+        )
+    assert diff == 1.0 and np.isnan(lo) and np.isnan(hi) and np.isnan(p)
+    near = np.array([2.0] * 199 + [1e9])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rounding = paired_item_bootstrap(
+            near * (1 + _EPS32), near, n_resamples=200, clusters=clusters
+        )
+    assert rounding[3] == 1.0
+
+
 def test_a_constant_infinite_method_gets_no_t_test_p_value():
     """Review: a method scoring inf on every seed (a diverged loss) is
     constant, and the t-tests' from-stats form gave it p = 0 against a varying

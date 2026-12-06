@@ -953,9 +953,11 @@ def _bootstrap_prelude(d, observed: float, codes, sizes, stacklevel: int, *, sca
     if _units_constant(unit_values, unit_scales):
         # Point-mass resample: naively a zero-width interval and the floor
         # p-value at any n. Indistinguishable -> p=1, constant-but-nonzero ->
-        # masked, as compare_methods masks two constant methods. The mean
-        # difference rounds as the items' scores do on average.
-        if abs(observed) <= _FLOAT32_ULPS * float(np.mean(scales)):
+        # masked, as compare_methods masks two constant methods. Zero only
+        # where every unit's difference is rounding at its own scale: the
+        # mean of the scales let one item scored near 1e9 make a difference
+        # of 1 on 199 items scored near 2 read as rounding.
+        if np.all(np.abs(unit_values) <= _FLOAT32_ULPS * unit_scales):
             return (observed, observed, observed, 1.0), None
         warnings.warn(
             f"every {unit[:-1]} shows an identical difference of {observed:g}, so "
