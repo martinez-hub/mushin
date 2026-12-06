@@ -7,6 +7,9 @@ plugin itself is not installed."""
 from __future__ import annotations
 
 import dataclasses
+import os
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -172,6 +175,96 @@ def test_launcher_config_dict_value_emits_hydra_dict_grammar():
     s = _to_override_element({"requeue": True, "count": 2, "qos": "low"})
     parsed = OverridesParser.create().parse_override(f"++x={s}").value()
     assert parsed == {"requeue": True, "count": 2, "qos": "low"}
+
+
+def _stand_in_slurm(tmp_path, monkeypatch) -> Path:
+    """`sbatch` and `srun` stand-ins on PATH: sbatch keeps the script it is
+    given at the returned path and answers as SLURM does, so a job is
+    submitted that never runs."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = tmp_path / "job.sh"
+    (bin_dir / "sbatch").write_text(
+        f'#!/bin/sh\ncp "$1" "{script}"\necho "Submitted batch job 4242"\n'
+    )
+    (bin_dir / "srun").write_text("#!/bin/sh\nexit 0\n")
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return script
+
+
+def _slurm_config(helper: str):
+    """A launcher config holding `additional_parameters`, as ``helper``
+    writes it."""
+    import mushin
+
+    if helper == "slurm":
+        return mushin.slurm(additional_parameters={"requeue": True}, check=False)
+    if helper == "mapping":
+        return {"additional_parameters": {"requeue": True}}
+    pytest.importorskip("pytorch_lightning")
+    from mushin.lightning import submitit_slurm_config
+
+    return submitit_slurm_config(
+        nodes=1, gpus_per_node=1, additional_parameters={"requeue": True}
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
+@pytest.mark.parametrize("helper", ["slurm", "mapping", "submitit_slurm_config"])
+def test_a_mapping_launcher_field_reaches_the_job_script(tmp_path, monkeypatch, helper):
+    """`additional_parameters`, as `mushin.slurm`, `submitit_slurm_config`
+    and the SLURM guide pass it. Its keys are not fields of the node's
+    empty default, so a plain `hydra.launcher.additional_parameters=`
+    override failed to merge them and nothing was submitted."""
+    pytest.importorskip("submitit")
+    script = _stand_in_slurm(tmp_path, monkeypatch)
+    summary = _W().run(
+        a=multirun([1]),
+        working_dir=str(tmp_path / "s"),
+        launcher="submitit_slurm",
+        launcher_config=_slurm_config(helper),
+        wait=False,
+    )
+    assert summary["job_ids"] == ["4242"]
+    assert "#SBATCH --requeue" in script.read_text().splitlines()
+
+
+def test_a_mapping_under_a_field_the_launcher_lacks_is_refused(tmp_path):
+    """A mapping is merged with `++`, which would add a field the launcher
+    lacks, and joblib's ignores one: it is refused as a scalar is, before
+    any cell runs."""
+    with pytest.raises(Exception, match="Could not override 'hydra.launcher.bogus'"):
+        _W().run(
+            a=multirun([1]),
+            launcher="joblib",
+            launcher_config={"bogus": {"n_jobs": 1}},
+            working_dir=str(tmp_path / "s"),
+        )
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_mapping_merges_into_what_the_field_holds():
+    """Into the launcher's own entries, as Hydra composes run()'s overrides:
+    a key the field holds keeps its value unless the mapping gives one."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+    from hydra import compose, initialize
+
+    from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
+    from mushin.workflows import _launcher_config_overrides
+
+    given = _launcher_config_overrides({"additional_parameters": {"given": 2}})
+    with initialize(config_path=None, **version_base_kwargs(VERSION_BASE_DEFAULT)):
+        cfg = compose(
+            overrides=[
+                "hydra/launcher=submitit_slurm",
+                "++hydra.launcher.additional_parameters={kept:1,given:1}",
+                *given,
+            ],
+            return_hydra_config=True,
+        )
+    assert cfg.hydra.launcher.additional_parameters == {"kept": 1, "given": 2}
 
 
 def test_launcher_config_none_value_emits_null():
