@@ -288,11 +288,13 @@ def _lock_marker(marker: Path) -> int | None:
         # another descriptor of the file in this same process (a `show`
         # called while the driver waits) finds it held too.
         fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError as exc:
-        log.debug(f"mushin could not lock the marker {marker} ({exc!r})")
+    except BaseException as exc:  # Ctrl-C included: nothing is left behind
         os.close(fd)
         # Unlocked, it would say nothing: no marker, as on Windows.
         _unlink_marker(marker)
+        if not isinstance(exc, OSError):
+            raise
+        log.debug(f"mushin could not lock the marker {marker} ({exc!r})")
         return None
     return fd
 
@@ -681,7 +683,8 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
     Two kinds of submission are not checked. A ``launcher="submitit_local"``
     job's id is a process id on the machine that submitted it, not SLURM's:
     it is skipped with a warning, and its file is removed only on that
-    machine, once none of its processes runs. A submission sent to other
+    machine, once none of its processes runs and no driver still waits on
+    them. A submission sent to other
     clusters (``--clusters``) is out of plain ``scontrol``'s sight: the
     warning names the ``scancel --clusters=...`` command to run, and its
     file is removed.
