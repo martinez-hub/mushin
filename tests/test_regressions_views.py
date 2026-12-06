@@ -1240,6 +1240,20 @@ def _dataset_values(ds, params: list) -> dict:
     return values
 
 
+def _exported_value(text: str):
+    """A value of the export's CSV as its reader reads it back: None for an
+    empty cell (none of these tests sweeps ''), and a dict or list from the
+    JSON text the export writes one as, where it writes one so."""
+    if text == "":
+        return None
+    if text[:1] in "[{":
+        try:
+            return json.loads(text)
+        except ValueError:  # not JSON: a value the export writes as text
+            pass
+    return text
+
+
 def _every_reader(wd: Path, workflow, params: list) -> dict:
     """What every reader gives of ``wd``'s cells, by combo key: `show`'s,
     the export's and `diff`'s cells with their status (and value), the
@@ -1259,9 +1273,8 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     def key(row: dict) -> str:
         return combo_key({p: row[p] for p in params})
 
-    # The CSV writes None as an empty cell: none of these tests sweeps ''.
     exported = [
-        {k: None if v == "" else v for k, v in zip(header, line, strict=True)}
+        {k: _exported_value(v) for k, v in zip(header, line, strict=True)}
         for line in body
     ]
     values = _dataset_values(ds, params)
@@ -2502,9 +2515,10 @@ def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_recei
         (received[0], "failed"),
         (received[1], "completed"),
     ]
+    # Each dict as the export writes one (`_csv_cell`): the one received.
     assert exported == [
-        [str(received[0]), "failed", ""],
-        [str(received[1]), "completed", "7.0"],
+        [export._csv_cell(received[0]), "failed", ""],
+        [export._csv_cell(received[1]), "completed", "7.0"],
     ]
     assert [r["trainer"] for r in compared] == received
     assert [f["combo"] for f in mcp] == [failed]
