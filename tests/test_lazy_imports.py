@@ -310,7 +310,7 @@ def test_module_docstring_points_agents_to_the_guide():
 def test_all_lists_the_eval_names_when_the_extra_is_installed():
     import mushin
 
-    assert {"compare", "llm", "classification_battery"} <= set(mushin.__all__)
+    assert {"compare", "llm", "Task"} <= set(mushin.__all__)
     assert sorted(mushin.__all__) == dir(mushin)
 
 

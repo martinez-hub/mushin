@@ -1,5 +1,28 @@
 # Auto-tuning batch size and learning rate
 
+!!! warning "Deprecated"
+    `tune_batch_size` and `tune_learning_rate` are deprecated in 0.22 and
+    removed in 0.23; each warns when called. Run Lightning's `Tuner` once
+    instead, outside the sweep, and set the values it finds in your config, so
+    every run of the sweep uses the same ones:
+
+    ```python
+    from pytorch_lightning.tuner import Tuner
+
+    tuner = Tuner(trainer)
+    # The largest batch that fits; reads and sets a `batch_size` attribute
+    # on the module or the datamodule.
+    batch_size = tuner.scale_batch_size(module, datamodule=datamodule)
+    lr = tuner.lr_find(module, datamodule=datamodule).suggestion()
+    print(batch_size, lr)  # put both in the config the sweep runs
+    ```
+
+    `scale_batch_size` finds the largest **device** batch on the hardware it
+    runs on. To compare runs at one effective batch on any hardware, choose
+    the effective batch yourself and set `accumulate_grad_batches` (effective
+    batch = device batch x `accumulate_grad_batches` x devices) in the config
+    too.
+
 PyTorch Lightning's `Tuner` can find the largest **device** batch that fits
 (`scale_batch_size`) and a learning rate (`lr_find`). Used naively they hurt
 reproducibility: the largest device batch depends on the GPU, so the same config

@@ -166,7 +166,7 @@ list_tasks()  # name-sorted: {"acc_only": "accuracy-only ...", "audio": "...", .
 You can also import a built-in battery and tweak it:
 
 ```python
-from mushin import classification_battery
+from mushin.benchmark import classification_battery
 
 battery = classification_battery(num_classes=10)
 del battery["ece"]  # drop a metric you do not want
@@ -180,17 +180,141 @@ compare(
 )
 ```
 
-torchmetrics covers many more domains (regression, audio, image quality,
-retrieval, …). Any of them works through a `Task`: put the relevant
-`torchmetrics.Metric` instances in the `battery` and return the right tensors
-from `predict_fn`. Distribution-level metrics (FID, KID, Inception Score) are not
-supported by the streaming `compare` loop.
+## Bring your own torchmetrics
+
+torchmetrics covers many more domains than classification, segmentation and
+regression (audio, image quality, retrieval, detection, …), and any of them
+works through a `Task` of your own. That is also what replaces the detection,
+retrieval, image-quality and audio batteries: they are deprecated in 0.22 and
+removed in 0.23, with their built-in tasks (`task="detection"`,
+`"retrieval"`, `"image_quality"`, `"audio"`) and the `detection`, `image` and
+`audio` extras. Each was a few torchmetrics metrics, which a `Task` holds just
+as well, with exactly the metrics you want:
+
+- `battery` builds the metrics. `compare` calls it as
+  `battery(num_classes, ignore_index=ignore_index)`, so give it both
+  parameters, even when it uses neither.
+- `predict_fn(model, x)` returns `(preds, probs)`. For these domains the
+  model's output is the prediction and there are no probabilities, so it
+  returns `(model(x), None)`.
+- `requires_num_classes=False`, so `compare` does not ask for `num_classes`.
+
+The audio battery, rebuilt with the two metrics that need no extra package:
+
+```python
+from torchmetrics.audio import (
+    ScaleInvariantSignalDistortionRatio,
+    ScaleInvariantSignalNoiseRatio,
+)
+
+from mushin.benchmark import Task, compare, register_task
+
+
+def audio_metrics(num_classes=None, ignore_index=None):
+    # compare calls battery(num_classes, ignore_index=ignore_index); audio needs neither.
+    return {
+        "si_sdr": ScaleInvariantSignalDistortionRatio(),
+        "si_snr": ScaleInvariantSignalNoiseRatio(),
+    }
+
+
+def enhanced_waveform(model, x):
+    return model(x), None  # the prediction, and no probabilities
+
+
+audio_task = Task(
+    battery=audio_metrics,
+    predict_fn=enhanced_waveform,
+    requires_num_classes=False,
+    description="Speech enhancement (si_sdr, si_snr).",
+)
+
+# val_loader yields (noisy, clean) pairs of (N, T) waveforms
+result = compare({"demucs": demucs_seeds}, data=val_loader, task=audio_task)
+
+# Or register it once and pass its name:
+register_task("audio_metrics", audio_task)
+result = compare({"demucs": demucs_seeds}, data=val_loader, task="audio_metrics")
+```
+
+`Study(task=audio_task)` takes it too. Give a registered task a name of your
+own: until 0.23 the built-in tasks hold `"audio"`, `"detection"`,
+`"retrieval"` and `"image_quality"`, and `register_task` refuses a taken name
+without `overwrite=True`.
+
+The deprecated batteries held these metrics, which you can pick from:
+
+| Battery | torchmetrics metrics | Needs, beyond the `eval` extra |
+|---|---|---|
+| `audio_battery` | `torchmetrics.audio`: `ScaleInvariantSignalDistortionRatio`, `ScaleInvariantSignalNoiseRatio`, `ShortTimeObjectiveIntelligibility(fs=16000)` | `pystoi`, for STOI |
+| `image_quality_battery` | `torchmetrics.image`: `StructuralSimilarityIndexMeasure(data_range=1.0)`, `PeakSignalNoiseRatio(data_range=1.0)`, `MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)`, `LearnedPerceptualImagePatchSimilarity(normalize=True)` | `torchvision` and `lpips`, for LPIPS |
+| `detection_battery` | `torchmetrics.detection`: `MeanAveragePrecision(box_format="xyxy")`, `IntersectionOverUnion`, `GeneralizedIntersectionOverUnion`, `CompleteIntersectionOverUnion`, `DistanceIntersectionOverUnion` | `torchvision` and `pycocotools` |
+| `retrieval_battery` | `torchmetrics.retrieval`: `RetrievalMAP`, `RetrievalNormalizedDCG`, `RetrievalMRR`, `RetrievalPrecision`, `RetrievalRecall` | nothing |
+
+Two of them take more than the metrics:
+
+- **Detection.** `MeanAveragePrecision.compute()` returns a dict that also
+  holds per-class tensors (`classes`, `map_per_class`, `mar_100_per_class`),
+  and a value holding more than one number is refused (see
+  [Custom metrics dict](#custom-metrics-dict)). Subclass it and drop those
+  keys in `compute()`, as the battery did. The battery also turned COCO's
+  `-1` (a size bucket with no ground truth) into `NaN`, which leaves the
+  bucket out of the significance tests. Its `predict_fn` returned
+  `(model(x), None)` for a torchvision detector, which returns a `list[dict]`
+  with `boxes`, `scores` and `labels` per image.
+- **Retrieval.** torchmetrics' retrieval metrics score documents grouped by
+  query, as `metric.update(preds, target, indexes=indexes)`, so the `Task`
+  takes an `update_fn` (see
+  [Custom update step](#custom-update-step-update_fn)) that unpacks a
+  `(relevance, indexes)` target. Each batch yields `(x, (relevance, indexes))`:
+  `relevance` holds each document's target, binary 0/1 for every retrieval
+  metric but `RetrievalNormalizedDCG` (which takes graded relevance), and
+  `indexes` the id of the query each document belongs to.
+
+```python
+from torchmetrics.retrieval import RetrievalMRR, RetrievalNormalizedDCG
+
+from mushin.benchmark import Task
+
+
+def retrieval_metrics(num_classes=None, ignore_index=None):
+    return {"ndcg": RetrievalNormalizedDCG(), "mrr": RetrievalMRR()}
+
+
+def scores(model, x):
+    return model(x), None  # one relevance score per (query, document) pair
+
+
+def grouped_update(battery, preds, probs, target):
+    relevance, indexes = target  # each batch yields (x, (relevance, indexes))
+    for metric in battery.values():
+        metric.update(preds, relevance, indexes=indexes)
+
+
+retrieval_task = Task(
+    battery=retrieval_metrics,
+    predict_fn=scores,
+    requires_num_classes=False,
+    description="Retrieval (ndcg, mrr).",
+    update_fn=grouped_update,
+)
+```
+
+Distribution-level metrics (FID, KID, Inception Score) are not supported by
+the streaming `compare` loop.
 
 ## More built-in tasks
 
 Beyond `classification`, `segmentation`, and `detection`, mushin ships these
 batteries. Each is `requires_num_classes=False`; the default `predict_fn` returns
 `(model(x), None)` and metrics consume the model output against the target.
+
+!!! warning "Deprecated"
+    The `image_quality`, `audio` and `retrieval` tasks below, like
+    `detection`, are deprecated in 0.22 and removed in 0.23, with their
+    batteries and the `image` and `audio` extras: see
+    [Bring your own torchmetrics](#bring-your-own-torchmetrics). `regression`
+    stays.
 
 | task | default metrics | `target` (the `y` in each batch) |
 |---|---|---|
@@ -214,8 +338,9 @@ compare(methods=..., data=regression_loader, task="regression")
 
 **Optional extras.** `image_quality` needs `pip install mushin-py[image]`
 (torchvision + lpips) and `audio` needs `pip install mushin-py[audio]`
-(just pystoi; PESQ is excluded &mdash; `pesq` ships only as source and needs a C compiler). These batteries are all-or-nothing: they raise a clear error if
-the extra is missing. For just the core metrics (e.g. SSIM alone), pass an
+(just pystoi; PESQ is excluded, since `pesq` ships only as source and needs a C
+compiler). Both extras are deprecated with their batteries. These batteries are
+all-or-nothing: they raise a clear error if the extra is missing. For just the core metrics (e.g. SSIM alone), pass an
 explicit `metrics={...}` or build a custom `Task`. Distribution-level metrics
 (FID, KID, Inception Score) are not supported by the streaming `compare` loop.
 
