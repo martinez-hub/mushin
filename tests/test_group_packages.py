@@ -164,27 +164,38 @@ def test_a_group_stored_in_the_root_resumes_and_samples_by_its_option(
             assert cell != cell  # NaN: not run
 
 
+class _Plain(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr=0.0):
+        return dict(v=float(lr))
+
+
+class _Kwargs(MultiRunMetricsWorkflow):
+    """Takes any name, so the near-miss check reads the config's fields."""
+
+    @staticmethod
+    def task(lr=0.0, **kwargs):
+        return dict(v=float(lr))
+
+
 @pytest.mark.config_group("lrate")
+@pytest.mark.parametrize("workflow", [_Plain, _Kwargs])
 @pytest.mark.parametrize("passed", [multirun(["fast", "slow"]), "slow"])
 def test_a_group_named_near_a_parameter_is_no_typo(
-    tmp_path, restore_config_group, passed
+    tmp_path, restore_config_group, passed, workflow
 ):
     """``lrate`` is a near-miss of ``lr``, which a parameter's name is
-    refused for; a config group of that name is chosen, swept or fixed."""
+    refused for; a config group of that name is chosen, swept or fixed,
+    whether the task names its parameters or also takes ``**kwargs``."""
     from hydra.core.config_store import ConfigStore
 
     store = ConfigStore.instance()
     store.store(group="lrate", name="fast", node={"lr": 0.1}, package="_global_")
     store.store(group="lrate", name="slow", node={"lr": 0.2}, package="_global_")
 
-    class Plain(MultiRunMetricsWorkflow):
-        @staticmethod
-        def task(lr=0.0):
-            return dict(v=float(lr))
-
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        wf = Plain({"lr": 0.0})
+        wf = workflow({"lr": 0.0})
         wf.run(lrate=passed, working_dir=str(tmp_path / "s"))
         ds = wf.to_xarray()
     if isinstance(passed, str):
