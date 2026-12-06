@@ -56,6 +56,7 @@ from ._hydra import (
     names_group,
     no_hydra_config,
     reads_config,
+    reads_key,
     search_path_plugins,
     subdir_depth,
     sweep_dir,
@@ -1144,6 +1145,20 @@ def _scalar_repr(item: Any) -> Any:
     return (type(item).__name__, repr(_in_key_order(item)))
 
 
+def _labels_are_text(values: Sequence[Any]) -> bool:
+    """Whether the coordinate of an axis of ``values`` holds text: numpy
+    writes an axis mixing a string with numbers or bools as text
+    (``[True, 1, "auto"]`` as ``['True', '1', 'auto']``), a list as its
+    text (`_sanitize_coordinate_for_xarray`), so no two of its labels are
+    equal in Python. Not where it holds objects (a dict, None), whose
+    labels are compared by ``==``."""
+    try:
+        labels = np.asarray([str(v) if _non_str_sequence(v) else v for v in values])
+    except (TypeError, ValueError):  # not one array: no coordinate either
+        return False
+    return labels.dtype.kind == "U"
+
+
 def _equal_in_python(values: Sequence[Any]) -> list[Any]:
     """The first group of ``values`` that are numbers or bools equal in
     Python though written differently (``True``, ``1`` and ``1.0``; ``0``,
@@ -1152,7 +1167,11 @@ def _equal_in_python(values: Sequence[Any]) -> list[Any]:
     numpy writes ``[True, 1]`` as ``[1, 1]``, and a label of an object
     coordinate is found by ``==``, so the dataset gave two cells one label,
     ``ds.sel`` found neither, and the run's duplicate-value guard, which
-    compares text, let them through. NaN equals nothing, so never one."""
+    compares text, let them through. NaN equals nothing, so never one. Never
+    a group on an axis whose coordinate holds text (`_labels_are_text`),
+    where each is a label of its own (``'True'``, ``'1'``)."""
+    if _labels_are_text(values):
+        return []
     groups: dict[Any, list[Any]] = {}
     for value in values:
         if isinstance(value, (bool, int, float)) and not (
@@ -1603,6 +1622,57 @@ def _args_read_config(
         if "=" in o and o.split("=", 1)[0].lstrip("+~") == "_args_"
     )
     return any(reads_config(value) for value in given)
+
+
+def _fields_read_key(
+    cfg: Any,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    key: str,
+    groups: Iterable[str],
+) -> bool:
+    """Whether a field of the job's config other than ``key`` may read
+    ``key``, so that an override of it reaches the task through that field
+    (``y: ${x}`` hands a task's ``y`` the value of ``x=``, though not its
+    positional-only ``x``): one of the base config (``cfg``), a ``run()``
+    keyword or a raw override that interpolates it (`reads_key`), or one of
+    a config group's option, which the base config's defaults list or an
+    override (``groups``, `_config_groups`) chooses and which cannot be read
+    before the job composes."""
+    from omegaconf import OmegaConf
+
+    if groups:
+        return True
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if not isinstance(base, dict):
+        base = {}
+    if "defaults" in base:
+        return True
+
+    def unresolved(value: Any) -> Any:
+        # A dataclass (a `builds`), or a list of them, as the config holds it.
+        try:
+            return OmegaConf.to_container(
+                OmegaConf.create({"value": value}), resolve=False
+            )["value"]
+        except Exception:  # noqa: BLE001 - not a config value: as given
+            return value
+
+    given = [v for k, v in base.items() if k != key]
+    given.extend(
+        unresolved(v)
+        for k, v in workflow_overrides.items()
+        if k.split(".", 1)[0] != key
+    )
+    given.extend(
+        o.split("=", 1)[1]
+        for o in overrides
+        if "=" in o and o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] != key
+    )
+    return any(reads_key(value, key) for value in given)
 
 
 def _named_params(fn) -> set[str]:
@@ -6843,12 +6913,25 @@ class BaseWorkflow:
                     # `_args_` is refused then, as zen fails the call before
                     # it reads anything. The other is asked only when an
                     # override would be refused: wrapping is the launch's.
+                    # So may another field that interpolates it (`y: ${x}`,
+                    # `_fields_read_key`): only the names none may read.
                     taken = _named_params(other)
                     named = overridden
-                    if (set(positional) & (overridden - taken)) and (
-                        _zen_reads_any_field(wrapped, fn) or other_reads()
-                    ):
+                    at_risk = set(positional) & (overridden - taken)
+                    if at_risk and (_zen_reads_any_field(wrapped, fn) or other_reads()):
                         named = set()
+                    elif at_risk:
+                        named = overridden - {
+                            n
+                            for n in at_risk
+                            if _fields_read_key(
+                                self.eval_task_cfg,
+                                workflow_overrides,
+                                overrides or [],
+                                n,
+                                groups,
+                            )
+                        }
                     _refuse_positional_only(
                         label,
                         positional,

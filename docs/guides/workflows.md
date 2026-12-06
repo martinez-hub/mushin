@@ -70,13 +70,17 @@ parameter's (`lrate=` for `lr`) is refused as a typo whether or not the task has
 fills such a parameter the same way. An override named like a positional-only
 parameter is not refused where that function, or the other of the task and
 `pre_task`, takes the whole config (`zen_cfg`), as that one reads the override
-there (`zen_cfg.x`); a required one with no `_args_` still is. Neither check applies under a `zen` given a
-`pre_call`, which runs before `_args_` is read and may write it from a field,
+there (`zen_cfg.x`); a required one with no `_args_` still is. Neither check
+applies under a `zen` given a `pre_call`, which runs before `_args_` is read and
+may write it from a field,
 after a `pre_task` that takes the whole config (`zen_cfg`) or has a `pre_call`,
 which runs on the same config before the task, nor where `_args_` reads the
 config (`_args_=["${x}"]`), which hands the parameter the value of an `x=`
-override. A `**kwargs` stays open to any name where the task can read any field
-another way: when it takes `zen_cfg`, under a `zen` given a `pre_call`
+override. Nor is an override of the name refused where another field may read
+it: one that interpolates it (`y: ${x}` hands a task's `y` the value of `x=`),
+or a field of a config group's option the run chooses, which is read only as
+each job composes. A `**kwargs` stays open to any name where the task can read
+any field another way: when it takes `zen_cfg`, under a `zen` given a `pre_call`
 (`cfg.lr = cfg.lrate`), after such a `pre_task`, under hydra-zen's `zen` (its
 `unpack_kwargs=True` fills it), and under any other `task_fn_wrapper`, which
 calls the task as it decides. A field of the base config is never a typo,
@@ -368,9 +372,11 @@ list of values, and every combination is one cell.
   itself (`[3, "b", None]`), and `to_netcdf` cannot write a coordinate of mixed
   types. Values that reach the task equal in Python though written differently
   (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch, as
-  a repeated value is: each would run as a cell of its own, but a coordinate
-  holds them as one label. They are judged as the task receives them, so a
-  `str` field, which takes `1` and `1.0` as `'1'` and `'1.0'`, sweeps both.
+  a repeated value is: each would run as a cell of its own, but a numeric or
+  object coordinate holds them as one label. They are judged as the task
+  receives them, so a `str` field, which takes `1` and `1.0` as `'1'` and
+  `'1.0'`, sweeps both, and so does an axis with a string among them
+  (`[True, 1, "auto"]`), whose text coordinate labels them `"True"` and `"1"`.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such

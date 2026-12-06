@@ -151,15 +151,16 @@ def test_a_dict_written_in_another_key_order_than_its_default_reads_its_cells(
 
 @pytest.mark.parametrize(
     "values",
-    [[True, 1], [1, 1.0], [0, -0.0], [False, 0.0], [2, "b", 2.0]],
-    ids=["True-1", "1-1.0", "0--0.0", "False-0.0", "2-b-2.0"],
+    [[True, 1], [1, 1.0], [0, -0.0], [False, 0.0], [2, None, 2.0]],
+    ids=["True-1", "1-1.0", "0--0.0", "False-0.0", "2-None-2.0"],
 )
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_values_equal_in_python_are_refused_as_a_repeat(tmp_path, values, dry_run):
     """Regression: each ran as a cell of its own (their keys hold their
     text), but numpy built the coordinate `[True, 1]` as `[1, 1]`: two cells
     under one label, which `ds.sel` could not find (`[0, -0.0]` gave two
-    labels equal to each other)."""
+    labels equal to each other, and an object coordinate, one holding None
+    too, finds a label by `==`)."""
     with pytest.raises(ValueError, match="equal in Python though written"):
         _Received().run(x=multirun(values), working_dir=tmp_path / "s", dry_run=dry_run)
     assert CALLS == []
@@ -202,6 +203,34 @@ def test_values_whose_label_is_alike_as_text_are_refused(tmp_path, values):
     number and its text would be one label: refused as a repeat."""
     with pytest.raises(ValueError, match="duplicate sweep values"):
         _Received().run(x=multirun(values), working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[True, 1, "auto"], [1, 1.0, "auto"], [0, -0.0, False, "auto"]],
+    ids=repr,
+)
+def test_values_equal_in_python_on_a_text_axis_run(tmp_path, values):
+    """An axis mixing a string with numbers has a text coordinate, where
+    each is a label of its own (`'True'`, `'1'`), so none is refused as
+    equal in Python. Regression: refused, though the dataset told them
+    apart."""
+    wf = _Received()
+    wf.run(x=multirun(values), working_dir=tmp_path)
+    assert sorted(repr(x) for x, _ in CALLS) == sorted(repr(v) for v in values)
+    ds = wf.to_xarray()
+    assert ds["x"].values.tolist() == [str(v) for v in values]
+    for v in values:
+        assert ds.sel(x=str(v))["got"].item() == repr(v)
+
+
+def test_values_equal_in_python_on_an_object_axis_are_refused(tmp_path):
+    """An axis holding None too has a coordinate of objects, whose labels
+    are found by `==`: `True` and `1` would be one label (`ds.sel(x=1)`
+    gave both cells)."""
+    with pytest.raises(ValueError, match=r"equal in Python though written.*True, 1"):
+        _Received().run(x=multirun([True, 1, None]), working_dir=tmp_path / "s")
     assert CALLS == []
 
 
@@ -517,6 +546,90 @@ def test_an_args_interpolation_hands_a_positional_only_parameter_its_override(
         x=multirun([1, 2]), seed=multirun([0, 1]), working_dir=tmp_path, **kw
     )
     assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
+class _PositionalOnlyBesideAField(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x=0, /, *, y=0):
+        CALLS.append((x, y))
+        return dict(score=float(y))
+
+
+@pytest.mark.parametrize("given", ["config", "keyword", "raw override"])
+def test_an_override_another_field_interpolates_reaches_the_task(tmp_path, given):
+    """`y: ${x}` hands the task's `y` the value of `x=`, though its
+    positional-only `x` keeps its default, whether `y` comes from the base
+    config, a `run()` keyword or a raw override. Regression: refused as
+    reaching no cell."""
+    config = {"x": 0, "y": 0}
+    kw: dict = {}
+    if given == "config":
+        config["y"] = "${x}"
+    elif given == "keyword":
+        kw["y"] = "${x}"
+    else:
+        kw["overrides"] = ["y=${x}"]
+    _PositionalOnlyBesideAField(OmegaConf.create(config)).run(
+        x=multirun([1, 2]), working_dir=tmp_path, **kw
+    )
+    assert sorted(CALLS) == [(0, 1), (0, 2)]
+
+
+@pytest.mark.config_group("model")
+def test_an_override_a_chosen_group_option_may_read_is_not_refused(
+    tmp_path, restore_config_group
+):
+    """A config group's option is read only as the job composes, so a field
+    of it may interpolate `x` (`width: ${x}`): `x=` is not refused then."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(group="model", name="small", node={"width": "${x}"})
+
+    class _Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x=0, /, *, model=None):
+            CALLS.append((x, model["width"]))
+            return dict(score=float(model["width"]))
+
+    _Grouped(OmegaConf.create({"x": 0, "model": None})).run(
+        model="small", x=multirun([1, 2]), working_dir=tmp_path
+    )
+    assert sorted(CALLS) == [(0, 1), (0, 2)]
+
+
+def test_an_override_beside_fields_that_read_other_keys_is_still_refused(tmp_path):
+    """`y: ${z}` reads `z`, not `x`: none of `x=`'s values reach the task."""
+    config = OmegaConf.create({"x": 0, "y": "${z}", "z": 1})
+    with pytest.raises(ValueError, match="no cell would receive the value given"):
+        _PositionalOnlyBesideAField(config).run(
+            x=multirun([1, 2]), working_dir=tmp_path / "s"
+        )
+    assert CALLS == []
+
+
+@pytest.mark.parametrize(
+    ("text", "reads"),
+    [
+        ("${x}", True),
+        ("${x.a}", True),
+        ("${x[0]}", True),
+        ("run_${x}_end", True),
+        ("${..x}", True),
+        ("${oc.select:x,0}", True),
+        ("${oc.env:HOME,${x}}", True),
+        ("${xy}", False),
+        ("${y.x}", False),
+        ("${oc.env:x}", False),
+        ("x", False),
+        (["${y}", {"k": "${x}"}], True),
+        (["${y}", {"k": "${z}"}], False),
+    ],
+    ids=repr,
+)
+def test_reads_key_finds_the_interpolations_that_may_read_a_key(text, reads):
+    from mushin._hydra import reads_key
+
+    assert reads_key(text, "x") is reads
 
 
 def test_an_override_beside_args_that_read_no_config_is_still_refused(tmp_path):
