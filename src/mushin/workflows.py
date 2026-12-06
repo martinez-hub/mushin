@@ -1058,31 +1058,51 @@ def _refuse_values_as_text(
     from omegaconf import DictConfig, ListConfig, OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
+    def compose(left_out: set[int]) -> Any:
+        kept = [o for i, o in enumerate(launch_overrides) if i not in left_out]
+        attempts = [_without_plugins(kept)]
+        # Routed to mushin's launchers, as `launch` is: their config holds
+        # fields the submitit plugin's does not (`cells_per_job`).
+        if _route_to_mushin_launchers(kept) != attempts[0]:
+            attempts.append(_route_to_mushin_launchers(kept))
+        for tried in attempts:
+            try:
+                return _composed_for_launch(
+                    cfg,
+                    tried,
+                    list(as_text),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except (HydraException, OmegaConfBaseException):
+                continue
+        return None
+
     written_at = {at for at, _, _ in as_text.values()}
-    kept = [o for i, o in enumerate(launch_overrides) if i not in written_at]
-    attempts = [_without_plugins(kept)]
-    # Routed to mushin's launchers, as `launch` is: their config holds
-    # fields the submitit plugin's does not (`cells_per_job`).
-    if _route_to_mushin_launchers(kept) != attempts[0]:
-        attempts.append(_route_to_mushin_launchers(kept))
-    composed = None
-    for tried in attempts:
-        try:
-            composed = _composed_for_launch(
-                cfg,
-                tried,
-                list(as_text),
-                to_dictconfig=to_dictconfig,
-                config_name=config_name,
-                job_name=job_name,
-                version_base=version_base,
-            )
-            break
-        except (HydraException, OmegaConfBaseException):
-            continue
+    composed = compose(written_at)
     if composed is None:
         return
     master, groups, swept_groups = composed
+    # A group one of these keys chooses, fixed (`model=Size.BIG`, a StrEnum
+    # written as its str), types what lies under it in every job, as the
+    # option a str names does: composed again with its choice, so a key
+    # under it is judged by the option's field. Where that fails, the text
+    # names no option (a plain Enum's): `launch` fails on it, so nothing
+    # under the group is judged, and the group's own value is, below.
+    chosen = {
+        name: at
+        for name, (at, _, swept) in as_text.items()
+        if not swept and name in groups
+    }
+    unchosen: set[str] = set()
+    if chosen:
+        again = compose(written_at - set(chosen.values()))
+        if again is None:
+            unchosen = set(chosen)
+        else:
+            master, groups, swept_groups = again
     # A group these keys sweep, whose override the compose left out.
     swept_groups = swept_groups | {
         name for name, (_, _, swept) in as_text.items() if swept and name in groups
@@ -1094,6 +1114,8 @@ def _refuse_values_as_text(
         return value
 
     for name, (_, values, swept) in as_text.items():
+        if any(name.startswith(f"{g}.") for g in unchosen):
+            continue
         group = next(
             (g for g in sorted(swept_groups) if name.startswith(f"{g}.")), None
         )
@@ -7454,7 +7476,10 @@ class BaseWorkflow:
                     _refuse_positional_only(
                         label,
                         positional,
-                        overridden=named,
+                        # A config group's name chooses one of its options,
+                        # which may set other fields: no value of the
+                        # parameter's.
+                        overridden=named - groups,
                         taken_by_name=taken,
                         # A config group may give `_args_` as the job
                         # composes (`_args_may_be_given`).

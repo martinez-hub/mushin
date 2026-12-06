@@ -761,6 +761,33 @@ def test_a_chosen_group_option_without_positional_values_is_still_refused(
     assert CALLS == []
 
 
+class _PositionalOnlyNamedLikeAGroup(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x=0, /, *, y=0, seed=0):
+        CALLS.append((x, y, seed))
+        return dict(score=float(y))
+
+
+@pytest.mark.config_group("x")
+def test_a_group_named_like_a_positional_only_parameter_chooses_its_option(
+    tmp_path, restore_config_group
+):
+    """``x="fast"`` chooses the option ``fast`` of the config group ``x``,
+    which sets ``y``: it gives the task's positional-only ``x`` no value, so
+    it is not refused as one no cell would receive.
+
+    Regression: found in review of #501 (Codex), which refused it."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(
+        group="x", name="fast", node={"y": 5}, package="_global_"
+    )
+    _PositionalOnlyNamedLikeAGroup(OmegaConf.create({"y": 0})).run(
+        x="fast", seed=multirun([0, 1]), working_dir=tmp_path
+    )
+    assert sorted(CALLS) == [(0, 5, 0), (0, 5, 1)]
+
+
 def test_an_override_beside_fields_that_read_other_keys_is_still_refused(tmp_path):
     """`y: ${z}` reads `z`, not `x`: none of `x=`'s values reach the task."""
     config = OmegaConf.create({"x": 0, "y": "${z}", "z": 1})
@@ -1180,6 +1207,89 @@ def test_a_str_or_int_enum_written_as_its_plain_value_runs_on_a_group(
         working_dir=tmp_path / "c",
     )
     assert sorted((m["width"], m["depth"]) for m, _ in CALLS) == [(1, 3), (2, 3)]
+
+
+@dataclasses.dataclass
+class _PathModel:
+    path: Path = Path(".")
+
+
+class _ModelPath(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model):
+        CALLS.append((model.path, 0))
+        return dict(score=1.0)
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("choice", ["big", _Size.BIG], ids=["str", "StrEnum"])
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "untyped"])
+def test_a_fixed_group_option_types_the_keys_under_it_however_it_is_chosen(
+    tmp_path, restore_config_group, choice, typed
+):
+    """The option a fixed keyword chooses types what lies under its group in
+    every job, whether the keyword names it as a str or as a StrEnum, which
+    is written as that str: a ``Path`` swept under it passes the check of
+    values written as text where the option types its field, and is refused
+    where it does not. (A dry run: the check is run()'s, before launch.)
+
+    Regression: found in review of #501 (Codex): the check composed without
+    the StrEnum's choice, since a StrEnum is itself written as its text,
+    found ``model.path`` untyped there, and refused the paths."""
+    from hydra.core.config_store import ConfigStore
+
+    node = _PathModel if typed else {"path": "."}
+    ConfigStore.instance().store(group="model", name="big", node=node)
+
+    def run():
+        return _ModelPath(OmegaConf.create({"model": None})).run(
+            model=choice,
+            **{"model.path": multirun([Path("a"), Path("b")])},
+            working_dir=tmp_path,
+            dry_run=True,
+        )
+
+    if typed:
+        assert run()["num_cells"] == 2
+    else:
+        with pytest.raises(TypeError, match=r"would reach the task as 'a'"):
+            run()
+    assert CALLS == []
+
+
+class _Which(enum.Enum):
+    BIG = "big"
+
+
+class _Unknown(enum.StrEnum):
+    HUGE = "huge"
+
+
+@pytest.mark.config_group("model")
+def test_a_fixed_group_choice_that_names_no_option_leaves_what_lies_under_it(
+    tmp_path, restore_config_group
+):
+    """A choice that composes no option tells nothing of the fields under
+    its group. A plain Enum's text names no option, and run() refuses the
+    group's own value; a StrEnum's text names one that is not there, which
+    `launch` reports as Hydra does. Neither is refused for the ``Path``
+    under the group, which no option types."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(group="model", name="big", node=_PathModel)
+
+    def run(choice):
+        return _ModelPath(OmegaConf.create({"model": None})).run(
+            model=choice,
+            **{"model.path": multirun([Path("a"), Path("b")])},
+            working_dir=tmp_path,
+            dry_run=True,
+        )
+
+    with pytest.raises(TypeError, match=r"`model` is a config group"):
+        run(_Which.BIG)
+    assert run(_Unknown.HUGE)["num_cells"] == 2
+    assert CALLS == []
 
 
 @pytest.mark.parametrize(
