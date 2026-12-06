@@ -21,6 +21,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from inspect import getattr_static
 from pathlib import Path
 from typing import (
@@ -227,6 +228,19 @@ def _text_leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
         yield path, value
 
 
+def _judged_by_its_text(value: Any) -> bool:
+    """Whether run() judges a fixed keyword's ``value`` by what its job
+    reads back of its text (`_refuse_values_as_text`) rather than by its
+    type: a value it writes as its text (`_text_leaves`: a ``Path``, an
+    ``Enum``), which a field typed as it reads back. Not an iterable (a set,
+    bytes, a generator, a dict view): a collection of values, which run()
+    writes as one only as a `hydra_list` or a dict, so it is refused by its
+    type, naming those, as a dict or None is."""
+    return not isinstance(value, Iterable) and [
+        path for path, _ in _text_leaves(value)
+    ] == [()]
+
+
 def _at(value: Any, path: tuple) -> Any:
     """What ``value``, a job's value as plain lists and dicts, holds at
     ``path`` (`_text_leaves`'): a dict key the override wrote as its text
@@ -290,6 +304,14 @@ def _as_text_refusal(
             f"task, or type the field (`{name.rsplit('.', 1)[-1]}: "
             f"{type(leaf).__name__}` in a dataclass config), which reads a "
             "member's name back as the member."
+        )
+    if isinstance(leaf, (bytes, bytearray)):
+        return how + "Pass the text (`value.decode()`) or a list of its integers."
+    if isinstance(leaf, Iterable):
+        # A set, a generator, a dict view: a collection of values.
+        listed = "sorted(value)" if isinstance(leaf, AbstractSet) else "list(value)"
+        return (
+            how + f"Pass its items as a list (`{listed}`), which run() writes as one."
         )
     return how + (
         "Pass a name for it (a str) and look the object up in the task, or "
@@ -7092,9 +7114,7 @@ class BaseWorkflow:
                     f"single (non-swept) argument value, use "
                     f"`mushin.hydra_list({list(v)!r})`."
                 )
-            if [path for path, _ in _text_leaves(v)] != [()]:
-                # A value written as its text (a `Path`, an `Enum`) is
-                # judged below by what its job reads back, not by its type.
+            if not _judged_by_its_text(v):
                 value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""

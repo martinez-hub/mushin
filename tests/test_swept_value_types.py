@@ -1094,3 +1094,20 @@ def test_a_value_written_as_text_under_a_swept_group_is_refused(
             working_dir=tmp_path / "s",
         )
     assert not (tmp_path / "s").exists()
+
+
+def test_a_collection_is_refused_with_its_items_as_a_list(tmp_path):
+    """A set, bytes, a generator or a dict view is a collection of values,
+    which run() writes as one only as a list or a dict: fixed, it is refused
+    by its type, naming those; swept, by what its job would read of its
+    text, with the list to pass."""
+    for fixed in ({1, 2}, b"ab", (i for i in (1, 2)), {"a": 1}.keys()):
+        with pytest.raises(TypeError, match=r"^`x` must be of type"):
+            _Received().run(x=fixed, working_dir=tmp_path / "s")
+    with pytest.raises(
+        TypeError, match=r"Pass its items as a list \(`sorted\(value\)`\)"
+    ):
+        _Received().run(x=multirun([{1, 2}]), working_dir=tmp_path / "s")
+    with pytest.raises(TypeError, match=r"\(`value\.decode\(\)`\)"):
+        _Received().run(x=multirun([b"ab"]), working_dir=tmp_path / "s")
+    assert not (tmp_path / "s").exists()
