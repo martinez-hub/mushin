@@ -350,19 +350,40 @@ class Zen:
         # with `resolve_pre_call=False` a field resolves as it is read, and
         # instantiating an earlier one could change what it reads. By key
         # (`config_field`), not by attribute as hydra-zen's reads them.
-        kwargs = {
-            name: (
-                config_field(cfg, name)
-                if default is inspect.Parameter.empty
-                else config_field(cfg, name, default)
-            )
-            for name, default in self._fields.items()
-        }
+        kwargs = {}
+        for name, default in self._fields.items():
+            if default is not inspect.Parameter.empty:
+                kwargs[name] = config_field(cfg, name, default)
+            elif name in cfg.keys():
+                kwargs[name] = config_field(cfg, name)
+            else:
+                raise self._missing(name)
         args = [_instantiated(value) for value in args]
         kwargs = {name: _instantiated(value) for name, value in kwargs.items()}
         if self._takes_cfg:
             kwargs[self.CFG_NAME] = cfg
         return self.func(*args, **kwargs)
+
+    def _missing(self, name: str) -> Exception:
+        """The error of a call whose config lacks a field for the required
+        parameter ``name``: the ``ConfigAttributeError`` attribute access
+        raises, as hydra-zen's ``zen`` raises it, but saying what is
+        missing and where it comes from. OmegaConf's own named the config's
+        class (``Key 'x' not in '_EmptyConfig'``, run()'s default config),
+        and nothing of the parameter it was for. run() refuses such a
+        parameter before launch unless a pre_task or ``pre_call`` that can
+        write any field runs before the task, which it trusts to write it:
+        this is the error of each cell where none did."""
+        from omegaconf.errors import ConfigAttributeError
+
+        func = getattr(self.func, "__qualname__", None) or repr(self.func)
+        return ConfigAttributeError(
+            f"{func}() requires `{name}`, which its config does not hold: no "
+            "config field or override gave it, and no pre_task or pre_call "
+            f"wrote it. Pass `{name}=...` to run(), set it in the workflow's "
+            "eval_task_cfg, or have the pre_task or pre_call that should "
+            f"write it do so (`cfg.{name} = ...` under `open_dict(cfg)`)."
+        )
 
     def validate(self, cfg: Any, /) -> None:
         """Raise `ConfigValidationError` if ``cfg`` cannot be passed to a

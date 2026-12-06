@@ -122,7 +122,14 @@ def test_zen_calls_a_task_as_hydra_zens_does(case):
     task, make_cfg = CASES[case]
     ours = _outcome(zen, task, make_cfg)
     theirs = _outcome(_hydra_zen().zen, task, make_cfg)
-    if ours[0] == "raises":
+    if case == "a missing field":
+        # The same error, ConfigAttributeError, but with a message that
+        # names the field and how to give it: OmegaConf's, which
+        # hydra-zen's raises, named the config's class
+        # ("Key 'x' not in '_EmptyConfig'") in a job.
+        assert ours[:2] == theirs[:2] == ("raises", "ConfigAttributeError")
+        assert ours[2].startswith("_sum() requires `x`, which its config does not hold")
+    elif ours[0] == "raises":
         # The same message, and the same error; or for a config that is not
         # one, mushin's own (which, hydra-zen imported, is hydra-zen's too).
         assert ours[2] == theirs[2]

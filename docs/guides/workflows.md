@@ -91,6 +91,19 @@ config is never a typo, whether the config is a dict or a
 dataclass (`make_config`'s), nor is a name another field interpolates
 (`lr: ${lrate}`, from the base config, a keyword or a raw override, or in the
 config group option the run chooses), which reaches the task through it.
+A task with no `**kwargs` gets no such leave: a near miss of one of its
+parameters is refused even after a function that can read any field, since a
+typo would run every cell at that parameter's default. To keep a name such a
+function reads (`cfg.lr = cfg.lrate`), declare it in `eval_task_cfg`, or read
+it into the parameter (`run(lrate=..., lr="${lrate}")`).
+
+`run()` also refuses, before launch and in a dry run, a required parameter of
+the task or `pre_task` that no field of the base config and no override
+provides. Not a task's, though, where a `pre_task` or a `pre_call` that can
+write any field runs before it (one that takes `zen_cfg`, one run with no
+wrapper, or a `zen`'s `pre_call`), as it may write it there
+(`cfg.x = ...` under `open_dict(cfg)`). A dry run cannot tell whether it does;
+a cell where none did fails with an error that names the parameter.
 
 ## Getting results
 

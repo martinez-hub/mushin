@@ -7116,6 +7116,16 @@ class BaseWorkflow:
         )
         if kwargs_unfilled:
             task_targets = closed
+
+        def reads_any_field() -> bool:
+            # Whether the task, its zen's `pre_call`, or a pre_task before
+            # it can read any field of the config (`_reads_any_field`).
+            # Asked only for a near miss.
+            return _reads_any_field(task_fn_wrapper, task, _prepare_task) or (
+                pre_task is not BaseWorkflow.pre_task
+                and _reads_any_field(pre_task_fn_wrapper, pre_task, _signed)
+            )
+
         if task_targets is not None:
             # Explicit pre_task params are valid targets too; the default
             # `pre_task(**kwargs)` contributes nothing (targets is None -> set()).
@@ -7168,6 +7178,20 @@ class BaseWorkflow:
                             "wrapper (`zen`) passes a task only the config "
                             "fields its signature names."
                             if kwargs_unfilled
+                            else ""
+                        )
+                        + (
+                            # A near miss of a closed signature's parameter
+                            # stays refused under a function that can read
+                            # any field: a typo would run every cell at the
+                            # parameter's default, silently. Where one is
+                            # meant to read it, these say how to keep it.
+                            f" If `{head}` is meant to be read from the whole "
+                            "config (by a pre_task or pre_call: "
+                            f"`cfg.{near[0]} = cfg.{head}`), declare `{head}` "
+                            "in the workflow's eval_task_cfg, or pass "
+                            f'`{near[0]}="${{{head}}}"` beside it, which reads it.'
+                            if reads_any_field()
                             else ""
                         )
                     )
@@ -7454,6 +7478,16 @@ class BaseWorkflow:
                     # `task(cfg)`), so its parameters are not the config's
                     # fields, and none is missing for want of one. They
                     # were all refused as missing, though the run was sound.
+                    needed = set()
+                elif _has_pre_call(zen_of) or before():
+                    # A `pre_call`, which runs on the config before zen
+                    # reads a field, or a pre_task that can write any field
+                    # (`before`), which runs on it before the task, may
+                    # write any of them (`cfg.lr = cfg.lrate`), as it may
+                    # `_args_` (above): none is missing for want of a field
+                    # or an override. They were refused, though the run was
+                    # sound; where none writes one, each cell fails with
+                    # zen's error naming it.
                     needed = set()
                 else:
                     # zen's `zen_cfg` receives the whole config, not a field.

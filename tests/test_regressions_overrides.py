@@ -592,6 +592,139 @@ def test_a_parameter_pre_task_requires_is_named_as_its(tmp_path):
         Both().run(lr=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"))
 
 
+def _copies_seed_to_x(cfg):
+    """Writes the field `x` the task requires, from the swept `seed`."""
+    with open_dict(cfg):
+        cfg.x = cfg.seed * 10
+
+
+class _NeedsX(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed, x):
+        return dict(v=float(x))
+
+
+@pytest.mark.parametrize(
+    "writer",
+    ["an unwrapped pre_task", "a pre_task taking zen_cfg", "the task's pre_call"],
+)
+def test_a_parameter_a_pre_task_or_pre_call_may_write_is_not_refused(tmp_path, writer):
+    """A required parameter of the task that no field or override provides
+    is not refused before launch where a pre_task or `pre_call` that can
+    write any field runs before the task: it may write it, as it may write
+    `_args_`. Each cell gets what it wrote.
+
+    Regression: 0.21.0 (found in review of audit 12): run() refused the
+    sweep as missing `x`, though each cell ran."""
+    from mushin._zen import zen
+
+    kwargs = {}
+    if writer == "an unwrapped pre_task":
+        W = type(
+            "W",
+            (_NeedsX,),
+            {"pre_task": staticmethod(lambda cfg: _copies_seed_to_x(cfg))},
+        )
+        kwargs["pre_task_fn_wrapper"] = None
+    elif writer == "a pre_task taking zen_cfg":
+
+        def pre_task(zen_cfg):
+            _copies_seed_to_x(zen_cfg)
+
+        W = type("W", (_NeedsX,), {"pre_task": staticmethod(pre_task)})
+    else:
+        W = _NeedsX
+        kwargs["task_fn_wrapper"] = lambda task: zen(task, pre_call=_copies_seed_to_x)
+    wf = W()
+    wf.run(seed=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"), **kwargs)
+    assert wf.to_xarray()["v"].values.tolist() == [10.0, 20.0]
+
+
+def test_a_parameter_no_pre_task_writes_fails_each_cell_naming_it(tmp_path):
+    """Where such a pre_task writes nothing, each cell fails, with an error
+    that names the parameter and where it could come from (OmegaConf's
+    named the config's class: "Key 'x' not in '_EmptyConfig'"). A dry run
+    previews the sweep, as it cannot know what the pre_task writes."""
+
+    class Seeds(_NeedsX):
+        @staticmethod
+        def pre_task(zen_cfg):
+            pass
+
+    Seeds().run(
+        seed=multirun([1]), working_dir=str(_fresh(tmp_path) / "d"), dry_run=True
+    )
+    with pytest.raises(
+        AttributeError,
+        match=r"task\(\) requires `x`, which its config does not hold: no config "
+        r"field or override gave it, and no pre_task or pre_call wrote it\.",
+    ):
+        Seeds().run(
+            seed=multirun([1]),
+            working_dir=str(_fresh(tmp_path) / "s"),
+            on_error="raise",
+        )
+
+
+def test_the_tasks_own_zen_cfg_does_not_excuse_a_missing_parameter(tmp_path):
+    """A task that takes `zen_cfg` reads the config only once zen has read
+    its fields, so it writes none of them: its own missing parameter is
+    still refused before launch."""
+
+    class Whole(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(zen_cfg, x):
+            return dict(v=float(x))
+
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"^the task requires parameter\(s\) 'x'"):
+        Whole().run(seed=multirun([1]), working_dir=str(wd))
+    assert not wd.exists()
+
+
+def test_a_near_miss_under_a_reader_is_refused_with_its_ways_out(tmp_path):
+    """A near miss of a parameter of a task with a closed signature
+    (`lrate=` for `lr`) is refused as a typo even where a `pre_call` or
+    pre_task can read any field: a typo would otherwise run every cell at
+    the parameter's default, silently. There the refusal names the two ways
+    to keep a name such a function reads, and each runs: declaring it in
+    eval_task_cfg, or reading it into the parameter (`lr="${lrate}"`). A
+    typo with no such function keeps the short refusal."""
+    from mushin._zen import zen
+
+    def copy_lr(cfg):
+        with open_dict(cfg):
+            cfg.lr = cfg.lrate
+
+    class Lr(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    reads = dict(task_fn_wrapper=lambda task: zen(task, pre_call=copy_lr))
+    ways = (
+        r"If `lrate` is meant to be read from the whole config \(by a pre_task or "
+        r"pre_call: `cfg\.lr = cfg\.lrate`\), declare `lrate` in the workflow's "
+        r'eval_task_cfg, or pass `lr="\$\{lrate\}"` beside it, which reads it\.$'
+    )
+    with pytest.raises(ValueError, match=ways):
+        Lr().run(
+            lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"), **reads
+        )
+    with pytest.raises(ValueError, match="if that was intended.$"):
+        Lr().run(lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"))
+    declared = Lr(OmegaConf.create({"lrate": 0}))
+    declared.run(
+        lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "d"), **reads
+    )
+    aliased = Lr()
+    aliased.run(
+        lrate=multirun([1, 2]), lr="${lrate}", working_dir=str(_fresh(tmp_path) / "a")
+    )
+    for wf in (declared, aliased):
+        assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
 # --- a task parameter named like one of DictConfig's methods ------------------------
 
 #: The names a DictConfig answers attribute access with before its keys: its
