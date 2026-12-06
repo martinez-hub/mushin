@@ -61,12 +61,14 @@ result.comparisons
 
 result.data
 # xarray.Dataset with dims (method, seed), one data variable per metric
-# e.g. result.data["accuracy"].sel(method="cnn")  →  per-seed values
+# e.g. result.data["accuracy"].sel({"method": "cnn"})  →  per-seed values
 ```
 
 The `data` attribute is an `xarray.Dataset` with dimensions `method` and
 `seed`. You can slice it, compute means over seeds, or export it to NetCDF
-for later analysis.
+for later analysis. Select a method with a dict, `.sel({"method": "cnn"})`:
+`method` is also a keyword of `.sel()` (how to match inexact labels), so
+`.sel(method="cnn")` selects nothing and returns every method.
 
 ## Statistical tests
 
@@ -77,11 +79,13 @@ The `test` parameter selects the pairwise significance test:
 | `"welch"` | Continuous metrics with roughly Gaussian distributions; unequal variance assumed. |
 | `"wilcoxon"` | Non-normal distributions or ordinal metrics (default). |
 | `"mannwhitney"` | Like Wilcoxon but for independent (unpaired) samples. |
-| `"ttest_rel"` | Paired t-test; equal variance assumed. |
+| `"ttest_rel"` | Paired t-test on the per-seed differences; assumes they are roughly normal. |
 | `"ttest_ind"` | Independent t-test; equal variance assumed. |
 
 All pairwise comparisons are corrected for multiple testing, by default the
 Holm–Bonferroni procedure, at significance level `alpha` (default `0.05`).
+The correction runs within each metric, over its method pairs, not across
+the metrics of the battery (see [Statistics](statistics.md)).
 Pass `correction=` to choose `"holm"` (default), `"bonferroni"`, `"fdr_bh"`
 (Benjamini–Hochberg FDR), or `"none"`. See
 [Understanding the statistics](statistics.md) for full details.
@@ -89,7 +93,8 @@ Pass `correction=` to choose `"holm"` (default), `"bonferroni"`, `"fdr_bh"`
 !!! warning "Single-seed behavior"
     With only one seed per method there is no within-method variance, so a
     parametric test returns a NaN p-value and the comparison is reported as
-    **not** significant rather than producing a false positive. `compare` also
+    **not** significant rather than producing a false positive, with one
+    warning that every pair is masked. `compare` also
     warns when the chosen test cannot reach `alpha` at the given seed count for
     the method pairs it corrects over (e.g. Wilcoxon with very few seeds, or
     with 6 seeds and 3 methods). Use several seeds for meaningful significance.
