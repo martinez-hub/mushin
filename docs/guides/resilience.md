@@ -397,9 +397,12 @@ ds.attrs[
 ```
 
 For a fuller record, pass `capture_env=True` to write a complete dependency
-snapshot (`mushin_env.txt`, via `uv export`/`pip freeze`, falling back to an
-`importlib.metadata` dump) alongside the sweep. A snapshot that cannot be
-written is warned of, with the reason, and the sweep's results stand:
+snapshot alongside the sweep: `mushin_env.txt`, the packages installed in the
+environment of the Python running the sweep (`uv pip freeze` asked about that
+interpreter, else its own `pip freeze`, else an `importlib.metadata` dump),
+under a comment line naming the interpreter, its Python version and the tool.
+A snapshot that cannot be written is warned of, with the reason, and the
+sweep's results stand:
 
 ```python
 wf.run(..., working_dir="runs/experiment", capture_env=True)
