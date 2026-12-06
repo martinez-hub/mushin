@@ -1825,6 +1825,10 @@ def _typed(value):
     "the template ++resume=..., which handed the task '...'"
 )
 @example(name="sample", values=[None], swept=False)
+@example(name="sample", values=[0, False], swept=True).via(
+    "audit 12: advised `++sample=0,false`, which run() then refused, the "
+    "two being equal in Python"
+)
 def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     tmp_path, name, values, swept
 ):

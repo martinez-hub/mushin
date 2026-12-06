@@ -2191,6 +2191,14 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
         return None, "OmegaConf reads the string '???' as a missing value"
     if swept and len({combo_key({name: v}) for v in intended}) < len(intended):
         return None, "it repeats a value, which would collapse two cells into one"
+    # run() refuses such a sweep under any key (`_refuse_equal_in_python`),
+    # so the override advised for one would be refused once pasted.
+    alike = _equal_in_python(intended) if swept else []
+    if alike:
+        return None, (
+            f"{', '.join(map(repr, alike))} are equal in Python though written "
+            "differently, which a coordinate holds as one label"
+        )
     if (
         swept
         and any(v is None for v in intended)
