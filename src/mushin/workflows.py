@@ -4370,6 +4370,7 @@ class _TaskRunner:
     def __call__(self, cfg):
         from pathlib import Path
 
+        from ._packing import _cell_started
         from ._provenance import (
             NOT_WRITTEN,
             authored_config,
@@ -4555,6 +4556,10 @@ class _TaskRunner:
             # resolves the job's config in place, and a config read after
             # that holds every resolved `${oc.env:...}` value (#383).
             authored = authored_config(cfg)
+            # The cell's user code starts here, in this process: a later
+            # cell's pin_gpu_round_robin in the same process (a reused
+            # worker) cannot tell whether this one started CUDA's driver.
+            _cell_started()
             self.pre_task(cfg)
             if rc.is_resume:
                 # pre_task may stage a checkpoint into the cell dir (the
