@@ -425,5 +425,6 @@ Other ways to do better:
   job, then sweep with `launcher="joblib"` and `pin_gpu_round_robin`, as the
   [packing guide](packing.md#a-sweep-inside-one-slurm-allocation) shows. That
   suits a sweep of at most `n_jobs` cells, since each cell needs a fresh
-  process to pin its GPU; for more, the same guide's Ray launcher shares GPUs
-  without that limit.
+  process to pin its GPU and a joblib worker runs a later cell once its own
+  has ended (the guide says when that still happens); for more, the same
+  guide's Ray launcher shares GPUs without that limit.
