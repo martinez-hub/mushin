@@ -167,6 +167,22 @@ def test_values_equal_in_python_are_refused_as_a_repeat(tmp_path, values, dry_ru
     assert not (tmp_path / "s").exists()
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_an_axis_of_no_value_is_refused(tmp_path, dry_run):
+    """A sweep needs at least one value (a filtered list that came out
+    empty sweeps none): run() says so, naming the key.
+
+    Regression: found in an audit of the zen wrapper. run() wrote the axis
+    as `+x=choice()`, which Hydra refuses, so the run failed with a parse
+    error of an override the user never wrote."""
+    with pytest.raises(
+        ValueError, match=r"^`x` sweeps no value \(`multirun\(\[\]\)`\)"
+    ):
+        _Received().run(x=multirun([]), working_dir=tmp_path / "s", dry_run=dry_run)
+    assert CALLS == []
+    assert not (tmp_path / "s").exists()
+
+
 def test_values_equal_in_python_are_refused_in_a_raw_sweep(tmp_path):
     with pytest.raises(ValueError, match=r"True, 1\b"):
         _Received().run(overrides=["+x=True,1"], working_dir=tmp_path / "s")

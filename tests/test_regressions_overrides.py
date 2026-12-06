@@ -459,18 +459,137 @@ def _wrappers():
 def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
     """`zen_cfg` is no config field only when the task's wrapper is a `zen`
     (mushin's or hydra-zen's), which fills it with the whole config: then
-    the task runs; with any other wrapper, or none, run() refuses it before
-    launch as any parameter no override provides."""
+    the task runs. With no wrapper, each cell calls the task with the
+    config alone (`task(cfg)`), which a task of keywords only cannot take,
+    so run() refuses it before launch. Another wrapper calls the task as it
+    likes, so run() judges no parameter of it missing: this one passes the
+    fields by name, and the task's own error is the cell's."""
     wrap, fills = _wrappers()[wrapper]
     W = _with_zen_cfg(["a"], [False], 1)
+    wd = _fresh(tmp_path) / "s"
     run = lambda: W().run(  # noqa: E731
-        a=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"), task_fn_wrapper=wrap
+        a=multirun([1]), working_dir=str(wd), task_fn_wrapper=wrap
     )
     if fills:
         run()
-    else:
-        with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
+    elif wrapper == "none":
+        with pytest.raises(ValueError, match=r"`task_fn_wrapper=None`.*task\(cfg\)"):
             run()
+        assert not wd.exists()
+    else:
+        with pytest.raises(KeyError, match="zen_cfg"):
+            run()
+
+
+class _TakesTheConfig(MultiRunMetricsWorkflow):
+    """With no wrapper, its pre_task and task each take the job's config,
+    and its task returns the field it reads."""
+
+    @staticmethod
+    def pre_task(cfg):
+        assert cfg.lr in (1, 2)
+
+    @staticmethod
+    def task(cfg):
+        return dict(v=float(cfg.lr))
+
+
+def test_a_function_run_with_no_wrapper_takes_the_config(tmp_path):
+    """With `task_fn_wrapper=None` and `pre_task_fn_wrapper=None`, each cell
+    calls the task and pre_task with the job's config alone (`task(cfg)`):
+    a parameter they take is the config, not a field of it.
+
+    Regression: found in an audit of the zen wrapper. run() judged their
+    parameters as zen fills them, by name from the config's fields, and
+    refused this sweep before launch as missing a field `cfg` ("the task
+    requires parameter(s) 'cfg'"), pre_task's as the task's."""
+    wf = _TakesTheConfig()
+    wf.run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "s"),
+        task_fn_wrapper=None,
+        pre_task_fn_wrapper=None,
+    )
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("which", ["task", "pre_task"])
+def test_a_function_run_with_no_wrapper_must_take_the_config(tmp_path, which):
+    """With no wrapper, a function that cannot take the config alone (it
+    takes keywords only, or requires two arguments) failed every cell after
+    launch; run() refuses it before, naming the function and its wrapper's
+    keyword."""
+
+    def two(a, b):
+        return dict(v=0.0)
+
+    W = type(
+        "W",
+        (_TakesTheConfig,),
+        {which: staticmethod(two)},
+    )
+    wd = _fresh(tmp_path) / "s"
+    keyword = f"{which}_fn_wrapper"
+    label = "the task" if which == "task" else "pre_task"
+    with pytest.raises(ValueError, match=rf"`{keyword}=None`, {label} is called"):
+        W().run(lr=multirun([1]), working_dir=str(wd), **{keyword: None})
+    assert not wd.exists()
+
+
+def test_a_wrapper_of_ones_own_may_supply_a_parameter(tmp_path):
+    """A wrapper other than `zen` calls the task as it likes: one that hands
+    the task a parameter no config field holds (a logger it makes) runs.
+
+    Regression: found in an audit of the zen wrapper. run() refused it
+    before launch as missing that parameter, as if zen called the task."""
+
+    def with_logger(task):
+        def call(cfg):
+            return task(lr=cfg.lr, logger=[])
+
+        return call
+
+    class Logs(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr, logger):
+            logger.append(lr)
+            return dict(v=float(lr), logged=float(len(logger)))
+
+    wf = Logs()
+    wf.run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "s"),
+        task_fn_wrapper=with_logger,
+    )
+    assert wf.to_xarray()["logged"].values.tolist() == [1.0, 1.0]
+
+
+def test_a_parameter_pre_task_requires_is_named_as_its(tmp_path):
+    """A parameter no field or override provides is named as that of the
+    function that requires it: pre_task's was refused as the task's."""
+
+    class Seeds(MultiRunMetricsWorkflow):
+        @staticmethod
+        def pre_task(seed):
+            pass
+
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    with pytest.raises(ValueError, match=r"^pre_task requires parameter\(s\) 'seed'"):
+        Seeds().run(lr=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"))
+
+    class Both(Seeds):
+        @staticmethod
+        def task(lr, steps):
+            return dict(v=float(lr))
+
+    with pytest.raises(
+        ValueError,
+        match=r"^the task and pre_task require parameter\(s\) 'seed', 'steps'",
+    ):
+        Both().run(lr=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"))
 
 
 # --- a task parameter named like one of DictConfig's methods ------------------------

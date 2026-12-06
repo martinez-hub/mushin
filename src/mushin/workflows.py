@@ -1505,13 +1505,27 @@ def _zen_of(wrapper, fn, prepare) -> Any:
     return None
 
 
-def _whole_config_parameter(wrapper, fn, prepare) -> str | None:
-    """The parameter of ``fn`` that ``wrapper`` fills with the whole job
-    config rather than one of its fields: `zen`'s ``zen_cfg``
-    (``Zen.CFG_NAME``), when ``wrapper`` makes a ``Zen`` of ``fn``
-    (`_zen_of`). None for no wrapper, or for any other."""
-    wrapped = _zen_of(wrapper, fn, prepare)
-    return None if wrapped is None else getattr(wrapped, "CFG_NAME", None)
+def _refuse_unwrapped_call(label: str, fn, keyword: str) -> None:
+    """Refuse ``fn`` (``label``: the task, or pre_task) run with no wrapper
+    (``keyword``, its ``task_fn_wrapper`` or ``pre_task_fn_wrapper``, None)
+    when its signature cannot take the one call each cell makes of it: with
+    the job's config alone, ``fn(cfg)`` (and ``mushin_resume``, which run()
+    passes a task that takes it). Every cell would fail so, after launch."""
+    try:
+        sig = _task_signature(fn)[0]
+    except (TypeError, ValueError):  # no signature to read: let the call say
+        return
+    params = [p for name, p in sig.parameters.items() if name != "mushin_resume"]
+    try:
+        sig.replace(parameters=params).bind(None)
+    except TypeError as error:
+        raise ValueError(
+            f"with `{keyword}=None`, {label} is called with the job's config "
+            f"alone (`{label.removeprefix('the ')}(cfg)`), which its signature "
+            f"does not take: {error}. Give it one parameter for the config, or "
+            f"leave `{keyword}` at its default (`zen`), which passes the "
+            "config's fields by name."
+        ) from None
 
 
 def _positional_only_params(fn) -> dict[str, bool]:
@@ -1581,7 +1595,7 @@ def _reads_any_field(wrapper, fn, prepare) -> bool:
     """Whether ``fn``, called as ``wrapper`` calls it, can read or write any
     field of the job's config, not only those its signature names: under a
     `zen` (`_zen_of`), when ``fn`` takes the whole config (``zen_cfg``,
-    `_whole_config_parameter`) or the zen has a ``pre_call``
+    the zen's ``CFG_NAME``) or the zen has a ``pre_call``
     (`_has_pre_call`); under no wrapper or any other, always, since it calls
     ``fn`` as it likes. A cell runs ``pre_task`` on the config the task then
     reads, so one that can write any field may hand the task an override
@@ -6384,7 +6398,11 @@ class BaseWorkflow:
             one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
             ...) the config's value, not that method. hydra-zen's ``zen``
             may still be passed. Specify `None` for no wrapper to be
-            applied.
+            applied: each cell then calls the task with the job's config
+            alone (``task(cfg)``), which run() checks the task can take.
+            Before launch, run() refuses a parameter of the task that no
+            field or override provides only under a ``zen``; another
+            wrapper calls the task as it likes.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
@@ -6877,6 +6895,14 @@ class BaseWorkflow:
                 # on the group's key is refused below).
                 prefix = "++"
 
+            if isinstance(v, multirun) and not v:
+                # Hydra's `choice()` takes no empty sweep: the run failed with
+                # a parse error of an override run() wrote (`+v=choice()`),
+                # the user never did, a dry run too.
+                raise ValueError(
+                    f"`{k}` sweeps no value (`multirun([])`): a sweep needs at "
+                    "least one. Give it the values to sweep, or leave the key out."
+                )
             if isinstance(v, multirun):
                 # A repeated axis value cannot form a well-defined coordinate:
                 # two cells would share a combo key (silently collapsing to the
@@ -6982,7 +7008,9 @@ class BaseWorkflow:
             provided.add(o.split("=", 1)[0].lstrip("+~").split(".", 1)[0])
         if jobdir:
             provided.add(jobdir)
-        unprovided: set[str] = set()
+        # Each parameter no field or override provides, with the functions
+        # (the task, pre_task) that require it.
+        unprovided: dict[str, list[str]] = {}
         # The heads of the overrides, without the base config's fields.
         overridden = {k.split(".", 1)[0] for k in workflow_overrides} | {
             o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] for o in overrides or []
@@ -7027,6 +7055,12 @@ class BaseWorkflow:
                 task_reads,
             ),
         ):
+            if wrapper is None and fn is not None:
+                _refuse_unwrapped_call(
+                    label,
+                    fn,
+                    "task_fn_wrapper" if label == "the task" else "pre_task_fn_wrapper",
+                )
             needed = _required_params(fn) - provided
             positional = _positional_only_params(fn)
             wrapped = _zen_of(wrapper, fn, prepare) if positional else None
@@ -7081,12 +7115,22 @@ class BaseWorkflow:
                     )
                 needed -= set(positional)
             if needed:
-                # zen's `zen_cfg` receives the whole config, not a field of
-                # it. Asked of the wrapper only for a parameter otherwise
+                # Asked of the wrapper only for a parameter otherwise
                 # unprovided: wrapping is the launch's, and a dry run's
                 # preview does not wrap.
-                needed.discard(_whole_config_parameter(wrapper, fn, prepare))
-            unprovided |= needed
+                zen_of = _zen_of(wrapper, fn, prepare)
+                if zen_of is None:
+                    # No wrapper, or another than `zen`, calls the function
+                    # as it likes (with no wrapper, with the job's config:
+                    # `task(cfg)`), so its parameters are not the config's
+                    # fields, and none is missing for want of one. They
+                    # were all refused as missing, though the run was sound.
+                    needed = set()
+                else:
+                    # zen's `zen_cfg` receives the whole config, not a field.
+                    needed.discard(getattr(zen_of, "CFG_NAME", None))
+            for name in needed:
+                unprovided.setdefault(name, []).append(label)
         missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
@@ -7105,8 +7149,16 @@ class BaseWorkflow:
                 if plain
                 else ""
             )
+            # The function that requires them, as the user wrote it: a
+            # pre_task's own was refused as "the task"'s.
+            labels = {label for m in missing for label in unprovided[m]}
+            who = (
+                "the task and pre_task require"
+                if len(labels) > 1
+                else f"{labels.pop()} requires"
+            )
             raise ValueError(
-                f"the task requires parameter(s) {names} that are not provided "
+                f"{who} parameter(s) {names} that are not provided "
                 f"by the base config or any override. {how}".rstrip()
                 + "".join(f" {a}" for a in advice if a)
             )
@@ -10245,7 +10297,11 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
             ...) the config's value, not that method. hydra-zen's ``zen``
             may still be passed. Specify `None` for no wrapper to be
-            applied.
+            applied: each cell then calls the task with the job's config
+            alone (``task(cfg)``), which run() checks the task can take.
+            Before launch, run() refuses a parameter of the task that no
+            field or override provides only under a ``zen``; another
+            wrapper calls the task as it likes.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
