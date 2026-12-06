@@ -6486,6 +6486,9 @@ class BaseWorkflow:
             if (
                 prefix
                 and k.partition("@")[0] not in groups
+                # A path (`model/encoder`, `hydra/launcher`) names a group,
+                # found among the run's groups or not.
+                and "/" not in k.partition("@")[0]
                 and k.split(".", 1)[0] != "hydra"
                 and composes_more
             ):
