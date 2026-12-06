@@ -460,6 +460,10 @@ def test_metric_symlink_outside_root_skipped(tmp_path):
     out = _get_metrics(root / "exp", root=root)
     assert "metrics" in out["per_run"][0]  # in-root metric still read
     assert "leak_metrics" not in out["per_run"][0]  # escaping symlink refused
+    # ... and named, with why, rather than read as a file the run lacks
+    assert out["unreadable"]["0"]["leak_metrics.pt"] == (
+        "a symlink leads it out of the server's root (--root), so it is not read"
+    )
 
 
 def test_get_failures_reads_no_cell_a_symlink_leads_out_of_root(tmp_path):
