@@ -312,6 +312,39 @@ def test_a_pre_call_that_writes_args_fills_a_positional_only_parameter(tmp_path,
     assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
 
 
+@pytest.mark.parametrize("given", ["config", "keyword", "raw override"])
+def test_an_args_interpolation_hands_a_positional_only_parameter_its_override(
+    tmp_path, given
+):
+    """`_args_=["${x}"]` reads `x` when the job's config resolves, so `x=`
+    reaches the positional-only `x` through it, whether `_args_` comes from
+    the base config, a `run()` keyword or a raw override."""
+    config = {"x": 0, "seed": 0}
+    kw: dict = {}
+    if given == "config":
+        config["_args_"] = ["${x}"]
+    elif given == "keyword":
+        kw["_args_"] = hydra_list(["${x}"])
+    else:
+        kw["overrides"] = ["+_args_=[${x}]"]
+    _PositionalOnly(OmegaConf.create(config)).run(
+        x=multirun([1, 2]), seed=multirun([0, 1]), working_dir=tmp_path, **kw
+    )
+    assert sorted(CALLS) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
+def test_an_override_beside_args_that_read_no_config_is_still_refused(tmp_path):
+    """`_args_` of literals hands the task none of `x=`'s values."""
+    with pytest.raises(ValueError, match="no cell would receive the value given"):
+        _PositionalOnly().run(
+            _args_=hydra_list([5]),
+            x=multirun([1, 2]),
+            seed=multirun([0, 1]),
+            working_dir=tmp_path / "s",
+        )
+    assert CALLS == []
+
+
 @pytest.mark.parametrize(
     "value",
     ["${", "a${", "${ab", "${}", "${a b}", "${a}${", "\\${a"],

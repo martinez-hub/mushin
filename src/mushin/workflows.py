@@ -54,6 +54,7 @@ from ._hydra import (
     launch,
     names_group,
     no_hydra_config,
+    reads_config,
     search_path_plugins,
     subdir_depth,
     sweep_dir,
@@ -1511,6 +1512,31 @@ def _has_pre_call(wrapped: Any) -> bool:
     if isinstance(wrapped, Zen):
         return bool(wrapped._pre_calls)
     return getattr(wrapped, "pre_call", None) is not None
+
+
+def _args_read_config(
+    cfg: Any, workflow_overrides: Mapping[str, Any], overrides: Sequence[str]
+) -> bool:
+    """Whether the config's ``_args_``, as the base config (``cfg``), a
+    ``run()`` keyword or a raw override gives it, reads the config
+    (`reads_config`): ``_args_=["${x}"]`` hands a positional-only ``x`` the
+    value of an ``x=`` override, so such an override reaches the task."""
+    from omegaconf import OmegaConf
+
+    given: list[Any] = []
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if isinstance(base, dict) and "_args_" in base:
+        given.append(base["_args_"])
+    given.extend(v for k, v in workflow_overrides.items() if k == "_args_")
+    given.extend(
+        o.split("=", 1)[1]
+        for o in overrides
+        if "=" in o and o.split("=", 1)[0].lstrip("+~") == "_args_"
+    )
+    return any(reads_config(value) for value in given)
 
 
 def _named_params(fn) -> set[str]:
@@ -6670,6 +6696,9 @@ class BaseWorkflow:
         overridden = {k.split(".", 1)[0] for k in workflow_overrides} | {
             o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] for o in overrides or []
         }
+        args_read_config = "_args_" in provided and _args_read_config(
+            self.eval_task_cfg, workflow_overrides, overrides or []
+        )
         task, pre_task = getattr(self, "task", None), getattr(self, "pre_task", None)
         for fn, wrapper, prepare, label, other in (
             (task, task_fn_wrapper, _prepare_task, "the task", pre_task),
@@ -6683,8 +6712,9 @@ class BaseWorkflow:
                 # `_args_` alone, so an override of a name counted as one,
                 # and `_args_` never did. Not refused under a `pre_call`,
                 # which runs before `_args_` is read and may write it from
-                # a field (`_has_pre_call`).
-                if not _has_pre_call(wrapped):
+                # a field (`_has_pre_call`), nor where `_args_` reads the
+                # config (`["${x}"]`), which hands it an override's value.
+                if not _has_pre_call(wrapped) and not args_read_config:
                     _refuse_positional_only(
                         label,
                         positional,

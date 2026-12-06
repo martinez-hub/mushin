@@ -1499,6 +1499,21 @@ def _reads_config(text: str) -> bool:
     return False
 
 
+def reads_config(value: Any) -> bool:
+    """Whether ``value``, unresolved, reads the config it is resolved in
+    (`_reads_config`): a string, or any string in a list or dict, as a
+    config or an override holds it (``["${x}"]``)."""
+    from collections.abc import Iterable, Mapping
+
+    if isinstance(value, str):
+        return _reads_config(value)
+    if isinstance(value, Mapping):
+        return any(reads_config(item) for item in value.values())
+    if isinstance(value, Iterable) and not isinstance(value, bytes):
+        return any(reads_config(item) for item in value)
+    return False
+
+
 def _shaped(shape: Any, mark: str) -> Any:
     """``mark`` in each leaf of ``shape`` (`_shape`: a dict, or a list, of
     the keys or elements a default holds, nested), or ``mark`` itself where
