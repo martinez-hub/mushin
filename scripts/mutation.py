@@ -20,6 +20,12 @@ mutmut configuration of each, and the report that names new survivors.
     python scripts/mutation.py restore --previous DIR
         Put the previous run's mutmut state (``DIR/mutants``) in place.
 
+    python scripts/mutation.py run LEG --cap-minutes M --grace-minutes G -- COMMAND
+        Run COMMAND (mutmut) in a process group of its own, interrupt the
+        group at M minutes as Ctrl-C would, and kill it G minutes later if it
+        has not stopped. A leg stopped at its cap succeeds; one that ends
+        before it exits with its command's status.
+
     python scripts/mutation.py report LEG --previous DIR --out DIR
         Read mutmut's verdicts (``mutmut results``) and each survivor's diff
         (``mutmut show``), write ``survivors.json`` and a Markdown summary to
@@ -46,6 +52,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from collections import Counter
@@ -529,6 +536,112 @@ def report(leg: str, previous_dir: Path, out_dir: Path) -> None:
     print(summary)
 
 
+#: What the kernel's log says when it ends a process (its OOM killer above
+#: all): a SIGKILL that no process of the run sent shows there.
+_KERNEL_KILL = re.compile(r"out of memory|oom-kill|killed process", re.IGNORECASE)
+
+
+def _signal_group(pgid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass  # every process of the group has exited
+
+
+def _kernel_kills() -> list[str]:
+    """The lines of the kernel's log that record a process it ended, or one
+    line saying the log could not be read (Ubuntu lets only root read it;
+    GitHub's runners give sudo without a password)."""
+    for command in (["sudo", "-n", "dmesg", "--ctime"], ["dmesg", "--ctime"]):
+        try:
+            out = subprocess.run(
+                command, capture_output=True, text=True, timeout=30, check=True
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        return [line for line in out.splitlines() if _KERNEL_KILL.search(line)]
+    return ["(the kernel's log could not be read)"]
+
+
+def run_capped(command: list[str], cap_s: float, grace_s: float, leg: str) -> int:
+    """Run ``command``, interrupting it at ``cap_s`` seconds as Ctrl-C
+    would; return the status the step exits with.
+
+    The command runs in a process group of its own, and the interrupt goes
+    to the whole group, as `timeout` sent it: mutmut stops on it, keeping
+    every verdict it saved, and its workers ignore it. A run stopped there
+    succeeds whatever status its command then ends with, since mutmut wrote
+    each verdict as it got it and the report step reads them back; how the
+    command ended is printed with a warning, and with what the kernel's log
+    says of any process it killed. A command still running ``grace_s``
+    seconds after the interrupt is killed, and the step fails: mutmut no
+    longer stops on an interrupt. A command that ends before the cap exits
+    the step with its own status (128 + N for one killed by signal N, as a
+    shell reports it).
+
+    `timeout -s INT 300m mutmut run`, which this replaces, told the cap from
+    the command's end only by its exit status: 124, except where its
+    command died of SIGKILL, when it was 137. The first leg to reach the cap
+    (views, 2026-12-05) stopped cleanly, then its `uv` died of a SIGKILL
+    whose sender its log does not show (the leg run locally and stopped at
+    its cap ended with 124), and the leg failed though its verdicts were
+    saved. Run in its own group, the command cannot take this
+    process down with it either.
+
+    Signals this process gets (the runner's SIGINT, then SIGTERM, when the
+    job is cancelled) are passed on to the group, as `timeout` passed them,
+    since the group no longer gets them with this process's."""
+    proc = subprocess.Popen(command, start_new_session=True)
+
+    def forward(signum, frame):
+        _signal_group(proc.pid, signal.Signals(signum))
+
+    held = {sig: signal.signal(sig, forward) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        return _wait_capped(proc, cap_s, grace_s, leg)
+    finally:
+        for sig, handler in held.items():
+            signal.signal(sig, handler)
+
+
+def _wait_capped(proc: subprocess.Popen, cap_s: float, grace_s: float, leg: str) -> int:
+    try:
+        status = proc.wait(timeout=cap_s)
+    except subprocess.TimeoutExpired:
+        pass
+    else:
+        return status if status >= 0 else 128 - status
+    _signal_group(proc.pid, signal.SIGINT)
+    try:
+        status = proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        _signal_group(proc.pid, signal.SIGKILL)
+        proc.wait()
+        print(
+            f"::error::Leg {leg} did not stop within {grace_s:g}s of the "
+            f"interrupt at its time cap, and was killed."
+        )
+        return 1
+    print(
+        f"::notice::Leg {leg} stopped at its time cap; the next run goes on from here."
+    )
+    if status != 0:
+        how = (
+            f"was killed by {signal.Signals(-status).name}"
+            if status < 0
+            else f"exited with status {status}"
+        )
+        print(
+            f"::warning::After the interrupt at leg {leg}'s time cap, its "
+            f"command {how}. The verdicts mutmut saved stand; the report "
+            f"step reads them."
+        )
+        kills = _kernel_kills()
+        print("The kernel's log on the processes it killed:")
+        print("\n".join(kills) if kills else "(none)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -549,7 +662,24 @@ def main(argv: list[str] | None = None) -> None:
     bodies.add_argument("--out", type=Path, required=True)
     bodies.add_argument("--note", default="")
     bodies.add_argument("reports", type=Path, nargs="*")
+    run = commands.add_parser("run", help="run a leg's mutmut, capped in time")
+    run.add_argument("leg", choices=sorted(LEGS))
+    run.add_argument("--cap-minutes", type=float, required=True)
+    run.add_argument("--grace-minutes", type=float, required=True)
+    # What follows `--` is the command `run` runs, cut off before parsing:
+    # argparse's REMAINDER, after a positional, takes the options too.
+    argv = sys.argv[1:] if argv is None else list(argv)
+    command = argv[argv.index("--") + 1 :] if "--" in argv else []
+    argv = argv[: argv.index("--")] if "--" in argv else argv
     args = parser.parse_args(argv)
+    if args.command == "run":
+        if not command:
+            parser.error("run: name the command after --")
+        sys.exit(
+            run_capped(
+                command, args.cap_minutes * 60, args.grace_minutes * 60, args.leg
+            )
+        )
     if args.command == "legs":
         print(legs_json(args.only))
     elif args.command == "config":

@@ -21,8 +21,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from collections import Counter
 from functools import cache
 from pathlib import Path
@@ -735,6 +737,210 @@ def test_the_state_is_restored_only_from_main_and_outlives_a_missed_week():
     # Longer than two weekly runs apart, so one failed week loses nothing.
     assert save["with"]["retention-days"] >= 15
     assert save["with"]["path"] == "mutation-state/"
+
+
+def test_mutmut_runs_capped_with_time_left_for_the_report():
+    """The run step stops mutmut at its cap through the script, and the cap,
+    its grace period and the steps after it fit in the job's time: GitHub
+    stops a job at its `timeout-minutes`, and a job stopped there saves
+    neither the state nor the report."""
+    mutate = _workflow()["jobs"]["mutate"]
+    [step] = [s for s in mutate["steps"] if s.get("name") == "Run mutmut"]
+    words = shlex.split(step["run"].replace("${{ matrix.leg }}", "LEG"))
+    assert words[:4] == ["python3", "scripts/mutation.py", "run", "LEG"]
+    cut = words.index("--")
+    assert words[cut + 1 :] == [
+        "uv",
+        "run",
+        "--no-sync",
+        "--with",
+        "$MUTMUT",
+        "mutmut",
+        "run",
+    ]
+    options = dict(zip(words[4:cut:2], words[5:cut:2]))
+    cap, grace = float(options["--cap-minutes"]), float(options["--grace-minutes"])
+    # Fifteen minutes for the steps after it: the report runs `mutmut show`
+    # once per survivor, and the upload.
+    assert cap + grace + 15 <= mutate["timeout-minutes"]
+
+
+_posix = pytest.mark.skipif(
+    sys.platform == "win32", reason="the capped run uses POSIX process groups"
+)
+
+#: A cap the stand-in commands below are well past starting within, even on a
+#: loaded runner, and one they are not reached by.
+_CAP_S, _NO_CAP_S = 2.0, 120.0
+
+#: SIGKILL's number, which is 9 on every POSIX system. Windows' `signal` has
+#: no SIGKILL, and the tests below skip there, but pytest builds their
+#: parameters while collecting this file on Windows too.
+_SIGKILL = 9
+
+
+def _stand_in(body: str) -> list[str]:
+    return [sys.executable, "-c", "import os, signal, sys, time\n" + body]
+
+
+@_posix
+@pytest.mark.parametrize(
+    ("body", "status"),
+    [
+        ("sys.exit(0)", 0),
+        ("sys.exit(3)", 3),
+        ("os.kill(os.getpid(), signal.SIGKILL)", 128 + _SIGKILL),
+    ],
+    ids=["passes", "fails", "killed"],
+)
+def test_a_run_that_ends_before_its_cap_ends_with_its_commands_status(
+    body, status, capsys
+):
+    script = _script()
+    assert script.run_capped(_stand_in(body), _NO_CAP_S, 1.0, "views") == status
+    assert "time cap" not in capsys.readouterr().out
+
+
+@_posix
+@pytest.mark.parametrize(
+    ("on_interrupt", "how"),
+    [
+        ("sys.exit(0)", None),
+        ("sys.exit(5)", "exited with status 5"),
+        ("os.kill(os.getpid(), signal.SIGKILL)", "was killed by SIGKILL"),
+    ],
+    ids=["stops", "stops-failing", "killed-stopping"],
+)
+def test_a_run_stopped_at_its_cap_succeeds_however_its_command_ends(
+    on_interrupt, how, capsys, monkeypatch
+):
+    """mutmut writes each verdict as it gets it, so a leg interrupted at its
+    cap has saved its work however its process ends then; the step says how
+    it ended, and what the kernel's log says of a process it killed.
+    Regression: the views leg, the first to reach the cap (2026-12-05),
+    stopped cleanly and then failed: its `uv` died of SIGKILL, and
+    `timeout`, which ran it, exits 137 rather than 124 for a command that
+    dies so after the cap."""
+    script = _script()
+    monkeypatch.setattr(script, "_kernel_kills", lambda: ["[k] Killed process 7"])
+    body = (
+        "def stop(signum, frame):\n"
+        f"    {on_interrupt}\n"
+        "signal.signal(signal.SIGINT, stop)\n"
+        "time.sleep(60)\n"
+        "sys.exit(9)\n"
+    )
+    assert script.run_capped(_stand_in(body), _CAP_S, 30.0, "views") == 0
+    out = capsys.readouterr().out
+    assert "::notice::Leg views stopped at its time cap" in out
+    if how is None:
+        assert "::warning::" not in out and "Killed process" not in out
+    else:
+        assert f"its command {how}" in out
+        assert "[k] Killed process 7" in out
+
+
+@_posix
+def test_a_run_that_does_not_stop_at_its_cap_is_killed_and_fails(tmp_path, capsys):
+    pid_file = tmp_path / "pid"
+    body = (
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+        "time.sleep(60)\n"
+    )
+    script = _script()
+    assert script.run_capped(_stand_in(body), _CAP_S, 0.5, "views") == 1
+    assert "::error::Leg views did not stop within 0.5s" in capsys.readouterr().out
+    with pytest.raises(ProcessLookupError):  # killed, and reaped
+        os.kill(int(pid_file.read_text()), 0)
+
+
+@_posix
+def test_the_interrupt_at_the_cap_reaches_every_process_of_the_command(tmp_path):
+    """mutmut runs under `uv run`, which passes on no first interrupt to a
+    child in its own process group (a terminal's Ctrl-C reaches both), so
+    the interrupt goes to the group: here a child of the command stops on
+    it, and the command waits for that child."""
+    marker = tmp_path / "child-stopped"
+    child = (
+        "def stop(signum, frame):\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGINT, stop)\n"
+        "time.sleep(60)\n"
+    )
+    body = (
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "import subprocess\n"
+        f"sys.exit(subprocess.run({_stand_in(child)!r}).returncode)\n"
+    )
+    assert _script().run_capped(_stand_in(body), _CAP_S, 30.0, "views") == 0
+    assert marker.exists()
+
+
+@_posix
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_the_runners_signals_reach_the_command(tmp_path, sig):
+    """Cancelling a job sends its step SIGINT, then SIGTERM; the command,
+    in a process group of its own, gets them through the script, as it got
+    them through `timeout`, and its status is the step's."""
+    ready, got = tmp_path / "ready", tmp_path / "got"
+    body = (
+        "def stop(signum, frame):\n"
+        f"    open({str(got)!r}, 'w').write(str(signum))\n"
+        "    sys.exit(4)\n"
+        "signal.signal(signal.SIGINT, stop)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "scripts" / "mutation.py"), "run", "views"]
+        + ["--cap-minutes", "2", "--grace-minutes", "1", "--", *_stand_in(body)]
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        proc.send_signal(sig)
+        assert proc.wait(timeout=60) == 4
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert got.read_text() == str(int(sig))
+
+
+def test_the_run_command_needs_a_command_after_the_options(capsys):
+    with pytest.raises(SystemExit) as caught:
+        _script().main(["run", "views", "--cap-minutes", "1", "--grace-minutes", "1"])
+    assert caught.value.code == 2
+    assert "name the command after --" in capsys.readouterr().err
+
+
+def test_the_kernel_log_is_searched_for_the_processes_it_killed(monkeypatch):
+    script = _script()
+    log = "\n".join(
+        [
+            "[Sat Dec  5 20:38:30 2026] python3 invoked oom-killer: gfp_mask=0x140cca",
+            "[Sat Dec  5 20:38:30 2026] Out of memory: Killed process 4242 (uv)",
+            "[Sat Dec  5 20:38:31 2026] eth0: link up",
+        ]
+    )
+
+    def fake_run(command, **kwargs):
+        assert command[-2:] == ["dmesg", "--ctime"]
+        return subprocess.CompletedProcess(command, 0, stdout=log)
+
+    monkeypatch.setattr(script.subprocess, "run", fake_run)
+    assert script._kernel_kills() == log.splitlines()[:2]
+
+    def unreadable(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(script.subprocess, "run", unreadable)
+    assert script._kernel_kills() == ["(the kernel's log could not be read)"]
 
 
 def test_the_trampoline_module_was_checked_with_the_pinned_mutmut():
