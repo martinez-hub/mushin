@@ -45,8 +45,10 @@ _SECRET_WORDS = frozenset(
 )
 # Two words that name a secret together (`api_key`, `apiKey`, `private_key`).
 _SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key")})
-# A key ending in `token` names one (`hf_token`, `AUTH_TOKEN`), but a
-# tokenizer's special tokens are named so too (`pad_token: "<pad>"`).
+# The word `token` names a credential wherever it stands in a key
+# (`hf_token`, `AUTH_TOKEN`, `access_token_value`), but a tokenizer's special
+# tokens are named so too, after the token they stand for (`pad_token: "<pad>"`,
+# `eos_token_id`).
 _SPECIAL_TOKENS = frozenset(
     {"pad", "eos", "bos", "unk", "sep", "cls", "mask", "stop", "start", "end"}
 )
@@ -508,16 +510,21 @@ def _key_words(key: str) -> list[str]:
 
 def _secret_key(key: Any) -> bool:
     """Whether config key ``key`` names a secret: one of its words is a
-    secret word, two of them name one together, or it ends in ``token``
-    (``hf_token``), but for a tokenizer's special token (``eos_token``)."""
+    secret word, two of them name one together, or one is ``token``
+    (``hf_token``, ``access_token_value``), but for a tokenizer's special
+    token (``eos_token``, ``pad_token_id``)."""
     words = _key_words(str(key))
     if any(w in _SECRET_WORDS for w in words):
         return True
     if any(pair in _SECRET_PAIRS for pair in pairwise(words)):
         return True
-    if words and words[-1] == "token":
-        return len(words) == 1 or words[-2] not in _SPECIAL_TOKENS
-    return False
+    # Anywhere in the key, not only at its end: `access_token_value` holds a
+    # credential as surely as `access_token` does, and was redacted while
+    # `token` was matched as text.
+    return any(
+        word == "token" and (i == 0 or words[i - 1] not in _SPECIAL_TOKENS)
+        for i, word in enumerate(words)
+    )
 
 
 class UnreadableConfig:

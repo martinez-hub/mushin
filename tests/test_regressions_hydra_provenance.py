@@ -59,8 +59,8 @@ def _any_case(word: str) -> st.SearchStrategy[str]:
 
 _plain_words = st.lists(st.text("bcdfg", min_size=1, max_size=3), max_size=1)
 
-# A key the record redacts: a secret word, in any case, a whole word of the
-# key between plain ones; or `token`, ending it.
+# A key the record redacts: a secret word, or `token`, in any case, a whole
+# word of the key between plain ones.
 _secret_keys = st.one_of(
     st.builds(
         lambda pre, sep, word, suf: sep.join([*pre, word, *suf]),
@@ -70,10 +70,11 @@ _secret_keys = st.one_of(
         _plain_words,
     ),
     st.builds(
-        lambda pre, sep, word: sep.join([*pre, word]),
+        lambda pre, sep, word, suf: sep.join([*pre, word, *suf]),
         _plain_words,
         st.sampled_from("_-"),
         _any_case("token"),
+        _plain_words,
     ),
 )
 
@@ -162,7 +163,8 @@ def _secret_key(key) -> bool:
             for w in words
         )
         or ("api", "key") in itertools.pairwise(words)
-        or words[-1:] == ["token"]
+        # Plain words are never a special token's name (`eos_token`).
+        or "token" in words
     )
 
 

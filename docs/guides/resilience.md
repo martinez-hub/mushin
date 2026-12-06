@@ -387,8 +387,8 @@ task that stayed on the CPU, so `diff` against such a sweep reports a device
 change once. A cell killed during its task keeps the view its process had
 before the task, and one whose record cannot be rewritten after its task keeps
 it too, with a warning naming the file. A value is secret-looking when a word
-of its key names a secret (`api_key`, `hf_token`, `db_password`,
-`Authorization`; whole words, so `max_tokens`, `tokenizer`, `author` and a
+of its key names a secret (`api_key`, `hf_token`, `access_token_value`,
+`db_password`, `Authorization`; whole words, so `max_tokens`, `tokenizer`, `author` and a
 tokenizer's `eos_token` are kept) or when it is shaped like a provider token
 (`sk-...`, `hf_...`, `ghp_...`) at the start of a word. A config that cannot
 be read as one is recorded as `null`, and the record's own `error` says why. A record that

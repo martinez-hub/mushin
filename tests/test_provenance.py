@@ -1303,6 +1303,7 @@ def test_the_source_is_the_first_of_the_sweeps_own_code(tmp_path, monkeypatch):
         "tokenizer",
         "pad_token_id",
         "eos_token",
+        "eos_token_value",
         "author",
         "authority",
         "sort_key",
@@ -1330,6 +1331,11 @@ def test_a_key_holding_a_secret_word_inside_another_word_is_kept(key):
         "HF_TOKEN",
         "hfToken",
         "token",
+        # `token` before another word: found by review, these were kept
+        # while only a key ending in `token` was redacted.
+        "access_token_value",
+        "token_value",
+        "hfTokenValue",
         "client_secret",
         "db_password",
         "credentials",
