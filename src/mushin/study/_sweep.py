@@ -9,13 +9,13 @@ import errno
 import os
 import shutil
 import uuid
-import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Union
 
 # From the source module, not `mushin`, to avoid a circular import via
 # mushin/__init__.
+from mushin._console import warn_best_effort
 from mushin.workflows import MultiRunMetricsWorkflow, multirun
 
 TrainFn = Callable[[int], Union[str, "os.PathLike[str]"]]
@@ -155,8 +155,9 @@ def place_checkpoint(
             _clear(source)
         except OSError as error:
             # The checkpoint is in place; what is left is a second copy in
-            # the run's own dir, which costs disk space, not the result.
-            warnings.warn(
+            # the run's own dir, which costs disk space, not the result. So
+            # the notice never fails the cell, under `-W error` too.
+            warn_best_effort(
                 f"{what}'s checkpoint was copied to {str(dest)!r}, but its "
                 f"original {str(source)!r} could not be removed ({error}).",
                 stacklevel=2,

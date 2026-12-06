@@ -334,6 +334,34 @@ def test_a_source_that_cannot_be_removed_after_the_copy_warns(tmp_path, monkeypa
     assert src.read_text() == "whole checkpoint"
 
 
+def test_a_source_left_behind_does_not_fail_the_cell_under_w_error(
+    tmp_path, monkeypatch, caplog
+):
+    """Under ``-W error`` the notice is logged on the ``mushin`` logger, not
+    raised: the checkpoint is in place, so raising would fail a cell whose
+    result is whole.
+
+    Regression: a plain `warnings.warn` raised there and failed the cell."""
+    import logging
+    import warnings
+
+    run_dir, src, dest = _setup(tmp_path, "file")
+    _across_devices(monkeypatch)
+    real = _sweep._clear
+
+    def refuse(path):
+        if path == src.resolve():
+            raise PermissionError("read-only")
+        return real(path)
+
+    monkeypatch.setattr(_sweep, "_clear", refuse)
+    with warnings.catch_warnings(), caplog.at_level(logging.WARNING, "mushin"):
+        warnings.simplefilter("error")
+        place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert dest.read_text() == "whole checkpoint"
+    assert any("could not be removed" in r.getMessage() for r in caplog.records)
+
+
 def test_a_failed_rename_other_than_across_devices_is_raised(tmp_path, monkeypatch):
     run_dir, src, dest = _setup(tmp_path, "file")
     real = os.rename
