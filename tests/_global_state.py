@@ -221,6 +221,13 @@ LOGGING_ALLOWED: dict[str, Allowed] = {
         "jupyter_client's KernelManager in the notebook tests does",
         ("traitlets.log",),
     ),
+    "botocore": Allowed(
+        "botocore gives it a NullHandler when imported "
+        "(botocore/__init__.py), as the logging HOWTO tells a library to; "
+        "inspect_ai.log imports botocore, which the Inspect AI adapter "
+        "tests do",
+        ("botocore",),
+    ),
 }
 
 
