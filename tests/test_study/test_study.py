@@ -389,3 +389,121 @@ def test_a_misconfigured_comparison_is_refused_before_any_training(tmp_path):
             study.run()
     assert trained == []
     assert not (tmp_path / "run").exists()
+
+
+def _saves_here(name):
+    """Saves in the run's own directory (the current one while it runs)."""
+
+    def train(seed):
+        torch.manual_seed(hash((name, seed)) % 1000)
+        p = f"{name}_seed{seed}.pt"
+        torch.save(torch.nn.Linear(4, 3), p)
+        return p
+
+    return train
+
+
+def test_studies_given_no_working_dir_each_get_their_own(cleandir):
+    """Regression: with no `working_dir` every Study in a directory put its
+    checkpoints in `./study_checkpoints`, so a second overwrote the first's,
+    and `study.working_dir` named the current directory, not the sweep's."""
+    from pathlib import Path
+
+    studies = []
+    for _ in range(2):  # in one second, as often as not: the names still differ
+        study = Study(
+            {"m1": _saves_here("m1"), "m2": _saves_here("m2")},
+            load_fn=lambda p: torch.load(p, weights_only=False),
+            seeds=[0, 1],
+            data=_loader(),
+            num_classes=3,
+            test="welch",
+        )
+        study.run()
+        studies.append(study)
+
+    first, second = (Path(s.working_dir) for s in studies)
+    assert first != second
+    for study, wd in zip(studies, (first, second)):
+        assert wd.is_absolute()
+        assert wd.parent.parent == cleandir.resolve() / "multirun"
+        # The sweep ran there: its cells' dirs, and the checkpoints beside them.
+        assert (wd / "0" / ".hydra").is_dir()
+        for paths in study.checkpoints.values():
+            assert all(Path(p).parent == wd / "study_checkpoints" for p in paths)
+    assert not (cleandir / "study_checkpoints").exists()
+
+
+def test_a_fresh_working_dir_is_never_one_already_there(cleandir, monkeypatch):
+    from datetime import datetime
+
+    from mushin.study import _study
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 2, 3, 4, 5)
+
+    monkeypatch.setattr(_study, "datetime", _Frozen)
+    made = [_study._fresh_working_dir() for _ in range(3)]
+    day = cleandir.resolve() / "multirun" / "2026-01-02"
+    assert made == [day / "03-04-05", day / "03-04-05-1", day / "03-04-05-2"]
+    assert all(d.is_dir() for d in made)
+
+
+def test_resume_without_a_working_dir_is_refused_before_anything(cleandir):
+    """run() refuses it too, but only after Study had made a directory for
+    the checkpoints; a new directory would hold nothing to resume."""
+    import pytest
+
+    def train(seed):
+        raise AssertionError("trained before the resume was checked")
+
+    study = Study(
+        {"m": train},
+        load_fn=lambda p: p,
+        seeds=[0],
+        data=_loader(),
+        num_classes=3,
+        resume=True,
+    )
+    with pytest.raises(ValueError, match="`resume=True` requires `working_dir`"):
+        study.run()
+    assert study.working_dir is None
+    assert list(cleandir.iterdir()) == []
+
+
+def test_a_failed_study_names_the_directory_to_resume(cleandir):
+    import pytest
+
+    from mushin.benchmark import IncompleteSweepError
+
+    fail = {"now": True}
+
+    def flaky(seed):
+        if fail["now"] and seed == 1:
+            raise RuntimeError("boom")
+        return _saves_here("m")(seed)
+
+    kwargs = dict(
+        load_fn=lambda p: torch.load(p, weights_only=False),
+        seeds=[0, 1],
+        data=_loader(),
+        num_classes=3,
+        test="welch",
+        on_error="nan",
+    )
+    study = Study({"m": flaky, "n": _saves_here("n")}, **kwargs)
+    with pytest.raises(IncompleteSweepError) as raised:
+        study.run()
+    assert study.working_dir is not None
+    assert f"working_dir={study.working_dir!r}" in str(raised.value)
+
+    fail["now"] = False
+    resumed = Study(
+        {"m": flaky, "n": _saves_here("n")},
+        working_dir=study.working_dir,
+        resume=True,
+        **kwargs,
+    )
+    assert resumed.run().data.sizes == {"method": 2, "seed": 2}
