@@ -46,7 +46,7 @@ producing a false positive. That is exactly the same behavior as the torch path.
     is usually both the question you care about and the far larger uncertainty.
     A worked case in this repo's tests has a seed SD of `0.001` against an item
     SD of `1.0` (~1000x): the seed test returns `p = 5e-15` for a difference
-    whose item-level interval straddles 0 (`item_p = 0.23`, i.e. ~12% of
+    whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~12% of
     resampled eval sets reverse the winner).
 
     That is why `compare_llms` also runs a **paired item-level bootstrap** and
@@ -213,12 +213,12 @@ one genuinely better), so you can check the verdicts rather than trust them:
 ```
 SCENARIO 1 — the two models are IDENTICAL  (any gap here is luck)
 Mean score per model (recomputed from the per-sample scores):
-   gpt-4        50.8%  (5 epoch(s))
-   claude-3-5   46.0%  (5 epoch(s))
+   gpt-4                             50.8%  (5 epoch(s))
+   claude-3-5                        46.0%  (5 epoch(s))
 
 gpt-4 leads claude-3-5 by 4.8 points. Is that real?
    would a RE-RUN agree?          could be re-run noise (p=0.2484)
-   would OTHER QUESTIONS agree?   NOT established (p=0.2560, 95% CI [-3.6, +13.2] points includes 0)
+   would OTHER QUESTIONS agree?   NOT established (p=0.2560, 95% CI [-3.6, +13.2] points includes 0 — another question set could flip it)
    -> not a difference you can defend
 ```
 

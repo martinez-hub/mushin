@@ -52,6 +52,13 @@ examples/sweep_to_dataset.py:workflow
 ```
 
 The dict returned from `task` becomes the data variables in the output dataset.
+A task may return any mapping of metric names to values, or `None` to record no
+metric. Any other result (a bare number, a list, a pandas Series) fails its
+cell with a `TypeError` that says so: return one number as `{"score": value}`,
+and convert a Series with `.to_dict()`. A metric's name is its variable's in
+the dataset, so it cannot be the name of a swept parameter, which labels a
+coordinate: `to_xarray` refuses that, naming the metric (return it as
+`lr_out`, say), and keeps the cells' records for `mushin.show`.
 Any kwargs passed to `.run(...)` that are **not** wrapped in `multirun(...)` are
 treated as fixed overrides for every run.
 
@@ -181,15 +188,20 @@ no default to shape it, so a resolver that takes it as a dict fails there
 and the sweep is refused: give the config a default for it (a text hash
 also works where the field is untyped; on Hydra 1.4 a field a dataclass
 types, left `???` or None, takes no text).
+A `working_dir` that cannot be resolved otherwise (an unset environment
+variable) is refused too, before anything is written, naming why and the
+swept parameters it reads by a path: `${opt.lr}`, one given to `oc.select`
+or to a resolver of your own, or a swept group's choice that Hydra's
+`hydra` resolver reads (`${hydra:runtime.choices.model}`, a path under
+`hydra`). In a `working_dir`, `${hydra:runtime.cwd}` is the directory
+`run()` is called in, and a resolver of your own (a clock, one that makes
+the directory it names) is called once.
+
 To name each cell's directory after its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
-it is resolved in each job. One that cannot be resolved (an unset
-environment variable) is refused too, naming why and the swept parameters
-it reads by a path: `${opt.lr}`, one given to `oc.select` or to a
-resolver of your own, or a swept group's choice that Hydra's `hydra`
-resolver reads (`${hydra:runtime.choices.model}`, a path under `hydra`).
-`${hydra:runtime.cwd}` is the directory `run()` is called in, and a
-resolver of your own (a clock, one that makes the directory it names) is
-called once.
+it is resolved in each job's config, as Hydra resolves it, so `run()` does
+not check it before the launch. One that cannot be resolved (an unset
+environment variable) fails the launch, whatever `on_error` says, with
+OmegaConf's error, which names `hydra.sweep.subdir` and why.
 
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under
@@ -336,9 +348,13 @@ list of values, and every combination is one cell.
 - **Not supported:** continuous `interval(...)` syntax and adaptive sweeper
   plugins (Optuna/Nevergrad/Ax). Those sample points instead of forming a
   grid, which `to_xarray` cannot assemble; mushin raises a clear error rather
-  than producing an all-NaN dataset. To use a searcher, run it as a separate
-  step and feed the winners to a mushin grid; see
-  [Hyperparameter search](#hyperparameter-search). A `glob(...)` sweep of
+  than producing an all-NaN dataset. It refuses those sweepers before any job
+  runs, whether `sweeper=`, a `hydra/sweeper=` override or the config's
+  defaults list chooses one: each reads one number back from each job, where
+  a task returns a dict of metrics. (A `dry_run=True` preview composes no
+  sweeper, so it previews such a sweep; its run is refused.) To use a
+  searcher, run it as a separate step and feed the winners to a mushin grid;
+  see [Hyperparameter search](#hyperparameter-search). A `glob(...)` sweep of
   config-group options is not supported either; list the options instead.
 
 ## Using mushin alongside your experiment tracker

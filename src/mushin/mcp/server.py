@@ -352,6 +352,25 @@ def _recorded_job_num(hydra_yaml: Path) -> int | None:
     return num if isinstance(num, int) and not isinstance(num, bool) else None
 
 
+#: Why a file a symlink leads out of ``--root`` is not read, as a run's
+#: ``errors`` (and each tool's ``unreadable``) give it: the file is named, not
+#: where it leads, which is outside what the server shows.
+_OUTSIDE_ROOT = (
+    "a symlink leads it out of the server's root (--root), so it is not read"
+)
+
+
+def _reached_outside_root(names: list[str]) -> str:
+    """``names`` (files of a run, or a cell dir), said to lead out of
+    ``--root``: the start of a reason that goes on to say what is not
+    served because of it."""
+    verb = "is" if len(names) == 1 else "are"
+    return (
+        f"{' and '.join(names)} {verb} reached through a symlink out of the "
+        "server's root (--root), so not read"
+    )
+
+
 def _within_root(target: Path, root: Path | None) -> bool:
     """True if ``target`` (after resolving symlinks) is inside ``root``."""
     if root is None:
@@ -394,13 +413,25 @@ def _metrics_are_its_own(
     record (a plain Hydra run, or a sweep from before records) keeps its
     file. The record and hydra.yaml are read only within ``root``
     (resolving symlinks), as `_job_sort_key` reads them: one outside is not
-    read, and the metrics it would vouch for are not served (#409)."""
+    read, and the metrics it would vouch for are not served (#409), saying
+    so."""
     from mushin._sweep_io import judge_record
 
-    if not (
-        _within_root(run_dir / STATUS_FILE, root) and _within_root(hydra_yaml, root)
-    ):
-        return False, None, None, None
+    outside = [
+        f.relative_to(run_dir).as_posix()
+        for f in (run_dir / STATUS_FILE, hydra_yaml)
+        if not _within_root(f, root)
+    ]
+    if outside:
+        # Read, it would say whose the metrics are: unread, they are not
+        # served, and the run says why.
+        return (
+            False,
+            None,
+            f"{_reached_outside_root(outside)}: it says whose these metrics "
+            "are, so they are not served",
+            None,
+        )
     judged = judge_record(run_dir, hydra_yaml, latest_run=latest_run)
     record = judged.record
     if record is None:
@@ -521,15 +552,19 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
         errors: dict[str, str] = {}
         cfg_file = hydra_dir / SNAPSHOT_CONFIG
         cfg = None
-        if cfg_file.exists() and _within_root(cfg_file, rootp):
-            cfg, why = _read_config(cfg_file)
-            if why is not None:
-                errors[_name(cfg_file, run_dir)] = why
+        if cfg_file.exists():
+            if _within_root(cfg_file, rootp):
+                cfg, why = _read_config(cfg_file)
+                if why is not None:
+                    errors[_name(cfg_file, run_dir)] = why
+            else:
+                errors[_name(cfg_file, run_dir)] = _OUTSIDE_ROOT
         metrics: dict = {}
         # Only MetricsCallback-style metric files; never model weights (model.pt,
         # state_dict.pt, ...), which the server must not load.
         for f in sorted(run_dir.glob("*metrics*.pt")):
             if not _within_root(f, rootp):
+                errors[_name(f, run_dir)] = _OUTSIDE_ROOT
                 continue
             try:
                 metrics[f.stem] = _safe_load_pt(f)
@@ -556,6 +591,8 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                 latest(sweep_of(run_dir)),
                 cfg,
             )
+        else:
+            why = _OUTSIDE_ROOT
         if why is not None and sidecar.exists():
             errors[_name(sidecar, run_dir)] = why
         if serve:
@@ -587,11 +624,12 @@ def _load_runs(p: Path, root: str | Path | None = None) -> list[Experiment]:
                 errors[_name(sidecar, run_dir)] = (
                     _reason(error) if not_its is None else not_its.why
                 )
-        ckpts = [
-            str(c.resolve())
-            for c in run_dir.glob("**/*.ckpt")
-            if _within_root(c, rootp)
-        ]
+        ckpts = []
+        for c in run_dir.glob("**/*.ckpt"):
+            if _within_root(c, rootp):
+                ckpts.append(str(c.resolve()))
+            else:
+                errors[_name(c, run_dir)] = _OUTSIDE_ROOT
         runs.append(Experiment(str(run_dir), cfg, ckpts, metrics, errors))
     if not runs:
         raise FileNotFoundError(f"no experiment found at {p} (no .hydra directory)")
@@ -910,14 +948,30 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
     rootp = Path(root).expanduser().resolve() if root is not None else None
     # The same scan as `show`'s: a dir that cannot be listed raises, as one
     # that is not there does, and so does a cell dir that cannot be read.
-    # Files a symlink would lead out of --root are not read.
+    # Files a symlink would lead out of --root are not read, and their
+    # cells are not judged: `unreadable` names them, as `show`, which reads
+    # them, may list one of them failed.
+    outside: list[tuple[Path, list[Path]]] = []
     cells, manifest_mtime = _scan(
-        p, mtimes=True, within=lambda f: _within_root(f, rootp)
+        p, mtimes=True, within=lambda f: _within_root(f, rootp), outside=outside
     )
     out: dict = {"path": str(p)}
+    unreadable: dict[str, str] = {}
+    for d, files in outside:
+        names = (
+            ["the cell dir"]
+            if d in files
+            else [f.relative_to(d).as_posix() for f in files]
+        )
+        unreadable[cell_name(p, d)] = (
+            f"{_reached_outside_root(names)}: whether its cell failed is not known"
+        )
     manifest = Manifest(p, [])
     mf = p / MANIFEST_FILE
-    if _within_root(mf, rootp):
+    if not _within_root(mf, rootp):
+        if mf.exists():
+            unreadable[MANIFEST_FILE] = _OUTSIDE_ROOT
+    else:
         manifest = Manifest.load_or_new(p, [])
         try:
             json.loads(mf.read_text(encoding="utf-8"))
@@ -926,7 +980,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         # What `Manifest.load_or_new` takes for no manifest: say why the
         # errors are missing rather than leave them out in silence.
         except (OSError, ValueError, RecursionError) as error:
-            out["unreadable"] = {MANIFEST_FILE: _reason(error)}
+            unreadable[MANIFEST_FILE] = _reason(error)
+    if unreadable:
+        out["unreadable"] = unreadable
     failures = []
     for cell in cells:
         if cell["status"] != "failed" or cell["another_run"]:
@@ -953,7 +1009,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
             "error": cell.get("refused") or (entry.get("error") if current else None),
         }
         tb = where / ERROR_FILE
-        if tb.exists() and _within_root(tb, rootp):
+        if tb.exists() and not _within_root(tb, rootp):
+            failure["traceback_error"] = _OUTSIDE_ROOT
+        elif tb.exists():
             try:
                 run, text = _read_traceback(tb)
                 written = tb.stat().st_mtime
@@ -1004,9 +1062,10 @@ def _get_provenance(
     runs: dict = {}
     unreadable: dict = {}
     for f in sorted(p.glob("**/mushin_provenance.json")):
-        if not _within_root(f, rootp):
-            continue
         where = str(f.parent.relative_to(p))  # "." for the root itself
+        if not _within_root(f, rootp):
+            unreadable[where] = _OUTSIDE_ROOT
+            continue
         try:
             rec = json.loads(f.read_text(encoding="utf-8"))
         # A record that cannot be read, or is not JSON (RecursionError for
@@ -1109,9 +1168,32 @@ def _server_root(root: str | Path | None) -> Path:
     )
 
 
+def _says_why(tool, tool_error: type[Exception]):
+    """``tool``, raising ``tool_error`` (the SDK's ``ToolError``) with the
+    reason in place of the errors a tool anticipates: a path not found, or
+    outside ``--root`` (`RootError`), a job out of range, a file that is no
+    dataset. The SDK sends a ``ToolError``'s text to the client, and since
+    mcp 2.3 only that: any other exception reaches it as ``Error executing
+    tool <name>``, with no word of why (a typo and a root refusal read
+    alike), and is logged as a crash. Anything else still is one."""
+
+    @functools.wraps(tool)  # the SDK reads the tool's signature through it
+    def says_why(*args, **kwargs):
+        try:
+            return tool(*args, **kwargs)
+        except (OSError, ValueError) as error:
+            raise tool_error(_reason(error)) from error
+
+    return says_why
+
+
 def create_server(root: str | Path | None = None):
     """Build the MCP stdio server. Needs the optional ``mcp`` extra."""
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    def says_why(tool):
+        return _says_why(tool, ToolError)
 
     rootp = _server_root(root)
     mcp = MCPServer(
@@ -1126,11 +1208,13 @@ def create_server(root: str | Path | None = None):
     )
 
     @mcp.tool()
+    @says_why
     def list_experiments(root_dir: str | None = None) -> dict:
         """List experiment run directories (those containing a .hydra/ child)."""
         return _list_experiments(root_dir, rootp)
 
     @mcp.tool()
+    @says_why
     def describe_experiment(path: str) -> dict:
         """Summarize an experiment: swept params, metric keys (each leaf's
         keys joined with '.'), run/ckpt counts, and under `unreadable` any
@@ -1140,6 +1224,7 @@ def create_server(root: str | Path | None = None):
         return _describe_experiment(path, rootp)
 
     @mcp.tool()
+    @says_why
     def get_metrics(
         path: str,
         metrics: list[str] | None = None,
@@ -1153,6 +1238,7 @@ def create_server(root: str | Path | None = None):
         return _get_metrics(path, metrics, reduce, rootp)
 
     @mcp.tool()
+    @says_why
     def get_config(path: str, job: int | None = None) -> dict:
         """Hydra config for one run (job index) or all runs, as written:
         its interpolations are not resolved. A config that could not be read
@@ -1161,17 +1247,20 @@ def create_server(root: str | Path | None = None):
         return _get_config(path, job, rootp)
 
     @mcp.tool()
+    @says_why
     def read_dataset(path: str) -> dict:
         """Summarize a saved netCDF dataset: dims, coords, data_vars, stats."""
         return _read_dataset(path, rootp)
 
     @mcp.tool()
+    @says_why
     def get_failures(path: str) -> dict:
         """Failed cells of the sweep's latest run, as `mushin.show` lists them
         (combo, dir, the manifest's error, traceback)."""
         return _get_failures(path, rootp)
 
     @mcp.tool()
+    @says_why
     def get_provenance(path: str, include_config: bool = False) -> dict:
         """Per-run provenance (git SHA, package versions, accelerator when the
         cell's process imported torch)."""

@@ -50,13 +50,14 @@ examples/study_mnist.py:run
 | `test` | Statistical test: `"welch"`, `"wilcoxon"`, `"mannwhitney"`, etc. |
 | `alpha` | Significance threshold (default `0.05`). |
 | `ignore_index` | For segmentation: label to exclude (e.g. void class). |
-| `working_dir` | Directory for Hydra sweep outputs (default: current directory). |
+| `working_dir` | Directory for the training sweep and its checkpoints (default: a new `multirun/<date>/<time>` directory under the current directory, as Hydra names a sweep's). |
 | `on_error` | `"raise"` (default) crashes on a failed training run; `"nan"` records it and keeps going. |
-| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest. |
+| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest; it requires `working_dir`. |
 | `capture_env` | `True` writes a full dependency snapshot alongside the per-run provenance. |
 
 After `study.run()`, the checkpoint paths are stored at `study.checkpoints`
-(`dict[str, list[str]]`) and `study.working_dir` records the resolved directory.
+(`dict[str, list[str]]`) and `study.working_dir` records the directory the
+sweep ran in, as an absolute path: the one given, resolved, or the new one.
 
 ### Resilient and resumable studies
 

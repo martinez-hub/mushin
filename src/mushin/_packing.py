@@ -67,7 +67,8 @@ def pin_gpu_round_robin(num_gpus: int, job_index: int | None = None) -> int:
         effect); if this process already ran a job pinned to another GPU (a
         worker the launcher reused, which cannot be moved); or if, with torch
         imported, it already ran another cell's task, which may have started
-        CUDA's driver.
+        CUDA's driver. Also if ``CUDA_VISIBLE_DEVICES`` is set but empty: that
+        hides every GPU on purpose, and pinning would un-hide one.
 
     Notes
     -----

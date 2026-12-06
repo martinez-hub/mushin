@@ -44,6 +44,16 @@ def test_num_gpus_must_be_positive():
         pin_gpu_round_robin(num_gpus=-1)
 
 
+def test_a_single_gpu_takes_every_job(monkeypatch):
+    """num_gpus=1, the least allowed, is accepted: every job lands on GPU 0."""
+    from mushin._packing import pin_gpu_round_robin
+
+    for job_index in (0, 1, 7):
+        _unset_visible_devices(monkeypatch)
+        assert pin_gpu_round_robin(num_gpus=1, job_index=job_index) == 0
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+
+
 def _fake_hydra(monkeypatch, cfg=None):
     """Stand in for HydraConfig: initialized, returning `cfg`, iff one is given.
 
@@ -94,8 +104,13 @@ def test_no_job_index_raises(monkeypatch, hydra_cfg):
     from mushin._packing import pin_gpu_round_robin
 
     _fake_hydra(monkeypatch, None if hydra_cfg is None else OmegaConf.create(hydra_cfg))
-    with pytest.raises(RuntimeError, match="job_index"):
+    with pytest.raises(RuntimeError, match="job_index") as info:
         pin_gpu_round_robin(num_gpus=2)
+    # The names a user acts on, as written: the config key the index comes
+    # from, the flag that sets it, and the argument that replaces it.
+    message = str(info.value)
+    for name in ("hydra.job.num", "--multirun", "job_index="):
+        assert name in message
 
 
 def test_raises_when_cuda_already_initialized(monkeypatch):
@@ -108,8 +123,9 @@ def test_raises_when_cuda_already_initialized(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     _unset_visible_devices(monkeypatch)
 
-    with pytest.raises(RuntimeError, match="already initialized"):
+    with pytest.raises(RuntimeError, match="already initialized") as info:
         pin_gpu_round_robin(num_gpus=2, job_index=1)
+    assert "CUDA_VISIBLE_DEVICES" in str(info.value)  # the variable, as spelled
     # nothing was changed before the raise
     assert "CUDA_VISIBLE_DEVICES" not in os.environ
 
@@ -144,8 +160,9 @@ def test_explicit_empty_allocation_is_preserved(monkeypatch):
     from mushin._packing import pin_gpu_round_robin
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    with pytest.raises(RuntimeError, match="empty allocation"):
+    with pytest.raises(RuntimeError, match="empty allocation") as info:
         pin_gpu_round_robin(num_gpus=2, job_index=0)
+    assert "CUDA_VISIBLE_DEVICES" in str(info.value)  # the variable to unset
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""  # untouched
 
 

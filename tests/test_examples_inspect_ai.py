@@ -199,6 +199,23 @@ def test_ci_is_oriented_to_the_announced_lead(capsys):
     assert not ci.strip().startswith("-"), f"interval contradicts the lead: {ci}"
 
 
+def test_the_interval_is_labelled_by_the_alpha_it_was_computed_at(capsys):
+    """compare_scores gives a ``1 - alpha`` interval; ``report(alpha=0.1)``
+    printed it as a 95% one."""
+    import scipy  # noqa: F401 - declared: must import, not skip
+
+    scores, _ = adapter.scores_from_logs(
+        [_rows("weak", bonus=-0.25, seed=1), _rows("strong", bonus=0.25, seed=2)]
+    )
+    for alpha, label in [(0.05, "95% CI ["), (0.1, "90% CI ["), (0.01, "99% CI [")]:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            adapter.report(scores, alpha=alpha)
+        out = capsys.readouterr().out
+        assert label in out
+        assert "% CI [" not in out.replace(label, "")
+
+
 def _printed_pvalues(out):
     """Every ``p=`` number in report()'s output, in printed order."""
     return [float(m) for m in re.findall(r"p=([0-9.]+)", out)]
