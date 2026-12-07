@@ -51,8 +51,12 @@ uv run --extra eval --extra lightning pytest tests/test_show.py -k mid_sweep \
     --hypothesis-profile fast -p no:cacheprovider
 ```
 
+CI runs the whole suite on one pytest-xdist worker per logical CPU
+(`-n logical`) in every test leg but the shuffled one below, in `min-versions`
+and in the Hydra pre-release job; add `-n logical` to a local run to match.
+
 The suite also runs shuffled (pytest-random-order). One CI test leg (Linux,
-the newest Python) shuffles the tests within each module, with a seed taken
+the newest Python, serially) shuffles the tests within each module, with a seed taken
 from the commit under test, so a re-run replays its order; the nightly
 workflow (`.github/workflows/nightly.yml`) shuffles across modules with a
 fresh seed each night. The leg prints its seed and the whole command in a

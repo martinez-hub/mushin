@@ -49,7 +49,7 @@ Python 3.11 to 3.15 is supported. Intel macOS is not.
 | Compare LLM systems | score each item yourself, then `mushin.llm.compare_scores`; see LLM evaluation (Going further). `mushin.llm.compare_llms` is deprecated in 0.22 and removed in 0.23 |
 | Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff` (the MCP server is deprecated in 0.22 and removed in 0.23) |
 | Run cells in parallel on one machine | `launcher="joblib"` |
-| Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib stops giving once cells outnumber `n_jobs` |
+| Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib does not promise: a worker runs a later job once its own has ended, and later sweeps in the same Python process; the pin raises then rather than mispin |
 | Run each cell as a SLURM job | `launcher="submitit_slurm"` with `launcher_config=mushin.slurm(...)`; for many short cells, `mushin.slurm(..., cells_per_job=20)` runs 20 cells per job; add `wait=False` to submit and return at once, then `mushin.collect(working_dir)` once the jobs have ended. See the SLURM guide (Going further) |
 | Train one cell across several GPUs or nodes | the multi-node guide (see Going further) |
 
