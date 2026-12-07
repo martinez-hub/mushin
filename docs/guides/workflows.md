@@ -101,8 +101,21 @@ function reads (`cfg.lr = cfg.lrate`), declare it in `eval_task_cfg`, or read
 it into the parameter (`run(lrate=..., lr="${lrate}")`).
 
 `run()` also refuses, before launch and in a dry run, a required parameter of
-the task or `pre_task` that no field of the base config and no override
-provides. Not a task's, though, where a `pre_task` or a `pre_call` that can
+the task or `pre_task` that no field of the base config, no override and no
+config group's option provides. Options provide it where every job's config,
+composed as Hydra composes it, holds it at the top: one the base config's
+defaults list chooses (`{"defaults": ["_self_", {"model": "small"}]}` provides
+`model`), or an `@package _global_` experiment chosen there or by an override
+(`+experiment=e1`, fixed or swept). `run()` composes the config once for each
+combination of the swept config groups' options, up to 256 of them; where a
+sweep has more, it refuses the parameter, saying so (give it a default in the
+task's signature, which each job's config overrides where it holds it). Where
+a swept group's options give it in some cells only, the refusal names a cell
+without it. A dataclass config's
+defaults list adds no field the dataclass does not declare, so it provides
+none: declare the field (`make_config(model=None, ...)`), or run with
+`to_dictconfig=True`, which makes the config a dict. Not a task's parameter,
+though, where a `pre_task` or a `pre_call` that can
 write any field runs before it (one that takes `zen_cfg`, one run with no
 wrapper, or a `zen`'s `pre_call`), as it may write it there
 (`cfg.x = ...` under `open_dict(cfg)`). A dry run cannot tell whether it does;

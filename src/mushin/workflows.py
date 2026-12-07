@@ -26,6 +26,7 @@ from inspect import getattr_static
 from pathlib import Path
 from typing import (
     Any,
+    NamedTuple,
     NoReturn,
     Self,
     TypeAlias,
@@ -711,8 +712,39 @@ def _composed_choices(
     version_base: Any,
 ) -> Iterator[Callable[[list[str]], Mapping[str, Any] | None]]:
     """A function giving the ``hydra.runtime.choices`` of the config Hydra
-    composes from overrides, as `launch` composes a sweep's
-    (`_composed_for_launch`), or None where it does not compose; Hydra set up
+    composes from overrides (`_composed_configs`), or None where it does
+    not compose."""
+    from omegaconf import OmegaConf
+
+    with _composed_configs(
+        cfg,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
+        job_name=job_name,
+        version_base=version_base,
+    ) as compose:
+
+        def choices_of(overrides: list[str]) -> Mapping[str, Any] | None:
+            composed = compose(overrides)
+            if composed is None:
+                return None
+            return OmegaConf.to_container(composed.hydra.runtime.choices)
+
+        yield choices_of
+
+
+@contextlib.contextmanager
+def _composed_configs(
+    cfg: Any,
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> Iterator[Callable[[list[str]], Any | None]]:
+    """A function giving the config Hydra composes from overrides, as
+    `launch` composes a sweep's (`_composed_for_launch`), which leaves each
+    swept override out, or None where it does not compose; Hydra set up
     once for every compose (`mushin._hydra.initialized`), and the caller's
     state put back after.
 
@@ -728,7 +760,6 @@ def _composed_choices(
     raises."""
     from hydra.errors import HydraException
     from hydra.types import RunMode
-    from omegaconf import OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
     with initialized(
@@ -739,13 +770,13 @@ def _composed_choices(
         version_base=version_base,
     ) as hydra:
 
-        def choices_of(overrides: list[str]) -> Mapping[str, Any] | None:
+        def compose(overrides: list[str]) -> Any | None:
             attempts = [_without_launcher(overrides)]
             if _route_to_mushin_launchers(overrides) != attempts[0]:
                 attempts.append(_route_to_mushin_launchers(overrides))
             for tried in attempts:
                 try:
-                    composed = hydra.hydra.compose_config(
+                    return hydra.hydra.compose_config(
                         config_name=config_name,
                         overrides=tried,
                         run_mode=RunMode.MULTIRUN,
@@ -754,10 +785,155 @@ def _composed_choices(
                     )
                 except (HydraException, OmegaConfBaseException):
                     continue
-                return OmegaConf.to_container(composed.hydra.runtime.choices)
             return None
 
-        yield choices_of
+        yield compose
+
+
+#: The most combinations of a sweep's config-group options whose configs
+#: `_held_once_composed` composes, one each, to find whether each job's
+#: config holds a task parameter. Each compose is Hydra's whole compose
+#: (about 50 ms), which `launch` pays again for each job; above this many,
+#: none is composed and run() refuses the parameter, saying why, rather than
+#: launch a sweep whose unchecked jobs may lack it.
+_HELD_COMPOSES = 256
+
+
+class _HeldByGroups(NamedTuple):
+    """What `_held_once_composed` finds."""
+
+    #: The parameters every job's config holds.
+    held: set[str]
+    #: For each parameter some job's config holds and another's does not,
+    #: the config-group choices of the first job that lacks it.
+    lacking: dict[str, str]
+    #: The combinations of the sweep's config-group options, which is more
+    #: than `_HELD_COMPOSES` where none was composed.
+    combinations: int
+
+
+def _held_once_composed(
+    cfg: Any,
+    overrides: list[str],
+    names: Iterable[str],
+    groups: Iterable[str],
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> _HeldByGroups:
+    """Which of ``names``, task parameters that neither a field of ``cfg``
+    nor an override's key gives, every job's config holds at its top level
+    once Hydra composes it from ``overrides`` (a sweep's, as `launch` takes
+    them); and, for each that some job's config holds but another's does
+    not, the config-group choices of the first job that lacks it
+    (``experiment=e2``).
+
+    An option of a config group puts a parameter there: one the defaults
+    list of ``cfg`` chooses (``{"model": "big"}`` in a dict's), or one an
+    override does (``+experiment=e1``), whose ``@package _global_`` places
+    its keys at the top, fixed or swept. These are read off neither the
+    config nor the overrides, so run() refused them as unprovided, though
+    each job held them.
+
+    Each job's config is composed as `launch` composes the sweep
+    (`_composed_configs`), with each swept override that names one of
+    ``groups`` set to the option that job's sweeper sets it to: once for
+    each combination of their options, in the sweep's order, so that a
+    parameter is held only where no job's config lacks it. Options
+    interact (one's defaults list may choose another group's option, or
+    delete it), so no smaller set of composes shows that. Above
+    `_HELD_COMPOSES` combinations none is composed and none held. Composed
+    with a swept group left out, the config takes the option its defaults
+    list names, which no job of an axis that replaces it takes. The
+    sweep's other swept overrides are left out: each sets a value, at a key
+    it names, which run() counts as given already. A job whose config does
+    not compose is skipped: it fails in `launch`, which says why. ``hydra``
+    is never held: Hydra takes that node out of each job's config
+    (`_HYDRA_TOP_LEVEL`). Where Hydra cannot be set up for the config, or
+    an override cannot be read, none is held, and run() refuses as before
+    it composed anything: `launch` fails on the same inputs."""
+    import itertools
+
+    wanted = set(names)
+    everywhere, somewhere, lacking = set(wanted), set(), {}
+    combinations = 1
+    try:
+        axes = [
+            [(at, f"{key}={text}") for text in texts]
+            for at, raw in enumerate(overrides)
+            for name, (key, texts) in _sweep_job_texts([raw]).items()
+            if name.split("@")[0] in groups and texts  # `model@pkg` is `model`
+        ]
+        combinations = math.prod(len(axis) for axis in axes)
+        if combinations > _HELD_COMPOSES:
+            return _HeldByGroups(set(), {}, combinations)
+        with _composed_configs(
+            cfg,
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as compose:
+            for job in itertools.product(*axes):
+                tried = list(overrides)
+                for at, text in job:
+                    tried[at] = text
+                composed = compose(tried)
+                if composed is None:
+                    continue
+                keys = {str(key) for key in composed} - _HYDRA_TOP_LEVEL
+                somewhere |= wanted & keys
+                for name in everywhere - keys:
+                    lacking[name] = ", ".join(text.lstrip("+") for _, text in job)
+                everywhere &= keys
+                # Done once none is held everywhere and each is known held
+                # somewhere or not: stopping at the first, the refusal's
+                # advice hung on which option the sweep listed first.
+                if not everywhere and somewhere == wanted:
+                    break
+    except Exception:  # noqa: BLE001 - none held: run() refuses, as `launch` fails
+        # An override no sweeper can expand (`range(0,1,0)`), a
+        # `version_base` Hydra cannot read, an option file that is not
+        # YAML: `launch` fails on each, saying why.
+        return _HeldByGroups(set(), {}, combinations)
+    held = everywhere & somewhere
+    return _HeldByGroups(
+        held, {name: lacking[name] for name in somewhere - held}, combinations
+    )
+
+
+def _held_composed_as_dict(
+    cfg: Any,
+    overrides: list[str],
+    names: Iterable[str],
+    *,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> set[str]:
+    """Which of ``names`` the config Hydra composes from ``overrides`` holds
+    at its top level with ``cfg`` made a dict (``to_dictconfig=True``):
+    whether declaring each as a field of a dataclass ``cfg`` would let
+    Hydra place there the option its defaults list chooses
+    (`_undeclared_group_field`). Not where the option's ``@package`` puts
+    its keys elsewhere (``_global_``): declaring the field fails there too.
+    None where the config does not compose."""
+    try:
+        with _composed_configs(
+            cfg,
+            to_dictconfig=True,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as compose:
+            composed = compose(list(overrides))
+    except Exception:  # noqa: BLE001 - unreadable: the refusal says no more
+        return set()
+    if composed is None:
+        return set()
+    return set(names) & ({str(key) for key in composed} - _HYDRA_TOP_LEVEL)
 
 
 @dataclasses.dataclass
@@ -1721,6 +1897,62 @@ def _defaults_name_group(cfg: Any, group: str) -> bool:
             if text.lstrip("/").split("@", 1)[0] == group:
                 return True
     return False
+
+
+def _undeclared_group_field(cfg: Any, name: str) -> bool:
+    """Whether ``cfg`` is a dataclass config (one ``make_config`` or
+    ``builds`` made, or the user's own) that declares no ``name`` field but
+    whose defaults list chooses an option of the config group ``name`` at
+    its own package (``{"model": "small"}``; not ``{"model": None}``, which
+    chooses none, nor ``{"model@foo": "small"}``, placed at ``foo``):
+    Hydra adds no field a dataclass does not declare, so its compose fails
+    ("Key 'model' not in ...") and no job's config holds the option, which
+    the refusal of the parameter then says, where the config composed as a
+    dict holds it (`_held_composed_as_dict`). Under ``to_dictconfig`` the
+    config is a dict, which takes the field: not asked there."""
+    from omegaconf import OmegaConf
+
+    try:
+        node = cfg if OmegaConf.is_config(cfg) else OmegaConf.structured(cfg)
+        if not dataclasses.is_dataclass(OmegaConf.get_type(node)) or name in node:
+            return False
+        held = node["defaults"] if "defaults" in node else None
+        defaults = OmegaConf.to_container(held, resolve=False) if held else []
+    except Exception:  # noqa: BLE001 - unreadable: the refusal says no more
+        return False
+    for entry in defaults if isinstance(defaults, list) else ():
+        for key, option in entry.items() if isinstance(entry, dict) else ():
+            text = str(key).strip()
+            while text.startswith(("override ", "optional ")):
+                text = text.split(" ", 1)[1].lstrip()
+            if text.lstrip("/") == name and option is not None:
+                return True
+    return False
+
+
+def _undeclared_group_advice(name: str) -> str:
+    """What the refusal of a parameter `_undeclared_group_field` finds, and
+    `_held_composed_as_dict` confirms, adds."""
+    return (
+        f"The config's defaults list names the config group `{name}`, but a "
+        "dataclass config takes no field it does not declare, so Hydra "
+        f"cannot place the option: declare the field (`make_config({name}="
+        f"None, ...)`, or `{name}: Any = None` on your dataclass), or pass "
+        "`to_dictconfig=True` to run()."
+    )
+
+
+def _too_many_to_compose_advice(name: str, combinations: int) -> str:
+    """What the refusal of a parameter adds where `_held_once_composed`
+    composed none, the sweep choosing too many config-group options."""
+    return (
+        f"run() checks that each job's config holds `{name}` by composing it "
+        "once for each combination of the swept config groups' options, but "
+        f"this sweep has {combinations:,}, more than the "
+        f"{_HELD_COMPOSES} it composes: give `{name}` a default in the task's "
+        "signature, which a job's config overrides where it holds the "
+        "parameter, or sweep fewer config-group options per run."
+    )
 
 
 def _holds_none(cfg: Mapping, key: str) -> bool:
@@ -7242,7 +7474,10 @@ class BaseWorkflow:
                 [
                     key
                     for key in (
-                        *workflow_overrides,
+                        # A keyword's `@package` off, as `_override_choice`
+                        # takes a raw override's (`**{"opt@_global_": ...}`
+                        # chooses an option of `opt`).
+                        *(k.partition("@")[0] for k in workflow_overrides),
                         *(_override_choice(o)[0] for o in overrides or []),
                     )
                     if "." not in key
@@ -7661,6 +7896,34 @@ class BaseWorkflow:
                     needed.discard(getattr(zen_of, "CFG_NAME", None))
             for name in needed:
                 unprovided.setdefault(name, []).append(label)
+        # Each parameter some job's config holds but another's does not,
+        # with the config-group choices of one that lacks it; and the
+        # combinations of the sweep's config-group options, where too many
+        # to compose.
+        lacking: dict[str, str] = {}
+        uncomposed = 0
+        if unprovided and (
+            groups or "defaults" in _config_field_names(self.eval_task_cfg)
+        ):
+            # A config group's option may give them, chosen by the config's
+            # defaults list or by an override, which only Hydra's compose
+            # reads (`_held_once_composed`). Composed only for a parameter
+            # otherwise refused.
+            found = _held_once_composed(
+                self.eval_task_cfg,
+                launch_overrides,
+                unprovided,
+                groups,
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
+            for name in found.held:
+                del unprovided[name]
+            lacking = found.lacking
+            if found.combinations > _HELD_COMPOSES:
+                uncomposed = found.combinations
         missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
@@ -7672,6 +7935,35 @@ class BaseWorkflow:
             advice += [
                 _hydra_top_level_refusal(m) for m in missing if m in _HYDRA_TOP_LEVEL
             ]
+            advice += [
+                f"A config group's option gives `{m}` in some cells, but not in "
+                f"the cell where {lacking[m]}, which would fail."
+                for m in plain
+                if m in lacking
+            ]
+            advice += [
+                _too_many_to_compose_advice(m, uncomposed) for m in plain if uncomposed
+            ]
+            # Said only where making the config a dict would place the
+            # option at the parameter's key: not where its `@package` puts
+            # its keys elsewhere, where declaring the field fails too.
+            undeclared = [
+                m
+                for m in plain
+                if not to_dictconfig and _undeclared_group_field(self.eval_task_cfg, m)
+            ]
+            if undeclared:
+                placed = _held_composed_as_dict(
+                    self.eval_task_cfg,
+                    launch_overrides,
+                    undeclared,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+                advice += [
+                    _undeclared_group_advice(m) for m in undeclared if m in placed
+                ]
             how = (
                 f"Pass them to run() (e.g. `{plain[0]}=...` or "
                 f"`{plain[0]}=multirun([...])`), or set them in the workflow's "

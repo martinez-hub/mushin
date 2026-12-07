@@ -1392,6 +1392,17 @@ class _GroupNamedNull:
     model: Any = None
 
 
+@dataclasses.dataclass
+class _GroupDeclaresNothing:
+    """A dataclass task config whose defaults list chooses `model`'s
+    `small` without declaring a `model` field, which Hydra does not let
+    the option add."""
+
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"model": "small"}]
+    )
+
+
 def _store_models_and_experiments() -> None:
     """The `model` group's options, `small` and `big`, and the `experiment`
     group's (`@package _global_`): `e1`, whose defaults choose `/model`'s
@@ -1546,6 +1557,364 @@ def test_a_dict_swept_onto_a_group_where_no_option_is_chosen_runs(
     ):
         assert ds["model"].values.tolist() == _DICTS
         assert ds["v"].values.tolist() == [8.0, 16.0]
+
+
+def _store_more_experiments() -> None:
+    """The `experiment` group's `wide` (`@package _global_`), whose
+    defaults choose `/model`'s `big`, and `bare`, which sets `lr` and
+    chooses no model, beside `_store_models_and_experiments`'s `e1`, which
+    chooses `small`, and `e2`, which chooses nothing; and the `model`
+    group's `flat`, stored at `_global_`, whose `width` lands at the top of
+    the config rather than under `model`."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(
+        group="experiment",
+        name="wide",
+        package="_global_",
+        node={"defaults": [{"/model": "big"}]},
+    )
+    store.store(group="experiment", name="bare", package="_global_", node={"lr": 0.1})
+    store.store(group="model", name="flat", package="_global_", node={"width": 8})
+
+
+@dataclasses.dataclass
+class _GroupNullUndeclared:
+    """A dataclass task config whose defaults list names `model` with no
+    option and declares no `model` field."""
+
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"model": None}]
+    )
+
+
+@dataclasses.dataclass
+class _GroupGlobalUndeclared:
+    """A dataclass task config whose defaults list chooses `model`'s
+    `flat`, stored at `_global_`, which puts no `model` in the config
+    however it is declared."""
+
+    defaults: list[Any] = dataclasses.field(
+        default_factory=lambda: ["_self_", {"model": "flat"}]
+    )
+
+
+@pytest.mark.config_group("model", "experiment")
+@pytest.mark.parametrize("dry_run", [False, True], ids=["run", "dry run"])
+@pytest.mark.parametrize(
+    "cfg, given, widths",
+    [
+        ({"defaults": ["_self_", {"model": "small"}]}, {}, [4]),
+        ({"defaults": ["_self_", {"experiment": "e1"}]}, {}, [4]),
+        ({}, {"overrides": ["+experiment=e1"]}, [4]),
+        ({}, {"overrides": ["+experiment=e1,wide"]}, [4, 32]),
+        ({}, {"experiment": multirun(["e1", "wide"])}, [4, 32]),
+        ({}, {"experiment@_global_": multirun(["e1", "wide"])}, [4, 32]),
+        ({"experiment": None}, {"experiment": multirun(["e1", "wide"])}, [4, 32]),
+        (
+            {"defaults": ["_self_", {"experiment": "bare"}]},
+            {"experiment": multirun(["e1", "wide"])},
+            [4, 32],
+        ),
+        (_GroupDeclaresNothing, {"to_dictconfig": True}, [4]),
+    ],
+    ids=[
+        "a dict's defaults list chooses its option",
+        "a dict's defaults list chooses an experiment that chooses it",
+        "a fixed +experiment= chooses it",
+        "a raw sweep of experiments chooses it",
+        "a keyword sweep of experiments chooses it",
+        "a keyword sweep of experiments at an @package chooses it",
+        "a keyword sweep of experiments over a key that holds None",
+        "a sweep replaces a defaults list's experiment that does not",
+        "a dataclass made a dict by to_dictconfig",
+    ],
+)
+def test_a_parameter_a_config_groups_option_gives_is_not_refused(
+    tmp_path, restore_config_group, cfg, given, widths, dry_run
+):
+    """A task parameter that no field of the task config and no override's
+    key gives, but that a config group's option puts in each job's config
+    (one the defaults list of a dict chooses, or an `@package _global_`
+    experiment chosen by the defaults list or an override, fixed or swept,
+    as Hydra's own experiment pattern does), is not refused before launch:
+    each cell's task gets the option's config.
+
+    Regression: 0.21.0: run() refused each as "the task requires
+    parameter(s) 'model' that are not provided by the base config or any
+    override", as it read the config's fields and the overrides' keys
+    only, though Hydra composed each job with it."""
+    _store_models_and_experiments()
+    _store_more_experiments()
+    wd = _fresh(tmp_path) / "s"
+    workflow = _GroupWidth(cfg)
+    workflow.run(working_dir=wd.as_posix(), dry_run=dry_run, **given)
+    if dry_run:
+        assert not wd.exists()
+        return
+    assert [_seen(wd, job)["width"] for job in range(len(widths))] == widths
+    assert workflow.to_xarray()["v"].values.ravel().tolist() == widths
+
+
+class _EncoderDepth(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model):
+        return dict(v=float(model["encoder"]["depth"]))
+
+
+@pytest.mark.config_group("model", "model/encoder")
+@pytest.mark.parametrize(
+    "cfg, given",
+    [
+        ({"defaults": ["_self_", {"model": "small"}]}, {}),
+        ({"defaults": ["_self_", {"model": "small"}, {"model/encoder": "x"}]}, {}),
+        ({"model": None}, {"model": "small"}),
+    ],
+    ids=[
+        "the defaults list chooses the outer group",
+        "the defaults list chooses both",
+        "a keyword chooses the outer group",
+    ],
+)
+def test_a_nested_config_group_is_swept_by_its_key(
+    tmp_path, restore_config_group, cfg, given
+):
+    """A nested config group swept by its key (`**{"model/encoder":
+    multirun([...])}`) chooses each cell's option under the outer group's,
+    however the outer one is chosen, and names each cell by it.
+
+    Regression: 0.21.0 refused the first two as missing `model`, which the
+    defaults list gives (`_held_once_composed`), and the third as a typo of
+    `model`."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node={"width": 4})
+    store.store(group="model/encoder", name="x", node={"depth": 1})
+    store.store(group="model/encoder", name="y", node={"depth": 2})
+    wd = _fresh(tmp_path) / "s"
+    workflow = _EncoderDepth(cfg)
+    workflow.run(
+        working_dir=wd.as_posix(), **{"model/encoder": multirun(["x", "y"])}, **given
+    )
+    ds = workflow.to_xarray()
+    assert ds["model/encoder"].values.tolist() == ["x", "y"]
+    assert ds["v"].values.ravel().tolist() == [1.0, 2.0]
+
+
+class _ModelAndDepth(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model, depth):
+        return dict(v=float(model.width * depth))
+
+
+_UNDECLARED = "defaults list names the config group `model`, but a dataclass"
+
+
+@pytest.mark.config_group("model", "experiment")
+@pytest.mark.parametrize(
+    "cfg, given, missing, advice",
+    [
+        ({"defaults": ["_self_", {"model": "small"}]}, {}, "'depth'", None),
+        ({}, {"overrides": ["+experiment=e1,wide"]}, "'depth'", None),
+        (
+            {},
+            {"experiment": multirun(["e1", "e2"])},
+            "'depth', 'model'",
+            "gives `model` in some cells, but not in the cell where experiment=e2,",
+        ),
+        (
+            {},
+            {"experiment": multirun(["e2", "e1"])},
+            "'depth', 'model'",
+            "gives `model` in some cells, but not in the cell where experiment=e2,",
+        ),
+        (
+            {},
+            {"overrides": ["+experiment=wide,bare"]},
+            "'depth', 'model'",
+            "gives `model` in some cells, but not in the cell where experiment=bare,",
+        ),
+        (
+            {},
+            {"overrides": ["+experiment=bare,wide"]},
+            "'depth', 'model'",
+            "gives `model` in some cells, but not in the cell where experiment=bare,",
+        ),
+        (
+            {"defaults": ["_self_", {"experiment": "e1"}]},
+            {"experiment": multirun(["e2", "bare"])},
+            "'depth', 'model'",
+            None,
+        ),
+        (
+            {"defaults": ["_self_", {"model": "small"}]},
+            {"overrides": ["+seed=range(0,1,0)"]},
+            "'depth', 'model'",
+            None,
+        ),
+        (_GroupDeclaresNothing, {}, "'depth', 'model'", _UNDECLARED),
+        (_GroupNullUndeclared, {}, "'depth', 'model'", None),
+        (_GroupGlobalUndeclared, {}, "'depth', 'model'", None),
+    ],
+    ids=[
+        "beside a dict's defaults list",
+        "beside a raw sweep of experiments",
+        "a keyword sweep of experiments gives it in some cells",
+        "a keyword sweep listing first an experiment without it",
+        "a raw sweep of experiments gives it in some cells",
+        "a raw sweep listing first an experiment without it",
+        "a sweep replaces the defaults list's experiment that gives it",
+        "beside an override no sweeper expands",
+        "a dataclass's defaults list cannot add an undeclared field",
+        "a dataclass's defaults list names the group with no option",
+        "a dataclass's defaults list chooses an option stored at _global_",
+    ],
+)
+def test_a_parameter_no_config_groups_option_gives_is_still_refused(
+    tmp_path, restore_config_group, cfg, given, missing, advice
+):
+    """Where neither a field, an override's key nor the options every job's
+    config is composed with give a parameter, it is still refused before
+    launch, naming only what is missing. Each job is composed with the
+    options it takes: a swept group replaces the option the defaults list
+    chooses, which no job then has, and an option only some cells take
+    gives the parameter in those only, the refusal naming a cell without
+    it, which would fail. A structured config's defaults list cannot add a
+    field the dataclass does not declare (Hydra fails its compose: "Key
+    'model' not in ..."), and the refusal says to declare it where an
+    option is chosen. An override no sweeper expands composes nothing, and
+    the refusal stands, as before run() composed anything.
+
+    Regression: unreleased (found in review): composing with every swept
+    group left out read the defaults list's option, so a sweep whose jobs
+    all lacked the parameter ran, failing in every cell; one that gave it
+    in some cells only ran too."""
+    _store_models_and_experiments()
+    _store_more_experiments()
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(
+        ValueError, match=rf"^the task requires parameter\(s\) {missing} that"
+    ) as refused:
+        _ModelAndDepth(cfg).run(working_dir=wd.as_posix(), **given)
+    assert not wd.exists()
+    told = str(refused.value)
+    for hint in (_UNDECLARED, "in some cells, but not in the cell where"):
+        assert (hint in told) is (advice is not None and hint in advice), told
+    if advice is not None:
+        assert advice in told
+    if advice == _UNDECLARED:
+        assert "`make_config(model=None, ...)`" in told
+
+
+@pytest.mark.config_group("model")
+def test_a_parameter_named_hydra_is_refused_beside_a_defaults_list(
+    tmp_path, restore_config_group
+):
+    """`hydra` is at the top of every config Hydra composes, but Hydra
+    takes that node out of the job's config: a task parameter of that name
+    is refused, with why, though a compose holds it.
+
+    Regression: unreleased (found in review): the compose run() made for a
+    parameter a config group may give counted `hydra`, so the run launched
+    and failed in each cell."""
+    from hydra.core.config_store import ConfigStore
+
+    class TakesHydra(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(hydra):
+            return dict(v=1.0)
+
+    ConfigStore.instance().store(group="model", name="small", node={"width": 4})
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match="`hydra` is Hydra's own config node"):
+        TakesHydra({"defaults": ["_self_", {"model": "small"}]}).run(
+            working_dir=wd.as_posix()
+        )
+    assert not wd.exists()
+
+
+class _Lr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr):
+        return dict(v=float(lr))
+
+
+@pytest.mark.config_group("ga", "gb")
+def test_each_combination_of_swept_config_groups_is_composed(
+    tmp_path, restore_config_group
+):
+    """Where two swept config groups' options each give a parameter in some
+    of their options only, run() composes each combination of them: a
+    parameter one option of either gives in every combination but one is
+    refused, naming that cell, and one every combination holds runs. Each
+    option composed once beside the other axis's first, whose option gives
+    the parameter, would hold it in every job composed, and miss the cell
+    `ga=a1, gb=b1`, which would fail (a sample run() composed above 64
+    combinations before review).
+
+    Regression: 0.21.0 refused the sweep whose every cell holds `lr` as
+    missing it."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="ga", name="a0", package="_global_", node={"lr": 0.1})
+    store.store(group="ga", name="a1", package="_global_", node={"ka": 1})
+    store.store(group="gb", name="b0", package="_global_", node={"lr": 0.2})
+    store.store(group="gb", name="b1", package="_global_", node={"kb": 1})
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"parameter\(s\) 'lr' that") as refused:
+        _Lr({}).run(
+            working_dir=wd.as_posix(),
+            ga=multirun(["a0", "a1"]),
+            gb=multirun(["b0", "b1"]),
+        )
+    assert "not in the cell where ga=a1, gb=b1, which would fail" in str(refused.value)
+    assert not wd.exists()
+    workflow = _Lr({})
+    workflow.run(
+        working_dir=wd.as_posix(), ga=multirun(["a0", "a1"]), gb=multirun(["b0"])
+    )
+    assert workflow.to_xarray()["v"].values.ravel().tolist() == [0.2, 0.2]
+
+
+@pytest.mark.config_group("model", "experiment")
+def test_a_sweep_of_too_many_group_combinations_to_compose_is_refused(
+    tmp_path, restore_config_group, monkeypatch
+):
+    """Above `_HELD_COMPOSES` combinations of the swept config groups'
+    options, run() composes none, and refuses a parameter only their
+    options give, saying why and how to run it: a default in the task's
+    signature, which each job's config overrides where it holds the
+    parameter.
+
+    Regression: unreleased (found in review): above the cap run() composed
+    a sample of the jobs and accepted a parameter every sampled job held,
+    though a job outside the sample lacked it."""
+    import mushin.workflows as w
+
+    _store_models_and_experiments()
+    _store_more_experiments()
+    monkeypatch.setattr(w, "_HELD_COMPOSES", 1)
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"parameter\(s\) 'model' that") as refused:
+        _GroupWidth({}).run(
+            working_dir=wd.as_posix(), experiment=multirun(["e1", "wide"])
+        )
+    told = str(refused.value)
+    assert "this sweep has 2, more than the 1 it composes" in told, told
+    assert "give `model` a default in the task's signature" in told, told
+    assert not wd.exists()
+
+    class _WidthOrNone(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(model=None):
+            return dict(v=float(model.width))
+
+    workflow = _WidthOrNone({})
+    workflow.run(working_dir=wd.as_posix(), experiment=multirun(["e1", "wide"]))
+    assert workflow.to_xarray()["v"].values.ravel().tolist() == [4.0, 32.0]
 
 
 #: The options of the group `model`, as YAML files on a search path.
