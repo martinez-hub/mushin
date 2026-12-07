@@ -12,6 +12,7 @@ import dataclasses
 import enum
 import functools
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -955,7 +956,8 @@ class _ShadeField:
 @pytest.mark.parametrize(
     "config, values, labels",
     [
-        (_PathField, [Path("a"), Path("b/c")], ["a", "b/c"]),
+        # A path's text is the platform's: `b\c` on Windows.
+        (_PathField, [Path("a"), Path("b/c")], ["a", str(Path("b/c"))]),
         (_ColorField, [_Color.RED, _Color.BLUE], ["_Color.RED", "_Color.BLUE"]),
     ],
     ids=["path", "enum"],
@@ -1003,7 +1005,7 @@ def test_a_path_an_untyped_key_would_hand_the_task_as_text_is_refused(
     with pytest.raises(TypeError) as info:
         _Received().run(x=given(), working_dir=tmp_path / "s", dry_run=dry_run)
     message = str(info.value)
-    assert "PosixPath('a')" in message
+    assert f"{Path('a')!r}" in message  # WindowsPath on Windows
     assert "would reach the task as 'a'" in message
     assert "Pass the text (`str(path)`)" in message
     assert "type the field (`x: Path`" in message
@@ -1098,7 +1100,8 @@ def test_a_value_written_as_text_for_a_config_group_is_refused(
     with pytest.raises(
         TypeError,
         match=r"^`model` is a config group, whose override names one of its "
-        r"options: pass the option's name as a str, not PosixPath\('big'\)",
+        r"options: pass the option's name as a str, not "
+        + re.escape(repr(Path("big"))),
     ):
         _Received(config).run(model=Path("big"), working_dir=tmp_path / "s")
     assert not (tmp_path / "s").exists()
@@ -1155,9 +1158,11 @@ def test_a_field_that_converts_the_value_itself_runs(tmp_path):
     Regression: found in review of the check of values written as text,
     which refused it, as an untyped key's text."""
     wf = _Received(_StrField)
-    wf.run(x=multirun([Path("/data/a"), Path("/data/b")]), working_dir=tmp_path)
-    assert sorted(x for x, _ in CALLS) == ["/data/a", "/data/b"]
-    assert wf.to_xarray()["x"].values.tolist() == ["/data/a", "/data/b"]
+    paths = [Path("/data/a"), Path("/data/b")]
+    text = [str(p) for p in paths]  # `\data\a` on Windows
+    wf.run(x=multirun(paths), working_dir=tmp_path)
+    assert sorted(x for x, _ in CALLS) == text
+    assert wf.to_xarray()["x"].values.tolist() == text
 
 
 class _Size(enum.StrEnum):
