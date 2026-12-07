@@ -110,6 +110,29 @@ class JobContext:
         return num if type(num) is int else None
 
     @property
+    def overrides(self) -> list[str] | None:
+        """``hydra.overrides.task``, the job's own overrides as its sweeper
+        wrote them; None where they are not a list of strings.
+
+        Read without resolving them, as a job's snapshot is
+        (`job_override_texts`): an element is a string OmegaConf takes for
+        an interpolation, which iterating the list resolves, so an override
+        reading a credential (``token=${oc.env:TOKEN}``) gave its value, and
+        the cell's status record saved it."""
+        from omegaconf import ListConfig, OmegaConf
+
+        try:
+            task = self._hydra.overrides.task
+            texts = (
+                OmegaConf.to_container(task, resolve=False)
+                if isinstance(task, ListConfig)
+                else list(task)
+            )
+        except Exception:  # noqa: BLE001 - none recorded: none
+            return None
+        return texts if all(isinstance(t, str) for t in texts) else None
+
+    @property
     def id(self) -> str | None:
         """``hydra.job.id``, None unless a non-empty string. A submitit
         launcher sets it to the scheduler's job id (an array task's is
@@ -207,6 +230,45 @@ def no_hydra_config() -> Iterator[None]:
     hydra_config = HydraConfig.instance()
     callers_cfg = hydra_config.cfg
     hydra_config.cfg = None
+    try:
+        yield
+    finally:
+        hydra_config.cfg = callers_cfg
+
+
+@contextlib.contextmanager
+def job_hydra_config(record: Any) -> Iterator[None]:
+    """The HydraConfig a job ran under, as its own snapshot records it,
+    installed while this lasts, so that Hydra's ``hydra`` resolver reads
+    the job's values (``${hydra:runtime.output_dir}``, its own dir) as the
+    job read them; the one the process held, if any, is put back after, on
+    an error too. ``record`` is the job's ``hydra.yaml`` as
+    `_hydra_yaml.load_hydra_record` reads it (a parsed tree, or a config),
+    which holds the ``hydra`` node; None installs none (`no_hydra_config`).
+
+    For a reader of a job's config outside that job whose record of the
+    values the job received is lost (#465): the snapshot is then the only
+    witness of what the job's config resolved to, and resolving against no
+    HydraConfig, or the reading process's, names the cell by a value its
+    job never had. Set as the singleton's config, as `no_hydra_config`
+    clears it, not through Hydra's ``set_config``, which takes only a
+    structured ``HydraConf`` (the record, read back, is plain) and makes
+    the node it is given read-only (the record is copied, so the caller's
+    is left as it was). A node of the record that is itself an
+    interpolation (``${now:...}`` in ``hydra.run.dir``) resolves in the
+    reader, as does any interpolation of the job's config the reader
+    resolves (``${oc.env:...}``)."""
+    if record is None:
+        with no_hydra_config():
+            yield
+        return
+    from hydra.core.hydra_config import HydraConfig
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(record)
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    hydra_config.cfg = cfg
     try:
         yield
     finally:

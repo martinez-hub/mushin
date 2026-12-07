@@ -927,14 +927,32 @@ class Tokened(MultiRunMetricsWorkflow):
 
 
 def test_a_fixed_value_read_from_the_environment_is_not_saved(tmp_path, monkeypatch):
-    """A credential a fixed override reads from the environment never
-    reaches the manifest; it is read again, as before (#392)."""
+    """A credential a fixed override reads from the environment reaches no
+    file of the sweep (the manifest, a cell's status record, ...); it is read
+    again, as before (#392). Each cell's record keeps its job's overrides as
+    its snapshot does, as written.
+
+    Regression: unreleased: the record took the job's overrides by
+    iterating Hydra's list of them, which resolved the interpolation, so
+    every cell's record saved the token."""
+    from mushin._resume import read_cell_status
+    from mushin._sweep_io import job_override_texts
+
     monkeypatch.setenv("MUSHIN_TEST_TOKEN", "tok-should-not-be-saved")
     wf = Tokened()
     wf.run(
         x=multirun([1, 2]), token="${oc.env:MUSHIN_TEST_TOKEN}", working_dir=tmp_path
     )
-    assert "tok-should-not-be-saved" not in (tmp_path / MANIFEST_FILE).read_text()
+    saved = [
+        f.relative_to(tmp_path)
+        for f in tmp_path.rglob("*")
+        if f.is_file() and b"tok-should-not-be-saved" in f.read_bytes()
+    ]
+    assert saved == []
+    for d in (tmp_path / "0", tmp_path / "1"):
+        written, _ = job_override_texts(d / ".hydra")
+        assert read_cell_status(d)["overrides"] == written
+        assert any("${oc.env:MUSHIN_TEST_TOKEN}" in t for t in written)
     back = Tokened().load_from_dir(tmp_path, "mushin_metrics.json")
     assert back.multirun_task_overrides["token"] == wf.multirun_task_overrides["token"]
 

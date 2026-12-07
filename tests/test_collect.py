@@ -537,12 +537,24 @@ def test_collect_refuses_a_basic_sweep_whose_grid_cannot_be_counted(
     assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
 
 
-def test_collect_refuses_a_multirun_yaml_it_cannot_read(tmp_path):
+@pytest.mark.parametrize("damage", ["unparsable", "directory", "broken-link"])
+def test_collect_refuses_a_multirun_yaml_it_cannot_read(tmp_path, damage):
     """The multirun.yaml names the run to collect: one that cannot be read
-    is refused, naming it, with nothing written."""
+    is refused, naming it, with nothing written.
+
+    Regression: one that was a directory, or a link to nothing, was said
+    not to be there ("no multirun.yaml"), as for a dir that is no sweep's."""
     wd = tmp_path / "s"
     path = _detached(wd, [(0, "100_0")])
-    (wd / "multirun.yaml").write_text("hydra: {job: [", encoding="utf-8")
+    multirun_yaml = wd / "multirun.yaml"
+    if damage == "unparsable":
+        multirun_yaml.write_text("hydra: {job: [", encoding="utf-8")
+    else:
+        multirun_yaml.unlink()
+        if damage == "directory":
+            multirun_yaml.mkdir()
+        else:
+            multirun_yaml.symlink_to(tmp_path / "nowhere.yaml")
     with pytest.raises(RuntimeError, match="multirun.yaml' cannot be read"):
         mushin.collect(wd)
     assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]

@@ -6,6 +6,10 @@
 a single time, record the result to a sidecar YAML file, and apply it. On a
 later run the sidecar is read and the (stochastic, real-step) search is skipped,
 so the same config yields the same result regardless of hardware.
+
+Both are deprecated in 0.22 and go in 0.23. They wrap Lightning's ``Tuner``,
+which a user can run once and put the value it finds in the config, and keeping
+a pin in step with the config each job runs costs more than that saves.
 """
 
 from __future__ import annotations
@@ -16,6 +20,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ._extras import require_lightning
+from ._zen import _warn_from_caller
+
+
+def _tuner_deprecation(name: str, finder: str, value: str) -> str:
+    return (
+        f"mushin.{name} is deprecated and will be removed in mushin 0.23. Run "
+        f"Lightning's Tuner(trainer).{finder}(...) once, and set the "
+        f"{value} it finds in your config, so every run uses that value."
+    )
 
 
 @dataclass(frozen=True)
@@ -278,6 +291,10 @@ def tune_batch_size(
 ) -> BatchPin:
     """Pin the effective batch; find the largest fitting device batch, set accumulation.
 
+    Deprecated since 0.22 and removed in 0.23: run Lightning's
+    ``Tuner(trainer).scale_batch_size(...)`` once and set the batch size it
+    finds in your config.
+
     Runs ``Tuner.scale_batch_size`` once to find the largest device batch that
     fits (``found_max``), then chooses ``device_batch`` = the largest divisor of
     ``effective_batch_size / num_devices`` that is ``<= found_max`` and sets
@@ -341,6 +358,8 @@ def tune_batch_size(
 
     Warns
     -----
+    DeprecationWarning
+        On every call.
     UserWarning
         When the pin in the job's own directory was found for another
         config, or names none (one written by mushin 0.21.0 or earlier):
@@ -348,6 +367,10 @@ def tune_batch_size(
         chosen ``device_batch`` is at most half of what fits, because no
         larger divisor of the per-device target does.
     """
+    _warn_from_caller(
+        _tuner_deprecation("tune_batch_size", "scale_batch_size", "batch size"),
+        DeprecationWarning,
+    )
     require_lightning("tune_batch_size")
     from pytorch_lightning.callbacks import (
         BatchSizeFinder,
@@ -474,6 +497,10 @@ def tune_learning_rate(
 ) -> LRPin:
     """Record-and-pin Lightning's LR finder.
 
+    Deprecated since 0.22 and removed in 0.23: run Lightning's
+    ``Tuner(trainer).lr_find(...)`` once and set the learning rate it suggests
+    in your config.
+
     Runs ``Tuner.lr_find`` once, writes the suggested learning rate to
     ``pin_path``, and sets ``module.<lr_attr>``. A later call reads the pin and
     skips the (stochastic) range test; ``retune=True`` forces a fresh search.
@@ -517,11 +544,17 @@ def tune_learning_rate(
 
     Warns
     -----
+    DeprecationWarning
+        On every call.
     UserWarning
         When the pin in the job's own directory was found for another
         config, or names none (one written by mushin 0.21.0 or earlier):
         the range test runs again and the pin is rewritten.
     """
+    _warn_from_caller(
+        _tuner_deprecation("tune_learning_rate", "lr_find", "learning rate"),
+        DeprecationWarning,
+    )
     require_lightning("tune_learning_rate")
     from pytorch_lightning.callbacks import LearningRateFinder
     from pytorch_lightning.tuner.tuning import Tuner
