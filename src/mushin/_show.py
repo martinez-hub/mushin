@@ -441,7 +441,9 @@ def _scan(
     # manifest still counts it completed: said, not dropped in silence. One
     # that has a row after all is not lost: a record in another dir names
     # it (its dir moved since, or an earlier run's in a reused working_dir).
-    listed = {combo_key(c["combo"]) for c in cells if c.get("combo")}
+    # An empty combo is a cell too: a run with no swept axis has one, which
+    # its manifest keys "".
+    listed = {combo_key(c["combo"]) for c in cells if isinstance(c.get("combo"), dict)}
     gone = [
         (key, where)
         for key, where in lost_records(manifest, latest.run_id, within=within)

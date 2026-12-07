@@ -258,6 +258,83 @@ def test_a_cell_whose_dir_moved_with_its_record_is_not_lost(swept):
     assert float(wf.to_xarray()["score"].sel(a=1, seed=0)) == 10.0
 
 
+class _Fixed(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        return dict(score=float(a))
+
+
+def test_a_moved_cell_of_a_run_with_no_swept_axis_is_not_lost(tmp_path):
+    """A run of fixed values alone has one cell, whose combo is empty and
+    whose manifest key is ``""``. Moved with its record, it is read from
+    where it is, as any cell is.
+
+    Regression (Codex review of #522): `show` took the cells it listed by
+    their non-empty combos alone, so it warned of this one as lost and
+    counted it not started beside its completed row."""
+    wd = tmp_path / "f"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Fixed().run(a=1, working_dir=str(wd))
+    path = wd / "multirun.yaml"
+    text = path.read_text()
+    assert "subdir: ${hydra.job.num}" in text
+    path.write_text(
+        text.replace("subdir: ${hydra.job.num}", "subdir: a/${hydra.job.num}")
+    )
+    (wd / "a").mkdir()
+    (wd / "0").rename(wd / "a" / "0")
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        shown = mushin.show(wd)
+        wf = _Fixed().load_from_dir(wd, METRICS_FILE)
+    assert _lost_warnings(record) == []
+    assert len(shown.rows) == 1
+    assert (shown.progress.completed, shown.progress.cells) == (1, 1)
+    assert wf.skipped == []
+
+
+class _PerJob(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(lr, seed):
+        return dict(score=float(lr) + seed)
+
+
+@pytest.mark.parametrize("metrics", [METRICS_FILE, None])
+@pytest.mark.parametrize("what", ["record", "dir"])
+def test_a_lost_cell_whose_value_each_job_resolves_is_named(tmp_path, what, metrics):
+    """A swept value each job resolves its own way (``${hydra:job.num}``)
+    keys the grid by its text and the manifest by the value its job
+    received (``lr=0`` for job 0), so a reader matches the lost cell by the
+    manifest's key.
+
+    Regression (Codex review of #522): the reload looked for the manifest's
+    key among the grid keys of its `skipped`, found none, and said nothing
+    of the cell."""
+    wd = tmp_path / "p"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _PerJob().run(
+            lr=multirun(["${hydra:job.num}", 0.1]),
+            seed=multirun([0, 1]),
+            working_dir=str(wd),
+        )
+    if what == "record":
+        (wd / "0" / STATUS_FILE).unlink()
+    else:
+        shutil.rmtree(wd / "0")
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        wf = _PerJob().load_from_dir(wd, metrics)
+        shown = mushin.show(wd)
+    named = _lost_warnings(record)
+    assert len(named) == 2  # the reload's, then show's
+    for message in named:
+        assert f"cell 'lr=0,seed=0' in {str(wd / '0')!r}" in message
+    assert [s["combo"] for s in wf.skipped] == ["lr=${hydra:job.num},seed=0"]
+    assert (shown.progress.completed, shown.progress.cells) == (3, 4)
+
+
 def _manifest(root: Path, cells: dict, run_id="r1") -> Manifest:
     return Manifest(root, ["x"], cells=cells, run_id=run_id)
 

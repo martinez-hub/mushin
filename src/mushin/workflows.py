@@ -9349,25 +9349,34 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             else:
                 self.skipped.append({"combo": key, "working_dir": wdir})
         if not self._statuses_quietly:
+            # The manifest keys a cell as its job resolved it, the grid by
+            # its text (an axis each job resolves its own way,
+            # ``${hydra:job.num}``): the cells the load read a verdict of,
+            # by their manifest keys.
+            taken = {job_keys.get(key, key) for key in with_result | failed}
             # warn <- here <- load_from_dir (or load_metrics) <- its caller
-            self._warn_lost_records(manifest[0], stacklevel=3)
+            self._warn_lost_records(manifest[0], taken, stacklevel=3)
 
-    def _warn_lost_records(self, manifest, *, stacklevel: int) -> None:
+    def _warn_lost_records(self, manifest, taken: set[str], *, stacklevel: int) -> None:
         """Warn of the cells the run's ``manifest`` lists completed whose
         record is gone (`_sweep_io.lost_records`): the load read no result
         of theirs, as no reader does, and counts each not run, so it says
-        which, rather than drop a completed cell in silence. ``stacklevel``
-        is the warning's from the caller of this method."""
+        which, rather than drop a completed cell in silence. ``taken`` holds
+        the manifest keys of the cells the load read a verdict of.
+        ``stacklevel`` is the warning's from the caller of this method."""
         from ._sweep_io import lost_records, lost_records_text
 
         # Only a cell the load counts not run: one whose record is in
         # another dir (its dir moved since, or an earlier run's in a reused
-        # working_dir) loaded from there.
-        skipped = {s["combo"] for s in self.skipped}
+        # working_dir) loaded from there. Matched by the manifest's key, not
+        # against the grid keys of `skipped`: a cell of an axis each job
+        # resolves (``lr=${hydra:job.num}``) has a grid key no manifest key
+        # equals, and a lost cell whose dir is gone has no dir to map its
+        # grid key by.
         gone = [
             (key, where)
             for key, where in lost_records(manifest, self._latest_run_id)
-            if key in skipped
+            if key not in taken
         ]
         if not gone:
             return
