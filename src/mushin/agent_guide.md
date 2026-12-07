@@ -27,11 +27,11 @@ package named `mushin` is not this project.
 | `pip install "mushin-py[eval]"` | `compare_methods` (needs scipy), `compare`, metric batteries, `mushin.llm`, `Study` |
 | `pip install "mushin-py[viz]"` | matplotlib, for plots |
 | `pip install "mushin-py[netcdf]"` | saving datasets as `.nc` files |
-| `pip install "mushin-py[mcp]"` | `mushin-mcp`, a read-only MCP server over finished runs |
-| `pip install "mushin-py[detection]"` (or `image`, `audio`) | more metric batteries |
+| `pip install "mushin-py[mcp]"` | `mushin-mcp`, a read-only MCP server over finished runs. Deprecated in 0.22 and removed in 0.23 with the server: read runs with `mushin.show`, `mushin.best` and `mushin.diff` instead |
+| `pip install "mushin-py[detection]"` (or `image`, `audio`) | more metric batteries. Deprecated in 0.22 and removed in 0.23 with the detection, image-quality and audio batteries (and the retrieval one, which needs no extra): build the torchmetrics metrics you want into a `mushin.benchmark.Task` instead |
 | `pip install "mushin-py[slurm]"` | `launcher="submitit_slurm"`, to submit cells to a SLURM cluster (adds hydra-submitit-launcher) |
 | `pip install "mushin-py[zen]"` | hydra-zen, for configs built with `builds` or `make_config`. mushin itself no longer imports it; it is installed with mushin until the next release, then only with this extra |
-| `pip install "mushin-py[lightning]"` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, the tuners and torch-format (`.pt`) files. Installed with mushin until the next release, then only with this extra; without it each of these raises an ImportError naming it |
+| `pip install "mushin-py[lightning]"` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, the tuners (deprecated in 0.22) and torch-format (`.pt`) files. Installed with mushin until the next release, then only with this extra; without it each of these raises an ImportError naming it |
 | `pip install hydra-joblib-launcher` | `launcher="joblib"`, to run cells in parallel (a Hydra plugin, not an extra) |
 | `pip install hydra-ray-launcher` | the Ray launcher, to pack several jobs onto each GPU (a Hydra plugin, not an extra) |
 
@@ -47,9 +47,9 @@ Python 3.11 to 3.15 is supported. Intel macOS is not.
 | Score torch models on a metric battery | `mushin.compare` |
 | Train several methods, then compare them | `mushin.Study` |
 | Compare LLM systems | `mushin.llm` |
-| Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff`, or the MCP server |
+| Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff` (the MCP server is deprecated in 0.22 and removed in 0.23) |
 | Run cells in parallel on one machine | `launcher="joblib"` |
-| Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib stops giving once cells outnumber `n_jobs` |
+| Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib does not promise: a worker runs a later job once its own has ended, and later sweeps in the same Python process; the pin raises then rather than mispin |
 | Run each cell as a SLURM job | `launcher="submitit_slurm"` with `launcher_config=mushin.slurm(...)`; for many short cells, `mushin.slurm(..., cells_per_job=20)` runs 20 cells per job; add `wait=False` to submit and return at once, then `mushin.collect(working_dir)` once the jobs have ended. See the SLURM guide (Going further) |
 | Train one cell across several GPUs or nodes | the multi-node guide (see Going further) |
 
@@ -410,8 +410,8 @@ comparing.
 
 `mushin.show(root)`, `mushin.best(root, metric)` and `mushin.diff(root_a,
 root_b)` read a sweep directory directly; `show` prints its table and the
-progress line, and also returns them. To let an MCP client such as Claude Code inspect the runs, install
-`"mushin-py[mcp]"` and see the MCP guide.
+progress line, and also returns them. Use them to inspect runs from an agent:
+the MCP server (`"mushin-py[mcp]"`) is deprecated in 0.22 and removed in 0.23.
 
 ## Before reporting to the scientist
 
@@ -444,7 +444,7 @@ Check each of these:
 - [Running a sweep on SLURM](https://martinez-hub.github.io/mushin/guides/slurm/)
 - [Packing small jobs onto GPUs](https://martinez-hub.github.io/mushin/guides/packing/)
 - [Multi-node](https://martinez-hub.github.io/mushin/guides/multinode/) and [sharded](https://martinez-hub.github.io/mushin/guides/sharding/) training
-- [Analyzing runs from Claude Code (MCP)](https://martinez-hub.github.io/mushin/guides/mcp/)
+- [Analyzing runs from Claude Code (MCP)](https://martinez-hub.github.io/mushin/guides/mcp/), a server deprecated in 0.22 and removed in 0.23
 
 For exact signatures: `help(mushin.MultiRunMetricsWorkflow.run)` (every
 keyword `run()` takes; `help(mushin.workflows.BaseWorkflow.run)` adds detail on

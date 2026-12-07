@@ -1,0 +1,3 @@
+The seven `*_battery` names on the top-level `mushin` namespace (`mushin.classification_battery` and the rest) are deprecated and will be removed in 0.23: the batteries live in `mushin.benchmark`, where the docs, examples and notebooks already import them from. Until then each top-level name still resolves to the `mushin.benchmark` function, with a `DeprecationWarning` on every access (a `from mushin import classification_battery` too), and is no longer listed in `mushin.__all__` or `dir(mushin)`, so a star-import no longer brings it.
+
+Migration: import from `mushin.benchmark` (`from mushin.benchmark import classification_battery`). Four of the seven are deprecated in `mushin.benchmark` as well (see the note on the batteries).

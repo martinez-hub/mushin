@@ -12,7 +12,10 @@ A driver writes only its own files and never rewrites one: there is no
 read-modify-write anywhere, so the files need no lock even when two drivers
 share one ``working_dir``. A file is written once, by `_atomic_write_json` (a
 temporary file, then a rename), so its mtime is the submission time on the
-filesystem clock that also stamps the cells' records.
+filesystem clock that also stamps the cells' records. While it waits on a
+local launch's jobs, a driver also holds a lock on a marker beside the file
+(`waiting_on`), which tells a reader the launch is not a killed driver's
+once its jobs have all exited.
 
 `mushin.cancel` reads the same files to cancel the jobs a sweep left queued
 or running (a driver killed mid-sweep leaves its files behind), and `run()`
@@ -41,12 +44,18 @@ import shutil
 import subprocess
 import sys
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ._slurm import _SCONTROL_TIMEOUT_S
+
+try:
+    import fcntl
+except ImportError:  # Windows, where submitit's local executor does not run
+    fcntl = None
 
 log = logging.getLogger(__name__)
 
@@ -203,9 +212,10 @@ def record_launch(
 
 
 def forget_launch(path) -> None:
-    """Remove a launch file, if it is still there. Its driver does once it
-    has waited on the launch's jobs; a failure is logged, since a sweep
-    must not fail over a view of its queue."""
+    """Remove a launch file, if it is still there, and its marker
+    (`waiting_path`). Its driver does once it has waited on the launch's
+    jobs; a failure is logged, since a sweep must not fail over a view of
+    its queue."""
     from ._sweep_io import _while_held
 
     try:
@@ -217,6 +227,108 @@ def forget_launch(path) -> None:
             f"mushin could not remove the launch file {path} ({exc!r}); "
             "`mushin.show` may list its cells as queued."
         )
+    # The marker a killed driver left (`waiting_on`): unlocked, it says
+    # nothing, so one that stays is only clutter.
+    _unlink_marker(waiting_path(path))
+
+
+def waiting_path(path) -> Path:
+    """The marker beside launch file ``path`` that its driver holds locked
+    while it waits on the launch's jobs (`waiting_on`):
+    ``<run id>.<first job number>.waiting``, a name `read_launches` does
+    not read."""
+    return Path(path).with_suffix(".waiting")
+
+
+@contextmanager
+def waiting_on(path) -> Iterator[None]:
+    """Hold an exclusive lock on the marker of launch file ``path``
+    (`waiting_path`) while the body, the driver's wait on the launch's jobs,
+    runs; remove the marker after it, however it ends (Ctrl-C included).
+
+    A local job's id is its controller's pid, so once every one of a
+    launch's controllers has exited, `ended_locally` would take the launch
+    for a killed driver's, though its driver, still in its wait, may not
+    yet have recorded the end of a job that died before its cell began:
+    `show` would then drop that cell, or list an earlier run's record for
+    it. The lock says the driver still waits. The system releases it when
+    the driver's process ends, however it ends (SIGKILL included), so a
+    killed driver's marker never reads as a live one's, as a pid the system
+    has since given another process would.
+
+    Nothing is held when ``path`` is None (no launch file was written), or
+    when the marker cannot be made or locked (no `fcntl`, as on Windows, or
+    a filesystem without locks): the launch is then read by its jobs alone,
+    as before the marker."""
+    marker = None if path is None else waiting_path(path)
+    fd = None if marker is None else _lock_marker(marker)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            # Removed before the lock is released: a reader that opens it in
+            # between finds it locked, and the driver does still wait until
+            # this returns.
+            _unlink_marker(marker)
+            os.close(fd)
+
+
+def _lock_marker(marker: Path) -> int | None:
+    """An open descriptor of ``marker``, made if missing, holding an
+    exclusive lock on it; None when it cannot be made or locked."""
+    if fcntl is None:
+        return None
+    try:
+        fd = os.open(marker, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as exc:
+        log.debug(f"mushin could not make the marker {marker} ({exc!r})")
+        return None
+    try:
+        # `flock`, not `lockf`: its lock belongs to this open descriptor, so
+        # another descriptor of the file in this same process (a `show`
+        # called while the driver waits) finds it held too.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException as exc:  # Ctrl-C included: nothing is left behind
+        os.close(fd)
+        # Unlocked, it would say nothing: no marker, as on Windows.
+        _unlink_marker(marker)
+        if not isinstance(exc, OSError):
+            raise
+        log.debug(f"mushin could not lock the marker {marker} ({exc!r})")
+        return None
+    return fd
+
+
+def _unlink_marker(marker: Path) -> None:
+    try:
+        marker.unlink(missing_ok=True)
+    except OSError as exc:  # left in place, unlocked, it says nothing
+        log.debug(f"mushin could not remove the marker {marker} ({exc!r})")
+
+
+def _driver_waits(launch: Launch) -> bool:
+    """Whether a driver holds the marker of ``launch`` locked: it is still
+    in its wait on the launch's jobs (`waiting_on`). False with no marker
+    (none was made, it is removed, or the launch is from before the
+    marker), with an unlocked one (its driver was killed), and where the
+    lock cannot be read."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(waiting_path(launch.path), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        # A shared lock, released at once: taken only to see whether the
+        # driver's exclusive one is held.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
 
 
 def read_launches(root) -> tuple[list[Launch], list[Path]]:
@@ -361,14 +473,21 @@ def _absolute(folder: str) -> bool:
 
 def ended_locally(launch: Launch) -> bool:
     """Whether ``launch`` is a local one, submitted from this host, none of
-    whose jobs still runs. A local job's id is its controller's process id
-    on the driver's host, so there, and only there, a launch whose
-    processes have all exited is over, though no driver removed its file
-    (the driver was killed). A process that has exited but that its parent
-    has not reaped (a zombie) has ended. A pid the system has since given
-    another process still counts as running: the launch is then read as
-    before."""
-    return launch.executor == "local" and _local_state(launch, launch.cells) == "ended"
+    whose jobs still runs, and on which no driver still waits. A local
+    job's id is its controller's process id on the driver's host, so there,
+    and only there, a launch whose processes have all exited is over,
+    though no driver removed its file (the driver was killed or
+    interrupted). A process that has exited but that its parent has not
+    reaped (a zombie) has ended. A pid the system has since given another
+    process still counts as running: the launch is then read as before. A
+    driver still in its wait on the jobs (`waiting_on`) has yet to record
+    the end of one that died before its cell began, so its launch has not
+    ended."""
+    return (
+        launch.executor == "local"
+        and _local_state(launch, launch.cells) == "ended"
+        and not _driver_waits(launch)
+    )
 
 
 def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
@@ -564,7 +683,8 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
     Two kinds of submission are not checked. A ``launcher="submitit_local"``
     job's id is a process id on the machine that submitted it, not SLURM's:
     it is skipped with a warning, and its file is removed only on that
-    machine, once none of its processes runs. A submission sent to other
+    machine, once none of its processes runs and no driver still waits on
+    them. A submission sent to other
     clusters (``--clusters``) is out of plain ``scontrol``'s sight: the
     warning names the ``scancel --clusters=...`` command to run, and its
     file is removed.

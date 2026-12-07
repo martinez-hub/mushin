@@ -165,6 +165,33 @@ def test_a_run_named_by_multirun_yaml_keeps_only_its_own_dirs(tmp_path):
     assert latest_run_dirs(wd, dirs) == [wd / "0", wd / "1"]
 
 
+@pytest.mark.parametrize("manifest", [True, False], ids=["manifest", "no manifest"])
+def test_a_stray_dir_in_a_sweep_from_before_runs_were_named_is_no_cell(
+    tmp_path, manifest
+):
+    """Dirs beside the cells that hold neither a Hydra snapshot nor a status
+    record (a `plots/` dir, an empty numbered one), in a sweep from before
+    runs were named, scoped by its manifest or by its grid's size (which
+    keeps a dir whose job number is not known): no reader takes either for
+    a cell. The reload, which reads a cell by its record alone where its
+    snapshot is lost (#465), reads the same cells as `mushin.show`."""
+    import mushin
+
+    wd = tmp_path / "s"
+    _run(wd, [1, 2], k=0)
+    _strip_run_ids(wd)
+    if not manifest:
+        (wd / MANIFEST_FILE).unlink()
+    (wd / "plots").mkdir()
+    (wd / "plots" / "v.png").write_bytes(b"")
+    (wd / "7").mkdir()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert _reloaded(wd) == {1: 1.0, 2: 2.0}
+        rows = [(r["x"], r["status"], r["v"]) for r in mushin.show(wd).rows]
+    assert rows == [(1, "completed", 1.0), (2, "completed", 2.0)]
+
+
 def test_with_no_run_named_the_manifest_decides_before_the_grid(tmp_path):
     """Hand-written cells of a sweep from before runs were named: the
     manifest keeps the dir it lists for the combo the dir's record holds
