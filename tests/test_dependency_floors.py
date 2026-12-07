@@ -109,6 +109,19 @@ def test_make_test_lowest_matches_the_floor_job():
     assert _extras_of(syncs[0]) == _extras_of(_floor_sync_ci())
 
 
+def test_make_test_lowest_runs_the_suite_as_the_floor_job_does():
+    """The floor job runs the suite on one xdist worker per logical CPU, as
+    the test matrix's fixed-order legs do, and `make test-lowest` runs the
+    same command."""
+    [suite] = [
+        step["run"]
+        for step in _ci()["jobs"]["min-versions"]["steps"]
+        if step.get("name") == "Run tests"
+    ]
+    assert suite.endswith(" -n logical")
+    assert f'&& {suite}"' in _makefile_recipe("test-lowest")
+
+
 def test_the_floor_job_installs_nothing_beyond_the_resolution():
     """A package installed after the floor resolution (as `setuptools<81`
     once was) makes the job test an environment no user at the floors has,
