@@ -102,14 +102,38 @@ instead, which adds the `to_xarray()` result aggregation layer.
 perturbation strengths (e.g. noise levels, attack epsilons). It shares the same
 sweep-and-aggregate interface as `MultiRunMetricsWorkflow`.
 
+!!! warning "Deprecated"
+    `RobustnessCurve` is deprecated in 0.22 and removed in 0.23; making an
+    instance warns. A `MultiRunMetricsWorkflow` does the same: sweep `epsilon`
+    as any other parameter, then plot the dataset `to_xarray()` returns
+    (`run()` itself returns `None`; plotting needs the `viz` extra):
+
+    ```python
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+
+    class Robustness(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(epsilon: float) -> dict:
+            # Evaluate your model on inputs perturbed by `epsilon` here.
+            return {"accuracy": 1.0 - epsilon}
+
+
+    wf = Robustness()
+    wf.run(epsilon=multirun([0.0, 0.1, 0.2]))
+    ds = wf.to_xarray()
+    ds["accuracy"].sortby("epsilon").plot()
+    ```
+
 See the [API Reference: workflows](../reference/workflows.md) for full
 parameter documentation.
 
 !!! note "Import path"
     `MultiRunMetricsWorkflow` is the class most experiments use, and it is a
     top-level import (`from mushin import MultiRunMetricsWorkflow`). Its base
-    `BaseWorkflow` and the `RobustnessCurve` variant live in `mushin.workflows`:
-    `from mushin.workflows import BaseWorkflow, RobustnessCurve`.
+    `BaseWorkflow` and the (deprecated) `RobustnessCurve` variant live in
+    `mushin.workflows`: `from mushin.workflows import BaseWorkflow, RobustnessCurve`.
 
 ## hydra_list and multirun
 

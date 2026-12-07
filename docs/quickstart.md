@@ -52,10 +52,11 @@ class directly (shown next).
 
 ## Going deeper: the workflow class
 
-For advanced control (custom `pre_task`, `jobs_post_process`, subclassing like
-`mushin.workflows.RobustnessCurve`), subclass `MultiRunMetricsWorkflow` and
-implement a static `task` method. This is exactly what `@mushin.sweep` builds
-for you:
+For advanced control (custom `pre_task`, `jobs_post_process`), subclass
+`MultiRunMetricsWorkflow` and implement a static `task` method. This is exactly
+what `@mushin.sweep` builds for you, and what replaces
+`mushin.workflows.RobustnessCurve` (deprecated in 0.22, removed in 0.23; see
+the [workflows guide](guides/workflows.md#robustnesscurve)):
 
 ```python
 import torch as tr

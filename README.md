@@ -30,9 +30,8 @@ labeled `xarray.Dataset`, not rows in a dashboard you have to export.
 
 - **Boilerplate-free:** one decorator, no subclassing, no callbacks. Results come
   back as a labeled dataset you can slice and plot.
-- **Reproducible:** every run captures its config + provenance, sweeps resume
-  durably after a hard kill or cluster preemption, and auto-tuning pins a
-  hardware-independent effective batch size.
+- **Reproducible:** every run captures its config + provenance, and sweeps
+  resume durably after a hard kill or cluster preemption.
 - **Scalable:** the *same* task runs in-process, across cores, or on a multi-node
   SLURM cluster (validated on real GPU hardware); change only the launcher.
 - **Framework-agnostic:** your task just returns a `dict`, so scikit-learn,
@@ -108,7 +107,8 @@ the two-step form for older versions):
 ```
 
 and, with the [`mushin-mcp`](https://martinez-hub.github.io/mushin/guides/mcp/)
-server connected, the `/mushin:guide (MCP)` prompt.
+server connected (deprecated in 0.22, removed in 0.23), the
+`/mushin:guide (MCP)` prompt.
 
 ## What else it does
 
@@ -122,7 +122,8 @@ Each links to a guide with a runnable example:
   the same significance spine for LLM evals, with Holm-corrected p-values and an
   optional output cache.
 - **[Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/)**:
-  classification, segmentation, detection, regression, retrieval, image-quality, audio.
+  classification, segmentation and regression; the detection, retrieval,
+  image-quality and audio batteries are deprecated in 0.22 and removed in 0.23.
 - **[Resilient & resumable sweeps](https://martinez-hub.github.io/mushin/guides/resilience/)**:
   `on_error="nan"`, durable `resume=True` across hard kills/preemption, and per-run
   provenance.
@@ -133,8 +134,10 @@ Each links to a guide with a runnable example:
   SLURM cluster.
 - **[Auto-tuning](https://martinez-hub.github.io/mushin/guides/auto-tuning/)**:
   `tune_batch_size` / `tune_learning_rate`, pinned for reproducibility.
+  Deprecated in 0.22, removed in 0.23.
 - **[Analyze from Claude Code (MCP)](https://martinez-hub.github.io/mushin/guides/mcp/)**:
   an optional read-only MCP server to load and inspect completed runs.
+  Deprecated in 0.22, removed in 0.23.
 
 ## Installation
 
@@ -160,7 +163,8 @@ evaluation layer (`compare`, the metric batteries, LLM evaluation, `Study`) and
 its heavier dependencies (torchmetrics, scipy), keeping the core lean; using
 those features without it raises a clear install hint. The other extras are
 `viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, `zen` and `lightning`;
-the three battery extras pull in `eval` for you. `zen` is hydra-zen, and
+the three battery extras pull in `eval` for you. `detection`, `image`, `audio`
+and `mcp` are deprecated in 0.22 and removed in 0.23. `zen` is hydra-zen, and
 `lightning` is torch and PyTorch Lightning (for `HydraDDP`, `MetricsCallback`,
 the tuners and torch-format files): mushin still installs them in this release
 and installs them only with those extras from the next, so if your code

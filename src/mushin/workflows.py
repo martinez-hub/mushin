@@ -78,6 +78,7 @@ from ._validate import value_check
 from ._zen import (
     ConfigValidationError,
     Zen,
+    _warn_from_caller,
     as_mushin_marker,
     hydra_list,
     multirun,
@@ -9759,10 +9760,32 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
     This workflow requires and uses parameter `epsilon` as the configuration option for
     varying the perturbation.
 
+    Deprecated since 0.22 and removed in 0.23: subclass `MultiRunMetricsWorkflow`
+    and sweep ``epsilon`` like any other parameter
+    (``wf.run(epsilon=multirun([0.0, 0.1, 0.2]))``), then plot the dataset
+    ``wf.to_xarray()`` returns (``ds["accuracy"].sortby("epsilon").plot()``).
+
+    Warns
+    -----
+    DeprecationWarning
+        When an instance is made.
+
     See Also
     --------
     MultiRunMetricsWorkflow
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Here and not in `run`: an instance also loads an earlier sweep
+        # (`load_from_dir`) and plots it, without running one.
+        _warn_from_caller(
+            "RobustnessCurve is deprecated and will be removed in mushin 0.23: "
+            "subclass MultiRunMetricsWorkflow, sweep epsilon as any parameter "
+            "(run(epsilon=multirun([...]))) and plot the dataset to_xarray() "
+            'returns (ds["<metric>"].sortby("epsilon").plot()).',
+            DeprecationWarning,
+        )
+        super().__init__(*args, **kwargs)
 
     def run(
         self,

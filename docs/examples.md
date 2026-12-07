@@ -17,11 +17,12 @@ uv run python examples/<name>.py
     mushin's optional evaluation layer. On a plain `pip install mushin-py` they
     raise an install hint; run them with `pip install "mushin-py[eval]"`
     (`uv run` in this repo already includes it). `batteries.py` also wants the
-    `detection`/`image`/`audio` extras for those batteries.
+    `detection`/`image`/`audio` extras for those batteries (extras and
+    batteries both deprecated in 0.22 and removed in 0.23).
     `compare_classifiers` and `study_mnist` download MNIST with torchvision,
     which plain `uv run` leaves out: run them with
-    `uv run --extra detection python examples/<name>.py` (an extra that
-    brings torchvision), or `pip install torchvision`.
+    `uv run --with torchvision python examples/<name>.py`, or
+    `pip install torchvision`.
 
 ## Sweeps → datasets
 
@@ -44,7 +45,7 @@ uv run python examples/<name>.py
 
 | Example | What it shows |
 |---|---|
-| [`batteries.py`](https://github.com/martinez-hub/mushin/blob/main/examples/batteries.py) | A runnable toy for **all 7** built-in batteries (classification, segmentation, detection, regression, retrieval, image_quality, audio). |
+| [`batteries.py`](https://github.com/martinez-hub/mushin/blob/main/examples/batteries.py) | A runnable toy for **all 7** built-in batteries (classification, segmentation, detection, regression, retrieval, image_quality, audio). The detection, retrieval, image_quality and audio batteries are deprecated in 0.22 and removed in 0.23. |
 
 For the full per-battery walkthrough, with real-model recipes (SAM 3.1, YOLO-World,
 CLIP, …) alongside each of these toys, see the

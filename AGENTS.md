@@ -120,12 +120,12 @@ therefore does not cover these, and you should not claim it does.
 | `src/mushin/_hydra.py` | Where mushin depends on Hydra, OmegaConf or hydra-zen internals, or on a behaviour that differs between their releases (`launch`, which runs a sweep through Hydra's own multirun; `version_base`; the ConfigStore; `instantiate` and Hydra 1.4's execution whitelist; reading YAML back; the two fixes hydra-zen's import applied, now applied where mushin needs them), each behind a helper; also the stdlib `logging` internals that keep the caller's log handlers working through a launch. And the one read of the Hydra job a process runs (`job_context`: its number, id, group choices, mode and dirs), so nothing else reads `HydraConfig` (`tests/test_upstream_internals.py`). |
 | `src/mushin/_zen.py` | What mushin took from hydra-zen, as its own: `zen` (`run()`'s default task wrapper), the `multirun`/`hydra_list` markers, `ConfigValidationError`, and the shims that still take hydra-zen's. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
-| `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning and GPU packing. |
-| `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
+| `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning (`tune_batch_size`, `tune_learning_rate`: deprecated in 0.22, removed in 0.23) and GPU packing. |
+| `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). The detection, retrieval, image-quality and audio batteries and their built-in tasks are deprecated in 0.22 and removed in 0.23, with the `detection`, `image` and `audio` extras. |
 | `src/mushin/llm/` | `compare_llms`, `compare_scores`, `llm_judge` (`eval` extra). |
 | `src/mushin/study/` | `Study`: a training sweep routed into `compare`. Its features need the `eval` extra, but `import mushin` loads it. |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
-| `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra). It also serves the agent guide as the `guide` prompt and the `mushin://guide` resource. |
+| `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra). It also serves the agent guide as the `guide` prompt and the `mushin://guide` resource. Deprecated in 0.22 and removed in 0.23, with the `mcp` extra. |
 | `src/hydra_plugins/mushin_submitit/` | The launchers `run()` uses in place of `submitit_slurm`/`submitit_local`: the plugin's own, but a cell that needs no job (left out by `sample=`, reused by a resume, a `cache_dir` hit) is settled in the driver instead of submitted, every job is waited on, and a job that ends without a result is a failed cell, unless its cell recorded the result the job could not return. With `cells_per_job` above 1, each job runs several cells in turn (`_CellGroup`). Each launch records its job ids for `show` until its jobs have been waited on. A `submitit_local` job's controller is submitit's, started through `src/hydra_plugins/mushin_submitit/_controller.py`, which makes the job's log folder before the controller opens its logs there. Hydra imports this module in every Hydra app, so it imports nothing heavy and, without the `slurm` extra, defines nothing. |
 | `src/mushin/testing/` | Small Lightning modules and datasets the tests and a `HydraDDP` docstring example use. It ships in the wheel but is not public API. |
 | `.claude-plugin/`, `plugins/mushin/` | The Claude Code plugin marketplace and its one plugin, whose `guide` skill prints the installed agent guide. `tests/test_plugin.py` pins the manifests and the skill; after changing them, run `claude plugin validate plugins/mushin` and `claude plugin validate .` by hand (nothing in CI runs Claude Code). |
@@ -221,7 +221,8 @@ therefore does not cover these, and you should not claim it does.
   resolution. Three caps exist. `mcp >= 2, < 3` dates from the move to the 2.x
   SDK, which removed the 1.x module the server was built on (0.12.0 in
   `CHANGELOG.md`, #163); the cap guards against the next major doing the same,
-  though no comment says so. The docs group's `mkdocs-material < 10` and
+  though no comment says so; it goes with the `mcp` extra, deprecated in 0.22
+  and removed in 0.23. The docs group's `mkdocs-material < 10` and
   `mkdocstrings[python] < 2` constrain only the docs build. Ask the maintainer
   before adding or removing a cap.
 - **`uv.lock` is generated and must be current.** Change dependencies in
@@ -376,7 +377,9 @@ therefore does not cover these, and you should not claim it does.
 
 If you are writing code that *uses* mushin rather than changing it, run
 `python -m mushin guide` (mushin 0.16 or later), or read the docs index at
-<https://martinez-hub.github.io/mushin/llms.txt>. To inspect completed runs, the
-`mushin-mcp` server (`pip install "mushin-py[mcp]"`) gives an MCP client
-read-only tools over a directory of runs; see
-[docs/guides/mcp.md](docs/guides/mcp.md).
+<https://martinez-hub.github.io/mushin/llms.txt>. To inspect completed runs,
+call `mushin.show`, `mushin.best` and `mushin.diff`, or reload a sweep with
+`MultiRunMetricsWorkflow().load_from_dir`. The `mushin-mcp` server
+(`pip install "mushin-py[mcp]"`), which gives an MCP client read-only tools
+over a directory of runs ([docs/guides/mcp.md](docs/guides/mcp.md)), is
+deprecated in 0.22 and removed in 0.23.
