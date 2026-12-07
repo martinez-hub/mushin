@@ -41,9 +41,9 @@ settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
 # max_examples is sized so the slowest leg fits its step's 225 minutes with
 # an hour to spare, for shrinking a failure. Measured on GitHub's 4-core
 # runners on the first night, at 1000: Python 3.15 took 197 minutes and
-# Windows 181, of which the suite at 10 examples is about 15 (a PR's serial
-# run takes 58), and Python 3.11 ran 1.7 to 1.9 times slower than 3.15
-# throughout and hit the limit half done. At 400, the examples' share
+# Windows 181, of which the suite at 10 examples is about 15 (a PR's leg
+# then ran it serially in 58), and Python 3.11 ran 1.7 to 1.9 times slower
+# than 3.15 throughout and hit the limit half done. At 400, the examples' share
 # scales to at most 72 minutes, so about 87 on 3.15 and 165 on a 3.11
 # runner as slow. Check the nightly run's durations before raising it.
 settings.register_profile(

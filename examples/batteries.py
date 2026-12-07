@@ -8,6 +8,12 @@ tiny CPU-only torch models (no external weights), calls
 are the CI-tested toys embedded in ``docs/guides/batteries.md`` via mkdocs
 snippet markers (``# --8<-- [start:<task>] ... [end:<task>]``).
 
+The detection, retrieval, image_quality, and audio walkthroughs use batteries
+(and built-in tasks) deprecated in 0.22 and removed in 0.23, so they warn with
+a ``DeprecationWarning`` until then. To keep those metrics, build them into a
+``mushin.benchmark.Task`` of your own: the "Bring your own torchmetrics"
+section of ``docs/guides/custom.md`` shows how.
+
 The detection, image_quality, and audio batteries need optional extras
 (``mushin-py[detection|image|audio]``); their metric imports happen inside
 ``compare`` (not at module import time), so this module always imports cleanly

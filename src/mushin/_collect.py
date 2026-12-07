@@ -278,7 +278,9 @@ def _multirun(root: Path):
     from ._sweep_io import multirun_path
 
     path = multirun_path(root)
-    if not path.is_file():
+    # A path there that is no file (a directory, a broken link) is a
+    # multirun.yaml that cannot be read, said below, not none at all.
+    if not path.exists() and not path.is_symlink():
         raise FileNotFoundError(
             f"mushin.collect: no multirun.yaml in {str(root)!r}: not a sweep's "
             "working_dir, or none of its cells was launched."

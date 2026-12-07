@@ -16,6 +16,16 @@ def _unset_visible_devices(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_process_state(monkeypatch):
+    """Each test starts as a process no earlier pin ran in."""
+    import mushin._packing as packing
+
+    monkeypatch.setattr(packing, "_ALLOCATION", None)
+    monkeypatch.setattr(packing, "_PINNED", None)
+    monkeypatch.setattr(packing, "_CELLS_STARTED", 0)
+
+
 def test_round_robin_mapping(monkeypatch):
     from mushin._packing import pin_gpu_round_robin
 
@@ -225,6 +235,229 @@ def test_explicit_empty_allocation_is_preserved(monkeypatch):
         pin_gpu_round_robin(num_gpus=2, job_index=0)
     assert "CUDA_VISIBLE_DEVICES" in str(info.value)  # the variable to unset
     assert os.environ["CUDA_VISIBLE_DEVICES"] == ""  # untouched
+
+
+# --------------------------------------------------------------------------
+# A worker process a launcher reuses for another job.
+
+
+def test_a_reused_worker_goes_on_for_the_same_gpu(monkeypatch):
+    """Its earlier job's pin is the GPU this job maps to: nothing to move.
+    Before, the earlier pin was read as a one-device allocation, and every
+    later job raised ``num_gpus=2 exceeds the 1 device(s)``."""
+    from mushin._packing import pin_gpu_round_robin
+
+    _unset_visible_devices(monkeypatch)
+    assert pin_gpu_round_robin(num_gpus=2, job_index=0) == 0
+    assert pin_gpu_round_robin(num_gpus=2, job_index=2) == 0
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+@pytest.mark.parametrize("cuda", ["untouched", "initialized"])
+def test_a_reused_worker_refuses_another_gpu(monkeypatch, cuda):
+    """Whether the earlier job started CUDA's driver cannot be read back
+    (``torch.cuda.is_available()`` starts it without ``is_initialized()``),
+    so the job is refused, naming the reuse, rather than silently left on
+    the earlier job's GPU. Nothing is changed."""
+    import torch
+
+    from mushin._packing import pin_gpu_round_robin
+
+    _unset_visible_devices(monkeypatch)
+    pin_gpu_round_robin(num_gpus=2, job_index=0)
+    if cuda == "initialized":
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    with pytest.raises(RuntimeError, match="already ran a job pinned to GPU '0'"):
+        pin_gpu_round_robin(num_gpus=2, job_index=1)
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+def test_a_reused_worker_indexes_into_the_original_allocation(monkeypatch):
+    """The allocation is the one the earlier pin indexed into, not that
+    pin's one device."""
+    import mushin._packing as packing
+    from mushin._packing import pin_gpu_round_robin
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    assert pin_gpu_round_robin(num_gpus=4, job_index=1) == 1  # -> "5"
+    assert pin_gpu_round_robin(num_gpus=4, job_index=5) == 1  # "5" again
+    with pytest.raises(RuntimeError, match="slot 2 is GPU '6'"):
+        pin_gpu_round_robin(num_gpus=4, job_index=6)
+    assert (packing._ALLOCATION, packing._PINNED) == ("4,5,6,7", "5")
+
+
+def test_a_variable_changed_since_the_pin_is_an_allocation_again(monkeypatch):
+    """Once something else sets the variable, it is no pin of this
+    process's: indexed into as before."""
+    from mushin._packing import pin_gpu_round_robin
+
+    _unset_visible_devices(monkeypatch)
+    pin_gpu_round_robin(num_gpus=2, job_index=0)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    assert pin_gpu_round_robin(num_gpus=2, job_index=1) == 1
+    assert os.environ["CUDA_VISIBLE_DEVICES"] == "3"
+
+
+@pytest.mark.parametrize("torch_imported", [True, False])
+def test_a_process_that_ran_another_cells_task_is_refused(monkeypatch, torch_imported):
+    """That task may have started CUDA's driver (``torch.cuda.is_available()``
+    does, leaving ``is_initialized()`` False), which fixes the visible
+    devices, so a pin now could silently do nothing. A process without
+    torch cannot have started it through torch, and pins."""
+    import sys
+
+    import mushin._packing as packing
+    from mushin._packing import pin_gpu_round_robin
+
+    _unset_visible_devices(monkeypatch)
+    if torch_imported:
+        import torch  # noqa: F401
+    else:
+        monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(packing, "_CELLS_STARTED", 1)  # this cell's own
+    assert pin_gpu_round_robin(num_gpus=2, job_index=1) == 1
+    _unset_visible_devices(monkeypatch)
+    monkeypatch.setattr(packing, "_PINNED", None)
+    monkeypatch.setattr(packing, "_CELLS_STARTED", 2)  # and an earlier one
+    if torch_imported:
+        with pytest.raises(RuntimeError, match="already ran another cell's task"):
+            pin_gpu_round_robin(num_gpus=2, job_index=1)
+        assert "CUDA_VISIBLE_DEVICES" not in os.environ
+    else:
+        assert pin_gpu_round_robin(num_gpus=2, job_index=1) == 1
+
+
+def test_the_runner_counts_the_cells_it_starts_in_a_process(tmp_path, monkeypatch):
+    """Counted as each cell's user code starts (``pre_task`` first), and
+    not for a cell a resume reuses, which runs none."""
+    import mushin._packing as packing
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    seen = []
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def pre_task(seed):
+            seen.append(("pre", packing._CELLS_STARTED))
+
+        @staticmethod
+        def task(seed):
+            seen.append(("task", packing._CELLS_STARTED))
+            return dict(v=float(seed))
+
+    wd = str(tmp_path / "s")
+    W().run(seed=multirun([0, 1]), working_dir=wd)
+    assert seen == [("pre", 1), ("task", 1), ("pre", 2), ("task", 2)]
+    seen.clear()
+    W().run(seed=multirun([0, 1, 2]), working_dir=wd, resume=True)
+    assert seen == [("pre", 3), ("task", 3)]
+
+
+def _stop_joblib_workers():
+    """Stop loky's reusable workers (as tests/conftest.py does at the end of
+    a session): before, so the sweep's workers start with this test's
+    environment; after, so no later test runs in a worker a pin changed."""
+    import sys
+
+    reusable = sys.modules.get("joblib.externals.loky.reusable_executor")
+    executor = getattr(reusable, "_executor", None)
+    if executor is not None:
+        executor.shutdown(wait=True, kill_workers=True)
+
+
+@pytest.fixture
+def fresh_joblib_workers(monkeypatch):
+    import hydra_plugins.hydra_joblib_launcher  # noqa: F401 - declared: must import, not skip
+
+    _unset_visible_devices(monkeypatch)
+    _stop_joblib_workers()
+    yield
+    _stop_joblib_workers()
+
+
+def test_a_joblib_sweep_runs_later_jobs_in_used_workers(tmp_path, fresh_joblib_workers):
+    """loky gives a job to whichever worker is free, so with as many workers
+    as jobs, two jobs can still share one: every job after a worker's first
+    goes on only on that job's GPU, and is refused, naming the reuse, on
+    any other."""
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            from mushin._packing import pin_gpu_round_robin
+
+            try:
+                slot = pin_gpu_round_robin(num_gpus=2)
+            except RuntimeError as error:
+                assert "already ran a job pinned" in str(error), error
+                slot = -1
+            return dict(pid=float(os.getpid()), slot=float(slot))
+
+    wf = W()
+    wf.run(
+        seed=multirun(list(range(6))),
+        launcher="joblib",
+        launcher_config={"n_jobs": 2},
+        working_dir=str(tmp_path / "s"),
+    )
+    ds = wf.to_xarray()
+    seeds = [int(s) for s in ds["seed"].values]
+    pids = [int(p) for p in ds["pid"].values]
+    slots = [int(s) for s in ds["slot"].values]
+    # Jobs run in order of their index within a worker; the job index is
+    # the seed here.
+    first = {}
+    for seed, pid, slot in sorted(zip(seeds, pids, slots)):
+        if pid not in first:
+            first[pid] = seed % 2
+            assert slot == seed % 2
+        else:
+            assert slot == (seed % 2 if seed % 2 == first[pid] else -1)
+    assert len(first) < len(seeds)  # some worker ran several jobs
+
+
+def test_a_later_joblib_sweep_runs_in_the_earlier_ones_workers(
+    tmp_path, fresh_joblib_workers
+):
+    """loky keeps its workers for later sweeps in the same Python process (a
+    notebook re-running a cell): a packed sweep after one whose tasks
+    imported torch runs in those workers, where a pin is refused rather
+    than possibly doing nothing. ``run()`` leaves loky's workers alone."""
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    class Plain(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            import torch  # noqa: F401 - as a training task's module would
+
+            return dict(pid=float(os.getpid()))
+
+    class Packed(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed):
+            from mushin._packing import pin_gpu_round_robin
+
+            try:
+                pin_gpu_round_robin(num_gpus=2)
+            except RuntimeError as error:
+                assert "already ran another cell's task" in str(error), error
+                return dict(pid=float(os.getpid()), refused=1.0)
+            return dict(pid=float(os.getpid()), refused=0.0)
+
+    plain, packed = Plain(), Packed()
+    for wf, name in ((plain, "a"), (packed, "b")):
+        wf.run(
+            seed=multirun([0, 1]),
+            launcher="joblib",
+            launcher_config={"n_jobs": 2},
+            working_dir=str(tmp_path / name),
+        )
+    earlier = {int(p) for p in plain.to_xarray()["pid"].values}
+    later = packed.to_xarray()
+    reused = [int(p) in earlier for p in later["pid"].values]
+    assert any(reused)
+    assert [bool(r) for r in later["refused"].values] == reused
 
 
 def test_pin_gpu_round_robin_exported():

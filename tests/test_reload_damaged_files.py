@@ -25,6 +25,7 @@ a config of another shape, is real."""
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import tempfile
 import uuid
@@ -39,6 +40,7 @@ from omegaconf import OmegaConf
 from mushin import _hydra, multirun
 from mushin import workflows as wfmod
 from mushin._hydra import YamlReadError
+from mushin._resume import STATUS_FILE
 from mushin.workflows import MultiRunMetricsWorkflow
 
 _SETTINGS = settings(
@@ -120,18 +122,26 @@ _HOW = st.sampled_from(["missing", "directory", "bytes", "shape", "unparsed"])
 
 
 @_SETTINGS
-@given(how=_HOW, hydra_too=st.booleans(), cell=st.integers(0, 3))
-@example(how="bytes", hydra_too=False, cell=0)  # the reported case
-@example(how="shape", hydra_too=True, cell=1)
+@given(
+    how=_HOW,
+    hydra_too=st.booleans(),
+    record_too=st.booleans(),
+    cell=st.integers(0, 3),
+)
+@example(how="bytes", hydra_too=False, record_too=False, cell=0)  # the reported case
+@example(how="shape", hydra_too=True, record_too=False, cell=1)
+@example(how="shape", hydra_too=True, record_too=True, cell=1)
 def test_a_cell_whose_overrides_file_is_damaged_keeps_its_result(
-    tmp_path, contract, how, hydra_too, cell
+    tmp_path, contract, how, hydra_too, record_too, cell
 ):
     """Whatever damage a completed cell's overrides.yaml takes, a reload
-    gives the cell its result, read through its hydra.yaml. With its
-    hydra.yaml's overrides damaged too, a warning names the cell and both
-    files' errors, and the cell is placed by its record's value: on the
-    interpolated element (cells 0 and 1, the jobs' own counter values) it
-    reloads without a result, on the written one ("b") with it.
+    gives the cell its result, read through its hydra.yaml, else through
+    the overrides its status record holds (#465). With its hydra.yaml's
+    overrides damaged too, and a record that holds none (one written before
+    records held them), a warning names the cell and both files' errors,
+    and the cell is placed by its record's value: on the interpolated
+    element (cells 0 and 1, the jobs' own counter values) it reloads
+    without a result, on the written one ("b") with it.
 
     Regression: unreleased (reported by the load_yaml contract's review): a
     damaged overrides.yaml was swallowed, and the cell reloaded as NaN and
@@ -143,12 +153,17 @@ def test_a_cell_whose_overrides_file_is_damaged_keeps_its_result(
     if hydra_too:
         hydra = snapshot / "hydra.yaml"
         hydra.write_text(hydra.read_text().replace("    task:", "    tasks:", 1))
+    if record_too:
+        record = wd / str(cell) / STATUS_FILE
+        held = json.loads(record.read_text())
+        assert held.pop("overrides")
+        record.write_text(json.dumps(held))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         back = _Seeded().load_from_dir(wd, "mushin_metrics.json")
         values = back.to_xarray()["v"].values.ravel().tolist()
     said = [str(w.message) for w in caught if "could not be read" in str(w.message)]
-    if not hydra_too:
+    if not (hydra_too and record_too):
         assert values == ran and back.is_complete and said == []
         return
     # The warning quotes the cell's dir as repr() does (backslashes doubled
