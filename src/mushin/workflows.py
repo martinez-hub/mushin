@@ -6753,8 +6753,10 @@ class BaseWorkflow:
         # field turns 1 back into '1', so a `choice()` sweep that ran is kept
         # as it was). A raw `overrides=[...]` sweep is the user's own Hydra
         # syntax and is left to Hydra.
-        # Hydra 1.4 substitutes only another group's choice (`${group}`) in a
-        # config-group choice, and raises on a resolver (`${oc.env:X}`), which
+        # Hydra 1.4 substitutes only another group's choice (`${group}`, for a
+        # group the defaults list chooses: one an override adds, `+group=x`,
+        # is not there to read, on 1.3 either) in a config-group choice, and
+        # raises on a resolver (`${oc.env:X}`), which
         # 1.3 resolved (#392). Swept, the sweeper's check of the batch raised
         # out of run() after multirun.yaml was written, under on_error="nan"
         # too (and after earlier batches ran, with `max_batch_size`); so it
@@ -6803,9 +6805,10 @@ class BaseWorkflow:
                             f"`{k}` is a config group, chosen through "
                             f"{found[0]!r}: Hydra 1.4 resolves no resolver "
                             "(`${name:...}`) in a config-group choice, only "
-                            "another group's (`${group}`), so its job would "
-                            "fail to compose. Pass the option's name itself, "
-                            "resolved in Python (for example from "
+                            "another group's choice (`${group}`, for a group "
+                            "the config's defaults list chooses), so its job "
+                            "would fail to compose. Pass the option's name "
+                            "itself, resolved in Python (for example from "
                             "`os.environ`)."
                         )
         # OmegaConf reads the string '???' as its marker for a missing value
