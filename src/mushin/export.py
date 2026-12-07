@@ -8,23 +8,28 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from pathlib import Path
 from typing import Any
 
-from ._show import _cell_rows, _fmt, _read_cells, _sortable
+from ._show import _cell_rows, _read_cells, _sortable
 
 
 def _csv_cell(v: Any):
     """A CSV-friendly value: scalars pass through (so pandas parses numbers
     numerically), None becomes empty, a length-1 list is unwrapped, and any other
-    non-scalar is rendered compactly."""
+    value (a per-epoch series, a dict) is written as its JSON text, so the
+    file keeps it: it was written as ``[3 values]``, which ``show`` prints but
+    an export meant to keep a sweep's results cannot. Non-finite floats are
+    written as Python's ``json`` writes them (``NaN``, ``Infinity``), which
+    ``json.loads`` and pandas read back."""
     if v is None:
         return ""
     if isinstance(v, bool | int | float | str):
         return v
     if isinstance(v, list | tuple) and len(v) == 1:
         return _csv_cell(v[0])
-    return _fmt(v)
+    return json.dumps(v, default=str)
 
 
 def table(root, *, path=None, metrics: list[str] | None = None):
