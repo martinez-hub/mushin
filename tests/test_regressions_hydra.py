@@ -35,6 +35,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis.extra import numpy as hnp
 from omegaconf import MISSING
 
+from _global_state import logging_kept
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
@@ -2425,7 +2426,8 @@ def _child_rank_env(tmp_path: Path) -> dict:
             local_rank=1, global_rank=1, testing=False, predicting=False
         )
 
-    with pytest.MonkeyPatch.context() as mp:
+    # hydra-zen's launch configures Hydra's logging and puts nothing back.
+    with pytest.MonkeyPatch.context() as mp, logging_kept():
         mp.chdir(tmp_path)
         mp.setattr(subprocess, "Popen", popen)
         forget_config("zen_launch")  # hydra-zen stores it without replace=
