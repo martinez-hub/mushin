@@ -55,7 +55,10 @@ The dict returned from `task` becomes the data variables in the output dataset.
 A task may return any mapping of metric names to values, or `None` to record no
 metric. Any other result (a bare number, a list, a pandas Series) fails its
 cell with a `TypeError` that says so: return one number as `{"score": value}`,
-and convert a Series with `.to_dict()`.
+and convert a Series with `.to_dict()`. A metric's name is its variable's in
+the dataset, so it cannot be the name of a swept parameter, which labels a
+coordinate: `to_xarray` refuses that, naming the metric (return it as
+`lr_out`, say), and keeps the cells' records for `mushin.show`.
 Any kwargs passed to `.run(...)` that are **not** wrapped in `multirun(...)` are
 treated as fixed overrides for every run.
 

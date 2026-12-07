@@ -45,6 +45,10 @@ from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.lightning import launchers
 from mushin.testing.lightning import SimpleDataModule, SimpleLightningModule
 
+# Each test here runs Hydra's own launch, or a child rank's entry point, in
+# this process: Hydra configures logging and puts nothing back.
+pytestmark = pytest.mark.usefixtures("logging_put_back")
+
 # CPU-only and deliberately tiny: `fast_dev_run` runs a single batch through
 # each requested loop, which is all that is needed to prove the child composed,
 # instantiated and executed.
