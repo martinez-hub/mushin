@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ._console import warn_best_effort
-from ._sweep_io import _atomic_write_json, _json_normalize
+from ._sweep_io import _atomic_write_json, _json_normalize, exact_json
 
 STATUS_FILE = "mushin_cell_status.json"
 
@@ -79,6 +79,7 @@ def write_cell_status(
     is_resume: bool | None = None,
     last_ckpt: str | None = None,
     reused: str | None = None,
+    overrides: list[str] | None = None,
 ) -> None:
     """Atomically write this cell's status sidecar into its own dir. Every
     record holds ``format``, `RECORD_FORMAT`: one writer per cell attempt.
@@ -127,7 +128,16 @@ def write_cell_status(
     than computed, says where from: ``"resume"`` (an earlier record of the
     cell) or ``"cache"`` (a ``cache_dir`` entry). A job that fails such a
     cell (a task of several died) then leaves that result where it was:
-    this attempt did not write the cache entry (`_TaskRunner._remove_cache_entry`)."""
+    this attempt did not write the cache entry (`_TaskRunner._remove_cache_entry`).
+
+    ``overrides`` are the job's own overrides as its sweeper wrote them
+    (Hydra's ``hydra.overrides.task``, which the job's snapshot holds too,
+    in ``overrides.yaml``), written when they are a list of strings: they
+    place the cell on an axis whose element its record's value does not
+    name (a dict merged into its key's default, an element each job
+    resolved for itself) when its snapshot is lost, or was never written
+    (``hydra.output_subdir=null``), so a reload reads the cell by its record
+    (#465)."""
 
     payload: dict[str, Any] = {
         "status": status,
@@ -137,6 +147,15 @@ def write_cell_status(
         # One writer per cell attempt (`RECORD_FORMAT`).
         "format": RECORD_FORMAT,
     }
+    # The combo as the job received it, where its JSON form above is not:
+    # a dict keyed by numbers keeps its keys there only as text. A reload
+    # that reads a cell's value from its record (its snapshot lost, or a
+    # value the driver cannot resolve, `${hydra:...}`) reads it from here
+    # (`workflows._record_combo`); the combo stays the key every reader
+    # matches cells by.
+    exact = exact_json(combo)
+    if exact != payload["combo"]:
+        payload["combo_exact"] = exact
     if config_hash is not None:
         payload["config_hash"] = config_hash
     if code_hash is not None:
@@ -166,6 +185,8 @@ def write_cell_status(
         payload["last_ckpt"] = last_ckpt
     if reused in ("resume", "cache"):
         payload["reused"] = reused
+    if isinstance(overrides, list) and all(isinstance(t, str) for t in overrides):
+        payload["overrides"] = list(overrides)
     # A record that replaces another cell's marks the checkpoints that cell
     # left in the dir; this cell is never handed one of them, and its later
     # records carry the mark (#355). So does one of this cell under another
