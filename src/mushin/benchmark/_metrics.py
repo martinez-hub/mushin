@@ -5,7 +5,12 @@ quality, audio, retrieval), delegated to torchmetrics."""
 
 from __future__ import annotations
 
+import functools
+import warnings
+import weakref
+
 import torch
+import torchmetrics
 from torchmetrics import Metric
 from torchmetrics.classification import (
     MulticlassAccuracy,
@@ -103,7 +108,17 @@ def retrieval_battery(
     ``retrieval_update``. ``relevance`` must be BINARY (0/1) for ``retrieval_map``/
     ``mrr``/``precision``/``recall`` (they raise on graded values); only ``ndcg``
     accepts graded relevance. For graded judgments, use a custom Task with just the
-    graded-capable metrics (e.g. ``RetrievalNormalizedDCG``)."""
+    graded-capable metrics (e.g. ``RetrievalNormalizedDCG``).
+
+    Score every candidate above 0, by a map that keeps their order such as
+    ``torch.where(s >= 0, 1 + s, 1 / (1 - s))`` (``s.exp()`` keeps it only
+    between about -87 and 88 in float32, where it neither underflows to 0
+    nor overflows): torchmetrics 1.8.1 and later count a candidate scored 0
+    or below as not retrieved in ``retrieval_map``, ``mrr``, ``precision``
+    and ``recall``, and ``compare`` warns when a model's scores include one.
+    With no cutoff,
+    ``precision`` and ``recall`` count every candidate scored above 0 as
+    retrieved."""
     return {
         "retrieval_map": RetrievalMAP(),
         "ndcg": RetrievalNormalizedDCG(),
@@ -115,10 +130,78 @@ def retrieval_battery(
 
 def retrieval_update(battery, preds, probs, target):
     """update_fn for the retrieval task: ``target`` is a ``(relevance, indexes)``
-    tuple, and every retrieval metric takes ``(preds, relevance, indexes=...)``."""
+    tuple, and every retrieval metric takes ``(preds, relevance, indexes=...)``.
+
+    torchmetrics 1.8.1 and later count a candidate scored 0 or below as not
+    retrieved, in average precision, reciprocal rank, precision and recall
+    (not in nDCG). A model that scores by cosine similarity, a logit or a
+    negative distance then gets, from a ranking it orders correctly, a MAP
+    and MRR that are not the ranking's, 0 where every score is negative. So
+    the first batch with such a score, for each battery, warns which of its
+    metrics it changes."""
     relevance, indexes = target
     for metric in battery.values():
         metric.update(preds, relevance, indexes=indexes)
+    changed = [
+        name
+        for name, metric in battery.items()
+        if isinstance(metric, _drops_non_positive()) and id(metric) not in _WARNED
+    ]
+    if not changed or not bool((preds <= 0).any()):
+        return
+    for name in changed:
+        _WARNED[id(battery[name])] = battery[name]
+    warnings.warn(
+        f"retrieval: a model scored {int((preds <= 0).sum())} of "
+        f"{preds.numel()} candidates in a batch 0 or below. torchmetrics "
+        f"{torchmetrics.__version__} (1.8.1 and later) counts such a candidate "
+        f"as not retrieved, so in {', '.join(map(repr, changed))} a relevant "
+        "candidate scored 0 or below counts for nothing, whatever its rank "
+        "(where every score is 0 or below, each is 0). To rank every "
+        "candidate, score each above 0 with a map that keeps their order: "
+        "`torch.where(s >= 0, 1 + s, 1 / (1 - s))`. `s.exp()` keeps it only "
+        "while every score is between about -87 and 88 (in float32): beyond, "
+        "it underflows to 0 or overflows to inf, and those scores tie.",
+        UserWarning,
+        stacklevel=2,
+    )
+
+
+#: The metrics of a battery that has warned of a score of 0 or below, by
+#: `id`: a torchmetrics `Metric` hashes its state, which each update
+#: changes. Weak, so a battery that is gone frees its entry, and its id with
+#: it.
+_WARNED: weakref.WeakValueDictionary[int, Metric] = weakref.WeakValueDictionary()
+
+
+@functools.cache
+def _drops_non_positive() -> tuple[type[Metric], ...]:
+    """The retrieval metrics that, in the installed torchmetrics, count a
+    candidate scored 0 or below as not retrieved (1.8.1 and later, its PR
+    #3160). Found by asking each, rather than by version, so a release that
+    reverts the change, or a backport of it, is read as it is.
+
+    Ranked as given, the relevant candidate below is second, for an average
+    precision, reciprocal rank and precision of 0.5 and a recall of 1. Not
+    retrieved, it scores 0 in each."""
+    from torchmetrics.functional.retrieval import (
+        retrieval_average_precision,
+        retrieval_precision,
+        retrieval_recall,
+        retrieval_reciprocal_rank,
+    )
+
+    scores = torch.tensor([1.0, 0.0])
+    relevant = torch.tensor([False, True])
+    checks = {
+        RetrievalMAP: retrieval_average_precision,
+        RetrievalMRR: retrieval_reciprocal_rank,
+        RetrievalPrecision: retrieval_precision,
+        RetrievalRecall: retrieval_recall,
+    }
+    return tuple(
+        cls for cls, metric in checks.items() if float(metric(scores, relevant)) == 0
+    )
 
 
 _MAP_DROP = frozenset({"classes", "map_per_class", "mar_100_per_class"})

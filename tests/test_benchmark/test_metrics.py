@@ -173,7 +173,7 @@ def test_regression_battery_end_to_end():
     import pytest
 
     def good_val(name):
-        return float(result.data[name].sel(method="good").values.ravel()[0])
+        return float(result.data[name].sel({"method": "good"}).values.ravel()[0])
 
     assert good_val("mse") == pytest.approx(0.0, abs=1e-5)
     assert good_val("mae") == pytest.approx(0.0, abs=1e-5)
@@ -221,7 +221,7 @@ def test_retrieval_battery_end_to_end():
     import pytest
 
     def val(name):
-        return float(result.data[name].sel(method="m").values.ravel()[0])
+        return float(result.data[name].sel({"method": "m"}).values.ravel()[0])
 
     # Grouping-sensitive values: per-query MAP/MRR are mean(0.5, 1.0) = 0.75.
     assert val("retrieval_map") == pytest.approx(0.75, abs=1e-4)

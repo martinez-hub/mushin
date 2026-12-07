@@ -13,6 +13,10 @@ from mushin._hydra import VERSION_BASE_DEFAULT, version_base_kwargs
 from mushin.lightning import launchers
 from mushin.lightning.launchers import _set_env, _setup_environment, _teardown
 
+# Each test here runs Hydra's own launch, or a child rank's entry point, in
+# this process: Hydra configures logging and puts nothing back.
+pytestmark = pytest.mark.usefixtures("logging_put_back")
+
 
 @pytest.fixture(autouse=True)
 def _environment_restored():
