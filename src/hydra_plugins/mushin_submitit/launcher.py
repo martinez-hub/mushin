@@ -480,9 +480,13 @@ if _plugin_launcher is not None:
 
             collects = getattr(self.task_function, "_mushin_collects_dead_jobs", False)
             outcomes: dict = {}
+            # When the driver first saw each job ended (`_await_files`).
+            seen_ended: dict = {}
             returns, unrecorded = [], None
             for job, params in zip(jobs, job_params, strict=True):
                 if id(job) not in outcomes:
+                    if collects:
+                        _await_files(job, jobs, seen_ended)
                     outcomes[id(job)] = _outcome(job, collects)
                 results, error, ended = outcomes[id(job)]
                 if results is not None:
@@ -959,6 +963,29 @@ if _plugin_launcher is not None:
                 states.append(job.watcher.get_state(job.job_id, mode="cache"))
         return states
 
+    def _refresh(folders) -> bool:
+        """Refresh a network filesystem's view of ``folders``, as submitit
+        does (a chmod to the mode each has); whether one refused it
+        (PermissionError, a folder another user owns), which leaves that
+        view as it was."""
+        refused = False
+        for folder in folders:
+            try:
+                folder.chmod(folder.stat().st_mode)
+            except PermissionError:
+                refused = True
+            except OSError:
+                pass
+        return refused
+
+    def _file_wait(tasks) -> float:
+        """How long submitit waits for the result files of ``tasks``: their
+        `_results_timeout_s` (submitit's own; `tests/test_submitit_local.py`
+        pins it), the longest of theirs, doubled when a folder of theirs
+        cannot be refreshed, as submitit doubles it then."""
+        timeout = max(t._results_timeout_s for t in tasks)
+        return 2 * timeout if _refresh({t.paths.folder for t in tasks}) else timeout
+
     def await_results(jobs) -> None:
         """Wait once for the result files of ``jobs`` (all ended) that are
         not there yet, as long as submitit waits for one, then have each job
@@ -966,27 +993,53 @@ if _plugin_launcher is not None:
         turn, for a filesystem slow to show it, so a sweep whose every job
         died (one that cannot import its task, say) would keep collect for
         that long per job; one shared wait covers a slow filesystem as
-        well. `_results_timeout_s` is submitit's own, read per job
-        (`tests/test_submitit_local.py` pins it)."""
+        well."""
         import time
 
         tasks = [task for job in jobs for task in (list(job._sub_jobs) or [job])]
         missing = [t for t in tasks if not t.paths.result_pickle.exists()]
         if missing:
-            deadline = time.monotonic() + max(t._results_timeout_s for t in missing)
+            deadline = time.monotonic() + _file_wait(missing)
             while missing and time.monotonic() < deadline:
                 time.sleep(0.5)
-                for folder in {t.paths.folder for t in missing}:
-                    try:
-                        # As submitit does: refreshes a network filesystem's
-                        # view of the folder.
-                        folder.chmod(folder.stat().st_mode)
-                    except OSError:
-                        pass
+                _refresh({t.paths.folder for t in missing})
                 missing = [t for t in missing if not t.paths.result_pickle.exists()]
         for job in jobs:
             for task in (job, *job._sub_jobs):
                 task._results_timeout_s = 0
+
+    def _await_files(job, jobs, seen_ended) -> None:
+        """Wait for ``job`` to end, then for its result files as long as
+        submitit would, counted from when the driver first saw it ended,
+        then have it read them at once. While it waits for the files, each
+        other job of ``jobs`` seen ended is noted in ``seen_ended``, so the
+        waits for several dead jobs' files run together. A waited run read
+        each job's result in turn, submitit waiting for each dead one's
+        file, so a sweep whose jobs were all killed sat that long per job
+        once they had ended. A job submitit cannot wait on is left to raise
+        in `_outcome`."""
+        import time
+
+        try:
+            job.wait()
+        except Exception:  # noqa: BLE001 - `_outcome` meets it again
+            return
+        seen_ended.setdefault(id(job), time.monotonic())
+        tasks = list(job._sub_jobs) or [job]
+        missing = [t for t in tasks if not t.paths.result_pickle.exists()]
+        if missing:
+            deadline = seen_ended[id(job)] + _file_wait(missing)
+            others = {id(j): j for j in jobs if id(j) not in seen_ended}
+            while missing and time.monotonic() < deadline:
+                time.sleep(0.5)
+                for key, other in list(others.items()):
+                    if _ended(other):
+                        seen_ended[key] = time.monotonic()
+                        del others[key]
+                _refresh({t.paths.folder for t in missing})
+                missing = [t for t in missing if not t.paths.result_pickle.exists()]
+        for task in (job, *job._sub_jobs):
+            task._results_timeout_s = 0
 
     def load_submission(launch, jobs):
         """The launcher and the Hydra state the driver sent ``launch``'s
