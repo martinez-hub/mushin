@@ -123,10 +123,10 @@ before runs were named is dated by its time, which a copy that lost its
 files' times (`cp -r`) or a coarse clock can blur. Such a
 row's swept values come from the cell's Hydra snapshot, as a reload reads
 them there (a swept dict merged into its key's default, the value its job
-received), or are text when the snapshot does not give them as the
-manifest names the cell (a swept value written as an interpolation, or a
-swept dict whose default reads `${hydra:...}`, which resolves only in its
-job). Which cell such a dir held is what its
+received, with a `${hydra:...}` in that default read from the job's own
+`hydra.yaml`, as the job resolved it), or are text when the snapshot does
+not give them as the manifest names the cell (a swept value written as an
+interpolation). Which cell such a dir held is what its
 job's own overrides in its snapshot say (`overrides.yaml`, or
 `hydra.overrides.task` in `hydra.yaml`), matched as text to the override
 Hydra's sweeper wrote for each swept value, never its job number, which a
@@ -135,6 +135,16 @@ read a value back as (a swept string `'2017'` on a `str` field reads back
 as the number 2017, which the field takes back). A dir whose snapshot
 cannot say names no cell in any reader: its cell counts as not run, and the
 reload and `mushin.show` each warn, naming the dir.
+
+The other way round, a cell whose Hydra snapshot is lost (its `.hydra/`, or
+the `config.yaml` there) while its status record stands is read by that
+record, by every reader alike, with its result; so is every cell of a sweep
+run with `hydra.output_subdir=null`, whose jobs write no snapshot. The
+record holds the job's own overrides, which say which cell of the grid it
+ran. A record from mushin 0.21.0 or earlier holds none: where its value
+names its cell (a scalar swept value) it is read the same, and where it
+does not (a dict merged into its key's default) the reload refuses the
+sweep, naming the dir, rather than count a cell that ran as not run.
 
 ## Resume: fill only the failed cells
 
