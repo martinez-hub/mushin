@@ -214,13 +214,17 @@ def test_a_yaml_group_on_a_search_path_stored_in_the_root_is_swept(tmp_path):
     for name, lr in (("fast", 0.1), ("slow", 0.2)):
         (conf / f"{name}.yaml").write_text(f"# @package _global_\nlr: {lr}\n")
     wd = tmp_path / "s"
+    # `file://` and the path, not `Path.as_uri()`: Hydra drops only the
+    # `file://`, so on Windows a URI's `file:///C:/...` leaves `/C:/...`,
+    # a dir that does not exist, and the group is never found.
+    searchpath = f"hydra.searchpath=[file://{(tmp_path / 'conf').as_posix()}]"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         wf = _Rate({"lr": 0.0})
         wf.run(
             speed=multirun(["fast", "slow"]),
             working_dir=str(wd),
-            overrides=[f"hydra.searchpath=[{(tmp_path / 'conf').as_uri()}]"],
+            overrides=[searchpath],
         )
         ds = wf.to_xarray()
     assert ds["speed"].values.tolist() == ["fast", "slow"]
