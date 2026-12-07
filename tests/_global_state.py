@@ -3,9 +3,10 @@
 """The leak guard: a test that leaves process-global state changed fails.
 
 A test that changes the working directory, an environment variable, Hydra's
-global state, OmegaConf's resolvers, PyYAML's tables or torch's default
-process group and does not put it back changes what every later test in
-that process runs against. The suite then passes only in
+global state, OmegaConf's resolvers, PyYAML's tables, a logger (its level,
+handlers, filters, ``propagate`` or ``disabled``, or ``logging.disable``'s
+level) or torch's default process group and does not put it back changes
+what every later test in that process runs against. The suite then passes only in
 the order it happens to run in, and a shuffled run (pytest-random-order, in
 one CI leg and the nightly workflow) fails a test far from the cause. The
 autouse fixture here compares that state after each test with what it was
@@ -34,7 +35,9 @@ made up must not make an allowance look live.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import logging
 import os
 import sys
 from collections.abc import Callable, Iterator
@@ -195,6 +198,41 @@ CONFIG_GROUPS_ALLOWED: dict[str, Allowed] = {
 }
 
 
+#: Loggers a library configures (a level, a handler, ``propagate`` off)
+#: when it is first imported, each with the reason: the test that happens
+#: to import it first cannot avoid it. Allowed only where the logger was
+#: absent, or as `logging.getLogger` first makes it.
+LOGGING_ALLOWED: dict[str, Allowed] = {
+    "submitit": Allowed(
+        "submitit configures it with `logging.config.dictConfig` when "
+        "imported (submitit/core/logger.py): the level SUBMITIT_LOG_LEVEL "
+        "names, else INFO, and a handler to stdout and one to stderr",
+        ("submitit.core.logger",),
+    ),
+    "parso": Allowed(
+        "IPython sets its level to WARNING when IPython.core.logger is "
+        "imported (IPython/core/logger.py), which an IPython shell, and so "
+        "the notebook tests, does",
+        ("IPython.core.logger",),
+    ),
+    "traitlets": Allowed(
+        "traitlets.log.get_logger gives it a NullHandler the first time it "
+        "is called while no traitlets Application is running, and keeps it "
+        "for the rest of the process (traitlets/log.py): a "
+        "LoggingConfigurable's `log` with no parent calls it, as "
+        "jupyter_client's KernelManager in the notebook tests does",
+        ("traitlets.log",),
+    ),
+    "botocore": Allowed(
+        "botocore gives it a NullHandler when imported "
+        "(botocore/__init__.py), as the logging HOWTO tells a library to; "
+        "inspect_ai.log imports botocore, which the Inspect AI adapter "
+        "tests do",
+        ("botocore",),
+    ),
+}
+
+
 def _registries() -> dict[str, dict[Any, Allowed]]:
     """Each registry by the name its allowances are recorded under."""
     return {
@@ -203,6 +241,7 @@ def _registries() -> dict[str, dict[Any, Allowed]]:
         "OmegaConf resolvers": RESOLVERS_ALLOWED,
         "PyYAML tables": YAML_ADDED_ALLOWED,
         "ConfigStore": CONFIG_GROUPS_ALLOWED,
+        "logging": LOGGING_ALLOWED,
     }
 
 
@@ -280,6 +319,55 @@ def _process_group_initialized() -> bool:
     return bool(dist is not None and dist.is_available() and dist.is_initialized())
 
 
+#: A logger as `logging.getLogger` first makes it: level, ``propagate``,
+#: ``disabled``, handlers, filters. A logger a test made and left so is no
+#: leak, as one a library makes on import is not either: getting it again
+#: gives a logger that behaves the same.
+NEW_LOGGER = (logging.NOTSET, True, False, (), ())
+
+#: The key of `logging.disable`'s level in the ``logging`` facet. No logger
+#: is so named: the root logger is under ``root``.
+LOGGING_DISABLE = "logging.disable()"
+
+
+def _pytests_phase_handler(handler: logging.Handler) -> bool:
+    """One of the handlers pytest's logging plugin (caplog's, and the one
+    its report shows) puts on the root logger, and on every logger that
+    does not propagate, as each phase of a test starts (setup, call,
+    teardown), and takes off as it ends. Which loggers carry them depends on
+    when the phase started, not on what the test left: a logger a fixture
+    or the test made non-propagating gets them at the next phase."""
+    from _pytest.logging import LogCaptureHandler
+
+    return isinstance(handler, LogCaptureHandler)
+
+
+def _logger_state(logger: logging.Logger) -> tuple:
+    return (
+        logger.level,
+        logger.propagate,
+        logger.disabled,
+        tuple(h for h in logger.handlers if not _pytests_phase_handler(h)),
+        tuple(logger.filters),
+    )
+
+
+def _logging() -> dict[str, Any]:
+    """Each logger's state (`NEW_LOGGER`'s fields), the root logger's under
+    ``root`` (`logging.getLogger("root")` is the root logger), and
+    `logging.disable`'s level. A placeholder, which `logging` keeps for the
+    parent of a logger until that parent is asked for, is no logger yet."""
+    manager = logging.Logger.manager
+    state: dict[str, Any] = {
+        "root": _logger_state(logging.root),
+        LOGGING_DISABLE: manager.disable,
+    }
+    for name, logger in list(manager.loggerDict.items()):
+        if isinstance(logger, logging.Logger):
+            state[name] = _logger_state(logger)
+    return state
+
+
 def snapshot() -> dict[str, dict[Any, Any]]:
     """The process-global state the guard compares, facet by facet, each a
     mapping of key to value. Values are compared by identity except the
@@ -303,15 +391,19 @@ def snapshot() -> dict[str, dict[Any, Any]]:
         "OmegaConf resolvers": dict(BaseContainer._resolvers),
         "PyYAML tables": _yaml_tables(),
         "torch.distributed": {"initialized": _process_group_initialized()},
+        "logging": _logging(),
     }
 
 
+#: A logger's state holds its handlers and filters, which compare as
+#: themselves (`is`), in tuples that compare by value.
 _BY_VALUE = {
     "working directory",
     "os.environ",
     "GlobalHydra",
     "PyYAML tables",
     "torch.distributed",
+    "logging",
 }
 _MISSING = object()
 
@@ -330,6 +422,9 @@ def _allowance(facet: str, key: Any, before: Any, after: Any) -> tuple | None:
         _, table, entry = key
         if (table, repr(entry)) in YAML_ADDED_ALLOWED:
             return (facet, (table, repr(entry)))
+    if facet == "logging" and key in LOGGING_ALLOWED:
+        if before is _MISSING or before == NEW_LOGGER:
+            return (facet, key)
     if facet == "ConfigStore" and after is not _MISSING:
         if before is _MISSING or before == after:
             path = "/".join(key)
@@ -369,6 +464,10 @@ def leaks(
         for key in old.keys() | new.keys():
             was, now = old.get(key, _MISSING), new.get(key, _MISSING)
             same = was == now if facet in _BY_VALUE else was is now
+            if facet == "logging" and NEW_LOGGER in (was, now):
+                # A logger made and left as made, or one as made that was
+                # taken out of `logging`'s table: getting it gives the same.
+                same = same or _MISSING in (was, now)
             if not same and _allowed(facet, key, was, now, record=record) is None:
                 found.append((facet, key, was, now))
     return sorted(found, key=lambda leak: (leak[0], str(leak[1])))
@@ -386,11 +485,86 @@ def _describe(facet: str, key: Any, was: Any, now: Any) -> str:
             return text[:117] + "..."
         return text
 
+    if facet == "logging" and key != LOGGING_DISABLE:
+        return f"  logging: {key}: {_show_logger(was)} -> {_show_logger(now)}"
+    if facet == "logging":  # logging.disable's level: a number
+        return f"  logging: {key}: {was!r} -> {now!r}"
     if facet == "PyYAML tables":
         name = f"{key[0]}.{key[1]}[{key[2]!r}]"
     else:
         name = "/".join(key) if isinstance(key, tuple) else key
     return f"  {facet}: {name}: {show(was)} -> {show(now)}"
+
+
+def _show_logger(state: Any) -> str:
+    if state is _MISSING:
+        return "absent"
+    level, propagate, disabled, handlers, filters = state
+    return (
+        f"level={logging.getLevelName(level)} propagate={propagate} "
+        f"disabled={disabled} "
+        f"handlers=[{', '.join(type(h).__name__ for h in handlers)}] "
+        f"filters=[{', '.join(type(f).__name__ for f in filters)}]"
+    )
+
+
+def _restore_logger(name: str, state: Any) -> None:
+    """``name``'s logger put back to ``state`` (as `logging` first makes it,
+    where ``state`` is absent), keeping the handlers pytest has on it for
+    this phase, which it takes off itself as the phase ends."""
+    if name == LOGGING_DISABLE:
+        logging.disable(state)
+        return
+    logger = logging.root if name == "root" else logging.getLogger(name)
+    level, propagate, disabled, handlers, filters = (
+        NEW_LOGGER if state is _MISSING else state
+    )
+    pytests = [h for h in logger.handlers if _pytests_phase_handler(h)]
+    logger.setLevel(level)  # clears every logger's cached level too
+    logger.propagate = propagate
+    logger.disabled = disabled
+    logger.handlers[:] = [*handlers, *pytests]
+    logger.filters[:] = filters
+
+
+@contextlib.contextmanager
+def logging_kept() -> Iterator[None]:
+    """Every logger put back on exit as it was on entry, and each handler
+    taken off one closed where no logger holds it then.
+
+    For a test that runs Hydra's own logging setup in this process (Hydra's
+    or hydra-zen's ``launch`` called directly, a child rank's entry point,
+    which runs in a process of its own outside the tests): Hydra configures
+    the root logger and the loggers its configs name with
+    `logging.config.dictConfig` and puts nothing back, as mushin's run()
+    does. Requested through the ``logging_put_back`` fixture
+    (``tests/conftest.py``)."""
+    before = _logging()
+    try:
+        yield
+    finally:
+        after = _logging()
+        changed = [
+            name
+            for name in before.keys() | after.keys()
+            if before.get(name, _MISSING) != after.get(name, _MISSING)
+        ]
+        dropped = {
+            handler
+            for name in changed
+            if name != LOGGING_DISABLE and name in after
+            for handler in after[name][3]
+        }
+        for name in changed:
+            _restore_logger(name, before.get(name, _MISSING))
+        held = {
+            handler
+            for state in _logging().values()
+            if isinstance(state, tuple)
+            for handler in state[3]
+        }
+        for handler in dropped - held:
+            handler.close()
 
 
 def _restore_config(path: tuple[str, ...], node: Any) -> None:
@@ -429,6 +603,7 @@ def _restore(found: list[tuple[str, Any, Any, Any]]) -> None:
         "HydraConfig": lambda _, cfg: setattr(HydraConfig.instance(), "cfg", cfg),
         "GlobalHydra": lambda _, was: None if was else GlobalHydra.instance().clear(),
         "ConfigStore": _restore_config,
+        "logging": _restore_logger,
         "OmegaConf resolvers": lambda name, resolver: (
             BaseContainer._resolvers.pop(name, None)
             if resolver is _MISSING
@@ -497,6 +672,11 @@ def _present() -> dict[str, set]:
         if "yaml" in sys.modules
         else set()
     )
+    present["logging"] = {
+        name
+        for name, state in _logging().items()
+        if name != LOGGING_DISABLE and state != NEW_LOGGER
+    }
     store = None
     if "hydra.core.config_store" in sys.modules:
         store = _instance(sys.modules["hydra.core.config_store"].ConfigStore)

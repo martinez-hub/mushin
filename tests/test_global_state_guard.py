@@ -12,10 +12,12 @@ fixture it was: the guard judges after every other fixture is torn down.
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 import pytest
+from _pytest.logging import LogCaptureHandler
 
 import _global_state
 from _global_state import _MISSING, leaks
@@ -139,6 +141,46 @@ def test_process_group_leak_was_put_back():
     assert not sys.modules["torch.distributed"].is_initialized()
 
 
+def test_logging_leak():
+    import logging
+
+    logging.getLogger().addHandler(logging.NullHandler())
+    logging.getLogger("mushin_guard.probe").propagate = False
+
+
+def test_logging_leak_was_put_back():
+    import logging
+
+    # pytest's live-logging handler is a NullHandler too: the type itself.
+    assert logging.NullHandler not in map(type, logging.getLogger().handlers)
+    assert logging.getLogger("mushin_guard.probe").propagate
+
+
+def test_logging_disable_leak():
+    import logging
+
+    logging.disable(logging.CRITICAL)
+
+
+def test_logging_disable_leak_was_put_back():
+    import logging
+
+    assert logging.root.manager.disable == logging.NOTSET
+
+
+def test_a_logger_made_and_left_as_made_passes():
+    import logging
+
+    logging.getLogger("mushin_guard.new").info("made by this test")
+
+
+def test_a_level_caplog_puts_back_passes(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="mushin_guard.caplog")
+    caplog.set_level(logging.DEBUG)
+
+
 def test_monkeypatched_environ_passes(monkeypatch):
     monkeypatch.setenv("MUSHIN_GUARD_PROBE", "2")
     monkeypatch.chdir("/")
@@ -172,12 +214,13 @@ def leaky_run(pytester):
 
 
 def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
-    """Eight leaks, one per kind of state, each an error at its teardown.
+    """Ten leaks, one per kind of state (two of logging's), each an error at
+    its teardown.
     The tests whose change a fixture puts back (``monkeypatch``, a
     conftest's autouse fixture, a module's) pass, so the guard judges after
     every fixture's teardown; and the checks after each leak pass, so the
     guard put each leak back."""
-    leaky_run.assert_outcomes(passed=17, errors=8)
+    leaky_run.assert_outcomes(passed=23, errors=10)
     errors = {
         line.split("::")[1].split(" ")[0]
         for line in leaky_run.outlines
@@ -192,6 +235,8 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
         "test_global_hydra_leak",
         "test_yaml_table_leak",
         "test_process_group_leak",
+        "test_logging_leak",
+        "test_logging_disable_leak",
     }
     leaky_run.stdout.fnmatch_lines_random(
         [
@@ -202,8 +247,21 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
             "*HydraConfig: cfg: None -> DictConfig",
             "*GlobalHydra: initialized: False -> True",
             "*torch.distributed: initialized: False -> True",
+            "*logging: mushin_guard.probe: absent -> level=NOTSET propagate=False *",
+            "*logging: logging.disable(): 0 -> 50",
         ]
     )
+    # pytest's own handlers are on the root logger too, as the test found it;
+    # the one the test added is a NullHandler (pytest's is a subclass). The
+    # teardown error prints the line, and with CI set (as on GitHub's runners)
+    # the short summary repeats the whole message: one line, maybe twice.
+    (root,) = {line for line in leaky_run.outlines if "  logging: root: " in line}
+    was, now = (
+        side.split("handlers=[")[1].split("]")[0].split(", ")
+        for side in root.split(" -> ")
+    )
+    assert "NullHandler" not in was, root
+    assert now == [*was, "NullHandler"], root
     # Not a pattern: fnmatch reads its brackets as a character set.
     yaml_leak = (
         "  PyYAML tables: yaml.loader.SafeLoader.yaml_constructors"
@@ -238,6 +296,7 @@ def _snapshot(**facets):
         "OmegaConf resolvers": {},
         "PyYAML tables": {},
         "torch.distributed": {"initialized": False},
+        "logging": {},
     }
     return {**empty, **facets}
 
@@ -363,12 +422,59 @@ def test_pytests_own_variable_is_allowed():
     assert leaks(before, after) == []
 
 
+def test_a_logger_made_and_left_as_made_is_no_leak_and_one_configured_is():
+    new = _global_state.NEW_LOGGER
+    configured = (logging.INFO, True, False, (), ())
+    before = _snapshot()
+    assert leaks(before, _snapshot(logging={"a": new})) == []
+    # Taken out of logging's table as made: getting it again gives the same.
+    assert leaks(_snapshot(logging={"a": new}), before) == []
+    assert leaks(before, _snapshot(logging={"a": configured})) == [
+        ("logging", "a", _MISSING, configured)
+    ]
+    assert leaks(_snapshot(logging={"a": new}), _snapshot(logging={"a": configured}))
+    assert leaks(_snapshot(logging={"a": configured}), before)
+
+
+def test_a_library_logger_is_allowed_only_where_it_was_absent_or_as_made(
+    monkeypatch,
+):
+    monkeypatch.setitem(
+        _global_state.LOGGING_ALLOWED,
+        "mushin_guard.library",
+        _global_state.Allowed("a probe", ("mushin_guard",)),
+    )
+    configured = (logging.INFO, False, False, (logging.NullHandler(),), ())
+    other = (logging.DEBUG, False, False, (), ())
+    name = "mushin_guard.library"
+    for was in [_MISSING, _global_state.NEW_LOGGER]:
+        before = _snapshot(logging={} if was is _MISSING else {name: was})
+        assert leaks(before, _snapshot(logging={name: configured})) == []
+    reconfigured = leaks(
+        _snapshot(logging={name: configured}), _snapshot(logging={name: other})
+    )
+    assert reconfigured == [("logging", name, configured, other)]
+
+
 def test_the_snapshot_reads_the_live_state():
     """Guards the checks above: they judge snapshots, so a snapshot that
     missed the live state would make the guard pass everything."""
     state = _global_state.snapshot()
     assert state["working directory"] == {"cwd": os.getcwd()}
     assert state["os.environ"] == dict(os.environ)
+    root = logging.getLogger()
+    # caplog's handlers are on it during the call, and the snapshot leaves
+    # them out: pytest puts them on and takes them off with each phase.
+    caplogs = [h for h in root.handlers if isinstance(h, LogCaptureHandler)]
+    assert caplogs
+    assert state["logging"]["root"] == (
+        root.level,
+        root.propagate,
+        root.disabled,
+        tuple(h for h in root.handlers if h not in caplogs),
+        tuple(root.filters),
+    )
+    assert state["logging"][_global_state.LOGGING_DISABLE] == root.manager.disable
     assert set(state) == set(_snapshot())
 
 
