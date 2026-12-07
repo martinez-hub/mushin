@@ -15,6 +15,7 @@ seeds, 0.0625 at 5, 0.0313 at 6. Only the last clears ``alpha=0.05``.
 from __future__ import annotations
 
 import functools
+import json
 import re
 import warnings
 from pathlib import Path
@@ -592,6 +593,50 @@ def test_the_notebook_count_is_the_number_of_notebooks(page):
     if page == "README.md":
         for notebook in notebooks:
             assert f"/notebooks/{notebook.stem}/" in text, notebook.name
+
+
+def test_no_code_selects_a_method_with_the_sel_keyword():
+    """Selecting with ``.sel(method=...)`` passes ``method`` as xarray's own
+    keyword (how to match inexact labels), not as the coordinate: it selects
+    nothing and returns every method. Four tests did so, and still passed,
+    reading the first method's value with ``.values.ravel()[0]``; they
+    checked less than they seemed to. Code selects a method with
+    ``.sel({"method": name})``. It reads the notebooks, so it lives here,
+    where the docs job runs it on a docs-only PR."""
+    root = ROOT
+    keyword = re.compile(r"\.sel\(\s*method\s*=\s*[\"'\w]")
+    offenders = []
+    for top in ("src", "tests", "examples"):
+        for path in sorted((root / top).rglob("*.py")):
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if keyword.search(line):
+                    offenders.append(f"{path.relative_to(root)}:{n}")
+    for path in sorted((root / "docs" / "notebooks").glob("*.ipynb")):
+        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+        for k, cell in enumerate(cells):
+            if cell["cell_type"] == "code" and keyword.search("".join(cell["source"])):
+                offenders.append(f"{path.relative_to(root)} cell {k}")
+    assert offenders == []
+
+
+def test_the_retrieval_docs_recommend_the_map_the_warning_does():
+    """The batteries guide and `retrieval_battery`'s docstring tell a reader how
+    to score every candidate above 0 with the map `retrieval_update`'s
+    warning quotes (`tests/test_benchmark/test_metric_inputs.py` runs it).
+
+    Regression: they recommended `scores.exp()`, which ties every score it
+    underflows to 0 (below about -87 in float32) or overflows to inf."""
+    import inspect
+
+    from mushin.benchmark import _metrics, retrieval_battery
+
+    above_0 = "torch.where(s >= 0, 1 + s, 1 / (1 - s))"
+    guide = " ".join((ROOT / "docs" / "guides" / "batteries.md").read_text().split())
+    assert guide.count(f"`{above_0}`") == 2  # the warning box, the CLIP recipe
+    assert "exp()` keeps their order" not in guide
+    docstring = " ".join(retrieval_battery.__doc__.split())
+    assert f"``{above_0}``" in docstring
+    assert f"`{above_0}`" in inspect.getsource(_metrics.retrieval_update)
 
 
 def _progress_snippet() -> str:
