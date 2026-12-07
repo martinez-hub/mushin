@@ -1039,10 +1039,37 @@ def test_an_object_written_as_its_text_is_refused(tmp_path):
     assert not (tmp_path / "s").exists()
 
 
-def test_a_str_enum_its_enum_field_does_not_take_is_refused(tmp_path):
-    """A StrEnum is written as its value (`'light'`), which an Enum field,
-    reading a member by its name, does not take: its job failed. Refused
-    before launch, naming the name to pass."""
+def _enum_field_takes_a_value() -> bool:
+    """Whether the installed OmegaConf's Enum field reads a member by its
+    value as well as by its name: 2.4's does (Hydra 1.4 requires it), 2.3's
+    (Hydra 1.3's) reads a name only."""
+    from omegaconf.errors import ValidationError
+
+    cfg = OmegaConf.structured(_ShadeField)
+    try:
+        cfg.x = "light"
+    except ValidationError:
+        return False
+    return cfg.x is _Shade.LIGHT
+
+
+def test_a_str_enum_on_an_enum_field_runs_where_the_field_takes_its_value(tmp_path):
+    """A StrEnum is written as its value (`'light'`). An Enum field that
+    reads a member by its name only (OmegaConf 2.3) does not take it, so its
+    job failed: refused before launch, naming the name to pass. One that
+    reads it by its value too (OmegaConf 2.4) hands the task the member, so
+    the sweep runs. run() asks the field, so each holds where its OmegaConf
+    is installed.
+
+    Regression: the test asserted the refusal alone, which Hydra 1.4's
+    OmegaConf 2.4 no longer gives (the hydra-prerelease job)."""
+    if _enum_field_takes_a_value():
+        _Received(_ShadeField).run(
+            x=multirun([_Shade.LIGHT]), working_dir=tmp_path / "s"
+        )
+        assert CALLS == [(_Shade.LIGHT, 0)]
+        assert type(CALLS[0][0]) is _Shade
+        return
     with pytest.raises(
         TypeError, match=r"would fail in its job.*by its name: 'LIGHT'\.$"
     ):

@@ -449,9 +449,10 @@ list of values, and every combination is one cell.
   `@mushin.sweep` config's is, would hand the task the text instead, so
   `run()` refuses such a value before launch, in a dry run too, as it does
   one whose text its field does not take (a `StrEnum`, written as its value,
-  on an Enum field, which reads a member by its name). Pass the text
-  (`str(path)`, `member.name`) and make the value in the task, or type the
-  field. A config group's key takes an option's name, as a str.
+  on an Enum field of OmegaConf 2.3, which reads a member by its name only;
+  OmegaConf 2.4, which Hydra 1.4 requires, reads it by its value too). Pass
+  the text (`str(path)`, `member.name`) and make the value in the task, or
+  type the field. A config group's key takes an option's name, as a str.
 - **A string holding `${...}` is an interpolation**, resolved in each job,
   whether it is fixed or swept: `lr="${base_lr}"` reads `base_lr`. A backslash
   right before the `${` reaches the task as a backslash, so a Windows path such
