@@ -1,7 +1,15 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """Metric batteries (classification, segmentation, detection, regression, image
-quality, audio, retrieval), delegated to torchmetrics."""
+quality, audio, retrieval), delegated to torchmetrics.
+
+The detection, image quality, audio and retrieval batteries are deprecated in
+0.22 and go in 0.23: each is a few torchmetrics metrics a user can build into a
+`Task` in a few lines, and the first three need an extra of their own
+(torchvision, pycocotools, lpips, pystoi) that every CI leg installs. Their
+public factories warn; the built-in tasks call the private ones below, and
+`get_task` warns for those instead, so a `compare(task="audio")` warns once.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +43,38 @@ from torchmetrics.retrieval import (
     RetrievalPrecision,
     RetrievalRecall,
 )
+
+# The batteries deprecated in 0.22 and removed in 0.23, each with the extra it
+# needs (retrieval needs none), which goes with it.
+_DEPRECATED_EXTRAS = {
+    "detection": "detection",
+    "image_quality": "image",
+    "audio": "audio",
+    "retrieval": None,
+}
+
+
+def battery_deprecation(task: str, *, via_task: bool = False) -> str:
+    """The warning for a deprecated battery, used through its factory or,
+    with ``via_task``, through the built-in task of its name."""
+    if via_task:
+        used, other = f"task={task!r}", f"{task}_battery"
+    else:
+        used, other = f"{task}_battery", f"the built-in {task!r} task"
+    extra = _DEPRECATED_EXTRAS[task]
+    also = other if extra is None else f"{other} and the `{extra}` extra"
+    return (
+        f"{used} is deprecated and will be removed in mushin 0.23, as will "
+        f"{also}. Build the torchmetrics metrics you want into a "
+        "mushin.benchmark.Task and pass it as task=; see 'Bring your own "
+        "torchmetrics' in mushin's custom metrics guide."
+    )
+
+
+def _warn_deprecated(task: str) -> None:
+    from .._zen import _warn_from_caller
+
+    _warn_from_caller(battery_deprecation(task), DeprecationWarning)
 
 
 def classification_battery(
@@ -102,26 +142,11 @@ def regression_battery(
     }
 
 
-def retrieval_battery(
+def _retrieval_battery(
     num_classes: int | None = None, ignore_index: int | None = None
 ) -> dict[str, Metric]:
-    """Information-retrieval battery over grouped (per-query) predictions.
-    ``num_classes``/``ignore_index`` are accepted for the uniform interface but
-    unused. Batches must yield ``y = (relevance, indexes)``; see
-    ``retrieval_update``. ``relevance`` must be BINARY (0/1) for ``retrieval_map``/
-    ``mrr``/``precision``/``recall`` (they raise on graded values); only ``ndcg``
-    accepts graded relevance. For graded judgments, use a custom Task with just the
-    graded-capable metrics (e.g. ``RetrievalNormalizedDCG``).
-
-    Score every candidate above 0, by a map that keeps their order such as
-    ``torch.where(s >= 0, 1 + s, 1 / (1 - s))`` (``s.exp()`` keeps it only
-    between about -87 and 88 in float32, where it neither underflows to 0
-    nor overflows): torchmetrics 1.8.1 and later count a candidate scored 0
-    or below as not retrieved in ``retrieval_map``, ``mrr``, ``precision``
-    and ``recall``, and ``compare`` warns when a model's scores include one.
-    With no cutoff,
-    ``precision`` and ``recall`` count every candidate scored above 0 as
-    retrieved."""
+    """What `retrieval_battery` returns, without its warning: the
+    built-in ``"retrieval"`` task calls this."""
     return {
         "retrieval_map": RetrievalMAP(),
         "ndcg": RetrievalNormalizedDCG(),
@@ -210,13 +235,11 @@ def _drops_non_positive() -> tuple[type[Metric], ...]:
 _MAP_DROP = frozenset({"classes", "map_per_class", "mar_100_per_class"})
 
 
-def detection_battery(
+def _detection_battery(
     num_classes: int | None = None, ignore_index: int | None = None
 ) -> dict[str, Metric]:
-    """The bounding-box detection battery: mean-average-precision plus the IoU
-    variants, every scalar output surfaced as its own metric. ``num_classes`` and
-    ``ignore_index`` are accepted for the uniform task interface but unused (mAP
-    infers classes from the labels). Requires the optional ``detection`` extra."""
+    """What `detection_battery` returns, without its warning: the
+    built-in ``"detection"`` task calls this."""
     try:
         from torchmetrics.detection import (
             CompleteIntersectionOverUnion,
@@ -267,17 +290,11 @@ def detection_battery(
         ) from e
 
 
-def image_quality_battery(
+def _image_quality_battery(
     num_classes: int | None = None, ignore_index: int | None = None
 ) -> dict[str, Metric]:
-    """Paired image-quality battery (generated vs reference image). Requires the
-    optional ``image`` extra (LPIPS pulls in torchvision + lpips). ``num_classes``/
-    ``ignore_index`` are accepted for the uniform interface but unused. Images are
-    ``(N, C, H, W)``; ``data_range=1.0`` assumes inputs in ``[0, 1]`` and
-    ``LearnedPerceptualImagePatchSimilarity(normalize=True)`` accepts that range.
-    Note ``ms_ssim`` requires ``H, W > 160`` (torchmetrics default 5 scales / kernel
-    11); for smaller images drop ``ms_ssim`` or pass a custom
-    ``MultiScaleStructuralSimilarityIndexMeasure`` with fewer ``betas``."""
+    """What `image_quality_battery` returns, without its warning: the
+    built-in ``"image_quality"`` task calls this."""
     try:
         from torchmetrics.image import (
             MultiScaleStructuralSimilarityIndexMeasure,
@@ -304,19 +321,11 @@ def image_quality_battery(
         ) from e
 
 
-def audio_battery(
+def _audio_battery(
     num_classes: int | None = None, ignore_index: int | None = None
 ) -> dict[str, Metric]:
-    """Speech/audio battery (estimated vs reference waveform). Requires the optional
-    ``audio`` extra (STOI needs ``pystoi``). SI-SDR/SI-SNR are core, but the battery
-    is all-or-nothing. ``num_classes``/``ignore_index`` are accepted for the uniform
-    interface but unused. Waveforms are ``(N, T)``; STOI assumes a 16 kHz sample
-    rate (override via a custom Task for other rates).
-
-    PESQ is intentionally omitted: every ``pesq`` release (the latest is 0.0.4,
-    2022) is source-only and needs a C compiler to install, so it cannot be
-    bundled reliably. With a compiler it builds and runs under NumPy 2; add it
-    via a custom Task if needed."""
+    """What `audio_battery` returns, without its warning: the
+    built-in ``"audio"`` task calls this."""
     try:
         from torchmetrics.audio import (
             ScaleInvariantSignalDistortionRatio,
@@ -334,3 +343,109 @@ def audio_battery(
             "the audio battery requires the optional audio extra; install it with "
             "`pip install mushin-py[audio]` (pystoi)."
         ) from e
+
+
+def retrieval_battery(
+    num_classes: int | None = None, ignore_index: int | None = None
+) -> dict[str, Metric]:
+    """Information-retrieval battery over grouped (per-query) predictions.
+    ``num_classes``/``ignore_index`` are accepted for the uniform interface but
+    unused. Batches must yield ``y = (relevance, indexes)``; see
+    ``retrieval_update``. ``relevance`` must be BINARY (0/1) for ``retrieval_map``/
+    ``mrr``/``precision``/``recall`` (they raise on graded values); only ``ndcg``
+    accepts graded relevance. For graded judgments, use a custom Task with just the
+    graded-capable metrics (e.g. ``RetrievalNormalizedDCG``).
+
+    Score every candidate above 0, by a map that keeps their order such as
+    ``torch.where(s >= 0, 1 + s, 1 / (1 - s))`` (``s.exp()`` keeps it only
+    between about -87 and 88 in float32, where it neither underflows to 0
+    nor overflows): torchmetrics 1.8.1 and later count a candidate scored 0
+    or below as not retrieved in ``retrieval_map``, ``mrr``, ``precision``
+    and ``recall``, and ``compare`` warns when a model's scores include one.
+    With no cutoff,
+    ``precision`` and ``recall`` count every candidate scored above 0 as
+    retrieved.
+
+    Deprecated since 0.22 and removed in 0.23, with the built-in ``"retrieval"``
+    task: build the torchmetrics metrics you want into a `Task` instead.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    _warn_deprecated("retrieval")
+    return _retrieval_battery(num_classes, ignore_index)
+
+
+def detection_battery(
+    num_classes: int | None = None, ignore_index: int | None = None
+) -> dict[str, Metric]:
+    """The bounding-box detection battery: mean-average-precision plus the IoU
+    variants, every scalar output surfaced as its own metric. ``num_classes`` and
+    ``ignore_index`` are accepted for the uniform task interface but unused (mAP
+    infers classes from the labels). Requires the optional ``detection`` extra.
+
+    Deprecated since 0.22 and removed in 0.23, with the built-in ``"detection"``
+    task and the ``detection`` extra: build the torchmetrics metrics you want
+    into a `Task` instead.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    _warn_deprecated("detection")
+    return _detection_battery(num_classes, ignore_index)
+
+
+def image_quality_battery(
+    num_classes: int | None = None, ignore_index: int | None = None
+) -> dict[str, Metric]:
+    """Paired image-quality battery (generated vs reference image). Requires the
+    optional ``image`` extra (LPIPS pulls in torchvision + lpips). ``num_classes``/
+    ``ignore_index`` are accepted for the uniform interface but unused. Images are
+    ``(N, C, H, W)``; ``data_range=1.0`` assumes inputs in ``[0, 1]`` and
+    ``LearnedPerceptualImagePatchSimilarity(normalize=True)`` accepts that range.
+    Note ``ms_ssim`` requires ``H, W > 160`` (torchmetrics default 5 scales / kernel
+    11); for smaller images drop ``ms_ssim`` or pass a custom
+    ``MultiScaleStructuralSimilarityIndexMeasure`` with fewer ``betas``.
+
+    Deprecated since 0.22 and removed in 0.23, with the built-in
+    ``"image_quality"`` task and the ``image`` extra: build the torchmetrics
+    metrics you want into a `Task` instead.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    _warn_deprecated("image_quality")
+    return _image_quality_battery(num_classes, ignore_index)
+
+
+def audio_battery(
+    num_classes: int | None = None, ignore_index: int | None = None
+) -> dict[str, Metric]:
+    """Speech/audio battery (estimated vs reference waveform). Requires the optional
+    ``audio`` extra (STOI needs ``pystoi``). SI-SDR/SI-SNR are core, but the battery
+    is all-or-nothing. ``num_classes``/``ignore_index`` are accepted for the uniform
+    interface but unused. Waveforms are ``(N, T)``; STOI assumes a 16 kHz sample
+    rate (override via a custom Task for other rates).
+
+    PESQ is intentionally omitted: every ``pesq`` release (the latest is 0.0.4,
+    2022) is source-only and needs a C compiler to install, so it cannot be
+    bundled reliably. With a compiler it builds and runs under NumPy 2; add it
+    via a custom Task if needed.
+
+    Deprecated since 0.22 and removed in 0.23, with the built-in ``"audio"``
+    task and the ``audio`` extra: build the torchmetrics metrics you want into a
+    `Task` instead.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    _warn_deprecated("audio")
+    return _audio_battery(num_classes, ignore_index)

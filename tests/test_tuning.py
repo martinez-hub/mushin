@@ -501,7 +501,9 @@ def test_batch_no_false_warning_when_headroom_used(monkeypatch, tmp_path):
 
     _patch_scale(monkeypatch, 64)  # per_device_total 256, divisor 64, accumulate 4
     with warnings.catch_warnings():
-        warnings.simplefilter("error")  # any UserWarning would fail the test
+        # Any UserWarning fails the test (the tuner's DeprecationWarning is
+        # not one).
+        warnings.simplefilter("error", UserWarning)
         pin = tune_batch_size(
             _make_trainer(),
             _DM(),
