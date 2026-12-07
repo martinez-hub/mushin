@@ -291,10 +291,10 @@ def test_best_over_one_seed_raises_even_mid_sweep(tmp_path):
         mushin.best(wd, "score", over="seed")
 
 
-def test_best_over_treats_skipped_cells_as_unfinished(tmp_path):
-    """A budget or sample= records the cells it did not run as skipped, with
-    the manifest written after; a seed skipped for every configuration must
-    not pass as a finished sweep over fewer seeds."""
+def test_best_over_warns_of_skipped_cells(tmp_path):
+    """A budget or sample= records the cells it did not run as skipped; a
+    seed skipped for every configuration must not pass silently as a sweep
+    over fewer seeds."""
     from mushin._resume import write_cell_status
 
     wd = tmp_path / "s"
