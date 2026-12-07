@@ -1996,7 +1996,8 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     ]
     assert (shown.progress.cells, shown.progress.completed) == (1, int(not failed))
     # With no cell completed, the export has no metric column.
-    assert exported == [[str(received), status, *([] if failed else ["2.0"])]]
+    # A dict param is written as its JSON text, as any non-scalar value.
+    assert exported == [[json.dumps(received), status, *([] if failed else ["2.0"])]]
     assert [combo_key({"optim": r["optim"]}) for r in compared] == [cell]
     assert [f["combo"] for f in mcp] == expected["failed"]
 
@@ -2079,8 +2080,8 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
         (received[1], "completed"),
     ]
     assert exported == [
-        [str(received[0]), "failed", ""],
-        [str(received[1]), "completed", "2.0"],
+        [json.dumps(received[0]), "failed", ""],
+        [json.dumps(received[1]), "completed", "2.0"],
     ]
     assert [r["optim"] for r in compared] == received
     assert [f["combo"] for f in mcp] == [failed]

@@ -22,6 +22,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from _global_state import logging_kept
+
 # The platform limit first: the dev group installs the plugin and submitit
 # everywhere, so past it they must import.
 if sys.platform == "win32":
@@ -379,7 +381,8 @@ def test_a_plain_hydra_task_on_mushins_launcher_sees_the_plugins_error(
 
     warned = []
     monkeypatch.setattr(mushin_local.log, "warning", warned.append)
-    with pytest.raises(submitit.core.utils.UncompletedJobError):
+    # Hydra's own launch configures its logging and puts nothing back.
+    with pytest.raises(submitit.core.utils.UncompletedJobError), logging_kept():
         launch(
             make_config(seed=0),
             zen(tasks.die_plainly),
@@ -2506,6 +2509,35 @@ def test_collect_under_raise_raises_the_cells_own_error(tmp_path, left):
     ds = mushin.collect(wd)
     v = ds["v"].values
     assert v[0] == 0.0 and np.isnan(v[1]) and v[2] == 2.0
+
+
+@pytest.mark.parametrize("batches", [1, 2])
+def test_collect_under_raise_finishes_a_run_with_a_dead_job(tmp_path, left, batches):
+    """A job that ended without a result, under the default
+    `on_error="raise"`: collect records every cell (each batch's, when
+    `max_batch_size` split the launch), forgets the launches and raises the
+    dead cell's error once, as for a task that raised; the next collect
+    reloads. Reading the dead return's value raised Hydra's copy of that
+    error before any of it, so every collect waited and raised again."""
+    wd = tmp_path / "s"
+    # The dead seed is in the first batch, so a later one is still to record.
+    _detach(
+        tasks.die_on_two,
+        wd,
+        left,
+        seed=multirun([2, 0, 1, 3]),
+        overrides=[f"hydra.sweeper.max_batch_size={4 // batches}"],
+        **LOCAL,
+    )
+    assert len(_launches(wd)) == batches
+    with pytest.raises(submitit.core.utils.UncompletedJobError):
+        _collect(lambda: mushin.collect(wd))
+    statuses = ["failed", "completed", "completed", "completed"]
+    assert [_status(wd / n) for n in "0123"] == statuses
+    assert _launches(wd) == []
+    ds = mushin.collect(wd)
+    v = ds["v"].sel(seed=[0, 1, 3]).values.tolist()
+    assert v == [0.0, 1.0, 3.0] and np.isnan(ds["v"].sel(seed=2).item())
 
 
 def test_a_detached_run_drops_what_the_workflow_held_before(tmp_path, left):
