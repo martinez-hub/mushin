@@ -267,7 +267,8 @@ therefore does not cover these, and you should not claim it does.
 - **Notebooks declare their own installs.** Each notebook shows a
   `%pip install ...` line, and `scripts/check_notebook_prereqs.py` runs it in a
   venv holding exactly that, so the line must cover every import. Outputs are
-  committed; the `nbstripout` hook runs with `--keep-output --keep-id`. Execute
+  committed (notebook 08 ships without them); the `nbstripout` hook runs with
+  `--keep-output --keep-id`. Execute
   a notebook against a clean, committed tree so its provenance records
   `dirty=false`. After each release,
   `.github/workflows/notebooks-refresh.yml` re-runs the notebooks that have
@@ -345,16 +346,23 @@ therefore does not cover these, and you should not claim it does.
   (`tests/_global_state.py`, a plugin `tests/conftest.py` registers) compares
   the working directory, `os.environ`, `HydraConfig`'s config, whether
   `GlobalHydra` is initialized, the ConfigStore, OmegaConf's resolvers,
-  PyYAML's loader and dumper tables and torch's default process group
-  after each test, once the test's own fixtures (`monkeypatch` included) are
-  torn down, with what they were before, and fails the test that changed one,
-  naming each change. Put back what a test changes (`monkeypatch`, a fixture's
-  teardown, `try`/`finally`). Its allow-lists hold only what an import or a
-  first use changes once per process, each with its evidence and the modules
-  that make it; they are not for excusing a leak. The nightly shuffled run
-  passes `--check-allowances`, which fails on an allowance whose module was
-  imported but whose change never happened: remove such an entry. A test that leaks makes the suite pass only in the
-  order it happens to run in, which the shuffled runs above then break.
+  PyYAML's loader and dumper tables, each logger (its level, handlers,
+  filters, `propagate` and `disabled`, and `logging.disable`'s level) and
+  torch's default process group after each test, once the test's own
+  fixtures (`monkeypatch` included) are torn down, with what they were
+  before, and fails the test that changed one, naming each change. Put back
+  what a test changes (`monkeypatch`, a fixture's teardown,
+  `try`/`finally`). A test that runs Hydra's own logging setup in its
+  process (Hydra's or hydra-zen's `launch` called directly, a child rank's
+  entry point) requests the `logging_put_back` fixture, or wraps the call in
+  `_global_state.logging_kept()`: Hydra configures logging there and puts
+  nothing back, where `run()` does. Its allow-lists hold only what an import
+  or a first use changes once per process, each with its evidence and the
+  modules that make it; they are not for excusing a leak. The nightly
+  shuffled run passes `--check-allowances`, which fails on an allowance
+  whose module was imported but whose change never happened: remove such an
+  entry. A test that leaks makes the suite pass only in the order it happens
+  to run in, which the shuffled runs above then break.
 
 ## Before you push
 

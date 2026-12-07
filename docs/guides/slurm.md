@@ -143,8 +143,9 @@ sweep. Some details:
 - With `max_total_seconds`, the budget runs from the first computed cell, so
   time a job spends queued after that counts, as with a waiting driver.
 - Every batch of a `hydra.sweeper.max_batch_size` sweep is submitted at once,
-  each its own job array; `array_parallelism` still caps how many run. A Hydra
-  `on_multirun_end` callback runs at submission, not at collect.
+  each its own job array. `array_parallelism` caps each array, not the
+  sweep: three batches at `array_parallelism=2` can run six jobs at once. A
+  Hydra `on_multirun_end` callback runs at submission, not at collect.
 - Collecting a run collected already, or run with the default `wait=True`,
   only reloads it (`load_from_dir`), and writes nothing.
 - A `launcher="submitit_local"` job's id is a process id on the machine that
@@ -168,8 +169,8 @@ little work, but it has to stay alive for the whole sweep. Either:
   for example `sbatch --time=2-00:00:00 --cpus-per-task=1 --wrap "python sweep.py"`.
   SLURM passes a job's environment on to the jobs it submits, which can upset
   the cells' requests (memory, GPUs), so call `run()` inside submitit's
-  `clean_env()` (submitit 1.4.6 or later), which hides those variables while it
-  submits:
+  `clean_env()` (submitit 1.4.6 or later), which hides those `SLURM_*`
+  variables while it submits:
 
   ```python
   import submitit
@@ -178,9 +179,9 @@ little work, but it has to stay alive for the whole sweep. Either:
       ds = experiment.run(...)
   ```
 
-  It hides every `SBATCH_*` variable too, so under it a partition, account,
-  QoS or time limit has to be passed to `mushin.slurm` itself, called inside
-  the block as above.
+  From submitit 1.5.0 it hides every `SBATCH_*` variable too, so under it a
+  partition, account, QoS or time limit has to be passed to `mushin.slurm`
+  itself, called inside the block as above.
 
 If the driver stops anyway, the jobs keep running. Wait until they have ended
 (`squeue --me` lists none of them), or cancel them (below), then run the same
@@ -257,8 +258,11 @@ cases follow from that:
 - A login node may see a shared filesystem's files late, so a cell that has
   just started can show `queued` for a few seconds.
 
-`array_parallelism` (256 by default) caps how many of the sweep's jobs run at
-once; the rest wait in the queue.
+`array_parallelism` (256 by default) caps how many jobs of one submission
+run at once; the rest wait in the queue. A waiting `run()` submits each batch
+of a `hydra.sweeper.max_batch_size` sweep once the batch before has ended, so
+the cap holds for the sweep; with `wait=False` every batch is a job array of
+its own, each with this cap.
 
 ## When a job dies
 
