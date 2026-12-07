@@ -7,8 +7,10 @@ device. ``pin_gpu_round_robin`` pins each job to one GPU round-robin (via
 ``CUDA_VISIBLE_DEVICES``) so a parallel launcher can run more jobs than you have
 GPUs. Here 4 jobs share 2 GPUs (jobs 0/2 -> GPU 0, jobs 1/3 -> GPU 1).
 
-Requires >=2 GPUs and ``hydra-joblib-launcher`` (each job needs its own fresh
-process — pinning must happen before CUDA initializes). Not run in CI.
+Requires >=2 GPUs and ``hydra-joblib-launcher``. Each job needs its own fresh
+process, since pinning must happen before CUDA initializes: so ``n_jobs`` is at
+least the number of jobs, and the sweep runs as a script of its own (joblib
+keeps its workers for later sweeps in the same Python process). Not run in CI.
 
 Run it:
   pip install hydra-joblib-launcher
