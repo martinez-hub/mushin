@@ -878,8 +878,9 @@ def test_a_config_group_sweep_reloads_as_it_ran(
 @given(case=_two_grids())
 @example(case=([1, 2], [1, 2], {1}))
 def test_a_cell_without_its_config_is_reported_as_a_missing_file(tmp_path, case):
-    """A reload of a sweep any of whose cells lost its `.hydra/config.yaml`
-    raises FileNotFoundError naming a lost file, under `python -O` too.
+    """A reload of a sweep any of whose cells lost its `.hydra/config.yaml`,
+    and its status record, raises FileNotFoundError naming a lost file,
+    under `python -O` too. (A cell whose record stands is read by it, #465.)
 
     Regression: 0.10.0 (313bed0, #118): a bare assert stood in for the
     check, an AssertionError (and nothing at all under -O)."""
@@ -888,6 +889,7 @@ def test_a_cell_without_its_config_is_reported_as_a_missing_file(tmp_path, case)
     _launch(wd, _Step(grid, {x: "ok" for x in grid}))
     for i in lost:
         (wd / str(i) / ".hydra" / "config.yaml").unlink()
+        (wd / str(i) / STATUS_FILE).unlink()
     with pytest.raises(FileNotFoundError) as raised:
         _Planned().load_from_dir(wd, METRICS_FILE)
     assert any(f"{os.sep}{i}{os.sep}.hydra" in str(raised.value) for i in lost)

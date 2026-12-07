@@ -49,6 +49,7 @@ from ._hydra import (
     hydra_at_least_14,
     initialized,
     job_context,
+    job_hydra_config,
     job_return_value,
     launch,
     names_group,
@@ -65,10 +66,10 @@ from ._sweep_io import (
     SNAPSHOT_OVERRIDES,
     array_like,
     array_scalar,
+    cell_dirs,
     cell_name,
     multirun_path,
     read_multirun,
-    snapshot_job_dirs,
     snapshot_path,
 )
 from ._validate import value_check
@@ -2071,6 +2072,27 @@ def _restore_tags(value: Any) -> Any:
     return value
 
 
+def _record_combo(record: Any) -> dict | None:
+    """A status record's combo with each value as its job received it, or
+    None where the record holds none: its exact form where it keeps one
+    (``combo_exact``, `exact_json`: a dict keyed by numbers, whose keys its
+    JSON combo holds only as text, so ``{0: 'cat'}`` read ``{'0': 'cat'}``),
+    else its combo, NaN and infinities restored either way. An exact form
+    that is not the combo's (a record edited by hand) is not taken: the
+    combo is what every reader keys the cell by."""
+    from ._sweep_io import _json_normalize, restore_exact
+
+    combo = record.get("combo") if isinstance(record, dict) else None
+    if not isinstance(combo, dict):
+        return None
+    exact = record.get("combo_exact")
+    if isinstance(exact, dict):
+        restored = restore_exact(exact)
+        if _json_normalize(restored, tag_nan=True) == combo:
+            return restored
+    return {k: _restore_tags(v) for k, v in combo.items()}
+
+
 def _tag_nan(value: Any) -> Any:
     """A coordinate or fixed value as the manifest keeps it: each NaN in it
     tagged, inside a list or dict too, as a null would read back as None
@@ -2280,6 +2302,7 @@ def _swept_combo(
     choice_of: Callable[[str], str | None],
     sanitize: Callable[[Any], Any],
     as_written: set[str] | None = None,
+    job_hydra: Any = None,
 ) -> dict:
     """The sanitized swept-parameter combination of the job config ``cfg``.
 
@@ -2294,7 +2317,9 @@ def _swept_combo(
     from disk records it in its sidecar or hydra.yaml. Any other node is read
     with its interpolations resolved. Given ``as_written``, a set, a reader
     outside the job (the driver, a reload) reads a node it cannot resolve as
-    written instead, and adds its name to the set (`_node_as_read`)."""
+    written instead, and adds its name to the set (`_node_as_read`), against
+    the job's own HydraConfig as its snapshot records it (``job_hydra``,
+    `_hydra.job_hydra_config`), else against none."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -2307,14 +2332,14 @@ def _swept_combo(
             elif as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
-                val, unresolved = _node_as_read(val)
+                val, unresolved = _node_as_read(val, job_hydra)
                 if unresolved:
                     as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _node_as_read(node) -> tuple[Any, bool]:
+def _node_as_read(node, job_hydra: Any = None) -> tuple[Any, bool]:
     """``node``, a node of a job's config, as a container, its
     interpolations resolved, and False; but as written, unresolved, and True,
     where resolving it raises OmegaConf's InterpolationResolutionError. The
@@ -2333,12 +2358,16 @@ def _node_as_read(node) -> tuple[Any, bool]:
     R6). Tried with no HydraConfig installed (`no_hydra_config`): one the
     process holds is not the job's (a ``@hydra.main`` app's own, inside
     its body), and resolving against it named such a cell by the app's
-    output dir (#450)."""
+    output dir (#450). Given ``job_hydra``, the job's ``hydra.yaml`` as its
+    snapshot records it (`_hydra_yaml.load_hydra_record`), against the
+    job's own HydraConfig instead (`_hydra.job_hydra_config`), so the node
+    reads as the job received it: for a reload of a job whose record of
+    the value is lost, which only its snapshot can then say (#465)."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     try:
-        with no_hydra_config():
+        with job_hydra_config(job_hydra):
             return OmegaConf.to_container(node, resolve=True), False
     except InterpolationResolutionError:
         return OmegaConf.to_container(node, resolve=False), True
@@ -2355,6 +2384,46 @@ def _current_job_fields() -> tuple[int | None, dict | None]:
     if num is None:
         return None, None
     return num, job.choices
+
+
+def _names_a_cell(record: Any) -> bool:
+    """Whether a cell's status ``record`` names its cell (a combo)."""
+    return isinstance(record, dict) and isinstance(record.get("combo"), dict)
+
+
+def _holds_a_cell(cell_dir, output_subdir: Any) -> bool:
+    """Whether a reload reads a cell from ``cell_dir`` (one of
+    `_sweep_io.cell_dirs`): it holds a Hydra snapshot (``output_subdir``),
+    or a status record that names a cell, read by that record where the
+    snapshot is lost or was never written (#465)."""
+    from ._resume import read_cell_status
+
+    if output_subdir is not None and (Path(cell_dir) / str(output_subdir)).is_dir():
+        return True
+    return _names_a_cell(read_cell_status(cell_dir))
+
+
+def _read_by_record(cell_dir, hydra_yaml, latest_run: str | None = None) -> bool:
+    """Whether a reload reads ``cell_dir``'s cell by its status record for
+    want of its snapshot (#465): the record names a cell and stands
+    (`_sweep_io.judge_record`) beside the dir's ``hydra_yaml``, or alone
+    where that file is not there (None: ``hydra.output_subdir=null``).
+    ``latest_run`` is the run the sweep's multirun.yaml names. A dir whose
+    config is lost with no such record names no cell it can be read by."""
+    from ._sweep_io import judge_record
+
+    snapshot = None
+    if hydra_yaml is not None and Path(hydra_yaml).is_file():
+        snapshot = Path(hydra_yaml)
+    judged = judge_record(cell_dir, snapshot, latest_run=latest_run)
+    return judged.stands and _names_a_cell(judged.record)
+
+
+def _current_job_overrides() -> list[str] | None:
+    """The current Hydra job's own overrides (`JobContext.overrides`), or
+    None outside a Hydra job: its records carry them (`write_cell_status`)."""
+    job = job_context()
+    return None if job is None else job.overrides
 
 
 def _current_job_id() -> str | None:
@@ -2620,6 +2689,10 @@ def _record_dead_cell(
         num = hydra.job.num
     except Exception:  # noqa: BLE001 - a record without them is judged by its combo
         job_id = num = None
+    # The job's own overrides, which place its cell when its snapshot is
+    # lost (#465); a record without them is placed by its combo.
+    overrides = getattr(ret, "overrides", None)
+    overrides = None if overrides is None else list(overrides)
     stays: list[Path] = []
     errors: list[BaseException] = []
     try:
@@ -2653,6 +2726,7 @@ def _record_dead_cell(
             run_id=run_id,
             job_id=job_id,
             submitit=entry or None,
+            overrides=overrides,
         )
     except Exception as error:  # noqa: BLE001 - the job's return fails the cell; warned
         errors.append(error)
@@ -4087,7 +4161,9 @@ class _TaskRunner:
         return combos
 
     def _status_writer(self, chash, job_num, choices, job_id, submitit=None, restart=0):
-        """`write_cell_status` with what every record of this cell carries."""
+        """`write_cell_status` with what every record of this cell carries,
+        the job's own overrides among them (read here: the runner and the
+        driver both call this with HydraConfig set to the job's config)."""
         from ._resume import write_cell_status
 
         return functools.partial(
@@ -4100,6 +4176,7 @@ class _TaskRunner:
             job_id=job_id,
             submitit=submitit,
             restart=restart,
+            overrides=_current_job_overrides(),
         )
 
     def settle_in_driver(self, ret: JobReturn) -> tuple[Any, Any, list] | None:
@@ -4203,6 +4280,7 @@ class _TaskRunner:
                 run_id=self.run_id,
                 job_id=job_id,
                 submitit=prior.get("submitit"),
+                overrides=prior.get("overrides"),
                 # Still this attempt's record: what names the attempt, and
                 # the context its first task decided, stay.
                 restart=attempt_of(prior.get("restart")),
@@ -5112,7 +5190,10 @@ class BaseWorkflow:
     Attributes
     ----------
     cfgs : List[Any]
-        List of configurations for each Hydra job.
+        List of configurations for each Hydra job. On a reload, None for a
+        job whose saved config (``.hydra/config.yaml``) is lost, or was never
+        written (``hydra.output_subdir=null``), while its status record
+        stands: its cell is read from that record.
 
     metrics : Dict[str, List[Any]]
         Dictionary of metrics for across all jobs.
@@ -5576,9 +5657,9 @@ class BaseWorkflow:
             return None
         if run_id is not None and record.get("run_id") != run_id:
             return None
-        combo = record.get("combo")
-        if isinstance(combo, dict):
-            record = dict(record, combo={k: _restore_tags(v) for k, v in combo.items()})
+        combo = _record_combo(record)
+        if combo is not None:
+            record = dict(record, combo=combo)
         return record
 
     def _cell_overrides(self, i: int) -> dict:
@@ -5588,9 +5669,10 @@ class BaseWorkflow:
         on a reload, its snapshot's (`_sweep_io.job_override_texts`:
         ``overrides.yaml``, else, when that file cannot be read or holds no
         list of overrides Hydra parses, the same list its ``hydra.yaml``
-        holds, ``hydra.overrides.task``): a completed cell is not lost to one
-        damaged file. Empty when neither can be read, with a warning naming
-        them: the cell then keys by its record's value, which an element each
+        holds, ``hydra.overrides.task``; else its standing record's, #465): a
+        completed cell is not lost to one damaged file. Empty when none can
+        be read, with a warning naming them: the cell then keys by its
+        record's value, which an element each
         job resolved for itself (a clock, a counter) does not match: such a
         cell reloads without a result (listed as not run)."""
         from ._console import warn_best_effort
@@ -5601,7 +5683,8 @@ class BaseWorkflow:
         warn_best_effort(
             f"reload: the overrides of cell {str(self.multirun_working_dirs[i])!r} could not be "
             f"read from overrides.yaml ({_error_line(errors[0])}) nor from "
-            f"hydra.yaml ({_error_line(errors[1])}), so it is placed on an axis "
+            f"hydra.yaml ({_error_line(errors[1])}), and its status record holds "
+            "none, so it is placed on an axis "
             "whose override holds an interpolation by the value its record holds: "
             "on an element each job resolved for itself, which that value does "
             "not match, it reloads without its result.",
@@ -5622,17 +5705,27 @@ class BaseWorkflow:
     def _cell_override_texts(self, i: int) -> tuple[list[str] | None, list]:
         """Job ``i``'s own overrides as its sweeper wrote them, and why not
         (`_read_cell_overrides`): in a run, its JobReturn's; on a reload, its
-        snapshot's (`_sweep_io.job_override_texts`)."""
-        from ._sweep_io import job_override_texts
+        snapshot's (`_sweep_io.job_override_texts`), else, where the
+        snapshot does not say them (lost, damaged, or never written:
+        ``hydra.output_subdir=null``), its standing record's
+        (`_sweep_io.recorded_override_texts`), which the job wrote too
+        (#465). A record that does not stand is not the dir's job's."""
+        from ._sweep_io import job_override_texts, recorded_override_texts
 
         jobs = getattr(self, "jobs", None)
         if jobs and len(jobs) == len(self.cfgs) and jobs[i].overrides is not None:
             return list(jobs[i].overrides), []
-        return job_override_texts(
+        texts, errors = job_override_texts(
             snapshot_path(
                 self.multirun_working_dirs[i], output_subdir=self.output_subdir
             )
         )
+        if texts is None:
+            judged = self._judged(i)
+            recorded = recorded_override_texts(judged.record) if judged.stands else None
+            if recorded is not None:
+                return recorded, []
+        return texts, errors
 
     def _own_grid_keys(self, judged: list) -> dict[int, str | None]:
         """``{job index: grid key}`` of each job dir no record of which
@@ -5755,23 +5848,27 @@ class BaseWorkflow:
         for i in range(0 if in_run else len(cfgs)):
             judged = self._judged(i)
             record = judged.record if judged.stands else None
-            combo = record.get("combo") if isinstance(record, dict) else None
-            recorded.append(combo if isinstance(combo, dict) else None)
+            recorded.append(_record_combo(record))
 
         def received(i: int, name: str) -> Any:
             known = self._job_choices(i)
             choices = known or {}
+
+            def read(as_written: set[str], job_hydra: Any = None) -> Any:
+                try:
+                    return _swept_combo(
+                        cfgs[i],
+                        [name],
+                        lambda n: None if choices.get(n) is None else str(choices[n]),
+                        self._sanitize_coordinate_for_xarray,
+                        as_written,
+                        job_hydra,
+                    )[name]
+                except Exception:  # noqa: BLE001 - a config without it: no reading
+                    return _NOT_TAKEN
+
             as_written: set[str] = set()
-            try:
-                value = _swept_combo(
-                    cfgs[i],
-                    [name],
-                    lambda n: None if choices.get(n) is None else str(choices[n]),
-                    self._sanitize_coordinate_for_xarray,
-                    as_written,
-                )[name]
-            except Exception:  # noqa: BLE001 - a config without it: no reading
-                value = _NOT_TAKEN
+            value = read(as_written)
             if as_written and (in_run or name in (recorded[i] or {})):
                 # A node the driver cannot resolve (`_node_as_read`): as the
                 # job's record holds it, as `_combo_of_cfg` keys the cell,
@@ -5786,12 +5883,20 @@ class BaseWorkflow:
                 # record was lost): its config's value, as its snapshot
                 # holds it. A swept dict reads merged into its key's
                 # default, the value the job received, which `show` names
-                # it by from the same snapshot (#447). Not a config group's
+                # it by from the same snapshot (#447). A node that reads
+                # Hydra's `hydra` resolver (`${hydra:runtime.output_dir}`)
+                # resolves against the job's own HydraConfig, which the
+                # snapshot records too (#465). Not a config group's
                 # sub-config, which a dict may be where the job's choices
                 # are unknown or name an option for ``name``, nor a dict
-                # read as written (`_node_as_read`), which its job resolved
-                # otherwise. A choice of None names none: the defaults
-                # list's `optim: null`, as the driver reads it above.
+                # still read as written (`_node_as_read`), which its job
+                # resolved otherwise. A choice of None names none: the
+                # defaults list's `optim: null`, as the driver reads it
+                # above.
+                job_hydra = self._job_hydra(i) if as_written else None
+                if job_hydra is not None:
+                    as_written = set()
+                    value = read(as_written, job_hydra)
                 group = known is None or known.get(name) is not None
                 if isinstance(value, Mapping) and (group or as_written):
                     return _NOT_TAKEN
@@ -8582,7 +8687,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         ``hydra.runtime.choices``. For job ``i``, an interpolated swept value
         is never resolved again (after the run it resolves differently, or
         not at all): this run's cell keys by its element's coordinate, and
-        another run's dir by its record's value (#353)."""
+        another run's dir by its record's value (#353). A ``cfg`` of None is
+        a reloaded dir read by its record for want of its config (#465):
+        each value as the record holds it, the value its job received."""
 
         def choice_of(name: str) -> str | None:
             choice = (choices or {}).get(name)
@@ -8591,19 +8698,42 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         names = self._swept_param_names()
         cells = self._interpolated_names() if i is not None else {}
         as_written: set[str] = set()
-        combo = _swept_combo(
-            cfg,
-            [n for n in names if n not in cells],
-            choice_of,
-            self._sanitize_coordinate_for_xarray,
-            as_written,
-        )
+        if cfg is None:
+            combo = {}
+            for n in names:
+                if n in cells:
+                    continue
+                value = _NOT_TAKEN if i is None else self._recorded_value(i, n)
+                if value is _NOT_TAKEN:
+                    raise KeyError(f"swept {n!r} is not in the cell's record")
+                combo[n] = value
+        else:
+            combo = _swept_combo(
+                cfg,
+                [n for n in names if n not in cells],
+                choice_of,
+                self._sanitize_coordinate_for_xarray,
+                as_written,
+            )
         for n in as_written:
             # A node read as written, which the driver cannot resolve
-            # (`_node_as_read`): as job ``i``'s record holds it.
+            # (`_node_as_read`): as job ``i``'s record holds it; with no
+            # record of it, on a reload, as the job's own HydraConfig, which
+            # its snapshot records, resolves it, as the job did (#465).
             recorded = _NOT_TAKEN if i is None else self._recorded_value(i, n)
             if recorded is not _NOT_TAKEN:
                 combo[n] = recorded
+                continue
+            job_hydra = None if i is None else self._job_hydra(i)
+            if job_hydra is not None:
+                combo[n] = _swept_combo(
+                    cfg,
+                    [n],
+                    choice_of,
+                    self._sanitize_coordinate_for_xarray,
+                    set(),
+                    job_hydra,
+                )[n]
         overrides = self.multirun_task_overrides
         for n, elements in cells.items():
             j = elements[i] if i is not None and i < len(elements) else None
@@ -8620,8 +8750,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         may not say what the job received (an Enum's member is written as
         its name). Not a value of an axis each job resolved for itself,
         whose cell keys by its element (#353)."""
-        recorded = record.get("combo")
-        if not isinstance(recorded, dict):
+        recorded = _record_combo(record)
+        if recorded is None:
             return combo
         interpolated = self._interpolated_names()
         return {
@@ -8646,11 +8776,72 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         none (a job that died before its record)."""
         from ._resume import read_cell_status
 
-        record = read_cell_status(self.multirun_working_dirs[i]) or {}
-        combo = record.get("combo")
-        if not isinstance(combo, dict) or name not in combo:
+        combo = _record_combo(read_cell_status(self.multirun_working_dirs[i])) or {}
+        if name not in combo:
             return _NOT_TAKEN
-        return self._sanitize_coordinate_for_xarray(_restore_tags(combo[name]))
+        return self._sanitize_coordinate_for_xarray(combo[name])
+
+    def _of_the_latest_run(self, record: Any) -> bool:
+        """Whether a status ``record`` names the latest run of the loaded
+        sweep (the one its multirun.yaml names)."""
+        latest = self._latest_run_id
+        return (
+            isinstance(latest, str)
+            and isinstance(record, dict)
+            and record.get("run_id") == latest
+        )
+
+    def _unplaced_by_record(self, cell_dir: Path, error: Any) -> ValueError:
+        """The error of a reload that reads ``cell_dir``'s cell by its
+        record, for want of its snapshot, and cannot place the cell on the
+        grid (#465): never counted not run, as the cell ran."""
+        why = "" if error is None else f" ({_error_line(error)})"
+        return ValueError(
+            f"reload: the cell in {str(cell_dir)!r} keeps no Hydra snapshot "
+            f"({self.output_subdir}/{SNAPSHOT_CONFIG}: lost, or never written under "
+            "hydra.output_subdir=null), and its status record does not say "
+            f"which cell of the grid it ran{why}: a record written before "
+            "mushin recorded each job's own overrides does not, on an axis "
+            "whose element its value does not name (a dict merged into its "
+            "key's default). Restore the dir's snapshot from a copy of the "
+            "sweep, or remove the dir and rerun its cell with resume=True."
+        )
+
+    def _order_unknown(self, i: int) -> bool:
+        """Whether reloaded dir ``i``'s place among the jobs is not known:
+        it keeps no Hydra snapshot, and its status record names no job
+        number (`load_from_dir` puts it after the dirs whose is known)."""
+        from ._resume import read_cell_status
+
+        dir_ = self.multirun_working_dirs[i]
+        hydra = snapshot_path(dir_, SNAPSHOT_HYDRA, self.output_subdir)
+        if hydra is not None and hydra.is_file():
+            return False
+        num = (read_cell_status(dir_) or {}).get("job_num")
+        return type(num) is not int
+
+    def _job_hydra(self, i: int) -> Any:
+        """Job dir ``i``'s ``hydra.yaml`` as its snapshot records it
+        (`_hydra_yaml.load_hydra_record`), for a reload to resolve a node of
+        the job's config that reads Hydra's `hydra` resolver as the job did
+        (`_node_as_read`), or None: in a run, whose driver has each job's
+        record, and where the dir keeps no snapshot that reads. Read only
+        for a node no record of the job holds, which is rare, so not kept."""
+        from ._hydra_yaml import load_hydra_record
+
+        jobs = getattr(self, "jobs", None)
+        dirs = self.multirun_working_dirs
+        cfgs = self.cfgs
+        if jobs and cfgs is not None and len(jobs) == len(cfgs):
+            return None
+        if not dirs or i >= len(dirs) or self.output_subdir is None:
+            return None
+        try:
+            return load_hydra_record(
+                snapshot_path(dirs[i], SNAPSHOT_HYDRA, self.output_subdir)
+            )
+        except Exception:  # noqa: BLE001 - no snapshot that reads: none
+            return None
 
     def _unkeyed_value(self, cfg: Any, name: str, i: int | None, choice_of) -> Any:
         """An interpolated swept value of a dir that is not this run's cell
@@ -8665,10 +8856,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._resume import read_cell_status
 
         if i is not None:
-            record = read_cell_status(self.multirun_working_dirs[i]) or {}
-            combo = record.get("combo")
-            if isinstance(combo, dict) and name in combo:
-                return _restore_tags(combo[name])
+            combo = _record_combo(read_cell_status(self.multirun_working_dirs[i])) or {}
+            if name in combo:
+                return combo[name]
         try:
             with no_hydra_config():
                 return _swept_combo(
@@ -8804,28 +8994,31 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # a dir of its own, which a reload keyed by combo would take for the
         # latest run's, where the run itself, `show` and the export give the
         # latest run's value.
+        #
+        # The dirs every reader of a sweep's cells takes (`cell_dirs`): those
+        # with a Hydra snapshot, and those whose status record names a cell
+        # without one (its snapshot lost, or never written:
+        # `hydra.output_subdir=null`), which is read by its record, as the
+        # views read it (#465). A dir with neither (a stray dir beside the
+        # cells, which `latest_run_dirs` may keep in a sweep from before runs
+        # were named) holds no cell.
         latest_run = hydra_run_stamp(multirun_cfg)
-        job_dirs = latest_run_dirs(
-            self.working_dir,
-            snapshot_job_dirs(self.working_dir, self.output_subdir),
-            output_subdir=self.output_subdir,
-            run_id=latest_run,
-        )
+        job_dirs = [
+            d
+            for d in latest_run_dirs(
+                self.working_dir,
+                cell_dirs(self.working_dir, self.output_subdir),
+                output_subdir=self.output_subdir,
+                run_id=latest_run,
+            )
+            if _holds_a_cell(d, self.output_subdir)
+        ]
         if not job_dirs:
-            if self.output_subdir is None:
-                why = (
-                    "it ran with hydra.output_subdir=null, so its jobs kept no "
-                    "record to reload from"
-                )
-            else:
-                why = (
-                    "no job of its latest run has started yet (a sweep still "
-                    "queued on a cluster), the run was killed before its first "
-                    "job started, or its job directories were removed"
-                )
             raise FileNotFoundError(
-                f"no job directories (**/*/{self.output_subdir}) under "
-                f"{self.working_dir}: {why}."
+                f"no job directories under {self.working_dir}: no job of its "
+                "latest run has started yet (a sweep still queued on a "
+                "cluster), the run was killed before its first job started, "
+                "or its job directories were removed."
             )
 
         # ensure working dirs are sorted by job num; alongside, recover each
@@ -8839,7 +9032,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # from before they were recorded, from hydra.yaml, whose parse is most
         # of a reload's time.
         from ._hydra_yaml import hydra_job_fields, load_hydra_record
-        from ._resume import sidecar_state
+        from ._resume import read_cell_status, sidecar_state
 
         hydra_yamls = [
             snapshot_path(d, SNAPSHOT_HYDRA, self.output_subdir) for d in job_dirs
@@ -8851,6 +9044,25 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             for d, y in zip(job_dirs, hydra_yamls, strict=True)
         ]
         fields = [f for f, _ in states]
+        # A dir that keeps neither a hydra.yaml nor a config.yaml, whose
+        # record names its cell but not its job's number and choices (a
+        # record from before they were recorded, or one whose choices could
+        # not be): its number is not known, and it is read, and keyed, by
+        # its record. One that keeps its config.yaml still needs the
+        # choices, which key a config group's axis by its option where the
+        # config holds the option's content, so its hydra.yaml is read as
+        # before (a FileNotFoundError when it is lost).
+        for i, d in enumerate(job_dirs):
+            yaml = hydra_yamls[i]
+            config = snapshot_path(d, SNAPSHOT_CONFIG, self.output_subdir)
+            if (
+                fields[i] is None
+                and (yaml is None or not yaml.is_file())
+                and (config is None or not config.exists())
+                and _read_by_record(d, yaml)
+            ):
+                num = (read_cell_status(d) or {}).get("job_num")
+                fields[i] = (num if type(num) is int else None, None)
         from_yaml = [i for i, f in enumerate(fields) if f is None]
         # Every file is loaded before any field is read, so a sweep with
         # several broken files reports the error it always did.
@@ -8863,14 +9075,29 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             fields[i] = hydra_job_fields(record)
             if states[i][1]:
                 stamps[i] = hydra_run_stamp(record)
+        # By job number; a dir whose number is not known after those whose
+        # is, in the order `cell_dirs` gives (its dir's name), which decides
+        # nothing but where two dirs hold one cell, which is refused for it
+        # (`_record_cells_without_result`).
         _job_nums, _choices = zip(*fields, strict=True)
-        stamps = _sort_x_by_k(stamps, _job_nums)
-        job_dirs = _sort_x_by_k(job_dirs, _job_nums)
+        order = [(num is None, 0 if num is None else num) for num in _job_nums]
+        stamps = _sort_x_by_k(stamps, order)
+        job_dirs = _sort_x_by_k(job_dirs, order)
         cfgs = []
         for dir_ in job_dirs:
-            # Ensure we load saved YAML configurations for each job (in hydra.job.output_subdir)
+            # Each job's saved config (in hydra.job.output_subdir). A dir
+            # whose config is lost, or was never written, while a record of
+            # its cell stands is read by that record (`cfgs` holds None for
+            # it); one with no such record names no cell it can be read by.
             cfg_file = snapshot_path(dir_, SNAPSHOT_CONFIG, self.output_subdir)
-            if not cfg_file.exists():
+            if cfg_file is None or not cfg_file.exists():
+                if _read_by_record(
+                    dir_,
+                    snapshot_path(dir_, SNAPSHOT_HYDRA, self.output_subdir),
+                    latest_run,
+                ):
+                    cfgs.append(None)
+                    continue
                 raise FileNotFoundError(
                     f"{cfg_file} not found; the sweep directory is incomplete or "
                     "was cleaned. Re-run the sweep, or point load_from_dir at a "
@@ -8878,7 +9105,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             cfgs.append(load_from_yaml(cfg_file))
         self.multirun_working_dirs = job_dirs
-        self._loaded_job_choices = _sort_x_by_k(list(_choices), _job_nums)
+        self._loaded_job_choices = _sort_x_by_k(list(_choices), order)
         self._run_stamps = stamps
         self._latest_run_id = latest_run
         self.cfgs = cfgs
@@ -8998,9 +9225,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # warn <- here <- load_from_dir <- its caller
                 self._warn_not_recorded(refused, judged, stacklevel=3)
         self._job_keys_by_index = {}
-        seen: set[str] = set()
+        seen: dict[str, int] = {}
         if own_keys is None:
             own_keys = self._own_grid_keys(judged)
+        grid_keys: set[str] | None = None
         for i, (dir_, cfg, metrics, judgement) in enumerate(
             zip(self.multirun_working_dirs, self.cfgs, job_metrics, judged, strict=True)
         ):
@@ -9033,17 +9261,43 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     )
                     key = combo_key(grid_combo)
                     job_key = combo_key(self._job_combo(grid_combo, i))
-            except Exception:  # noqa: BLE001 - e.g. an earlier sweep's dir, over
-                continue  # other axes; its grid cell then counts as without result
+            except Exception as error:
+                # E.g. an earlier sweep's dir, over other axes: its grid cell
+                # then counts as without result. Not a dir of the latest run
+                # read by its record: that cell ran, and is never counted not
+                # run.
+                if cfg is None and self._of_the_latest_run(sidecar):
+                    raise self._unplaced_by_record(dir_, error) from error
+                continue
+            if cfg is None and self._of_the_latest_run(sidecar):
+                # A dir read by its record (#465) whose record does not place
+                # it on the grid: one written before records held their job's
+                # own overrides, on an axis whose element its value does not
+                # name (a dict merged into its key's default).
+                if grid_keys is None:
+                    grid_keys = set(self._grid_keys())
+                if key not in grid_keys:
+                    raise self._unplaced_by_record(dir_, None)
             if key in seen:
                 # Two dirs of one cell (two swept values their jobs received
                 # as one): the cell is the last of its jobs, as a run takes
-                # it, and the views (`_one_row_per_cell`).
+                # it, and the views (`_one_row_per_cell`), which a dir whose
+                # job number is not known cannot say (`_order_unknown`).
+                unknown = [j for j in (seen[key], i) if self._order_unknown(j)]
+                if unknown:
+                    raise ValueError(
+                        f"reload: the dirs {str(self.multirun_working_dirs[seen[key]])!r} "
+                        f"and {str(dir_)!r} hold one cell ({key!r:.120}), and which "
+                        "of their jobs ran last, whose result the cell is, is not "
+                        f"known: {str(self.multirun_working_dirs[unknown[0]])!r} "
+                        "keeps no Hydra snapshot, and its status record names no "
+                        "job number. Remove the dir that is not the cell's."
+                    )
                 for held in (with_result, failed, by_manifest):
                     held.discard(key)
                 for held in (dirs, reasons, record_runs):
                     held.pop(key, None)
-            seen.add(key)
+            seen[key] = i
             self._job_keys_by_index[i] = key
             # The manifest keys a cell as its job resolved it (#353); a dir
             # keyed by its own overrides takes the key of the entry naming it.
@@ -9626,7 +9880,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     zip(self.cfgs, aligned, strict=True)
                 ):
                     key = keys.get(i)
-                    if key is None and per_job:
+                    if key is None and per_job and cfg is not None:
                         key = combo_key(
                             self._combo_of_cfg(cfg, choices=self._job_choices(i), i=i)
                         )
@@ -9639,11 +9893,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             elif all(len(col) == n_jobs for col in self.metrics.values()):
                 for i, cfg in enumerate(self.cfgs):
                     per_job = {k: col[i] for k, col in self.metrics.items()}
-                    if per_job:
-                        combo = self._combo_of_cfg(
-                            cfg, choices=self._job_choices(i), i=i
+                    key = keys.get(i)
+                    if key is None and per_job and cfg is not None:
+                        key = combo_key(
+                            self._combo_of_cfg(cfg, choices=self._job_choices(i), i=i)
                         )
-                        self._metrics_by_combo[combo_key(combo)] = per_job
+                    if per_job and key is not None:
+                        self._metrics_by_combo[key] = per_job
 
         grid_names = list(orig_coords)
         grid_combos = [
@@ -9714,14 +9970,27 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # it cannot transpose relative to the data. Map each job's combo to
             # its working dir (cfgs and working dirs are job-aligned), then look
             # up per grid cell; a missing cell gets an empty string.
-            workdir_by_combo = {
-                combo_key(
-                    self._combo_of_cfg(cfg, choices=self._job_choices(i), i=i)
-                ): str(wd)
-                for i, (cfg, wd) in enumerate(
-                    zip(self.cfgs, self.multirun_working_dirs, strict=True)
-                )
-            }
+            # A reload keys each dir as its records were judged
+            # (`_record_cells_without_result`, `_job_keys_by_index`): a dir
+            # keyed by its record (beside another run's snapshot, or read by
+            # it for want of its config, #465) is the record's cell's, not
+            # the cell its snapshot's config names, if any; a dir it keyed
+            # as no cell's gives none. In a run, by each job's config.
+            keyed = self._job_keys_by_index
+            if keyed is not None:
+                workdir_by_combo = {
+                    key: str(self.multirun_working_dirs[i])
+                    for i, key in sorted(keyed.items())
+                }
+            else:
+                workdir_by_combo = {
+                    combo_key(
+                        self._combo_of_cfg(cfg, choices=self._job_choices(i), i=i)
+                    ): str(wd)
+                    for i, (cfg, wd) in enumerate(
+                        zip(self.cfgs, self.multirun_working_dirs, strict=True)
+                    )
+                }
             metrics_to_add["working_subdir"] = [
                 workdir_by_combo.get(_lookup_key(combo), "") for combo in grid_combos
             ]

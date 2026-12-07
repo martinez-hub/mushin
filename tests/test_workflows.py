@@ -1630,24 +1630,29 @@ def test_load_from_dir_without_job_dirs_says_so(tmp_path):
         MultiRunMetricsWorkflow().load_from_dir(tmp_path, "mushin_metrics.json")
 
 
-def test_load_from_dir_names_a_null_output_subdir(tmp_path):
-    """With hydra.output_subdir=null, no job keeps a record to reload from;
-    the error says so instead of blaming a killed sweep."""
+def test_load_from_dir_of_a_null_output_subdir_without_cells_says_so(tmp_path):
+    """A sweep run with hydra.output_subdir=null reloads by its jobs' status
+    records (#465); one with no cell yet says so, as any sweep does, rather
+    than say its jobs keep no record to reload from, which they do."""
     from omegaconf import OmegaConf
 
     from mushin.workflows import MultiRunMetricsWorkflow
 
     OmegaConf.save({"hydra": {"output_subdir": None}}, tmp_path / "multirun.yaml")
-    with pytest.raises(FileNotFoundError, match="output_subdir=null"):
+    with pytest.raises(FileNotFoundError, match="no job directories") as raised:
         MultiRunMetricsWorkflow().load_from_dir(tmp_path, "mushin_metrics.json")
+    assert "output_subdir" not in str(raised.value)
 
 
 def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
-    """A cell missing its config.yaml fails the load before any of the job
+    """A cell missing its config.yaml and its status record, which it could
+    be read by instead (#465), fails the load before any of the job
     directories or configs are kept. On a workflow that held another sweep,
-    a later to_xarray then reloads (and fails again, until the file is back)
-    instead of reading the earlier sweep's cells under the new directory."""
+    a later to_xarray then reloads (and fails again, until the files are
+    back) instead of reading the earlier sweep's cells under the new
+    directory."""
     from mushin import multirun
+    from mushin._resume import STATUS_FILE
     from mushin.workflows import MultiRunMetricsWorkflow
 
     class W(MultiRunMetricsWorkflow):
@@ -1657,8 +1662,10 @@ def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
 
     W().run(a=multirun([1, 2, 3]), working_dir=str(tmp_path / "s"))
     cfg = tmp_path / "s" / "2" / ".hydra" / "config.yaml"
-    kept = cfg.read_text()
+    record = tmp_path / "s" / "2" / STATUS_FILE
+    kept, kept_record = cfg.read_text(), record.read_text()
     cfg.unlink()
+    record.unlink()
     # Prior state from a load, not a run: an in-process run's jobs outlive a
     # reload (as on main), which is a separate issue.
     W().run(a=multirun([7, 8]), working_dir=str(tmp_path / "other"))
@@ -1670,6 +1677,7 @@ def test_load_from_dir_that_fails_partway_reloads_on_retry(tmp_path):
         wf.to_xarray(metrics_filename="mushin_metrics.json")
 
     cfg.write_text(kept)
+    record.write_text(kept_record)
     ds = wf.to_xarray(metrics_filename="mushin_metrics.json")
     assert sorted(float(v) for v in ds["m"].values) == [1.0, 2.0, 3.0]
 
