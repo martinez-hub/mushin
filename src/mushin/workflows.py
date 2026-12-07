@@ -78,6 +78,7 @@ from ._validate import value_check
 from ._zen import (
     ConfigValidationError,
     Zen,
+    _warn_from_caller,
     as_mushin_marker,
     hydra_list,
     multirun,
@@ -4472,6 +4473,7 @@ class _TaskRunner:
     def __call__(self, cfg):
         from pathlib import Path
 
+        from ._packing import _cell_started
         from ._provenance import (
             NOT_WRITTEN,
             authored_config,
@@ -4682,6 +4684,10 @@ class _TaskRunner:
                     # warning says.
                     remove_sidecar(cwd / PROVENANCE_FILE)
             has_record = written is not NOT_WRITTEN
+            # The cell's user code starts here, in this process: a later
+            # cell's pin_gpu_round_robin in the same process (a reused
+            # worker) cannot tell whether this one started CUDA's driver.
+            _cell_started()
             self.pre_task(cfg)
             if rc.is_resume:
                 # pre_task may stage a checkpoint into the cell dir (the
@@ -6806,8 +6812,10 @@ class BaseWorkflow:
         # field turns 1 back into '1', so a `choice()` sweep that ran is kept
         # as it was). A raw `overrides=[...]` sweep is the user's own Hydra
         # syntax and is left to Hydra.
-        # Hydra 1.4 substitutes only another group's choice (`${group}`) in a
-        # config-group choice, and raises on a resolver (`${oc.env:X}`), which
+        # Hydra 1.4 substitutes only another group's choice (`${group}`, for a
+        # group the defaults list chooses: one an override adds, `+group=x`,
+        # is not there to read, on 1.3 either) in a config-group choice, and
+        # raises on a resolver (`${oc.env:X}`), which
         # 1.3 resolved (#392). Swept, the sweeper's check of the batch raised
         # out of run() after multirun.yaml was written, under on_error="nan"
         # too (and after earlier batches ran, with `max_batch_size`); so it
@@ -6856,9 +6864,10 @@ class BaseWorkflow:
                             f"`{k}` is a config group, chosen through "
                             f"{found[0]!r}: Hydra 1.4 resolves no resolver "
                             "(`${name:...}`) in a config-group choice, only "
-                            "another group's (`${group}`), so its job would "
-                            "fail to compose. Pass the option's name itself, "
-                            "resolved in Python (for example from "
+                            "another group's choice (`${group}`, for a group "
+                            "the config's defaults list chooses), so its job "
+                            "would fail to compose. Pass the option's name "
+                            "itself, resolved in Python (for example from "
                             "`os.environ`)."
                         )
         # OmegaConf reads the string '???' as its marker for a missing value
@@ -9804,10 +9813,32 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
     This workflow requires and uses parameter `epsilon` as the configuration option for
     varying the perturbation.
 
+    Deprecated since 0.22 and removed in 0.23: subclass `MultiRunMetricsWorkflow`
+    and sweep ``epsilon`` like any other parameter
+    (``wf.run(epsilon=multirun([0.0, 0.1, 0.2]))``), then plot the dataset
+    ``wf.to_xarray()`` returns (``ds["accuracy"].sortby("epsilon").plot()``).
+
+    Warns
+    -----
+    DeprecationWarning
+        When an instance is made.
+
     See Also
     --------
     MultiRunMetricsWorkflow
     """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        # Here and not in `run`: an instance also loads an earlier sweep
+        # (`load_from_dir`) and plots it, without running one.
+        _warn_from_caller(
+            "RobustnessCurve is deprecated and will be removed in mushin 0.23: "
+            "subclass MultiRunMetricsWorkflow, sweep epsilon as any parameter "
+            "(run(epsilon=multirun([...]))) and plot the dataset to_xarray() "
+            'returns (ds["<metric>"].sortby("epsilon").plot()).',
+            DeprecationWarning,
+        )
+        super().__init__(*args, **kwargs)
 
     def run(
         self,
