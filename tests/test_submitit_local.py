@@ -1780,6 +1780,59 @@ def test_dead_before_start_in_a_fresh_dir_is_queued_then_failed(
     assert seen["after"][1] == "failed"  # this run's record of the dead job
 
 
+@pytest.mark.parametrize("earlier", [None, "another combo"])
+def test_a_cell_whose_job_died_before_starting_is_queued_while_the_driver_waits(
+    tmp_path, monkeypatch, mushin_local, earlier
+):
+    """Every job of the launch has exited, but the driver, still in its wait,
+    has yet to record the end of the one that died before its cell began:
+    `show` lists that cell queued, not the dir's earlier record, nor no row.
+    The driver holds the launch's marker locked for as long as it waits,
+    and removes it with the launch file.
+
+    Regression: none released; seen as an intermittent CI failure of
+    `test_dead_before_start_over_an_earlier_record_fails_in_this_run`:
+    `show` took a local launch none of whose processes lived for a killed
+    driver's, though its driver still waited, so the cell dropped out of
+    the view, or showed another run's record."""
+    from mushin import _jobs
+
+    wd = tmp_path / "s"
+    sweep = dict(working_dir=str(wd), on_error="nan", **LOCAL)
+    if earlier == "another combo":
+        # Dir 1 holds seed 6's result.
+        tasks.die_when_told.run(seed=multirun([5, 6, 7]), **sweep)
+    seen = {}
+    original = mushin_local.MushinLocalLauncher._wait
+
+    def wait(self, jobs, job_params):
+        (launch,) = (
+            read
+            for read in _jobs.read_launches(wd)[0]
+            if read.run_id == self.task_function.run_id
+        )
+        pids = [int(cell.job_id) for cell in launch.cells]
+        # Each job's process has exited: a zombie until `_wait` reaps it.
+        seen["exited"] = _until(lambda: not _jobs._any_alive(pids, None))
+        seen["marker"] = _jobs.waiting_path(launch.path).exists()
+        seen["ended"] = _jobs.ended_locally(launch)
+        seen["before"] = _show(wd)
+        return original(self, jobs, job_params)
+
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_wait", wait)
+    monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
+    with pytest.warns(UserWarning, match="failed"):
+        ds = tasks.die_when_told.run(
+            seed=multirun([0, 1, 2]), overrides=[tasks.DIE_BEFORE_START], **sweep
+        )
+    assert seen["exited"] and seen["marker"]
+    assert seen["before"] == {0: "completed", 1: "queued", 2: "completed"}
+    assert not seen["ended"]
+    assert np.isnan(ds["v"].values[1])
+    assert _show(wd) == {0: "completed", 1: "failed", 2: "completed"}
+    assert sorted(p.name for p in (wd / "mushin_jobs").iterdir()) == []
+
+
 def test_wait_raising_after_waiting_removes_the_launch(
     tmp_path, monkeypatch, mushin_local
 ):
@@ -2658,6 +2711,41 @@ def test_a_detached_runs_jobs_refuse_the_next_run(tmp_path, monkeypatch, left):
     gate.touch()
     ds = _collect(lambda: mushin.collect(wd))
     assert ds["v"].values.tolist() == [0.0, 1.0]
+
+
+def test_a_detached_cell_whose_job_died_before_starting_is_queued_until_collected(
+    tmp_path, monkeypatch, left
+):
+    """A run submitted with ``wait=False`` leaves its launch for collect,
+    which records the end of a job that died before its cell began: until
+    then `show` lists that cell queued, as for a SLURM job, though every
+    job's process has exited.
+
+    Regression: none released; found in review: `show` took the launch for
+    a killed driver's once its processes had exited, so the cell dropped
+    out of the view until collected."""
+    import warnings
+
+    wd = tmp_path / "s"
+    monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
+    _detach(
+        tasks.die_when_told,
+        wd,
+        left,
+        seed=multirun([0, 1, 2]),
+        on_error="nan",
+        overrides=[tasks.DIE_BEFORE_START],
+        **LOCAL,
+    )
+    _ended(wd)
+    assert _until(lambda: _completed(wd / "0") and _completed(wd / "2"))
+    assert _show(wd) == {0: "completed", 1: "queued", 2: "completed"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the dead cell's failure
+        ds = _collect(lambda: mushin.collect(wd))
+    assert np.isnan(ds["v"].values[1])
+    assert _show(wd) == {0: "completed", 1: "failed", 2: "completed"}
+    assert _launches(wd) == []
 
 
 def _tree(root: Path) -> dict:

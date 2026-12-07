@@ -56,13 +56,33 @@ python train.py --multirun \
 (`n_jobs = num_gpus * jobs_per_gpu`) is your launcher setting.
 
 **Each job must run in a fresh process.** Pinning works by setting
-`CUDA_VISIBLE_DEVICES` *before* CUDA initializes; once a process has touched
-CUDA, its visible devices are fixed. If your launcher **reuses worker processes**
-across jobs (joblib's loky backend does when there are more jobs than `n_jobs`),
-a reused worker stays on its first job's GPU. `pin_gpu_round_robin` **raises** in
-that case rather than silently mispinning, so you find out immediately. For
-robust packing without this constraint, prefer Ray (below), which runs each job
-in its own process and can share a GPU fractionally.
+`CUDA_VISIBLE_DEVICES` *before* CUDA starts in the process; once CUDA, or only
+its driver (which `torch.cuda.is_available()` starts), has started, the
+process's visible devices are fixed. joblib's loky backend does not promise a
+fresh process per job. It gives each job to whichever worker is free, so a
+worker whose job has ended takes the next one waiting, and it keeps its workers
+for five idle minutes, for later sweeps in the same Python process (a notebook
+re-running a cell, a script with two sweeps). In a worker that already ran a
+job, `pin_gpu_round_robin` goes ahead only when the new job maps to the GPU that
+worker's earlier pin chose. It **raises** otherwise, and when, with torch
+imported, the worker ran another cell's task that pinned nothing, rather than
+silently leave the job on the wrong GPU. So, with joblib:
+
+- keep `n_jobs` at least the number of cells, so that each cell starts in a
+  worker of its own: a cell then reaches a used worker only when another ended
+  before it started (one that failed early, or one shorter than the workers'
+  start-up), and fails with that error if its GPU differs;
+- run the sweep in a Python process of its own (a script), or, in a notebook,
+  stop loky's workers before it:
+
+```python
+from joblib.externals.loky import get_reusable_executor
+
+get_reusable_executor().shutdown(wait=True, kill_workers=True)
+```
+
+For robust packing without these constraints, prefer Ray (below), which runs
+each GPU job in a fresh worker process and can share a GPU fractionally.
 
 If `CUDA_VISIBLE_DEVICES` is **already set** (e.g. SLURM or a container restricts
 you to devices `4,5`), the helper indexes into that allocation (slot 0 → `4`,
@@ -88,8 +108,9 @@ sbatch --nodes=1 --gpus-per-node=4 --cpus-per-task=16 --time=08:00:00 --wrap "py
 `launcher_config={"n_jobs": 8}`, and its task calls
 `pin_gpu_round_robin(num_gpus=4)` first. Where SLURM sets `CUDA_VISIBLE_DEVICES`
 to the allocation's GPUs (check with `echo $CUDA_VISIBLE_DEVICES` in the job),
-the helper indexes into it. The fresh-process rule above still holds: keep
-`n_jobs` at least the number of cells, or use Ray.
+the helper indexes into it. The fresh-process rules above still hold: keep
+`n_jobs` at least the number of cells and run `sweep.py` in a process of its own
+(as `sbatch --wrap` does), or use Ray.
 
 ## Ray: true fractional-GPU sharing (recommended for heavier sharing)
 

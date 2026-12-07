@@ -1,5 +1,16 @@
 # Analyzing from Claude Code (MCP)
 
+!!! warning "Deprecated"
+    mushin's MCP server (`mushin-mcp`, `mushin.mcp.create_server`) is
+    deprecated in 0.22 and removed in 0.23, with the `mcp` extra. The script
+    prints a deprecation notice on stderr, and `create_server` warns. An agent
+    with a shell reads the same runs from Python: `mushin.show(root)`,
+    `mushin.best(root, metric)`, `mushin.diff(root_a, root_b)` and
+    `MultiRunMetricsWorkflow().load_from_dir(...)`.
+    `python -m mushin guide` shows how, and the
+    [For AI agents](../for-agents.md) page installs that guide as a Claude
+    Code skill, which needs no server.
+
 `mushin-mcp` is a read-only [Model Context Protocol](https://modelcontextprotocol.io)
 server. Point it at a directory of completed mushin runs and an MCP client
 (Claude Code, Claude Desktop, or any MCP-compatible tool) can load, summarize,
