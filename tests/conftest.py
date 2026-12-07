@@ -12,8 +12,8 @@ from hypothesis import HealthCheck, Verbosity, settings
 
 # The leak guard (tests/_global_state.py): an autouse fixture that fails a
 # test which leaves the working directory, the environment, Hydra's global
-# state, OmegaConf's resolvers, PyYAML's tables or torch's process group
-# changed. A plugin rather than a fixture
+# state, OmegaConf's resolvers, PyYAML's tables, a logger or torch's process
+# group changed. A plugin rather than a fixture
 # here, so that it is torn down after every other fixture of the test.
 # pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
 # process of their own, to see the guard fail them.
@@ -135,6 +135,20 @@ def _forget_zen_launch_config():
 
     yield
     forget_config("zen_launch")
+
+
+@pytest.fixture
+def logging_put_back():
+    """Every logger as the test found it, after a test that runs Hydra's own
+    logging setup in this process (Hydra's or hydra-zen's ``launch`` called
+    directly, a child rank's entry point): Hydra configures logging there and
+    puts nothing back, where mushin's run() does. The leak guard fails a
+    test that leaves a logger changed (tests/_global_state.py's
+    ``logging_kept``)."""
+    import _global_state
+
+    with _global_state.logging_kept():
+        yield
 
 
 @pytest.fixture

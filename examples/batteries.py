@@ -287,13 +287,13 @@ def run_retrieval():
     from mushin.benchmark import compare
 
     class RetrievalDS(Dataset):
-        """Two queries, two docs each. Query grouping matters: query 0's relevant
-        doc is ranked last (AP 0.5), query 1's is ranked first (AP 1.0)."""
+        """Two queries, three docs each, every score above 0. Query 0's relevant
+        doc is ranked first (AP 1.0), query 1's second (AP 0.5)."""
 
         def __init__(self):
-            self.scores = torch.tensor([0.9, 0.1, 0.5, 0.4])
-            self.rel = torch.tensor([0, 1, 1, 0])  # binary relevance
-            self.idx = torch.tensor([0, 0, 1, 1])  # query id per document
+            self.scores = torch.tensor([0.9, 0.5, 0.1, 0.8, 0.6, 0.2])
+            self.rel = torch.tensor([1, 0, 0, 0, 1, 0])  # binary relevance
+            self.idx = torch.tensor([0, 0, 0, 1, 1, 1])  # query id per document
 
         def __len__(self):
             return 1  # a single batch
@@ -308,7 +308,9 @@ def run_retrieval():
 
     class Reversed(torch.nn.Module):
         def forward(self, scores):
-            return -scores  # inverts the ranking -> worse retrieval
+            # Inverts each ranking, and keeps every score above 0: torchmetrics
+            # 1.8.1 and later count a doc scored 0 or below as not retrieved.
+            return 1 - scores
 
     methods = {
         "identity": [torch.nn.Identity() for _ in range(3)],

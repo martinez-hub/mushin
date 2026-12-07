@@ -43,7 +43,7 @@ The labeled dataset is still the richer object (`.sel`, `.mean("seed")`,
 provenance in `attrs`, netCDF round-trip), but it's an option, not a
 prerequisite.
 
-Need the full tool (`.failures`, `.plot()`, provenance, custom `to_xarray`)? Drop
+Need the full tool (`.failures`, provenance, custom `to_xarray`)? Drop
 to `experiment.workflow` (the last-run instance), or use the `MultiRunMetricsWorkflow`
 class directly (shown next).
 
