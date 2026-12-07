@@ -1171,8 +1171,8 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     >>> DataModuleConfig = ... # A LightningDataModule config
     >>> Config = make_config(
     ...     trainer=TrainerConfig,
-    ...     module=ModuleConfig
-    ...     datamodule=DataModuleconfig
+    ...     module=ModuleConfig,
+    ...     datamodule=DataModuleConfig,
     ... )
 
     Next define a task function to execute the Hydra job:

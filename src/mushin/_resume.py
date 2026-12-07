@@ -5960,6 +5960,16 @@ _CURRENT_RESUME: contextvars.ContextVar[ResumeContext | None] = contextvars.Cont
 )
 
 
+#: The config fingerprint (`resolved_config_hash`) of the cell whose task runs
+#: in this context, set by mushin's runner around the task. What ties itself
+#: to a cell's config reads it: a tuner's pin in the cell's dir
+#: (`mushin._tuning._job_config`), which a later run of another config would
+#: otherwise reuse. The same value whether or not Hydra saves a snapshot.
+_CURRENT_CONFIG: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "mushin_current_config", default=None
+)
+
+
 def current_resume() -> ResumeContext | None:
     """The ResumeContext for the cell currently executing, or None."""
     return _CURRENT_RESUME.get()

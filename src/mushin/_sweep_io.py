@@ -1626,7 +1626,7 @@ def latest_run_dirs(
                 f"{str(multirun_path(root))!r} holds no grid that can be "
                 f"counted ({grid.why}), so which dirs are this sweep's cannot "
                 "be told by their job numbers: every dir is taken.",
-                stacklevel=3,
+                stacklevel=None,
             )
         return per_cell(dirs)
     size = grid.cells
@@ -1647,7 +1647,7 @@ def latest_run_dirs(
             "is taken for a cell of the sweep's grid: "
             + "; ".join(unread[:5])
             + (" ..." if len(unread) > 5 else ""),
-            stacklevel=3,
+            stacklevel=None,
         )
     return per_cell(kept)
 
@@ -1730,7 +1730,7 @@ def one_dir_per_cell(
         + "; ".join(notes[:5])
         + (" ..." if len(notes) > 5 else "")
         + ". The others are left out.",
-        stacklevel=3,
+        stacklevel=None,
     )
     return [d for d in dirs if d not in left_out]
 
@@ -1755,7 +1755,7 @@ def _read_multirun(root: Path):
             f"{str(path)!r} could not be read ({type(error).__name__}: {error}), "
             "so the latest run in this sweep dir is unknown: its dirs are taken "
             "as a sweep from before runs were named.",
-            stacklevel=4,
+            stacklevel=None,
         )
         return None
 
