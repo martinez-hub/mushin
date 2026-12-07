@@ -48,7 +48,7 @@ def test_audio_battery_end_to_end():
     import math
 
     def val(name):
-        return float(result.data[name].sel(method="m").values.ravel()[0])
+        return float(result.data[name].sel({"method": "m"}).values.ravel()[0])
 
     # All finite (a near, not exact, reconstruction keeps si_sdr/si_snr finite), and
     # the near-perfect estimate scores a high SI-SDR/SI-SNR.

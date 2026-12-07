@@ -122,7 +122,10 @@ def compare(
         Battery entries fed probabilities instead of hard predictions. ``None``
         means the task's own set when the task's battery is used, and the empty
         set when a custom ``metrics=`` battery is given. Every name must be a
-        key of the battery in use.
+        key of the battery in use. A probability metric left out is given
+        class indices: the error it raises then says so, and one that takes
+        them (torchmetrics' ``BinaryAUROC``) warns that its value is the
+        labels'.
     test : str
         Statistical test for pairwise method comparison: ``"wilcoxon"``
         (paired Wilcoxon, the default), ``"ttest_rel"``, ``"welch"``,
