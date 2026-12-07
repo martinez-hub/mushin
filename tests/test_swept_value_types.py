@@ -1289,6 +1289,32 @@ def test_a_fixed_group_option_types_the_keys_under_it_however_it_is_chosen(
     assert CALLS == []
 
 
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("choice", ["big", _Size.BIG], ids=["str", "StrEnum"])
+def test_a_path_swept_under_a_fixed_group_option_reaches_the_task_as_a_path(
+    tmp_path, restore_config_group, choice
+):
+    """The run the dry run above checks, launched: the option a fixed
+    keyword chooses, named as a str or a StrEnum, types ``model.path`` in
+    every job, so the task receives each swept ``Path`` as a ``Path``, one
+    job per value.
+
+    Regression: two fixes meet here. The check of values written as text
+    refused the paths until it composed with the StrEnum's choice (above),
+    and until a key the chosen option holds took ``++``, every job failed to
+    append ``model.path`` onto it ("An item is already at 'model.path'")."""
+    from hydra.core.config_store import ConfigStore
+
+    ConfigStore.instance().store(group="model", name="big", node=_PathModel)
+    _ModelPath(OmegaConf.create({"model": None})).run(
+        model=choice,
+        **{"model.path": multirun([Path("a"), Path("b")])},
+        working_dir=tmp_path,
+    )
+    assert sorted(path for path, _ in CALLS) == [Path("a"), Path("b")]
+    assert all(isinstance(path, Path) for path, _ in CALLS)
+
+
 class _Which(enum.Enum):
     BIG = "big"
 
