@@ -101,7 +101,7 @@ dependencies = [
     # pandas 2.2.2 is the first release officially compatible with NumPy 2;
     # older pandas imports under NumPy 2 only by luck (ABI "size changed"
     # warning). Verified by the min-version CI job.
-    "pandas >= 2.2.2",
+    "pandas>=3.1.2",
 ]
 
 [project.optional-dependencies]
@@ -110,6 +110,7 @@ dependencies = [
 # import"). Verified by the min-version CI job (matplotlib is in the dev group).
 viz = ["matplotlib >= 3.8.4"]
 netcdf = ["netCDF4 >= 1.7.0"]
+# Deprecated in 0.22, with the MCP server it installs for; both go in 0.23.
 mcp = ["mcp >= 2, < 3"]
 # The Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell
 # to SLURM. Floor 1.2.0: the first release whose SLURM config takes `account`,
@@ -148,6 +149,9 @@ eval = [
     "torchmetrics >= 1.0",
     "scipy >= 1.13",
 ]
+# The `detection`, `image` and `audio` extras are deprecated in 0.22, with the
+# batteries they install for (pip cannot warn about an extra; the batteries
+# warn when used), and go in 0.23.
 # Detection metrics (MeanAveragePrecision + IoU variants) need torchvision and
 # pycocotools; gated so the core install stays lean. torchvision floor 0.19.1:
 # the first release all of whose wheels take NumPy 2 (0.19.0's Windows wheels,
@@ -180,6 +184,7 @@ audio = [
 ]
 
 [project.scripts]
+# Deprecated in 0.22 (it says so on stderr when it starts); removed in 0.23.
 mushin-mcp = "mushin.mcp.__main__:main"
 
 [project.urls]
@@ -207,7 +212,7 @@ dev = [
     "codespell >= 2.3",
     "pre-commit>=4.6.1",
     "pytest >= 7.0.0",
-    "hypothesis>=6.161.6",
+    "hypothesis>=6.170.28",
     "pytest-xdist >= 3.0",
     # Shuffles the test order when asked (`--random-order-bucket`, with
     # `--random-order-seed` to replay one), and only then: one CI test leg
@@ -274,6 +279,16 @@ filterwarnings = [
     # Scoped to pyparsing so real deprecations from torch/lightning/xarray are
     # not silently swallowed suite-wide.
     "ignore:.* deprecated - use .*:DeprecationWarning:pyparsing",
+    # What 0.22 deprecates, which its own tests use on purpose until 0.23
+    # removes it (take these lines out with it). tests/test_deprecations.py
+    # checks each warning; pytest.warns and simplefilter("always") record a
+    # warning whatever these say. Each names its message, so any other
+    # deprecation, and the moved top-level battery names, still show.
+    "ignore:(detection|image_quality|audio|retrieval)_battery is deprecated:DeprecationWarning",
+    "ignore:task='(detection|image_quality|audio|retrieval)' is deprecated:DeprecationWarning",
+    "ignore:mushin\\.tune_(batch_size|learning_rate) is deprecated:DeprecationWarning",
+    "ignore:RobustnessCurve is deprecated:DeprecationWarning",
+    "ignore:mushin's MCP server:DeprecationWarning",
 ]
 
 [tool.ruff]
