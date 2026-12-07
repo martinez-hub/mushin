@@ -35,6 +35,10 @@ from mushin.testing.lightning import (
 )
 from mushin.workflows import MultiRunMetricsWorkflow
 
+# Each test here runs Hydra's own launch, or a child rank's entry point, in
+# this process: Hydra configures logging and puts nothing back.
+pytestmark = pytest.mark.usefixtures("logging_put_back")
+
 ACCELERATOR = "gpu" if torch.cuda.device_count() >= 2 else "cpu"
 
 TESTS = Path(__file__).resolve().parent
