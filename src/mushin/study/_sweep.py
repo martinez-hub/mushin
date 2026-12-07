@@ -57,6 +57,12 @@ def _is_dir(path: Path) -> bool:
     return path.is_dir() and not path.is_symlink()
 
 
+def _exists(path: Path) -> bool:
+    """Something is at ``path``: a file, a directory or a link, even one
+    naming nothing."""
+    return path.exists() or path.is_symlink()
+
+
 def _clear(path: Path) -> None:
     """Remove whatever is at ``path`` (a file, a link or a directory)."""
     if _is_dir(path):
@@ -83,10 +89,14 @@ def place_checkpoint(
     checkpoints of the seeds before it.
 
     The checkpoint is staged beside ``dest`` and renamed over it, so
-    ``dest`` holds either an earlier run's checkpoint or this one, never a
-    partial copy. A placement that fails leaves the checkpoint where the
-    function saved it, whole. ``what`` names the call, for the error a
-    missing file raises.
+    ``dest`` never holds a partial copy. An earlier run's checkpoint there
+    that a rename cannot replace at once (a directory, or a file a
+    directory replaces) is first renamed aside, beside ``dest``, and
+    removed only once this one is in place. A placement that fails leaves
+    the checkpoint where the function saved it, whole, and the earlier one
+    at ``dest``; a process killed between the two renames leaves the
+    earlier one under its hidden name, ``.<name>.<hex>.old``. ``what`` names
+    the call, for the error a missing file raises.
     """
     given = Path(src)
     if not given.exists():  # through a link, to what it names
@@ -111,6 +121,7 @@ def place_checkpoint(
     # moved.
     moved = source != own_dir and source.is_relative_to(own_dir)
     stage = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    aside = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.old")
     renamed = False  # the source itself is the stage, gone from where it was
     try:
         if moved:
@@ -134,22 +145,41 @@ def place_checkpoint(
                 shutil.copy2(source, stage)
         # `os.replace` puts a file over a file at once, but cannot replace a
         # directory, nor a file with one: an earlier run's checkpoint (a
-        # re-run cell's) of that kind goes first.
-        if _is_dir(dest) or (_is_dir(stage) and (dest.exists() or dest.is_symlink())):
-            _clear(dest)
+        # re-run cell's) of that kind is renamed aside first, not deleted,
+        # so a replacement that fails can put it back.
+        if _is_dir(dest) or (_is_dir(stage) and _exists(dest)):
+            os.rename(dest, aside)
         os.replace(stage, dest)
     except BaseException:
         # Best effort: a renamed checkpoint back where the function saved
         # it (nothing is there now), and any copy cleared; the source of a
         # copy was never touched.
         try:
-            if renamed and (stage.exists() or stage.is_symlink()):
+            if renamed and _exists(stage):
                 os.rename(stage, source)
             else:
                 _clear(stage)
         except OSError:
             pass
+        # The earlier checkpoint back at `dest`, unless this one got there.
+        try:
+            if _exists(aside) and not _exists(dest):
+                os.rename(aside, dest)
+        except OSError:
+            pass
         raise
+    if _exists(aside):
+        try:
+            _clear(aside)
+        except OSError as error:
+            # As below: this checkpoint is in place, the earlier one left
+            # beside it costs disk space, not the result.
+            warn_best_effort(
+                f"{what}'s checkpoint is at {str(dest)!r}, but the earlier one "
+                f"it replaced, set aside at {str(aside)!r}, could not be "
+                f"removed ({error}).",
+                stacklevel=2,
+            )
     if moved and not renamed:
         try:
             _clear(source)

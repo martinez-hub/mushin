@@ -209,6 +209,85 @@ def test_a_failed_placement_leaves_the_source_and_no_stage(tmp_path, monkeypatch
     assert sorted(p.name for p in dest.parent.iterdir()) == ["m0__seed0.ckpt"]
 
 
+def _put(path, kind, text):
+    if kind == "file":
+        path.write_text(text)
+    else:
+        path.mkdir()
+        (path / "w").write_text(text)
+
+
+def _held(path, kind):
+    return (path if kind == "file" else path / "w").read_text()
+
+
+@pytest.mark.parametrize("own", [True, False])
+@pytest.mark.parametrize(
+    "earlier, new", [("dir", "dir"), ("dir", "file"), ("file", "dir")]
+)
+def test_a_failed_replacement_keeps_the_earlier_checkpoint(
+    tmp_path, monkeypatch, own, earlier, new
+):
+    """A re-run cell's earlier checkpoint that `os.replace` cannot put a new
+    one over at once (a directory, or a file a directory replaces) is set
+    aside, not deleted, until the new one is in place: a replacement that
+    fails puts it back.
+
+    Regression (Codex review of #488): it was deleted first, so a
+    replacement that failed lost it."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    src = (run_dir if own else tmp_path) / "w.ckpt"
+    _put(src, new, "new")
+    dest = tmp_path / "ck" / "m0__seed0.ckpt"
+    dest.parent.mkdir()
+    _put(dest, earlier, "earlier")
+    real = os.replace
+
+    def refuse(a, b):
+        if Path(b) == dest:
+            raise OSError("disk full")
+        return real(a, b)
+
+    monkeypatch.setattr(_sweep.os, "replace", refuse)
+    with pytest.raises(OSError, match="disk full"):
+        place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert _held(dest, earlier) == "earlier"
+    assert _held(src, new) == "new"
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["m0__seed0.ckpt"]
+
+    monkeypatch.setattr(_sweep.os, "replace", real)
+    place_checkpoint(src, dest, run_dir.resolve(), "train_fn")
+    assert _held(dest, new) == "new"
+    # The earlier checkpoint, set aside, is gone once the new one is in.
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["m0__seed0.ckpt"]
+
+
+def test_an_earlier_checkpoint_that_cannot_be_removed_warns(tmp_path, monkeypatch):
+    """The new checkpoint is in place; the earlier one, set aside beside it,
+    is named, not raised over."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "w.ckpt").write_text("new")
+    dest = tmp_path / "ck" / "m0__seed0.ckpt"
+    dest.parent.mkdir()
+    _put(dest, "dir", "earlier")
+    real = _sweep._clear
+
+    def refuse(path):
+        if path.name.endswith(".old"):
+            raise PermissionError("read-only")
+        return real(path)
+
+    monkeypatch.setattr(_sweep, "_clear", refuse)
+    with pytest.warns(UserWarning, match="the earlier one it replaced"):
+        place_checkpoint(run_dir / "w.ckpt", dest, run_dir.resolve(), "train_fn")
+    assert dest.read_text() == "new"
+    (left,) = (p for p in dest.parent.iterdir() if p != dest)
+    assert left.name.startswith(".m0__seed0.ckpt.") and left.name.endswith(".old")
+    assert (left / "w").read_text() == "earlier"
+
+
 def test_a_file_replaces_a_directory_and_back(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
