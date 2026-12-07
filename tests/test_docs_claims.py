@@ -595,6 +595,149 @@ def test_the_notebook_count_is_the_number_of_notebooks(page):
             assert f"/notebooks/{notebook.stem}/" in text, notebook.name
 
 
+def _hydra_idiom_sweep(seed: int = 0, lr: float = 0.1):
+    return {"x": float(seed) + lr}
+
+
+def test_the_workflows_guide_names_the_dir_hydras_idiom_gives(tmp_path, monkeypatch):
+    """Hydra's override-dirname idiom names the swept overrides as written:
+    `+lr=0.5` for a key the task config does not declare (the config
+    `@mushin.sweep` builds declares none), `lr=0.5` for one it declares.
+    The guide once said `lr=0.5` for both."""
+    from hydra_zen import make_config
+
+    import mushin
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    class Declared(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(seed, lr):
+            return dict(x=float(seed) + lr)
+
+    monkeypatch.chdir(tmp_path)
+    where = "runs/${hydra:job.override_dirname}"
+    overrides = ["hydra.job.config.override_dirname.exclude_keys=[seed]"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        mushin.sweep(_hydra_idiom_sweep).run(
+            seed=multirun([0, 1, 2]), lr=0.5, working_dir=where, overrides=overrides
+        )
+        Declared(make_config(seed=0, lr=0.1)).run(
+            seed=multirun([0, 1, 2]), lr=0.5, working_dir=where, overrides=overrides
+        )
+    assert sorted(p.name for p in (tmp_path / "runs").iterdir()) == [
+        "+lr=0.5",
+        "lr=0.5",
+    ]
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert "it names `+lr=0.5`" in guide
+    assert "(`MultiRunMetricsWorkflow(make_config(lr=0.1))`) gets `lr=0.5`" in guide
+
+
+@pytest.mark.config_group("mushin_docs_model", "mushin_docs_data")
+def test_a_group_choice_reads_another_groups_only_from_the_defaults_list(
+    tmp_path, restore_config_group
+):
+    """`model="${data}"` resolves when the config's defaults list chooses
+    `data`, as the workflows guide says, and fails the run before any cell
+    starts when only `data`'s override adds it (`+data=small`), on Hydra 1.3
+    and 1.4 alike. The guide once offered `${group}` with no such word, beside
+    a setup (`make_config(model=None, data=None)`) where it fails."""
+    from hydra.core.config_store import ConfigStore
+    from hydra.errors import ConfigCompositionException
+    from hydra_zen import make_config
+
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    cs = ConfigStore.instance()
+    for group in ("mushin_docs_model", "mushin_docs_data"):
+        cs.store(group=group, name="small", node={"w": 4})
+        cs.store(group=group, name="big", node={"w": 8})
+
+    class Grouped(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(mushin_docs_model=None, mushin_docs_data=None):
+            return dict(w=float(mushin_docs_model["w"]), d=float(mushin_docs_data["w"]))
+
+    swept = dict(
+        mushin_docs_data=multirun(["small", "big"]),
+        mushin_docs_model="${mushin_docs_data}",
+    )
+    bare = make_config(mushin_docs_model=None, mushin_docs_data=None)
+    with pytest.raises(ConfigCompositionException, match="mushin_docs_data"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            Grouped(bare).run(working_dir=tmp_path / "bare", **swept)
+    assert not (tmp_path / "bare").exists()
+    chosen = make_config(
+        mushin_docs_model=None,
+        mushin_docs_data=None,
+        hydra_defaults=["_self_", {"mushin_docs_data": "small"}],
+    )
+    wf = Grouped(chosen)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wf.run(working_dir=tmp_path / "chosen", **swept)
+    assert wf.metrics == {"w": [4.0, 8.0], "d": [4.0, 8.0]}
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert (
+        'Another group\'s choice (`model="${data}"`) resolves, on 1.3 and 1.4, '
+        "only when the config's defaults list chooses that group "
+        '(`hydra_defaults=["_self_", {"data": "small"}]`)'
+    ) in guide
+
+
+def test_the_workflows_guide_says_which_reader_raises_what_for_a_damaged_file(
+    tmp_path,
+):
+    """A damaged multirun.yaml: `load_from_dir` raises a ValueError naming
+    it, chained from the parser's error; `collect` a RuntimeError chained
+    from that; `show` warns and shows the cells. A damaged cell config:
+    `collect`'s reload raises the ValueError itself. The guide once said
+    every reader raised the ValueError."""
+    import mushin
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(a):
+            return dict(score=float(a))
+
+    def damaged(name: str, file: str):
+        wd = tmp_path / name
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            W().run(a=multirun([1, 2]), working_dir=wd)
+        (wd / file).write_text("a: [1, 2\nb: {\n", encoding="utf-8")
+        return wd
+
+    wd = damaged("sweep", "multirun.yaml")
+    with pytest.raises(ValueError, match="multirun.yaml") as raised:
+        W().load_from_dir(wd, "mushin_metrics.json")
+    assert raised.value.__cause__ is not None
+    with pytest.raises(RuntimeError, match="multirun.yaml' cannot be read") as raised:
+        mushin.collect(wd)
+    assert isinstance(raised.value.__cause__, ValueError)
+    with pytest.warns(UserWarning, match="multirun.yaml' could not be read"):
+        shown = mushin.show(wd)
+    assert [r["status"] for r in shown.rows] == ["completed", "completed"]
+
+    wd = damaged("cell", "0/.hydra/config.yaml")
+    with pytest.raises(ValueError, match="config.yaml"):
+        mushin.collect(wd)
+
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert (
+        "cannot be read raises its `OSError`, from `load_from_dir` and from "
+        "`mushin.collect`'s reload of the cells"
+    ) in guide
+    assert "it raises a `RuntimeError` chained from either, writing nothing" in guide
+    assert "`mushin.show` warns of a `multirun.yaml` it cannot read" in guide
+
+
 def test_no_code_selects_a_method_with_the_sel_keyword():
     """Selecting with ``.sel(method=...)`` passes ``method`` as xarray's own
     keyword (how to match inexact labels), not as the coordinate: it selects
