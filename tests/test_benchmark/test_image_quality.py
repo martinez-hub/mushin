@@ -53,7 +53,7 @@ def test_image_quality_battery_end_to_end():
     import math
 
     def val(name):
-        return float(result.data[name].sel(method="m").values.ravel()[0])
+        return float(result.data[name].sel({"method": "m"}).values.ravel()[0])
 
     # All finite (a near, not exact, reconstruction keeps psnr finite), and the
     # near-perfect reconstruction scores high on similarity / low on lpips.
