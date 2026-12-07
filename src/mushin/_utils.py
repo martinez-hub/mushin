@@ -214,13 +214,24 @@ class Experiment:
 def load_experiment(
     exp_path: str | Path, search_path: str | Path | None = None
 ) -> Experiment | list[Experiment]:
-    """Loads all configuration and metrics outputs in an experiment directory.
+    """Loads the config, ``*.pt`` files and checkpoints of each run under a
+    directory.
+
+    Each directory holding a ``.hydra`` snapshot is a run. Its ``metrics``
+    holds every ``*.pt`` file directly in it (`MetricsCallback`'s
+    ``fit_metrics.pt``, and any other, model weights included), by name,
+    loaded with ``torch.load(..., weights_only=False)``, which unpickles the
+    file and can run code in it: use this only on directories you trust. A
+    sweep's ``mushin_metrics.json`` (what a task returns) is not read here:
+    `mushin.collect`, `mushin.show` or
+    ``MultiRunMetricsWorkflow().load_from_dir(...)`` read a sweep. The MCP
+    server serves a run's ``*metrics*.pt`` files and its
+    ``mushin_metrics.json``, and unpickles neither.
 
     Parameters
     ----------
     exp_path: Union[str, Path]
-        The directory to search for data. Directory must include the
-        ".hydra/config.yaml" file.
+        The directory to search for runs, at any depth.
 
     Returns
     ----------
