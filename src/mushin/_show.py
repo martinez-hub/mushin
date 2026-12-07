@@ -563,7 +563,7 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
                 (
                     choices[n]
                     if choices.get(n) is not None
-                    else _dict_as_received(cfg, n, v)
+                    else _dict_as_received(cfg, n, v, record)
                 )
                 if isinstance(v, dict)
                 else v
@@ -593,16 +593,18 @@ def _grid_texts(multirun_cfg: Any) -> dict[str, list[str]] | None:
         return None
 
 
-def _dict_as_received(cfg: Any, name: str, written: dict) -> Any:
+def _dict_as_received(cfg: Any, name: str, written: dict, job_hydra: Any) -> Any:
     """Swept dict ``name`` of a job's snapshot config ``cfg`` as a reload
     reads it (`workflows._read_swept_value`, `workflows._node_as_read`): its
-    interpolations resolved (a default's ``lr: ${base_lr}``), the value its
-    job received, or, where they do not resolve offline (``${hydra:...}``),
-    as written, which is ``written``."""
+    interpolations resolved (a default's ``lr: ${base_lr}``), one that reads
+    Hydra's `hydra` resolver against the job's own HydraConfig, as the
+    snapshot's ``hydra.yaml`` (``job_hydra``) records it (#465), the value
+    its job received; or, where they do not resolve offline, as written,
+    which is ``written``."""
     from .workflows import _node_as_read, _read_swept_value
 
     try:
-        return _node_as_read(_read_swept_value(cfg, name))[0]
+        return _node_as_read(_read_swept_value(cfg, name), job_hydra)[0]
     except Exception:  # noqa: BLE001 - a node that cannot be read: as written
         return written
 

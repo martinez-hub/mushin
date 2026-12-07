@@ -11,12 +11,13 @@ from torchmetrics import Metric
 
 from ._inference import PredictFn, UpdateFn
 from ._metrics import (
-    audio_battery,
+    _audio_battery,
+    _detection_battery,
+    _image_quality_battery,
+    _retrieval_battery,
+    battery_deprecation,
     classification_battery,
-    detection_battery,
-    image_quality_battery,
     regression_battery,
-    retrieval_battery,
     retrieval_update,
     segmentation_battery,
 )
@@ -76,11 +77,12 @@ _TASKS: dict[str, Task] = {
         description="Semantic segmentation (miou, dice, pixel_acc, precision, recall).",
     ),
     "detection": Task(
-        detection_battery,
+        _detection_battery,
         default_detection_predict_fn,
         frozenset(),
         requires_num_classes=False,
-        description="Object detection (mAP/mAR family + IoU variants).",
+        description="Object detection (mAP/mAR family + IoU variants). "
+        "Deprecated: removed in mushin 0.23.",
     ),
     "regression": Task(
         regression_battery,
@@ -90,27 +92,38 @@ _TASKS: dict[str, Task] = {
         description="Scalar regression (mse, mae, rmse, r2, pearson, spearman).",
     ),
     "retrieval": Task(
-        retrieval_battery,
+        _retrieval_battery,
         default_passthrough_predict_fn,
         frozenset(),
         requires_num_classes=False,
-        description="Information retrieval (retrieval_map, ndcg, mrr, precision, recall).",
+        description="Information retrieval (retrieval_map, ndcg, mrr, precision, "
+        "recall). Deprecated: removed in mushin 0.23.",
         update_fn=retrieval_update,
     ),
     "image_quality": Task(
-        image_quality_battery,
+        _image_quality_battery,
         default_passthrough_predict_fn,
         frozenset(),
         requires_num_classes=False,
-        description="Paired image quality (ssim, psnr, ms_ssim, lpips).",
+        description="Paired image quality (ssim, psnr, ms_ssim, lpips). "
+        "Deprecated: removed in mushin 0.23.",
     ),
     "audio": Task(
-        audio_battery,
+        _audio_battery,
         default_passthrough_predict_fn,
         frozenset(),
         requires_num_classes=False,
-        description="Speech/audio quality (si_sdr, si_snr, stoi).",
+        description="Speech/audio quality (si_sdr, si_snr, stoi). "
+        "Deprecated: removed in mushin 0.23.",
     ),
+}
+
+
+# The built-in tasks deprecated in 0.22 and removed in 0.23. `get_task` warns
+# for one while the name still holds it, and not for a task a user registers
+# under the name (`overwrite=True`), which stays theirs.
+_DEPRECATED = {
+    name: _TASKS[name] for name in ("detection", "retrieval", "image_quality", "audio")
 }
 
 
@@ -130,13 +143,25 @@ def register_task(name: str, task: Task, *, overwrite: bool = False) -> None:
 
 
 def get_task(task: str) -> Task:
-    """Look up a registered task by name."""
+    """Look up a registered task by name.
+
+    Warns
+    -----
+    DeprecationWarning
+        For the built-in ``"detection"``, ``"retrieval"``, ``"image_quality"``
+        and ``"audio"`` tasks, deprecated since 0.22 and removed in 0.23.
+    """
     if task not in _TASKS:
         raise ValueError(
             f"task={task!r} is not a registered task; choose from "
             f"{sorted(_TASKS)} or register it with register_task(...)"
         )
-    return _TASKS[task]
+    found = _TASKS[task]
+    if _DEPRECATED.get(task) is found:
+        from .._zen import _warn_from_caller
+
+        _warn_from_caller(battery_deprecation(task, via_task=True), DeprecationWarning)
+    return found
 
 
 def list_tasks() -> dict[str, str]:
