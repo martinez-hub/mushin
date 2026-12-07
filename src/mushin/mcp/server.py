@@ -1187,8 +1187,34 @@ def _says_why(tool, tool_error: type[Exception]):
     return says_why
 
 
+#: Why the server warns: it is deprecated in 0.22 and goes in 0.23, with the
+#: `mcp` extra and the `mushin-mcp` script. It is a second reader of the sweep
+#: directory beside `show`, `best`, `diff` and `load_from_dir`, which an agent
+#: with a shell calls directly, and its `mcp` pin is the one upper bound on a
+#: runtime dependency.
+DEPRECATION = (
+    "mushin's MCP server (mushin-mcp, mushin.mcp.create_server) is deprecated "
+    "and will be removed in mushin 0.23, with the `mcp` extra. mushin.show, "
+    "mushin.best, mushin.diff and MultiRunMetricsWorkflow().load_from_dir read "
+    "the same runs from Python; `python -m mushin guide` shows how."
+)
+
+
 def create_server(root: str | Path | None = None):
-    """Build the MCP stdio server. Needs the optional ``mcp`` extra."""
+    """Build the MCP stdio server. Needs the optional ``mcp`` extra.
+
+    Deprecated since 0.22 and removed in 0.23, with the ``mcp`` extra and the
+    ``mushin-mcp`` script: read the runs with `mushin.show`, `mushin.best`,
+    `mushin.diff` and ``MultiRunMetricsWorkflow().load_from_dir`` instead.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
+    """
+    from mushin._zen import _warn_from_caller
+
+    _warn_from_caller(DEPRECATION, DeprecationWarning)
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -1203,7 +1229,9 @@ def create_server(root: str | Path | None = None):
             "and describe experiments, read their metrics, configs, failures "
             "and provenance, and summarize saved datasets. The `guide` prompt "
             "and the `mushin://guide` resource hold mushin's usage guide for "
-            "writing experiments, matching the installed version."
+            "writing experiments, matching the installed version. This server "
+            "is deprecated and will be removed in mushin 0.23; mushin.show, "
+            "mushin.best and mushin.diff read the same runs from Python."
         ),
     )
 

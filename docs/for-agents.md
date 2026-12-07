@@ -23,8 +23,9 @@ On Claude Code 2.1.275 or later, one command does both:
 The skill runs `python -m mushin guide` in your project, so it always shows
 the guide for the installed mushin (0.16 or later; install it first with
 `pip install "mushin-py[eval]"`). With `mushin-mcp` connected (see
-[Analyzing from Claude Code](guides/mcp.md)), the guide is also the
-`/mushin:guide (MCP)` prompt and the `@mushin:mushin://guide` resource.
+[Analyzing from Claude Code](guides/mcp.md); the server is deprecated in 0.22
+and removed in 0.23), the guide is also the `/mushin:guide (MCP)` prompt and
+the `@mushin:mushin://guide` resource.
 
 ## Point your agent at it
 
@@ -45,9 +46,11 @@ page but the contributing guide and the changelog, as one Markdown file, with
 the example code and the API reference inlined. [llms.txt](https://martinez-hub.github.io/mushin/llms.txt) is the
 short index of the same pages.
 
-To let an agent inspect finished runs, see
-[Analyzing from Claude Code](guides/mcp.md): `mushin-mcp` is a read-only MCP
-server over a directory of runs.
+To let an agent inspect finished runs, have it call `mushin.show(root)`,
+`mushin.best(root, metric)` and `mushin.diff(root_a, root_b)`, as the guide
+below shows. `mushin-mcp`, a read-only MCP server over a directory of runs
+([Analyzing from Claude Code](guides/mcp.md)), is deprecated in 0.22 and
+removed in 0.23.
 
 ---
 

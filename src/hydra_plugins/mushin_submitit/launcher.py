@@ -169,7 +169,8 @@ if _plugin_launcher is not None:
                     "`mushin.collect`, so it waits on them, as with wait=True."
                 )
             try:
-                waited = self._wait(jobs, job_params)
+                with _waiting_on(launch, self._EXECUTOR):
+                    waited = self._wait(jobs, job_params)
             except Exception:
                 # `_wait` raises only once it has visited every job, but a
                 # job it could not tell had ended may still be queued: then
@@ -857,6 +858,17 @@ if _plugin_launcher is not None:
             return {"job_id": str(job.job_id), "logs": str(job.paths.folder)}
         except Exception:  # noqa: BLE001 - the record names no job
             return None
+
+    def _waiting_on(launch, executor):
+        """While its body runs, the driver's wait on a local launch's jobs,
+        hold the lock that tells `show` the driver still waits, though each
+        job's process may have exited (`mushin._jobs.waiting_on`). A SLURM
+        launch needs none: its jobs are never judged by their processes."""
+        if launch is None or executor != "local":
+            return contextlib.nullcontext()
+        from mushin._jobs import waiting_on
+
+        return waiting_on(launch)
 
     def _forget(launch) -> None:
         """Remove a launch's file, once its jobs are known to have ended;

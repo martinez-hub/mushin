@@ -421,6 +421,116 @@ def test_a_zombie_has_ended_whatever_its_command_line_reads(tmp_path, monkeypatc
     assert not path.exists()
 
 
+@contextlib.contextmanager
+def _exited(tmp_path: Path):
+    """A stand-in controller that has exited and that this process has not
+    reaped: a zombie, whose pid no other process can take meanwhile."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        assert _until(lambda: _zombie(proc.pid))
+        yield proc
+    finally:
+        proc.wait()
+
+
+@posix
+def test_a_launch_its_driver_still_waits_on_has_not_ended(tmp_path):
+    """Its jobs' processes have all exited, but its driver, still in its
+    wait, holds the lock on the launch's marker: the launch is not a killed
+    driver's, so `show` reads it and `cancel` keeps it. The marker goes
+    with the wait, however the wait ends."""
+    wd = tmp_path / "s"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        marker = _jobs.waiting_path(path)
+        assert marker.parent == path.parent and marker.name.endswith(".waiting")
+        assert _jobs.ended_locally(read)
+        with _jobs.waiting_on(path):
+            assert marker.exists()
+            # Not a launch file: read_launches reads the launch alone.
+            assert _jobs.read_launches(wd) == ([read], [])
+            assert not _jobs.ended_locally(read)
+            with pytest.warns(UserWarning, match="process ids"):
+                assert mushin.cancel(wd) == []
+            assert path.exists()
+        assert not marker.exists() and _jobs.ended_locally(read)
+        with pytest.raises(KeyboardInterrupt), _jobs.waiting_on(path):
+            assert not _jobs.ended_locally(read)
+            raise KeyboardInterrupt
+        assert not marker.exists() and _jobs.ended_locally(read)
+        # With no launch file, nothing is held or made.
+        with _jobs.waiting_on(None):
+            assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+
+
+_HOLD_MARKER = """\
+import pathlib, sys, time
+from mushin import _jobs
+with _jobs.waiting_on(sys.argv[1]):
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
+
+
+@posix
+def test_a_killed_drivers_marker_does_not_keep_its_launch(tmp_path):
+    """A driver killed in its wait (SIGKILL: no `finally` runs) leaves its
+    marker, but the system released its lock: the launch has ended once its
+    jobs have, and removing the launch removes the marker too."""
+    wd = tmp_path / "s"
+    ready = tmp_path / "ready"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        driver = subprocess.Popen(
+            [sys.executable, "-c", _HOLD_MARKER, str(path), str(ready)]
+        )
+        try:
+            assert _until(ready.exists)
+            assert not _jobs.ended_locally(read)
+        finally:
+            driver.kill()
+            driver.wait()
+        marker = _jobs.waiting_path(path)
+        assert marker.exists() and _jobs.ended_locally(read)
+        _jobs.forget_launch(path)
+        assert not path.exists() and not marker.exists()
+
+
+@posix
+def test_a_marker_that_cannot_be_locked_is_not_left(tmp_path, monkeypatch):
+    """Where the marker cannot be locked (a filesystem without locks), or
+    `fcntl` is missing (Windows), the driver holds nothing and leaves no
+    marker: the launch is read by its jobs alone, as before the marker."""
+    import types
+
+    def refused(fd, operation):
+        raise OSError(37, "No locks available")
+
+    wd = tmp_path / "s"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        marker = _jobs.waiting_path(path)
+        no_locks = types.SimpleNamespace(flock=refused, LOCK_EX=2, LOCK_SH=1, LOCK_NB=4)
+        for fcntl in (no_locks, None):
+            monkeypatch.setattr(_jobs, "fcntl", fcntl)
+            with _jobs.waiting_on(path):
+                assert not marker.exists() and _jobs.ended_locally(read)
+
+        # Interrupted while it waits for the lock: no marker is left either.
+        def interrupted(fd, operation):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(
+            _jobs, "fcntl", types.SimpleNamespace(flock=interrupted, LOCK_EX=2)
+        )
+        with pytest.raises(KeyboardInterrupt), _jobs.waiting_on(path):
+            pass
+        assert not marker.exists()
+
+
 @posix
 def test_a_process_table_that_cannot_be_read_counts_as_running(tmp_path, monkeypatch):
     """A pid that exists, but whose process cannot be read, is not known to
