@@ -40,7 +40,10 @@ it, under a name `compare(task=...)` accepts.
 
 Each battery returns a dict of named `torchmetrics` metrics. The detection,
 image-quality and audio batteries need their own extras (`detection`, `image`,
-`audio`), as their docstrings say.
+`audio`), as their docstrings say. Those three and the retrieval battery are
+deprecated in 0.22 and removed in 0.23, with their built-in tasks and extras;
+[Bring your own torchmetrics](../guides/custom.md#bring-your-own-torchmetrics)
+shows how to build the same metrics into a `Task`.
 
 ::: mushin.benchmark.classification_battery
     options:
