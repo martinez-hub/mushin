@@ -887,7 +887,9 @@ class SweepProgress:
         run has finished, they are its manifest's verdicts on every cell of
         its grid, which include a cell whose job died before it recorded
         anything, except a completed cell whose metrics file is not its
-        record's, which counts failed, as its row says.
+        record's, which counts failed, as its row says, and two cells of an
+        interpolated axis whose values resolve alike, which share one
+        verdict and count by their own rows' statuses.
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,
@@ -1001,8 +1003,26 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
             key = combo_key(c["combo"]) if c.get("refused") else None
             if c.get("run_id") == run_id and verdicts.get(key) == "completed":
                 verdicts[key] = "failed"
-        counts = {s: sum(v == s for v in verdicts.values()) for s in _STATUSES}
-        size = len(verdicts)
+        # The manifest keys cells by their values, so two cells of an
+        # interpolated axis whose values resolve alike (`${base_lr}` and
+        # 0.1) share an entry, while the table and the dataset keep both
+        # (`_one_row_per_cell`). The entry holds the verdict of whichever
+        # cell the run recorded last, so the rows of this run under such a
+        # key count by their own statuses, as the table shows them (one may
+        # have failed and the other completed); every other key counts its
+        # verdict once.
+        own: dict[str, list] = {}
+        for c in cells:
+            if c.get("run_id") == run_id and isinstance(c.get("combo"), dict):
+                own.setdefault(combo_key(c["combo"]), []).append(c.get("status"))
+        counts = dict.fromkeys(_STATUSES, 0)
+        size = 0
+        for key, verdict in verdicts.items():
+            statuses = own[key] if len(own.get(key, ())) > 1 else [verdict]
+            size += len(statuses)
+            for status in statuses:
+                if status in counts:
+                    counts[status] += 1
     else:
         sweeper = hydra.get("sweeper")
         target = sweeper.get("_target_") if isinstance(sweeper, dict) else None
@@ -1203,7 +1223,8 @@ def show(
     sort : str | None
         Column to sort rows by (a swept param, ``"status"``, ``"run"`` when
         the table has it, a job column, or a metric). Defaults to the swept
-        params in grid order. ``"status"`` is always the cell status: a
+        params' values, ascending (numbers in numeric order), the first
+        swept param first. ``"status"`` is always the cell status: a
         swept param named ``status`` is shown (and sorted) as
         ``"status (param)"``, and a metric that shares a swept param's name,
         or ``status``, as ``"<name> (metric)"``.
@@ -1363,7 +1384,20 @@ class BestResult:
         )
 
 
+def _scalar(v: Any) -> Any:
+    """A one-value list or tuple as its value, anything else as it is: a
+    per-epoch series of one epoch (a one-epoch fit's `MetricsCallback`
+    series) is the scalar ``show``, the export and the dataset read it as,
+    so ``best`` and ``diff`` read it so too."""
+    if isinstance(v, list | tuple) and len(v) == 1:
+        return v[0]
+    return v
+
+
 def _finite_number(v: Any) -> bool:
+    """Whether ``v`` is a finite number, a one-value list of one included
+    (`_scalar`, whose value the caller then reads)."""
+    v = _scalar(v)
     # isfinite, not just `v == v`: an inf metric must not be "best", and a group
     # holding +inf and -inf would make fmean raise instead of being incomplete.
     if isinstance(v, bool) or not isinstance(v, int | float):
@@ -1476,7 +1510,7 @@ def _best_group(
     scored = [
         (m, rs)
         for rs in complete
-        if (m := _mean([c["metrics"][metric] for c in rs])) is not None
+        if (m := _mean([_scalar(c["metrics"][metric]) for c in rs])) is not None
     ]
 
     names = ", ".join(map(repr, over))
@@ -1489,6 +1523,14 @@ def _best_group(
     in_flight = sum(c["status"] in ("running", "pending") for c in grouped)
     not_run = sum(c["status"] == "skipped" for c in grouped)
 
+    # Cells the run left out (`sample=`, a budget) leave the bar short too,
+    # in a sweep that has finished: said apart from an unfinished one.
+    left_out = (
+        f"{not_run} cell(s) recorded as skipped were left out of the run "
+        "(sample=, or a budget ran out), which resume=True would run"
+        if not_run
+        else None
+    )
     if in_flight or queued:
         counts = []
         if in_flight:
@@ -1500,11 +1542,6 @@ def _best_group(
         why = (
             f"{' and '.join(counts)}; a killed sweep leaves them so, and "
             "resume=True reruns them"
-        )
-    elif not_run:
-        why = (
-            f"{not_run} cell(s) recorded as skipped (sample=, or a budget ran "
-            "out), which resume=True would run"
         )
     elif not manifest_mtime:
         why = "no usable manifest: it is written when run() ends, or predates it"
@@ -1521,11 +1558,17 @@ def _best_group(
             f"{names} reached so far, and a configuration whose other cells have "
             "not started looks complete"
         )
+    if left_out:
+        notes.append(
+            f"{left_out}, so the bar is the values of {names} that ran, and a "
+            "configuration whose other cells were left out looks complete"
+        )
     if len(bar) == 1:  # an empty bar is "no complete group", below
         raise ValueError(
             f"only one value of {names} has a result anywhere (the sweep has one, "
             f"the others failed or were skipped everywhere"
-            f"{', or it has not finished: ' + why if why else ''}), so there is "
+            f"{', or it has not finished: ' + why if why else ''}"
+            f"{'; ' + left_out if left_out else ''}), so there is "
             f"nothing to average; `best()` without `over=` returns the best "
             f"single cell."
         )
@@ -1566,7 +1609,7 @@ def _best_group(
     means = {}
     for m in _ordered_union([c["metrics"] for c in pick]):
         if all(_finite_number(c["metrics"].get(m)) for c in pick):
-            mean = _mean([c["metrics"][m] for c in pick])
+            mean = _mean([_scalar(c["metrics"][m]) for c in pick])
             if mean is not None:
                 means[m] = mean
     return BestResult(
@@ -1671,13 +1714,13 @@ def best(
         )
 
     pick = (max if mode == "max" else min)(
-        candidates, key=lambda c: c["metrics"][metric]
+        candidates, key=lambda c: _scalar(c["metrics"][metric])
     )
     return BestResult(
         combo=dict(pick["combo"]),
         status=pick["status"],
         metrics=dict(pick["metrics"]),
-        value=pick["metrics"][metric],
+        value=_scalar(pick["metrics"][metric]),
         dir=pick["dir"],
     )
 
@@ -1781,6 +1824,13 @@ class DiffResult:
         return self.table
 
 
+def _combo_order(combo: dict) -> tuple:
+    """A combo's place in a listing of combos: its values in order, each by
+    `_sortable` (numbers in numeric order, so seed 10 after seed 2), as
+    ``show`` and the export sort rows."""
+    return tuple(_sortable(v) for v in combo.values())
+
+
 def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     """Compare two sweep directories ``a`` and ``b``.
 
@@ -1793,6 +1843,18 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     ``deltas``). Cells present in only one sweep are reported separately,
     along with a diff of the two runs' environment provenance
     (git/packages/python, and the accelerator when both runs recorded one).
+    Rows and the cells of one sweep only are in ``show``'s order: by their
+    swept params' values, numbers in numeric order.
+
+    Parameters
+    ----------
+    a, b :
+        Two sweep directories (each a ``working_dir``); each delta is
+        ``b - a``.
+    metrics : list[str] | None
+        The metrics to compare, in this order (default: every metric of a
+        cell of ``a``, in its order); repeats are deduplicated. A name that
+        is no metric of either sweep raises ``ValueError``, as in ``show``.
 
     Returns
     -------
@@ -1801,31 +1863,51 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
         of ``(a, b, b - a)`` per metric; a swept param named ``deltas`` is
         ``"deltas (param)"``), ``.only_in_a`` / ``.only_in_b`` (combos),
         ``.provenance`` (``{field: (a, b)}``), and ``.table``; the table prints.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``a`` or ``b`` is not a directory.
+    ValueError
+        If ``metrics`` names a metric of neither sweep.
     """
     from ._sweep_io import combo_key
 
     read_a, read_b = _read_cells(a), _read_cells(b)
+    # Checked as `show` checks it: a typo silently comparing nothing (every
+    # row with no deltas) is worse than an error.
+    want = None
+    if metrics is not None:
+        want = _apply_metric_filter(
+            metrics, _ordered_union([c["metrics"] for c in (*read_a, *read_b)])
+        )
     cells_a = {combo_key(c["combo"]): c for c in read_a}
     cells_b = {combo_key(c["combo"]): c for c in read_b}
 
-    keys_a, keys_b = set(cells_a), set(cells_b)
-    only_in_a = [dict(cells_a[k]["combo"]) for k in sorted(keys_a - keys_b)]
-    only_in_b = [dict(cells_b[k]["combo"]) for k in sorted(keys_b - keys_a)]
+    def ordered(cells: dict, keys) -> list[str]:
+        return sorted(keys, key=lambda k: (_combo_order(cells[k]["combo"]), k))
 
-    want = set(metrics) if metrics is not None else None
+    keys_a, keys_b = set(cells_a), set(cells_b)
+    only_in_a = [dict(cells_a[k]["combo"]) for k in ordered(cells_a, keys_a - keys_b)]
+    only_in_b = [dict(cells_b[k]["combo"]) for k in ordered(cells_b, keys_b - keys_a)]
+
     rows = []
-    for k in sorted(keys_a & keys_b):
+    for k in ordered(cells_a, keys_a & keys_b):
         ca, cb = cells_a[k], cells_b[k]
         deltas: dict[str, tuple] = {}
         # Deltas only between COMPLETED cells: a failed/skipped cell may still
         # carry a stale metrics sidecar from a prior attempt, and a Δ computed
         # from it would present the failure as an unchanged result.
         both_completed = ca["status"] == "completed" and cb["status"] == "completed"
-        for name, va in ca["metrics"].items() if both_completed else ():
-            if want is not None and name not in want:
-                continue
-            vb = cb["metrics"].get(name)
-            if _finite_number(va) and _finite_number(vb):
+        names = list(ca["metrics"]) if want is None else want
+        for name in names if both_completed else ():
+            ra, rb = ca["metrics"].get(name), cb["metrics"].get(name)
+            # `_finite_number` unwraps a one-value list itself, so it is
+            # given the values as read: unwrapped first, a nested one
+            # (``[[1.0]]``) would pass as a number and fail the subtraction,
+            # where `best` and `show` leave it out as no scalar.
+            if _finite_number(ra) and _finite_number(rb):
+                va, vb = _scalar(ra), _scalar(rb)
                 deltas[name] = (va, vb, vb - va)
         # A swept param named ``deltas`` would be overwritten by the deltas.
         row: dict[str, Any] = {

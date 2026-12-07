@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import numbers
+import warnings
+import weakref
 from collections.abc import Callable, Collection, Iterable
 
 import numpy as np
@@ -233,6 +236,74 @@ def accumulate_metric(out: dict[str, float], name: str, value) -> None:
     out.update(scored)
 
 
+#: Added to the error a metric raises when it was given hard predictions
+#: while the predict function gave probabilities too: a probability metric
+#: left out of ``prob_metrics=`` raises a shape or dtype error that names
+#: neither, and a custom ``metrics=`` battery routes none by default.
+_HARD_NOTE = (
+    "mushin gave {name!r} hard predictions (class indices), not probabilities: "
+    "it is not in `prob_metrics=`, which a custom `metrics=` battery leaves "
+    "empty unless it names it. If {name!r} takes probabilities, name it there."
+)
+
+
+@functools.cache
+def _score_metrics() -> tuple[type[Metric], ...]:
+    """The torchmetrics classes that rank or calibrate scores: AUROC, average
+    precision, the ROC and precision-recall curves, the metrics at a fixed
+    precision or recall (all built on the precision-recall curve), and the
+    calibration error."""
+    from torchmetrics.classification import (
+        BinaryCalibrationError,
+        BinaryPrecisionRecallCurve,
+        MulticlassCalibrationError,
+        MulticlassPrecisionRecallCurve,
+        MultilabelPrecisionRecallCurve,
+    )
+
+    return (
+        BinaryPrecisionRecallCurve,
+        MulticlassPrecisionRecallCurve,
+        MultilabelPrecisionRecallCurve,
+        BinaryCalibrationError,
+        MulticlassCalibrationError,
+    )
+
+
+#: The metrics that have warned of being given hard predictions, by `id`: a
+#: torchmetrics `Metric` hashes its state, which each update changes.
+_WARNED_HARD: weakref.WeakValueDictionary[int, Metric] = weakref.WeakValueDictionary()
+
+
+def _warn_hard_scores(name: str, metric: Metric, preds) -> None:
+    """Warn, once per metric, that a score metric took class indices.
+
+    torchmetrics' ``BinaryAUROC`` accepts integer predictions (1.0 to 1.9
+    at least) and computes from the 0/1 labels, so a custom battery that
+    leaves it out of ``prob_metrics=`` reports a value of the labels, not of
+    the model's scores, with no error. The others refuse them, and their
+    error gets `_HARD_NOTE`; the check covers them all, as any of them that
+    accepts integers would compute the same way."""
+    if (
+        not isinstance(metric, _score_metrics())
+        or not isinstance(preds, torch.Tensor)
+        or torch.is_floating_point(preds)
+        or id(metric) in _WARNED_HARD
+    ):
+        return
+    _WARNED_HARD[id(metric)] = metric
+    warnings.warn(
+        f"{name!r} ({type(metric).__name__}) ranks or calibrates scores, but "
+        "mushin gave it hard predictions (class indices), as it is not in "
+        "`prob_metrics=`: its value is that of the labels, not of the model's "
+        "scores. Name it in `prob_metrics=` (a custom `metrics=` battery has "
+        "none unless it names them), with a `predict_fn` whose probabilities "
+        "have the shape it takes.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
 def evaluate(
     model: torch.nn.Module,
     data: Iterable,
@@ -262,7 +333,15 @@ def evaluate(
 
         def update_fn(battery, preds, probs, target):
             for name, metric in battery.items():
-                metric.update(probs if name in prob_metrics else preds, target)
+                hard = probs is not None and name not in prob_metrics
+                try:
+                    metric.update(probs if name in prob_metrics else preds, target)
+                except Exception as error:
+                    if hard:
+                        error.add_note(_HARD_NOTE.format(name=name))
+                    raise
+                if hard:
+                    _warn_hard_scores(name, metric, preds)
 
     with torch.no_grad():
         for x, y in data:

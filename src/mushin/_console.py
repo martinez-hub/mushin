@@ -19,6 +19,7 @@ from __future__ import annotations
 import codecs
 import functools
 import logging
+import os
 import sys
 import warnings
 from collections.abc import Callable
@@ -174,11 +175,25 @@ def echo(
     stream.write(end)
 
 
+def _outside_mushin(start) -> int:
+    """The ``stacklevel`` that attributes a warning, from frame ``start``
+    (level 1), to the first frame outside mushin's package: the user's
+    call, however many of mushin's frames lie between."""
+    package = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    frame, level = start, 1
+    while frame.f_back is not None and frame.f_code.co_filename.startswith(package):
+        frame, level = frame.f_back, level + 1
+    return level
+
+
 def warn_best_effort(
-    message: str, category: type[Warning] = UserWarning, stacklevel: int = 2
+    message: str, category: type[Warning] = UserWarning, stacklevel: int | None = 2
 ) -> None:
     """Warn with ``message``, as ``warnings.warn(message, category,
-    stacklevel=stacklevel)`` would at the line that calls this; but where a
+    stacklevel=stacklevel)`` would at the line that calls this, or, with
+    ``stacklevel=None``, at the first frame outside mushin (for a helper
+    several views reach at different depths, which a fixed level would
+    attribute to one of mushin's own lines); but where a
     warnings filter turns the warning into an error (``-W error``, or
     ``PYTHONWARNINGS=error``, which worker processes inherit), log the same
     text at WARNING on the ``mushin`` logger instead of raising it.
@@ -190,8 +205,9 @@ def warn_best_effort(
     strictest handling with no signal at all. The log line reaches the job's
     log under Hydra, and stderr through ``logging``'s last-resort handler
     when nothing is configured. Never raises the warning."""
+    # One frame more than the caller's: this function's own.
+    level = _outside_mushin(sys._getframe(0)) if stacklevel is None else stacklevel + 1
     try:
-        # One frame more than the caller's: this function's own.
-        warnings.warn(message, category, stacklevel=stacklevel + 1)
+        warnings.warn(message, category, stacklevel=level)
     except Warning:
         logging.getLogger("mushin").warning(message)
