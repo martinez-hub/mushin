@@ -1086,3 +1086,142 @@ def test_latest_deps_fails_when_no_versions_were_found(tmp_path):
     assert done.returncode != 0
     assert "no versions to install" in done.stdout
     assert not (tmp_path / "uv.log").exists()
+
+
+# --- Dependabot auto-merge ----------------------------------------------------
+
+_PYPROJECT = '[project]\nname = "mushin-py"\ndependencies = ["pandas >= 2.2.2"]\n'
+
+
+def _lock(*packages: tuple[str, str]) -> str:
+    return "version = 1\n" + "".join(
+        f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+        for name, version in packages
+    )
+
+
+def _decide(
+    tmp_path,
+    base: dict[str, str],
+    head: dict[str, str],
+    *,
+    outcome: str = "success",
+    update: str = "version-update:semver-patch",
+) -> tuple[str, str]:
+    """Runs the auto-merge workflow's decision on the files a stand-in `gh`
+    serves at the PR's base and head: what it writes for the next step, and
+    what it prints."""
+    files = tmp_path / "files"
+    for sha, tree in (("base", base), ("head", head)):
+        (files / sha).mkdir(parents=True)
+        for name, text in tree.items():
+            (files / sha / name).write_text(text, encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    # The step asks `gh api ... repos/<repo>/contents/<path>?ref=<sha>`. A file
+    # missing at that commit fails, as gh does on the API's 404.
+    gh.write_text(
+        textwrap.dedent(
+            r"""
+            #!/usr/bin/env bash
+            for arg; do url=$arg; done
+            path=${url#repos/*/contents/}
+            exec cat "$FILES/${path##*\?ref=}/${path%%\?ref=*}"
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    step = _step(
+        _workflow("dependabot-auto-merge.yml")["jobs"]["auto-merge"]["steps"],
+        id="decide",
+    )
+    assert "${{" not in step["run"]
+    output = tmp_path / "output"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "FILES": str(files),
+        "META_OUTCOME": outcome,
+        "UPDATE_TYPE": update,
+        "REPO": "martinez-hub/mushin",
+        "BASE_SHA": "base",
+        "HEAD_SHA": "head",
+        "GH_TOKEN": "unused",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+    }
+    done = subprocess.run(
+        [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", step["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return output.read_text(encoding="utf-8"), done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+def test_a_patch_bump_of_the_lock_alone_merges_itself(tmp_path):
+    written, printed = _decide(
+        tmp_path,
+        {"pyproject.toml": _PYPROJECT, "uv.lock": _lock(("pandas", "3.1.1"))},
+        {"pyproject.toml": _PYPROJECT, "uv.lock": _lock(("pandas", "3.1.2"))},
+    )
+    assert written == "eligible=true\n"
+    assert "Left for review" not in printed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+@pytest.mark.parametrize("head", ["raised", "unreadable"])
+def test_a_dependabot_pr_that_edits_pyproject_waits_for_a_person(tmp_path, head):
+    """Regression: #516, a patch bump of the locked pandas, also raised its
+    floor in pyproject.toml from 2.2.2 to 3.1.2 (a major version: every
+    install on pandas 2 broke) and merged itself, as the workflow read only
+    the size of the lock's bump. A pyproject.toml it cannot read to tell
+    waits too."""
+    files = {"uv.lock": _lock(("pandas", "3.1.2"))}
+    if head == "raised":
+        files["pyproject.toml"] = _PYPROJECT.replace(
+            '"pandas >= 2.2.2"', '"pandas>=3.1.2"'
+        )
+    written, printed = _decide(
+        tmp_path,
+        {"pyproject.toml": _PYPROJECT, "uv.lock": _lock(("pandas", "3.1.1"))},
+        files,
+    )
+    assert written == "eligible=false\n"
+    assert "Left for review: it edits pyproject.toml" in printed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+@pytest.mark.parametrize(
+    "outcome, update, reason",
+    [
+        ("failure", "version-update:semver-patch", "commits that are not Dependabot's"),
+        ("success", "version-update:semver-minor", "largest update is version-update"),
+        ("success", "", "its largest update is unknown"),
+    ],
+)
+def test_a_dependabot_pr_that_is_not_a_patch_of_its_own_waits(
+    tmp_path, outcome, update, reason
+):
+    tree = {"pyproject.toml": _PYPROJECT, "uv.lock": _lock(("pandas", "3.1.1"))}
+    written, printed = _decide(tmp_path, tree, tree, outcome=outcome, update=update)
+    assert written == "eligible=false\n"
+    assert reason in printed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+def test_a_dependabot_pr_that_collapses_a_package_locked_twice_waits(tmp_path):
+    written, printed = _decide(
+        tmp_path,
+        {
+            "pyproject.toml": _PYPROJECT,
+            "uv.lock": _lock(("numpy", "2.2.6"), ("numpy", "2.3.5")),
+        },
+        {"pyproject.toml": _PYPROJECT, "uv.lock": _lock(("numpy", "2.2.7"))},
+    )
+    assert written == "eligible=false\n"
+    assert "uv.lock collapses the entries of: numpy" in printed
