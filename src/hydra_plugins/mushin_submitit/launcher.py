@@ -604,6 +604,8 @@ if _plugin_launcher is not None:
             """The JobReturn for a job that ended without a result, with the
             status and value mushin's runner gives it once it has recorded
             the cell (`_TaskRunner.record_dead_cell`)."""
+            from hydra.core.utils import JobStatus
+
             from mushin.workflows import _DeadJob
 
             runner = self.task_function
@@ -619,7 +621,12 @@ if _plugin_launcher is not None:
                 # Inside: the cell's config-group choices come from the
                 # HydraConfig the composition set.
                 ret.status, ret.return_value = runner.record_dead_cell(ret, dead)
-            if isinstance(ret.return_value, dict):
+            # The status first: Hydra's getter raises the stored error of a
+            # FAILED return (the dead cell under `on_error="raise"`), which
+            # escaped `mushin.collect` before it recorded the other launches'
+            # cells or forgot the run's launch files, so every collect waited
+            # and raised again.
+            if ret.status == JobStatus.COMPLETED and isinstance(ret.return_value, dict):
                 log.info(
                     f"submitit job {job.job_id} gave no result; its cell's "
                     "record holds one, which stands for it (#345)"
