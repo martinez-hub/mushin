@@ -178,8 +178,9 @@ jobs:
         # `ci` profile (tests/conftest.py) turns Hypothesis's per-example
         # deadline off, as every other suite run does: a deadline turns a slow
         # runner into a DeadlineExceeded failure, which would file an issue
-        # blaming an upstream release.
-        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider
+        # blaming an upstream release. `-n logical`: one pytest-xdist worker
+        # per logical CPU, as ci.yml's hydra-prerelease job runs this suite.
+        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider -n logical
 
       # The tests marked `real_data`, which addopts deselects everywhere else:
       # they download a pretrained detector's weights. Run here, where a failed

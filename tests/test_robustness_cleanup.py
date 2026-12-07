@@ -52,7 +52,11 @@ def test_read_cell_status_returns_none_for_non_dict(tmp_path):
 
 
 def test_load_from_dir_missing_config_raises_filenotfound(tmp_path):
+    """A cell that lost its config and its status record names no cell the
+    reload can read: FileNotFoundError. (One whose record stands is read by
+    it, #465: tests/test_regressions_views.py.)"""
     from mushin import multirun
+    from mushin._resume import STATUS_FILE
     from mushin.workflows import MultiRunMetricsWorkflow
 
     class W(MultiRunMetricsWorkflow):
@@ -62,8 +66,10 @@ def test_load_from_dir_missing_config_raises_filenotfound(tmp_path):
 
     wd = tmp_path / "s"
     W().run(a=multirun([1, 2]), working_dir=str(wd))
-    # delete one cell's config to simulate an incomplete/cleaned sweep dir
-    next(wd.glob("*/.hydra/config.yaml")).unlink()
+    # delete one cell's config and record to simulate a cleaned sweep dir
+    config = next(wd.glob("*/.hydra/config.yaml"))
+    config.unlink()
+    (config.parent.parent / STATUS_FILE).unlink()
     with pytest.raises(FileNotFoundError):
         MultiRunMetricsWorkflow().load_from_dir(str(wd), "mushin_metrics.json")
 

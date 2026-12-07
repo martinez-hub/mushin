@@ -299,8 +299,10 @@ def test_one_pr_leg_runs_the_suite_shuffled_with_the_commits_seed():
     """One leg, on Linux and the newest Python, shuffles the tests within
     each module, with a seed taken from the commit under test: a re-run
     replays the order and each commit draws another. The seed is printed.
-    Serial (no `-n`), so the seed names the order the tests ran in. Every
-    other leg keeps the fixed order (the step runs only on that leg)."""
+    Every other leg keeps the fixed order and runs on one xdist worker per
+    logical CPU; the shuffled one runs serially (no `-n`), so the seed
+    names the order the tests ran in. The step gives each leg its
+    arguments (the script is run below)."""
     job = _workflow("ci.yml")["jobs"]["test"]
     shuffled = [leg for leg in job["strategy"]["matrix"]["include"] if "order" in leg]
     assert shuffled == [
@@ -309,25 +311,26 @@ def test_one_pr_leg_runs_the_suite_shuffled_with_the_commits_seed():
     steps = job["steps"]
     order = _step(steps, id="order")
     suite = _step(steps, name="Run tests")
-    assert order["if"] == "matrix.order == 'shuffled'"
+    assert "if" not in order
     assert steps.index(order) < steps.index(suite)
-    assert order["env"]["HEAD_SHA"] == (
-        "${{ github.event.pull_request.head.sha || github.sha }}"
-    )
+    assert order["env"] == {
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+        "ORDER": "${{ matrix.order }}",
+    }
     assert suite["run"].endswith(" ${{ steps.order.outputs.args }}")
     assert " -n " not in suite["run"]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
-def test_the_pr_legs_seed_is_its_commits_first_eight_hex_digits(tmp_path):
-    """Runs the step's script: it writes the shuffling arguments, with the
-    seed, for the suite step, and prints them."""
-    order = _step(_workflow("ci.yml")["jobs"]["test"]["steps"], id="order")
+def _run_order_step(tmp_path: Path, order: str) -> tuple[str, str]:
+    """The test matrix's "Choose the test order" step run as a leg whose
+    `matrix.order` is ``order`` would run it: what it writes for the suite
+    step, and what it prints."""
+    step = _step(_workflow("ci.yml")["jobs"]["test"]["steps"], id="order")
     output = tmp_path / "output"
     sha = "0123abcd" + "e" * 32
-    env = {**os.environ, "HEAD_SHA": sha, "GITHUB_OUTPUT": str(output)}
+    env = {**os.environ, "HEAD_SHA": sha, "ORDER": order, "GITHUB_OUTPUT": str(output)}
     # Actions substitutes its expressions before the shell runs the script.
-    script = order["run"].replace("${{ matrix.python-version }}", _newest_python())
+    script = step["run"].replace("${{ matrix.python-version }}", _newest_python())
     assert "${{" not in script
     done = subprocess.run(
         [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", script],
@@ -336,12 +339,31 @@ def test_the_pr_legs_seed_is_its_commits_first_eight_hex_digits(tmp_path):
         text=True,
         check=True,
     )
+    return output.read_text(), done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+def test_a_fixed_order_pr_leg_runs_on_a_worker_per_logical_cpu(tmp_path):
+    """`logical`, not `auto`: with psutil installed, `auto` counts physical
+    cores, 2 on GitHub's 4-vCPU runners. A leg with no `order` in the matrix
+    reads it as empty."""
+    written, printed = _run_order_step(tmp_path, "")
+    assert written == "args=-n logical\n"
+    assert "-n logical" in printed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
+def test_the_pr_legs_seed_is_its_commits_first_eight_hex_digits(tmp_path):
+    """Runs the step's script: on the shuffled leg it writes the shuffling
+    arguments, with the seed, for the suite step, and no `-n`, and prints
+    them."""
+    written, printed = _run_order_step(tmp_path, "shuffled")
     args = f"--random-order-bucket=module --random-order-seed={0x0123ABCD}"
-    assert output.read_text() == f"args={args}\n"
-    assert f"Test order: {args}" in done.stdout
+    assert written == f"args={args}\n"
+    assert f"Test order: {args}" in printed
     # The reproduce command in the run's notice is the suite step's command.
     suite = _step(_workflow("ci.yml")["jobs"]["test"]["steps"], name="Run tests")
-    [notice] = [line for line in done.stdout.splitlines() if "::notice" in line]
+    [notice] = [line for line in printed.splitlines() if "::notice" in line]
     reproduce = notice.split("To reproduce a failure of this leg: ")[1]
     assert reproduce.startswith("CI=true uv run ")
     assert f" --python {_newest_python()} " in reproduce
@@ -761,7 +783,8 @@ def test_the_hydra_prerelease_job_pins_latest_deps_packages_exactly_in_one_place
 def test_the_hydra_prerelease_job_raises_hydras_deprecations():
     """The suite, after the pins are chosen, installed and checked, with
     Hydra's deprecation warnings as errors, run as latest-deps.yml's
-    pre-release entry runs it, and serially, as the test matrix does."""
+    pre-release entry runs it, on one worker per logical CPU, as the test
+    matrix's fixed-order legs run it."""
     job = _hydra_job()
     steps = job["steps"]
     [suite] = [s for s in steps if _suite_runs(s.get("run", ""))]
@@ -769,7 +792,7 @@ def test_the_hydra_prerelease_job_raises_hydras_deprecations():
     assert env.get("HYDRA_DEPRECATION_WARNINGS_AS_ERRORS") == "1"
     [command] = _suite_runs(suite["run"])
     assert command.startswith("uv run --no-sync pytest tests/")
-    assert " -n " not in command
+    assert command.endswith(" -n logical")
     tests = _step(_workflow("latest-deps.yml")["jobs"]["latest"]["steps"], id="tests")
     assert _pytest_args(command) == _pytest_args(tests["run"])
     pins = _step(steps, id="pins")
