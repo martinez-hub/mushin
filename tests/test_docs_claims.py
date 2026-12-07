@@ -15,6 +15,7 @@ seeds, 0.0625 at 5, 0.0313 at 6. Only the last clears ``alpha=0.05``.
 from __future__ import annotations
 
 import functools
+import json
 import re
 import warnings
 from pathlib import Path
@@ -259,6 +260,29 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     guide = " ".join(text.split())
     assert f"limit of {YAML_READ_NODE_LIMIT:,} nodes" in guide
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
+
+
+def test_the_adaptive_sweeper_refusal_names_a_section_of_the_workflows_guide():
+    """run()'s refusal of the Optuna, Nevergrad and Ax sweepers sends the
+    reader to a section of the workflows guide by its title: the section
+    exists, and the guide names each sweeper it refuses."""
+    from omegaconf import OmegaConf
+
+    from mushin._hydra import ADAPTIVE_SWEEPERS, refuse_adaptive_sweeper
+
+    target = next(iter(ADAPTIVE_SWEEPERS))
+    cfg = OmegaConf.create({"hydra": {"sweeper": {"_target_": target}}})
+    with pytest.raises(ValueError) as err:
+        refuse_adaptive_sweeper(cfg)
+    [section] = re.findall(r"see '([^']+)' in the workflows guide", str(err.value))
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    assert f"\n## {section}\n" in text
+    guide = " ".join(text.split())
+    assert "adaptive sweeper plugins (Optuna/Nevergrad/Ax)" in guide
+    assert "It refuses those sweepers before any job runs" in guide
+    assert {name.lower() for name in ("Optuna", "Nevergrad", "Ax")} == set(
+        ADAPTIVE_SWEEPERS.values()
+    )
 
 
 def test_the_workflows_guide_gives_the_job_log_override_a_test_runs():
@@ -546,3 +570,105 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         flat = " ".join(text.split())
         assert MENTION_RULE in flat, where
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
+
+
+def test_no_code_selects_a_method_with_the_sel_keyword():
+    """Selecting with ``.sel(method=...)`` passes ``method`` as xarray's own
+    keyword (how to match inexact labels), not as the coordinate: it selects
+    nothing and returns every method. Four tests did so, and still passed,
+    reading the first method's value with ``.values.ravel()[0]``; they
+    checked less than they seemed to. Code selects a method with
+    ``.sel({"method": name})``. It reads the notebooks, so it lives here,
+    where the docs job runs it on a docs-only PR."""
+    root = ROOT
+    keyword = re.compile(r"\.sel\(\s*method\s*=\s*[\"'\w]")
+    offenders = []
+    for top in ("src", "tests", "examples"):
+        for path in sorted((root / top).rglob("*.py")):
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if keyword.search(line):
+                    offenders.append(f"{path.relative_to(root)}:{n}")
+    for path in sorted((root / "docs" / "notebooks").glob("*.ipynb")):
+        cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+        for k, cell in enumerate(cells):
+            if cell["cell_type"] == "code" and keyword.search("".join(cell["source"])):
+                offenders.append(f"{path.relative_to(root)} cell {k}")
+    assert offenders == []
+
+
+def test_the_retrieval_docs_recommend_the_map_the_warning_does():
+    """The batteries guide and `retrieval_battery`'s docstring tell a reader how
+    to score every candidate above 0 with the map `retrieval_update`'s
+    warning quotes (`tests/test_benchmark/test_metric_inputs.py` runs it).
+
+    Regression: they recommended `scores.exp()`, which ties every score it
+    underflows to 0 (below about -87 in float32) or overflows to inf."""
+    import inspect
+
+    from mushin.benchmark import _metrics, retrieval_battery
+
+    above_0 = "torch.where(s >= 0, 1 + s, 1 / (1 - s))"
+    guide = " ".join((ROOT / "docs" / "guides" / "batteries.md").read_text().split())
+    assert guide.count(f"`{above_0}`") == 2  # the warning box, the CLIP recipe
+    assert "exp()` keeps their order" not in guide
+    docstring = " ".join(retrieval_battery.__doc__.split())
+    assert f"``{above_0}``" in docstring
+    assert f"`{above_0}`" in inspect.getsource(_metrics.retrieval_update)
+
+
+def _progress_snippet() -> str:
+    """The Python the agent guide's command runs to read a run's progress
+    line (``python -c "..."``)."""
+    text = AGENT_GUIDE.read_text(encoding="utf-8")
+    found = [
+        m.group(1)
+        for m in re.finditer(r'^python -c "(.*)"$', text, flags=re.MULTILINE)
+        if ".progress" in m.group(1)
+    ]
+    assert len(found) == 1, "the agent guide's progress command moved; update this test"
+    return found[0]
+
+
+def test_the_guides_progress_command_runs_before_during_and_after_a_run(tmp_path):
+    """The command an agent polls a run with: it prints ``False`` while the
+    ``working_dir`` does not exist (before the run launches), ``None``
+    while it holds no run's line, and the run's start and whether it
+    finished once it does.
+
+    Regression: the guide said a fresh ``working_dir`` gave ``.progress``
+    None, but `mushin.show` raises FileNotFoundError for a dir that does not
+    exist, and the command, which did not check, raised it."""
+    import subprocess
+    import sys
+
+    from mushin import MultiRunMetricsWorkflow, multirun
+
+    code = _progress_snippet()
+    assert "'runs/compare-v1'" in code
+
+    def poll() -> str:
+        done = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        # `show` prints the sweep's table first; the command's own line is last.
+        return done.stdout.strip().splitlines()[-1]
+
+    wd = tmp_path / "runs" / "compare-v1"
+    assert poll() == "False"
+    wd.mkdir(parents=True)
+    assert poll() == "None"
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            return {"score": float(x)}
+
+    W().run(x=multirun([1, 2]), working_dir=wd)
+    started, finished = poll().strip("()").split(", ")
+    assert re.fullmatch(r"'\d{4}-\d{2}-\d{2}T[\d:.+]+'", started), started
+    assert finished == "True"

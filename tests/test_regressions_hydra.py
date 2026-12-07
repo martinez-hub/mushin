@@ -35,6 +35,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis.extra import numpy as hnp
 from omegaconf import MISSING
 
+from _global_state import logging_kept
 from mushin import MultiRunMetricsWorkflow, _hydra, multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
@@ -693,6 +694,57 @@ def test_a_field_declared_through_a_list_or_an_interpolation_is_refused(
         with pytest.raises(ValueError, match="reads `opt`, which only each job's"):
             _Opt(make_config(**default)).run(
                 overrides=[sweep], working_dir=f"runs/{spelling}"
+            )
+    assert list(cwd.iterdir()) == []
+
+
+@dataclasses.dataclass
+class _FloatsOpt:
+    """A dict that types each entry it holds, or is given, as a float."""
+
+    opt: dict[str, float] = dataclasses.field(default_factory=lambda: {"lr": 0.0})
+
+
+@pytest.mark.parametrize("first", ["the field", "the dict"])
+@pytest.mark.parametrize(
+    "default, field, whole",
+    [
+        ("plain", "+opt.extra=1,2", "opt={lr:1},{lr:2}"),
+        ("typed", "+opt.extra=1,2", "opt={lr:1},{lr:2}"),
+        ("listed", "+opt.0.extra=1,2", "opt.0={lr:1},{lr:2}"),
+    ],
+    ids=["a dict", "a dict[str, float]", "a list's dict"],
+)
+def test_a_field_swept_into_a_swept_dict_is_refused_whichever_comes_first(
+    tmp_path, default, field, whole, first
+):
+    """A field swept into a dict that is swept too (`+opt.extra=1,2` beside
+    `opt={lr:1},{lr:2}`) is each job's own: Hydra merges the dict's value
+    into its node, keeping the field, whichever override comes first. A
+    working_dir reading the field, with a fallback, is refused before
+    anything is written, naming it, in either order.
+
+    Regression: unreleased (found by the mutation run's hydra leg): the
+    dict's placeholder took the place of its node, so with the field swept
+    first its mark was dropped, the read took its fallback, and every cell
+    ran under `runs/fb` though each job held its own `opt.extra`; swept
+    after the dict, it was refused.
+    """
+    from hydra_zen import make_config
+
+    config = {
+        "plain": lambda: make_config(opt=dict(lr=0)),
+        "typed": lambda: _FloatsOpt,
+        "listed": lambda: make_config(opt=[dict(lr=0)]),
+    }[default]()
+    key = field.lstrip("+").partition("=")[0]
+    overrides = [field, whole] if first == "the field" else [whole, field]
+    cwd = _fresh(tmp_path)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.chdir(cwd)
+        with pytest.raises(ValueError, match=f"reads `{re.escape(key)}`, which only"):
+            _Opt(config).run(
+                overrides=overrides, working_dir=f"runs/${{oc.select:{key},fb}}"
             )
     assert list(cwd.iterdir()) == []
 
@@ -2374,7 +2426,8 @@ def _child_rank_env(tmp_path: Path) -> dict:
             local_rank=1, global_rank=1, testing=False, predicting=False
         )
 
-    with pytest.MonkeyPatch.context() as mp:
+    # hydra-zen's launch configures Hydra's logging and puts nothing back.
+    with pytest.MonkeyPatch.context() as mp, logging_kept():
         mp.chdir(tmp_path)
         mp.setattr(subprocess, "Popen", popen)
         forget_config("zen_launch")  # hydra-zen stores it without replace=

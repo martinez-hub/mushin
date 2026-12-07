@@ -12,8 +12,8 @@ from hypothesis import HealthCheck, Verbosity, settings
 
 # The leak guard (tests/_global_state.py): an autouse fixture that fails a
 # test which leaves the working directory, the environment, Hydra's global
-# state, OmegaConf's resolvers, PyYAML's tables or torch's process group
-# changed. A plugin rather than a fixture
+# state, OmegaConf's resolvers, PyYAML's tables, a logger or torch's process
+# group changed. A plugin rather than a fixture
 # here, so that it is torn down after every other fixture of the test.
 # pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
 # process of their own, to see the guard fail them.
@@ -138,16 +138,52 @@ def _forget_zen_launch_config():
 
 
 @pytest.fixture
+def logging_put_back():
+    """Every logger as the test found it, after a test that runs Hydra's own
+    logging setup in this process (Hydra's or hydra-zen's ``launch`` called
+    directly, a child rank's entry point): Hydra configures logging there and
+    puts nothing back, where mushin's run() does. The leak guard fails a
+    test that leaves a logger changed (tests/_global_state.py's
+    ``logging_kept``)."""
+    import _global_state
+
+    with _global_state.logging_kept():
+        yield
+
+
+@pytest.fixture
 def restore_config_group(request):
     """Remove a user-stored top-level ConfigStore group after the test so it
     does not leak into the session. A blanket snapshot/restore is unsafe —
     Hydra lazily registers its built-in ``sweeper``/``launcher`` groups during
     a sweep, and restoring an earlier snapshot would drop them. Pass the group
-    name(s) via ``@pytest.mark.config_group("model")``."""
+    name(s) via ``@pytest.mark.config_group("model")``.
+
+    A path names one entry inside a group, which goes alone: an option the
+    test stored in a group Hydra holds (``"hydra/sweeper/my_sweeper"``, the
+    option ``my_sweeper`` of ``hydra/sweeper``), which must not take Hydra's
+    own options with it, or a group nested in another."""
     from hydra.core.config_store import ConfigStore
 
     groups = [g for m in request.node.iter_markers("config_group") for g in m.args]
     yield
-    repo = ConfigStore.instance().repo
-    for g in groups:
-        repo.pop(g, None)
+    forget_config_entries(ConfigStore.instance().repo, groups)
+
+
+def forget_config_entries(repo: dict, paths: list[str]) -> None:
+    """Remove from the ConfigStore's ``repo`` each entry `restore_config_group`
+    is given: a top-level group whole, and under a group the entry a path
+    names, a nested group or an option (held by its file name). The leak
+    guard excuses a config left under ``hydra/`` (Hydra's plugins store
+    theirs there on first import), so this is tested on its own
+    (tests/test_conftest.py)."""
+    for path in paths:
+        *parents, name = path.split("/")
+        node = repo
+        for part in parents:
+            node = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            continue
+        node.pop(name, None)
+        if parents:
+            node.pop(f"{name}.yaml", None)

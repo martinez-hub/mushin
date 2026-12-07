@@ -85,7 +85,8 @@ strong       ece 0.140488 0.105270 0.175706
 
 `strong` (the first method) is the reference. Each `weak` row carries a `*` in
 `significant_vs_ref`: `weak` differs significantly from `strong` on **every**
-metric. The `mean` ± the `[ci_low, ci_high]` 95% CI is the per-method effect
+metric. The `mean` ± the `[ci_low, ci_high]` 95% CI (`1 - alpha`, at the
+default `alpha=0.05`) is the per-method effect
 size you would report; the CIs for `strong` and `weak` accuracy (`0.824–0.895`
 vs `0.564–0.631`) do not overlap.
 
@@ -109,8 +110,9 @@ precision   strong     weak   0.261410     6.517591 3.383477e-09 3.383477e-09   
 
 A real, non-NaN verdict: accuracy differs by `+0.262` (Welch's t-test
 `p = 4.27e-09`, Cohen's `d ≈ 6.4`), `significant = True`. `p_corrected` is the
-Holm-adjusted p-value across the six metric comparisons, still far below
-`alpha = 0.05`, so the result survives multiple-comparison correction.
+Holm-adjusted p-value within each metric, over its method pairs (not across
+the six metrics: see [Statistics](statistics.md)). With two methods each
+metric has one pair, so it equals `p_value` here.
 
 ### 4. The underlying per-seed data
 
@@ -143,8 +145,11 @@ The summary reports what each method scores; the CIs quantify how confident that
 estimate is (they shrink as you add seeds). The significance verdict answers the
 *comparative* question: with `strong` accuracy per seed clustered near `0.86` and
 `weak` near `0.60`, and the two bands separated by far more than their
-seed-to-seed jitter, Welch's t-test returns `p = 4.27e-09`, and Holm keeps it
-significant after correcting for the six simultaneous metric tests. The verdict
+seed-to-seed jitter, Welch's t-test returns `p = 4.27e-09`, far below
+`alpha`. Holm corrects within each metric, over its method pairs: with two
+methods it has nothing to correct, and six metrics tested at once are six
+chances of a false positive, so name the metric you care about in advance (or
+correct across the metrics yourself). The verdict
 is trustworthy precisely **because** each method carries real variance across
 seeds: had a method produced identical scores on every seed (a deterministic
 model that ignores the seed), `compare` would warn and refuse to treat the
@@ -447,7 +452,7 @@ method   metric      mean    ci_low   ci_high significant_vs_ref
   good       r2  1.000000  1.000000  1.000000
   good  pearson  1.000000  1.000000  1.000000
   good spearman  1.000000  1.000000  1.000000
-   bad      mse  5.076191  5.076191  5.076191
+   bad      mse  5.076190  5.076190  5.076190
    bad      mae  1.911885  1.911885  1.911885
    bad     rmse  2.253040  2.253040  2.253040
    bad       r2 -0.253489 -0.253489 -0.253489
@@ -468,13 +473,36 @@ update** scores each query separately: batches must yield `y = (relevance,
 indexes)`, where `indexes` assigns every candidate to a query and `relevance` is
 binary 0/1 (only `ndcg` accepts graded relevance).
 
+!!! warning "Score every candidate above 0"
+    torchmetrics 1.8.1 and later count a candidate scored 0 or below as not
+    retrieved, in `retrieval_map`, `mrr`, `precision` and `recall` (not
+    `ndcg`). A relevant candidate scored so counts for nothing, whatever its
+    rank, and a model whose every score is negative (a negative distance, say)
+    gets 0 in all four, however well it ranks. `compare` warns the first time a
+    model's scores include one. To rank every candidate, score each above 0
+    with a map that keeps their order: `torch.where(s >= 0, 1 + s, 1 / (1 - s))`
+    (for a negative distance `-d`, that is `1 / (1 + d)`). `s.exp()` keeps the
+    order only while every score is between about -87 and 88 in float32 (-708
+    and 709 in float64): beyond, it underflows to 0 or overflows to inf, and
+    the scores it maps there tie. Earlier torchmetrics releases rank every
+    candidate, so the same scores below 0 give other values there.
+
+With every candidate scored above 0, and no cutoff, `precision` and `recall`
+count every candidate as retrieved: they are the share of a query's candidates
+that are relevant, and 1, whatever the ranking. They tell methods apart only
+when a model scores some candidates 0 or below to leave them out, which
+torchmetrics 1.8.1 and later read as not retrieving them.
+
 ### Real-model recipe
 
 **CLIP** image↔text retrieval is conceptually a grouped ranking: for each query
 (say, a text prompt) you score every candidate (image), then group by query id.
 Keep the model producing a flat score vector and let the battery's grouped update
 do the per-query aggregation: the exact data/grouping contract is what the
-runnable toy below demonstrates:
+runnable toy below demonstrates. CLIP's similarity can be negative, so have the
+model return it mapped above 0 by `torch.where(s >= 0, 1 + s, 1 / (1 - s))`,
+which keeps every query's ranking at any scale (`exp` would overflow on CLIP's
+logit-scaled similarities, which reach 100):
 
 ```python
 # Bring your own weights (not run here) — conceptual; see the toy for the exact
@@ -483,7 +511,8 @@ from mushin.benchmark import compare
 
 # Each batch yields (scores, (relevance, indexes)) where, for a flat list of
 # (query, candidate) pairs:
-#   scores    : (P,) CLIP similarity for each pair (model output, passthrough)
+#   scores    : (P,) the CLIP similarity of each pair, mapped above 0 (model
+#               output, passthrough), so every candidate is ranked
 #   relevance : (P,) binary 0/1 — is this candidate relevant to its query?
 #   indexes   : (P,) query id per pair, so metrics rank within each query
 result = compare(
@@ -510,21 +539,23 @@ examples/batteries.py:retrieval
 identity retrieval_map 0.750000 0.750000 0.750000
 identity          ndcg 0.815465 0.815465 0.815465
 identity           mrr 0.750000 0.750000 0.750000
-identity     precision 0.500000 0.500000 0.500000
+identity     precision 0.333333 0.333333 0.333333
 identity        recall 1.000000 1.000000 1.000000
-reversed retrieval_map 0.000000 0.000000 0.000000
-reversed          ndcg 0.815465 0.815465 0.815465
-reversed           mrr 0.000000 0.000000 0.000000
-reversed     precision 0.000000 0.000000 0.000000
-reversed        recall 0.000000 0.000000 0.000000
+reversed retrieval_map 0.416667 0.416667 0.416667
+reversed          ndcg 0.565465 0.565465 0.565465
+reversed           mrr 0.416667 0.416667 0.416667
+reversed     precision 0.333333 0.333333 0.333333
+reversed        recall 1.000000 1.000000 1.000000
 ```
 
-`identity` keeps the scores' ranking (query 0 scores AP `0.5`, query 1 AP `1.0`
-→ `retrieval_map 0.75`); `reversed` inverts every ranking, sending the relevant
-docs to the bottom (`retrieval_map`/`mrr` → `0`). `ndcg` is identical (`0.815`)
-for both because the two queries are exact mirror images: reversing the ranking
-swaps which query scores well and which scores poorly, so the two-query average
-is unchanged: a reminder to read what each metric actually measures.
+`identity` keeps the scores' ranking: query 0's relevant doc comes first (AP
+`1.0`) and query 1's second (AP `0.5`), so `retrieval_map` and `mrr` are `0.75`.
+`reversed` (`1 - scores`) inverts each ranking: query 0's relevant doc falls to
+third (AP `1/3`) while query 1's stays second, so both fall to `0.417`, and
+`ndcg` from `0.815` to `0.565`. `precision` and `recall` don't move: every score
+is above 0, so each counts all three candidates of a query as retrieved (one
+relevant in three, and all of the relevant found). The toy prints the same
+under every torchmetrics release, as no score is 0 or below.
 
 ## Image quality
 

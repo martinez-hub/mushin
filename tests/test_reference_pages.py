@@ -101,3 +101,27 @@ def test_docstrings_use_no_sphinx_roles():
         if role.search(p.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+
+
+def test_every_reference_entry_has_a_docstring():
+    """A directive whose object has no docstring renders its signature alone.
+
+    Regression: `compare_llms`, the LLM page's main entry point, had none, so
+    its reference entry listed eleven parameters and said nothing of them.
+    Read through griffe, as mkdocstrings reads them, so a type alias's
+    docstring (a string after the assignment) counts too."""
+    import pytest
+
+    griffe = pytest.importorskip("griffe")
+    package = griffe.load(
+        "mushin",
+        search_paths=[str(ROOT / "src")],
+        resolve_aliases=True,
+        resolve_external=False,
+    )
+    bare = []
+    for dotted in _directives():
+        obj = package[dotted.removeprefix("mushin.")]
+        if obj.docstring is None or not obj.docstring.value.strip():
+            bare.append(dotted)
+    assert bare == []
