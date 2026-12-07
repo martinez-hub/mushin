@@ -120,6 +120,13 @@ across all method pairs.
 
 ## Object detection
 
+!!! warning "Deprecated"
+    The built-in `task="detection"`, its `detection_battery` and the
+    `detection` extra are deprecated in 0.22 and removed in 0.23. Build the
+    torchmetrics detection metrics you want into a `Task` of your own and pass
+    it as `task=`: see
+    [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics).
+
 `task="detection"` compares trained detectors over the full `torchmetrics.detection`
 bounding-box family. Each model's dataloader yields `(images, targets)` where
 `images` is a `list[Tensor]` and each target is a `dict` with `boxes` (`[N,4]`,
@@ -149,7 +156,7 @@ Install the extra: `pip install mushin-py[detection]` (torchvision + pycocotools
 
 ## See also
 
-- [Built-in batteries](batteries.md): all seven registered tasks (classification, segmentation, detection, regression, retrieval, image_quality, audio) with real-model recipes and runnable toys
+- [Built-in batteries](batteries.md): all seven registered tasks (classification, segmentation, detection, regression, retrieval, image_quality, audio; the detection, retrieval, image_quality and audio ones deprecated) with real-model recipes and runnable toys
 - [Segmentation guide](segmentation.md): `task="segmentation"` and `ignore_index`
 - [Studies guide](study.md): run training + compare in one call
 - [Custom metrics & predict_fn](custom.md): override the metric battery

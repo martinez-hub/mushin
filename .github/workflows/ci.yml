@@ -558,7 +558,8 @@ jobs:
           assert ds.sizes == {"x": 3} and float(ds["y"].sel(x=2)) == 4.0
 
           # 3. Accessing the (lazy) eval layer gives an actionable install hint.
-          for name in ("compare", "classification_battery", "llm"):
+          #    (The battery names on `mushin` itself are deprecated in 0.22.)
+          for name in ("compare", "benchmark", "llm"):
               try:
                   getattr(mushin, name)
                   raise SystemExit(f"expected ImportError accessing mushin.{name}")
