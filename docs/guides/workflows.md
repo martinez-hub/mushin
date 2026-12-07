@@ -102,14 +102,38 @@ instead, which adds the `to_xarray()` result aggregation layer.
 perturbation strengths (e.g. noise levels, attack epsilons). It shares the same
 sweep-and-aggregate interface as `MultiRunMetricsWorkflow`.
 
+!!! warning "Deprecated"
+    `RobustnessCurve` is deprecated in 0.22 and removed in 0.23; making an
+    instance warns. A `MultiRunMetricsWorkflow` does the same: sweep `epsilon`
+    as any other parameter, then plot the dataset `to_xarray()` returns
+    (`run()` itself returns `None`; plotting needs the `viz` extra):
+
+    ```python
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+
+    class Robustness(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(epsilon: float) -> dict:
+            # Evaluate your model on inputs perturbed by `epsilon` here.
+            return {"accuracy": 1.0 - epsilon}
+
+
+    wf = Robustness()
+    wf.run(epsilon=multirun([0.0, 0.1, 0.2]))
+    ds = wf.to_xarray()
+    ds["accuracy"].sortby("epsilon").plot()
+    ```
+
 See the [API Reference: workflows](../reference/workflows.md) for full
 parameter documentation.
 
 !!! note "Import path"
     `MultiRunMetricsWorkflow` is the class most experiments use, and it is a
     top-level import (`from mushin import MultiRunMetricsWorkflow`). Its base
-    `BaseWorkflow` and the `RobustnessCurve` variant live in `mushin.workflows`:
-    `from mushin.workflows import BaseWorkflow, RobustnessCurve`.
+    `BaseWorkflow` and the (deprecated) `RobustnessCurve` variant live in
+    `mushin.workflows`: `from mushin.workflows import BaseWorkflow, RobustnessCurve`.
 
 ## hydra_list and multirun
 
@@ -220,9 +244,12 @@ key left out, is the same in every job, and runs:
 `${hydra:job.override_dirname}` with
 `hydra.job.config.override_dirname.exclude_keys` naming every swept key
 (`overrides=["hydra.job.config.override_dirname.exclude_keys=[seed]"]`),
-names `lr=0.5` for `seed=multirun([0, 1, 2]), lr=0.5`, as does a resolver
-of your own that leaves the swept overrides out. Leaving out only some of
-the swept keys is refused.
+as does a resolver of your own that leaves the swept overrides out. For
+`seed=multirun([0, 1, 2]), lr=0.5` it names `+lr=0.5`: mushin writes a key
+the task config does not declare as `+lr=0.5`, which adds it, and the
+config `@mushin.sweep` builds declares none. A task config that declares
+`lr` (`MultiRunMetricsWorkflow(make_config(lr=0.1))`) gets `lr=0.5`.
+Leaving out only some of the swept keys is refused.
 
 ## Sweep-axis support and limits
 
@@ -252,9 +279,13 @@ list of values, and every combination is one cell.
   task parameter's (`speed` beside `seed`).
   On Hydra 1.4, an option chosen through
   a resolver (`model="${oc.env:MODEL}"`) is refused before launch, fixed or
-  swept: 1.4 resolves only another group's choice (`${group}`) there, so the
-  job would fail to compose. Pass the option's name, read in Python
-  (`os.environ`). A
+  swept: 1.4 resolves only another group's choice there, so the job would
+  fail to compose. Pass the option's name, read in Python (`os.environ`).
+  Another group's choice (`model="${data}"`) resolves, on 1.3 and 1.4,
+  only when the config's defaults list chooses that group
+  (`hydra_defaults=["_self_", {"data": "small"}]`): one added by its
+  override (`+data=small`, for `make_config(model=None, data=None)`) is
+  not there to read, and Hydra fails the run before any cell starts. A
   raw `overrides=[...]` entry is your own Hydra syntax and is left to Hydra,
   which then fails the whole run before any cell starts (its sweeper composes
   every job's config first), so `on_error` does not apply. A dict swept onto
@@ -723,11 +754,16 @@ things differ:
   `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
   than 500 levels deep is refused: OmegaConf raises a `RecursionError` past
   about 80 levels of mappings anyway, but 2.4.1 crashes the process on a
-  file nested some 30,000 levels deep. Any file mushin cannot build a config
+  file nested some 30,000 levels deep. A file mushin cannot build a config
   from (this one, YAML that does not parse, a value its tag cannot
   construct, a bare scalar at the top, an empty file) raises a `ValueError`
-  naming the file, chained from the parser's own error; a file that cannot
-  be read raises its `OSError`.
+  naming the file, chained from the parser's own error, and a file that
+  cannot be read raises its `OSError`, from `load_from_dir` and from
+  `mushin.collect`'s reload of the cells. A `multirun.yaml` that
+  `mushin.collect` cannot read leaves the run to collect unknown: it raises
+  a `RuntimeError` chained from either, writing nothing. `mushin.show` warns
+  of a `multirun.yaml` it cannot read, and of a cell's snapshot it cannot
+  read when the snapshot alone says which cell the dir ran.
 - **Hydra callbacks and other config targets.** Hydra 1.4 warns when it
   instantiates a `_target_` that no execution whitelist allows (Hydra 1.5
   refuses it), and it instantiates each `hydra.callbacks` entry that way.

@@ -5,11 +5,21 @@
     `pip install "mushin-py[eval]"`. The `detection`, `image`, and `audio` battery
     extras imply `eval`. See [Installation](../install.md#optional-extras).
 
+!!! warning "Four batteries are deprecated"
+    The `detection`, `retrieval`, `image_quality` and `audio` batteries
+    (`detection_battery`, `retrieval_battery`, `image_quality_battery`,
+    `audio_battery`), their built-in tasks, and the `detection`, `image` and
+    `audio` extras are deprecated in 0.22 and removed in 0.23. Each warns when
+    used. Build the torchmetrics metrics you want into a `Task` of your own
+    instead: [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics)
+    shows how. The `classification`, `segmentation` and `regression` batteries
+    stay.
+
 mushin ships **seven** benchmark batteries as first-class, reusable
-[tasks](custom.md#define-a-reusable-task): `classification`, `segmentation`,
-`detection`, `regression`, `retrieval`, `image_quality`, and `audio`. Each is a
-registered `Task`: a metric battery (built on
-[torchmetrics](https://lightning.ai/docs/torchmetrics/)), a `predict_fn` that
+[tasks](custom.md#define-a-reusable-task), four of them deprecated (see above):
+`classification`, `segmentation`, `detection`, `regression`, `retrieval`,
+`image_quality`, and `audio`. Each is a registered `Task`: a metric battery
+(built on [torchmetrics](https://lightning.ai/docs/torchmetrics/)), a `predict_fn` that
 extracts `(predictions, probabilities)` from a model, and the subset of metrics
 that consume probabilities. List them at runtime:
 
@@ -301,6 +311,14 @@ models predict all-background, so `miou`/`precision` collapse while `pixel_acc`
 
 ## Detection
 
+!!! warning "Deprecated"
+    The detection battery (`detection_battery`), the built-in
+    `task="detection"` and the `detection` extra are deprecated in 0.22 and
+    removed in 0.23. The toy below still runs until then, with a
+    `DeprecationWarning`. To keep these metrics, build them into a `Task` of
+    your own: see
+    [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics).
+
 Object detection over the full `torchmetrics.detection` bounding-box family:
 the 12 mAP/mAR scalars (`map`, `map_50`, `map_75`, `map_small|medium|large`,
 `mar_1|10|100`, `mar_small|medium|large`) plus the IoU variants `iou`, `giou`,
@@ -466,6 +484,14 @@ and `r2` goes negative (worse than predicting the mean).
 
 ## Retrieval
 
+!!! warning "Deprecated"
+    The retrieval battery (`retrieval_battery`) and the built-in
+    `task="retrieval"` are deprecated in 0.22 and removed in 0.23. The toy
+    below still runs until then, with a `DeprecationWarning`. To keep these
+    metrics, build them into a `Task` of your own, with an `update_fn` for the
+    grouped update: see
+    [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics).
+
 Information retrieval, scored per query: `retrieval_map`, `ndcg`, `mrr`,
 `precision`, `recall`. **No `num_classes`.** The passthrough predict_fn feeds
 `model(x)` (the per-document relevance scores) straight through, and a **grouped
@@ -559,6 +585,14 @@ under every torchmetrics release, as no score is 0 or below.
 
 ## Image quality
 
+!!! warning "Deprecated"
+    The image-quality battery (`image_quality_battery`), the built-in
+    `task="image_quality"` and the `image` extra are deprecated in 0.22 and
+    removed in 0.23. The toy below still runs until then, with a
+    `DeprecationWarning`. To keep these metrics, build them into a `Task` of
+    your own: see
+    [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics).
+
 Paired (full-reference) image quality: `ssim`, `psnr`, `ms_ssim`, `lpips`. **No
 `num_classes`.** The passthrough predict_fn feeds `model(x)` (the generated /
 restored image) to the metrics against the reference target. Images are
@@ -614,6 +648,13 @@ and `ms_ssim` sit just under `1`, `psnr` is high (`40 dB`), and the learned
 battery; supply a second to get a significance verdict.
 
 ## Audio
+
+!!! warning "Deprecated"
+    The audio battery (`audio_battery`), the built-in `task="audio"` and the
+    `audio` extra are deprecated in 0.22 and removed in 0.23. The toy below
+    still runs until then, with a `DeprecationWarning`. To keep these metrics,
+    build them into a `Task` of your own: see
+    [Bring your own torchmetrics](custom.md#bring-your-own-torchmetrics).
 
 Speech / audio quality (estimated vs reference waveform): `si_sdr`, `si_snr`,
 `stoi`. **No `num_classes`.** The passthrough predict_fn feeds `model(x)` (the
@@ -673,7 +714,7 @@ image quality, a second method would turn this profile into a comparison.
 ## See also
 
 - [Comparing methods](compare.md): the `compare` API, statistical tests, and reading the result
-- [Custom metrics & predict_fn](custom.md): override a battery or register your own task
+- [Custom metrics & predict_fn](custom.md): override a battery, register your own task, or rebuild a deprecated battery from torchmetrics
 - [Segmentation guide](segmentation.md): `ignore_index` and segmentation specifics
 - [Understanding the statistics](statistics.md): tests, Holm correction, effect size
 - [API Reference: benchmark](../reference/benchmark.md)

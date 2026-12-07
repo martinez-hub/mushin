@@ -1,0 +1,3 @@
+`mushin.tune_batch_size` and `mushin.tune_learning_rate` are deprecated and will be removed in 0.23; each warns with a `DeprecationWarning` when called, and still works until then. They wrap Lightning's `Tuner` and pin what it finds in a file next to each job, which has to stay in step with the job's config and the resume record; running the `Tuner` once and writing the value into the config keeps every run reproducible with none of that.
+
+Migration: run Lightning's `Tuner(trainer).scale_batch_size(model, ...)` or `Tuner(trainer).lr_find(model).suggestion()` once, and set the batch size (with the `accumulate_grad_batches` your effective batch needs) or learning rate it finds in your config, so every run of the sweep uses that value. The auto-tuning guide shows both.

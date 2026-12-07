@@ -5,7 +5,7 @@
 Facts to get right when writing code that uses mushin:
 
 - Install with `pip install mushin-py`, import with `import mushin`. The PyPI name is not `mushin`.
-- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, LLM evaluation (`mushin.llm`) and `Study` need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, `zen`, `lightning`.
+- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, LLM evaluation (`mushin.llm`) and `Study` need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, `zen`, `lightning`. Of those, `detection`, `image`, `audio` and `mcp` are deprecated in 0.22 and removed in 0.23, with the batteries and the MCP server they serve.
 - mushin no longer imports hydra-zen; `mushin.multirun`, `mushin.hydra_list` and `run()`'s default task wrapper are mushin's own. hydra-zen is still installed with mushin, and from the next release only with the `zen` extra: code that imports hydra-zen (`builds`, `make_config`) should depend on `mushin-py[zen]`.
 - Supported Python: 3.11 to 3.15.
 - The public API is the top-level `mushin` namespace plus the documented `mushin.workflows`, `mushin.benchmark` and `mushin.llm` symbols. Modules whose names start with an underscore are internal.
@@ -44,9 +44,9 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 ## Guides
 
 - [Workflows & sweeps](https://martinez-hub.github.io/mushin/guides/workflows/): `@mushin.sweep`, `MultiRunMetricsWorkflow`, launchers, using mushin alongside W&B or TensorBoard
-- [Auto-tuning batch & LR](https://martinez-hub.github.io/mushin/guides/auto-tuning/): `tune_batch_size` and `tune_learning_rate`, pinned for reproducibility
+- [Auto-tuning batch & LR](https://martinez-hub.github.io/mushin/guides/auto-tuning/): `tune_batch_size` and `tune_learning_rate`, pinned for reproducibility; both deprecated in 0.22 and removed in 0.23, with the move to running Lightning's `Tuner` once
 - [Comparing methods](https://martinez-hub.github.io/mushin/guides/compare/): `benchmark.compare` across seeds with significance tests
-- [Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/): classification, segmentation, detection, regression, retrieval, image-quality and audio metrics
+- [Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/): classification, segmentation, detection, regression, retrieval, image-quality and audio metrics; the detection, retrieval, image-quality and audio batteries are deprecated in 0.22 and removed in 0.23
 - [LLM evaluation](https://martinez-hub.github.io/mushin/guides/llm/): `compare_llms`, `compare_scores` and `llm_judge`, with Holm-corrected p-values and an output cache
 - [Studies](https://martinez-hub.github.io/mushin/guides/study/): `Study` runs the training sweep and feeds it into `compare`
 - [Resilient & resumable sweeps](https://martinez-hub.github.io/mushin/guides/resilience/): `on_error="nan"`, `resume=True` across hard kills and preemption, per-run provenance
@@ -56,19 +56,19 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 - [Multi-node training](https://martinez-hub.github.io/mushin/guides/multinode/): `HydraDDP` on SLURM or Elastic clusters, including preemption and resume
 - [Sharded training](https://martinez-hub.github.io/mushin/guides/sharding/): `HydraFSDP` for models that do not fit on one GPU
 - [Segmentation](https://martinez-hub.github.io/mushin/guides/segmentation/): comparing segmentation models with the segmentation battery
-- [Custom metrics & predict_fn](https://martinez-hub.github.io/mushin/guides/custom/): custom tasks, metrics and prediction functions, `register_task`
+- [Custom metrics & predict_fn](https://martinez-hub.github.io/mushin/guides/custom/): custom tasks, metrics and prediction functions, `register_task`, and rebuilding a deprecated battery from torchmetrics metrics as a `Task`
 - [Understanding the statistics](https://martinez-hub.github.io/mushin/guides/statistics/): test selection, seed counts and the Holm correction
-- [Analyzing from Claude Code](https://martinez-hub.github.io/mushin/guides/mcp/): the read-only `mushin-mcp` server for inspecting completed runs from an MCP client; it also serves the agent guide as the `guide` prompt and the `mushin://guide` resource
+- [Analyzing from Claude Code](https://martinez-hub.github.io/mushin/guides/mcp/): the read-only `mushin-mcp` server for inspecting completed runs from an MCP client, deprecated in 0.22 and removed in 0.23 (`mushin.show`, `mushin.best` and `mushin.diff` read the same runs from Python); it also serves the agent guide as the `guide` prompt and the `mushin://guide` resource
 
 ## API reference
 
 - [analysis](https://martinez-hub.github.io/mushin/reference/analysis/): `show`, `best`, `diff` and CSV export over a sweep directory
-- [benchmark](https://martinez-hub.github.io/mushin/reference/benchmark/): `compare_methods`, `compare` and `BenchmarkResult`, the `Task` registry, and the metric batteries
+- [benchmark](https://martinez-hub.github.io/mushin/reference/benchmark/): `compare_methods`, `compare` and `BenchmarkResult`, the `Task` registry, and the metric batteries (four of them deprecated in 0.22)
 - [llm](https://martinez-hub.github.io/mushin/reference/llm/): `compare_llms`, `compare_scores`, `llm_judge`, and the `System`, `Metric` and `Example` types
 - [study](https://martinez-hub.github.io/mushin/reference/study/): `Study`
 - [workflows](https://martinez-hub.github.io/mushin/reference/workflows/): `sweep`, `multirun`, `hydra_list`, `MultiRunMetricsWorkflow`, `ResumeContext`
 - [lightning](https://martinez-hub.github.io/mushin/reference/lightning/): `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and the cluster and GPU helpers
-- [tuning](https://martinez-hub.github.io/mushin/reference/tuning/): `tune_batch_size`, `tune_learning_rate`
+- [tuning](https://martinez-hub.github.io/mushin/reference/tuning/): `tune_batch_size`, `tune_learning_rate` (deprecated in 0.22, removed in 0.23)
 - [utils](https://martinez-hub.github.io/mushin/reference/utils/): `load_experiment`, `load_from_checkpoint`, `original_cwd`
 
 ## Examples
