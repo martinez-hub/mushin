@@ -142,6 +142,7 @@ def test_a_sweep_task_pins_its_gpu_first_on_a_gpu_node(tmp_path, monkeypatch):
     in every job, and no cell ran."""
     import torch
 
+    import mushin._packing as packing
     from mushin import _provenance, multirun
     from mushin._packing import pin_gpu_round_robin
     from mushin.workflows import MultiRunMetricsWorkflow
@@ -180,8 +181,13 @@ def test_a_sweep_task_pins_its_gpu_first_on_a_gpu_node(tmp_path, monkeypatch):
         def task(x=0):
             pinned.append(pin_gpu_round_robin(num_gpus=2))
             # Each job in a fresh process, as the guide requires: this test's
-            # jobs share one, so the pin is undone once it is read.
+            # jobs share one, so the pin is undone once it is read, and the
+            # process forgets the cell, as the next job's fresh one would
+            # (`pin_gpu_round_robin` refuses a second cell of one process
+            # with torch imported). `_fresh_process_state` restores both.
             del os.environ["CUDA_VISIBLE_DEVICES"]
+            packing._PINNED = packing._ALLOCATION = None
+            packing._CELLS_STARTED = 0
             return dict(v=float(x))
 
     wf = Packed()
