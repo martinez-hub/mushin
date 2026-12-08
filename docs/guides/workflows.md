@@ -328,7 +328,11 @@ list of values, and every combination is one cell.
   the group to the defaults list, whatever the field's default (none, a
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
-  it writes `model=small`, which replaces that entry. A key under the
+  it writes `model=small`, which replaces that entry. A group chosen at a
+  package (`**{"model@foo": "big"}`, Hydra's `model@foo=big`) is written
+  by the entry at that package alone: `model@foo=big` replaces the list's
+  `{"model@foo": "small"}`, and `+model@foo=big` adds the group beside an
+  entry at another package, or where the list has none. A key under the
   group (`**{"model.width": 3}`, fixed or swept) is set in each job whether
   or not the chosen option holds it, as is a key of an option stored at
   another package (`foo.width` beside `model@foo`) or one an `_global_`
