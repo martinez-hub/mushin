@@ -444,7 +444,7 @@ import mushin
 from mushin.benchmark import IncompleteSweepError
 
 train.run(
-    method=mushin.multirun(["baseline", "ours"]),
+    method=mushin.multirun(["linear", "mlp"]),  # the example's methods
     seed=mushin.multirun([0, 1, 2]),
     checkpoints="/abs/path/to/checkpoints",  # absolute: each cell has its own dir
     working_dir="runs/train",
