@@ -10,8 +10,8 @@ Pass `test=` to `compare`, `compare_methods` or `compare_scores` to select the p
 
 | `test=` | Underlying scipy call | Paired? | When to use |
 |---|---|---|---|
-| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default. Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
-| `"ttest_rel"` | `scipy.stats.ttest_rel` | Yes | Paired t-test; approximately normal data, equal variance assumed |
+| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default (`compare_scores` defaults to `welch`). Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
+| `"ttest_rel"` | `scipy.stats.ttest_rel` | Yes | Paired t-test on the per-seed differences; assumes they are roughly normal |
 | `"welch"` | `scipy.stats.ttest_ind(equal_var=False)` | No | Gaussian metrics, unequal variance; good general choice |
 | `"ttest_ind"` | `scipy.stats.ttest_ind(equal_var=True)` | No | Independent t-test, equal variance assumed |
 | `"mannwhitney"` | `scipy.stats.mannwhitneyu`, exact with ties ([below](#ties-in-the-rank-tests)) | No | Non-normal, independent samples |
@@ -206,7 +206,8 @@ result.summary()
 - `ci_low` / `ci_high`: the `1 - alpha` confidence interval of the mean
   (Student-t based): 95% at the default `alpha=0.05`.
 - `significant_vs_ref`: `"*"` if the method differs significantly from the
-  reference (first method listed) after Holm correction.
+  reference (first method listed) after the chosen `correction` (Holm by
+  default).
 
 !!! tip "Pitfalls"
     - **Wilcoxon with few seeds:** Cannot reach p < 0.25 with 3 seeds. Use

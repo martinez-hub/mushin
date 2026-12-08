@@ -114,7 +114,9 @@ across all method pairs.
       Use `test="welch"` or increase seed count.
     - **Reusing the test loader:** `data` must be re-iterable (a `DataLoader`,
       not a bare generator); mushin iterates it once per model.
-    - **Forgetting `num_classes`:** Required when `metrics` is not provided.
+    - **Forgetting `num_classes`:** `task="classification"` and
+      `task="segmentation"` require it when `metrics` is not provided; the
+      other batteries ignore it.
     - **Mixing tasks:** Pass `task="segmentation"` for pixel-label outputs;
       the default classification battery will give wrong results otherwise.
 

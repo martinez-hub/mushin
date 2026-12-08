@@ -53,7 +53,7 @@ For a complete, runnable version see
 [`examples/sklearn_sweep.py`](https://github.com/martinez-hub/mushin/blob/main/examples/sklearn_sweep.py)
 (a `LogisticRegression` sweep: pure scikit-learn, no torch).
 
-**The convenience and evaluation layers are PyTorch/Lightning-specific.** These
+**Some convenience and evaluation tools are PyTorch/Lightning-specific.** These
 assume torch models and won't apply to a scikit-learn estimator:
 
 - `HydraDDP` and `MetricsCallback`: Lightning strategy/callback.
@@ -65,7 +65,12 @@ assume torch models and won't apply to a scikit-learn estimator:
   `detection`, `retrieval`, `image_quality` and `audio` batteries are
   deprecated in 0.22 and removed in 0.23.
 
-The evaluation layer (`compare`, the batteries, LLM eval) is the
+The rest of the evaluation layer reads numbers, not models:
+[`compare_methods`](reference/benchmark.md) tests any sweep's `(method, seed)`
+dataset, a scikit-learn one included, and `compare_scores` tests per-item
+scores from any source.
+
+The evaluation layer (`compare`, `compare_methods`, the batteries, LLM eval) is the
 optional [`eval` extra](install.md#optional-extras)
 (`pip install "mushin-py[eval]"`), so the core sweep→dataset install stays lean.
 
@@ -81,7 +86,7 @@ mushin structures the evaluation results as an `xarray.Dataset` with dimensions
 ```
 <xarray.Dataset> Dimensions: (method: 2, seed: 3)
   Coordinates:
-    method  (method)  object  'cnn'  'mlp'
+    method  (method)  <U3     'cnn'  'mlp'
     seed    (seed)    int64   0  1  2
   Data variables:
     accuracy   (method, seed)  float64  ...
@@ -101,8 +106,10 @@ run can produce an outlier. By running each method with multiple seeds, mushin
 captures the natural variance of training and uses it to answer the question: *is
 the observed difference likely to hold up on a new seed?*
 
-mushin applies a pairwise significance test (Welch, Wilcoxon, or Mann-Whitney U)
-and corrects for multiple comparisons with the Holm–Bonferroni procedure.
+mushin applies a pairwise significance test (Wilcoxon, Welch, a paired or
+independent t-test, or Mann-Whitney U; `compare` and `compare_methods` default
+to Wilcoxon, `compare_scores` to Welch) and corrects for multiple comparisons,
+with the Holm–Bonferroni procedure by default.
 
 See [Understanding the statistics](guides/statistics.md) for details on test
 selection and the Holm correction.
@@ -114,8 +121,8 @@ and the default prediction logic:
 
 | `task=` | Battery | Default predict_fn |
 |---|---|---|
-| `"classification"` | accuracy, f1, precision, recall, auroc, ece | argmax + softmax |
-| `"segmentation"` | miou, dice, pixel_acc, precision, recall | argmax + softmax over spatial dims |
+| `"classification"` | accuracy, f1, precision, recall, auroc, ece | softmax over the last dim, argmax |
+| `"segmentation"` | miou, dice, pixel_acc, precision, recall | softmax over the class dim, argmax per pixel |
 
 Five more batteries ship (`detection`, `regression`, `retrieval`,
 `image_quality`, `audio`); for all seven see the

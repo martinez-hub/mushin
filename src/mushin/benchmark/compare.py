@@ -46,7 +46,13 @@ def _prepare(
     if metrics is not None:
         battery = metrics
     elif spec.requires_num_classes and num_classes is None:
-        raise ValueError("`num_classes` is required when `metrics` is not provided")
+        # Only a battery sized by class count needs it (classification and
+        # segmentation), so the message names the task rather than implying
+        # every task does.
+        which = f"task={task!r}" if isinstance(task, str) else "this task"
+        raise ValueError(
+            f"`num_classes` is required for {which} when `metrics` is not provided"
+        )
     else:
         battery = spec.battery(num_classes, ignore_index=ignore_index)
 

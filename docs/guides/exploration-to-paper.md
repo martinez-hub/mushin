@@ -205,8 +205,11 @@ needs. To hand it off:
 - **A flat results table:** `mushin.export.table("runs/paper/main-result",
   path="results.csv")` writes a dependency-free CSV of every cell (params,
   status, metrics) for an appendix or a `pandas` reader.
-- **The manifest:** `mushin_sweep_manifest.json` records that every requested
-  cell completed, which is what lets `compare_methods` confirm the grid is whole.
+- **The completion record:** each cell's `mushin_cell_status.json`, summed up in
+  the sweep's `mushin_sweep_manifest.json`, records whether it completed. The
+  dataset carries any failed or skipped cell in its attrs (`mushin_failures`,
+  `mushin_skipped`), which a reload rebuilds from the cell records, and that is
+  what lets `compare_methods` confirm the grid is whole.
 - **Notes and tags:** annotate the run with `run(..., notes="...", tags=[...])`
   to record *why* it exists. They persist in the manifest, travel on the dataset
   (`ds.attrs["mushin_notes"]` / `mushin_tags`), survive a resume, and read back as
