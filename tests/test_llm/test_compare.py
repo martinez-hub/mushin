@@ -1119,6 +1119,89 @@ def test_clusters_validated_before_any_system_call():
     assert calls == []
 
 
+def _labels_with_a_missing_one(n):
+    labels = [f"g{i // 4}" for i in range(n)]
+    labels[2] = float("nan")
+    return labels
+
+
+@pytest.mark.parametrize("item_bootstrap", [10_000, 0])
+@pytest.mark.parametrize("missing", ["nan among strings", "None", "float nan"])
+def test_missing_cluster_labels_are_refused_before_any_system_call(
+    missing, item_bootstrap
+):
+    """A missing label was found only by the item bootstrap: after every
+    system call, and never with ``item_bootstrap=0``."""
+    labels = {
+        "nan among strings": _labels_with_a_missing_one(12),
+        "None": [None] + [1] * 11,
+        "float nan": np.where(np.arange(12) == 5, np.nan, np.arange(12) // 4),
+    }[missing]
+    calls = []
+
+    def spy(inputs, seed):
+        calls.append(1)
+        return [0.5] * len(inputs)
+
+    with pytest.raises(ValueError, match="missing label"):
+        compare_llms(
+            {"a": spy, "b": spy},
+            data=[{"input": i} for i in range(12)],
+            metric=lambda o, r: o,
+            seeds=[0, 1, 2],
+            clusters=labels,
+            item_bootstrap=item_bootstrap,
+        )
+    assert calls == []
+
+
+def test_compare_scores_refuses_a_missing_cluster_label_without_a_bootstrap():
+    from mushin.llm import compare_scores
+
+    rng = np.random.default_rng(0)
+    with pytest.raises(ValueError, match="missing label"):
+        compare_scores(
+            {"a": rng.normal(size=(3, 12)), "b": rng.normal(size=(3, 12))},
+            clusters=_labels_with_a_missing_one(12),
+            item_bootstrap=0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cls", "name"),
+    [
+        ("BLEUScore", "bleu_score"),
+        ("SacreBLEUScore", "sacre_bleu_score"),
+        ("CHRFScore", "chrf_score"),
+        ("InfoLM", "info_lm"),
+        ("CharErrorRate", "char_error_rate"),
+        ("Perplexity", "perplexity"),
+    ],
+)
+def test_a_class_name_keeps_its_acronym_whole_in_snake_case(cls, name):
+    from mushin.llm._compare import _snake
+
+    assert _snake(cls) == name
+
+
+def test_a_bare_torchmetrics_metric_is_named_by_its_class_in_snake_case():
+    """``BLEUScore()`` alone was named ``b_l_e_u_score``."""
+    import torchmetrics.text  # noqa: F401 - declared: must import, not skip
+    from torchmetrics.text import BLEUScore
+
+    data = [{"input": i, "reference": ["the cat sat"]} for i in range(4)]
+
+    def system(inputs, seed):
+        return ["the cat sat"] * len(inputs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = compare_llms(
+            {"a": system, "b": system}, data, metric=BLEUScore(), seeds=[0, 1, 2]
+        )
+    assert list(res.data.data_vars) == ["bleu_score"]
+
+
 def test_compare_scores_column_vector_warns_but_runs():
     """(n, 1) is legal (n runs of 1 item) but is usually a transposed column."""
     from mushin.llm import compare_scores
