@@ -153,10 +153,11 @@ uv run --extra eval pytest tests/test_lightning_hydra_ddp.py \
   throughout.
 - `test_a_stages_end_hooks_run_on_every_rank_in_its_group` (both cases, an
   all-gather and a barrier in an end hook) passes over NCCL, and each child
-  rank's output has no "process group has NOT been destroyed" warning: a
-  child destroys its group as its stage returns, which over NCCL flushes the
-  end hook's last collective, and exits with code 0 well inside the reap's
-  60 s bound.
+  rank exits with code 0 well inside the reap's 60 s bound: a child destroys
+  its group as its stage returns, which over NCCL flushes the end hook's last
+  collective. (A rank's output without the "process group has NOT been
+  destroyed" warning shows nothing here: over NCCL, Lightning destroys the
+  group at exit in any case.)
 - `test_a_rank_0_that_ends_its_stage_late_does_not_time_the_others_out` and
   `test_a_rank_that_fails_mid_stage_fails_its_cell_and_the_sweep_goes_on`
   pass with no process killed by NCCL's watchdog.
@@ -339,7 +340,10 @@ a pickling error or missing results.
    (see the branch's `docs/guides/multinode.md` for the full example).
 
 **PASS if:** the 2-node job completes; `metrics.pt`/`mushin_metrics.json` exists
-exactly once per job dir; `load_experiment` aggregates results; **and** a
+exactly once per job dir; `load_experiment` aggregates results; a
+`trainer.test(...)` after the task's `trainer.fit(...)` passes on every rank,
+in the process group the fit formed, and no rank's `.err` shows "terminate
+called without an active exception" (#528); **and** a
 deliberately mismatched `tasks_per_node` (≠ `devices`) raises the fail-fast
 world-size error rather than hanging. **FAIL** on hang, world-size desync, or
 duplicated/missing metrics.

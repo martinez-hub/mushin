@@ -9,14 +9,16 @@ keeps the GIL (a 1000 s switch interval, and waits that read a shared byte,
 which never let the GIL go) while rank 0 completes the collective, so
 rank 1's gloo worker, done with it, waits for the GIL to free that object.
 An object's ``__del__`` lets the GIL go as the interpreter shuts down. With
-``destroy`` rank 1 destroys its group before it exits; with ``keep`` it
+``destroy`` rank 1 destroys its group before it exits; with ``atexit`` it
+destroys it from an ``atexit`` hook, as the process exits; with ``keep`` it
 leaves the group to the interpreter's shutdown. Rank 0 prints
 ``CODE <rank 1's exit code>``, or ``CODE HUNG`` when rank 1 has not exited
 within ``EXIT_WITHIN`` seconds (it is then killed).
 
-Run as: python _group_exit.py {destroy,keep} DIR
+Run as: python _group_exit.py {destroy,atexit,keep} DIR
 """
 
+import atexit
 import mmap
 import os
 import subprocess
@@ -67,6 +69,9 @@ if rank == 1:
     lets_go = _LetsGoOfTheGil()
     if variant == "destroy":
         dist.destroy_process_group()
+    elif variant == "atexit":
+        # Run by the interpreter's exit before it begins to shut down.
+        atexit.register(dist.destroy_process_group)
     sys.exit(0)
 
 dist.all_reduce(torch.ones(1))

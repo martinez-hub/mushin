@@ -1,8 +1,9 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """What mushin's torch floor rests on: a rank that destroys its process
-group before it exits exits cleanly, while a thread of the group waits for
-the GIL (`mushin.lightning.launchers._destroy_rank_group`).
+group before it exits, or from an `atexit` hook as it exits, exits cleanly
+while a thread of the group waits for the GIL
+(`mushin.lightning.launchers._destroy_rank_group`, `_destroy_group_at_exit`).
 
 Each test runs tests/_group_exit.py, two ranks over gloo with no mushin,
 which forces the timing: rank 1's gloo worker, done with a collective
@@ -47,6 +48,16 @@ def test_a_rank_that_destroys_its_group_first_exits_cleanly(tmp_path):
     worker (rank 1 never exited; measured on 2.4.1, 2.6.0 and 2.7.1),
     which is why mushin requires 2.8."""
     assert _rank_1_exit("destroy", tmp_path) == "0"
+
+
+def test_a_rank_that_destroys_its_group_from_an_atexit_hook_exits_cleanly(
+    tmp_path,
+):
+    """The same from an `atexit` hook, as an externally launched rank
+    destroys its group (`launchers._destroy_group_at_exit`): the interpreter
+    runs the hook before it begins to shut down, so the worker gets the GIL
+    while it still can free the object."""
+    assert _rank_1_exit("atexit", tmp_path) == "0"
 
 
 @pytest.mark.skipif(
