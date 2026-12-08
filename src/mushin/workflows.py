@@ -7026,11 +7026,14 @@ class BaseWorkflow:
             instead of recomputing.
 
         on_error : str (default: "raise")
-            Failure policy for the sweep. ``"raise"`` (the default) preserves the
-            existing behavior: a failing job aborts the sweep and the exception
-            propagates. ``"nan"`` enables fail-soft: a failing job is recorded
-            (in ``self.failures`` and the on-disk sweep manifest), its grid cell
-            becomes NaN, a ``UserWarning`` is emitted, and the sweep completes.
+            Failure policy for the sweep. Hydra's launchers run each job of
+            a batch to its end, and a sweep is one batch unless
+            ``hydra.sweeper.max_batch_size`` splits it. ``"raise"`` (the
+            default) raises the first failing cell's exception once its
+            batch has run, so the batches after it do not run (a resume
+            runs them). ``"nan"`` enables fail-soft: a failing job is recorded (in
+            ``self.failures`` and the on-disk sweep manifest), its grid cell
+            becomes NaN, a ``UserWarning`` is emitted, and the sweep returns.
 
         wait : bool (default: True)
             ``False`` submits the sweep's jobs and returns without waiting on
@@ -8961,11 +8964,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             post-process completed runs (e.g. evaluate saved checkpoints)
             instead of sweeping parameter values.
         on_error : str (default: "raise")
-            ``"raise"`` propagates the first failing cell. ``"nan"`` records
-            the failure (``self.failures``, the sweep manifest, and a
-            ``mushin_error.txt`` traceback in the cell dir, after a first
-            line naming the run), fills that cell's
-            metrics with NaN, and keeps sweeping. On the submitit launchers, a
+            ``"raise"`` propagates the first failing cell's exception once
+            its batch has run: Hydra's launchers run each job of a batch to
+            its end, and a sweep is one batch unless
+            ``hydra.sweeper.max_batch_size`` splits it, when the batches
+            after the failing one do not run (a resume runs them).
+            ``"nan"`` records the failure (``self.failures``, the sweep
+            manifest, and a ``mushin_error.txt`` traceback in the cell dir,
+            after a first line naming the run), fills that cell's metrics
+            with NaN, and keeps sweeping. On the submitit launchers, a
             cell whose job ends without returning (an out-of-memory kill, a
             failed node, ``scancel``, or an error outside the task, such as
             the job failing to import it) fails the same way, and its
