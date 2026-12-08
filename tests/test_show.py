@@ -599,6 +599,57 @@ def test_a_group_cell_only_its_manifest_calls_failed_is_failed_beside_a_late_rec
     assert said["show_others"] == [("model=big", "completed")]  # the late record
 
 
+@pytest.mark.config_group("speed")
+def test_a_root_group_cell_only_its_manifest_calls_failed_is_failed_beside_a_late_record(
+    tmp_path, restore_config_group
+):
+    """As above, for a config group whose options are stored in the root
+    (``package="_global_"``), so the snapshot holds nothing at the group's
+    key: hydra.yaml's choice names the cell, speed=fast, in every reader.
+
+    Regression: no such sweep ran (the job raised KeyError reading its
+    swept value at the group's key)."""
+    import warnings
+
+    from hydra.core.config_store import ConfigStore
+
+    from mushin._resume import STATUS_FILE
+    from mushin._sweep_io import METRICS_FILE
+
+    cs = ConfigStore.instance()
+    cs.store(group="speed", name="fast", node={"width": 4}, package="_global_")
+    cs.store(group="speed", name="slow", node={"width": 8}, package="_global_")
+
+    class Rooted(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(width=0, k=0):
+            if width == 4:
+                raise RuntimeError("boom fast")
+            return dict(w=float(width) + 100 * k)
+
+    wd = tmp_path / "s"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        Rooted({"width": 0, "k": 0}).run(
+            working_dir=str(wd), speed=multirun(["slow"]), k=1
+        )
+        late = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, METRICS_FILE)}
+        Rooted({"width": 0, "k": 0}).run(
+            working_dir=str(wd), speed=multirun(["fast", "slow"]), on_error="nan"
+        )
+    snapshot = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns
+    _put_back(wd / "0", late, snapshot + 10**9)
+
+    said = _what_readers_say(wd, Rooted, metrics=("w",))
+    error = "RuntimeError('boom fast')"
+    assert said["show"] == [("speed=fast", "failed"), ("speed=slow", "completed")]
+    assert said["reload"] == [("speed=fast", error)]
+    assert said["mcp"] == [("speed=fast", "0", error)]
+    assert said["export"] == ["fast,failed,", "slow,completed,8.0"]
+    assert said["diff"] == ["speed=fast", "speed=slow"]
+    assert said["show_others"] == [("speed=slow", "completed")]  # the late record
+
+
 def test_an_earlier_runs_manifest_dated_with_the_snapshot_is_not_its_word(tmp_path):
     """As above, an earlier run's manifest says x=2 failed in dir 0 and the
     latest run, killed, wrote none; but the manifest is dated as late as the

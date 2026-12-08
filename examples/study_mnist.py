@@ -57,13 +57,16 @@ def _train_and_save(model: nn.Module, loader: DataLoader, path: Path) -> str:
     return str(path)
 
 
-def make_train_fn(name: str, model_factory, loader: DataLoader, ckpt_dir: Path):
+def make_train_fn(name: str, model_factory, loader: DataLoader):
     """Return a train_fn(seed) -> checkpoint_path for Study."""
 
     def train_fn(seed: int) -> str:
         torch.manual_seed(seed)
         model = model_factory()
-        path = ckpt_dir / f"{name}_seed{seed}.pt"
+        # Study runs each train_fn in its run's own directory, the current
+        # one here. A checkpoint saved there is moved into the study's
+        # `study_checkpoints`; one saved anywhere else is copied.
+        path = Path(f"{name}_seed{seed}.pt").resolve()
         return _train_and_save(model, loader, path)
 
     return train_fn
@@ -82,16 +85,9 @@ def run(
 ) -> BenchmarkResult:
     """Train CNN and MLP across seeds on ``train_loader``, then compare them on
     the held-out ``test_loader``."""
-    # Resolve to an absolute path: each train_fn runs inside Hydra's per-job
-    # working directory, so a relative checkpoint dir would not point at the
-    # directory we create here.
-    work = Path(working_dir).resolve()
-    ckpt_dir = work / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
     methods = {
-        "cnn": make_train_fn("cnn", _make_cnn, train_loader, ckpt_dir),
-        "mlp": make_train_fn("mlp", _make_mlp, train_loader, ckpt_dir),
+        "cnn": make_train_fn("cnn", _make_cnn, train_loader),
+        "mlp": make_train_fn("mlp", _make_mlp, train_loader),
     }
 
     study = Study(
@@ -101,7 +97,7 @@ def run(
         data=test_loader,
         num_classes=10,
         test="welch",
-        working_dir=str(work),
+        working_dir=str(working_dir),
     )
     return study.run()
 

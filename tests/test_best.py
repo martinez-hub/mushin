@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 import mushin
-from _mutation_run import calls_are_trampolined
 from _sweep_files import rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
@@ -203,8 +202,7 @@ def test_best_over_skips_incomplete_groups_with_a_warning(tmp_path):
     assert r.value == pytest.approx(0.0)
     assert r.n == 3
     ours = [w for w in rec if "skipped" in str(w.message)]
-    if not calls_are_trampolined():  # a mutation run adds a frame
-        assert all(w.filename == __file__ for w in ours)
+    assert all(w.filename == __file__ for w in ours)
     assert "not finished" not in str(ours[0].message)  # the sweep finished
 
 
