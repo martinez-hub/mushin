@@ -129,6 +129,33 @@ class GatherOnFitEnd(Callback):
         path.write_text(repr(got.tolist()), encoding="utf-8")
 
 
+class RecordsItsGroupAtExit(Callback):
+    """A collective in ``on_fit_end`` (an all_gather,
+    ``gathered_rank{rank}.txt``), then, on a child rank, a record of whether
+    its process group was still initialized as its process exited
+    (``group_at_exit_rank{rank}.txt``), written by an ``atexit`` callback,
+    which runs before the interpreter shuts down."""
+
+    def on_fit_end(self, trainer, pl_module):
+        import atexit
+        import os
+
+        from mushin.lightning.launchers import CHILD_RANK_ENV
+
+        rank = trainer.global_rank
+        got = pl_module.all_gather(torch.tensor([float(rank)]))
+        path = _job_dir() / f"gathered_rank{rank}.txt"
+        path.write_text(repr(got.tolist()), encoding="utf-8")
+        if CHILD_RANK_ENV in os.environ:
+            at_exit = _job_dir() / f"group_at_exit_rank{rank}.txt"
+
+            def record():
+                alive = torch.distributed.is_initialized()
+                at_exit.write_text(repr(alive), encoding="utf-8")
+
+            atexit.register(record)
+
+
 class BarrierOnTeardown(Callback):
     """A barrier in the stage's ``teardown`` hook, then a record that each
     rank passed it (``teardown_rank{rank}.done``)."""

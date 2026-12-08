@@ -147,7 +147,11 @@ def _torch_weights_only_safe() -> bool:
     """torch's weights_only loader only became a real security boundary in 2.6
     (CVE-2025-32434); on older torch it can still execute pickles, so we never
     use it on untrusted files there: the data-only unpickler handles those
-    safely."""
+    safely. mushin's own torch floor is past 2.6, but the check guards a
+    security boundary, so it does not lean on that floor: a torch installed
+    apart from mushin's requirements (``--no-deps``; or, once torch is only
+    in the `lightning` extra, one installed without the extra) is held to
+    none."""
     return _torch_at_least(2, 6)
 
 
