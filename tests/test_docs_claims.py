@@ -637,6 +637,53 @@ def test_notebook_03_says_where_a_study_fails_without_the_eval_extra():
     )
 
 
+def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
+    """The guide's worked case (`test_item_bootstrap_contradicts_seed_significance`
+    in tests/test_llm/test_compare.py, rebuilt here) quoted `item_p = 0.22`
+    and "~12% of resampled eval sets reverse the winner": `item_p` had moved
+    from 0.23 and the share had not. `item_p` is two-sided, so the share of
+    resamples that reverse the winner is half of it."""
+    import numpy as np
+
+    from mushin.llm import compare_llms
+
+    rng = np.random.default_rng(7)
+    n = 200
+    adv = rng.choice([1.0, -1.0], size=n, p=[0.55, 0.45])
+    base = rng.random(n)
+
+    def make(sign):
+        def system(inputs, seed):
+            r = np.random.default_rng(1000 + seed)
+            return [
+                float(base[i] + 0.5 * sign * adv[i] + 0.01 * r.standard_normal())
+                for i in inputs
+            ]
+
+        return system
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = compare_llms(
+            {"A": make(+1), "B": make(-1)},
+            data=[{"input": i, "reference": None} for i in range(n)],
+            metric=lambda o, r: o,
+            seeds=range(5),
+            test="welch",
+        )
+    row = res.comparisons.iloc[0]
+    flat = " ".join(
+        (ROOT / "docs" / "guides" / "llm.md").read_text(encoding="utf-8").split()
+    )
+    quoted = (
+        f"the seed test returns `p = {row['p_value']:.0e}` for a difference "
+        "whose item-level interval straddles 0 "
+        f"(`item_p = {row['item_p']:.2f}`, i.e. ~{round(50 * row['item_p'])}% of "
+        "resampled eval sets reverse the winner)"
+    )
+    assert quoted in flat, quoted
+
+
 def _hydra_idiom_sweep(seed: int = 0, lr: float = 0.1):
     return {"x": float(seed) + lr}
 
