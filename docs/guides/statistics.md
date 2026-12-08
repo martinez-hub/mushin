@@ -10,16 +10,34 @@ Pass `test=` to `compare`, `compare_methods` or `compare_scores` to select the p
 
 | `test=` | Underlying scipy call | Paired? | When to use |
 |---|---|---|---|
-| `"wilcoxon"` | `scipy.stats.wilcoxon` | Yes | Default. Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
+| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default. Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
 | `"ttest_rel"` | `scipy.stats.ttest_rel` | Yes | Paired t-test; approximately normal data, equal variance assumed |
 | `"welch"` | `scipy.stats.ttest_ind(equal_var=False)` | No | Gaussian metrics, unequal variance; good general choice |
 | `"ttest_ind"` | `scipy.stats.ttest_ind(equal_var=True)` | No | Independent t-test, equal variance assumed |
-| `"mannwhitney"` | `scipy.stats.mannwhitneyu` | No | Non-normal, independent samples |
+| `"mannwhitney"` | `scipy.stats.mannwhitneyu`, exact with ties ([below](#ties-in-the-rank-tests)) | No | Non-normal, independent samples |
 
 **Paired vs independent:** Paired tests (`wilcoxon`, `ttest_rel`) compare
 seed-matched values (seed 0 of method A vs seed 0 of method B). Use them when
 the same seeds are used for both methods (the common case in mushin). Independent
 tests (`welch`, `ttest_ind`, `mannwhitney`) treat the two groups as unrelated.
+
+### Ties in the rank tests
+
+Scores tie often: accuracy on a small evaluation set, or a method that scores
+the same on every seed. With a tie, scipy's `mannwhitneyu` takes its normal
+approximation, which at a few seeds is far below the exact p-value: 0.22 for
+`[0, 0]` against `[1, 2]`, where the scores are one of six equally likely
+splits of the seeds and the exact p-value is 1/3. What scipy's `wilcoxon` does
+with tied or zero differences depends on its version. So mushin computes both
+tests' p-values itself where it can count every arrangement of the seeds: it
+counts the rank statistic's distribution over every split of the pooled seeds
+(`mannwhitney`) or every sign pattern of the nonzero differences (`wilcoxon`,
+which drops a zero difference as scipy does), scoring a tie at its mid-rank.
+That is the permutation test scipy recommends for small tied samples.
+`mannwhitney` is exact up to 32 seeds a method and `wilcoxon` up to 50, tied or
+not; past that both use scipy's normal approximation. No tie gives either test
+a p-value below its floor at that number of seeds, the floor the
+[underpowered-test warning](#underpowered-test-warning) reports.
 
 ## Holm–Bonferroni correction
 
@@ -94,11 +112,11 @@ UserWarning: test='wilcoxon' cannot reach alpha=0.05 with 3 seeds
 That floor is for one pair. With `k` methods there are `m = k * (k - 1) / 2`
 pairs, and the Holm (or Bonferroni) correction makes the smallest p-value clear
 `alpha / m`, so Wilcoxon needs at least 6 seeds for 2 methods, 7 for 3 and 8
-for 4. The warning counts the pairs the correction adjusts, per metric: a method
-that is constant across seeds in one metric is masked there and leaves that
-metric's family, so the warning names the metrics it holds for when it does not
-hold for all of them. When the pairs are what puts `alpha` out of reach, it says
-so:
+for 4. The warning counts the pairs the correction adjusts, per metric: a pair
+of two methods constant across seeds in one metric is masked there and leaves
+that metric's family (see below), so the warning names the metrics it holds for
+when it does not hold for all of them. When the pairs are what puts `alpha` out
+of reach, it says so:
 
 ```
 UserWarning: test='wilcoxon' cannot reach alpha=0.05 with 6 seeds over 3 method
@@ -108,6 +126,72 @@ seeds, compare fewer methods, or a parametric test such as test='welch'.
 
 `correction="fdr_bh"` and `correction="none"` leave the bar at `alpha`, so the
 single-pair floor applies however many methods there are.
+
+## Methods constant across seeds
+
+A method is constant on a metric when its completed scores agree to float32
+rounding: a peak-to-peak spread of at most 4 float32 epsilons of their largest
+magnitude (all-equal infinities count too), or fewer than two completed seeds.
+The tolerance is relative, so a metric's units do not decide it. It is float32
+rounding because metrics are mostly computed in float32 (torchmetrics), and a
+GPU reduction can round a deterministic method's score differently from run to
+run in its last bits.
+
+- **A pair of two constant methods is masked**: `p_value`, `p_corrected` and
+  `effect_size` are NaN, `significant` is False, and the pair is left out of
+  the correction family. Neither has a sampling distribution, whether or not
+  their scores match.
+- **A constant method against a varying one is tested as usual.** The paired
+  differences, or the other group, still vary, so the test measures the
+  varying method's seed variance against the constant score: a model that
+  scores AUROC 1.0 on every seed can be found better than one that varies.
+  Under `welch` and `ttest_ind` the constant group enters as its mean with no
+  spread, so Welch's test is then the one-sample t-test against that mean.
+  `ttest_ind` assumes the two groups' variances are equal, which a constant
+  method breaks: it then rejects a true null more often than `alpha` (about
+  11% of the time at a nominal 5% over 3 seeds), so it warns and names
+  `welch`, the test to use for such a pair. Against a constant method, read
+  `mean_diff` rather than `effect_size`, which divides by the other method's
+  spread alone and can run to the hundreds of thousands.
+- **Two methods that vary but agree** to the same rounding at every seed get
+  `p_value` 1.0 (two constant ones are masked, as above).
+- A method constant in every metric warns that it `scored the same on all N
+  seeds (to float32 rounding) in every metric`: it is deterministic or
+  ignores the seed. Under `allow_incomplete=True` the seeds it completed are
+  counted, not the grid's, and a method that completed fewer than two seeds
+  in a metric is warned of as such instead, since that says nothing of the
+  seed.
+
+- **A method scoring `inf`** on every seed (a diverged loss) gets a NaN
+  p-value from the t-tests, as scipy gives on such scores, which leaves the
+  pair out of the correction family. A rank test (`wilcoxon`, `mannwhitney`)
+  can still order it.
+
+The tolerance is a threshold, so it has an edge. A method whose scores differ
+by just over 4 epsilons on one seed counts as varying, and against a constant
+method its test finds the two perfectly separated (a p-value near 0), where
+just under it the pair is masked. Neither reading is wrong: the gap between the
+means is real on every seed, and what changes is whether there is seed variance
+to test it against. The edge matters for a metric near 0 computed by
+cancellation from inputs near 1, such as ECE (per-bin accuracy minus
+confidence) or a loss near 0. Its rounding is about one float32 epsilon in
+absolute terms, which a tolerance relative to the score cannot see, so a method
+that ignores the seed can test as varying there. No tolerance can tell rounding
+from seed variance without knowing how a score was computed. If you know a
+metric's resolution, round it to that before comparing:
+
+```python
+from mushin.benchmark import compare_methods
+
+ds = result.data.copy()
+ds["ece"] = ds["ece"].round(6)  # below 1e-6, ECE here is rounding
+comparisons = compare_methods(ds, test="welch")
+```
+
+The item bootstrap of `compare_llms` and `compare_scores` judges its per-item
+differences the same way, each against the size of the two scores it
+subtracts: a difference that is only rounding reads as no difference, and one
+item scored near 1e6 does not hide real differences on the others.
 
 ## Interpreting the summary table
 
