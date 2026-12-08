@@ -28,7 +28,6 @@ from omegaconf import DictConfig, OmegaConf
 from omegaconf.errors import ConfigAttributeError, MissingMandatoryValue
 
 import mushin
-from _mutation_run import calls_are_trampolined
 from mushin import MultiRunMetricsWorkflow
 from mushin._zen import ConfigValidationError, Zen, validation_error, zen
 from mushin.workflows import ConfigValidationError as PublicConfigValidationError
@@ -484,9 +483,8 @@ def test_hydra_zens_markers_still_sweep_with_a_deprecation_warning(tmp_path):
     assert "`widths` was given hydra-zen's `hydra_list`" in messages[1]
     assert "pass `mushin.hydra_list` instead" in messages[1]
     # Attributed to the caller, so Python's default filters show it to a
-    # script, whose code runs as __main__. (A mutation run adds a frame.)
-    if not calls_are_trampolined():
-        assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
+    # script, whose code runs as __main__.
+    assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
 
 
 def test_a_sweep_handle_attributes_the_warning_to_its_caller(tmp_path):
@@ -498,8 +496,7 @@ def test_a_sweep_handle_attributes_the_warning_to_its_caller(tmp_path):
 
     with pytest.warns(DeprecationWarning, match="mushin.multirun") as seen:
         experiment.run(a=hydra_zen.multirun([1]), working_dir=str(tmp_path / "s"))
-    if not calls_are_trampolined():  # a mutation run adds a frame
-        assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
+    assert {Path(w.filename).name for w in seen} == {Path(__file__).name}
 
 
 def test_mushins_markers_warn_of_nothing(tmp_path):
