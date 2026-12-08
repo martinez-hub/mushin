@@ -25,11 +25,12 @@ from mushin.benchmark._stats import (
     _ONE_SEED_WARNING,
     _check_correction,
     _check_test,
+    check_cluster_labels_present,
     compare_methods,
     paired_item_bootstraps,
 )
 
-from ._cache import OutputCache
+from ._cache import OutputCache, input_keys
 from ._system import as_system
 from ._types import Metric
 
@@ -52,7 +53,12 @@ def _normalize_examples(data: Sequence[Any]) -> tuple[list[Any], list[Any]]:
 
 
 def _snake(name: str) -> str:
-    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
+    """A class name in snake case, an acronym kept whole: ``BLEUScore`` gives
+    ``bleu_score`` (not ``b_l_e_u_score``), ``SacreBLEUScore``
+    ``sacre_bleu_score`` and ``CharErrorRate`` ``char_error_rate``. A word
+    starts at a capital after a lowercase letter or digit, or at the last
+    capital of a run that a lowercase letter follows."""
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", name).lower()
 
 
 def _accepts_seed(m) -> bool:
@@ -246,10 +252,10 @@ def _normalize_output(out: Any) -> Any:
         return out
 
 
-def _run(system, inputs, seed, cache, name) -> list[Any]:
+def _run(system, inputs, seed, cache, name, keys=None) -> list[Any]:
     if cache is None:
         return [_normalize_output(out) for out in system(inputs, seed)]
-    cached, missing = cache.partition(name, seed, inputs)
+    cached, missing = cache.partition(name, seed, inputs, keys)
     if missing:
         # Call the system on ONLY the missing inputs. This assumes output[i]
         # depends only on input[i] and the seed (not on batch composition) — the
@@ -264,6 +270,7 @@ def _run(system, inputs, seed, cache, name) -> list[Any]:
             name,
             seed,
             [(inp, out) for (_, inp), out in zip(missing, fresh, strict=True)],
+            None if keys is None else [keys[i] for i, _ in missing],
         )
         # Normalize fresh outputs the same way (see _normalize_output) so a fresh
         # run scores exactly what a later cached replay — and a no-cache run —
@@ -390,6 +397,8 @@ def compare_llms(
             f"`clusters` must have one label per item, got {len(clusters)} "
             f"labels for {len(inputs)} items"
         )
+    if clusters is not None:
+        check_cluster_labels_present(clusters)
     # Normalize references through the same JSON round-trip applied to outputs (see
     # _normalize_output), so output and reference are scored on equal footing — e.g.
     # a structured label like ("a", 1) matches an identical output, which would
@@ -408,6 +417,11 @@ def compare_llms(
             "must be unique, as repeats are not independent samples."
         )
 
+    # Each input's cache key, found once here rather than for every (system,
+    # seed), and before any system is built: an input the cache cannot key
+    # raises now, naming it, not after the first system's calls.
+    keys = input_keys(inputs) if cache is not None else None
+
     sysmap = {name: as_system(v) for name, v in systems.items()}
     store = OutputCache(cache) if cache is not None else None
 
@@ -418,7 +432,7 @@ def compare_llms(
         per_seed = []
         per_items[name] = {}
         for seed in seeds:
-            outputs = _run(system, inputs, seed, store, name)
+            outputs = _run(system, inputs, seed, store, name, keys)
             if len(outputs) != len(inputs):
                 raise ValueError(
                     f"system {name!r} seed {seed} returned {len(outputs)} outputs "
@@ -435,9 +449,9 @@ def compare_llms(
 
     ds = to_dataset(results)
     ds = ds.assign_coords(seed=list(seeds))  # use the actual seed values, not 0..n-1
-    # compare_methods masks zero within-group-variance comparisons (a system
-    # constant across seeds has no sampling distribution), re-Holms the survivors,
-    # and warns for systems constant in every metric — so the LLM and torch paths
+    # compare_methods masks the pair of two systems constant across seeds
+    # (neither has a sampling distribution), corrects over the other pairs, and
+    # warns for systems constant in every metric, so the LLM and torch paths
     # handle deterministic systems identically.
     comparisons = compare_methods(ds, test=test, alpha=alpha, correction=correction)
     if item_bootstrap:
@@ -731,6 +745,8 @@ def compare_scores(
             f"`clusters` must have one label per item, got {len(clusters)} "
             f"labels for {next(iter(widths))} items"
         )
+    if clusters is not None:
+        check_cluster_labels_present(clusters)
 
     results = {
         name: [{metric_name: float(row.mean())} for row in arr]

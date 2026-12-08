@@ -60,6 +60,23 @@ def _jobs_can_import_the_tasks(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
 
 
+# The tests that time submitit's own wait for a dead job's result file.
+_SUBMITITS_OWN_WAIT = {"test_dead_jobs_cost_collect_one_shared_wait"}
+
+
+@pytest.fixture(autouse=True)
+def _short_wait_for_a_dead_jobs_file(request, monkeypatch):
+    """submitit waits 15 s for a dead job's result file, for a network
+    filesystem slow to show one. A local job writes its file before its
+    process exits, so a dead job's never comes, and every test here with one
+    sat out the whole wait, a third of the suite's time. 2 s here: no test
+    but those that time the wait depends on its length."""
+    if request.node.originalname not in _SUBMITITS_OWN_WAIT:
+        from submitit.core import core
+
+        monkeypatch.setattr(core.Job, "_results_timeout_s", 2)
+
+
 def _job_dirs(working_dir: Path) -> list[Path]:
     """The folders submitit made under the sweep, one per submitted job. A local
     job's id is a number; the default `submitit_folder` (`.submitit/%j`) also
@@ -2697,6 +2714,87 @@ def test_dead_jobs_cost_collect_one_shared_wait(tmp_path, left):
     with pytest.warns(UserWarning, match="3 run"):
         mushin.collect(wd)
     assert time.monotonic() - start < 30  # one wait of 15 s, not three
+
+
+def test_dead_jobs_cost_a_waited_run_one_shared_wait(tmp_path, monkeypatch):
+    """A waited run read each job's result in turn, and submitit waits for a
+    dead job's result file before it gives up, so a sweep whose jobs were
+    all killed sat one such wait per job once they had ended. The run waits
+    for their files together, and submitit itself waits for none."""
+    import time
+
+    from submitit.core import core
+
+    monkeypatch.setattr(core.Job, "_results_timeout_s", 20)
+    read_with = []
+    read = core.Job._get_outcome_and_result
+
+    def spy(self):
+        read_with.append(self._results_timeout_s)
+        return read(self)
+
+    monkeypatch.setattr(core.Job, "_get_outcome_and_result", spy)
+    start = time.monotonic()
+    with pytest.warns(UserWarning, match="3 run"):
+        tasks.always_dies.run(
+            seed=multirun([0, 1, 2]),
+            working_dir=str(tmp_path / "s"),
+            on_error="nan",
+            **LOCAL,
+        )
+    took = time.monotonic() - start
+    assert read_with == [0, 0, 0]
+    # Waited in turn, the three files took at least 60 s; the bound leaves
+    # the jobs' start and the run's own work 30 s on a loaded runner.
+    assert took < 50, took
+
+
+class _DeadJob:
+    """Stands in for an ended submitit job whose result file never came."""
+
+    def __init__(self, folder: Path, timeout: float) -> None:
+        self.paths = type(
+            "Paths", (), {"folder": folder, "result_pickle": folder / "none.pkl"}
+        )()
+        self._sub_jobs = []
+        self._results_timeout_s = timeout
+
+    def wait(self) -> None:
+        pass
+
+    def done(self) -> bool:
+        return True
+
+
+def test_dead_jobs_files_are_waited_for_together(tmp_path):
+    """Each dead job's wait counts from when the driver first saw it ended,
+    noted while it waited for another's file, so three such waits of 1 s
+    end together, not 3 s later; each job then reads its result at once."""
+    import time
+
+    from hydra_plugins.mushin_submitit import launcher
+
+    jobs = [_DeadJob(tmp_path, 1) for _ in range(3)]
+    seen: dict = {}
+    start = time.monotonic()
+    for job in jobs:
+        launcher._await_files(job, jobs, seen)
+    assert time.monotonic() - start < 2.5
+    assert [job._results_timeout_s for job in jobs] == [0, 0, 0]
+
+
+def test_a_folder_that_cannot_be_refreshed_doubles_the_wait(tmp_path):
+    """submitit doubles its wait for a result file when it cannot refresh
+    the folder's view (chmod refused: another user owns it); so does the
+    shared wait."""
+    from hydra_plugins.mushin_submitit import launcher
+
+    class Refuses(type(tmp_path)):
+        def chmod(self, mode, **kwargs):
+            raise PermissionError(mode)
+
+    assert launcher._file_wait([_DeadJob(tmp_path, 15)]) == 15
+    assert launcher._file_wait([_DeadJob(Refuses(tmp_path), 15)]) == 30
 
 
 def test_a_detached_runs_jobs_refuse_the_next_run(tmp_path, monkeypatch, left):

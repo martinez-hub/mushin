@@ -6,6 +6,12 @@ name: Dependabot auto-merge
 # needed fixes across 54 files, and #238's omegaconf bump quietly moved
 # hydra-core to a pre-release. A grouped PR counts as its largest bump.
 #
+# A PR that edits pyproject.toml waits too, whatever its bump: a uv update that
+# only moves the lock leaves pyproject.toml as it is, so an edit there moves a
+# floor or a cap. #516 was a "patch" bump of the locked pandas that also raised
+# its floor from 2.2.2 to 3.1.2, a major version, and merged itself; see the
+# note on floors in .github/dependabot.yml for why Dependabot raises them.
+#
 # Action bumps arrive as majors (the workflows pin `@v7`-style tags), so they
 # always wait for review too. That matters because PR CI never runs the actions
 # only docs.yml, publish.yml and paper-pdf.yml use: a broken major of one would
@@ -58,7 +64,8 @@ jobs:
       # 3.11 and another for 3.12+) collapses to a single version when
       # Dependabot bumps it, which can downgrade the 3.12+ entry while CI stays
       # green (see the note in .github/dependabot.yml). Such a PR waits for a
-      # person.
+      # person, as does one that edits pyproject.toml (see the top of this
+      # file), or whose pyproject.toml cannot be fetched to tell.
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,16 +75,23 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # A file of the repository as it stands at a commit.
+          raw() {
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$REPO/contents/$1?ref=$2"
+          }
           reason=
           if [ "$META_OUTCOME" != success ]; then
             reason="it holds commits that are not Dependabot's"
           elif [ "$UPDATE_TYPE" != version-update:semver-patch ]; then
             reason="its largest update is ${UPDATE_TYPE:-unknown}"
+          elif ! raw pyproject.toml "$BASE_SHA" > "$RUNNER_TEMP/base.toml" \
+            || ! raw pyproject.toml "$HEAD_SHA" > "$RUNNER_TEMP/head.toml" \
+            || ! cmp -s "$RUNNER_TEMP/base.toml" "$RUNNER_TEMP/head.toml"; then
+            reason="it edits pyproject.toml (or its pyproject.toml could not be read)"
           else
-            gh api -H "Accept: application/vnd.github.raw" \
-              "repos/$REPO/contents/uv.lock?ref=$BASE_SHA" > "$RUNNER_TEMP/base.lock"
-            gh api -H "Accept: application/vnd.github.raw" \
-              "repos/$REPO/contents/uv.lock?ref=$HEAD_SHA" > "$RUNNER_TEMP/head.lock"
+            raw uv.lock "$BASE_SHA" > "$RUNNER_TEMP/base.lock"
+            raw uv.lock "$HEAD_SHA" > "$RUNNER_TEMP/head.lock"
             collapsed=$(python3 - "$RUNNER_TEMP/base.lock" "$RUNNER_TEMP/head.lock" <<'PY'
           import sys, tomllib
           from collections import Counter

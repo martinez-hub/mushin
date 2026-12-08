@@ -37,8 +37,11 @@ seed and computes a single aggregate score (mean over examples) for that trial.
 The variance **across seeds** is what the significance test operates on.
 
 A deterministic system (same output for every seed) produces zero
-within-system variance. mushin reports this as **not** significant rather than
-producing a false positive. That is exactly the same behavior as the torch path.
+within-system variance. Two such systems have no seed variance to test, so
+their comparison is masked (**not** significant) rather than a false positive.
+A deterministic system against a stochastic one is tested on the stochastic
+one's seed variance. That is exactly the same behavior as the torch path (see
+[Methods constant across seeds](statistics.md#methods-constant-across-seeds)).
 
 !!! danger "Seeds alone answer the *smaller* question"
     Seed variance is decoding/judge noise. It says nothing about the **eval set**,
@@ -46,7 +49,7 @@ producing a false positive. That is exactly the same behavior as the torch path.
     is usually both the question you care about and the far larger uncertainty.
     A worked case in this repo's tests has a seed SD of `0.001` against an item
     SD of `1.0` (~1000x): the seed test returns `p = 5e-15` for a difference
-    whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~12% of
+    whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~11% of
     resampled eval sets reverse the winner).
 
     That is why `compare_llms` also runs a **paired item-level bootstrap** and
@@ -118,9 +121,9 @@ Two caveats worth knowing:
   `update(batch)` → `compute()` and expose only an aggregate, so their item
   columns are `NaN`; scoring them per example would change what the metric
   means (corpus BLEU is not the mean of sentence BLEU).
-- **It does not rescue a deterministic system.** Item variance exists at
+- **It does not rescue two deterministic systems.** Item variance exists at
   temperature 0, so the bootstrap still answers the eval-set question there,
-  but the seed-based columns remain masked.
+  but the seed-based columns of their pair remain masked.
 
 Pass `item_bootstrap=0` to skip it, or a different resample count (default
 `10_000`).
@@ -148,9 +151,10 @@ omit it; with one item per group the two paths are numerically identical.
     handful of groups the interval is still miscalibrated, measured ~53%
     false-positive rate at 2 clusters and ~15% at 5, against a nominal 5%. What
     counts is the number of **groups**, not items: a 500-item eval set with 4
-    passages is a 4-sample problem. `mushin` warns below ~20 groups. NaN group
-    labels are rejected outright, because an unlabelled item would otherwise be
-    dropped from every resample while still counting toward the point estimate.
+    passages is a 4-sample problem. `mushin` warns below ~20 groups. NaN or
+    `None` group labels are rejected outright, before any system runs, because
+    an unlabelled item would otherwise be dropped from every resample while
+    still counting toward the point estimate.
 
 ## Bring your own scores
 
@@ -325,9 +329,13 @@ Each value it holds must be a number, as a plain callable's score must; text,
 
 !!! note "Extra deps"
     Some torchmetrics text metrics need optional packages. `WordErrorRate`,
-    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras. `ROUGEScore`
-    needs `nltk`; install it separately (`uv add nltk`) and run
-    `nltk.download("punkt")` before use.
+    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras.
+    `ROUGEScore` needs `nltk` (`uv add nltk`) for its default `rougeLsum` key
+    and for `use_stemmer=True`; `ROUGEScore(rouge_keys=("rouge1", "rouge2",
+    "rougeL"))` does without. `rougeLsum` also needs NLTK's sentence
+    tokenizer, which torchmetrics downloads on first use; on a machine
+    without internet, download it beforehand (`nltk.download("punkt_tab")`
+    for current torchmetrics releases).
 
 ### A battery of metrics
 
@@ -536,8 +544,10 @@ instead of raised.
   ignores the seed (temperature 0, or an API call with no seed param), its
   scores are identical across all seeds: duplicated points, not independent
   samples. Two such systems with different means would otherwise get a tiny
-  p-value (false significance), so `compare_llms` **warns** when it detects a
-  system with identical scores across all seeds. Wire the seed to sampling
+  p-value (false significance), so their comparison is masked, and
+  `compare_llms` **warns** when a system scored the same on all seeds. Against
+  a system that varies, a seed-ignoring one is still tested, but that test
+  measures only the other system's seed variance. Wire the seed to sampling
   (temperature, a provider seed) to get real variance, or treat that system's
   score as a single point estimate rather than a distribution.
 - **Too few seeds for the chosen test.** The rank tests can't reach p < 0.05
@@ -566,11 +576,16 @@ instead of raised.
   `ValueError` naming them before any system runs, and likewise for battery
   keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
-  the input, so distinct inputs never collide: `{1: "x"}` vs `{"1": "x"}`, or a
-  tuple vs a list, hash differently (plain JSON would conflate them). Use
-  JSON-friendly inputs (strings, numbers, lists, dicts); arbitrary objects fall
-  back to `repr()`, which may not be stable across runs, so prefer simple strings
-  or dicts as inputs for reliable cache hits.
+  the input's content, so distinct inputs never collide: `{1: "x"}` vs
+  `{"1": "x"}`, or a tuple vs a list, hash differently (plain JSON would
+  conflate them). A numpy array or a torch tensor is keyed by its dtype, shape
+  and every value (two images that differ in one pixel get two keys), a tensor
+  subclass with its attributes too, and any other object, a numpy masked
+  array included, by its pickle. An input that is none of these and cannot be
+  pickled raises a `TypeError` naming it, before any system runs. A pickle
+  can change with the library that makes it (a new pandas, say); a changed
+  key is a cache miss, never another input's output. Strings and dicts of
+  them key the same in every run, so prefer them for reliable cache hits.
 - **Cached outputs must be JSON-serializable.** With `cache=`, system outputs
   are written as JSON; a non-serializable output (e.g. a custom object) raises a
   clear `TypeError`. Return strings or plain JSON-friendly values, or run

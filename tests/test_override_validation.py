@@ -85,7 +85,10 @@ def test_deliberate_extra_override_not_a_typo_is_allowed(tmp_path):
 
 
 def test_kwargs_task_accepts_any_override_name(tmp_path):
-    # A task that declares **kwargs opts out of validation (any name is valid).
+    # A name that is a near miss of no parameter is a deliberate extra, as
+    # for any task. Under the default wrapper (mushin's `zen`) the task's
+    # **kwargs receives none of the config's fields, so it reads its default:
+    # `tests/test_swept_value_types.py` refuses a near miss for such a task.
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(**kwargs):
@@ -95,6 +98,7 @@ def test_kwargs_task_accepts_any_override_name(tmp_path):
     wf.run(anything=multirun([1.0, 2.0]), working_dir=str(tmp_path / "s"))
     ds = wf.to_xarray()
     assert set(ds["v"].sizes) == {"anything"}
+    assert ds["v"].values.tolist() == [0.0, 0.0]
 
 
 def test_duplicate_sweep_values_via_raw_overrides_rejected(tmp_path):

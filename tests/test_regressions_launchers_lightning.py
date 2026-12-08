@@ -28,6 +28,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from mushin._hydra import JobContext
+from mushin._sweep_io import ERROR_FILE
 
 # `tmp_path` is shared by every example of a test, so each example makes its
 # own directory under it.
@@ -1128,6 +1129,38 @@ def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
     )
 
 
+def _driver_output(done, root: Path) -> str:
+    """A driver's stdout and stderr, then each `ERROR_FILE` its sweep (under
+    ``root``) recorded, for an assertion's message. Under
+    ``on_error="nan"`` a failed cell is only a NaN to the driver, and a
+    failed HydraDDP stage only what a rank wrote to stderr; the cell's
+    error file holds rank 0's exception, which says how the stage failed:
+    a child rank that "exited with code -6 before it ended the stage", or
+    one that did not end cleanly after it."""
+    errors = [
+        f"--- {path.relative_to(root).as_posix()}\n"
+        + path.read_text(encoding="utf-8", errors="replace")
+        for path in sorted(root.rglob(ERROR_FILE))
+    ]
+    return "\n".join([done.stdout + done.stderr, *errors])
+
+
+def test_a_failed_cells_error_follows_a_drivers_output(tmp_path):
+    """`_driver_output` puts each error file a sweep under ``root`` holds
+    after the driver's output, named by its path there, so a DDP driver
+    test that fails shows how the stage failed."""
+    cell = tmp_path / "sweep" / "0"
+    cell.mkdir(parents=True)
+    (cell / ERROR_FILE).write_text(
+        "RuntimeError: rank 1 exited with code -6", encoding="utf-8"
+    )
+    done = subprocess.CompletedProcess([], 0, stdout="out\n", stderr="err\n")
+    assert _driver_output(done, tmp_path) == (
+        "out\nerr\n\n--- sweep/0/mushin_error.txt\n"
+        "RuntimeError: rank 1 exited with code -6"
+    )
+
+
 _FROM_A_PYTHON_C_DRIVER = """
 import sys
 
@@ -1261,8 +1294,9 @@ def test_a_child_rank_imports_a_module_next_to_a_python_c_driver(tmp_path, order
         timeout=900,
     )
     lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
-    assert lines, done.stdout + done.stderr
-    assert json.loads(lines[0][len("VAL ") :]) == [1.0], done.stdout + done.stderr
+    output = _driver_output(done, tmp_path)
+    assert lines, output
+    assert json.loads(lines[0][len("VAL ") :]) == [1.0], output
     assert seen.read_text(encoding="utf-8") == pythonpath
 
 
@@ -1333,8 +1367,9 @@ def _predicts_on_two_ranks(tmp_path, module, env=None):
         timeout=900,
     )
     lines = [line for line in done.stdout.splitlines() if line.startswith("VAL")]
-    assert lines, done.stdout + done.stderr
-    return json.loads(lines[0][len("VAL ") :]), done.stdout + done.stderr
+    output = _driver_output(done, tmp_path)
+    assert lines, output
+    return json.loads(lines[0][len("VAL ") :]), output
 
 
 #: A module whose setup() puts a dir on sys.path and builds its Dataset from
@@ -1576,7 +1611,7 @@ def test_every_rank_writes_the_job_log_in_utf8_where_rank_0_does(tmp_path, how):
         errors="replace",
         timeout=900,
     )
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 0, _driver_output(done, tmp_path)
     assert "locale utf-8" in done.stdout.lower(), done.stdout
     assert "Logging error" not in done.stdout + done.stderr
     log = (tmp_path / "sweep" / "0" / "mushin_workflow.log").read_bytes()

@@ -11,6 +11,7 @@ from mushin.benchmark._aggregate import to_dataset
 from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _best_case_p,
+    _bootstrap_prelude,
     cohens_d,
     cohens_dz,
     compare_methods,
@@ -304,38 +305,49 @@ def test_compare_methods_without_a_family_correction_keeps_the_single_pair_floor
     assert _compare_underpowered(separated(3, 6), correction="bonferroni")
 
 
+def _constant_from(ds: xr.Dataset, metric: str, first: int) -> None:
+    """Make every method of ``metric`` from ``m{first}`` on constant across
+    seeds, each at its own score above every varying one: their pairs are
+    masked, and each is tested against the varying methods."""
+    for i in range(first, ds.sizes["method"]):
+        ds[metric].loc[{"method": f"m{i}"}] = 100.0 * i
+
+
 def test_compare_methods_judges_the_family_without_masked_pairs():
-    """A method constant across seeds is masked (NaN p), which takes its pairs
-    out of the Holm family: three methods with one constant correct one pair."""
-    ds = separated(3, 6)
-    ds["score"].loc[{"method": "m2"}] = 1.0
+    """A pair of two methods constant across seeds is masked (NaN p), which
+    takes it out of the Holm family: four methods correct six pairs, which
+    seven Wilcoxon seeds cannot carry, but with three constant the three
+    masked pairs leave three, which they can."""
+    assert _compare_underpowered(separated(4, 7))
+    ds = separated(4, 7)
+    _constant_from(ds, "score", 1)
     assert _compare_underpowered(ds) == []
 
 
 @pytest.mark.parametrize("order", [("full", "masked"), ("masked", "full")])
 def test_compare_methods_judges_the_family_per_metric(order):
-    """One metric masks a method (family of one pair, which can reach alpha),
-    the other corrects all three pairs (which cannot): the warning names the
-    metric it holds for, in either order, and the masked metric's pair is
+    """One metric masks three pairs (family of three, which can reach alpha),
+    the other corrects all six (which cannot): the warning names the metric
+    it holds for, in either order, and the masked metric's other pairs are
     still significant."""
-    ds = separated(3, 6, metrics=order)
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    ds = separated(4, 7, metrics=order)
+    _constant_from(ds, "masked", 1)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         df = compare_methods(ds)
     msgs = [str(c.message) for c in caught if "cannot reach alpha" in str(c.message)]
     (msg,) = msgs
-    assert "over 3 method pairs under correction='holm' for metric 'full' (" in msg
+    assert "over 6 method pairs under correction='holm' for metric 'full' (" in msg
     assert "'masked'" not in msg
-    masked = df[(df["metric"] == "masked") & (df["method_b"] == "m1")]
-    assert masked["significant"].tolist() == [True]
+    masked = df[(df["metric"] == "masked") & (df["method_a"] == "m0")]
+    assert masked["significant"].tolist() == [True, True, True]
 
 
 def test_compare_methods_names_every_metric_a_family_puts_out_of_reach():
     """Two metrics share one family that cannot reach alpha while a third's can:
     one warning names the two, not one warning per metric."""
-    ds = separated(3, 6, metrics=("a", "b", "masked"))
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    ds = separated(4, 7, metrics=("a", "b", "masked"))
+    _constant_from(ds, "masked", 1)
     (msg,) = _compare_underpowered(ds)
     assert "for metrics 'a', 'b' (" in msg
 
@@ -344,7 +356,7 @@ def test_compare_methods_blames_the_seeds_once_for_every_metric():
     """Below the single-pair floor the family does not matter, so metrics with
     different families share one unnamed warning."""
     ds = separated(3, 3, metrics=("full", "masked"))
-    ds["masked"].loc[{"method": "m2"}] = 1.0
+    _constant_from(ds, "masked", 1)
     (msg,) = _compare_underpowered(ds)
     assert "with 3 seeds (best-case p=0.25)" in msg
 
@@ -376,8 +388,288 @@ def test_compare_methods_warns_on_method_constant_in_every_metric():
         {"acc": (("method", "seed"), np.array([[1.0, 1.0, 1.0], [0.6, 0.7, 0.65]]))},
         coords={"method": ["det", "stoch"], "seed": [0, 1, 2]},
     )
-    with pytest.warns(UserWarning, match="identical scores across all"):
-        compare_methods(ds, test="welch")
+    with pytest.warns(UserWarning, match="scored the same on all 3 seeds"):
+        row = compare_methods(ds, test="welch").iloc[0]
+    # Against a varying method it is tested all the same.
+    assert 0.0 < row["p_value"] < 1.0
+
+
+def _two_methods(a, b) -> xr.Dataset:
+    return xr.Dataset(
+        {"m": (("method", "seed"), np.array([a, b], dtype=float))},
+        coords={"method": ["a", "b"], "seed": np.arange(len(a))},
+    )
+
+
+_EPS32 = float(np.finfo(np.float32).eps)
+
+
+@pytest.mark.parametrize("scale", [1e6, 1.0, 1e-12])
+def test_a_seed_spread_is_tested_at_any_scale(scale):
+    """Regression (audit 6, B3): `np.allclose` called a method constant when
+    its seed spread was within a relative 1e-5 of its size, or an absolute
+    1e-8, and masked it as "identical": a metric near 1e6 varying by 3 seeds
+    apart, or any metric below 1e-8. The same data gives the same p at any
+    scale."""
+    rng = np.random.default_rng(0)
+    a = 1.0 + rng.normal(scale=3e-6, size=7)
+    b = a + 4e-5  # every paired difference positive
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        row = compare_methods(_two_methods(a * scale, b * scale)).iloc[0]
+    assert row["p_value"] == pytest.approx(0.015625)  # 7 seeds' exact floor
+    assert bool(row["significant"])
+
+
+def test_scores_that_differ_only_in_float32_rounding_are_constant():
+    """Four float32 epsilons of the scores' size is rounding: two such methods
+    are masked, and two varying methods that agree to it at every seed get
+    p=1. A spread just past it is tested."""
+    base = 0.5
+    rounding = [base * (1 + k * _EPS32) for k in (0, 1, 2, 4)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        masked = compare_methods(_two_methods(rounding, [0.8] * 4)).iloc[0]
+        a = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+        agree = compare_methods(_two_methods(a, a * (1 + 2 * _EPS32))).iloc[0]
+    assert np.isnan(masked["p_value"])
+    assert agree["p_value"] == 1.0
+    past = [base * (1 + k * _EPS32) for k in (0, 3, 6, 9)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tested = compare_methods(_two_methods(past, [0.8] * 4), test="welch")
+    assert not np.isnan(tested["p_value"].iloc[0])
+
+
+def test_all_equal_infinities_are_constant():
+    """A diverged loss that is inf on every seed is constant, not NaN-spread."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_methods(_two_methods([np.inf] * 4, [np.inf] * 4)).iloc[0]
+    assert np.isnan(row["p_value"]) and not bool(row["significant"])
+
+
+@pytest.mark.parametrize(
+    "test", ["wilcoxon", "ttest_rel", "welch", "ttest_ind", "mannwhitney"]
+)
+@pytest.mark.parametrize("jitter", [0.0, 1.0])
+def test_a_constant_method_is_tested_against_a_varying_one(test, jitter):
+    """Regression (audit 6, B3): a method constant across seeds masked every
+    pair it was in, so one scoring AUROC 1.0 on every seed could never be
+    found better than one that varies. Its pair is a valid test: the
+    differences, or the other group, vary. A constant group that agrees only
+    to float32 rounding (``jitter``) gets the same p, with no precision-loss
+    warning from scipy's t-tests."""
+    from scipy import stats
+
+    rng = np.random.default_rng(1)
+    varying = np.clip(0.9 + rng.normal(scale=0.02, size=7), 0, 0.99)
+    constant = 1.0 - jitter * _EPS32 * np.array([0, 1, 0, 1, 0, 1, 0])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warnings.filterwarnings("ignore", "method 'a' scored the same")
+        if test == "ttest_ind":  # its pooling against a constant, warned of
+            warnings.filterwarnings("ignore", "test='ttest_ind' compared 1 pair")
+        row = compare_methods(_two_methods(constant, varying), test=test).iloc[0]
+    assert bool(row["significant"]) and np.isfinite(row["effect_size"])
+    if test == "welch":
+        # Against a constant, Welch's statistic is the one-sample test's
+        # against the constant group's mean.
+        one_sample = stats.ttest_1samp(varying, constant.mean()).pvalue
+        assert row["p_value"] == pytest.approx(one_sample)
+    if test == "wilcoxon":
+        assert row["p_value"] == pytest.approx(0.015625)
+
+
+def test_item_bootstrap_judges_rounding_against_the_scores():
+    """The per-item differences are judged constant, or zero, against the
+    size of the scores subtracted, not their own: differences of two systems
+    near 1e6 that are only float32 rounding read as no difference, and real
+    differences between scores below 1e-8 are resampled. `np.allclose` read
+    the first as a masked shift and the second as no difference."""
+    big = 1e6 + np.arange(30.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rounding = paired_item_bootstrap(
+            big, big * (1 + _EPS32 * (np.arange(30) % 2)), n_resamples=200
+        )
+    assert rounding[3] == 1.0
+    tiny = 1e-9 * np.linspace(1, 2, 30)
+    shifted = tiny + 1e-10 * np.random.default_rng(2).normal(size=30)
+    diff, lo, hi, p = paired_item_bootstrap(tiny + 3e-10, shifted, n_resamples=500)
+    assert lo < hi and 0.0 < p < 1.0
+
+
+def test_item_bootstrap_judges_each_item_at_its_own_scale():
+    """Review of the float32 tolerance: one scale for every item, the largest
+    score, let one item scored near 1e6 make the real differences of the
+    other 199 read as rounding (a zero-width interval and p = 1). Each item
+    is now judged against its own scores."""
+    rng = np.random.default_rng(0)
+    b = rng.uniform(1, 2, 200)
+    a = b + rng.uniform(0, 0.3, 200)
+    a[0] = b[0] = 1e6
+    diff, lo, hi, p = paired_item_bootstrap(a, b, n_resamples=2000)
+    assert lo < diff < hi and lo > 0.1 and p < 0.01
+
+
+@pytest.mark.parametrize("clustered", [False, True])
+def test_a_constant_difference_is_zero_only_where_every_item_rounds_to_it(
+    clustered,
+):
+    """Review of the float32 tolerance: a difference the same on every item
+    was judged zero against the mean of the items' scales, so one item
+    scored near 1e9 made a difference of 1 on 199 items scored near 2 read
+    as rounding (p = 1 and a zero-width interval). It is a constant nonzero
+    difference: the bootstrap warns and bounds nothing. A difference that is
+    rounding on every item, the one near 1e9 included, still reads as none."""
+    a = np.array([2.0] * 199 + [1e9 + 1])
+    b = np.array([1.0] * 199 + [1e9])
+    clusters = np.arange(200) // 2 if clustered else None
+    with pytest.warns(UserWarning, match="identical difference of 1"):
+        diff, lo, hi, p = paired_item_bootstrap(
+            a, b, n_resamples=200, clusters=clusters
+        )
+    assert diff == 1.0 and np.isnan(lo) and np.isnan(hi) and np.isnan(p)
+    near = np.array([2.0] * 199 + [1e9])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rounding = paired_item_bootstrap(
+            near * (1 + _EPS32), near, n_resamples=200, clusters=clusters
+        )
+    assert rounding[3] == 1.0
+
+
+def _rounding_pair(ulps, scales=None):
+    """Scores whose differences are ``ulps`` float32 ulps of ``scales``
+    (1 by default), each pair of scores of that size."""
+    ulps = np.asarray(ulps, dtype=float)
+    scales = np.ones_like(ulps) if scales is None else np.asarray(scales, float)
+    d = ulps * _EPS32 * scales
+    a = np.where(d >= 0, scales, scales + d)
+    b = np.where(d >= 0, scales - d, scales)
+    return a, b
+
+
+@pytest.mark.parametrize("clustered", [False, True])
+@pytest.mark.parametrize("first", [0, 3, -3])
+def test_rounding_differences_read_as_none_whatever_the_item_order(clustered, first):
+    """Review of the float32 tolerance: differences of 0, +3 and -3 float32
+    ulps are each rounding (within 4 of 0), but +3 and -3 are 6 apart.
+    Judged against the first item of the smallest scale, they were constant
+    with the 0 first (p = 1) and not with a +3 first, where the resampling
+    found them significant (p ~ 0.001). Each is rounding at its own scale,
+    so the pair reads as no difference in any order."""
+    ulps = [0.0] + [3.0] * 189 + [-3.0] * 10
+    ulps.remove(first)
+    ulps.insert(0, first)
+    a, b = _rounding_pair(ulps)
+    clusters = np.arange(200) // 2 if clustered else None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        diff, lo, hi, p = paired_item_bootstrap(
+            a, b, n_resamples=200, clusters=clusters
+        )
+    assert p == 1.0 and lo == hi == diff
+
+
+def _judged(d, scales):
+    """What the bootstrap's checks make of these per-item differences:
+    ``"none"`` (p = 1), ``"constant"`` (warned, NaN bounds) or
+    ``"resampled"``."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        done, _ = _bootstrap_prelude(d, float(d.mean()), None, None, 2, scales=scales)
+    if done is None:
+        return "resampled"
+    return "none" if done[3] == 1.0 else "constant"
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    items=st.lists(
+        st.tuples(st.integers(-9, 9), st.sampled_from([0.5, 1.0, 2.0, 1e6])),
+        min_size=2,
+        max_size=12,
+    ),
+    data=st.data(),
+)
+def test_the_bootstrap_judges_rounding_whatever_the_item_order(items, data):
+    """For any per-item differences of a few float32 ulps at mixed scales,
+    whether the bootstrap reads no difference, a constant one, or resamples
+    does not depend on the order of the items."""
+    ulps, scales = (np.array(column, dtype=float) for column in zip(*items))
+    a, b = _rounding_pair(ulps, scales)
+    order = np.array(data.draw(st.permutations(range(len(items)))))
+    d, size = a - b, np.maximum(np.abs(a), np.abs(b))
+    assert _judged(d, size) == _judged(d[order], size[order])
+
+
+def test_a_constant_infinite_method_gets_no_t_test_p_value():
+    """Review: a method scoring inf on every seed (a diverged loss) is
+    constant, and the t-tests' from-stats form gave it p = 0 against a varying
+    method, where scipy's own t-tests give NaN. They give NaN now, which
+    leaves the pair out of the correction family; a rank test still orders it.
+    No numpy warning leaks from the effect size."""
+    ds = _two_methods([np.inf] * 5, [1.0, 2.0, 3.0, 4.0, 5.0])
+    for test in ("welch", "ttest_ind"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            warnings.simplefilter("error", RuntimeWarning)
+            (row,) = compare_methods(ds, test=test).itertuples()
+        assert np.isnan(row.p_value) and np.isnan(row.effect_size), test
+        assert not row.significant
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        (row,) = compare_methods(ds, test="mannwhitney").itertuples()
+    assert 0.0 < row.p_value < 0.05
+
+
+def test_ttest_ind_warns_against_a_constant_method():
+    """Review: against a constant method ttest_ind pools a zero variance with
+    the other's, so its statistic is Welch's read at 2n - 2 degrees of freedom
+    instead of n - 1: at 3 seeds a nominal 5% test rejects a true null about
+    10.9% of the time. It warns once per call and names welch; welch does not."""
+    from scipy import stats as scipy_stats
+
+    rate = 2 * scipy_stats.t.sf(scipy_stats.t.isf(0.025, 4), 2)
+    assert f"{rate:.1%}" == "10.9%"
+    ds = xr.Dataset(
+        {
+            "m1": (("method", "seed"), [[0.5] * 3, [0.6, 0.7, 0.95]]),
+            "m2": (("method", "seed"), [[0.5] * 3, [0.6, 0.8, 0.9]]),
+        },
+        coords={"method": ["a", "b"], "seed": [0, 1, 2]},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="ttest_ind")
+    pooled = [str(w.message) for w in caught if "test='ttest_ind'" in str(w.message)]
+    assert pooled == [
+        "test='ttest_ind' compared 2 pair(s) of a method constant across seeds "
+        "with a varying one: it pools their variances as if equal, which a "
+        "constant method breaks, so at 3 seeds it rejects a true null about "
+        "10.9% of the time instead of 5%. Use test='welch' for such pairs."
+    ]
+    for test, data in (
+        ("welch", ds),
+        ("ttest_ind", _two_methods([1, 2, 3], [2, 4, 5])),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compare_methods(data, test=test)
+        assert not [w for w in caught if "pools their variances" in str(w.message)]
+
+
+def test_effect_sizes_judge_equal_means_to_float32_rounding():
+    """Review: `cohens_d` and `cohens_dz` decided between 0 and an infinite
+    effect with `np.isclose`'s 1e-8 absolute floor, unlike compare_methods:
+    two constant groups at 0 and 1e-9 had no effect. They use `_agree` now."""
+    big = 1e6 * (1 + _EPS32)
+    for effect in (cohens_d, cohens_dz):
+        assert effect([1e6] * 3, [big] * 3) == 0.0
+        assert effect([0.0] * 3, [1e-9] * 3) == float("-inf")
+        assert effect([1e-9] * 3, [0.0] * 3) == float("inf")
 
 
 def test_paired_test_reports_paired_effect_size():
@@ -448,26 +740,33 @@ def test_compare_methods_unknown_correction_raises():
         compare_methods(_three_method_ds(), correction="fdr_by")
 
 
-def test_incomplete_path_masks_constant_methods_too():
-    """Under allow_incomplete=True the zero-variance mask must be computed over
-    the COMPLETED seeds — a method constant across every completed seed has no
-    sampling distribution, and NaN-contaminated rows must not sneak it past the
-    mask into a reported significance."""
+def test_incomplete_path_judges_constancy_on_the_completed_seeds():
+    """Under allow_incomplete=True constancy is judged over the COMPLETED
+    seeds: a NaN row must not hide that two methods are constant, which would
+    sneak their pair past the mask into a reported significance. A constant
+    method against a varying one is tested as usual."""
     ds = xr.Dataset(
         {
             "acc": (
                 ("method", "seed"),
-                [[1.0, 1.0, 1.0, np.nan, 1.0], [2.0, 3.0, 4.0, np.nan, 5.0]],
+                [
+                    [1.0, 1.0, 1.0, np.nan, 1.0],
+                    [2.0, 2.0, 2.0, np.nan, 2.0],
+                    [2.0, 3.0, 4.0, np.nan, 5.0],
+                ],
             )
         },
-        coords={"method": ["det", "stoch"], "seed": [0, 1, 2, 3, 4]},
+        coords={"method": ["det", "det2", "stoch"], "seed": [0, 1, 2, 3, 4]},
         attrs={"mushin_failures": ["seed=3"]},
     )
     with pytest.warns(UserWarning):
-        row = compare_methods(ds, test="wilcoxon", allow_incomplete=True).iloc[0]
-    assert np.isnan(row["p_value"])
-    assert np.isnan(row["effect_size"])
-    assert not bool(row["significant"])
+        rows = compare_methods(ds, test="wilcoxon", allow_incomplete=True)
+    pairs = rows.set_index(["method_a", "method_b"])
+    masked = pairs.loc[("det", "det2")]
+    assert np.isnan(masked["p_value"]) and np.isnan(masked["effect_size"])
+    assert not bool(masked["significant"])
+    # Four paired differences of -1, -2, -3, -4: the exact Wilcoxon p.
+    assert pairs.loc[("det", "stoch"), "p_value"] == pytest.approx(0.125)
 
 
 def _constant_warnings(ds):
@@ -498,18 +797,21 @@ def test_the_constant_method_warning_counts_the_seeds_a_method_completed():
     )
     (message,) = _constant_warnings(ds)
     assert message.startswith(
-        "method 'det' produced identical scores across all 4-5 completed seeds:"
+        "method 'det' scored the same on all 4-5 completed seeds (to float32 "
+        "rounding) in every metric:"
     )
     complete = ds.fillna(1.0)
     (message,) = _constant_warnings(complete)
     assert message.startswith(
-        "method 'det' produced identical scores across all 5 seeds:"
+        "method 'det' scored the same on all 5 seeds (to float32 rounding) in "
+        "every metric:"
     )
 
 
 def test_a_method_with_too_few_completed_seeds_is_not_called_deterministic():
-    """Fewer than two completed seeds mask a method's comparisons as zero
-    spread does, but say nothing of the seed: the warning says which.
+    """Fewer than two completed seeds mask a method's comparisons (a pair is
+    judged on the seeds both completed), but say nothing of the seed: the
+    warning says which.
 
     Regression: a method that completed one seed of three was warned of as
     "identical scores across all 3 seeds: it is deterministic or ignores the
@@ -530,7 +832,9 @@ def test_a_method_with_too_few_completed_seeds_is_not_called_deterministic():
     (message,) = _constant_warnings(ds)
     assert message.startswith(
         "method 'sparse' completed fewer than two seeds in some metrics, and "
-        "scored the same on every seed it completed in the others:"
+        "scored the same on every seed it completed in the others (to float32 "
+        "rounding): where it completed fewer than two, a comparison involving "
+        "it has no sampling distribution and is masked"
     )
 
 
@@ -799,6 +1103,29 @@ def test_cluster_labels_reject_missing_values_of_any_dtype():
             np.arange(6.0),
             np.zeros(6),
             clusters=np.array([1, 1, None, 2, 2, 2], dtype=object),
+        )
+
+
+def test_a_nan_among_string_labels_is_refused():
+    """A list of strings with a NaN among them, as a pandas text column's
+    `tolist()` gives, became a string array, the NaN the label "nan": one
+    more group, never refused."""
+    import pandas as pd
+
+    labels = [f"p{i // 5}" for i in range(30)]
+    labels[7] = float("nan")
+    assert "nan" in np.asarray(labels).tolist()  # what the check used to read
+    for passed in (labels, tuple(labels), pd.Series(labels)):
+        with pytest.raises(ValueError, match="missing label"):
+            paired_item_bootstrap(
+                np.arange(30.0), np.zeros(30), clusters=passed, n_resamples=50
+            )
+    # and a list of datetime64 scalars with a NaT, which only the array holds
+    # as missing (None), is refused still
+    days = [np.datetime64("2020-01-01", "D")] * 29 + [np.datetime64("NaT", "D")]
+    with pytest.raises(ValueError, match="missing label"):
+        paired_item_bootstrap(
+            np.arange(30.0), np.zeros(30), clusters=days, n_resamples=50
         )
 
 

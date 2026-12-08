@@ -79,22 +79,28 @@ def load_from_checkpoint(
 ) -> nn.Module:
     """Load model weights.
 
+    The file is read with ``torch.load(..., weights_only=False)``, which
+    unpickles it and can run code in it: load only checkpoints you trust.
+
     Parameters
     ----------
     model : Module
         The PyTorch Module
 
     ckpt : Optional[Union[str, Path]]
-        The path to the file containing the model weights. If no path is provided
-        the model will not be updated.
+        The path to the file containing the model weights. A path that does
+        not exist is looked for under ``~/.torch/models`` too. If no path is
+        provided the model will not be updated.
 
     weights_key : Optional[str] (default: None)
         The key from the checkpoint file containing the model weights. When
         None, the checkpoint dict is loaded into ``model`` directly.
 
     weights_key_strip : Optional[str] (default: None)
-        A prefix to remove from each weight's key prior to loading. When None,
-        keys are used as-is.
+        A prefix such as ``"model"`` (or ``"model."``, the same): only the
+        weights whose key starts with ``model.`` are loaded, with ``model.``
+        removed from their key, and every other weight is left out. When
+        None, every weight is loaded under its own key.
 
     model_attr : Optional[str] (default: None)
         The attribute of ``model`` to load the weights into. When None, they
@@ -110,6 +116,15 @@ def load_from_checkpoint(
     ImportError
         When ``ckpt`` is given and torch is not installed: the `lightning`
         extra installs it (``pip install "mushin-py[lightning]"``).
+    FileNotFoundError
+        When ``ckpt`` exists neither as given nor under ``~/.torch/models``.
+    KeyError
+        When ``weights_key`` is not a key of the checkpoint.
+    AttributeError
+        When ``model`` has no attribute ``model_attr``.
+    RuntimeError
+        From ``load_state_dict``, when the weights loaded and the module's do
+        not match: a weight missing from either, or of another shape.
     """
     if ckpt is None:
         return model
@@ -119,7 +134,15 @@ def load_from_checkpoint(
 
     ckpt = Path(str(ckpt))
     if not ckpt.exists():
-        ckpt = Path.home() / ".torch" / "models" / ckpt
+        fallback = Path.home() / ".torch" / "models" / ckpt
+        if not fallback.exists():
+            # Said here, naming both places: torch.load would name only the
+            # fallback, a path the caller never gave.
+            raise FileNotFoundError(
+                f"checkpoint {str(ckpt)!r} not found, nor under ~/.torch/models "
+                f"({fallback})"
+            )
+        ckpt = fallback
     log.info(f"Loading model checkpoint from {ckpt}")
 
     # weights_only=False: these are trusted, self-produced checkpoints that may

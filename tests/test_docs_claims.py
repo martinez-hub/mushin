@@ -21,6 +21,7 @@ import warnings
 from pathlib import Path
 
 import pytest
+import xarray as xr
 
 from _separated import separated, underpowered_warnings
 from mushin.benchmark import compare_methods
@@ -236,6 +237,72 @@ def test_statistics_guide_quotes_the_warnings_the_code_emits():
         underpowered_warnings(compare_methods, separated(3, 6), alpha=ALPHA)[0],
     ]
     assert quoted == emitted
+
+
+def test_the_statistics_guide_gives_the_constant_tolerance_the_code_uses():
+    """The guide's "4 float32 epsilons" is the tolerance `_is_constant` uses."""
+    import numpy as np
+
+    from mushin.benchmark._stats import _FLOAT32_ULPS, _is_constant
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "at most 4 float32 epsilons of their largest magnitude" in text
+    eps = float(np.finfo(np.float32).eps)
+    assert _FLOAT32_ULPS == 4 * eps
+    assert _is_constant([1.0, 1.0 + 4 * eps]) and not _is_constant([1.0, 1.0 + 5 * eps])
+
+
+def test_the_statistics_guide_gives_ttest_inds_rate_against_a_constant_method():
+    """ "about 11% of the time at a nominal 5% over 3 seeds", as the warning
+    compare_methods emits computes it."""
+    import warnings
+
+    import xarray as xr
+
+    from mushin.benchmark import compare_methods
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "about 11% of the time at a nominal 5% over 3 seeds" in text
+    ds = xr.Dataset(
+        {"m": (("method", "seed"), [[0.5] * 3, [0.6, 0.7, 0.95]])},
+        coords={"method": ["a", "b"], "seed": [0, 1, 2]},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="ttest_ind", alpha=0.05)
+    (pooled,) = [str(w.message) for w in caught if "pools their" in str(w.message)]
+    assert "about 10.9% of the time instead of 5%" in pooled
+
+
+def test_the_statistics_guide_says_where_the_rank_tests_are_exact():
+    """The "Ties in the rank tests" section's example and sizes are what the
+    code computes: [0, 0] against [1, 2] is 0.22 by scipy's approximation and
+    1/3 by mushin's count, and the counts are exact up to 32 and 50 seeds."""
+    import math
+
+    from scipy import stats
+
+    from mushin.benchmark import compare_methods
+    from mushin.benchmark._stats import _EXACT_SPLITS, _WILCOXON_EXACT_SEEDS
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    assert "0.22 for `[0, 0]` against `[1, 2]`" in text
+    assert "the exact p-value is 1/3" in text
+    assert (
+        "`mannwhitney` is exact up to 32 seeds a method and `wilcoxon` up to 50" in text
+    )
+    assert f"{stats.mannwhitneyu([0, 0], [1, 2]).pvalue:.2f}" == "0.22"
+    ds = xr.Dataset(
+        {"m": (("method", "seed"), [[0.0, 0.0], [1.0, 2.0]])},
+        coords={"method": ["a", "b"], "seed": [0, 1]},
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # two seeds cannot reach alpha
+        rows = compare_methods(ds, test="mannwhitney")
+    assert rows["p_value"].iloc[0] == 1 / 3
+    # Mann-Whitney counts the splits of 2n seeds in int64: up to 32 a method.
+    assert math.comb(64, 32) < _EXACT_SPLITS <= math.comb(66, 33)
+    assert _WILCOXON_EXACT_SEEDS == 50
 
 
 # --- Other pages pinned to the code ------------------------------------------
@@ -570,6 +637,53 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         flat = " ".join(text.split())
         assert MENTION_RULE in flat, where
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
+
+
+def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
+    """The guide's worked case (`test_item_bootstrap_contradicts_seed_significance`
+    in tests/test_llm/test_compare.py, rebuilt here) quoted `item_p = 0.22`
+    and "~12% of resampled eval sets reverse the winner": `item_p` had moved
+    from 0.23 and the share had not. `item_p` is two-sided, so the share of
+    resamples that reverse the winner is half of it."""
+    import numpy as np
+
+    from mushin.llm import compare_llms
+
+    rng = np.random.default_rng(7)
+    n = 200
+    adv = rng.choice([1.0, -1.0], size=n, p=[0.55, 0.45])
+    base = rng.random(n)
+
+    def make(sign):
+        def system(inputs, seed):
+            r = np.random.default_rng(1000 + seed)
+            return [
+                float(base[i] + 0.5 * sign * adv[i] + 0.01 * r.standard_normal())
+                for i in inputs
+            ]
+
+        return system
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = compare_llms(
+            {"A": make(+1), "B": make(-1)},
+            data=[{"input": i, "reference": None} for i in range(n)],
+            metric=lambda o, r: o,
+            seeds=range(5),
+            test="welch",
+        )
+    row = res.comparisons.iloc[0]
+    flat = " ".join(
+        (ROOT / "docs" / "guides" / "llm.md").read_text(encoding="utf-8").split()
+    )
+    quoted = (
+        f"the seed test returns `p = {row['p_value']:.0e}` for a difference "
+        "whose item-level interval straddles 0 "
+        f"(`item_p = {row['item_p']:.2f}`, i.e. ~{round(50 * row['item_p'])}% of "
+        "resampled eval sets reverse the winner)"
+    )
+    assert quoted in flat, quoted
 
 
 def _hydra_idiom_sweep(seed: int = 0, lr: float = 0.1):

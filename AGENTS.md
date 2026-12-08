@@ -80,23 +80,6 @@ tried first until it is fixed, and its issue lists every
 `@reproduce_failure(...)` line. Run that
 profile with `--hypothesis-profile nightly -n auto` (pytest-xdist).
 
-Once a week, `.github/workflows/mutation.yml` runs mutmut over the core
-modules: it changes the code one small edit at a time and runs the tests that
-reach it, and an edit no test notices (a survivor) is a behaviour the suite
-does not pin. `scripts/mutation.py` holds its legs (the modules each mutates
-and the test files that judge them); a renamed test file fails
-`tests/test_mutation.py` until the leg names it. mutmut calls each mutated
-function through one stack frame more, so in a leg's test files an assertion
-about which file a warning names goes under
-`if not calls_are_trampolined():` (from `tests/_mutation_run.py`), or
-`tests/test_mutation.py` fails. It files a survivor only the week it first
-survives. To check a mutant by hand:
-
-```bash
-python scripts/mutation.py config <leg>
-uv run --extra eval --extra lightning --python 3.13 --with mutmut==<version in mutation.yml> mutmut run '<mutant name>'
-```
-
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
 
@@ -301,11 +284,13 @@ therefore does not cover these, and you should not claim it does.
 - **Patch-only Dependabot PRs merge themselves.**
   `.github/workflows/dependabot-auto-merge.yml` turns on auto-merge for a
   Dependabot PR whose largest bump is a patch, unless its `uv.lock` collapses a
-  package locked more than once, and the PR merges when `ci-ok` passes. Pushing
-  your own commit to a Dependabot PR turns auto-merge off, so it then merges
-  only when someone merges it. A merge made this way starts no workflows on
-  `main` (no CI run, no docs deploy); `.github/workflows/docs.yml` checks once
-  a day and deploys when the site is behind `main`.
+  package locked more than once or it edits `pyproject.toml` (Dependabot raises
+  floors there while the description differs from the last release's PyPI
+  summary; see `.github/dependabot.yml`), and the PR merges when `ci-ok`
+  passes. Pushing your own commit to a Dependabot PR turns auto-merge off, so
+  it then merges only when someone merges it. A merge made this way starts no
+  workflows on `main` (no CI run, no docs deploy); `.github/workflows/docs.yml`
+  checks once a day and deploys when the site is behind `main`.
 - **Public API** is the top-level `mushin` namespace plus the documented
   `mushin.workflows`, `mushin.benchmark` and `mushin.llm` symbols. Underscore
   modules are internal. The project is pre-1.0: a breaking change goes in a
