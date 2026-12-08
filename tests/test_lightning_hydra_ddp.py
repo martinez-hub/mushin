@@ -1062,35 +1062,27 @@ def test_a_child_ranks_task_ends_its_groups_threads(tmp_path):
     reason="torchrun's ranks over gloo were measured on Linux",
 )
 @pytest.mark.parametrize(
-    ("mode", "destroyed"),
-    [
-        ("ends", True),
-        ("fails", False),
-        ("fails_then_ends", True),
-        ("ends_then_fails", False),
-        ("fit_then_test", True),
-    ],
+    "mode", ["ends", "fails", "fails_then_ends", "ends_then_fails", "fit_then_test"]
 )
-def test_a_rank_torchrun_starts_destroys_its_group_as_it_exits(
-    tmp_path, mode, destroyed
-):
+def test_a_rank_torchrun_starts_destroys_its_group_as_it_exits(tmp_path, mode):
     """Each rank of a `HydraDDP` fit that torchrun starts (it creates the
     processes; mushin starts none) destroys its process group as its process
     exits (`launchers._destroy_group_at_exit`), not before: an `atexit` hook
     registered after the stage still finds the group, and one registered
-    before the Trainer, which runs after mushin's, finds it destroyed. Not
-    when the process's last stage raised, where the destroy could wait on a
-    collective a failed peer never finishes. Every stage of the process,
-    whether its Trainer's first or a later one's, runs in the group the
-    first formed.
+    before the Trainer, which runs after mushin's, finds it destroyed. So
+    too when the process's last stage raised and its task caught the error:
+    the rank exits 0. Every stage of the process, whether its Trainer's
+    first or a later one's, runs in the group the first formed.
 
     Regression: unreleased (#528): such a rank exited with its group alive,
     which can abort it ("terminate called without an active exception") or
     keep it from exiting, on Python 3.13 or earlier with a torch before
-    2.15. And each stage destroyed the group the one before it formed and
-    formed another, whose rendezvous could read the old group's addresses
-    from torchrun's store: the later stage failed at random, with gloo's
-    "Connection reset by peer" or "Connection refused"."""
+    2.15; and, in this fix's first version, after a stage that raised (the
+    `fails` mode aborted at the floors in #530's CI). And each stage
+    destroyed the group the one before it formed and formed another, whose
+    rendezvous could read the old group's addresses from torchrun's store:
+    the later stage failed at random, with gloo's "Connection reset by
+    peer" or "Connection refused"."""
     import subprocess
     import sys
 
@@ -1117,7 +1109,7 @@ def test_a_rank_torchrun_starts_destroys_its_group_as_it_exits(
         late = (tmp_path / f"late{rank}").read_text(encoding="utf-8")
         early = (tmp_path / f"early{rank}").read_text(encoding="utf-8")
         assert late == "True", done.stdout + done.stderr
-        assert early == repr(not destroyed), done.stdout + done.stderr
+        assert early == "False", done.stdout + done.stderr
         kept = (tmp_path / f"kept{rank}").read_text(encoding="utf-8")
         assert kept == "True", done.stdout + done.stderr
 

@@ -214,8 +214,9 @@ the first formed, as in plain Lightning. mushin destroys that group as the
 process exits, from an `atexit` hook it registers at the rank's first stage,
 so a hook of yours registered before that stage runs after mushin's and finds
 the group gone: register it after the first stage to use the group at exit.
-The group is left alone when the process's last stage raised, since a
-destroy could then wait on a collective a failed peer never finishes.
+It does so after a stage that raised too, so a task that catches a stage's
+error still ends cleanly; a collective left in flight then holds the exit
+until its peers' processes end, or until the group's timeout.
 
 None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
 T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs

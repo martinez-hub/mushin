@@ -794,7 +794,6 @@ def _strategy_set_up_on(path, monkeypatch, calls, setups=1):
     )
     monkeypatch.setattr(launchers.atexit, "register", calls.append)
     monkeypatch.setattr(launchers, "_AT_EXIT_PID", None)
-    monkeypatch.setattr(launchers, "_EXTERNAL_STAGE_FAILED", False)
     monkeypatch.setattr(launchers, "_rank_0_watch", lambda: lambda: True)
     for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
         monkeypatch.delenv(name, raising=False)
@@ -848,40 +847,43 @@ def test_an_external_rank_keeps_its_group_and_registers_its_destroy_once(
     assert launchers._AT_EXIT_PID == os.getpid()
 
 
-@pytest.mark.parametrize("path", ["rank 0", "child", "external"])
-def test_only_an_external_ranks_failed_stage_skips_its_exit_destroy(monkeypatch, path):
-    """A stage that raises on an external rank leaves its group to the
-    process's exit undestroyed (a destroy could wait on a collective a
-    failed peer never finishes), until a later stage of the process starts;
-    on the single-node path, which has no exit-time destroy, it marks
-    nothing."""
-    strategy = _strategy_set_up_on(path, monkeypatch, [])
+def test_an_external_ranks_failed_stage_still_destroys_its_group_at_exit(
+    monkeypatch,
+):
+    """A stage that raises on an external rank leaves the exit-time destroy
+    in place: the rank's exit code is what its launcher reports, and one
+    that exits with its group alive can abort.
+
+    Regression: unreleased (#530's min-versions run): the hook skipped the
+    destroy after a failed stage, and a torchrun rank whose task caught the
+    stage's error aborted at exit ("terminate called without an active
+    exception", -6)."""
+    calls = []
+    strategy = _strategy_set_up_on("external", monkeypatch, calls)
     strategy.on_exception(RuntimeError("the stage failed"))
-    assert launchers._EXTERNAL_STAGE_FAILED is (path == "external")
-    strategy.setup_environment()
-    assert launchers._EXTERNAL_STAGE_FAILED is False
+    assert calls == [launchers._destroy_group_at_exit]
+    launchers._destroy_group_at_exit()
+    assert calls == [launchers._destroy_group_at_exit, "destroyed"]
 
 
 @pytest.mark.parametrize(
-    ("pid", "failed", "initialized", "destroyed"),
+    ("pid", "initialized", "destroyed"),
     [
-        pytest.param("ours", False, True, True, id="destroys"),
-        pytest.param("parent", False, True, False, id="in-a-fork"),
-        pytest.param("ours", True, True, False, id="after-a-failed-stage"),
-        pytest.param("ours", False, False, False, id="no-group"),
+        pytest.param("ours", True, True, id="destroys"),
+        pytest.param("parent", True, False, id="in-a-fork"),
+        pytest.param("ours", False, False, id="no-group"),
     ],
 )
 def test_the_exit_destroy_runs_only_in_its_process_with_a_group_to_destroy(
-    monkeypatch, pid, failed, initialized, destroyed
+    monkeypatch, pid, initialized, destroyed
 ):
     """`_destroy_group_at_exit` destroys the group in the process that
-    registered it, after a stage that did not raise, if a group is there;
-    a fork, which inherits the hook, leaves its parent's group alone."""
+    registered it, if a group is there; a fork, which inherits the hook,
+    leaves its parent's group alone."""
     calls = []
     monkeypatch.setattr(
         launchers, "_AT_EXIT_PID", os.getpid() if pid == "ours" else os.getpid() + 1
     )
-    monkeypatch.setattr(launchers, "_EXTERNAL_STAGE_FAILED", failed)
     monkeypatch.setattr(launchers.distributed, "is_initialized", lambda: initialized)
     monkeypatch.setattr(
         launchers.distributed,

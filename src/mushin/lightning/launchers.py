@@ -159,11 +159,6 @@ def _destroy_rank_group() -> None:
 # registers it once and a fork of it, which inherits the hook, leaves the
 # group to its parent.
 _AT_EXIT_PID: int | None = None
-# Whether the last stage an externally launched rank of this process ran
-# raised: the exit-time destroy then leaves the group alone. Process-wide,
-# not the strategy's (whose flag `teardown` resets): such a rank keeps one
-# group across its stages and Trainers, and the last stage decides.
-_EXTERNAL_STAGE_FAILED = False
 
 
 def _destroy_group_at_exit() -> None:
@@ -181,11 +176,17 @@ def _destroy_group_at_exit() -> None:
     Registered once per process, as the strategy first sets up on such a
     rank (`_HydraReattachMixin.setup_environment`), so a hook the user
     registers later runs first, with the group whole; one registered before
-    the first stage runs after it, and finds the group gone. Not after a
-    stage that raised (`_EXTERNAL_STAGE_FAILED`), where the destroy could
-    wait on a collective a failed peer never finishes, for up to the
-    group's timeout; nor in a fork of the process that registered it."""
-    if os.getpid() != _AT_EXIT_PID or _EXTERNAL_STAGE_FAILED:
+    the first stage runs after it, and finds the group gone. Not in a fork
+    of the process that registered it.
+
+    After a stage that raised too, unlike a rank mushin starts (whose
+    failure rank 0 has already taken, and whose process it kills): such a
+    rank's exit code is what its launcher reports, and a task that caught
+    the stage's error and ended still aborted at exit with its group alive
+    (torchrun over gloo at the floors). The destroy waits only on a
+    collective still in flight, which ends as its peers' processes do
+    (their sockets close), or at the group's timeout."""
+    if os.getpid() != _AT_EXIT_PID:
         return
     if distributed.is_available() and distributed.is_initialized():
         distributed.destroy_process_group()
@@ -962,25 +963,21 @@ class _HydraReattachMixin:
     _rank_0_lives: Callable[[], bool] | None = None
 
     def setup_environment(self) -> None:
-        global _EXTERNAL_STAGE_FAILED
         if CHILD_RANK_ENV in os.environ:
             self._rank_0_lives = _rank_0_watch()
         # A rank the launcher (torchrun, SLURM) started, not one of the
         # single-node path's: its group is destroyed as its process exits.
+        # It keeps a group an earlier stage formed, as Lightning does
+        # (`_init_dist_connection` returns early): the launcher started this
+        # process into one world, so that group is this stage's too.
+        # Destroyed and formed again, the new group ran its rendezvous over
+        # the keys the old one left in the store (torch gives it the old
+        # group's name, and the store prefix with it; torchrun's agent store
+        # outlives every group), and a rank could take the old group's
+        # addresses: the second stage failed, at random, with gloo's
+        # "Connection reset by peer" or "Connection refused".
         external = not self._ends_stage_with_rank_0()
-        if external:
-            # It keeps a group an earlier stage formed, as Lightning does
-            # (`_init_dist_connection` returns early): the launcher started
-            # this process into one world, so that group is this stage's
-            # too. Destroyed and formed again, the new group ran its
-            # rendezvous over the keys the old one left in the store (torch
-            # gives it the old group's name, and the store prefix with it;
-            # torchrun's agent store outlives every group), and a rank could
-            # take the old group's addresses: the second stage failed, at
-            # random, with gloo's "Connection reset by peer" or "Connection
-            # refused".
-            _EXTERNAL_STAGE_FAILED = False
-        else:
+        if not external:
             _setup_environment()
         # Validate BEFORE super().setup_environment(): that is where Lightning
         # initializes the process group / rendezvous, which is exactly what
@@ -1011,10 +1008,7 @@ class _HydraReattachMixin:
         0's module."""
 
     def on_exception(self, exception: BaseException) -> None:
-        global _EXTERNAL_STAGE_FAILED
         self._stage_failed = True
-        if not self._ends_stage_with_rank_0():
-            _EXTERNAL_STAGE_FAILED = True
         super().on_exception(exception)
 
     def _end_stage_together(self, ours: "_HydraReattachLauncher | None") -> None:
