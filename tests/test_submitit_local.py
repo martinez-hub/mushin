@@ -432,11 +432,23 @@ def test_both_spellings_run_on_mushins_launcher(tmp_path, raw):
 
 def test_a_resume_reuses_a_sweep_the_plugins_launcher_ran(tmp_path, monkeypatch):
     """A 0.19 sweep ran on the plugin's launcher; resuming it here reuses it."""
+    from submitit.local import local
+
     import mushin.workflows as workflows
+    from hydra_plugins.mushin_submitit import launcher
 
     wd = str(tmp_path / "s")
     with monkeypatch.context() as m:
         m.setattr(workflows, "_route_to_mushin_launchers", lambda o: o)
+        # The plugin's launcher starts each job's controller as submitit
+        # does, before the folder its log goes in is made, and on a loaded
+        # machine the controller dies of it (#471; macOS 3.13 in CI). Its
+        # jobs here start theirs as mushin's launcher does, which makes that
+        # folder first: the sweep is still the plugin's launcher's, written
+        # as it writes one.
+        mine = launcher._local_executor()
+        if mine is not None:
+            m.setattr(local.LocalExecutor, "_submit_command", mine._submit_command)
         first = tasks.record_pid.run(seed=multirun([0, 1]), working_dir=wd, **LOCAL)
     assert "hydra_submitit_launcher" in (tmp_path / "s/0/.hydra/hydra.yaml").read_text()
     again = tasks.record_pid.run(
