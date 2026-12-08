@@ -1,5 +1,6 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
+import json
 import os
 
 import pytest
@@ -128,6 +129,82 @@ def test_raises_when_cuda_already_initialized(monkeypatch):
     assert "CUDA_VISIBLE_DEVICES" in str(info.value)  # the variable, as spelled
     # nothing was changed before the raise
     assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+
+def test_a_sweep_task_pins_its_gpu_first_on_a_gpu_node(tmp_path, monkeypatch):
+    """The packing guide's pattern, a task that calls pin_gpu_round_robin
+    before any CUDA use, runs on a GPU node: nothing mushin does before the
+    task (its provenance record included) initializes CUDA.
+
+    Regression: the record written before each task read cuDNN's version,
+    which a recent torch takes only after asking every device for its
+    compute capability, initializing CUDA; pin_gpu_round_robin then raised
+    in every job, and no cell ran."""
+    import torch
+
+    import mushin._packing as packing
+    from mushin import _provenance, multirun
+    from mushin._packing import pin_gpu_round_robin
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    # A GPU node, as torch sees one: the first query that reaches a device
+    # initializes CUDA, and cuDNN asks every device before its version.
+    cuda = {"initialized": False}
+
+    def reach_device(answer):
+        def query(*args):
+            cuda["initialized"] = True
+            return answer
+
+        return query
+
+    def cudnn_version():
+        if torch.cuda.is_available():
+            torch.cuda.get_device_capability(0)
+        return 91000
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: cuda["initialized"])
+    monkeypatch.setattr(torch.cuda, "is_available", reach_device(True))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", reach_device((9, 0)))
+    monkeypatch.setattr(torch.cuda, "get_device_name", reach_device("NVIDIA H100"))
+    monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.cudnn, "version", cudnn_version)
+    monkeypatch.setattr(
+        torch.backends.mps, "is_available", lambda: False, raising=False
+    )
+    monkeypatch.setattr(_provenance, "_ACCELERATOR_SEEN", {})
+    _unset_visible_devices(monkeypatch)
+    pinned = []
+
+    class Packed(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x=0):
+            pinned.append(pin_gpu_round_robin(num_gpus=2))
+            # Each job in a fresh process, as the guide requires: this test's
+            # jobs share one, so the pin is undone once it is read, and the
+            # process forgets the cell, as the next job's fresh one would
+            # (`pin_gpu_round_robin` refuses a second cell of one process
+            # with torch imported). `_fresh_process_state` restores both.
+            del os.environ["CUDA_VISIBLE_DEVICES"]
+            packing._PINNED = packing._ALLOCATION = None
+            packing._CELLS_STARTED = 0
+            return dict(v=float(x))
+
+    wf = Packed()
+    wf.run(x=multirun([0, 1]), working_dir=str(tmp_path), on_error="raise")
+    assert pinned == [0, 1]
+    assert wf.to_xarray()["v"].values.tolist() == [0.0, 1.0]
+    assert not cuda["initialized"]
+    # Each cell's record says what its process saw: no device, and no cuDNN
+    # version, which waits for the task to initialize CUDA.
+    records = sorted(tmp_path.rglob("mushin_provenance.json"))
+    assert len(records) == 2
+    for record in records:
+        assert json.loads(record.read_text())["accelerator"] == {
+            "cuda": torch.version.cuda,
+            "cudnn": None,
+            "device": None,
+        }
 
 
 def test_indexes_into_existing_allocation(monkeypatch):

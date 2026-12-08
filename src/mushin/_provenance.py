@@ -214,11 +214,12 @@ def _accelerator() -> dict | None:
     """Accelerator identity: the part of GPU numerics the torch wheel version
     alone cannot reconstruct: CUDA/cuDNN build + device name on NVIDIA, the MPS
     device on Apple Silicon. ``None`` (not recorded) in a process that has not
-    imported torch. With torch loaded, ``cuda`` and ``cudnn`` are the wheel's
-    build (None on a CPU-only build) and ``device`` is None until the task
-    initializes CUDA, unless MPS is available. Makes no ``torch.cuda`` call
-    unless the task already initialized CUDA: the device is named once the
-    task has (the cuDNN version is a library constant, read without one).
+    imported torch. With torch loaded, ``cuda`` is the wheel's build (None on
+    a CPU-only build), and ``cudnn`` and ``device`` are None until the task
+    initializes CUDA (``device`` names MPS when it is available). Makes no
+    ``torch.cuda`` call, directly or through torch, unless the task already
+    initialized CUDA: such a call before the task fixes the process's visible
+    devices, so ``pin_gpu_round_robin`` at the top of the task raises.
 
     A query that raises leaves its field None and adds ``error``, naming
     each field that failed and why (``"cudnn: RuntimeError: ..."``), so a
@@ -237,6 +238,14 @@ def _accelerator() -> dict | None:
     errors = []
 
     def cudnn():
+        # Not before the task has initialized CUDA, as for the device below:
+        # a recent torch's `cudnn.version()` first checks the compute
+        # capability of every visible device (`torch.cuda.is_available()`,
+        # then `get_device_capability`), which initializes CUDA. The record
+        # written before the task did so on any GPU node, so
+        # `pin_gpu_round_robin` at the top of the task raised in every job.
+        if not _cuda_initialized(torch):
+            return None
         backend = torch.backends.cudnn
         # The version is the library's: a mismatch between the cuDNN torch was
         # built with and the one loaded raises RuntimeError here.
