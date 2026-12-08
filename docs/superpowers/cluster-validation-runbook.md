@@ -144,16 +144,19 @@ uv run --extra eval pytest tests/test_lightning_hydra_ddp.py \
 - `test_a_slower_rank_ends_its_stage_before_it_is_reaped` and the other
   stage-end tests take seconds, not a 60 s stall, and none fails with
   "was killed" or "still being destroyed": rank 0 destroys its group
-  alongside the reap, so a rank's exit-time NCCL destroy does not wait on it.
-- On torch 2.7 or later (check `torch.__version__`; this item needs it),
-  `test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell`
+  alongside the reap, so a rank's NCCL destroy, as its stage returns, does
+  not wait on it.
+- `test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell`
   fails cell 0 within seconds (mushin's observer aborts rank 0's NCCL
   communicators through the public `ProcessGroup.abort`, so the pending
   all-reduce raises) and runs cell 1, with the pytest process alive
-  throughout. An older torch has no public abort, which rank 0 warns of
-  once: there rank 0 is released only by NCCL's timeout (30 s in the test),
-  whose watchdog may end the pytest process. That is the documented limit,
-  not a failure of this check; report the version.
+  throughout.
+- `test_a_stages_end_hooks_run_on_every_rank_in_its_group` (both cases, an
+  all-gather and a barrier in an end hook) passes over NCCL, and each child
+  rank's output has no "process group has NOT been destroyed" warning: a
+  child destroys its group as its stage returns, which over NCCL flushes the
+  end hook's last collective, and exits with code 0 well inside the reap's
+  60 s bound.
 - `test_a_rank_0_that_ends_its_stage_late_does_not_time_the_others_out` and
   `test_a_rank_that_fails_mid_stage_fails_its_cell_and_the_sweep_goes_on`
   pass with no process killed by NCCL's watchdog.

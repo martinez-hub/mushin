@@ -642,6 +642,41 @@ def test_bare_two_tuple_is_an_input_not_split_into_reference():
     assert refs == [None, "y"]
 
 
+@pytest.mark.parametrize("kind", ["DictConfig", "MappingProxyType", "UserDict"])
+def test_an_example_may_be_any_mapping(kind):
+    """Regression: only a ``dict`` was read as an ``{"input", "reference"}``
+    example. Examples written in a Hydra config (OmegaConf ``DictConfig``s)
+    or any other mapping were taken as bare inputs: the system got the whole
+    mapping and every reference was None, so a perfect system scored 0."""
+    import types
+    from collections import UserDict
+
+    from omegaconf import OmegaConf
+
+    plain = [{"input": i, "reference": "even" if i % 2 else "odd"} for i in range(8)]
+    make = {
+        "DictConfig": lambda: list(OmegaConf.create(plain)),
+        "MappingProxyType": lambda: [types.MappingProxyType(d) for d in plain],
+        "UserDict": lambda: [UserDict(d) for d in plain],
+    }[kind]
+    received = []
+
+    def perfect(inputs, seed):
+        received.extend(inputs)
+        return ["even" if x % 2 else "odd" for x in inputs]
+
+    def exact_match(output, reference):
+        return float(output == reference)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a constant system warns
+        result = compare_llms(
+            {"perfect": perfect}, make(), exact_match, seeds=range(2), item_bootstrap=0
+        )
+    assert received[:8] == list(range(8))  # the inputs, not the mappings
+    assert float(result.data["score"].mean()) == 1.0
+
+
 def test_metric_failure_reraise_survives_multi_arg_exceptions():
     """The 'metric failed on example i' re-raise must not itself crash when the
     original exception type has a multi-arg constructor (UnicodeDecodeError et

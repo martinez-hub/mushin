@@ -1120,7 +1120,12 @@ def test_a_child_rank_sets_rank_0s_sys_path_before_it_imports_anything(
     lines = [x for x in done.stdout.splitlines() if x.startswith("PROBE ")]
     assert lines, done.stdout + done.stderr
     child_path, child_mushin, name, spec, args = json.loads(lines[0][len("PROBE ") :])
-    assert child_path == path
+    # Rank 0's sys.path, whole and in its order, then only what an import
+    # appended after the prelude set it: `torch.distributed.nn.jit.instantiator`
+    # appends a temporary dir of its own as it is imported, which importing
+    # `mushin.lightning` reaches on Lightning 2.4 with torch 2.8 (the floors).
+    assert child_path[: len(path)] == path
+    assert str(job) not in child_path[len(path) :]
     assert Path(child_mushin).parent == copy / "mushin"
     assert (name, spec, args) == (
         "__main__",
@@ -2238,38 +2243,21 @@ def test_mushins_observer_stops_the_stage_never_this_process(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("backend", "public_abort", "aborted"),
-    [
-        ("nccl", True, True),
-        ("nccl", False, False),
-        ("gloo", True, False),
-        ("gloo", False, False),
-    ],
-    ids=["nccl", "nccl-torch-before-2.7", "gloo", "gloo-torch-before-2.7"],
+    ("backend", "aborted"), [("nccl", True), ("gloo", False)], ids=["nccl", "gloo"]
 )
-def test_rank_0s_group_is_aborted_over_nccl_only(
-    monkeypatch, backend, public_abort, aborted
-):
+def test_rank_0s_group_is_aborted_over_nccl_only(monkeypatch, backend, aborted):
     """Aborting rank 0's group (so that a collective it waits in raises at
-    once) goes through the public `ProcessGroup.abort`, over NCCL; where the
-    installed torch has none (before 2.7) nothing is called (no private
-    call), and that is the case rank 0 warns of; over gloo, whose abort
-    interrupts nothing pending, neither, and no warning."""
+    once) goes through the public `ProcessGroup.abort`, over NCCL; over
+    gloo, whose abort interrupts nothing pending, nothing is called."""
+    import types
+
     import mushin.lightning.launchers as L
 
     calls = []
 
     class _World:
-        if public_abort:
-
-            def abort(self):
-                calls.append("abort")
-        else:
-            # What an older torch has instead: private, and never called.
-            def _shutdown(self):
-                calls.append("_shutdown")
-
-    import types
+        def abort(self):
+            calls.append("abort")
 
     # torch.distributed as the launcher sees it, with a group of ``backend``.
     monkeypatch.setattr(
@@ -2284,9 +2272,6 @@ def test_rank_0s_group_is_aborted_over_nccl_only(
     )
     L._abort_rank_0_group()
     assert calls == (["abort"] if aborted else [])
-    # Rank 0 says, once, that it cannot abort an NCCL group, and only then.
-    expected = backend == "nccl" and not public_abort
-    assert L._nccl_without_public_abort() is expected
 
 
 @pytest.mark.parametrize("how", ["reported", "exited", "observed", "timed-out"])

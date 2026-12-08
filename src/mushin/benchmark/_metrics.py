@@ -80,23 +80,20 @@ def _warn_deprecated(task: str) -> None:
 def classification_battery(
     num_classes: int, ignore_index: int | None = None
 ) -> dict[str, Metric]:
-    """The standard multiclass classification battery. ``ignore_index`` is
-    accepted for a uniform task interface but is not applied here (the battery's
-    AUROC/ECE do not support it)."""
-    if ignore_index is not None:
-        warnings.warn(
-            "ignore_index is not applied to the classification battery "
-            "(its AUROC/ECE do not support it); it is ignored.",
-            UserWarning,
-            stacklevel=2,
-        )
+    """The standard multiclass classification battery. Every metric leaves
+    out the samples whose target is ``ignore_index`` (a void or unlabeled
+    class), as it would score the rest alone."""
+    # Each of the six takes `ignore_index` (AUROC and ECE too, since
+    # torchmetrics 0.11, below the >= 1.0 floor). It was once accepted and
+    # not applied, with a warning that said AUROC and ECE could not take it.
+    kw = {"num_classes": num_classes, "ignore_index": ignore_index}
     return {
-        "accuracy": MulticlassAccuracy(num_classes=num_classes, average="micro"),
-        "f1": MulticlassF1Score(num_classes=num_classes, average="macro"),
-        "precision": MulticlassPrecision(num_classes=num_classes, average="macro"),
-        "recall": MulticlassRecall(num_classes=num_classes, average="macro"),
-        "auroc": MulticlassAUROC(num_classes=num_classes),
-        "ece": MulticlassCalibrationError(num_classes=num_classes),
+        "accuracy": MulticlassAccuracy(average="micro", **kw),
+        "f1": MulticlassF1Score(average="macro", **kw),
+        "precision": MulticlassPrecision(average="macro", **kw),
+        "recall": MulticlassRecall(average="macro", **kw),
+        "auroc": MulticlassAUROC(**kw),
+        "ece": MulticlassCalibrationError(**kw),
     }
 
 
@@ -407,9 +404,10 @@ def image_quality_battery(
     ``ignore_index`` are accepted for the uniform interface but unused. Images are
     ``(N, C, H, W)``; ``data_range=1.0`` assumes inputs in ``[0, 1]`` and
     ``LearnedPerceptualImagePatchSimilarity(normalize=True)`` accepts that range.
-    Note ``ms_ssim`` requires ``H, W > 160`` (torchmetrics default 5 scales / kernel
-    11); for smaller images drop ``ms_ssim`` or pass a custom
-    ``MultiScaleStructuralSimilarityIndexMeasure`` with fewer ``betas``.
+    Note ``ms_ssim`` requires ``H, W >= 176`` (torchmetrics' default 5 scales and
+    kernel 11 need ``H // 16 > 10``); for smaller images drop ``ms_ssim`` or pass
+    a custom ``MultiScaleStructuralSimilarityIndexMeasure`` with fewer
+    ``betas``.
 
     Deprecated since 0.22 and removed in 0.23, with the built-in
     ``"image_quality"`` task and the ``image`` extra: build the torchmetrics

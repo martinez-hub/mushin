@@ -106,11 +106,45 @@ def _destroy_launched_process_group(cluster_environment: Any) -> None:
     `_setup_environment` destroys a stale group when the next job starts;
     this does it when the job ends. Under an external
     launcher (SLURM, torchrun) every rank is a process of its own, which
-    the scheduler ends, and the group is theirs."""
+    the scheduler ends, and the group is theirs. From torch 2.8 (the
+    floor) the destroy lets go of the GIL while it joins the group's
+    threads, so one that waits (a worker that needs the GIL to free a
+    tensor, `_destroy_rank_group`) holds up only the thread it runs in:
+    an older torch held the GIL there, and a worker that needed it
+    deadlocked the destroy, and with it every thread of the driver."""
     if cluster_environment is not None and (
         cluster_environment.creates_processes_externally
     ):
         return
+    if distributed.is_available() and distributed.is_initialized():
+        distributed.destroy_process_group()
+
+
+def _destroy_rank_group() -> None:
+    """Destroy a child rank's process groups once its stage has returned,
+    before its process exits (`_pl_main.task`): the shutdown torch asks of
+    every rank. One that exits with its group alive can fail after its
+    stage ended on every rank. A group's worker thread (gloo's) that
+    releases a finished collective whose tensor's Python object C++ then
+    owns (Python dropped the tensor while the collective held it) takes the
+    GIL to free that object, and one that gets it once the interpreter has
+    begun to shut down is ended by Python (3.13 and earlier) inside a C++
+    destructor: the rank aborts ("terminate called without an active
+    exception", exit code -6), or, on torch 2.10 to 2.13, never exits,
+    until rank 0's reap kills it at its bound. Either fails the stage. The
+    destroy joins those threads while the interpreter still runs, letting
+    go of the GIL as it waits, from torch 2.8 (the floor; an older torch
+    held it, and deadlocked on such a worker). Over NCCL it is the graceful
+    shutdown, which lets an end hook's last collective (returned once
+    queued) finish, where an abort could leave rank 0 waiting on its half.
+    It destroys every group, the user's own too, in the order torch gives
+    every rank.
+
+    Only after a stage that returned: one that raised has failed the stage
+    already (its failed key, its exit code), and a destroy then could wait
+    out a collective that a dead peer never finishes (gloo's join of its
+    worker, NCCL's flush), keeping the rank from the exit by which rank 0
+    learns of the failure."""
     if distributed.is_available() and distributed.is_initialized():
         distributed.destroy_process_group()
 
@@ -898,12 +932,6 @@ class _HydraReattachMixin:
             if not (distributed.is_available() and distributed.is_initialized()):
                 _put_back_group_count(count)
             raise
-        # The group is up: on rank 0 of the single-node path, whose observer
-        # aborts an NCCL group when a rank fails, say once if it cannot.
-        if isinstance(self.launcher, _HydraReattachLauncher) and (
-            _nccl_without_public_abort()
-        ):
-            _warn_no_nccl_abort_once()
 
     def _before_process_group(self) -> None:
         """What the strategy settles once this rank's place in the world is
@@ -1090,17 +1118,12 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     reaps the ranks it started once the stage has returned: a rank that
     does not end cleanly (fails, crashes at exit, does not exit) fails the
     stage, and mushin kills rank 0's process (a sweep's driver) for no
-    rank's failure. Over NCCL on a torch before 2.7, which has no public
-    `ProcessGroup.abort`, a rank that fails while rank 0 waits in a
-    collective releases rank 0 only at NCCL's timeout, whose watchdog may
-    end its process (rank 0 says so once): there, run such sweeps under a
-    submitit launcher, where each cell is a process of its own. A rank that
-    fails before it joins the process group leaves rank 0 in the group's
-    rendezvous until the strategy's `timeout` (rank 0 says so at once); the
-    other ranks take rank 0's sys.path, whole and in its order, before they
-    import anything else, so they import what it imports. A `PYTHONUTF8`
-    in the environment they inherit decides their UTF-8 mode; where there
-    is none, they run in rank 0's, on or off.
+    rank's failure. A rank that fails before it joins the process group
+    leaves rank 0 in the group's rendezvous until the strategy's `timeout`
+    (rank 0 says so at once); the other ranks take rank 0's sys.path, whole
+    and in its order, before they import anything else, so they import what
+    it imports. A `PYTHONUTF8` in the environment they inherit decides their
+    UTF-8 mode; where there is none, they run in rank 0's, on or off.
     The strategy's `timeout` (Lightning's default is 30 minutes) bounds how
     far behind rank 0 another rank may end its stage, not the other way
     round: raise it for a long, uneven predict, whose ranks get unequal
@@ -1221,12 +1244,7 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
     ends as under ``HydraDDP``: every rank together, at a closing step at
     which rank 0's wait for the others is bounded by the strategy's
     ``timeout`` (Lightning's default is 30 minutes), and a rank that does
-    not end cleanly fails it, without killing rank 0's process. Over NCCL
-    on a torch before 2.7, which has no public ``ProcessGroup.abort``, a
-    rank that fails while rank 0 waits in a collective releases rank 0 only
-    at NCCL's timeout, whose watchdog may end its process: there, run such
-    sweeps under a submitit launcher, where each cell is a process of its
-    own.
+    not end cleanly fails it, without killing rank 0's process.
 
     On a single node, a Trainer runs one stage: a second (``fit`` then
     ``test``) raises a ``RuntimeError`` before it starts any rank. After the
@@ -1295,64 +1313,22 @@ class HydraFSDP(_HydraReattachMixin, FSDPStrategy):
 
 
 def _nccl_group_abort() -> Callable[[], None] | None:
-    """The public abort of this rank's process group when it is an NCCL one:
-    `ProcessGroup.abort` (torch 2.7 and later). None over another backend,
-    with no group, or on an older torch, which has no public one (only
-    private calls: `ProcessGroupNCCL._shutdown`, a 2.6 backend-class
-    `abort`, which mushin does not reach for)."""
+    """The public abort of this rank's process group when it is an NCCL one
+    (`ProcessGroup.abort`). None over another backend, or with no group."""
     if not (distributed.is_available() and distributed.is_initialized()):
         return None
     if distributed.get_backend() != "nccl":
         return None
-    return getattr(distributed.group.WORLD, "abort", None)
-
-
-def _nccl_without_public_abort() -> bool:
-    """Whether this rank's process group is an NCCL one that the installed
-    torch gives no public way to abort (before 2.7)."""
-    return (
-        distributed.is_available()
-        and distributed.is_initialized()
-        and distributed.get_backend() == "nccl"
-        and getattr(distributed.group.WORLD, "abort", None) is None
-    )
-
-
-# Whether this process has said that its torch cannot abort an NCCL group.
-_WARNED_NO_NCCL_ABORT = False
-
-
-def _warn_no_nccl_abort_once() -> None:
-    """Say, once per process, what an NCCL group mushin cannot abort means
-    for a rank failing mid-collective, and what lifts it."""
-    global _WARNED_NO_NCCL_ABORT
-    if _WARNED_NO_NCCL_ABORT:
-        return
-    _WARNED_NO_NCCL_ABORT = True
-    from .._console import warn_best_effort
-
-    warn_best_effort(
-        "HydraDDP/HydraFSDP: this torch has no public `ProcessGroup.abort` "
-        "(torch 2.7 and later have one), so when a rank fails while rank 0 "
-        "waits for it in an NCCL collective, rank 0 is released only by "
-        "NCCL's timeout, whose watchdog may end rank 0's process: under a "
-        "launcher that runs jobs in it (Hydra's basic one), the sweep's "
-        "driver. torch 2.7 or later lifts this; on this torch, run such a "
-        "sweep under a submitit launcher, where each cell is a process of "
-        "its own, so that such an end takes one job, not the sweep."
-    )
+    return distributed.group.WORLD.abort
 
 
 def _abort_rank_0_group() -> None:
     """Abort this rank's NCCL communicators, so that a collective it waits
     in for a rank that has died raises at once instead of waiting out
-    NCCL's timeout. Through the public `ProcessGroup.abort` only (torch 2.7
-    and later); an older torch has none, the collective then fails at
-    NCCL's own timeout, and rank 0 said so once as its stage started
-    (`_warn_no_nccl_abort_once`). Not over gloo, whose `abort` interrupts
-    nothing pending: there a peer's death fails a collective by itself, at
-    once over gloo's TCP transport (Linux), and at the strategy's
-    ``timeout`` over its libuv one (Windows, macOS)."""
+    NCCL's timeout, through the public `ProcessGroup.abort`. Not over gloo,
+    whose `abort` interrupts nothing pending: there a peer's death fails a
+    collective by itself, at once over gloo's TCP transport (Linux), and at
+    the strategy's ``timeout`` over its libuv one (Windows, macOS)."""
     abort = _nccl_group_abort()
     if abort is not None:
         abort()
@@ -1618,10 +1594,12 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
 
         The group's destroy runs in a thread of its own alongside the reap,
         then is joined within `_DESTROY_TIMEOUT` past it: over NCCL a child's
-        exit can wait in its own destroy for rank 0's, which waiting for the
-        child first would never start, and destroying first would wait for a
-        child that has not begun its own. A destroy still running then is
-        named as a stuck rank is.
+        destroy, as its stage returns (`_destroy_rank_group`), can wait for
+        rank 0's, which waiting for the child first would never start, and
+        destroying first would wait for a child that has not begun its own.
+        A destroy still running then is named as a stuck rank is; it holds
+        no GIL as it waits (`_destroy_launched_process_group`), so the join's
+        bound holds.
 
         After a stage that ended (every rank passed its closing step and
         ran its end hooks), the children get `_RANK_EXIT_TIMEOUT` seconds in

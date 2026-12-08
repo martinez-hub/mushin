@@ -180,6 +180,26 @@ def test_llms_txt_lists_every_extra():
     assert '`pip install "mushin-py[eval]"`' in _llms_txt()
 
 
+def test_the_documented_torch_floor_is_pyprojects():
+    """llms.txt and the install page's support table name the torch floor
+    pyproject.toml declares, in the core and the `lightning` extra alike."""
+    project = _pyproject()["project"]
+    floors = {
+        re.fullmatch(r"torch >= (\d+\.\d+)\.\d+", dep)[1]
+        for dep in (
+            *project["dependencies"],
+            *project["optional-dependencies"]["lightning"],
+        )
+        if dep.startswith("torch ")
+    }
+    assert len(floors) == 1, floors
+    (floor,) = floors
+    assert f"installs torch (>= {floor};" in _llms_txt()
+    install = (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
+    assert f"| ≥ {floor} (" in install
+    assert f"requires torch ≥ {floor} and" in install
+
+
 def test_llms_txt_example_runs(cleandir):
     """The examples are the code an agent is most likely to copy; every python
     block must run, in order, and produce what the comments next to it say."""
