@@ -26,8 +26,16 @@ examples/study_mnist.py:train_fn
 ```
 
 Each `train_fn(seed: int) -> str` trains a model for the given seed, saves it,
-and returns the checkpoint path. `Study` calls every `train_fn` for every seed
-and stores the resulting paths.
+and returns the checkpoint path. `Study` calls every `train_fn` for every seed,
+each in its run's own directory (Hydra changes into it, so a relative path in
+`train_fn` resolves there, not where you launched), and puts each checkpoint at
+`<working_dir>/study_checkpoints/m<i>__seed<seed>.ckpt`, `i` being the method's
+position:
+
+- a checkpoint saved under the run's own directory, as above, is **moved** there;
+- one saved anywhere else is **copied** there, and the original is left where it
+  is. A method may return the same file for every seed (a pretrained baseline,
+  say), and a file of yours is never deleted.
 
 ### Running the study
 
@@ -49,15 +57,21 @@ examples/study_mnist.py:run
 | `task` | Any registered task (default `"classification"`): `classification`, `segmentation`, `detection`, `regression`, `retrieval`, `image_quality`, `audio`, or a custom `Task` (see `list_tasks()`). |
 | `test` | Statistical test: `"welch"`, `"wilcoxon"`, `"mannwhitney"`, etc. |
 | `alpha` | Significance threshold (default `0.05`). |
+| `correction` | Multiple-comparison correction: `"holm"` (default), `"bonferroni"`, `"fdr_bh"` or `"none"`. |
 | `ignore_index` | For segmentation: label to exclude (e.g. void class). |
-| `working_dir` | Directory for the training sweep and its checkpoints (default: a new `multirun/<date>/<time>` directory under the current directory, as Hydra names a sweep's). |
-| `on_error` | `"raise"` (default) crashes on a failed training run; `"nan"` records it and keeps going. |
-| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest; it requires `working_dir`. |
+| `predict_fn` | `(model, x) -> (preds, probs)`; defaults to the task's. |
+| `metrics` | A battery of your own, replacing the task's (as for [`compare`](compare.md)). |
+| `prob_metrics` | The battery entries fed probabilities instead of hard predictions. |
+| `working_dir` | Directory of the training sweep, with the checkpoints in its `study_checkpoints`. Default: a new `multirun/<date>/<time>` under the current directory. |
+| `on_error` | `"raise"` (default) raises a failed training run's error; `"nan"` records it, and `run()` then raises `IncompleteSweepError`. Under either, every other run still trains. |
+| `resume` | `True` re-runs only the failed/missing `(method, seed)` runs in `working_dir` and reuses the rest, unless the methods changed (see below); it requires `working_dir`. |
 | `capture_env` | `True` writes a full dependency snapshot alongside the per-run provenance. |
 
 After `study.run()`, the checkpoint paths are stored at `study.checkpoints`
-(`dict[str, list[str]]`) and `study.working_dir` records the directory the
-sweep ran in, as an absolute path: the one given, resolved, or the new one.
+(`dict[str, list[str]]`) and `study.working_dir` names the directory the sweep
+ran in, as an absolute path: the one given, resolved, or the new one. It is set
+as soon as training starts, so after a run that failed it names the directory
+to resume.
 
 ### Resilient and resumable studies
 
@@ -65,9 +79,16 @@ A `Study` runs a real training sweep, so long runs can die partway. The same
 resilience the workflows have applies here: with `on_error="nan"` a failed
 training run is recorded rather than crashing the whole study, and
 `Study.run()` then raises `IncompleteSweepError`; you fix the cause and re-run
-with `resume=True` (same `working_dir`) to train only what's missing, then it
-proceeds to `compare`. Statistics never run on an incomplete study. See the
+with `resume=True` (same `working_dir`, which `study.working_dir` names) to
+train only what's missing, then it proceeds to `compare`. Statistics never run
+on an incomplete study. See the
 [Resilient & resumable sweeps guide](resilience.md) for the full loop.
+
+A resume reuses a checkpoint only if nothing it could depend on changed. The
+sweep's fingerprint covers the methods together: renaming, reordering, adding
+or removing a method, or editing any method's code, re-trains **every** method,
+with a warning; so does editing a project file that a method's module imports.
+That costs re-training, but never compares a checkpoint trained by other code.
 
 ## Annotated output
 
@@ -111,9 +132,12 @@ but accepts a pre-built `checkpoints` dict instead of `methods` and `seeds`.
       a `ValueError`. Always return the saved checkpoint path.
     - **Re-iterable data:** `data` must be a `DataLoader`, not a one-shot
       iterator; it is evaluated once per model.
-    - **working_dir and Hydra:** `Study` runs a Hydra sweep internally; if
-      Hydra's working-directory change behavior conflicts with your setup,
-      pass an explicit `working_dir`.
+    - **Relative paths in train_fn:** each `train_fn` runs in its run's own
+      directory, so a relative path to your data resolves there. Use an
+      absolute path for anything outside the run.
+    - **Two studies, one directory:** give each its own `working_dir` (or
+      leave it unset, and each gets a new one): a second study in the same
+      `working_dir` writes over the first's checkpoints.
 
 ## See also
 

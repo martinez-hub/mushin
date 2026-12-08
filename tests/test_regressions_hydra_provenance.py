@@ -13,6 +13,7 @@ property's counterexample.
 from __future__ import annotations
 
 import enum
+import itertools
 import json
 import re
 import string
@@ -43,7 +44,6 @@ _SECRET_WORDS = (
     "apikey",
     "api-key",
     "secret",
-    "token",
     "password",
     "passwd",
     "credential",
@@ -57,12 +57,25 @@ def _any_case(word: str) -> st.SearchStrategy[str]:
     )
 
 
-# A key the record redacts: a secret word, in any case, inside any plain text.
-_secret_keys = st.builds(
-    lambda pre, word, suf: f"{pre}{word}{suf}",
-    st.text("bcdfg", max_size=3),
-    st.sampled_from(_SECRET_WORDS).flatmap(_any_case),
-    st.text("bcdfg", max_size=3),
+_plain_words = st.lists(st.text("bcdfg", min_size=1, max_size=3), max_size=1)
+
+# A key the record redacts: a secret word, or `token`, in any case, a whole
+# word of the key between plain ones.
+_secret_keys = st.one_of(
+    st.builds(
+        lambda pre, sep, word, suf: sep.join([*pre, word, *suf]),
+        _plain_words,
+        st.sampled_from("_-"),
+        st.sampled_from(_SECRET_WORDS).flatmap(_any_case),
+        _plain_words,
+    ),
+    st.builds(
+        lambda pre, sep, word, suf: sep.join([*pre, word, *suf]),
+        _plain_words,
+        st.sampled_from("_-"),
+        _any_case("token"),
+        _plain_words,
+    ),
 )
 
 _TOKEN_PREFIXES = ("sk-", "hf_", "ghp_", "gho_", "xoxb-", "xoxp-", "xoxs-", "AKIA")
@@ -142,12 +155,24 @@ def _tree(env_names: list[str]):
 
 
 def _secret_key(key) -> bool:
-    lowered = str(key).lower()
-    return any(word in lowered for word in _SECRET_WORDS) or "auth" in lowered
+    """A key the generators build: words between `_` and `-`."""
+    words = [w for w in re.split(r"[_-]+", str(key).lower()) if w]
+    return (
+        any(
+            w in {"apikey", "secret", "password", "passwd", "credential", "auth"}
+            for w in words
+        )
+        or ("api", "key") in itertools.pairwise(words)
+        # Plain words are never a special token's name (`eos_token`).
+        or "token" in words
+    )
 
 
-# The token shape the provenance docs describe, as a spec of its own.
-_TOKEN = re.compile(r"(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}")
+# The token shape the provenance docs describe, as a spec of its own: at the
+# start of a word.
+_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
+)
 
 
 def _token_shaped(text: str) -> bool:

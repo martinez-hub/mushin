@@ -44,12 +44,3 @@ mushin_*.yaml
 mushin_workflow.log
 multirun.yaml
 .hydra/
-
-# The mutation run (scripts/mutation.py): mutmut's working copy, the
-# configuration it writes per leg, and the state carried between runs. Also
-# kept out of mutmut's own view, which takes any untracked file for a changed
-# dependency.
-/mutants/
-/setup.cfg
-/mutation-previous/
-/mutation-state/

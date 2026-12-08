@@ -1,15 +1,13 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """Behaviours of the fast hydra.yaml read (`mushin._hydra_yaml`) and of
-mushin's `zen` (`mushin._zen`) that the weekly mutation run found unpinned:
-each test here fails on a change to the code that the leg's other tests let
-through.
+mushin's `zen` (`mushin._zen`) that no other test pinned: each test here
+fails on a change to the code that the module's other tests let through.
 
 The fast read caches its codecs for the process (`_hydra_yaml._codecs_cache`),
-and a mutation run swaps each mutant into a process in which an earlier test
-already filled that cache. A test of how the codecs are built therefore starts
-from an empty cache (`fresh_codecs`): from a filled one, the build it means to
-test never runs.
+and an earlier test in the same process may already have filled that cache. A
+test of how the codecs are built therefore starts from an empty cache
+(`fresh_codecs`): from a filled one, the build it means to test never runs.
 """
 
 from __future__ import annotations
@@ -20,7 +18,6 @@ import functools
 import importlib
 import inspect
 import io
-import os
 import re
 import sys
 import types
@@ -34,7 +31,6 @@ from hydra_zen.errors import HydraZenValidationError
 from omegaconf import OmegaConf
 
 import mushin
-from _mutation_run import calls_are_trampolined
 from mushin import _hydra, _hydra_yaml, _zen
 from mushin._hydra import YamlReadError, omegaconf_yaml_loader_factory
 from mushin._hydra_yaml import (
@@ -535,7 +531,7 @@ def test_validate_passes_over_a_pre_call_that_is_not_a_zen(
 def test_without_hydra_zens_errors_loaded_the_error_is_mushins_alone(monkeypatch):
     """With hydra-zen's errors module not loaded, the validation error is
     mushin's own class, carrying its message. In process, beside the
-    subprocess test in tests/test_zen.py, so a mutation run judges it."""
+    subprocess test in tests/test_zen.py."""
     monkeypatch.delitem(sys.modules, "hydra_zen.errors", raising=False)
     error = _zen.validation_error("boom")
     assert type(error) is ConfigValidationError
@@ -553,40 +549,16 @@ def test_a_hydra_zen_without_the_markers_leaves_a_value_alone(monkeypatch):
         assert as_mushin_marker("lr", value) is value
 
 
-def test_the_deprecation_names_the_first_frame_outside_mushin(monkeypatch):
+def test_the_deprecation_names_the_first_frame_outside_mushin():
     """The DeprecationWarning for hydra-zen's marker is attributed to the
     first frame outside mushin's package, however many of mushin's frames
     lie between: Python shows one by default only when it is attributed to
-    the user's ``__main__``.
-
-    The frame expected is read off the stack at the ``warnings.warn`` call,
-    not assumed to be this test's: in a mutation run, mutmut's trampoline
-    (outside the package) calls each function, so it is the first frame
-    outside, and a warning attributed to this file would be wrong there
-    (tests/_mutation_run.py)."""
-    package = os.path.dirname(os.path.abspath(_zen.__file__)) + os.sep
-    real_warn = warnings.warn
-    stacks = []
-
-    def recording_warn(message, category=None, stacklevel=1, **kwargs):
-        frame, stack = sys._getframe(1), []
-        while frame is not None:
-            stack.append((frame.f_code.co_filename, frame.f_lineno))
-            frame = frame.f_back
-        stacks.append(stack)
-        # One frame more than the caller asked for: this one.
-        real_warn(message, category, stacklevel=stacklevel + 1, **kwargs)
-
-    monkeypatch.setattr(warnings, "warn", recording_warn)
+    the user's ``__main__``."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         line = inspect.currentframe().f_lineno + 1
         swept = as_mushin_marker("lr", hydra_zen.multirun([1, 2]))
     assert type(swept) is mushin.multirun and swept == [1, 2]
-    ((record,), (stack,)) = caught, stacks
+    (record,) = caught
     assert record.category is DeprecationWarning
-    outside = [frame for frame in stack if not frame[0].startswith(package)]
-    assert stack[0][0].startswith(package)  # warn's caller is mushin's
-    assert (record.filename, record.lineno) == outside[0]  # location read off the stack
-    if not calls_are_trampolined():
-        assert (record.filename, record.lineno) == (__file__, line)
+    assert (record.filename, record.lineno) == (__file__, line)

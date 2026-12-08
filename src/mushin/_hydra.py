@@ -1471,6 +1471,21 @@ def _grammar_nodes(text: str) -> list[Any] | None:
     return nodes
 
 
+def interpolation_error(text: str) -> str | None:
+    """Why OmegaConf's grammar cannot read ``text`` as a config value (an
+    unclosed ``${``, an interpolation of no key such as ``${}``), else None.
+    Hydra keeps each job's override text in the job's config, which reads
+    a ``${`` in it so; one it cannot read failed the whole sweep, before
+    any cell ran (`run()` asks this first)."""
+    from omegaconf import grammar_parser
+
+    try:
+        grammar_parser.parse(text)
+    except Exception as error:  # noqa: BLE001 - OmegaConf's grammar errors
+        return (str(error).splitlines() or [""])[0] or type(error).__name__
+    return None
+
+
 #: Resolvers whose arguments are no config path: an environment variable's
 #: name, text to decode or to build a config from, a time format.
 _NO_PATH_RESOLVERS = frozenset({"oc.env", "oc.decode", "oc.create", "now"})
@@ -1543,6 +1558,60 @@ def _reads_config(text: str) -> bool:
             and node.resolverName().getText() not in _READ_NO_CONFIG
         ):
             return True
+    return False
+
+
+def reads_config(value: Any) -> bool:
+    """Whether ``value``, unresolved, reads the config it is resolved in
+    (`_reads_config`): a string, or any string in a list or dict, as a
+    config or an override holds it (``["${x}"]``)."""
+    from collections.abc import Iterable, Mapping
+
+    if isinstance(value, str):
+        return _reads_config(value)
+    if isinstance(value, Mapping):
+        return any(reads_config(item) for item in value.values())
+    if isinstance(value, Iterable) and not isinstance(value, bytes):
+        return any(reads_config(item) for item in value)
+    return False
+
+
+def _reads_key(text: str, key: str) -> bool:
+    """Whether ``text`` may read top-level ``key`` of the config it is
+    resolved in, as OmegaConf's grammar parses it: an interpolation of the
+    key or of one under it (``${x}``, ``${x.a}``, ``${x[0]}``), one whose
+    key is relative or itself interpolated (``${..x}``, ``${${k}}``), which
+    may name it, or a resolver that reads the config at all
+    (`_reads_config`: ``${oc.select:x}``), in an argument of one too."""
+    for node in _grammar_nodes(text) or ():
+        kind = type(node).__name__
+        if kind == "InterpolationResolverContext":
+            if node.resolverName().getText() not in _READ_NO_CONFIG:
+                return True
+        elif kind == "InterpolationNodeContext":
+            inner = node.getText()[2:-1].strip()  # within `${` and `}`
+            if inner.startswith(".") or "${" in inner:
+                return True
+            head = inner
+            for cut in (".", "["):
+                head = head.split(cut, 1)[0]
+            if head == key:
+                return True
+    return False
+
+
+def reads_key(value: Any, key: str) -> bool:
+    """Whether ``value``, unresolved, may read top-level ``key`` of the
+    config it is resolved in (`_reads_key`): a string, or any string in a
+    list or dict, as a config or an override holds it (``"${x}"``)."""
+    from collections.abc import Iterable, Mapping
+
+    if isinstance(value, str):
+        return _reads_key(value, key)
+    if isinstance(value, Mapping):
+        return any(reads_key(item, key) for item in value.values())
+    if isinstance(value, Iterable) and not isinstance(value, bytes):
+        return any(reads_key(item, key) for item in value)
     return False
 
 

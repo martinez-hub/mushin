@@ -8,10 +8,9 @@ import pytest
 def test_the_session_end_stops_joblibs_workers():
     """`pytest_sessionfinish` stops the workers of joblib's process pool,
     which a joblib sweep starts and loky would stop only at interpreter
-    exit: mutation testing ends each session with `os._exit`, which skips
-    that, and the workers each session left behind piled up. It fails,
-    too, when a joblib release no longer keeps the pool where the hook
-    looks for it, which would leave the hook doing nothing."""
+    exit, which a session ended by `os._exit` never reaches. It fails, too,
+    when a joblib release no longer keeps the pool where the hook looks for
+    it, which would leave the hook doing nothing."""
     joblib = pytest.importorskip("joblib")
     from joblib.externals.loky import reusable_executor
 

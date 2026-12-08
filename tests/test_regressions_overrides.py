@@ -331,10 +331,15 @@ def _workflow_of(names: list[str], var_keyword: bool = False):
 @example(names=["lr"], data=None)  # the reported `lrate` for `lr`, below
 def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names, data):
     """An override name one typo away from a task parameter is refused
-    before launch, naming a parameter; every real parameter name, and any
-    name at all for a task taking **kwargs, previews as an axis. Regression:
-    0.10.0 (d8fbe17, #126): `run(lrate=multirun(...))` for a parameter `lr`
-    ran to completion with a phantom constant `lrate` dimension."""
+    before launch, naming a parameter; every real parameter name previews
+    as an axis. So is a near miss for a task taking **kwargs under mushin's
+    `zen`, which passes **kwargs no field; under a wrapper that fills it
+    (hydra-zen's `zen(unpack_kwargs=True)`) any name previews as an axis.
+    Regression: 0.10.0 (d8fbe17, #126): `run(lrate=multirun(...))` for a
+    parameter `lr` ran to completion with a phantom constant `lrate`
+    dimension."""
+    from hydra_zen import zen as hydra_zens_zen
+
     if data is None:
         typo = "lrate"
     else:
@@ -353,10 +358,17 @@ def test_a_typod_override_name_is_refused_and_a_real_one_is_not(tmp_path, names,
     assert not wd.exists()
     real = W().run(**{n: multirun([1, 2]) for n in names}, dry_run=True)
     assert set(real["axes"]) == set(names)
-    loose = _workflow_of(names, var_keyword=True)().run(
-        **{typo: multirun([1, 2])}, dry_run=True
+    loose = _workflow_of(names, var_keyword=True)
+    with pytest.raises(
+        ValueError, match=rf"(?s)override `{typo}` .*`\*\*kwargs` would not take it"
+    ):
+        loose().run(**{typo: multirun([1, 2])}, dry_run=True)
+    unpacked = loose().run(
+        **{typo: multirun([1, 2])},
+        dry_run=True,
+        task_fn_wrapper=functools.partial(hydra_zens_zen, unpack_kwargs=True),
     )
-    assert set(loose["axes"]) == {typo}
+    assert set(unpacked["axes"]) == {typo}
     # The refusal is a near-miss of some target, by the rule it names.
     near = difflib.get_close_matches(typo, [*names, "job_dir"], n=1, cutoff=0.5)
     assert near
@@ -447,18 +459,313 @@ def _wrappers():
 def test_zen_cfg_is_exempt_only_for_a_wrapper_that_fills_it(tmp_path, wrapper):
     """`zen_cfg` is no config field only when the task's wrapper is a `zen`
     (mushin's or hydra-zen's), which fills it with the whole config: then
-    the task runs; with any other wrapper, or none, run() refuses it before
-    launch as any parameter no override provides."""
+    the task runs. With no wrapper, each cell calls the task with the
+    config alone (`task(cfg)`), which a task of keywords only cannot take,
+    so run() refuses it before launch. Another wrapper calls the task as it
+    likes, so run() judges no parameter of it missing: this one passes the
+    fields by name, and the task's own error is the cell's."""
     wrap, fills = _wrappers()[wrapper]
     W = _with_zen_cfg(["a"], [False], 1)
+    wd = _fresh(tmp_path) / "s"
     run = lambda: W().run(  # noqa: E731
-        a=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"), task_fn_wrapper=wrap
+        a=multirun([1]), working_dir=str(wd), task_fn_wrapper=wrap
     )
     if fills:
         run()
-    else:
-        with pytest.raises(ValueError, match="requires parameter.*'zen_cfg'"):
+    elif wrapper == "none":
+        with pytest.raises(ValueError, match=r"`task_fn_wrapper=None`.*task\(cfg\)"):
             run()
+        assert not wd.exists()
+    else:
+        with pytest.raises(KeyError, match="zen_cfg"):
+            run()
+
+
+class _TakesTheConfig(MultiRunMetricsWorkflow):
+    """With no wrapper, its pre_task and task each take the job's config,
+    and its task returns the field it reads."""
+
+    @staticmethod
+    def pre_task(cfg):
+        assert cfg.lr in (1, 2)
+
+    @staticmethod
+    def task(cfg):
+        return dict(v=float(cfg.lr))
+
+
+def test_a_function_run_with_no_wrapper_takes_the_config(tmp_path):
+    """With `task_fn_wrapper=None` and `pre_task_fn_wrapper=None`, each cell
+    calls the task and pre_task with the job's config alone (`task(cfg)`):
+    a parameter they take is the config, not a field of it.
+
+    Regression: found in an audit of the zen wrapper. run() judged their
+    parameters as zen fills them, by name from the config's fields, and
+    refused this sweep before launch as missing a field `cfg` ("the task
+    requires parameter(s) 'cfg'"), pre_task's as the task's."""
+    wf = _TakesTheConfig()
+    wf.run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "s"),
+        task_fn_wrapper=None,
+        pre_task_fn_wrapper=None,
+    )
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
+@pytest.mark.parametrize("which", ["task", "pre_task"])
+def test_a_function_run_with_no_wrapper_must_take_the_config(tmp_path, which):
+    """With no wrapper, a function that cannot take the config alone (it
+    takes keywords only, or requires two arguments) failed every cell after
+    launch; run() refuses it before, naming the function and its wrapper's
+    keyword."""
+
+    def two(a, b):
+        return dict(v=0.0)
+
+    W = type(
+        "W",
+        (_TakesTheConfig,),
+        {which: staticmethod(two)},
+    )
+    wd = _fresh(tmp_path) / "s"
+    keyword = f"{which}_fn_wrapper"
+    label = "the task" if which == "task" else "pre_task"
+    with pytest.raises(ValueError, match=rf"`{keyword}=None`, {label} is called"):
+        W().run(lr=multirun([1]), working_dir=str(wd), **{keyword: None})
+    assert not wd.exists()
+
+
+def test_only_the_task_is_handed_mushin_resume(tmp_path):
+    """run() passes `mushin_resume` to a task that takes it, never to
+    pre_task. A pre_task run with no wrapper whose one parameter is named
+    `mushin_resume` takes the job's config there, and runs; one under
+    `zen` reads a field of that name, which run() refuses a sweep that
+    gives none for, as it does any required field.
+
+    Regression: found in review of #501 (Codex): both checks set the name
+    aside for pre_task as for the task, so the first sweep was refused as
+    one whose pre_task cannot take the config, and the second launched
+    every cell to fail."""
+    seen = []
+
+    class Raw(_TakesTheConfig):
+        @staticmethod
+        def pre_task(mushin_resume):
+            seen.append(mushin_resume.lr)
+
+    Raw().run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "raw"),
+        task_fn_wrapper=None,
+        pre_task_fn_wrapper=None,
+    )
+    assert sorted(seen) == [1, 2]
+
+    class Zenned(MultiRunMetricsWorkflow):
+        @staticmethod
+        def pre_task(mushin_resume):
+            pass
+
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    wd = _fresh(tmp_path) / "zen"
+    with pytest.raises(
+        ValueError, match=r"pre_task requires parameter\(s\) 'mushin_resume'"
+    ):
+        Zenned().run(lr=multirun([1]), working_dir=str(wd))
+    assert not wd.exists()
+
+
+def test_a_wrapper_of_ones_own_may_supply_a_parameter(tmp_path):
+    """A wrapper other than `zen` calls the task as it likes: one that hands
+    the task a parameter no config field holds (a logger it makes) runs.
+
+    Regression: found in an audit of the zen wrapper. run() refused it
+    before launch as missing that parameter, as if zen called the task."""
+
+    def with_logger(task):
+        def call(cfg):
+            return task(lr=cfg.lr, logger=[])
+
+        return call
+
+    class Logs(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr, logger):
+            logger.append(lr)
+            return dict(v=float(lr), logged=float(len(logger)))
+
+    wf = Logs()
+    wf.run(
+        lr=multirun([1, 2]),
+        working_dir=str(_fresh(tmp_path) / "s"),
+        task_fn_wrapper=with_logger,
+    )
+    assert wf.to_xarray()["logged"].values.tolist() == [1.0, 1.0]
+
+
+def test_a_parameter_pre_task_requires_is_named_as_its(tmp_path):
+    """A parameter no field or override provides is named as that of the
+    function that requires it: pre_task's was refused as the task's."""
+
+    class Seeds(MultiRunMetricsWorkflow):
+        @staticmethod
+        def pre_task(seed):
+            pass
+
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    with pytest.raises(ValueError, match=r"^pre_task requires parameter\(s\) 'seed'"):
+        Seeds().run(lr=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"))
+
+    class Both(Seeds):
+        @staticmethod
+        def task(lr, steps):
+            return dict(v=float(lr))
+
+    with pytest.raises(
+        ValueError,
+        match=r"^the task and pre_task require parameter\(s\) 'seed', 'steps'",
+    ):
+        Both().run(lr=multirun([1]), working_dir=str(_fresh(tmp_path) / "s"))
+
+
+def _copies_seed_to_x(cfg):
+    """Writes the field `x` the task requires, from the swept `seed`."""
+    with open_dict(cfg):
+        cfg.x = cfg.seed * 10
+
+
+class _NeedsX(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(seed, x):
+        return dict(v=float(x))
+
+
+@pytest.mark.parametrize(
+    "writer",
+    ["an unwrapped pre_task", "a pre_task taking zen_cfg", "the task's pre_call"],
+)
+def test_a_parameter_a_pre_task_or_pre_call_may_write_is_not_refused(tmp_path, writer):
+    """A required parameter of the task that no field or override provides
+    is not refused before launch where a pre_task or `pre_call` that can
+    write any field runs before the task: it may write it, as it may write
+    `_args_`. Each cell gets what it wrote.
+
+    Regression: 0.21.0 (found in review of audit 12): run() refused the
+    sweep as missing `x`, though each cell ran."""
+    from mushin._zen import zen
+
+    kwargs = {}
+    if writer == "an unwrapped pre_task":
+        W = type(
+            "W",
+            (_NeedsX,),
+            {"pre_task": staticmethod(lambda cfg: _copies_seed_to_x(cfg))},
+        )
+        kwargs["pre_task_fn_wrapper"] = None
+    elif writer == "a pre_task taking zen_cfg":
+
+        def pre_task(zen_cfg):
+            _copies_seed_to_x(zen_cfg)
+
+        W = type("W", (_NeedsX,), {"pre_task": staticmethod(pre_task)})
+    else:
+        W = _NeedsX
+        kwargs["task_fn_wrapper"] = lambda task: zen(task, pre_call=_copies_seed_to_x)
+    wf = W()
+    wf.run(seed=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"), **kwargs)
+    assert wf.to_xarray()["v"].values.tolist() == [10.0, 20.0]
+
+
+def test_a_parameter_no_pre_task_writes_fails_each_cell_naming_it(tmp_path):
+    """Where such a pre_task writes nothing, each cell fails, with an error
+    that names the parameter and where it could come from (OmegaConf's
+    named the config's class: "Key 'x' not in '_EmptyConfig'"). A dry run
+    previews the sweep, as it cannot know what the pre_task writes."""
+
+    class Seeds(_NeedsX):
+        @staticmethod
+        def pre_task(zen_cfg):
+            pass
+
+    Seeds().run(
+        seed=multirun([1]), working_dir=str(_fresh(tmp_path) / "d"), dry_run=True
+    )
+    with pytest.raises(
+        AttributeError,
+        match=r"task\(\) requires `x`, which its config does not hold: no config "
+        r"field or override gave it, and no pre_task or pre_call wrote it\.",
+    ):
+        Seeds().run(
+            seed=multirun([1]),
+            working_dir=str(_fresh(tmp_path) / "s"),
+            on_error="raise",
+        )
+
+
+def test_the_tasks_own_zen_cfg_does_not_excuse_a_missing_parameter(tmp_path):
+    """A task that takes `zen_cfg` reads the config only once zen has read
+    its fields, so it writes none of them: its own missing parameter is
+    still refused before launch."""
+
+    class Whole(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(zen_cfg, x):
+            return dict(v=float(x))
+
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=r"^the task requires parameter\(s\) 'x'"):
+        Whole().run(seed=multirun([1]), working_dir=str(wd))
+    assert not wd.exists()
+
+
+def test_a_near_miss_under_a_reader_is_refused_with_its_ways_out(tmp_path):
+    """A near miss of a parameter of a task with a closed signature
+    (`lrate=` for `lr`) is refused as a typo even where a `pre_call` or
+    pre_task can read any field: a typo would otherwise run every cell at
+    the parameter's default, silently. There the refusal names the two ways
+    to keep a name such a function reads, and each runs: declaring it in
+    eval_task_cfg, or reading it into the parameter (`lr="${lrate}"`). A
+    typo with no such function keeps the short refusal."""
+    from mushin._zen import zen
+
+    def copy_lr(cfg):
+        with open_dict(cfg):
+            cfg.lr = cfg.lrate
+
+    class Lr(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr):
+            return dict(v=float(lr))
+
+    reads = dict(task_fn_wrapper=lambda task: zen(task, pre_call=copy_lr))
+    ways = (
+        r"If `lrate` is meant to be read from the whole config \(by a pre_task or "
+        r"pre_call: `cfg\.lr = cfg\.lrate`\), declare `lrate` in the workflow's "
+        r'eval_task_cfg, or pass `lr="\$\{lrate\}"` beside it, which reads it\.$'
+    )
+    with pytest.raises(ValueError, match=ways):
+        Lr().run(
+            lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"), **reads
+        )
+    with pytest.raises(ValueError, match="if that was intended.$"):
+        Lr().run(lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s"))
+    declared = Lr(OmegaConf.create({"lrate": 0}))
+    declared.run(
+        lrate=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "d"), **reads
+    )
+    aliased = Lr()
+    aliased.run(
+        lrate=multirun([1, 2]), lr="${lrate}", working_dir=str(_fresh(tmp_path) / "a")
+    )
+    for wf in (declared, aliased):
+        assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
 
 
 # --- a task parameter named like one of DictConfig's methods ------------------------
@@ -1694,6 +2001,10 @@ def _typed(value):
     "the template ++resume=..., which handed the task '...'"
 )
 @example(name="sample", values=[None], swept=False)
+@example(name="sample", values=[0, False], swept=True).via(
+    "audit 12: advised `++sample=0,false`, which run() then refused, the "
+    "two being equal in Python"
+)
 def test_a_value_meant_for_the_task_is_told_an_override_that_delivers_it(
     tmp_path, name, values, swept
 ):
