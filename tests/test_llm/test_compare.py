@@ -268,7 +268,7 @@ def test_warns_on_deterministic_zero_variance_system():
     def other(inputs, seed):
         return ["yes"] * len(inputs)
 
-    with pytest.warns(UserWarning, match="identical scores across all"):
+    with pytest.warns(UserWarning, match="scored the same on all"):
         result = compare_llms(
             {"a": deterministic, "b": other}, data, metric=exact, seeds=range(4)
         )
@@ -291,7 +291,7 @@ def test_actual_seed_values_preserved():
 def test_zero_variance_masked_per_metric():
     """Masking is per-metric: a metric that's constant across seeds is masked,
     while a metric that varies in the same run is left as a real test. Masking
-    one metric does not emit the whole-system 'identical scores' warning,
+    one metric does not emit the whole-system 'scored the same' warning,
     which is reserved for systems constant in *every* metric."""
     import warnings
 
@@ -316,7 +316,7 @@ def test_zero_variance_masked_per_metric():
         result = compare_llms({"A": A, "B": B}, data, metric=metric, seeds=range(4))
 
     msgs = [str(w.message) for w in caught]
-    assert not any("identical scores across all" in m for m in msgs)
+    assert not any("scored the same on all" in m for m in msgs)
     comps = result.comparisons
     const_row = comps[comps["metric"] == "const"].iloc[0]
     acc_row = comps[comps["metric"] == "acc"].iloc[0]
@@ -325,9 +325,12 @@ def test_zero_variance_masked_per_metric():
 
 
 def test_holm_recorrected_over_surviving_pairs():
-    """When a zero-variance system is masked, the remaining valid pair is
-    Holm-corrected over the reduced family (not over-corrected)."""
+    """When two zero-variance systems' pair is masked, the other pairs are
+    Holm-corrected over the reduced family (not over-corrected), and a
+    constant system against a varying one is one of them."""
     import warnings
+
+    from mushin.benchmark._stats import holm_correction
 
     data = _data(8)
 
@@ -344,20 +347,22 @@ def test_holm_recorrected_over_surviving_pairs():
     def C(inputs, seed):  # constant -> zero variance in `score`
         return ["yes"] * len(inputs)
 
+    def D(inputs, seed):  # constant too, at another score
+        return ["no"] * len(inputs)
+
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = compare_llms({"A": A, "B": B, "C": C}, data, metric=exact, seeds=range(5))
+        r = compare_llms(
+            {"A": A, "B": B, "C": C, "D": D}, data, metric=exact, seeds=range(5)
+        )
 
     comps = r.comparisons
-    ab = comps[
-        ((comps.method_a == "A") & (comps.method_b == "B"))
-        | ((comps.method_a == "B") & (comps.method_b == "A"))
-    ].iloc[0]
-    # A-B is the only surviving pair -> Holm family of 1 -> no inflation
-    assert ab["p_corrected"] == ab["p_value"]
-    # every comparison involving C is masked
-    cpairs = comps[(comps.method_a == "C") | (comps.method_b == "C")]
-    assert cpairs["p_value"].isna().all()
+    both_constant = comps.method_a.isin(["C", "D"]) & comps.method_b.isin(["C", "D"])
+    assert comps[both_constant]["p_value"].isna().all()
+    survivors = comps[~both_constant]
+    assert len(survivors) == 5 and survivors["p_value"].notna().all()
+    expected = holm_correction(survivors["p_value"].tolist())
+    assert survivors["p_corrected"].tolist() == pytest.approx(expected)
 
 
 def test_empty_seeds_rejected_before_instantiating_systems():
@@ -564,9 +569,9 @@ def test_system_receives_actual_seed_values():
 
 
 def test_surviving_pairs_recorrected_over_reduced_family():
-    """With a masked zero-variance system, the surviving pairs are Holm-corrected
-    over the reduced family (not the original, larger family), and `significant`
-    is derived from those re-corrected p-values."""
+    """With the pair of two zero-variance systems masked, the other pairs are
+    Holm-corrected over the reduced family (not the full one), and
+    `significant` is derived from those corrected p-values."""
     import warnings
 
     import numpy as np
@@ -574,17 +579,15 @@ def test_surviving_pairs_recorrected_over_reduced_family():
     from mushin.benchmark._stats import holm_correction
 
     data = _data(4)
-    # Three varying systems (A, B, D) + one constant (C, masked). Per-seed scores
-    # are set directly via a seed-aware metric so the p-values are controlled.
-    # These are tuned so B-D is NON-significant under the original family of 6
-    # (p_corrected = 0.078) but SIGNIFICANT after re-Holm over the 3 survivors
-    # (0.039) — i.e. the re-correction genuinely flips the result, so a regression
-    # that dropped it would be caught here.
+    # Three varying systems (A, B, D) and two constant ones (C, E), whose pair
+    # alone is masked. Per-seed scores are set directly via a seed-aware metric
+    # so the p-values are controlled.
     means = {
         "A": [0.84, 0.87, 0.90, 0.93, 0.96],
         "B": [0.575, 0.6075, 0.64, 0.6725, 0.705],
         "D": [0.495, 0.5275, 0.56, 0.5925, 0.625],
-        "C": [0.68, 0.68, 0.68, 0.68, 0.68],  # constant -> masked
+        "C": [0.68, 0.68, 0.68, 0.68, 0.68],
+        "E": [0.3, 0.3, 0.3, 0.3, 0.3],
     }
 
     def make(name):
@@ -602,28 +605,19 @@ def test_surviving_pairs_recorrected_over_reduced_family():
         r = compare_llms(systems, data, metric=metric, seeds=range(5))
 
     comps = r.comparisons
-    involves_c = (comps["method_a"] == "C") | (comps["method_b"] == "C")
-    survivors = comps[~involves_c]
-    masked = comps[involves_c]
+    pair = comps.method_a.isin(["C", "E"]) & comps.method_b.isin(["C", "E"])
+    survivors, masked = comps[~pair], comps[pair]
+    assert masked["p_value"].isna().all() and len(masked) == 1
+    assert len(survivors) == 9 and survivors["p_value"].notna().all()
 
-    assert masked["p_value"].isna().all()  # every C pair masked
-    assert len(survivors) == 3  # A-B, A-D, B-D all survive
-
-    # p_corrected must equal Holm over ONLY the survivors' raw p-values (a family of
-    # 3), not the original family of 6 that compare_methods first corrected over.
+    # p_corrected is Holm over ONLY the survivors' raw p-values (a family of 9),
+    # not the 10 pairs: the smallest p-values are far from 1, so a family that
+    # counted the masked pair would correct them by another factor.
     expected = holm_correction(survivors["p_value"].tolist())
-    assert np.allclose(sorted(survivors["p_corrected"].tolist()), sorted(expected))
-    # and significant is derived from the re-corrected p-values
+    assert np.allclose(survivors["p_corrected"].tolist(), expected)
+    assert min(expected) * 10 / 9 < 1
     for _, row in survivors.iterrows():
         assert row["significant"] == bool(row["p_corrected"] < r.alpha)
-
-    # B-D is the load-bearing case: significant ONLY because of the re-correction
-    # (under the original family of 6 it is p_corrected≈0.078, not significant).
-    bd = survivors[
-        ((survivors.method_a == "B") & (survivors.method_b == "D"))
-        | ((survivors.method_a == "D") & (survivors.method_b == "B"))
-    ].iloc[0]
-    assert bd["significant"] and bd["p_corrected"] < r.alpha
 
 
 def test_dict_without_input_key_is_treated_as_bare_input():

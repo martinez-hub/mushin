@@ -21,10 +21,12 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from inspect import getattr_static
 from pathlib import Path
 from typing import (
     Any,
+    NoReturn,
     Self,
     TypeAlias,
     TypeGuard,
@@ -48,12 +50,15 @@ from ._hydra import (
     UnresolvedSweepDir,
     hydra_at_least_14,
     initialized,
+    interpolation_error,
     job_context,
     job_hydra_config,
     job_return_value,
     launch,
     names_group,
     no_hydra_config,
+    reads_config,
+    reads_key,
     search_path_plugins,
     subdir_depth,
     sweep_dir,
@@ -189,6 +194,131 @@ def _to_override_element(item: Any) -> str:
 
 #: The sequences written as a Hydra list (``_to_override_element``).
 _LIST_TYPES = (list, tuple, range, UserList)
+
+#: The types a value run() writes into an override reaches its job as, by
+#: its type alone (``type(x) in``, so a subclass of one, an Enum among them,
+#: is not one): None too, and NumPy's and torch's scalars, which are written
+#: as the Python scalar they hold (`_to_override_element`).
+_PLAIN_TYPES = (bool, int, float, str)
+
+
+def _text_leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
+    """``(path, leaf)`` for each leaf of ``value`` that run() writes into its
+    override as its text (`_to_override_element`'s ``str()``), not as itself:
+    one that is not None, a bool, an int, a float or a str, at any depth of a
+    list or a dict, with the indices and keys that lead to it. Its job reads
+    the text back, and a ``Path`` or an ``Enum`` field (``p: Path``) makes
+    the value of it again, where an untyped key keeps the text
+    (`_as_text_refusal`)."""
+    if array_scalar(value):
+        value = value.item()
+    if value is None or type(value) in _PLAIN_TYPES:
+        return
+    if array_like(value) and getattr(value, "ndim", 0) >= 1:
+        value = value.tolist()
+    if _is_list_config(value):
+        from omegaconf import OmegaConf
+
+        value = OmegaConf.to_container(value, resolve=False)
+    if isinstance(value, _LIST_TYPES):
+        for i, item in enumerate(value):
+            yield from _text_leaves(item, (*path, i))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _text_leaves(item, (*path, key))
+    else:
+        yield path, value
+
+
+def _judged_by_its_text(value: Any) -> bool:
+    """Whether run() judges a fixed keyword's ``value`` by what its job
+    reads back of its text (`_refuse_values_as_text`) rather than by its
+    type: a value it writes as its text (`_text_leaves`: a ``Path``, an
+    ``Enum``), which a field typed as it reads back. Not an iterable (a set,
+    bytes, a generator, a dict view): a collection of values, which run()
+    writes as one only as a `hydra_list` or a dict, so it is refused by its
+    type, naming those, as a dict or None is."""
+    return not isinstance(value, Iterable) and [
+        path for path, _ in _text_leaves(value)
+    ] == [()]
+
+
+def _at(value: Any, path: tuple) -> Any:
+    """What ``value``, a job's value as plain lists and dicts, holds at
+    ``path`` (`_text_leaves`'): a dict key the override wrote as its text
+    is read back as a str."""
+    for step in path:
+        if isinstance(value, Mapping) and step not in value:
+            step = str(step)
+        value = value[step]
+    return value
+
+
+def _as_text_refusal(
+    name: str,
+    value: Any,
+    swept: bool,
+    path: tuple,
+    leaf: Any,
+    text: str,
+    got: Any,
+) -> str:
+    """Why run() refuses ``leaf``, of ``value`` given to ``name``, that its
+    job would not read back as an equal value from ``text``, the override's
+    text of ``value``: ``got`` is what the job's config holds at the leaf,
+    or ``_NOT_TAKEN`` when its field does not take the text."""
+    import enum
+    from pathlib import PurePath
+
+    at = ""
+    if path:
+        whole = "an element" if swept else "the value"
+        at = f" (at {list(path)!r} of {whole} {value!r})"
+    subject = (
+        f"`{name}` sweeps {leaf!r}{at}, which"
+        if swept
+        else f"`{name}`'s value {leaf!r}{at}"
+    )
+    if got is _NOT_TAKEN:
+        how = (
+            f"{subject} would fail in its job: run() writes it as its text "
+            f"`{text}`, which the field `{name}` does not take. Pass a value "
+            "the field takes."
+        )
+        if isinstance(leaf, enum.Enum):
+            how += f" An Enum field reads a member by its name: {leaf.name!r}."
+        return how
+    how = (
+        f"{subject} would reach the task as {got!r}: run() writes a value that "
+        "is not None, a bool, an int, a float or a str into Hydra's override "
+        f"as its text (`{text}`), which its job reads back as it reads text, "
+        "unless the field's type makes the value of it again. "
+    )
+    if isinstance(leaf, PurePath):
+        return how + (
+            "Pass the text (`str(path)`) and make the path in the task, or "
+            f"type the field (`{name.rsplit('.', 1)[-1]}: Path` in a dataclass "
+            "config), which reads the text back as a Path."
+        )
+    if isinstance(leaf, enum.Enum):
+        return how + (
+            "Pass the member's name (`member.name`) and look it up in the "
+            f"task, or type the field (`{name.rsplit('.', 1)[-1]}: "
+            f"{type(leaf).__name__}` in a dataclass config), which reads a "
+            "member's name back as the member."
+        )
+    if isinstance(leaf, (bytes, bytearray)):
+        return how + "Pass the text (`value.decode()`) or a list of its integers."
+    if isinstance(leaf, Iterable):
+        # A set, a generator, a dict view: a collection of values.
+        listed = "sorted(value)" if isinstance(leaf, AbstractSet) else "list(value)"
+        return (
+            how + f"Pass its items as a list (`{listed}`), which run() writes as one."
+        )
+    return how + (
+        "Pass a name for it (a str) and look the object up in the task, or "
+        "make it a config group whose options build it."
+    )
 
 
 def _override_value(value: Any) -> str:
@@ -847,6 +977,199 @@ def _as_jobs_take(cfg: Any, key: str, values: list[Any]) -> list[Any]:
     return [_job_value(job_cfg, at, v) for v in values]
 
 
+def _same(held: Any, value: Any) -> bool:
+    """Whether ``held``, what a job's config holds, is ``value``, by ``==``.
+    A user's ``__eq__`` may raise for an operand it does not expect (a str
+    where it reads an attribute), and an array gives no plain answer: either
+    is not the value."""
+    try:
+        return bool(held == value)
+    except Exception:  # noqa: BLE001 - a user's `__eq__`: not the value
+        return False
+
+
+def _held_at(value: Any, path: tuple) -> Any:
+    """`_at`, or ``_NOT_TAKEN`` where ``value`` has no ``path`` (a key or an
+    index it lacks, a scalar where the path goes on)."""
+    if value is _NOT_TAKEN:
+        return _NOT_TAKEN
+    try:
+        return _at(value, path)
+    except (KeyError, IndexError, TypeError):
+        return _NOT_TAKEN
+
+
+def _without_plugins(overrides: list[str]) -> list[str]:
+    """``overrides`` without the launcher's (`_without_launcher`) and the
+    sweeper's (its choice, ``sweeper=`` or a raw ``hydra/sweeper=``, and its
+    fields, ``hydra.sweeper.*``): neither types a task field, and either may
+    name a plugin that is not installed here, where a dry run previews."""
+    kept = []
+    for o in _without_launcher(overrides):
+        key, _ = _override_choice(o)
+        if key in ("hydra/sweeper", "hydra.sweeper") or key.startswith(
+            "hydra.sweeper."
+        ):
+            continue
+        kept.append(o)
+    return kept
+
+
+def _refuse_values_as_text(
+    cfg: Any,
+    as_text: dict[str, tuple[int, list[Any], bool]],
+    launch_overrides: list[str],
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> None:
+    """Refuse, before launch, a keyword's value that holds a leaf run()
+    writes as its text (`_text_leaves`: a ``Path``, an ``Enum``, any object
+    but None, a bool, an int, a float or a str) where its job would not
+    receive what the value is. ``as_text`` is run()'s (``{name: (its
+    override's index in launch_overrides, the values its jobs are given,
+    swept or not)}``).
+
+    The job's config is the reader: a ``Path`` or an ``Enum`` field
+    (``p: Path``) makes the value of the text again, as the task receives
+    it, where an untyped key (every `mushin.sweep` config's) keeps the text,
+    so a swept ``Path`` reached its task as a str and an object as its
+    ``str()``, unseen, and a coordinate named a value no cell ran with. Each
+    value's text is written over its key as its job writes it
+    (`_job_value`), and a leaf passes where the config then holds the value,
+    or what its field makes of the value itself, as a ``str`` field makes
+    ``'/data/a'`` of a ``Path`` (and ``'1'`` of an int): the field's type,
+    not run()'s text, decides that.
+
+    A config group's override names an option, and a swept group picks what
+    lies under it in each job, which the config composed here does not
+    hold: a leaf there passes only where its text reads back as the value
+    on its own (a ``StrEnum``, written as its str, an ``IntEnum``, as its
+    int, which are that str's or int's override), and is refused otherwise.
+
+    The config is composed without these keys' overrides, and first without
+    the launcher's and the sweeper's, which type no task field and may name
+    a plugin not installed here, then as `launch` composes it. One that
+    composes neither way fails in `launch` too, from the same inputs, so
+    nothing is judged: `launch` raises Hydra's own error, and a dry run
+    previews, as `run()`'s guard on values that reach the task as one
+    leaves it (round 14, M6; round 15, N1)."""
+    from hydra.errors import HydraException
+    from omegaconf import DictConfig, ListConfig, OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    def compose(left_out: set[int]) -> Any:
+        kept = [o for i, o in enumerate(launch_overrides) if i not in left_out]
+        attempts = [_without_plugins(kept)]
+        # Routed to mushin's launchers, as `launch` is: their config holds
+        # fields the submitit plugin's does not (`cells_per_job`).
+        if _route_to_mushin_launchers(kept) != attempts[0]:
+            attempts.append(_route_to_mushin_launchers(kept))
+        for tried in attempts:
+            try:
+                return _composed_for_launch(
+                    cfg,
+                    tried,
+                    list(as_text),
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+            except (HydraException, OmegaConfBaseException):
+                continue
+        return None
+
+    written_at = {at for at, _, _ in as_text.values()}
+    composed = compose(written_at)
+    if composed is None:
+        return
+    master, groups, swept_groups = composed
+    # A group one of these keys chooses, fixed (`model=Size.BIG`, a StrEnum
+    # written as its str), types what lies under it in every job, as the
+    # option a str names does: composed again with its choice, so a key
+    # under it is judged by the option's field. Where that fails, the text
+    # names no option (a plain Enum's): `launch` fails on it, so nothing
+    # under the group is judged, and the group's own value is, below.
+    chosen = {
+        name: at
+        for name, (at, _, swept) in as_text.items()
+        if not swept and name in groups
+    }
+    unchosen: set[str] = set()
+    if chosen:
+        again = compose(written_at - set(chosen.values()))
+        if again is None:
+            unchosen = set(chosen)
+        else:
+            master, groups, swept_groups = again
+    # A group these keys sweep, whose override the compose left out.
+    swept_groups = swept_groups | {
+        name for name, (_, _, swept) in as_text.items() if swept and name in groups
+    }
+
+    def as_held(value: Any) -> Any:
+        if isinstance(value, (DictConfig, ListConfig)):
+            return OmegaConf.to_container(value, resolve=False)
+        return value
+
+    for name, (_, values, swept) in as_text.items():
+        if any(name.startswith(f"{g}.") for g in unchosen):
+            continue
+        group = next(
+            (g for g in sorted(swept_groups) if name.startswith(f"{g}.")), None
+        )
+        for value in values:
+            leaves = list(_text_leaves(value))
+            if not leaves:
+                continue
+            text = _to_override_element(value)
+            read = _job_read(text)
+            if name in groups or group is not None:
+                # Judged by its text alone: no config here types it.
+                unread = [
+                    (path, leaf)
+                    for path, leaf in leaves
+                    if not _same(_held_at(read, path), leaf)
+                ]
+                if unread and name in groups:
+                    raise TypeError(
+                        f"`{name}` is a config group, whose override names one "
+                        "of its options: pass the option's name as a str, not "
+                        f"{value!r}."
+                    )
+                if unread:
+                    raise TypeError(
+                        f"`{name}` lies under the config group `{group}`, which "
+                        "this run sweeps, so run() cannot tell what its job "
+                        f"makes of {unread[0][1]!r}, written as its text "
+                        f"`{text}`: each job's option types what lies under the "
+                        "group. Pass the text: a typed field reads it back as "
+                        "the value."
+                    )
+                continue
+            # The key's own part of the config, copied for each write: a list
+            # or a dict merges into what the key holds, as in its job.
+            base, at = _key_apart(master, name)
+            got = (
+                _NOT_TAKEN
+                if read is _UNPARSED
+                else as_held(_job_value(copy.deepcopy(base), at, read))
+            )
+            given = as_held(_job_value(copy.deepcopy(base), at, value))
+            for path, leaf in leaves:
+                held = _held_at(got, path)
+                if held is not _NOT_TAKEN and (
+                    _same(held, leaf) or _same(_held_at(given, path), held)
+                ):
+                    continue
+                raise TypeError(
+                    _as_text_refusal(name, value, swept, path, leaf, text, held)
+                )
+
+
 class _TargetDirs(multirun):
     """The job directories ``target_job_dirs=`` sweeps: an axis mushin builds
     itself, so the check on swept strings words its refusal for a directory
@@ -1102,6 +1425,31 @@ def _quoted(text: str) -> str:
     return _hydra_quoted(text)
 
 
+def _refuse_unreadable_interpolation(name: str, item: Any, text: str) -> None:
+    """Refuse a value given to ``run()`` (``item``, written as ``text``,
+    `_to_override_element`) that holds a ``${`` OmegaConf's grammar cannot
+    read (`interpolation_error`). Hydra keeps each job's override in the
+    job's config, which reads it so: such a value failed the whole sweep,
+    before any cell ran, with a ConfigCompositionException whose message
+    was empty and named neither the key nor the value, and a dry run
+    previewed it."""
+    why = interpolation_error(text) if "${" in text else None
+    if why is None:
+        return
+    # The value's own error where it has one: the written text's names the
+    # quotes run() wrote around it ("token recognition error at: '''").
+    if isinstance(item, str):
+        why = interpolation_error(item) or why
+    raise ValueError(
+        f"`{name}`'s value {item!r} holds a `${{` that OmegaConf cannot read "
+        f"as an interpolation ({why}), as run() writes it for Hydra: Hydra "
+        "keeps each job's override in its config, which reads it so, and "
+        "would fail the sweep before any cell runs. Close the interpolation "
+        "(`${key}`). To pass the text itself, pass it without the `$` and "
+        "add the `$` in the task."
+    )
+
+
 def _scalar_repr(item: Any) -> Any:
     """A stable, type-aware key for detecting duplicate sweep-axis values.
 
@@ -1116,6 +1464,54 @@ def _scalar_repr(item: Any) -> Any:
         item = item.item()
     # repr keeps the key hashable (list-valued elements) and type-aware.
     return (type(item).__name__, repr(_in_key_order(item)))
+
+
+def _labels_are_text(values: Sequence[Any]) -> bool:
+    """Whether the coordinate of an axis of ``values`` holds text: numpy
+    writes an axis mixing a string with numbers or bools as text
+    (``[True, 1, "auto"]`` as ``['True', '1', 'auto']``), a list as its
+    text (`_sanitize_coordinate_for_xarray`), so no two of its labels are
+    equal in Python. Not where it holds objects (a dict, None), whose
+    labels are compared by ``==``."""
+    try:
+        labels = np.asarray([str(v) if _non_str_sequence(v) else v for v in values])
+    except (TypeError, ValueError):  # not one array: no coordinate either
+        return False
+    return labels.dtype.kind == "U"
+
+
+def _equal_in_python(values: Sequence[Any]) -> list[Any]:
+    """The first group of ``values`` that are numbers or bools equal in
+    Python though written differently (``True``, ``1`` and ``1.0``; ``0``,
+    ``-0.0`` and ``False``), else ``[]``. Each keys a cell of its own
+    (`combo_key` holds its text), but a coordinate takes them as one label:
+    numpy writes ``[True, 1]`` as ``[1, 1]``, and a label of an object
+    coordinate is found by ``==``, so the dataset gave two cells one label,
+    ``ds.sel`` found neither, and the run's duplicate-value guard, which
+    compares text, let them through. NaN equals nothing, so never one. Never
+    a group on an axis whose coordinate holds text (`_labels_are_text`),
+    where each is a label of its own (``'True'``, ``'1'``)."""
+    if _labels_are_text(values):
+        return []
+    groups: dict[Any, list[Any]] = {}
+    for value in values:
+        if isinstance(value, (bool, int, float)) and not (
+            isinstance(value, float) and math.isnan(value)
+        ):
+            groups.setdefault(value, []).append(value)  # True, 1, 1.0: one key
+    return next((group for group in groups.values() if len(group) > 1), [])
+
+
+def _refuse_equal_in_python(key: str, shown: Sequence[str]) -> NoReturn:
+    """Refuse axis ``key`` for values its cells receive equal in Python
+    (`_equal_in_python`), each ``shown`` as written (and as received)."""
+    raise ValueError(
+        f"`{key}` sweeps values that are equal in Python though written "
+        f"differently: {', '.join(shown)}. Each would run as a cell of its own, "
+        "but a coordinate holds them as one label, so the dataset would give "
+        "two cells one label and `ds.sel` could not tell them apart. Use "
+        "distinct values."
+    )
 
 
 def _in_key_order(value: Any) -> Any:
@@ -1393,9 +1789,10 @@ def _format_dry_run(summary: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _required_params(fn) -> set[str]:
+def _required_params(fn, *, resume_injected: bool = True) -> set[str]:
     """Named parameters of ``fn`` that have no default: the ones a run must
-    supply. Ignores ``*args``/``**kwargs`` and the injected ``mushin_resume``."""
+    supply. Ignores ``*args``/``**kwargs``, and ``mushin_resume`` where
+    run() passes it (``resume_injected``: the task's, never pre_task's)."""
     import inspect
 
     try:
@@ -1407,17 +1804,17 @@ def _required_params(fn) -> set[str]:
     return {
         name
         for name, p in params.items()
-        if p.kind not in skip and p.default is empty and name != "mushin_resume"
+        if p.kind not in skip
+        and p.default is empty
+        and not (resume_injected and name == "mushin_resume")
     }
 
 
-def _whole_config_parameter(wrapper, fn, prepare) -> str | None:
-    """The parameter of ``fn`` that ``wrapper`` fills with the whole job
-    config rather than one of its fields: `zen`'s ``zen_cfg``
-    (``Zen.CFG_NAME``), when ``wrapper`` makes a ``Zen`` of ``fn``, mushin's
-    or hydra-zen's. ``fn`` is wrapped as ``run()`` wraps it (``prepare``:
-    `_prepare_task` for the task, `_signed` for pre_task). None for no
-    wrapper, or for any other, which calls ``fn`` as it likes."""
+def _zen_of(wrapper, fn, prepare) -> Any:
+    """``fn`` as ``wrapper`` wraps it, when that makes a ``Zen`` of it,
+    mushin's or hydra-zen's; else None (no wrapper, or any other, which
+    calls ``fn`` as it likes). ``fn`` is wrapped as ``run()`` wraps it
+    (``prepare``: `_prepare_task` for the task, `_signed` for pre_task)."""
     if wrapper is None or fn is None:
         return None
     prepared = prepare(fn)
@@ -1428,8 +1825,307 @@ def _whole_config_parameter(wrapper, fn, prepare) -> str | None:
     if isinstance(wrapped, Zen) or (
         isinstance(theirs, type) and isinstance(wrapped, theirs)
     ):
-        return getattr(wrapped, "CFG_NAME", None)
+        return wrapped
     return None
+
+
+def _refuse_unwrapped_call(label: str, fn, keyword: str) -> None:
+    """Refuse ``fn`` (``label``: the task, or pre_task) run with no wrapper
+    (``keyword``, its ``task_fn_wrapper`` or ``pre_task_fn_wrapper``, None)
+    when its signature cannot take the one call each cell makes of it: with
+    the job's config alone, ``fn(cfg)`` (and ``mushin_resume``, which run()
+    passes a task that takes it, and never pre_task). Every cell would fail
+    so, after launch."""
+    try:
+        sig = _task_signature(fn)[0]
+    except (TypeError, ValueError):  # no signature to read: let the call say
+        return
+    injected = "mushin_resume" if keyword == "task_fn_wrapper" else None
+    params = [p for name, p in sig.parameters.items() if name != injected]
+    try:
+        sig.replace(parameters=params).bind(None)
+    except TypeError as error:
+        raise ValueError(
+            f"with `{keyword}=None`, {label} is called with the job's config "
+            f"alone (`{label.removeprefix('the ')}(cfg)`), which its signature "
+            f"does not take: {error}. Give it one parameter for the config, or "
+            f"leave `{keyword}` at its default (`zen`), which passes the "
+            "config's fields by name."
+        ) from None
+
+
+def _positional_only_params(fn) -> dict[str, bool]:
+    """``{name: whether it has no default}`` for each positional-only
+    parameter of ``fn`` (one before a ``/``)."""
+    import inspect
+
+    try:
+        params = _task_signature(fn)[0].parameters
+    except (TypeError, ValueError):
+        return {}
+    return {
+        name: p.default is inspect.Parameter.empty
+        for name, p in params.items()
+        if p.kind is inspect.Parameter.POSITIONAL_ONLY
+    }
+
+
+def _refuse_positional_only(
+    label: str,
+    positional: Mapping[str, bool],
+    *,
+    overridden: set[str],
+    taken_by_name: set[str],
+    args_given: bool,
+) -> None:
+    """Refuse a sweep whose ``zen``-wrapped ``label`` (the task, or
+    pre_task) has positional-only parameters (``positional``,
+    `_positional_only_params`) that no cell could fill: ``zen`` passes such
+    a parameter only from the config's ``_args_``, never a field of its
+    name, so an override named like it (``overridden``) reached no cell,
+    and a required one with no ``_args_`` (``args_given``) failed every
+    cell, both after launch. An override the other function takes by name
+    (``taken_by_name``) is that one's."""
+    by_name = sorted(n for n in positional if n in overridden - taken_by_name)
+    unfilled = [] if args_given else sorted(n for n, req in positional.items() if req)
+    names = by_name or unfilled
+    if not names:
+        return
+    which = ", ".join(repr(n) for n in names)
+    consequence = (
+        "no cell would receive the value given for it"
+        if by_name
+        else "every cell would fail for want of it"
+    )
+    raise ValueError(
+        f"{label}'s parameter {which} is positional-only (before its `/`), and "
+        "the wrapper (`zen`) fills a positional-only parameter only from the "
+        "config's `_args_`, never from an override of its name, so "
+        f"{consequence}. Make it a regular parameter (drop the `/`), or pass "
+        "the positional values as `_args_`."
+    )
+
+
+def _has_pre_call(wrapped: Any) -> bool:
+    """Whether a `Zen` (`_zen_of`) calls a ``pre_call`` with the config
+    before it reads ``_args_``: one may write ``_args_`` from a field
+    (``cfg._args_ = [cfg.x]``), so which positional-only parameters a cell
+    fills cannot be told before launch. mushin's keeps them in
+    ``_pre_calls``; hydra-zen's ``pre_call`` is public, None for none."""
+    if isinstance(wrapped, Zen):
+        return bool(wrapped._pre_calls)
+    return getattr(wrapped, "pre_call", None) is not None
+
+
+def _reads_any_field(wrapper, fn, prepare) -> bool:
+    """Whether ``fn``, called as ``wrapper`` calls it, can read or write any
+    field of the job's config, not only those its signature names: under a
+    `zen` (`_zen_of`), when ``fn`` takes the whole config (``zen_cfg``,
+    the zen's ``CFG_NAME``) or the zen has a ``pre_call``
+    (`_has_pre_call`); under no wrapper or any other, always, since it calls
+    ``fn`` as it likes. A cell runs ``pre_task`` on the config the task then
+    reads, so one that can write any field may hand the task an override
+    (``cfg.lr = cfg.lrate``) or its ``_args_`` (``cfg._args_ = [cfg.x]``)."""
+    if fn is None:
+        return False
+    return _zen_reads_any_field(_zen_of(wrapper, fn, prepare), fn)
+
+
+def _zen_reads_any_field(wrapped, fn) -> bool:
+    """`_reads_any_field` of ``fn`` as ``wrapped`` (its `_zen_of`) calls it.
+    Under hydra-zen's `zen`, also when ``fn`` takes ``**kwargs``, which its
+    ``unpack_kwargs=True`` fills with every field (kept on the wrapper
+    privately, so not asked: as for a task's ``**kwargs``, it may)."""
+    if wrapped is None:
+        return True
+    name = getattr(wrapped, "CFG_NAME", None)
+    return (
+        _has_pre_call(wrapped)
+        or (name is not None and _takes_param(fn, name))
+        or (not isinstance(wrapped, Zen) and _takes_var_keyword(fn))
+    )
+
+
+def _takes_var_keyword(fn) -> bool:
+    """Whether ``fn`` has a ``**kwargs`` parameter."""
+    import inspect
+
+    try:
+        params = _task_signature(fn)[0].parameters
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _args_read_config(
+    cfg: Any, workflow_overrides: Mapping[str, Any], overrides: Sequence[str]
+) -> bool:
+    """Whether the config's ``_args_``, as the base config (``cfg``), a
+    ``run()`` keyword or a raw override gives it, reads the config
+    (`reads_config`): ``_args_=["${x}"]`` hands a positional-only ``x`` the
+    value of an ``x=`` override, so such an override reaches the task."""
+    from omegaconf import OmegaConf
+
+    given: list[Any] = []
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if isinstance(base, dict) and "_args_" in base:
+        given.append(base["_args_"])
+    given.extend(v for k, v in workflow_overrides.items() if k == "_args_")
+    given.extend(
+        o.split("=", 1)[1]
+        for o in overrides
+        if "=" in o and o.split("=", 1)[0].lstrip("+~") == "_args_"
+    )
+    return any(reads_config(value) for value in given)
+
+
+def _fields_read_key(
+    cfg: Any,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    key: str,
+    groups: Iterable[str],
+) -> bool:
+    """Whether a field of the job's config other than ``key`` may read
+    ``key``, so that an override of it reaches the task through that field
+    (``y: ${x}`` hands a task's ``y`` the value of ``x=``, though not its
+    positional-only ``x``): one of the base config (``cfg``), a ``run()``
+    keyword or a raw override that interpolates it (`reads_key`), or one of
+    a config group's option an override chooses (``groups``,
+    `_config_groups`; `_option_reads_key`), or one the base config's
+    defaults list may, which cannot be read before the job composes."""
+    from omegaconf import OmegaConf
+
+    if any(
+        _option_reads_key(group, workflow_overrides, overrides, key) for group in groups
+    ):
+        return True
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if not isinstance(base, dict):
+        base = {}
+    if "defaults" in base:
+        return True
+
+    def unresolved(value: Any) -> Any:
+        # A dataclass (a `builds`), or a list of them, as the config holds it.
+        try:
+            return OmegaConf.to_container(
+                OmegaConf.create({"value": value}), resolve=False
+            )["value"]
+        except Exception:  # noqa: BLE001 - not a config value: as given
+            return value
+
+    given = [v for k, v in base.items() if k != key]
+    given.extend(
+        unresolved(v)
+        for k, v in workflow_overrides.items()
+        if k.split(".", 1)[0] != key
+    )
+    given.extend(
+        o.split("=", 1)[1]
+        for o in overrides
+        if "=" in o and o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] != key
+    )
+    return any(reads_key(value, key) for value in given)
+
+
+def _option_reads_key(
+    group: str,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    key: str,
+) -> bool:
+    """Whether an option of config group ``group`` that the run chooses
+    may read ``key`` (`reads_key`), its own defaults list too
+    (`_chosen_options`)."""
+    stored = _chosen_options(group, workflow_overrides, overrides)
+    return stored is None or any(reads_key(option, key) for option in stored)
+
+
+def _args_may_be_given(
+    cfg: Any,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+    groups: Iterable[str],
+) -> bool:
+    """Whether the job's config may get its ``_args_`` from a config group:
+    from an option the run chooses (``groups``, `_config_groups`) that
+    stores one, or may (`_chosen_options`), or from the base config's
+    defaults list, which cannot be read before the job composes. An option
+    stored in the ``_global_`` package puts its ``_args_`` at the top; one
+    in another package is counted too, as an override may give it the
+    ``_global_`` one (``+args@_global_=fixed``)."""
+    from omegaconf import OmegaConf
+
+    try:
+        base = OmegaConf.to_container(OmegaConf.structured(cfg), resolve=False)
+    except Exception:  # noqa: BLE001 - unreadable, as `_config_field_names`
+        base = {}
+    if isinstance(base, dict) and "defaults" in base:
+        return True
+    for group in groups:
+        stored = _chosen_options(group, workflow_overrides, overrides)
+        if stored is None or any("_args_" in option for option in stored):
+            return True
+    return False
+
+
+def _chosen_options(
+    group: str,
+    workflow_overrides: Mapping[str, Any],
+    overrides: Sequence[str],
+) -> list[dict] | None:
+    """The options of config group ``group`` the run chooses, as stored,
+    unresolved; None when one may hold anything: read from Hydra's
+    ConfigStore, where a run's groups are mostly stored, so one it does not
+    hold (a YAML file on the search path), one with a defaults list of its
+    own, or a choice that is not a plain list of names (``glob(*)``),
+    cannot be read before the job composes."""
+    from hydra.core.config_store import ConfigStore
+    from omegaconf import OmegaConf
+
+    chosen: list[Any] = []
+    if group in workflow_overrides:
+        value = workflow_overrides[group]
+        chosen.extend(value if _non_str_sequence(value) else [value])
+    for o in overrides:
+        name, value = _override_choice(o)
+        if name == group and value:
+            if "(" in value or "[" in value:
+                return None
+            chosen.extend(v.strip() for v in value.split(","))
+    stored_options = []
+    for option in chosen:
+        if not isinstance(option, str):
+            return None
+        try:
+            node = ConfigStore.instance().load(f"{group}/{option}.yaml").node
+            stored = OmegaConf.to_container(node, resolve=False)
+        except Exception:  # noqa: BLE001 - not stored there: may hold anything
+            return None
+        if not isinstance(stored, dict) or "defaults" in stored:
+            return None
+        stored_options.append(stored)
+    return stored_options
+
+
+def _named_params(fn) -> set[str]:
+    """The parameters of ``fn`` that ``zen`` fills from config fields of
+    their names: neither positional-only nor ``*args``/``**kwargs``."""
+    import inspect
+
+    try:
+        params = _task_signature(fn)[0].parameters
+    except (TypeError, ValueError):
+        return set()
+    by_name = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return {name for name, p in params.items() if p.kind in by_name}
 
 
 def _config_field_names(cfg) -> set[str]:
@@ -1447,10 +2143,12 @@ def _config_field_names(cfg) -> set[str]:
         return set()
 
 
-def _override_name_targets(task_fn) -> set[str] | None:
+def _override_name_targets(task_fn, *, open_kwargs: bool = True) -> set[str] | None:
     """The top-level override names a task's signature accepts, or ``None`` to
     allow any name (the task declares ``**kwargs``, or its signature can't be
     read). ``*args`` is ignored; every explicitly-named parameter is a target.
+    With ``open_kwargs=False``, ``**kwargs`` is ignored too: mushin's `zen`
+    hands it no field, so a name only it would take reaches no cell.
 
     Drives up-front override validation: a name that is neither a task parameter
     nor already in the base config is almost always a typo (``lrate=`` for an
@@ -1466,6 +2164,8 @@ def _override_name_targets(task_fn) -> set[str] | None:
     names: set[str] = set()
     for name, p in params.items():
         if p.kind is inspect.Parameter.VAR_KEYWORD:
+            if not open_kwargs:
+                continue
             return None  # **kwargs -> any override name is valid
         if p.kind is inspect.Parameter.VAR_POSITIONAL:
             continue
@@ -1520,6 +2220,14 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
         return None, "OmegaConf reads the string '???' as a missing value"
     if swept and len({combo_key({name: v}) for v in intended}) < len(intended):
         return None, "it repeats a value, which would collapse two cells into one"
+    # run() refuses such a sweep under any key (`_refuse_equal_in_python`),
+    # so the override advised for one would be refused once pasted.
+    alike = _equal_in_python(intended) if swept else []
+    if alike:
+        return None, (
+            f"{', '.join(map(repr, alike))} are equal in Python though written "
+            "differently, which a coordinate holds as one label"
+        )
     if (
         swept
         and any(v is None for v in intended)
@@ -1828,11 +2536,23 @@ class _PriorCells:
         every cell that reads one, decides from the same entries whenever it
         starts. A cell that cannot be set aside is not reused (it runs
         again), with a warning: its dir may be rewritten before its job
-        reads it."""
+        reads it. Neither is one the prior run completed whose record is
+        gone (`_sweep_io.lost_records`), with a warning naming it, unless
+        another record names it completed (an earlier run's dir in a reused
+        working_dir): it is reused from that one."""
         from ._console import warn_best_effort
-        from ._sweep_io import Manifest, is_displaced, set_aside
+        from ._sweep_io import Manifest, is_displaced, lost_records_text, set_aside
 
-        prior = cls.from_manifest(Manifest.from_cell_status(root, params))
+        lost: list[tuple[str, str]] = []
+        prior = cls.from_manifest(Manifest.from_cell_status(root, params, lost=lost))
+        if lost:
+            warn_best_effort(
+                "resume: "
+                + lost_records_text(root, lost)
+                + ", so none is reused: each runs again.",
+                UserWarning,
+                stacklevel=4,  # as the warning below: at run()'s caller
+            )
         failed: list[tuple[str, OSError]] = []
         for key in list(prior.completed):
             kept = []
@@ -2312,24 +3032,33 @@ def _swept_combo(
     (already-sanitized) coordinate values `to_xarray` builds the grid from.
     Swept names may be nested config paths
     (``model.width``). A config-GROUP axis (model=small,big) keys by its
-    chosen option name, ``choice_of(name)``, not the composed sub-config:
-    inside a job Hydra records the choice in runtime.choices, and a job loaded
-    from disk records it in its sidecar or hydra.yaml. Any other node is read
-    with its interpolations resolved. Given ``as_written``, a set, a reader
-    outside the job (the driver, a reload) reads a node it cannot resolve as
-    written instead, and adds its name to the set (`_node_as_read`), against
-    the job's own HydraConfig as its snapshot records it (``job_hydra``,
-    `_hydra.job_hydra_config`), else against none."""
+    chosen option name, ``choice_of(name)``, not by what the config holds at
+    the group's key: inside a job Hydra records the choice in
+    runtime.choices, and a job loaded from disk records it in its sidecar or
+    hydra.yaml. Whatever the key holds: the composed option, nothing at all
+    (an option stored in another package, ``_global_`` or ``opt``, which
+    raised KeyError inside every job, so no cell ran), or a value an option
+    or the task config wrote there, the same for every option (the base
+    config's ``speed: 0``), which keyed every cell alike, one result kept.
+    Any other node is read with its interpolations resolved. Given
+    ``as_written``, a set, a reader outside the job (the driver, a reload)
+    reads a node it cannot resolve as written instead, and adds its name to
+    the set (`_node_as_read`), against the job's own HydraConfig as its
+    snapshot records it (``job_hydra``, `_hydra.job_hydra_config`), else
+    against none."""
     from omegaconf import OmegaConf
 
     combo = {}
     for n in names:
+        # Only a config group has a choice: Hydra reads an override of a
+        # group's name as choosing one of its options, never as a value.
+        choice = choice_of(n)
+        if choice is not None:
+            combo[n] = sanitize(choice)
+            continue
         val = _read_swept_value(cfg, n)
         if OmegaConf.is_config(val):
-            choice = choice_of(n)
-            if choice is not None:
-                val = choice
-            elif as_written is None:
+            if as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
                 val, unresolved = _node_as_read(val, job_hydra)
@@ -5281,7 +6010,7 @@ class BaseWorkflow:
         >>> wf.run(foo=hydra_list(["val"]), bar=multirun(["a", "b"]), apple=1)
         >>> wf.multirun_task_overrides  # bar's value is a multirun
         {'foo': ['val'], 'bar': ['a', 'b'], 'apple': 1}
-        >>> type(wf.multirun_task_overrides["bar"]).__name__
+        >>> type(wf.multirun_task_overrides["bar"]).__name__  # a list's repr
         'multirun'
         """
         if not self._multirun_task_overrides:
@@ -5775,8 +6504,21 @@ class BaseWorkflow:
         axis written with ``${...}`` is not read here: its cells key by
         element). Not saved in
         the manifest: the jobs' records and snapshots give it on every read.
-        The per-element coordinates are kept for `_own_grid_keys`."""
-        from ._sweep_io import combo_key
+        The per-element coordinates are kept for `_own_grid_keys`.
+
+        A value is received as written only where both its text, as the
+        cell's key holds it (`combo_key`, which keeps a dict's key order: a
+        job merges a swept dict into its default's order), and its type
+        (`combo_text`) are the element's: a ``str`` field takes ``1`` as
+        ``'1'``, and an ``int`` field ``'1'`` as 1, values whose text is
+        alike, so compared by text alone the coordinate kept the type
+        written, and ``ds.sel`` by the value the task received raised
+        KeyError."""
+        from ._sweep_io import combo_key, combo_text
+
+        def as_keyed(name: str, value: Any) -> tuple[str, str]:
+            combo = {name: value}
+            return combo_key(combo), combo_text(combo)
 
         dirs, cfgs = self.multirun_working_dirs, self.cfgs
         if not (dirs and cfgs is not None and len(dirs) == len(cfgs)):
@@ -5857,9 +6599,9 @@ class BaseWorkflow:
         for name, elements in list(output.items()):
             if name in interpolated or not isinstance(elements, multirun):
                 continue
-            written = [combo_key({name: self._element_coord(e)}) for e in elements]
+            written = [as_keyed(name, self._element_coord(e)) for e in elements]
             values = [received(i, name) for i in range(len(cfgs))]
-            got = {combo_key({name: v}) for v in values if v is not _NOT_TAKEN}
+            got = {as_keyed(name, v) for v in values if v is not _NOT_TAKEN}
             if got <= set(written) and len(got) == len(written):
                 continue  # every element ran, each received as written
             if written_texts is None:
@@ -5871,7 +6613,7 @@ class BaseWorkflow:
             coords = []
             for j, text in enumerate(texts):
                 ran = {
-                    combo_key({name: values[i]}): values[i]
+                    as_keyed(name, values[i]): values[i]
                     for i in range(len(cfgs))
                     if own[i] is not None  # type: ignore[index]
                     and text in own[i]  # type: ignore[index]
@@ -6138,7 +6880,11 @@ class BaseWorkflow:
             one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
             ...) the config's value, not that method. hydra-zen's ``zen``
             may still be passed. Specify `None` for no wrapper to be
-            applied.
+            applied: each cell then calls the task with the job's config
+            alone (``task(cfg)``), which run() checks the task can take.
+            Before launch, run() refuses a parameter of the task that no
+            field or override provides only under a ``zen``; another
+            wrapper calls the task as it likes.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for
@@ -6238,6 +6984,15 @@ class BaseWorkflow:
             (`mushin.multirun`, `mushin.hydra_list`); hydra-zen's are
             taken as mushin's, with a ``DeprecationWarning``.
 
+            A value of another type than None, a bool, an int, a float or a
+            str (a ``Path``, an ``Enum``), fixed, swept or inside a list or
+            dict, is written into the override as its text, which run()
+            checks its job's config reads back as the value before launch: a
+            field typed as it (``p: Path`` in a dataclass config) does, and
+            the task receives the value; an untyped key (every
+            ``mushin.sweep`` config's) would hand it the text, and run()
+            refuses the value then.
+
             These values will be appended to the `overrides` for the Hydra job.
             A task parameter named like one of run()'s own keywords cannot be
             passed this way: pass it as an override, ``++name=<value>`` in
@@ -6283,11 +7038,14 @@ class BaseWorkflow:
             instead of recomputing.
 
         on_error : str (default: "raise")
-            Failure policy for the sweep. ``"raise"`` (the default) preserves the
-            existing behavior: a failing job aborts the sweep and the exception
-            propagates. ``"nan"`` enables fail-soft: a failing job is recorded
-            (in ``self.failures`` and the on-disk sweep manifest), its grid cell
-            becomes NaN, a ``UserWarning`` is emitted, and the sweep completes.
+            Failure policy for the sweep. Hydra's launchers run each job of
+            a batch to its end, and a sweep is one batch unless
+            ``hydra.sweeper.max_batch_size`` splits it. ``"raise"`` (the
+            default) raises the first failing cell's exception once its
+            batch has run, so the batches after it do not run (a resume
+            runs them). ``"nan"`` enables fail-soft: a failing job is recorded (in
+            ``self.failures`` and the on-disk sweep manifest), its grid cell
+            becomes NaN, a ``UserWarning`` is emitted, and the sweep returns.
 
         wait : bool (default: True)
             ``False`` submits the sweep's jobs and returns without waiting on
@@ -6392,6 +7150,12 @@ class BaseWorkflow:
         # Where each keyword axis's override is in `launch_overrides`, for the
         # check of swept strings to rewrite it.
         axis_at: dict[str, int] = {}
+        # Each keyword whose value holds a leaf run() writes as its text
+        # (`_text_leaves`): where its override is in `launch_overrides`, the
+        # values its jobs are given (an axis's elements, or the one value),
+        # and whether it is swept, for the check that its job reads the
+        # text back as the value.
+        as_text: dict[str, tuple[int, list[Any], bool]] = {}
 
         if overrides is not None:
             launch_overrides.extend(overrides)
@@ -6475,26 +7239,79 @@ class BaseWorkflow:
         # (`lrate` for `lr`) is almost always a typo — left unchecked it is
         # `+`-appended as a config key nothing reads and surfaces as a phantom
         # constant sweep dimension. Only the head of a dotted path is checked
-        # (`model.width` -> `model`). A task with `**kwargs` opts out entirely.
+        # (`model.width` -> `model`). A task with `**kwargs` opts out, unless
+        # mushin's `zen` wraps it: that hands `**kwargs` no field (it passes a
+        # task the fields its signature names), so a typo there still reached
+        # no cell. hydra-zen's may fill it (`unpack_kwargs=True`), and any
+        # other wrapper calls the task as it likes: those keep the opt-out,
+        # as does a task that can read any field another way (`zen_cfg`), or
+        # after a `pre_call` or a pre_task that can (`_reads_any_field`),
+        # which may consume any (`cfg.lr = cfg.lrate`).
+        @functools.cache
+        def run_groups() -> frozenset[str]:
+            # The top-level keys of the overrides that name a config group,
+            # as Hydra finds its groups for this run, on its search path too
+            # (#448). Asked by the typo check only for a near miss.
+            return _config_groups(
+                self.eval_task_cfg,
+                [
+                    key
+                    for key in (
+                        *workflow_overrides,
+                        *(_override_choice(o)[0] for o in overrides or []),
+                    )
+                    if "." not in key
+                    and key != "hydra"
+                    and not key.startswith("hydra/")
+                ],
+                overrides or [],
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
+
         jobdir = getattr(self, "_JOBDIR_NAME", None)
-        task_targets = _override_name_targets(getattr(self, "task", None))
+        task = getattr(self, "task", None)
+        task_targets = _override_name_targets(task)
+        closed = _override_name_targets(task, open_kwargs=False)
+        wrapped_task = (
+            _zen_of(task_fn_wrapper, task, _prepare_task)
+            if task_targets is None and closed is not None
+            else None
+        )
+        pre_task = getattr(self, "pre_task", None)
+        # Not when the task can read any field another way: its zen's
+        # `pre_call`, or `zen_cfg`, which hands it the whole config; nor
+        # after a pre_task other than the default no-op that can.
+        kwargs_unfilled = type(wrapped_task) is Zen and not (
+            _zen_reads_any_field(wrapped_task, task)
+            or (
+                pre_task is not BaseWorkflow.pre_task
+                and _reads_any_field(pre_task_fn_wrapper, pre_task, _signed)
+            )
+        )
+        if kwargs_unfilled:
+            task_targets = closed
+
+        def reads_any_field() -> bool:
+            # Whether the task, its zen's `pre_call`, or a pre_task before
+            # it can read any field of the config (`_reads_any_field`).
+            # Asked only for a near miss.
+            return _reads_any_field(task_fn_wrapper, task, _prepare_task) or (
+                pre_task is not BaseWorkflow.pre_task
+                and _reads_any_field(pre_task_fn_wrapper, pre_task, _signed)
+            )
+
         if task_targets is not None:
             # Explicit pre_task params are valid targets too; the default
             # `pre_task(**kwargs)` contributes nothing (targets is None -> set()).
-            pre_targets = _override_name_targets(getattr(self, "pre_task", None))
-            cfg_names: set[str] = set()
-            try:
-                from omegaconf import OmegaConf
-
-                container = (
-                    OmegaConf.to_container(self.eval_task_cfg, resolve=False)
-                    if OmegaConf.is_config(self.eval_task_cfg)
-                    else self.eval_task_cfg
-                )
-                if isinstance(container, Mapping):
-                    cfg_names = {str(key) for key in container}
-            except Exception:  # noqa: BLE001 - unreadable cfg -> signature only
-                cfg_names = set()
+            pre_targets = _override_name_targets(pre_task)
+            # The base config's fields, of a dataclass (`make_config`'s) as of
+            # a mapping: read as a mapping alone, a dataclass config named
+            # none, so an override of one of its fields that a parameter's
+            # name is near (`lrate` beside `lr`) was refused as a typo.
+            cfg_names = _config_field_names(self.eval_task_cfg)
             real_targets = (
                 task_targets
                 | (pre_targets or set())
@@ -6512,36 +7329,56 @@ class BaseWorkflow:
                 near = difflib.get_close_matches(
                     head, sorted(real_targets), n=1, cutoff=0.5
                 )
-                if near:
+                # A config group's name is no typo, near a parameter's or
+                # not (`speed` for `seed`): Hydra reads it as choosing one of
+                # the group's options, wherever their package puts them.
+                if (
+                    near
+                    and head not in run_groups()
+                    and not _fields_read_key(
+                        # Read by another field (`lr: ${lrate}`): no typo.
+                        self.eval_task_cfg,
+                        workflow_overrides,
+                        overrides or [],
+                        head,
+                        run_groups(),
+                    )
+                ):
                     raise ValueError(
                         f"override `{head}` does not match any task parameter; "
                         f"did you mean {near[0]!r}? A mismatched name is appended "
                         "as a config key nothing reads and would appear as a "
                         "phantom constant sweep dimension. Rename it, or use "
                         f"`{near[0]}=` if that was intended."
+                        + (
+                            " The task's `**kwargs` would not take it: the "
+                            "wrapper (`zen`) passes a task only the config "
+                            "fields its signature names."
+                            if kwargs_unfilled
+                            else ""
+                        )
+                        + (
+                            # A near miss of a closed signature's parameter
+                            # stays refused under a function that can read
+                            # any field: a typo would run every cell at the
+                            # parameter's default, silently. Where one is
+                            # meant to read it, these say how to keep it.
+                            f" If `{head}` is meant to be read from the whole "
+                            "config (by a pre_task or pre_call: "
+                            f"`cfg.{near[0]} = cfg.{head}`), declare `{head}` "
+                            "in the workflow's eval_task_cfg, or pass "
+                            f'`{near[0]}="${{{head}}}"` beside it, which reads it.'
+                            if reads_any_field()
+                            else ""
+                        )
                     )
 
-        # The top-level keys of the overrides that name a config group, as
-        # Hydra finds its groups for this run, on its search path too (#448):
-        # a group's override takes `+` by the defaults list, not by a field
-        # (`_cfg_missing_or_none`), and a dict swept onto its key is refused
-        # where its job chooses an option (`_dict_swept_onto_a_group`).
-        groups = _config_groups(
-            self.eval_task_cfg,
-            [
-                key
-                for key in (
-                    *workflow_overrides,
-                    *(_override_choice(o)[0] for o in overrides or []),
-                )
-                if "." not in key and key != "hydra" and not key.startswith("hydra/")
-            ],
-            overrides or [],
-            to_dictconfig=to_dictconfig,
-            config_name=config_name,
-            job_name=job_name,
-            version_base=version_base,
-        )
+        # The config groups the overrides name (`run_groups`): a group's
+        # override takes `+` by the defaults list, not by a field
+        # (`_cfg_missing_or_none`), a dict swept onto its key is refused
+        # where its job chooses an option (`_dict_swept_onto_a_group`), and
+        # its name is never taken for a typo'd parameter's (above).
+        groups = run_groups()
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
@@ -6555,7 +7392,8 @@ class BaseWorkflow:
                     f"single (non-swept) argument value, use "
                     f"`mushin.hydra_list({list(v)!r})`."
                 )
-            value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
+            if not _judged_by_its_text(v):
+                value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""
             if (
@@ -6581,6 +7419,14 @@ class BaseWorkflow:
                 # on the group's key is refused below).
                 prefix = "++"
 
+            if isinstance(v, multirun) and not v:
+                # Hydra's `choice()` takes no empty sweep: the run failed with
+                # a parse error of an override run() wrote (`+v=choice()`),
+                # the user never did, a dry run too.
+                raise ValueError(
+                    f"`{k}` sweeps no value (`multirun([])`): a sweep needs at "
+                    "least one. Give it the values to sweep, or leave the key out."
+                )
             if isinstance(v, multirun):
                 # A repeated axis value cannot form a well-defined coordinate:
                 # two cells would share a combo key (silently collapsing to the
@@ -6610,6 +7456,8 @@ class BaseWorkflow:
                 # axis into a comma sweep where `choice()` would not hand a
                 # string to its job as written (#319).
                 written = [_to_override_element(item) for item in v]
+                for item, text in zip(v, written, strict=True):
+                    _refuse_unreadable_interpolation(k, item, text)
                 # Hydra's `choice()` takes no null element (its arguments are
                 # typed), so an axis holding None failed with Hydra's parse
                 # error, in a dry run too, out of the grid count below. It is
@@ -6646,17 +7494,27 @@ class BaseWorkflow:
                 swept.append(
                     (k, f"{prefix}{k}", list(v), written, isinstance(v, _TargetDirs))
                 )
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, list(v), True)
             elif isinstance(v, hydra_list):
                 # A single non-swept list value passed to one job, each element
                 # written as a sweep element is (#321): its own str is Python's
                 # list repr, which doubled a backslash and wrote None as 'None'.
-                launch_overrides.append(f"{prefix}{k}={_to_override_element(list(v))}")
+                text = _to_override_element(list(v))
+                _refuse_unreadable_interpolation(k, v, text)
+                launch_overrides.append(f"{prefix}{k}={text}")
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, [list(v)], False)
             else:
                 # Scalar value: serialize like a multirun element so a fixed
                 # string containing ',' / '=' stays a single string (not an
                 # accidental sweep) and a string like "true"/"1" is not coerced
                 # to a bool/int.
-                launch_overrides.append(f"{prefix}{k}={_to_override_element(v)}")
+                text = _to_override_element(v)
+                _refuse_unreadable_interpolation(k, v, text)
+                launch_overrides.append(f"{prefix}{k}={text}")
+                if any(True for _ in _text_leaves(v)):
+                    as_text[k] = (len(launch_overrides) - 1, [v], False)
 
         for _name in self._REQUIRED_STATIC_METHODS:
             if not isinstance(getattr_static(self, _name), staticmethod):
@@ -6680,19 +7538,144 @@ class BaseWorkflow:
             provided.add(o.split("=", 1)[0].lstrip("+~").split(".", 1)[0])
         if jobdir:
             provided.add(jobdir)
-        unprovided: set[str] = set()
-        for fn, wrapper, prepare in (
-            (getattr(self, "task", None), task_fn_wrapper, _prepare_task),
-            (getattr(self, "pre_task", None), pre_task_fn_wrapper, _signed),
+        # Each parameter no field or override provides, with the functions
+        # (the task, pre_task) that require it.
+        unprovided: dict[str, list[str]] = {}
+        # The heads of the overrides, without the base config's fields.
+        overridden = {k.split(".", 1)[0] for k in workflow_overrides} | {
+            o.split("=", 1)[0].lstrip("+~").split(".", 1)[0] for o in overrides or []
+        }
+        args_read_config = "_args_" in provided and _args_read_config(
+            self.eval_task_cfg, workflow_overrides, overrides or []
+        )
+        task, pre_task = getattr(self, "task", None), getattr(self, "pre_task", None)
+
+        def pre_task_writes() -> bool:
+            # A cell runs pre_task on the config the task then reads: one
+            # that can write any field may write the task's `_args_`
+            # (`_reads_any_field`). Asked only where it decides a refusal:
+            # wrapping is the launch's.
+            return pre_task is not BaseWorkflow.pre_task and _reads_any_field(
+                pre_task_fn_wrapper, pre_task, _signed
+            )
+
+        def task_reads() -> bool:
+            # The task reads the config pre_task ran on: one that can read
+            # any field may read an override named like pre_task's
+            # positional-only parameter (`zen_cfg.x`).
+            return _reads_any_field(task_fn_wrapper, task, _prepare_task)
+
+        for fn, wrapper, prepare, label, other, before, other_reads in (
+            (
+                task,
+                task_fn_wrapper,
+                _prepare_task,
+                "the task",
+                pre_task,
+                pre_task_writes,
+                pre_task_writes,
+            ),
+            (
+                pre_task,
+                pre_task_fn_wrapper,
+                _signed,
+                "pre_task",
+                task,
+                lambda: False,
+                task_reads,
+            ),
         ):
-            needed = _required_params(fn) - provided
+            if wrapper is None and fn is not None:
+                _refuse_unwrapped_call(
+                    label,
+                    fn,
+                    "task_fn_wrapper" if label == "the task" else "pre_task_fn_wrapper",
+                )
+            needed = (
+                _required_params(fn, resume_injected=label == "the task") - provided
+            )
+            positional = _positional_only_params(fn)
+            wrapped = _zen_of(wrapper, fn, prepare) if positional else None
+            if wrapped is not None:
+                # Judged here, not by name below: `zen` fills them from
+                # `_args_` alone, so an override of a name counted as one,
+                # and `_args_` never did. Not refused under a `pre_call`,
+                # which runs before `_args_` is read and may write it from
+                # a field (`_has_pre_call`), after a pre_task that may
+                # (`before`), nor where `_args_` reads the config
+                # (`["${x}"]`), which hands it an override's value.
+                if not (_has_pre_call(wrapped) or args_read_config or before()):
+                    # An override of the name may be read through the whole
+                    # config (`zen_cfg.x`), by this function or the other
+                    # (`_reads_any_field`): only a required one with no
+                    # `_args_` is refused then, as zen fails the call before
+                    # it reads anything. The other is asked only when an
+                    # override would be refused: wrapping is the launch's.
+                    # So may another field that interpolates it (`y: ${x}`,
+                    # `_fields_read_key`): only the names none may read.
+                    taken = _named_params(other)
+                    named = overridden
+                    at_risk = set(positional) & (overridden - taken)
+                    if at_risk and (_zen_reads_any_field(wrapped, fn) or other_reads()):
+                        named = set()
+                    elif at_risk:
+                        named = overridden - {
+                            n
+                            for n in at_risk
+                            if _fields_read_key(
+                                self.eval_task_cfg,
+                                workflow_overrides,
+                                overrides or [],
+                                n,
+                                groups,
+                            )
+                        }
+                    _refuse_positional_only(
+                        label,
+                        positional,
+                        # A config group's name chooses one of its options,
+                        # which may set other fields: no value of the
+                        # parameter's.
+                        overridden=named - groups,
+                        taken_by_name=taken,
+                        # A config group may give `_args_` as the job
+                        # composes (`_args_may_be_given`).
+                        args_given="_args_" in provided
+                        or _args_may_be_given(
+                            self.eval_task_cfg,
+                            workflow_overrides,
+                            overrides or [],
+                            groups,
+                        ),
+                    )
+                needed -= set(positional)
             if needed:
-                # zen's `zen_cfg` receives the whole config, not a field of
-                # it. Asked of the wrapper only for a parameter otherwise
+                # Asked of the wrapper only for a parameter otherwise
                 # unprovided: wrapping is the launch's, and a dry run's
                 # preview does not wrap.
-                needed.discard(_whole_config_parameter(wrapper, fn, prepare))
-            unprovided |= needed
+                zen_of = _zen_of(wrapper, fn, prepare)
+                if zen_of is None:
+                    # No wrapper, or another than `zen`, calls the function
+                    # as it likes (with no wrapper, with the job's config:
+                    # `task(cfg)`), so its parameters are not the config's
+                    # fields, and none is missing for want of one. They
+                    # were all refused as missing, though the run was sound.
+                    needed = set()
+                elif _has_pre_call(zen_of) or before():
+                    # A `pre_call`, which runs on the config before zen
+                    # reads a field, or a pre_task that can write any field
+                    # (`before`), which runs on it before the task, may
+                    # write any of them (`cfg.lr = cfg.lrate`), as it may
+                    # `_args_` (above): none is missing for want of a field
+                    # or an override. They were refused, though the run was
+                    # sound; where none writes one, each cell fails with
+                    # zen's error naming it.
+                    needed = set()
+                else:
+                    # zen's `zen_cfg` receives the whole config, not a field.
+                    needed.discard(getattr(zen_of, "CFG_NAME", None))
+            for name in needed:
+                unprovided.setdefault(name, []).append(label)
         missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
@@ -6711,8 +7694,16 @@ class BaseWorkflow:
                 if plain
                 else ""
             )
+            # The function that requires them, as the user wrote it: a
+            # pre_task's own was refused as "the task"'s.
+            labels = {label for m in missing for label in unprovided[m]}
+            who = (
+                "the task and pre_task require"
+                if len(labels) > 1
+                else f"{labels.pop()} requires"
+            )
             raise ValueError(
-                f"the task requires parameter(s) {names} that are not provided "
+                f"{who} parameter(s) {names} that are not provided "
                 f"by the base config or any override. {how}".rstrip()
                 + "".join(f" {a}" for a in advice if a)
             )
@@ -6757,6 +7748,7 @@ class BaseWorkflow:
         # not called here, as `BaseWorkflow` does not define it.
         from ._sweep_io import combo_key
 
+        equal_as_written: dict[str, list[str]] = {}
         for k, vals in axes.items():
             keys = [combo_key({k: _in_key_order(v)}) for v in vals]
             if len(set(keys)) != len(keys):
@@ -6773,6 +7765,12 @@ class BaseWorkflow:
                     "distinct values, or add a separate axis (e.g. seed) for "
                     "repeat trials."
                 )
+            alike = _equal_in_python(vals)
+            if alike:
+                # Refused below: by the values its jobs receive, where they
+                # can be read (a `str` field takes 1 and 1.0 as '1' and
+                # '1.0', two labels), else as written.
+                equal_as_written[k] = [repr(v) for v in alike]
 
         # `sample=` bounds what actually COMPUTES; the dry-run preview reports
         # that. The gate below still fires on the full grid: Hydra enumerates
@@ -6937,6 +7935,16 @@ class BaseWorkflow:
                     "string in its place, and map it to '???' in the task if "
                     "that is the value meant."
                 )
+        if as_text:
+            _refuse_values_as_text(
+                self.eval_task_cfg,
+                as_text,
+                launch_overrides,
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
         odd = []
         for name, key, items, written, targets in swept:
             quoted = [
@@ -7196,8 +8204,22 @@ class BaseWorkflow:
                 reads = _as_jobs_take(master, k, reads)
             if any(r is _NOT_TAKEN for r in reads):
                 continue
+            # Judged by the values received, not as written.
+            equal_as_written.pop(k, None)
             keys = [combo_key({k: r}) for r in reads]
             if len(set(keys)) == len(keys):
+                alike = _equal_in_python(reads)
+                if alike:
+                    _refuse_equal_in_python(
+                        k,
+                        [
+                            repr(item)
+                            if repr(item) == repr(r)
+                            else f"{item!r} (as {r!r})"
+                            for item, r in zip(elements, reads, strict=True)
+                            if any(r is a for a in alike)
+                        ],
+                    )
                 continue
             dupes = sorted(
                 f"{item!r} (as {r!r})"
@@ -7210,6 +8232,9 @@ class BaseWorkflow:
                 "collapses to a single cell. Use distinct values, or add a "
                 "separate axis (e.g. seed) for repeat trials."
             )
+
+        for k, shown in equal_as_written.items():
+            _refuse_equal_in_python(k, shown)
 
         if dry_run:
             # Preview the grid and return WITHOUT launching (also the intended
@@ -7257,7 +8282,12 @@ class BaseWorkflow:
 
         from ._provenance import capture_base
 
-        _base_provenance = capture_base()
+        # The git state of the work tree holding the sweep's own code: the
+        # task, the code a Study trains, else the workflow class, the first
+        # defined in the project's files; else of the working directory.
+        _base_provenance = capture_base(
+            (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
+        )
 
         # Kill-durable resume state (only when resuming) — built here so the
         # runner can hold it. Slimmed to the completed {combo_key: dir} map:
@@ -7946,11 +8976,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             post-process completed runs (e.g. evaluate saved checkpoints)
             instead of sweeping parameter values.
         on_error : str (default: "raise")
-            ``"raise"`` propagates the first failing cell. ``"nan"`` records
-            the failure (``self.failures``, the sweep manifest, and a
-            ``mushin_error.txt`` traceback in the cell dir, after a first
-            line naming the run), fills that cell's
-            metrics with NaN, and keeps sweeping. On the submitit launchers, a
+            ``"raise"`` propagates the first failing cell's exception once
+            its batch has run: Hydra's launchers run each job of a batch to
+            its end, and a sweep is one batch unless
+            ``hydra.sweeper.max_batch_size`` splits it, when the batches
+            after the failing one do not run (a resume runs them).
+            ``"nan"`` records the failure (``self.failures``, the sweep
+            manifest, and a ``mushin_error.txt`` traceback in the cell dir,
+            after a first line naming the run), fills that cell's metrics
+            with NaN, and keeps sweeping. On the submitit launchers, a
             cell whose job ends without returning (an out-of-memory kill, a
             failed node, ``scancel``, or an error outside the task, such as
             the job failing to import it) fails the same way, and its
@@ -9336,6 +10370,46 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             else:
                 self.skipped.append({"combo": key, "working_dir": wdir})
+        if not self._statuses_quietly:
+            # The manifest keys a cell as its job resolved it, the grid by
+            # its text (an axis each job resolves its own way,
+            # ``${hydra:job.num}``): the cells the load read a verdict of,
+            # by their manifest keys.
+            taken = {job_keys.get(key, key) for key in with_result | failed}
+            # warn <- here <- load_from_dir (or load_metrics) <- its caller
+            self._warn_lost_records(manifest[0], taken, stacklevel=3)
+
+    def _warn_lost_records(self, manifest, taken: set[str], *, stacklevel: int) -> None:
+        """Warn of the cells the run's ``manifest`` lists completed whose
+        record is gone (`_sweep_io.lost_records`): the load read no result
+        of theirs, as no reader does, and counts each not run, so it says
+        which, rather than drop a completed cell in silence. ``taken`` holds
+        the manifest keys of the cells the load read a verdict of.
+        ``stacklevel`` is the warning's from the caller of this method."""
+        from ._sweep_io import lost_records, lost_records_text
+
+        # Only a cell the load counts not run: one whose record is in
+        # another dir (its dir moved since, or an earlier run's in a reused
+        # working_dir) loaded from there. Matched by the manifest's key, not
+        # against the grid keys of `skipped`: a cell of an axis each job
+        # resolves (``lr=${hydra:job.num}``) has a grid key no manifest key
+        # equals, and a lost cell whose dir is gone has no dir to map its
+        # grid key by.
+        gone = [
+            (key, where)
+            for key, where in lost_records(manifest, self._latest_run_id)
+            if key not in taken
+        ]
+        if not gone:
+            return
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            lost_records_text(self.working_dir, gone)
+            + ", so each loads as not run (listed in `skipped`), and a resume "
+            "runs it again.",
+            stacklevel=stacklevel + 1,
+        )
 
     def load_metrics(
         self, metrics_filename: str | Sequence[str]
@@ -9363,6 +10437,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         the manifest's error) or not run. Only a cell of a sweep from before
         records loads its metrics without a record, as one that completed;
         a missing file there raises ``FileNotFoundError``, naming the dir.
+        A cell the run's manifest lists completed whose record is gone since
+        (or its whole dir) is not run too, and one warning names each such
+        cell.
 
         Parameters
         ----------
@@ -10099,7 +11176,11 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             one of ``DictConfig``'s methods (``items``, ``keys``, ``get``,
             ...) the config's value, not that method. hydra-zen's ``zen``
             may still be passed. Specify `None` for no wrapper to be
-            applied.
+            applied: each cell then calls the task with the job's config
+            alone (``task(cfg)``), which run() checks the task can take.
+            Before launch, run() refuses a parameter of the task that no
+            field or override provides only under a ``zen``; another
+            wrapper calls the task as it likes.
 
         working_dir: str (default: None, the Hydra default will be used)
             The directory to run the experiment in.  This value is used for

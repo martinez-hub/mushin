@@ -80,9 +80,10 @@ ds["accuracy"].mean("seed")  # average over seeds, per learning rate
 - [Quickstart](quickstart.md): run the flagship sweep example end-to-end
 - [Tutorial](tutorial.md): a longer guided pass through a real sweep
 - [Core concepts](concepts.md): the mental model behind workflows and datasets
-- [Example notebooks](notebooks/01_sweep_to_dataset.ipynb): seven runnable
+- [Example notebooks](notebooks/01_sweep_to_dataset.ipynb): eight runnable
   notebooks, executed in CI: sweeps → datasets, compare & batteries, studies,
-  resilient sweeps, LLM eval, scikit-learn, and analyzing results
+  resilient sweeps, LLM eval, scikit-learn, analyzing results, and LLM examples
+  end to end
 - [Guides](guides/workflows.md): workflows, compare, Study, segmentation, and
   the MCP server (deprecated in 0.22, removed in 0.23)
 - [API Reference](reference/benchmark.md): full auto-generated docs

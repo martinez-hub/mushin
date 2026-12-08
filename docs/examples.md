@@ -19,6 +19,10 @@ uv run python examples/<name>.py
     (`uv run` in this repo already includes it). `batteries.py` also wants the
     `detection`/`image`/`audio` extras for those batteries (extras and
     batteries both deprecated in 0.22 and removed in 0.23).
+    `compare_classifiers` and `study_mnist` download MNIST with torchvision,
+    which plain `uv run` leaves out: run them with
+    `uv run --with torchvision python examples/<name>.py`, or
+    `pip install torchvision`.
 
 ## Sweeps → datasets
 

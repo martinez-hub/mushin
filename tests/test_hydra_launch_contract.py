@@ -1,14 +1,13 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Behaviours of mushin's launch through Hydra (`mushin._hydra`) that the
-weekly mutation run found no test pinned: what the launch composes and
-passes on to Hydra's multirun, what its logging leaves behind, the sweep
-dir `sweep_dir` resolves against the same config, and the helpers around
-them (`subdir_depth`, `resolve_version_base`, `forget_config`,
-`yaml_config`'s node limit).
+"""Behaviours of mushin's launch through Hydra (`mushin._hydra`) that no
+other test pinned: what the launch composes and passes on to Hydra's
+multirun, what its logging leaves behind, the sweep dir `sweep_dir`
+resolves against the same config, and the helpers around them
+(`subdir_depth`, `resolve_version_base`, `forget_config`, `yaml_config`'s
+node limit).
 
-Each test runs its sweep in this process with Hydra's basic launcher, as
-the mutation run needs to see a changed line fail it.
+Each test runs its sweep in this process with Hydra's basic launcher.
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ from hydra.core.hydra_config import HydraConfig
 from hydra.types import RunMode
 from omegaconf import OmegaConf
 
-from _mutation_run import calls_are_trampolined
 from mushin import _hydra
 from mushin._hydra import (
     NODE_LIMIT_ENV,
@@ -444,10 +442,8 @@ def test_a_sweep_that_empties_its_dataclass_config_warns_naming_the_cause_and_fi
         assert fact in message, fact
     assert warning.category is UserWarning
     # Attributed to the line that called the launch, in this file: neither
-    # to `launch` itself nor to the test runner that called this test. In a
-    # mutation run, mutmut's trampoline calls `launch`, and is that line.
-    if not calls_are_trampolined():
-        assert warning.filename == __file__
+    # to `launch` itself nor to the test runner that called this test.
+    assert warning.filename == __file__
 
 
 # --- the sweep dir run() resolves before the launch ----------------------------------
