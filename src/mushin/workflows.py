@@ -1862,18 +1862,11 @@ def _config_groups(
     return frozenset(found)
 
 
-def _defaults_name_group(cfg: Any, group: str) -> bool:
-    """Whether the defaults list of the primary config ``cfg`` (its
-    ``defaults``: ``make_config(hydra_defaults=[...])``'s, a dict's) names
-    the config group ``group``: whether a dict entry's key is the group
-    (``{"model": "small"}``, ``{"model": None}``), without Hydra's
-    ``override`` and ``optional`` keywords, a leading ``/`` (an absolute
-    group) or an ``@package``. A string entry names no group: Hydra loads
-    ``"model/small"`` as a config, which ``model=big`` does not override
-    ("No match in the defaults list") and ``+model=big`` adds the group
-    beside. A nested group's key (``"model/encoder"``) is not ``model``. A
-    config whose defaults cannot be read names none: its launch then says
-    why it cannot be read."""
+def _primary_defaults(cfg: Any) -> list[Any]:
+    """The defaults list of the primary config ``cfg`` (its ``defaults``:
+    ``make_config(hydra_defaults=[...])``'s, a dict's), as written, or
+    ``[]`` for none. A config whose defaults cannot be read has none: its
+    launch then says why it cannot be read."""
     from omegaconf import OmegaConf
 
     try:
@@ -1886,10 +1879,23 @@ def _defaults_name_group(cfg: Any, group: str) -> bool:
         else:
             defaults = cfg.get("defaults")
     except Exception:  # noqa: BLE001 - unreadable: names none, the launch says why
-        return False
+        return []
     if not isinstance(defaults, Sequence) or isinstance(defaults, str):
-        return False
-    for entry in defaults:
+        return []
+    return list(defaults)
+
+
+def _defaults_name_group(cfg: Any, group: str) -> bool:
+    """Whether the defaults list of the primary config ``cfg``
+    (`_primary_defaults`) names the config group ``group``: whether a dict
+    entry's key is the group (``{"model": "small"}``, ``{"model": None}``),
+    without Hydra's ``override`` and ``optional`` keywords, a leading ``/``
+    (an absolute group) or an ``@package``. A string entry names no group:
+    Hydra loads ``"model/small"`` as a config, which ``model=big`` does not
+    override ("No match in the defaults list") and ``+model=big`` adds the
+    group beside. A nested group's key (``"model/encoder"``) is not
+    ``model``."""
+    for entry in _primary_defaults(cfg):
         for key in entry if isinstance(entry, Mapping) else ():
             text = str(key).strip()
             while text.startswith(("override ", "optional ")):
@@ -1897,6 +1903,14 @@ def _defaults_name_group(cfg: Any, group: str) -> bool:
             if text.lstrip("/").split("@", 1)[0] == group:
                 return True
     return False
+
+
+def _defaults_name_any(cfg: Any) -> bool:
+    """Whether the defaults list of the primary config ``cfg``
+    (`_primary_defaults`) names anything but the config itself
+    (``_self_``): an option of a group, or a config it loads, either of
+    which may hold a key the config lacks."""
+    return any(entry != "_self_" for entry in _primary_defaults(cfg))
 
 
 def _undeclared_group_field(cfg: Any, name: str) -> bool:
@@ -7667,6 +7681,43 @@ class BaseWorkflow:
         # where its job chooses an option (`_dict_swept_onto_a_group`), and
         # its name is never taken for a typo'd parameter's (above).
         groups = run_groups()
+        # Whether each job's config takes in more than the task config and
+        # the overrides: an option of a config group an override chooses
+        # (a keyword's or a raw one's), or what the defaults list names.
+        composes_more = any(
+            key.partition("@")[0] in groups
+            for key in (
+                *workflow_overrides,
+                *(_override_choice(o)[0] for o in overrides or []),
+            )
+        ) or _defaults_name_any(self.eval_task_cfg)
+        # A key given both as a keyword and in `overrides`: Hydra applies
+        # one and drops the other, or, written with different prefixes
+        # (`+model.depth=5,6` beside run()'s `++model.depth=3`), keeps both
+        # and runs a job per value of the raw sweep, each set to the
+        # keyword's value, while the grid counts one. Neither is what was
+        # meant, and neither said so.
+        raw_keys = {
+            o.partition("=")[0].strip().lstrip("+"): o
+            for o in overrides or []
+            if "=" in o and not o.lstrip().startswith("~")
+        }
+        for k in workflow_overrides:
+            raw = raw_keys.get(k)
+            if raw is None:
+                continue
+            # A keyword naming a config group chooses its option, and a raw
+            # `++model={width:8}` sets a value on the node that option
+            # fills, merging into each job's option: two things, and Hydra
+            # applies both. A raw `model=big` or `+model=big` chooses too.
+            if k.partition("@")[0] in groups and raw.lstrip().startswith("++"):
+                continue
+            raise ValueError(
+                f"`{k}` is given twice: as run()'s keyword and in "
+                f"`overrides` ({raw!r}). Hydra would apply one "
+                "and drop the other, or run the raw override's values "
+                "each set to the keyword's. Give it once."
+            )
         for k, v in workflow_overrides.items():
             # A bare list/tuple is the most common new-user slip (forgetting to
             # wrap sweep values). Give an actionable error instead of the generic
@@ -7684,6 +7735,30 @@ class BaseWorkflow:
                 value_check(k, v, type_=(int, float, bool, str, multirun, hydra_list))
 
             prefix = "+" if _cfg_missing_or_none(self.eval_task_cfg, k, groups) else ""
+            if (
+                prefix
+                and k.partition("@")[0] not in groups
+                # A path (`model/encoder`, `hydra/launcher`) names a group,
+                # found among the run's groups or not.
+                and "/" not in k.partition("@")[0]
+                and k.split(".", 1)[0] != "hydra"
+                and composes_more
+            ):
+                # A key the task config lacks, where the job's config takes
+                # in more than it and the overrides (`composes_more`): an
+                # option a config group's override chooses, or what the
+                # defaults list names, may hold the key, wherever its
+                # package puts it (under the group's key, `_global_`, at
+                # `@foo`). `+` appends, which Hydra refuses onto a key that
+                # one holds ("Could not append to config. An item is
+                # already at 'model.width'"), so a field of a chosen option
+                # (`model.width=3` beside `model=multirun([...])`), or one
+                # an `_global_` experiment config sets, failed in every
+                # job; with no prefix, Hydra refuses a key none holds. `++`
+                # adds the key or overrides what holds it, as Hydra's
+                # message advises. Never a group's own key, which Hydra
+                # does not force-add (`++model=big`), nor `hydra.*`.
+                prefix = "++"
             if (
                 not prefix
                 and isinstance(v, multirun)

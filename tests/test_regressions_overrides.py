@@ -1296,6 +1296,212 @@ def test_a_config_group_is_swept_or_fixed_over_any_primary(
         assert text.startswith("+") is not _GROUP_PRIMARIES[kind], text
 
 
+#: The primaries whose defaults list chooses an option of `model` itself,
+#: with the width it gives.
+_CHOSEN_BY_DEFAULTS = {
+    "defaults names it": 4,
+    "defaults names it optional": 4,
+    "defaults names it absolute": 4,
+    "defaults names it at a package": 4,
+    "defaults overrides it": 8,
+}
+
+
+#: Each primary with each way its option is chosen: swept or fixed by run(),
+#: or by the primary's own defaults list where it names one.
+_CHOSEN_HOW = [
+    (kind, chosen)
+    for kind in _GROUP_PRIMARIES
+    for chosen in ("swept", "fixed", "by its defaults")
+    if chosen != "by its defaults" or kind in _CHOSEN_BY_DEFAULTS
+]
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("source", ["the ConfigStore", "a search path"])
+@pytest.mark.parametrize("key", ["width", "depth"], ids=["held", "added"])
+@pytest.mark.parametrize(
+    ("kind", "chosen"), _CHOSEN_HOW, ids=[f"{k}-{c}" for k, c in _CHOSEN_HOW]
+)
+def test_a_key_under_a_chosen_config_group_is_set_in_each_cell(
+    tmp_path, restore_config_group, kind, chosen, key, source
+):
+    """A key under a config group (`model.width`), given beside the group's
+    option (swept or fixed by run(), or chosen by the primary's defaults
+    list), reaches each cell's task set, over any primary, whether the
+    option holds the key or not, and wherever Hydra finds the group.
+
+    Regression: 0.21.0 (found in audit 12): run() decided the key's
+    `+` from the primary alone, so where it lacks the key (it names the
+    group in its defaults list, holds None or a dict without it) run()
+    wrote `+model.width=...`, which Hydra refuses onto a key the option
+    holds ("Could not append to config. An item is already at
+    'model.width'"): every job failed, setting a field of a chosen option,
+    Hydra's most common override. It now writes `++` there."""
+    from hydra.core.config_store import ConfigStore
+
+    overrides = []
+    if source == "the ConfigStore":
+        store = ConfigStore.instance()
+        store.store(group="model", name="small", node={"width": 4})
+        store.store(group="model", name="big", node={"width": 8})
+        store.store(group="model/encoder", name="x", node={"depth": 1})
+    else:
+        overrides.append(
+            _on_a_search_path(
+                tmp_path,
+                {
+                    "model/small": "width: 4",
+                    "model/big": "width: 8",
+                    "model/encoder/x": "depth: 1",
+                },
+            )
+        )
+    wd = _fresh(tmp_path) / "s"
+    given = {"swept": multirun(["small", "big"]), "fixed": "big"}
+    widths = (
+        {"swept": [4, 8], "fixed": [8]}[chosen]
+        if chosen in given
+        else [_CHOSEN_BY_DEFAULTS[kind]]
+    )
+    _taking("model", has_default=False)(_primary(kind)).run(
+        **({"model": given[chosen]} if chosen in given else {}),
+        **{f"model.{key}": 3},
+        working_dir=str(wd),
+        overrides=overrides,
+    )
+    for job, width in enumerate(widths):
+        seen = _seen(wd, job)
+        assert seen["width"] == (3 if key == "width" else width), seen
+        assert seen[key] == 3, seen
+
+
+#: A key run() sets (``key``, its path in each cell's config) that an option
+#: holds wherever its package puts it, each with the primary's defaults
+#: list, the keywords and the raw overrides run() is given, and the number
+#: of cells. The primary holds `model: {depth: 1}` and `other: 0` too.
+_HELD_ELSEWHERE = {
+    "an option at another package, chosen by the defaults list": (
+        [{"model@foo": "small"}],
+        {"foo.width": 3},
+        [],
+        "foo.width",
+        1,
+    ),
+    "an option at another package, swept": (
+        [],
+        {"model@foo": multirun(["small", "big"]), "foo.width": 3},
+        [],
+        "foo.width",
+        2,
+    ),
+    "an `_global_` option, chosen by the defaults list": (
+        [{"glob": "g"}],
+        {"width": 3},
+        [],
+        "width",
+        1,
+    ),
+    "an `_global_` experiment config, appended by a raw override": (
+        [],
+        {"model.width": 3},
+        ["+experiment=e1"],
+        "model.width",
+        1,
+    ),
+    "an option placed under another group's key": (
+        [{"/enc@model.encoder": "x"}],
+        {"model.encoder.depth": 3},
+        [],
+        "model.encoder.depth",
+        1,
+    ),
+    "a nested group's option, chosen by the defaults list": (
+        [{"model/encoder": "x"}],
+        {"model.encoder.depth": 3},
+        [],
+        "model.encoder.depth",
+        1,
+    ),
+    "a nested group's option, swept": (
+        [],
+        {"model/encoder": multirun(["x", "y"]), "model.encoder.depth": 3},
+        [],
+        "model.encoder.depth",
+        2,
+    ),
+}
+
+
+@pytest.mark.config_group("model", "enc", "glob", "experiment")
+@pytest.mark.parametrize("case", list(_HELD_ELSEWHERE))
+def test_a_key_an_option_holds_wherever_its_package_puts_it_is_set(
+    tmp_path, restore_config_group, case
+):
+    """A key the primary lacks, which an option the run composes holds
+    (an option at another package, an `_global_` one, an experiment config
+    a raw override appends, a nested group's), is set in each cell.
+
+    Regression: 0.21.0 (found in review of the fix above, which wrote `++`
+    only under a group chosen through its own key): run() wrote `+` for
+    such a key, which Hydra refuses onto a key the option holds ("Could not
+    append to config. An item is already at 'foo.width'"), so every job
+    failed. It writes `++` wherever the job composes more than the task
+    config and the overrides: an override chooses a group, or the defaults
+    list names anything."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node={"width": 4})
+    store.store(group="model", name="big", node={"width": 8})
+    store.store(group="model/encoder", name="x", node={"depth": 1})
+    store.store(group="model/encoder", name="y", node={"depth": 2})
+    store.store(group="enc", name="x", node={"depth": 1})
+    store.store(group="glob", name="g", node={"width": 4}, package="_global_")
+    store.store(
+        group="experiment", name="e1", node={"model": {"width": 8}}, package="_global_"
+    )
+    defaults, keywords, overrides, key, cells = _HELD_ELSEWHERE[case]
+    primary = {"model": {"depth": 1}, "other": 0}
+    if defaults:
+        primary = {"defaults": ["_self_", *defaults], **primary}
+    wd = _fresh(tmp_path) / "s"
+    _Echo(primary).run(**keywords, overrides=overrides, working_dir=str(wd))
+    for job in range(cells):
+        node = _seen(wd, job)
+        for part in key.split("."):
+            node = node[part]
+        assert node == 3, (job, _seen(wd, job))
+    assert not (wd / str(cells)).exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "raw"),
+    [
+        ("foo", "foo=5"),
+        ("foo", "+foo=5"),
+        ("foo", "foo=5,6"),
+        ("foo.d", "++foo.d=5"),
+        ("model.depth", "+model.depth=5,6"),
+    ],
+)
+def test_a_key_given_as_a_keyword_and_in_overrides_is_refused(tmp_path, key, raw):
+    """A key given both as run()'s keyword and as a raw override is refused
+    before anything launches, naming both.
+
+    Regression: 0.21.0 (found in review of the fix above): Hydra applied
+    one and dropped the other, or, with prefixes that differ (`+model.depth
+    =5,6` beside run()'s `++model.depth=3`), kept both and ran a job per
+    value of the raw sweep, each set to the keyword's value, while the grid
+    counted one: neither said so."""
+    wd = _fresh(tmp_path) / "s"
+    with pytest.raises(ValueError, match=rf"`{re.escape(key)}` is given twice"):
+        _Echo({"foo": 1, "model": {"depth": 1}, "other": 0}).run(
+            **{key: 3}, overrides=[raw], working_dir=str(wd)
+        )
+    assert not wd.exists()
+
+
 @dataclasses.dataclass
 class _GroupSmall:
     width: int = 4
@@ -1360,6 +1566,37 @@ def test_a_dict_swept_onto_a_config_groups_key_is_refused(
     assert "`model.width=multirun([...])`" in str(refused.value)
     assert "store(group='model'" in str(refused.value)
     assert not wd.exists()
+
+
+@pytest.mark.config_group("model")
+@pytest.mark.parametrize("raw", ["model=big", "+model=big", "++model={width:8}"])
+def test_a_group_chosen_twice_is_refused_and_a_value_merged_into_its_option_is_not(
+    tmp_path, restore_config_group, raw
+):
+    """A config group's key given as run()'s keyword, which chooses its
+    option, and as a raw override that chooses one too (`model=big`,
+    `+model=big`) is refused like any key given twice; a raw `++model=
+    {width:8}` sets a value on the node the chosen option fills, which
+    Hydra merges into each job's option, so it runs.
+
+    Regression: unreleased (review of the refusal above, which refused the
+    merge too: a fixed dict beside a sweep of a group's options is a
+    pattern the views tests pin)."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="model", name="small", node=_GroupSmall)
+    store.store(group="model", name="big", node=_GroupBig)
+    wd = _fresh(tmp_path) / "s"
+    run = dict(model=multirun(["small", "big"]), overrides=[raw], working_dir=str(wd))
+    if not raw.startswith("++"):
+        with pytest.raises(ValueError, match="`model` is given twice"):
+            _GroupWidth(_GroupPrimary).run(**run)
+        assert not wd.exists()
+        return
+    _GroupWidth(_GroupPrimary).run(**run)
+    for job in range(2):
+        assert pickle.loads((wd / str(job) / "seen.pkl").read_bytes()) == {"width": 8}
 
 
 @dataclasses.dataclass

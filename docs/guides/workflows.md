@@ -328,8 +328,19 @@ list of values, and every combination is one cell.
   the group to the defaults list, whatever the field's default (none, a
   dict, None); when the config's own defaults list names the group
   (`make_config(model=None, hydra_defaults=["_self_", {"model": "small"}])`),
-  it writes `model=small`, which replaces that entry. A group whose options
-  are YAML files in a config directory on Hydra's search path
+  it writes `model=small`, which replaces that entry. A key under the
+  group (`**{"model.width": 3}`, fixed or swept) is set in each job whether
+  or not the chosen option holds it, as is a key of an option stored at
+  another package (`foo.width` beside `model@foo`) or one an `_global_`
+  option or experiment config sets: wherever an override chooses a group or
+  the config's defaults list names one, mushin writes a key the config
+  itself does not hold as `++model.width=3`, which adds it or overrides the
+  option's. A key given both as a keyword and in `overrides` is refused,
+  since Hydra would apply one and drop the other; so is a group chosen
+  both ways (`model=` beside `overrides=["model=big"]`). A raw
+  `++model={width: 8}` beside the `model` keyword is not refused: it sets
+  a value in the option each job chooses, and Hydra applies both. A group
+  whose options are YAML files in a config directory on Hydra's search path
   (`overrides=["hydra.searchpath=[file:///abs/conf]"]`, `hydra.searchpath`
   in the task config, or a path an installed Hydra `SearchPathPlugin` adds)
   is known as a group too, as one in the ConfigStore is. So is a group
