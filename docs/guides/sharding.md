@@ -208,6 +208,15 @@ exit ("terminate called without an active exception") or never exit, and so
 fail a stage that had ended. torch 2.8 is the first release whose destroy
 cannot deadlock on the group's own threads, which is why mushin requires it.
 
+A rank that torchrun or SLURM starts runs the whole task, every stage in it,
+in one process group: a later stage, or a later Trainer's, keeps the group
+the first formed, as in plain Lightning. mushin destroys that group as the
+process exits, from an `atexit` hook it registers at the rank's first stage,
+so a hook of yours registered before that stage runs after mushin's and finds
+the group gone: register it after the first stage to use the group at exit.
+The group is left alone when the process's last stage raised, since a
+destroy could then wait on a collective a failed peer never finishes.
+
 None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
 T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs
 `tests/test_lightning_hydra_ddp.py` on two GPUs.

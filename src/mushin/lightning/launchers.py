@@ -2,6 +2,7 @@
 # Subject to FAR 52.227-11 – Patent Rights – Ownership by the Contractor (May 2014).
 # SPDX-License-Identifier: MIT
 
+import atexit
 import hashlib
 import inspect
 import json
@@ -103,15 +104,17 @@ def _destroy_launched_process_group(cluster_environment: Any) -> None:
     process, it is the driver. Lightning leaves the group in place, and a
     later collective there (the torchmetrics sync in `compare`) failed on
     the dead peer ("Connection closed by peer" over gloo).
-    `_setup_environment` destroys a stale group when the next job starts;
-    this does it when the job ends. Under an external
-    launcher (SLURM, torchrun) every rank is a process of its own, which
-    the scheduler ends, and the group is theirs. From torch 2.8 (the
-    floor) the destroy lets go of the GIL while it joins the group's
-    threads, so one that waits (a worker that needs the GIL to free a
-    tensor, `_destroy_rank_group`) holds up only the thread it runs in:
-    an older torch held the GIL there, and a worker that needed it
-    deadlocked the destroy, and with it every thread of the driver."""
+    `_setup_environment` destroys a stale group when rank 0's next stage
+    starts; this does it when the stage ends. Only rank 0 of that path
+    comes here (from its `_HydraReattachLauncher`'s reap); the check of the
+    cluster environment is a backstop. An externally launched rank (SLURM,
+    torchrun) keeps its group across its stages and destroys it as its
+    process exits (`_destroy_group_at_exit`). From torch 2.8 (the floor)
+    the destroy lets go of the GIL while it joins the group's threads, so
+    one that waits (a worker that needs the GIL to free a tensor,
+    `_destroy_rank_group`) holds up only the thread it runs in: an older
+    torch held the GIL there, and a worker that needed it deadlocked the
+    destroy, and with it every thread of the driver."""
     if cluster_environment is not None and (
         cluster_environment.creates_processes_externally
     ):
@@ -143,10 +146,58 @@ def _destroy_rank_group() -> None:
     Only after a stage that returned: one that raised has failed the stage
     already (its failed key, its exit code), and a destroy then could wait
     out a collective that a dead peer never finishes (gloo's join of its
-    worker, NCCL's flush), keeping the rank from the exit by which rank 0
-    learns of the failure."""
+    worker), keeping the rank from the exit by which rank 0 learns of the
+    failure. Over NCCL, Lightning (2.3 and later) destroys the group at the
+    process's exit in any case, from an `atexit` hook of its own; after a
+    failure rank 0 kills the ranks it started at once, so such a wait costs
+    nothing there."""
     if distributed.is_available() and distributed.is_initialized():
         distributed.destroy_process_group()
+
+
+# The process that registered `_destroy_group_at_exit`, so that a process
+# registers it once and a fork of it, which inherits the hook, leaves the
+# group to its parent.
+_AT_EXIT_PID: int | None = None
+# Whether the last stage an externally launched rank of this process ran
+# raised: the exit-time destroy then leaves the group alone. Process-wide,
+# not the strategy's (whose flag `teardown` resets): such a rank keeps one
+# group across its stages and Trainers, and the last stage decides.
+_EXTERNAL_STAGE_FAILED = False
+
+
+def _destroy_group_at_exit() -> None:
+    """Destroy an externally launched rank's process group (torchrun, SLURM's
+    tasks, those of the `submitit_slurm` launcher among them) as its process
+    exits, from an `atexit` hook, which runs while the interpreter is still
+    whole: the shutdown `_destroy_rank_group` gives a rank mushin starts,
+    for a rank whose task (and the user's code after the stage) runs to the
+    process's end. Its group may still be in use until then, so the stage
+    cannot destroy it. Left to the interpreter's shutdown, a gloo group's
+    worker can abort the rank or keep it from exiting (Python 3.13 and
+    earlier, torch before 2.15). Lightning destroys an NCCL group at exit
+    the same way.
+
+    Registered once per process, as the strategy first sets up on such a
+    rank (`_HydraReattachMixin.setup_environment`), so a hook the user
+    registers later runs first, with the group whole; one registered before
+    the first stage runs after it, and finds the group gone. Not after a
+    stage that raised (`_EXTERNAL_STAGE_FAILED`), where the destroy could
+    wait on a collective a failed peer never finishes, for up to the
+    group's timeout; nor in a fork of the process that registered it."""
+    if os.getpid() != _AT_EXIT_PID or _EXTERNAL_STAGE_FAILED:
+        return
+    if distributed.is_available() and distributed.is_initialized():
+        distributed.destroy_process_group()
+
+
+def _register_group_destroy_at_exit() -> None:
+    """Register `_destroy_group_at_exit`, once per process."""
+    global _AT_EXIT_PID
+    if _AT_EXIT_PID == os.getpid():
+        return
+    _AT_EXIT_PID = os.getpid()
+    atexit.register(_destroy_group_at_exit)
 
 
 def _hydra_run_dir_override(cwd) -> str:
@@ -911,9 +962,26 @@ class _HydraReattachMixin:
     _rank_0_lives: Callable[[], bool] | None = None
 
     def setup_environment(self) -> None:
+        global _EXTERNAL_STAGE_FAILED
         if CHILD_RANK_ENV in os.environ:
             self._rank_0_lives = _rank_0_watch()
-        _setup_environment()
+        # A rank the launcher (torchrun, SLURM) started, not one of the
+        # single-node path's: its group is destroyed as its process exits.
+        external = not self._ends_stage_with_rank_0()
+        if external:
+            # It keeps a group an earlier stage formed, as Lightning does
+            # (`_init_dist_connection` returns early): the launcher started
+            # this process into one world, so that group is this stage's
+            # too. Destroyed and formed again, the new group ran its
+            # rendezvous over the keys the old one left in the store (torch
+            # gives it the old group's name, and the store prefix with it;
+            # torchrun's agent store outlives every group), and a rank could
+            # take the old group's addresses: the second stage failed, at
+            # random, with gloo's "Connection reset by peer" or "Connection
+            # refused".
+            _EXTERNAL_STAGE_FAILED = False
+        else:
+            _setup_environment()
         # Validate BEFORE super().setup_environment(): that is where Lightning
         # initializes the process group / rendezvous, which is exactly what
         # hangs when the launcher started the wrong number of ranks. Failing
@@ -932,6 +1000,8 @@ class _HydraReattachMixin:
             if not (distributed.is_available() and distributed.is_initialized()):
                 _put_back_group_count(count)
             raise
+        if external:
+            _register_group_destroy_at_exit()
 
     def _before_process_group(self) -> None:
         """What the strategy settles once this rank's place in the world is
@@ -941,7 +1011,10 @@ class _HydraReattachMixin:
         0's module."""
 
     def on_exception(self, exception: BaseException) -> None:
+        global _EXTERNAL_STAGE_FAILED
         self._stage_failed = True
+        if not self._ends_stage_with_rank_0():
+            _EXTERNAL_STAGE_FAILED = True
         super().on_exception(exception)
 
     def _end_stage_together(self, ours: "_HydraReattachLauncher | None") -> None:

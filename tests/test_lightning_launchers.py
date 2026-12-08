@@ -768,3 +768,125 @@ def test_a_lightning_without_the_checkpoint_resolution_warns_once(monkeypatch):
         )
     said = [str(w.message) for w in seen if "installed Lightning" in str(w.message)]
     assert len(said) == 1 and "_select_ckpt_path" in said[0]
+
+
+def _strategy_set_up_on(path, monkeypatch, calls, setups=1):
+    """A HydraDDP strategy as the Trainer builds it on ``path`` (rank 0 of
+    the single-node path, which starts the other ranks; a ``child`` rank
+    it started; or an ``external`` rank, which torchrun or SLURM started),
+    with a process group alive in this process, set up for ``setups``
+    stages: up to the group, which Lightning forms next and which this
+    leaves out. It records in ``calls`` each destroy of the group and each
+    `atexit` hook registered."""
+    import torch
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from pytorch_lightning.accelerators import CPUAccelerator
+    from pytorch_lightning.strategies import DDPStrategy
+
+    from mushin.lightning import HydraDDP
+
+    monkeypatch.setattr(DDPStrategy, "setup_environment", lambda self: None)
+    monkeypatch.setattr(launchers.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        launchers.distributed,
+        "destroy_process_group",
+        lambda group=None: calls.append("destroyed"),
+    )
+    monkeypatch.setattr(launchers.atexit, "register", calls.append)
+    monkeypatch.setattr(launchers, "_AT_EXIT_PID", None)
+    monkeypatch.setattr(launchers, "_EXTERNAL_STAGE_FAILED", False)
+    monkeypatch.setattr(launchers, "_rank_0_watch", lambda: lambda: True)
+    for name in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(launchers.CHILD_RANK_ENV, raising=False)
+    if path != "rank 0":
+        # LightningEnvironment leaves the ranks to the launcher when
+        # LOCAL_RANK is set: torchrun sets it, and so does rank 0 for the
+        # ranks it starts.
+        monkeypatch.setenv("LOCAL_RANK", "1")
+        monkeypatch.setenv("WORLD_SIZE", "2")
+    if path == "child":
+        monkeypatch.setenv(launchers.CHILD_RANK_ENV, "1")
+    strategy = HydraDDP(
+        accelerator=CPUAccelerator(),
+        cluster_environment=LightningEnvironment(),
+        parallel_devices=[torch.device("cpu")] * 2,
+    )
+    strategy.set_world_ranks()  # as the Trainer does, before the launcher
+    strategy._configure_launcher()
+    for _ in range(setups):
+        strategy.setup_environment()
+    return strategy
+
+
+@pytest.mark.parametrize("path", ["rank 0", "child"])
+def test_a_rank_on_the_single_node_path_destroys_a_stale_group_at_setup(
+    monkeypatch, path
+):
+    """On the single-node path a group alive as a stage starts is stale
+    (rank 0's last stage's, whose ranks have exited), and is destroyed, and
+    no exit-time destroy is registered: rank 0 destroys its group as its
+    stage ends, and a child as its stage returns (`_destroy_rank_group`)."""
+    calls = []
+    _strategy_set_up_on(path, monkeypatch, calls)
+    assert calls == ["destroyed"]
+
+
+def test_an_external_rank_keeps_its_group_and_registers_its_destroy_once(
+    monkeypatch,
+):
+    """A rank an external launcher started keeps a group an earlier stage
+    formed, at every stage, and registers the group's destroy at exit once.
+
+    Regression: unreleased (#528): each stage's setup destroyed the group
+    and Lightning formed another, whose rendezvous could read the old
+    group's addresses from torchrun's store; and nothing destroyed the last
+    group before the process exited."""
+    calls = []
+    _strategy_set_up_on("external", monkeypatch, calls, setups=3)
+    assert calls == [launchers._destroy_group_at_exit]
+    assert launchers._AT_EXIT_PID == os.getpid()
+
+
+@pytest.mark.parametrize("path", ["rank 0", "child", "external"])
+def test_only_an_external_ranks_failed_stage_skips_its_exit_destroy(monkeypatch, path):
+    """A stage that raises on an external rank leaves its group to the
+    process's exit undestroyed (a destroy could wait on a collective a
+    failed peer never finishes), until a later stage of the process starts;
+    on the single-node path, which has no exit-time destroy, it marks
+    nothing."""
+    strategy = _strategy_set_up_on(path, monkeypatch, [])
+    strategy.on_exception(RuntimeError("the stage failed"))
+    assert launchers._EXTERNAL_STAGE_FAILED is (path == "external")
+    strategy.setup_environment()
+    assert launchers._EXTERNAL_STAGE_FAILED is False
+
+
+@pytest.mark.parametrize(
+    ("pid", "failed", "initialized", "destroyed"),
+    [
+        pytest.param("ours", False, True, True, id="destroys"),
+        pytest.param("parent", False, True, False, id="in-a-fork"),
+        pytest.param("ours", True, True, False, id="after-a-failed-stage"),
+        pytest.param("ours", False, False, False, id="no-group"),
+    ],
+)
+def test_the_exit_destroy_runs_only_in_its_process_with_a_group_to_destroy(
+    monkeypatch, pid, failed, initialized, destroyed
+):
+    """`_destroy_group_at_exit` destroys the group in the process that
+    registered it, after a stage that did not raise, if a group is there;
+    a fork, which inherits the hook, leaves its parent's group alone."""
+    calls = []
+    monkeypatch.setattr(
+        launchers, "_AT_EXIT_PID", os.getpid() if pid == "ours" else os.getpid() + 1
+    )
+    monkeypatch.setattr(launchers, "_EXTERNAL_STAGE_FAILED", failed)
+    monkeypatch.setattr(launchers.distributed, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(
+        launchers.distributed,
+        "destroy_process_group",
+        lambda group=None: calls.append("destroyed"),
+    )
+    launchers._destroy_group_at_exit()
+    assert calls == (["destroyed"] if destroyed else [])
