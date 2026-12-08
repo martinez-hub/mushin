@@ -1767,17 +1767,22 @@ def _cfg_missing_or_none(cfg, key: str, groups: Collection[str] | None = None) -
     which took the `+` away from a group named like a required field, a
     default_factory or a dict's key.
 
-    A group at a package (``opt@_global_``) is looked up by its group, and
-    overridden only where the defaults list names the group at that same
-    package, the one entry Hydra's override matches: looked up whole, the
-    key named no group, so it took `+` over the list's ``opt@_global_:
+    A group at a package (``opt@_global_``, ``opt@model.optim``) is looked
+    up by its group, and overridden only where the defaults list names the
+    group at that same package, the one entry Hydra's override matches:
+    looked up whole, the key named no group (or, at a dotted package, was
+    read as a config path), so it took `+` over the list's ``opt@_global_:
     sgd``, which Hydra refuses ("Multiple values for opt@_global_"), and
     run() refused a parameter its options give, as none composed.
     """
+    group, at, package = key.partition("@")
+    # A group's name has no dot (a nested group's is `model/encoder`), its
+    # package may (`opt@model.optim`).
+    if "." not in group and (
+        group in groups if groups is not None else _names_config_group(group)
+    ):
+        return not _defaults_name_group(cfg, group, package if at else None)
     if "." not in key:
-        group, at, package = key.partition("@")
-        if group in groups if groups is not None else _names_config_group(group):
-            return not _defaults_name_group(cfg, group, package if at else None)
         if isinstance(cfg, Mapping):
             return key not in cfg.keys() or _holds_none(cfg, key)
         if dataclasses.is_dataclass(cfg):
@@ -7638,7 +7643,10 @@ class BaseWorkflow:
             import difflib
 
             for k in workflow_overrides:
-                head = k.split(".", 1)[0]
+                # A group at a package is its group (`opt@model.optim` is
+                # `opt`, not `opt@model`): its package may hold a dot.
+                group, at, _ = k.partition("@")
+                head = group if at else k.split(".", 1)[0]
                 if head in real_targets:
                     continue
                 # cutoff 0.5 fires on typos (`lrate`~`lr` .57, `epsilonn`~`epsilon`

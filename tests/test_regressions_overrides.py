@@ -1973,6 +1973,63 @@ def test_a_keyword_sweep_at_a_package_names_the_cell_whose_option_lacks_the_para
     assert not wd.exists()
 
 
+class _OptimLr(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(model):
+        return dict(v=float(model["optim"]["lr"]))
+
+
+@pytest.mark.config_group("opt")
+@pytest.mark.parametrize(
+    "cfg, given, lrs",
+    [
+        (
+            {"defaults": ["_self_", {"opt@model.optim": "sgd"}]},
+            {"opt@model.optim": "adam"},
+            [0.01],
+        ),
+        (
+            {"defaults": ["_self_", {"opt@model.optim": "sgd"}]},
+            {"opt@model.optim": multirun(["sgd", "adam"])},
+            [0.1, 0.01],
+        ),
+        ({"defaults": ["_self_", {"opt": "sgd"}]}, {"opt@model.optim": "adam"}, [0.01]),
+        ({}, {"opt@model.optim": "adam"}, [0.01]),
+        ({}, {"opt@model.optim": multirun(["sgd", "adam"])}, [0.1, 0.01]),
+    ],
+    ids=[
+        "the defaults list chooses it at that package",
+        "a sweep over the defaults list's choice at that package",
+        "the defaults list chooses it at another package",
+        "nothing else chooses it",
+        "a sweep where nothing else chooses it",
+    ],
+)
+def test_a_keyword_choosing_a_group_at_a_dotted_package_composes_as_hydra_matches_it(
+    tmp_path, restore_config_group, cfg, given, lrs
+):
+    """A keyword choosing a config group's option at a dotted package
+    (`**{"opt@model.optim": ...}`) is a group's override like one at
+    `_global_`: it overrides the defaults list's entry at that package and
+    is appended elsewhere, and the option it places gives the task its
+    `model`.
+
+    Regression: the key was split at its first dot, as a config path's, so
+    its group went unseen: it was appended over the list's
+    `opt@model.optim: sgd`, which Hydra refuses ("Multiple values for
+    opt@model.optim"), so no cell composed and run() refused `model` as
+    given by nothing; and where nothing else chose the group, run()
+    refused `opt@model` as a typo of `model`."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="opt", name="sgd", node={"lr": 0.1})
+    store.store(group="opt", name="adam", node={"lr": 0.01})
+    workflow = _OptimLr(cfg)
+    workflow.run(working_dir=(_fresh(tmp_path) / "s").as_posix(), **given)
+    assert workflow.to_xarray()["v"].values.ravel().tolist() == lrs
+
+
 class _EncoderDepth(MultiRunMetricsWorkflow):
     @staticmethod
     def task(model):
