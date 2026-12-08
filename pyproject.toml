@@ -101,7 +101,7 @@ dependencies = [
     # pandas 2.2.2 is the first release officially compatible with NumPy 2;
     # older pandas imports under NumPy 2 only by luck (ABI "size changed"
     # warning). Verified by the min-version CI job.
-    "pandas>=3.1.2",
+    "pandas >= 2.2.2",
 ]
 
 [project.optional-dependencies]
@@ -212,7 +212,7 @@ dev = [
     "codespell >= 2.3",
     "pre-commit>=4.6.1",
     "pytest >= 7.0.0",
-    "hypothesis>=6.170.28",
+    "hypothesis>=6.161.6",
     "pytest-xdist >= 3.0",
     # Shuffles the test order when asked (`--random-order-bucket`, with
     # `--random-order-seed` to replay one), and only then: one CI test leg

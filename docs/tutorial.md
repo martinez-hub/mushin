@@ -56,7 +56,9 @@ xarray Dataset of metrics, and runs pairwise Holm-corrected significance tests.
 ## Step 4: Read the statistics
 
 ```python
-result.summary()
+result.summary()  # a row per method and metric: accuracy, f1, precision,
+# recall, auroc and ece for cnn, then the same six for mlp
+result.summary().query("metric == 'accuracy'")
 # method | metric   | mean  | ci_low | ci_high | significant_vs_ref
 # cnn    | accuracy | 0.963 | 0.951  | 0.975   |
 # mlp    | accuracy | 0.941 | 0.928  | 0.954   | *
