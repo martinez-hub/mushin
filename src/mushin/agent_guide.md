@@ -138,6 +138,12 @@ rules:
   cell's `mushin_metrics.json`. Any other result (a bare number, a list, a
   pandas Series) fails its cell with a `TypeError`; return one number as
   `{"score": value}`, or `None` when the cell records no metric.
+- **Pass plain values.** `run()` writes a value that is not None, a bool, an
+  int, a float or a str (a `Path`, an `Enum`) into Hydra's override as its
+  text, and refuses it before launch unless the field is typed to read it
+  back (`data: Path` in a dataclass config). A `@mushin.sweep` function's
+  config is untyped: pass `str(path)` or `member.name` and make the value in
+  the task.
 - **Sweep with Hydra's basic sweeper** (the default). `run()` refuses the
   Optuna, Nevergrad and Ax sweepers before any job runs: they pick each trial
   from the last one's result, and their trials form no grid. Run such a

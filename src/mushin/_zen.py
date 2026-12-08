@@ -26,8 +26,8 @@ import dataclasses
 import functools
 import os
 import sys
-from collections import UserList
-from collections.abc import Iterable, Sequence
+from collections import UserList, UserString
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, TypeVar
 
 from ._hydra import instantiate, resolve_in_place
@@ -38,13 +38,86 @@ T = TypeVar("T")
 class multirun(UserList[T]):
     """A sweep axis: ``run(lr=multirun([0.01, 0.1]))`` runs a cell per value,
     and the values become a dimension of the result. A ``UserList``, so it
-    behaves as a list."""
+    behaves as a list. It takes a list (or a tuple, a range, an array, any
+    iterable of the values in order), not a str, bytes, a dict or a set,
+    which it would take apart into what was not meant (`_refuse_taken_apart`)."""
+
+    def __init__(self, initlist: Iterable[T] | None = None) -> None:
+        _refuse_taken_apart(type(self), initlist)
+        super().__init__(initlist)
 
 
 class hydra_list(UserList[T]):
     """A list passed to each cell as one value, not swept:
     ``run(widths=hydra_list([64, 64]))``. A ``UserList``, so it behaves as a
-    list."""
+    list. It takes what `multirun` does."""
+
+    def __init__(self, initlist: Iterable[T] | None = None) -> None:
+        _refuse_taken_apart(type(self), initlist)
+        super().__init__(initlist)
+
+
+def _refuse_taken_apart(marker: type, values: Any) -> None:
+    """Refuse ``values`` that ``marker`` (`multirun` or `hydra_list`, or a
+    subclass) would take apart into what its caller did not mean, as a
+    ``UserList`` takes any iterable: a str or bytes character by character
+    (``multirun("relu")`` swept ``'r'``, ``'e'``, ``'l'``, ``'u'``), a dict
+    by its keys alone, and a set in its hash order, which for strings
+    changes from one process to the next (and a sweep's order is its
+    coordinates', its jobs' numbering and what ``sample=`` picks from).
+    Raised from the constructor, so the error points at the caller's line.
+    A dict view or another ``UserList`` (hydra-zen's markers, which run()
+    converts) keeps its order, and passes."""
+    sweeps = issubclass(marker, multirun)
+    name = "multirun" if sweeps else "hydra_list"
+    takes = f"{name}() takes a list of the values to {'sweep' if sweeps else 'pass'}"
+    apart = "sweep" if sweeps else "hold"
+
+    def some(items: Iterable[Any]) -> str:
+        shown = [repr(item) for item in list(items)[:5]]
+        return ", ".join(shown) + (", ..." if len(list(items)) > 5 else "")
+
+    if isinstance(values, (str, UserString)):
+        tail = (
+            f"Pass {name}([{values!r}])."
+            if sweeps
+            else f"Pass {name}([{values!r}]), or pass the string itself without {name}."
+        )
+        raise TypeError(
+            f"{takes}, not the string {values!r}, which it would {apart} "
+            f"character by character ({some(values)}). {tail}"
+        )
+    if isinstance(values, (bytes, bytearray)):
+        raise TypeError(
+            f"{takes}, not bytes {values!r}, which it would {apart} as the "
+            f"integers ({some(values)}). Pass a list of the values."
+        )
+    if isinstance(values, Mapping):
+        tail = (
+            f"Pass {name}(list(d)) to sweep the keys, "
+            f"{name}(list(d.values())) for the values, or {name}([d]) to "
+            "sweep the dict as one value."
+            if sweeps
+            else f"Pass {name}(list(d)) for the keys, or "
+            f"{name}(list(d.values())) for the values."
+        )
+        raise TypeError(
+            f"{takes}, not the dict {values!r}, which it would {apart} by its "
+            f"keys only ({some(values)}). {tail}"
+        )
+    if isinstance(values, (set, frozenset)):
+        order = (
+            "the axis's order is its coordinate order, its jobs' numbering "
+            "and what `sample=` picks from"
+            if sweeps
+            else "the list's order is the order its cells receive"
+        )
+        raise TypeError(
+            f"{takes}, not a {type(values).__name__} ({values!r}): a set's "
+            "order is its hash order, which for strings changes from one "
+            f"Python process to the next, and {order}. Pass a list in the "
+            f"order you want: {name}(sorted(values))."
+        )
 
 
 def as_mushin_marker(name: str, value: Any) -> Any:
@@ -100,24 +173,28 @@ class ConfigValidationError(ValueError):
     the next release.
     """
 
-    def __reduce__(self):
-        # By its message, not its class, which may be the one made to be
-        # hydra-zen's error too (`validation_error`): the process that
-        # unpickles it may not have imported hydra-zen. Its state (notes)
-        # as an exception's.
-        return (validation_error, self.args, self.__dict__ or None)
 
-
-def validation_error(message: str) -> ConfigValidationError:
-    """A `ConfigValidationError`, which is also hydra-zen's
-    ``HydraZenValidationError`` when hydra-zen's errors are loaded. Code
-    that catches that one has imported it before the error is raised (an
-    ``except`` names the class), so the check imports nothing."""
+def validation_error(*args: Any) -> ConfigValidationError:
+    """A `ConfigValidationError` of ``args`` (its message), which is also
+    hydra-zen's ``HydraZenValidationError`` when hydra-zen's errors are
+    loaded. Code that catches that one has imported it before the error is
+    raised (an ``except`` names the class), so the check imports nothing."""
     errors = sys.modules.get("hydra_zen.errors")
     theirs = getattr(errors, "HydraZenValidationError", None)
     if isinstance(theirs, type) and issubclass(theirs, Exception):
-        return _also(theirs)(message)
-    return ConfigValidationError(message)
+        return _also(theirs)(*args)
+    return ConfigValidationError(*args)
+
+
+def _by_message(error: ConfigValidationError) -> tuple:
+    """How the `ConfigValidationError` made to be hydra-zen's error too
+    (`_also`) pickles: by its arguments, not its class, since the process
+    that unpickles it may not have imported hydra-zen, and its state
+    (notes) as an exception's. Only that class: a subclass of the user's,
+    or this one, pickles as itself, as any exception does. On the class
+    itself, every subclass came back as this class, and an error of no
+    argument, or of two, could not be copied or unpickled."""
+    return (validation_error, error.args, error.__dict__ or None)
 
 
 @functools.cache
@@ -127,7 +204,11 @@ def _also(theirs: type[Exception]) -> type[ConfigValidationError]:
     return type(
         ConfigValidationError.__name__,
         (ConfigValidationError, theirs),
-        {"__module__": __name__, "__qualname__": ConfigValidationError.__qualname__},
+        {
+            "__module__": __name__,
+            "__qualname__": ConfigValidationError.__qualname__,
+            "__reduce__": _by_message,
+        },
     )
 
 
@@ -269,19 +350,40 @@ class Zen:
         # with `resolve_pre_call=False` a field resolves as it is read, and
         # instantiating an earlier one could change what it reads. By key
         # (`config_field`), not by attribute as hydra-zen's reads them.
-        kwargs = {
-            name: (
-                config_field(cfg, name)
-                if default is inspect.Parameter.empty
-                else config_field(cfg, name, default)
-            )
-            for name, default in self._fields.items()
-        }
+        kwargs = {}
+        for name, default in self._fields.items():
+            if default is not inspect.Parameter.empty:
+                kwargs[name] = config_field(cfg, name, default)
+            elif name in cfg.keys():
+                kwargs[name] = config_field(cfg, name)
+            else:
+                raise self._missing(name)
         args = [_instantiated(value) for value in args]
         kwargs = {name: _instantiated(value) for name, value in kwargs.items()}
         if self._takes_cfg:
             kwargs[self.CFG_NAME] = cfg
         return self.func(*args, **kwargs)
+
+    def _missing(self, name: str) -> Exception:
+        """The error of a call whose config lacks a field for the required
+        parameter ``name``: the ``ConfigAttributeError`` attribute access
+        raises, as hydra-zen's ``zen`` raises it, but saying what is
+        missing and where it comes from. OmegaConf's own named the config's
+        class (``Key 'x' not in '_EmptyConfig'``, run()'s default config),
+        and nothing of the parameter it was for. run() refuses such a
+        parameter before launch unless a pre_task or ``pre_call`` that can
+        write any field runs before the task, which it trusts to write it:
+        this is the error of each cell where none did."""
+        from omegaconf.errors import ConfigAttributeError
+
+        func = getattr(self.func, "__qualname__", None) or repr(self.func)
+        return ConfigAttributeError(
+            f"{func}() requires `{name}`, which its config does not hold: no "
+            "config field or override gave it, and no pre_task or pre_call "
+            f"wrote it. Pass `{name}=...` to run(), set it in the workflow's "
+            "eval_task_cfg, or have the pre_task or pre_call that should "
+            f"write it do so (`cfg.{name} = ...` under `open_dict(cfg)`)."
+        )
 
     def validate(self, cfg: Any, /) -> None:
         """Raise `ConfigValidationError` if ``cfg`` cannot be passed to a
