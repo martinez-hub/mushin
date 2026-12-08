@@ -30,6 +30,7 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from omegaconf import ListConfig, OmegaConf
 
+from _sweep_files import as_before_records
 from mushin import _sweep_io, multirun
 from mushin._resume import (
     STATUS_FILE,
@@ -597,8 +598,10 @@ def test_a_manifest_cell_entry_of_another_type_degrades_like_a_damaged_one(
     ran."""
     root = _fresh(tmp_path)
     _Halves().run(x=multirun([1, 2]), working_dir=str(root))
-    for d in ("0", "1"):  # a sweep from before records: its manifest says
-        (root / d / STATUS_FILE).unlink()
+    # A sweep from before records: its manifest alone says where each cell
+    # completed. (A manifest that names its run was written by a mushin that
+    # records every cell: a cell of it with no record lost it since.)
+    as_before_records(root)
     manifest = json.loads((root / MANIFEST_FILE).read_text())
     manifest["cells"]["x=1"] = entry
     (root / MANIFEST_FILE).write_text(json.dumps(manifest))

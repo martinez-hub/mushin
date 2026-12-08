@@ -2536,11 +2536,23 @@ class _PriorCells:
         every cell that reads one, decides from the same entries whenever it
         starts. A cell that cannot be set aside is not reused (it runs
         again), with a warning: its dir may be rewritten before its job
-        reads it."""
+        reads it. Neither is one the prior run completed whose record is
+        gone (`_sweep_io.lost_records`), with a warning naming it, unless
+        another record names it completed (an earlier run's dir in a reused
+        working_dir): it is reused from that one."""
         from ._console import warn_best_effort
-        from ._sweep_io import Manifest, is_displaced, set_aside
+        from ._sweep_io import Manifest, is_displaced, lost_records_text, set_aside
 
-        prior = cls.from_manifest(Manifest.from_cell_status(root, params))
+        lost: list[tuple[str, str]] = []
+        prior = cls.from_manifest(Manifest.from_cell_status(root, params, lost=lost))
+        if lost:
+            warn_best_effort(
+                "resume: "
+                + lost_records_text(root, lost)
+                + ", so none is reused: each runs again.",
+                UserWarning,
+                stacklevel=4,  # as the warning below: at run()'s caller
+            )
         failed: list[tuple[str, OSError]] = []
         for key in list(prior.completed):
             kept = []
@@ -10358,6 +10370,46 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
             else:
                 self.skipped.append({"combo": key, "working_dir": wdir})
+        if not self._statuses_quietly:
+            # The manifest keys a cell as its job resolved it, the grid by
+            # its text (an axis each job resolves its own way,
+            # ``${hydra:job.num}``): the cells the load read a verdict of,
+            # by their manifest keys.
+            taken = {job_keys.get(key, key) for key in with_result | failed}
+            # warn <- here <- load_from_dir (or load_metrics) <- its caller
+            self._warn_lost_records(manifest[0], taken, stacklevel=3)
+
+    def _warn_lost_records(self, manifest, taken: set[str], *, stacklevel: int) -> None:
+        """Warn of the cells the run's ``manifest`` lists completed whose
+        record is gone (`_sweep_io.lost_records`): the load read no result
+        of theirs, as no reader does, and counts each not run, so it says
+        which, rather than drop a completed cell in silence. ``taken`` holds
+        the manifest keys of the cells the load read a verdict of.
+        ``stacklevel`` is the warning's from the caller of this method."""
+        from ._sweep_io import lost_records, lost_records_text
+
+        # Only a cell the load counts not run: one whose record is in
+        # another dir (its dir moved since, or an earlier run's in a reused
+        # working_dir) loaded from there. Matched by the manifest's key, not
+        # against the grid keys of `skipped`: a cell of an axis each job
+        # resolves (``lr=${hydra:job.num}``) has a grid key no manifest key
+        # equals, and a lost cell whose dir is gone has no dir to map its
+        # grid key by.
+        gone = [
+            (key, where)
+            for key, where in lost_records(manifest, self._latest_run_id)
+            if key not in taken
+        ]
+        if not gone:
+            return
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            lost_records_text(self.working_dir, gone)
+            + ", so each loads as not run (listed in `skipped`), and a resume "
+            "runs it again.",
+            stacklevel=stacklevel + 1,
+        )
 
     def load_metrics(
         self, metrics_filename: str | Sequence[str]
@@ -10385,6 +10437,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         the manifest's error) or not run. Only a cell of a sweep from before
         records loads its metrics without a record, as one that completed;
         a missing file there raises ``FileNotFoundError``, naming the dir.
+        A cell the run's manifest lists completed whose record is gone since
+        (or its whole dir) is not run too, and one warning names each such
+        cell.
 
         Parameters
         ----------
