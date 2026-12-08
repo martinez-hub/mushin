@@ -160,7 +160,7 @@ Install the extra: `pip install mushin-py[detection]` (torchvision + pycocotools
 
 - [Built-in batteries](batteries.md): all seven registered tasks (classification, segmentation, detection, regression, retrieval, image_quality, audio; the detection, retrieval, image_quality and audio ones deprecated) with real-model recipes and runnable toys
 - [Segmentation guide](segmentation.md): `task="segmentation"` and `ignore_index`
-- [Studies guide](study.md): run training + compare in one call
+- [Studies guide](study.md): train in a sweep, then compare the trained models (`Study` itself is deprecated)
 - [Custom metrics & predict_fn](custom.md): override the metric battery
 - [Understanding the statistics](statistics.md): tests, Holm correction, effect size
 - [API Reference: benchmark](../reference/benchmark.md)

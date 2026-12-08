@@ -1053,7 +1053,14 @@ def test_compare_llms_with_one_seed_warns_once_that_every_pair_is_masked():
             seeds=[0],
             item_bootstrap=0,
         )
-    seed_warnings = [str(c.message) for c in caught if "seed" in str(c.message).lower()]
+    # Not the DeprecationWarning compare_llms gives on every call (0.22),
+    # whose advice also names seeds.
+    seed_warnings = [
+        str(c.message)
+        for c in caught
+        if "seed" in str(c.message).lower()
+        and not issubclass(c.category, DeprecationWarning)
+    ]
     assert len(seed_warnings) == 1
     assert seed_warnings[0].startswith("one seed per method: ")
     assert res.comparisons["p_value"].isna().all()
@@ -1255,8 +1262,13 @@ def test_a_callable_scoring_one_number_in_a_container_is_that_number(wrap):
         return ["yes" if (i + seed) % 3 else "no" for i in inputs]
 
     data = _data()
-    plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
-    boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
+    with warnings.catch_warnings():
+        # Every warning but compare_llms' own deprecation (0.22) stays an error.
+        warnings.filterwarnings(
+            "ignore", r"mushin\.llm\.compare_llms is deprecated", DeprecationWarning
+        )
+        plain = compare_llms({"s": system}, data, metric=exact, seeds=range(3))
+        boxed = compare_llms({"s": system}, data, metric=wrapped, seeds=range(3))
     assert boxed.data["score"].values.tolist() == plain.data["score"].values.tolist()
 
 

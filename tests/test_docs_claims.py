@@ -329,6 +329,14 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
 
 
+def test_the_workflows_guide_quotes_how_many_group_combinations_run_composes():
+    from mushin.workflows import _HELD_COMPOSES
+
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert f"options, up to {_HELD_COMPOSES:,} of them;" in guide
+
+
 def test_the_adaptive_sweeper_refusal_names_a_section_of_the_workflows_guide():
     """run()'s refusal of the Optuna, Nevergrad and Ax sweepers sends the
     reader to a section of the workflows guide by its title: the section
@@ -666,42 +674,23 @@ def test_the_concepts_page_says_how_each_task_predicts():
 
 def test_the_concepts_page_names_each_entry_points_default_test():
     """docs/concepts.md and the statistics guide say which test each entry point
-    defaults to; the LLM comparisons default to Welch, the rest to Wilcoxon."""
+    defaults to: `compare_scores` defaults to Welch, the rest to Wilcoxon."""
     import inspect
 
-    from mushin import Study
     from mushin.benchmark import compare, compare_methods
-    from mushin.llm import compare_llms, compare_scores
+    from mushin.llm import compare_scores
 
-    for fn in (compare, compare_methods, Study):
+    for fn in (compare, compare_methods):
         assert inspect.signature(fn).parameters["test"].default == "wilcoxon"
-    for fn in (compare_llms, compare_scores):
-        assert inspect.signature(fn).parameters["test"].default == "welch"
+    assert inspect.signature(compare_scores).parameters["test"].default == "welch"
 
     concepts = " ".join((ROOT / "docs" / "concepts.md").read_text().split())
     assert (
-        "`compare`, `compare_methods` and `Study` default to Wilcoxon, the LLM "
-        "comparisons to Welch" in concepts
+        "`compare` and `compare_methods` default to Wilcoxon, `compare_scores` "
+        "to Welch" in concepts
     )
     guide = " ".join(STATISTICS_GUIDE.read_text().split())
-    assert "Default (`compare_llms` and `compare_scores` default to `welch`)" in guide
-
-
-def test_notebook_03_says_where_a_study_fails_without_the_eval_extra():
-    """Notebook 03's requirements note says when `study.run()` fails without the
-    `eval` extra; `tests/test_lazy_imports.py` checks that it does.
-
-    Regression: the seventh docs audit. It said the failure came when `run()`
-    reached the comparison, after training; it comes as `run()` starts."""
-    import json
-
-    notebook = ROOT / "docs" / "notebooks" / "03_study.ipynb"
-    cells = json.loads(notebook.read_text(encoding="utf-8"))["cells"]
-    flat = " ".join("".join(cells[1]["source"]).replace(">", " ").split())
-    assert (
-        "`study.run()` raises an `ImportError` naming `mushin-py[eval]` as it "
-        "starts, before any training." in flat
-    )
+    assert "Default (`compare_scores` defaults to `welch`)" in guide
 
 
 _NUMBER_WORDS = dict(
@@ -1017,3 +1006,30 @@ def test_the_guides_progress_command_runs_before_during_and_after_a_run(tmp_path
     started, finished = poll().strip("()").split(", ")
     assert re.fullmatch(r"'\d{4}-\d{2}-\d{2}T[\d:.+]+'", started), started
     assert finished == "True"
+
+
+def test_the_resilience_guides_training_recipe_runs_on_the_example(
+    tmp_path, monkeypatch
+):
+    """The resilience guide's "Training runs, then compare" recipe, run as
+    written with `train` from the example the Studies guide shows (as the
+    guide says to): every run trains, and each model is saved.
+
+    Regression: unreleased (found in review): the recipe swept methods the
+    example does not define, so every run failed. It is here, not with the
+    example's other tests, because the docs job runs this file on every PR."""
+    from train_then_compare import train
+
+    page = ROOT / "docs" / "guides" / "resilience.md"
+    text = page.read_text(encoding="utf-8")
+    section = text.split("## Training runs, then compare", 1)[1]
+    block = section.split("```python\n", 1)[1].split("\n```", 1)[0]
+    placeholder = '"/abs/path/to/checkpoints"'
+    assert placeholder in block
+    checkpoints = tmp_path / "checkpoints"
+    block = block.replace(placeholder, repr(str(checkpoints)))
+    monkeypatch.chdir(tmp_path)
+    exec(compile(block, str(page), "exec"), {"train": train})
+    assert train.workflow.is_complete
+    saved = sorted(p.name for p in checkpoints.iterdir())
+    assert saved == [f"{m}_seed{s}.pt" for m in ("linear", "mlp") for s in (0, 1, 2)]

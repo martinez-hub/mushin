@@ -316,9 +316,8 @@ def test_all_lists_the_eval_names_when_the_extra_is_installed():
 
 def test_study_run_without_the_eval_extra_fails_before_training(tmp_path):
     """A `Study` without the extra fails as `run()` starts, naming the extra,
-    before any method trains or anything is written, as notebook 03 says
-    (`tests/test_docs_claims.py` pins its sentence). It used to say the
-    failure came when `run()` reached the comparison, after training."""
+    before any method trains or anything is written. Notebook 03 once said
+    the failure came when `run()` reached the comparison, after training."""
     code = f"""
 import sys
 

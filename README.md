@@ -33,7 +33,10 @@ labeled `xarray.Dataset`, not rows in a dashboard you have to export.
 - **Reproducible:** every run captures its config + provenance, and sweeps
   resume durably after a hard kill or cluster preemption.
 - **Scalable:** the *same* task runs in-process, across cores, or on a multi-node
-  SLURM cluster (validated on real GPU hardware); change only the launcher.
+  SLURM cluster; change only the launcher. The cluster path was validated on
+  real GPU hardware with mushin 0.7.0; mushin's own SLURM launcher, used since
+  0.20.0, has not yet run on a cluster
+  ([#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **Framework-agnostic:** your task just returns a `dict`, so scikit-learn,
   XGBoost, or any Python model works, not only PyTorch.
 
@@ -76,7 +79,7 @@ Prefer to start from a notebook? There are
 [eight runnable ones](https://martinez-hub.github.io/mushin/notebooks/01_sweep_to_dataset/),
 executed in CI so they cannot rot: sweeps → datasets,
 [compare & batteries](https://martinez-hub.github.io/mushin/notebooks/02_compare_and_batteries/),
-[studies](https://martinez-hub.github.io/mushin/notebooks/03_study/),
+[train, then compare](https://martinez-hub.github.io/mushin/notebooks/03_study/),
 [resilient sweeps](https://martinez-hub.github.io/mushin/notebooks/04_resilience/),
 [LLM eval](https://martinez-hub.github.io/mushin/notebooks/05_llm_eval/),
 [scikit-learn](https://martinez-hub.github.io/mushin/notebooks/06_sklearn_framework_agnostic/),
@@ -116,11 +119,11 @@ Each links to a guide with a runnable example:
 
 - **[Compare methods with statistics](https://martinez-hub.github.io/mushin/guides/compare/)**:
   `benchmark.compare` runs a metric battery (torchmetrics) across seeds and returns
-  a labeled dataset *plus* significance (scipy); `Study` runs the training sweep and
-  feeds it straight in.
+  a labeled dataset *plus* significance (scipy); a sweep that trains each method
+  across seeds feeds it straight in.
 - **[Compare LLM systems](https://martinez-hub.github.io/mushin/guides/llm/)**:
-  the same significance spine for LLM evals, with Holm-corrected p-values and an
-  optional output cache.
+  the same significance spine for LLM evals, with Holm-corrected p-values across
+  seeds and a bootstrap across the eval items.
 - **[Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/)**:
   classification, segmentation and regression; the detection, retrieval,
   image-quality and audio batteries are deprecated in 0.22 and removed in 0.23.
@@ -131,7 +134,8 @@ Each links to a guide with a runnable example:
   `run(..., launcher="joblib")` or submitit; stdlib-picklable dispatch.
 - **[Multi-node & sharded training](https://martinez-hub.github.io/mushin/guides/multinode/)**:
   `HydraDDP` / `HydraFSDP` and `pin_gpu_round_robin` GPU packing, validated on a real
-  SLURM cluster.
+  SLURM cluster with mushin 0.7.0 (not since; see
+  [#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **[Auto-tuning](https://martinez-hub.github.io/mushin/guides/auto-tuning/)**:
   `tune_batch_size` / `tune_learning_rate`, pinned for reproducibility.
   Deprecated in 0.22, removed in 0.23.
@@ -143,14 +147,14 @@ Each links to a guide with a runnable example:
 
 ```bash
 pip install mushin-py           # the sweep -> dataset core
-pip install "mushin-py[eval]"   # + compare, metric batteries, LLM eval, Study
+pip install "mushin-py[eval]"   # + compare, metric batteries, LLM eval
 ```
 
 With [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv add mushin-py                # the sweep -> dataset core
-uv add "mushin-py[eval]"        # + compare, metric batteries, LLM eval, Study
+uv add "mushin-py[eval]"        # + compare, metric batteries, LLM eval
 ```
 
 (`uv pip install mushin-py` also works outside a uv project.)
@@ -159,7 +163,7 @@ The PyPI distribution is **`mushin-py`**, but you `import mushin`: the same
 pattern as `scikit-learn` → `sklearn`.
 
 The core install is the sweep → dataset workflow. The **`eval`** extra adds the
-evaluation layer (`compare`, the metric batteries, LLM evaluation, `Study`) and
+evaluation layer (`compare`, the metric batteries, LLM evaluation) and
 its heavier dependencies (torchmetrics, scipy), keeping the core lean; using
 those features without it raises a clear install hint. The other extras are
 `viz`, `netcdf`, `detection`, `image`, `audio`, `mcp`, `slurm`, `zen` and `lightning`;

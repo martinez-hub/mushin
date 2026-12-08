@@ -26,6 +26,7 @@ from inspect import getattr_static
 from pathlib import Path
 from typing import (
     Any,
+    NamedTuple,
     NoReturn,
     Self,
     TypeAlias,
@@ -711,8 +712,39 @@ def _composed_choices(
     version_base: Any,
 ) -> Iterator[Callable[[list[str]], Mapping[str, Any] | None]]:
     """A function giving the ``hydra.runtime.choices`` of the config Hydra
-    composes from overrides, as `launch` composes a sweep's
-    (`_composed_for_launch`), or None where it does not compose; Hydra set up
+    composes from overrides (`_composed_configs`), or None where it does
+    not compose."""
+    from omegaconf import OmegaConf
+
+    with _composed_configs(
+        cfg,
+        to_dictconfig=to_dictconfig,
+        config_name=config_name,
+        job_name=job_name,
+        version_base=version_base,
+    ) as compose:
+
+        def choices_of(overrides: list[str]) -> Mapping[str, Any] | None:
+            composed = compose(overrides)
+            if composed is None:
+                return None
+            return OmegaConf.to_container(composed.hydra.runtime.choices)
+
+        yield choices_of
+
+
+@contextlib.contextmanager
+def _composed_configs(
+    cfg: Any,
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> Iterator[Callable[[list[str]], Any | None]]:
+    """A function giving the config Hydra composes from overrides, as
+    `launch` composes a sweep's (`_composed_for_launch`), which leaves each
+    swept override out, or None where it does not compose; Hydra set up
     once for every compose (`mushin._hydra.initialized`), and the caller's
     state put back after.
 
@@ -728,7 +760,6 @@ def _composed_choices(
     raises."""
     from hydra.errors import HydraException
     from hydra.types import RunMode
-    from omegaconf import OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
     with initialized(
@@ -739,13 +770,13 @@ def _composed_choices(
         version_base=version_base,
     ) as hydra:
 
-        def choices_of(overrides: list[str]) -> Mapping[str, Any] | None:
+        def compose(overrides: list[str]) -> Any | None:
             attempts = [_without_launcher(overrides)]
             if _route_to_mushin_launchers(overrides) != attempts[0]:
                 attempts.append(_route_to_mushin_launchers(overrides))
             for tried in attempts:
                 try:
-                    composed = hydra.hydra.compose_config(
+                    return hydra.hydra.compose_config(
                         config_name=config_name,
                         overrides=tried,
                         run_mode=RunMode.MULTIRUN,
@@ -754,10 +785,155 @@ def _composed_choices(
                     )
                 except (HydraException, OmegaConfBaseException):
                     continue
-                return OmegaConf.to_container(composed.hydra.runtime.choices)
             return None
 
-        yield choices_of
+        yield compose
+
+
+#: The most combinations of a sweep's config-group options whose configs
+#: `_held_once_composed` composes, one each, to find whether each job's
+#: config holds a task parameter. Each compose is Hydra's whole compose
+#: (about 50 ms), which `launch` pays again for each job; above this many,
+#: none is composed and run() refuses the parameter, saying why, rather than
+#: launch a sweep whose unchecked jobs may lack it.
+_HELD_COMPOSES = 256
+
+
+class _HeldByGroups(NamedTuple):
+    """What `_held_once_composed` finds."""
+
+    #: The parameters every job's config holds.
+    held: set[str]
+    #: For each parameter some job's config holds and another's does not,
+    #: the config-group choices of the first job that lacks it.
+    lacking: dict[str, str]
+    #: The combinations of the sweep's config-group options, which is more
+    #: than `_HELD_COMPOSES` where none was composed.
+    combinations: int
+
+
+def _held_once_composed(
+    cfg: Any,
+    overrides: list[str],
+    names: Iterable[str],
+    groups: Iterable[str],
+    *,
+    to_dictconfig: bool,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> _HeldByGroups:
+    """Which of ``names``, task parameters that neither a field of ``cfg``
+    nor an override's key gives, every job's config holds at its top level
+    once Hydra composes it from ``overrides`` (a sweep's, as `launch` takes
+    them); and, for each that some job's config holds but another's does
+    not, the config-group choices of the first job that lacks it
+    (``experiment=e2``).
+
+    An option of a config group puts a parameter there: one the defaults
+    list of ``cfg`` chooses (``{"model": "big"}`` in a dict's), or one an
+    override does (``+experiment=e1``), whose ``@package _global_`` places
+    its keys at the top, fixed or swept. These are read off neither the
+    config nor the overrides, so run() refused them as unprovided, though
+    each job held them.
+
+    Each job's config is composed as `launch` composes the sweep
+    (`_composed_configs`), with each swept override that names one of
+    ``groups`` set to the option that job's sweeper sets it to: once for
+    each combination of their options, in the sweep's order, so that a
+    parameter is held only where no job's config lacks it. Options
+    interact (one's defaults list may choose another group's option, or
+    delete it), so no smaller set of composes shows that. Above
+    `_HELD_COMPOSES` combinations none is composed and none held. Composed
+    with a swept group left out, the config takes the option its defaults
+    list names, which no job of an axis that replaces it takes. The
+    sweep's other swept overrides are left out: each sets a value, at a key
+    it names, which run() counts as given already. A job whose config does
+    not compose is skipped: it fails in `launch`, which says why. ``hydra``
+    is never held: Hydra takes that node out of each job's config
+    (`_HYDRA_TOP_LEVEL`). Where Hydra cannot be set up for the config, or
+    an override cannot be read, none is held, and run() refuses as before
+    it composed anything: `launch` fails on the same inputs."""
+    import itertools
+
+    wanted = set(names)
+    everywhere, somewhere, lacking = set(wanted), set(), {}
+    combinations = 1
+    try:
+        axes = [
+            [(at, f"{key}={text}") for text in texts]
+            for at, raw in enumerate(overrides)
+            for name, (key, texts) in _sweep_job_texts([raw]).items()
+            if name.split("@")[0] in groups and texts  # `model@pkg` is `model`
+        ]
+        combinations = math.prod(len(axis) for axis in axes)
+        if combinations > _HELD_COMPOSES:
+            return _HeldByGroups(set(), {}, combinations)
+        with _composed_configs(
+            cfg,
+            to_dictconfig=to_dictconfig,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as compose:
+            for job in itertools.product(*axes):
+                tried = list(overrides)
+                for at, text in job:
+                    tried[at] = text
+                composed = compose(tried)
+                if composed is None:
+                    continue
+                keys = {str(key) for key in composed} - _HYDRA_TOP_LEVEL
+                somewhere |= wanted & keys
+                for name in everywhere - keys:
+                    lacking[name] = ", ".join(text.lstrip("+") for _, text in job)
+                everywhere &= keys
+                # Done once none is held everywhere and each is known held
+                # somewhere or not: stopping at the first, the refusal's
+                # advice hung on which option the sweep listed first.
+                if not everywhere and somewhere == wanted:
+                    break
+    except Exception:  # noqa: BLE001 - none held: run() refuses, as `launch` fails
+        # An override no sweeper can expand (`range(0,1,0)`), a
+        # `version_base` Hydra cannot read, an option file that is not
+        # YAML: `launch` fails on each, saying why.
+        return _HeldByGroups(set(), {}, combinations)
+    held = everywhere & somewhere
+    return _HeldByGroups(
+        held, {name: lacking[name] for name in somewhere - held}, combinations
+    )
+
+
+def _held_composed_as_dict(
+    cfg: Any,
+    overrides: list[str],
+    names: Iterable[str],
+    *,
+    config_name: str,
+    job_name: str,
+    version_base: Any,
+) -> set[str]:
+    """Which of ``names`` the config Hydra composes from ``overrides`` holds
+    at its top level with ``cfg`` made a dict (``to_dictconfig=True``):
+    whether declaring each as a field of a dataclass ``cfg`` would let
+    Hydra place there the option its defaults list chooses
+    (`_undeclared_group_field`). Not where the option's ``@package`` puts
+    its keys elsewhere (``_global_``): declaring the field fails there too.
+    None where the config does not compose."""
+    try:
+        with _composed_configs(
+            cfg,
+            to_dictconfig=True,
+            config_name=config_name,
+            job_name=job_name,
+            version_base=version_base,
+        ) as compose:
+            composed = compose(list(overrides))
+    except Exception:  # noqa: BLE001 - unreadable: the refusal says no more
+        return set()
+    if composed is None:
+        return set()
+    return set(names) & ({str(key) for key in composed} - _HYDRA_TOP_LEVEL)
 
 
 @dataclasses.dataclass
@@ -1721,6 +1897,62 @@ def _defaults_name_group(cfg: Any, group: str) -> bool:
             if text.lstrip("/").split("@", 1)[0] == group:
                 return True
     return False
+
+
+def _undeclared_group_field(cfg: Any, name: str) -> bool:
+    """Whether ``cfg`` is a dataclass config (one ``make_config`` or
+    ``builds`` made, or the user's own) that declares no ``name`` field but
+    whose defaults list chooses an option of the config group ``name`` at
+    its own package (``{"model": "small"}``; not ``{"model": None}``, which
+    chooses none, nor ``{"model@foo": "small"}``, placed at ``foo``):
+    Hydra adds no field a dataclass does not declare, so its compose fails
+    ("Key 'model' not in ...") and no job's config holds the option, which
+    the refusal of the parameter then says, where the config composed as a
+    dict holds it (`_held_composed_as_dict`). Under ``to_dictconfig`` the
+    config is a dict, which takes the field: not asked there."""
+    from omegaconf import OmegaConf
+
+    try:
+        node = cfg if OmegaConf.is_config(cfg) else OmegaConf.structured(cfg)
+        if not dataclasses.is_dataclass(OmegaConf.get_type(node)) or name in node:
+            return False
+        held = node["defaults"] if "defaults" in node else None
+        defaults = OmegaConf.to_container(held, resolve=False) if held else []
+    except Exception:  # noqa: BLE001 - unreadable: the refusal says no more
+        return False
+    for entry in defaults if isinstance(defaults, list) else ():
+        for key, option in entry.items() if isinstance(entry, dict) else ():
+            text = str(key).strip()
+            while text.startswith(("override ", "optional ")):
+                text = text.split(" ", 1)[1].lstrip()
+            if text.lstrip("/") == name and option is not None:
+                return True
+    return False
+
+
+def _undeclared_group_advice(name: str) -> str:
+    """What the refusal of a parameter `_undeclared_group_field` finds, and
+    `_held_composed_as_dict` confirms, adds."""
+    return (
+        f"The config's defaults list names the config group `{name}`, but a "
+        "dataclass config takes no field it does not declare, so Hydra "
+        f"cannot place the option: declare the field (`make_config({name}="
+        f"None, ...)`, or `{name}: Any = None` on your dataclass), or pass "
+        "`to_dictconfig=True` to run()."
+    )
+
+
+def _too_many_to_compose_advice(name: str, combinations: int) -> str:
+    """What the refusal of a parameter adds where `_held_once_composed`
+    composed none, the sweep choosing too many config-group options."""
+    return (
+        f"run() checks that each job's config holds `{name}` by composing it "
+        "once for each combination of the swept config groups' options, but "
+        f"this sweep has {combinations:,}, more than the "
+        f"{_HELD_COMPOSES} it composes: give `{name}` a default in the task's "
+        "signature, which a job's config overrides where it holds the "
+        "parameter, or sweep fewer config-group options per run."
+    )
 
 
 def _holds_none(cfg: Mapping, key: str) -> bool:
@@ -3385,11 +3617,13 @@ def _record_dead_cell(
     run's in a reused dir, which names another run or none) gets the one
     ``run_job`` would have written, so a reload finds this job's config
     beside its record. A metrics file a prior attempt left is removed,
-    unless ``keep_metrics`` (another job's, in a dir two cells share), and
-    a failed cell under ``on_error="nan"`` gets mushin_error.txt: the line
-    naming this run (`_sweep_io.error_file_text`), the one-line summary,
-    which names the job's log, then submitit's message (under ``"raise"``
-    the raised error carries submitit's message alone).
+    unless ``keep_metrics`` (another job's, in a dir two cells share), as
+    is a provenance record where ``prior`` is not this run's (the job never
+    started, so the record is an earlier run's). A failed cell under
+    ``on_error="nan"`` gets mushin_error.txt: the line naming this run
+    (`_sweep_io.error_file_text`), the one-line summary, which names the
+    job's log, then submitit's message (under ``"raise"`` the raised error
+    carries submitit's message alone).
 
     The record is written first: it is what a reload, a resume and a later
     run read, and over the job's own completed record (#406) it must say
@@ -3403,7 +3637,7 @@ def _record_dead_cell(
     from omegaconf import OmegaConf
 
     from ._resume import STATUS_FILE, write_cell_status
-    from ._sweep_io import METRICS_FILE, remove_sidecar
+    from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, remove_sidecar
 
     try:
         cell_dir = _job_dir(ret)
@@ -3473,6 +3707,13 @@ def _record_dead_cell(
     # that is not this job's success reads as one.
     if not keep_metrics and not remove_sidecar(cell_dir / METRICS_FILE):
         stays.append(cell_dir / METRICS_FILE)
+    # A provenance record is this job's once its runner wrote this run's
+    # 'running' (which removed an earlier run's, `_TaskRunner.__call__`);
+    # one in a dir the job never recorded in is an earlier run's, which
+    # `wf.provenance` would take for this run's. Nothing reads it as the
+    # cell's result, so one that cannot be removed is not warned about.
+    if not keep_metrics and run_id is not None and prior.get("run_id") != run_id:
+        remove_sidecar(cell_dir / PROVENANCE_FILE)
     if status == "failed" and on_error == "nan":
         try:
             # UTF-8 whatever the locale: the error stream is the job's output.
@@ -4030,7 +4271,7 @@ class _TaskRunner:
         # Grid subsampling: the set of Hydra job numbers to actually run (None =
         # run every cell). A cell whose job.num is not selected is skipped
         # (NaN), keyed on the deterministic job index so it's launcher- and
-        # axis-type-agnostic and identical across a resume.
+        # axis-type-agnostic and the same on every run of the grid.
         self.sampled_indices = sampled_indices
         # Content-addressed cross-working_dir cache: a directory keyed on
         # (config fingerprint, code fingerprint, project-code fingerprints). A
@@ -4374,8 +4615,10 @@ class _TaskRunner:
         from ._resume import cell_project_record
         from ._sweep_io import (
             METRICS_FILE,
+            PROVENANCE_FILE,
             combo_key,
-            read_metrics_sidecar,
+            place_provenance,
+            read_cache_entry,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -4383,8 +4626,9 @@ class _TaskRunner:
         # (0) sampling skip — BEFORE resume/budget/compute. A cell whose Hydra
         # job number is not in the selected sample never runs (NaN); keying on
         # the job index (not the combo) makes the selection launcher- and
-        # axis-type-agnostic and identical across a resume. An un-sampled cell is
-        # recorded 'skipped', so a later resume WITHOUT `sample` fills it in.
+        # axis-type-agnostic, and the same on every run of the grid. An
+        # un-sampled cell is recorded 'skipped', so a later resume WITHOUT
+        # `sample` fills it in.
         # No job number -> don't skip.
         if self.sampled_indices is not None:
             if job_num is not None and job_num not in self.sampled_indices:
@@ -4404,8 +4648,11 @@ class _TaskRunner:
                     # A skipped cell has no valid metrics; drop any sidecar a
                     # prior sweep left in this reused dir so show/export don't
                     # list old metrics on a 'skipped' row while to_xarray
-                    # NaN-fills it.
+                    # NaN-fills it. Nor a provenance record: one there is the
+                    # prior sweep's, which `wf.provenance` and the dataset's
+                    # attrs took for this run's.
                     remove_sidecar(cwd / METRICS_FILE)
+                    remove_sidecar(cwd / PROVENANCE_FILE)
 
                 return _SkippedRun("not sampled"), None, skipped
 
@@ -4443,17 +4690,22 @@ class _TaskRunner:
         # the manifest and an offline load see a normal completed cell.
         cache_key = self._cache_key(chash, deps)
         if cache_key is not None:
-            cache_cell = Path(self.cache_dir) / cache_key
-            cached = read_metrics_sidecar(cache_cell)
-            if cached is not None:
+            entry = read_cache_entry(Path(self.cache_dir) / cache_key)
+            if entry is not None:
+                cached, record = entry
                 combo = self._combo(cfg, self.swept_names)
 
-                def cache_hit(cached=cached, combo=combo):
+                def cache_hit(cached=cached, record=record, combo=combo):
                     # 'running' first, as for a reuse (`_reuse`): the dir may
                     # hold another cell's completed record, which a kill
                     # between the two files must not leave beside this
                     # cell's result.
                     write_status(cwd, status="running", combo=combo, attempt=1)
+                    # The record of the run that computed the result, read
+                    # from the entry with its metrics; an entry from before
+                    # entries held one has none, and the dir then keeps none
+                    # either, rather than an earlier computation's.
+                    place_provenance(cwd, record)
                     written = write_metrics_sidecar(cwd, cached)
                     write_status(
                         cwd,
@@ -4611,6 +4863,7 @@ class _TaskRunner:
         from ._resume import merge_project_records, wrote_no_metrics
         from ._sweep_io import (
             METRICS_FILE,
+            carry_provenance,
             read_recorded_metrics,
             remove_sidecar,
             write_metrics_sidecar,
@@ -4705,6 +4958,10 @@ class _TaskRunner:
 
         def running():
             write_status(cwd, status="running", combo=sc, attempt=1, **kept)
+            # The provenance record of the run that computed the result, from
+            # where it was reused: ``cwd`` may hold another cell's (the grid
+            # moved the cells) or none. A no-op when it is ``cell_dir``.
+            carry_provenance(cell_dir, cwd)
 
         if cached is not None:
             # Refresh THIS job dir so its metrics/status match the config
@@ -5276,6 +5533,9 @@ class _TaskRunner:
         )
         from ._sweep_io import (
             METRICS_FILE,
+            PROVENANCE_FILE,
+            publish_cache_entry,
+            read_provenance_text,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -5385,6 +5645,7 @@ class _TaskRunner:
                 )
                 # Same reused-dir hygiene as the sampling skip above.
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
                 return _SkippedRun()
 
         # (2) fail-soft wraps everything below, only when on_error == "nan"
@@ -5416,12 +5677,15 @@ class _TaskRunner:
             # reused dir, #355) is not this cell's result: this attempt writes
             # its own or none, so a reload must not take that one for it. The
             # task that records the cell removes it, before its 'running'
-            # write. A runner pickled before `run_id` existed (an array queued
-            # before an upgrade) has none, and leaves the file, as before
-            # this rule.
+            # write, and the provenance record beside it, which describes
+            # that result: this attempt writes its own, and one that fails
+            # before it can leaves none, not the earlier sweep's. A runner
+            # pickled before `run_id` existed (an array queued before an
+            # upgrade) has none, and leaves the files, as before this rule.
             earlier = read_cell_status(cwd) or {}
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -5442,6 +5706,23 @@ class _TaskRunner:
             # resolves the job's config in place, and a config read after
             # that holds every resolved `${oc.env:...}` value (#383).
             authored = authored_config(cfg)
+            written = NOT_WRITTEN
+            # The first task's alone, as the status record is: every task
+            # wrote one to the same file, so the record in the dir (and the
+            # one a cache entry copies) was whichever task wrote last.
+            # Written before pre_task, so a cell whose pre_task raises (a
+            # seeding hook, a config its wrapper cannot resolve) leaves its
+            # lineage too, as the task's failure does.
+            if first:
+                try:
+                    written = write_provenance(cwd, authored, base=self.base_provenance)
+                except Exception as error:  # noqa: BLE001 - the cell runs, and the warning says it has no record
+                    _warn_no_provenance(error)
+                    # A record already in the dir is an earlier computation's
+                    # (a reused working_dir): the cell has none, as the
+                    # warning says.
+                    remove_sidecar(cwd / PROVENANCE_FILE)
+            has_record = written is not NOT_WRITTEN
             # The cell's user code starts here, in this process: a later
             # cell's pin_gpu_round_robin in the same process (a reused
             # worker) cannot tell whether this one started CUDA's driver.
@@ -5452,11 +5733,6 @@ class _TaskRunner:
                 # resilience guide's pattern), so the checkpoint is looked for
                 # after it, as it was when the hook ran first.
                 rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
-            written = NOT_WRITTEN
-            try:
-                written = write_provenance(cwd, authored, base=self.base_provenance)
-            except Exception as error:  # noqa: BLE001 - the cell runs, and the warning says it has no record
-                _warn_no_provenance(error)
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -5513,9 +5789,17 @@ class _TaskRunner:
                 cache_key = self._cache_key(chash, deps)
                 if cache_key is not None:
                     try:
-                        cache_cell = Path(self.cache_dir) / cache_key
-                        cache_cell.mkdir(parents=True, exist_ok=True)
-                        write_metrics_sidecar(cache_cell, metrics)
+                        # With the record of the computation that made it,
+                        # which a hit carries into its cell's dir: a cell's
+                        # record describes its result, wherever it came from.
+                        # A cell that wrote none leaves the entry none.
+                        # Published whole, so no hit takes the metrics
+                        # without their record, nor another computation's.
+                        publish_cache_entry(
+                            Path(self.cache_dir) / cache_key,
+                            metrics,
+                            read_provenance_text(cwd) if has_record else None,
+                        )
                     except OSError:
                         pass
             write_status(
@@ -7028,8 +7312,9 @@ class BaseWorkflow:
 
         sample : int | None (default: None)
             Run a random ``sample``-cell subset of the grid (rest NaN) for fast
-            exploration; deterministic and resume-safe. ``sample_seed`` varies
-            the subset.
+            exploration; deterministic (``sample_seed`` varies the subset). It
+            cannot be combined with ``resume=True``: a later resume without
+            ``sample`` keeps the sampled cells and runs the rest.
 
         cache_dir : str | None (default: None)
             Content-addressed cache of completed cells shared across
@@ -7257,7 +7542,10 @@ class BaseWorkflow:
                 [
                     key
                     for key in (
-                        *workflow_overrides,
+                        # A keyword's `@package` off, as `_override_choice`
+                        # takes a raw override's (`**{"opt@_global_": ...}`
+                        # chooses an option of `opt`).
+                        *(k.partition("@")[0] for k in workflow_overrides),
                         *(_override_choice(o)[0] for o in overrides or []),
                     )
                     if "." not in key
@@ -7676,6 +7964,34 @@ class BaseWorkflow:
                     needed.discard(getattr(zen_of, "CFG_NAME", None))
             for name in needed:
                 unprovided.setdefault(name, []).append(label)
+        # Each parameter some job's config holds but another's does not,
+        # with the config-group choices of one that lacks it; and the
+        # combinations of the sweep's config-group options, where too many
+        # to compose.
+        lacking: dict[str, str] = {}
+        uncomposed = 0
+        if unprovided and (
+            groups or "defaults" in _config_field_names(self.eval_task_cfg)
+        ):
+            # A config group's option may give them, chosen by the config's
+            # defaults list or by an override, which only Hydra's compose
+            # reads (`_held_once_composed`). Composed only for a parameter
+            # otherwise refused.
+            found = _held_once_composed(
+                self.eval_task_cfg,
+                launch_overrides,
+                unprovided,
+                groups,
+                to_dictconfig=to_dictconfig,
+                config_name=config_name,
+                job_name=job_name,
+                version_base=version_base,
+            )
+            for name in found.held:
+                del unprovided[name]
+            lacking = found.lacking
+            if found.combinations > _HELD_COMPOSES:
+                uncomposed = found.combinations
         missing = sorted(unprovided)
         if missing:
             names = ", ".join(repr(m) for m in missing)
@@ -7687,6 +8003,35 @@ class BaseWorkflow:
             advice += [
                 _hydra_top_level_refusal(m) for m in missing if m in _HYDRA_TOP_LEVEL
             ]
+            advice += [
+                f"A config group's option gives `{m}` in some cells, but not in "
+                f"the cell where {lacking[m]}, which would fail."
+                for m in plain
+                if m in lacking
+            ]
+            advice += [
+                _too_many_to_compose_advice(m, uncomposed) for m in plain if uncomposed
+            ]
+            # Said only where making the config a dict would place the
+            # option at the parameter's key: not where its `@package` puts
+            # its keys elsewhere, where declaring the field fails too.
+            undeclared = [
+                m
+                for m in plain
+                if not to_dictconfig and _undeclared_group_field(self.eval_task_cfg, m)
+            ]
+            if undeclared:
+                placed = _held_composed_as_dict(
+                    self.eval_task_cfg,
+                    launch_overrides,
+                    undeclared,
+                    config_name=config_name,
+                    job_name=job_name,
+                    version_base=version_base,
+                )
+                advice += [
+                    _undeclared_group_advice(m) for m in undeclared if m in placed
+                ]
             how = (
                 f"Pass them to run() (e.g. `{plain[0]}=...` or "
                 f"`{plain[0]}=multirun([...])`), or set them in the workflow's "
@@ -8330,7 +8675,7 @@ class BaseWorkflow:
 
         # Grid subsampling: pick a deterministic random subset of the job indices
         # 0..num_cells-1. Seeding on (num_cells, sample, sample_seed) makes the
-        # selection reproducible AND identical across a resume, and the runner
+        # selection reproducible (`resume` refuses `sample`), and the runner
         # skips any cell whose job.num is not selected. `sample >= num_cells`
         # runs the whole grid (nothing to subsample).
         sampled_indices = None
@@ -8792,9 +9137,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         job's ``mushin_provenance.json``: the first that has an accelerator,
         else the first. ``None`` if no record is found."""
         from ._provenance import representative_record
+        from ._sweep_io import PROVENANCE_FILE
 
         dirs = self.multirun_working_dirs or []
-        return representative_record(Path(d) / "mushin_provenance.json" for d in dirs)
+        return representative_record(Path(d) / PROVENANCE_FILE for d in dirs)
 
     _JOBDIR_NAME: str = "job_dir"
     # Each task's result is its cell's metrics (`BaseWorkflow`).
@@ -9156,14 +9502,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             Run only a random subset of ``sample`` cells from the full grid for
             fast exploration; the remaining cells are skipped (NaN, and
             ``self.skipped``). The subset is chosen deterministically (see
-            ``sample_seed``) so it is reproducible and identical across a resume;
-            resuming WITHOUT ``sample`` fills in the remaining cells. The full
-            grid is still composed by Hydra, and launched too (only the sampled
-            cells run), but on mushin's submitit launchers, which usually submit
-            jobs only for the sampled cells (not when the sweep has Hydra
-            callbacks). ``sample >= n_cells`` runs
-            everything. A sampled sweep is intentionally incomplete
-            (``is_complete`` is False).
+            ``sample_seed``), so it is reproducible: the same grid, ``sample``
+            and ``sample_seed`` run the same cells. It cannot be combined with
+            ``resume=True``; resuming WITHOUT ``sample`` fills in the remaining
+            cells. The full grid is still composed by Hydra, and launched too
+            (only the sampled cells run), but on mushin's submitit launchers,
+            which usually submit jobs only for the sampled cells (not when the
+            sweep has Hydra callbacks). ``sample >= n_cells`` runs everything.
+            A sampled sweep is intentionally incomplete (``is_complete`` is
+            False).
         sample_seed : int (default: 0)
             Seeds the ``sample`` selection; change it to draw a different
             reproducible subset of the same grid.

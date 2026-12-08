@@ -14,7 +14,7 @@ provenance and paired statistics across seeds. The function can use any
 framework: scikit-learn, XGBoost, plain NumPy or PyTorch. torch and
 pytorch-lightning are installed with mushin in this release, and from the
 next only with the `lightning` extra; the optional evaluation layer (metric
-batteries, `compare`, `Study`) brings torch too.
+batteries, `compare`) brings torch too.
 
 ## Install
 
@@ -24,7 +24,7 @@ package named `mushin` is not this project.
 | Install | Adds |
 |---|---|
 | `pip install mushin-py` | sweeps to datasets, provenance, resume |
-| `pip install "mushin-py[eval]"` | `compare_methods` (needs scipy), `compare`, metric batteries, `mushin.llm`, `Study` |
+| `pip install "mushin-py[eval]"` | `compare_methods` (needs scipy), `compare`, metric batteries, `mushin.llm` |
 | `pip install "mushin-py[viz]"` | matplotlib, for plots |
 | `pip install "mushin-py[netcdf]"` | saving datasets as `.nc` files |
 | `pip install "mushin-py[mcp]"` | `mushin-mcp`, a read-only MCP server over finished runs. Deprecated in 0.22 and removed in 0.23 with the server: read runs with `mushin.show`, `mushin.best` and `mushin.diff` instead |
@@ -45,8 +45,8 @@ Python 3.11 to 3.15 is supported. Intel macOS is not.
 | Collect results yourself, or train with Lightning | `mushin.MultiRunMetricsWorkflow` |
 | Compare methods across seeds, with significance | `mushin.benchmark.compare_methods` |
 | Score torch models on a metric battery | `mushin.compare` |
-| Train several methods, then compare them | `mushin.Study` |
-| Compare LLM systems | `mushin.llm` |
+| Train several methods, then compare them | a sweep whose task trains and saves one model, then `mushin.compare` on the saved models; see Studies (Going further). `mushin.Study` is deprecated in 0.22 and removed in 0.23 |
+| Compare LLM systems | score each item yourself, then `mushin.llm.compare_scores`; see LLM evaluation (Going further). `mushin.llm.compare_llms` is deprecated in 0.22 and removed in 0.23 |
 | Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff` (the MCP server is deprecated in 0.22 and removed in 0.23) |
 | Run cells in parallel on one machine | `launcher="joblib"` |
 | Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib does not promise: a worker runs a later job once its own has ended, and later sweeps in the same Python process; the pin raises then rather than mispin |
@@ -395,7 +395,8 @@ runs/compare-v1/
     mushin_metrics.json        the dict the task returned (none if it returned None)
     mushin_error.txt           "mushin run: <id>", then the traceback or job log path
                                (failed cells, on_error="nan")
-    mushin_provenance.json     git commit, package versions, hardware if torch ran (cells that ran)
+    mushin_provenance.json     git commit, package versions, hardware if torch ran
+                               (cells that ran; a reused cell holds its result's)
     mushin_workflow.log, .hydra/
 ```
 

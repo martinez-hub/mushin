@@ -6,12 +6,11 @@ is reliable* given the seed-to-seed variance of training.
 
 ## The tests
 
-Pass `test=` to `compare`, `compare_methods`, `Study`, `compare_llms` or
-`compare_scores` to select the pairwise significance test:
+Pass `test=` to `compare`, `compare_methods` or `compare_scores` to select the pairwise significance test:
 
 | `test=` | Underlying scipy call | Paired? | When to use |
 |---|---|---|---|
-| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default (`compare_llms` and `compare_scores` default to `welch`). Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
+| `"wilcoxon"` | `scipy.stats.wilcoxon`, exact with ties ([below](#ties-in-the-rank-tests)) | Yes | Default (`compare_scores` defaults to `welch`). Non-normal distributions, ordinal metrics. Needs 6+ seeds to reach `alpha=0.05` for two methods, more for more: see [below](#underpowered-test-warning) |
 | `"ttest_rel"` | `scipy.stats.ttest_rel` | Yes | Paired t-test on the per-seed differences; assumes they are roughly normal |
 | `"welch"` | `scipy.stats.ttest_ind(equal_var=False)` | No | Gaussian metrics, unequal variance; good general choice |
 | `"ttest_ind"` | `scipy.stats.ttest_ind(equal_var=True)` | No | Independent t-test, equal variance assumed |
@@ -51,7 +50,7 @@ stored in `result.comparisons["p_corrected"]`.
 
 The family-wise error rate is controlled at your chosen `alpha` (default 0.05).
 
-Pass `correction=` to `compare`/`compare_methods`/`compare_llms` to choose the
+Pass `correction=` to `compare`/`compare_methods`/`compare_scores` to choose the
 scheme: `"holm"` (default, family-wise error control), `"bonferroni"` (more
 conservative), `"fdr_bh"` (Benjamini–Hochberg false-discovery-rate control,
 less strict, common for large method×metric grids), or `"none"` for raw

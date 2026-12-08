@@ -67,11 +67,10 @@ assume torch models and won't apply to a scikit-learn estimator:
 
 The rest of the evaluation layer reads numbers, not models:
 [`compare_methods`](reference/benchmark.md) tests any sweep's `(method, seed)`
-dataset, a scikit-learn one included, `compare_scores` tests per-item scores
-from any source, and `compare_llms` scores any callable systems.
+dataset, a scikit-learn one included, and `compare_scores` tests per-item
+scores from any source.
 
-The evaluation layer (`compare`, `compare_methods`, the batteries, LLM eval,
-`Study`) is the
+The evaluation layer (`compare`, `compare_methods`, the batteries, LLM eval) is the
 optional [`eval` extra](install.md#optional-extras)
 (`pip install "mushin-py[eval]"`), so the core sweep→dataset install stays lean.
 
@@ -108,16 +107,16 @@ captures the natural variance of training and uses it to answer the question: *i
 the observed difference likely to hold up on a new seed?*
 
 mushin applies a pairwise significance test (Wilcoxon, Welch, a paired or
-independent t-test, or Mann-Whitney U; `compare`, `compare_methods` and `Study`
-default to Wilcoxon, the LLM comparisons to Welch) and corrects for multiple
-comparisons, with the Holm–Bonferroni procedure by default.
+independent t-test, or Mann-Whitney U; `compare` and `compare_methods` default
+to Wilcoxon, `compare_scores` to Welch) and corrects for multiple comparisons,
+with the Holm–Bonferroni procedure by default.
 
 See [Understanding the statistics](guides/statistics.md) for details on test
 selection and the Holm correction.
 
 ## The task registry seam
 
-`compare` and `Study` accept a `task=` parameter that selects the metric battery
+`compare` accepts a `task=` parameter that selects the metric battery
 and the default prediction logic:
 
 | `task=` | Battery | Default predict_fn |
