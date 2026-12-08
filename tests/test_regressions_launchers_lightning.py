@@ -832,7 +832,11 @@ def test_a_child_sees_rank_0s_process_die(tmp_path):
     """The check a child rank makes as it starts (`_rank_0_watch`) says
     when rank 0's process, which started it, has died: on POSIX its parent
     pid changes; on Windows, where it does not (and a venv's python.exe is
-    the parent), rank 0's process, by the pid it handed down, has ended."""
+    the parent), rank 0's process, by the pid it handed down, has ended.
+
+    The child writes each file the test polls for whole, then moves it into
+    place: the test reads a file once it exists, and `write_text` creates
+    the file before it writes, so a read in between saw ''."""
     import subprocess
     import sys
     import threading
@@ -844,12 +848,17 @@ def test_a_child_sees_rank_0s_process_die(tmp_path):
         "import mushin.lightning.launchers as L\n"
         "lives = L._rank_0_watch()\n"
         "out = pathlib.Path(sys.argv[1])\n"
+        "def put(name, text):\n"
+        "    tmp = out / (name + '.tmp')\n"
+        "    tmp.write_text(text, encoding='utf-8')\n"
+        "    os.replace(tmp, out / name)\n"
+        # Written before 'ready' exists, so whole by the time it is read.
         "(out / 'pid').write_text(str(os.getpid()), encoding='utf-8')\n"
-        "(out / 'ready').write_text(str(lives()), encoding='utf-8')\n"
+        "put('ready', str(lives()))\n"
         "end = time.monotonic() + 120\n"
         "while lives() and time.monotonic() < end:\n"
         "    time.sleep(0.1)\n"
-        "(out / 'seen').write_text(str(not lives()), encoding='utf-8')\n"
+        "put('seen', str(not lives()))\n"
     )
     # Rank 0 ends its own process when told to: killed from here, it could
     # be a venv's python.exe, the interpreter's parent, on Windows.
