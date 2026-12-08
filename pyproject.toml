@@ -30,9 +30,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # Lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this package, and
-    # we pin the floor to pair with the torch >= 2.4 floor below (Lightning 2.4 is
-    # contemporaneous with torch 2.4). Verified by the min-version CI job.
+    # Lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this package.
+    # Lightning sets no ceiling on torch, and the min-version CI job runs 2.4.0
+    # with torch at its 2.8.0 floor below.
     # A core dependency for this release only, as torch below is: the next
     # keeps both only in the `lightning` extra, which users can depend on now.
     "pytorch-lightning >= 2.4.0",
@@ -56,21 +56,24 @@ dependencies = [
     # No ceiling: a hard upper bound on a library propagates into every
     # downstream resolution. Both floors are verified by the min-version CI job.
     "hydra-core >= 1.3.7",
-    # torch floor is 2.4.1. mushin takes NumPy 2 only (see the numpy floor
-    # below), which is ABI-incompatible with torch built against NumPy 1.x;
-    # PyTorch first ships NumPy-2-compatible wheels in 2.4.0 ("Numpy is not
-    # available" below that). The floor is 2.4.1, not 2.4.0, because it is the
-    # lowest torch CI installs: the lock resolves every extra together, and
-    # torchvision 0.19.1 (the first release with NumPy-2 Windows wheels; see
-    # the `detection` extra) pins torch 2.4.1, so the min-version CI job
-    # resolves 2.4.1 and verifies that, with the numpy floor. Intel macOS
-    # (x86_64) is not supported: PyTorch publishes no x86_64 macOS wheels
-    # after 2.2. Do not encode that as `[tool.uv] environments`: uv applies
+    # torch floor is 2.8.0, the first release whose `destroy_process_group()`
+    # lets go of the GIL while it joins a gloo group's worker threads. A rank
+    # must destroy its group before it exits: a worker still releasing a
+    # finished collective's tensor, whose Python object C++ then owns, takes
+    # the GIL to free it, and one that gets it during interpreter shutdown is
+    # ended by Python (3.13 and earlier) mid-destructor, so the rank aborts
+    # ("terminate called without an active exception"), or, on torch 2.10 to
+    # 2.13, never exits. Before 2.8 the destroy itself deadlocks on that
+    # worker, as rank 0's did, which freezes a sweep's driver for good, so no
+    # older torch can shut a rank down safely (`launchers._destroy_rank_group`).
+    # NumPy 2 (see the numpy floor below) needed torch 2.4, so 2.8 takes it.
+    # Intel macOS (x86_64) is not supported: PyTorch publishes no x86_64 macOS
+    # wheels after 2.2. Do not encode that as `[tool.uv] environments`: uv applies
     # the same per-fork wheel check to `environments` as to
     # `required-environments`, so any fork with no torch wheel (Emscripten
     # and Windows ARM64, for which PyPI has no torch wheels) makes the lock
     # unresolvable.
-    "torch >= 2.4.1",
+    "torch >= 2.8.0",
     # NumPy 2 only, by choice: mushin uses no NumPy-2-only API, but taking
     # NumPy 1.x too would mean a second binary ABI for every compiled
     # dependency (torch, scipy, pandas, matplotlib, pycocotools, ...) to pick
@@ -134,10 +137,10 @@ zen = ["hydra-zen >= 0.17.1"]
 # also core dependencies for this release only (see above), so this extra
 # changes nothing yet; it lets users depend on it ahead of the release that
 # drops them from the core. Same floors as there, for the reasons given
-# there: torch 2.4.1 is the first NumPy-2-compatible release CI resolves, and
-# Lightning 2.4 pairs with it. Verified by the min-version CI job.
+# there: torch 2.8.0 is the first release that can destroy a process group
+# safely, and the min-version CI job runs Lightning 2.4 with it.
 lightning = [
-    "torch >= 2.4.1",
+    "torch >= 2.8.0",
     "pytorch-lightning >= 2.4.0",
 ]
 # The evaluation layer: `compare`, the metric batteries, LLM evaluation, and
@@ -153,16 +156,16 @@ eval = [
 # batteries they install for (pip cannot warn about an extra; the batteries
 # warn when used), and go in 0.23.
 # Detection metrics (MeanAveragePrecision + IoU variants) need torchvision and
-# pycocotools; gated so the core install stays lean. torchvision floor 0.19.1:
-# the first release all of whose wheels take NumPy 2 (0.19.0's Windows wheels,
-# the build-1 ones installers prefer, require numpy<2); it pins torch 2.4.1, so
-# it pairs with the torch floor above. pycocotools floor 2.0.8: the first
-# release built against NumPy 2 (2.0.7's wheels fail to import under
-# numpy >= 2); it has wheels for Linux, macOS and Windows. The min-version CI
+# pycocotools; gated so the core install stays lean. torchvision floor 0.23.0:
+# each torchvision release pins one torch, and 0.23.0 is the one that pins the
+# torch floor above, 2.8.0 (an older torchvision would hold torch below it).
+# pycocotools floor 2.0.8: the first release built against NumPy 2 (2.0.7's
+# wheels fail to import under numpy >= 2); it has wheels for Linux, macOS and
+# Windows. The min-version CI
 # job installs this extra, and the `image` and `audio` ones, at their floors.
 detection = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.19.1",
+    "torchvision >= 0.23.0",
     "pycocotools >= 2.0.8",
 ]
 # Image-quality LPIPS needs torchvision (backbone) + the lpips package; SSIM/PSNR/
@@ -170,7 +173,7 @@ detection = [
 # this extra as a whole. torchvision's floor is the `detection` one's.
 image = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.19.1",
+    "torchvision >= 0.23.0",
     "lpips >= 0.1.4",
 ]
 # Audio STOI needs the pystoi package; SI-SDR/SI-SNR are core but the battery is
