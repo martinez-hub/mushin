@@ -581,10 +581,18 @@ def _refuse_start_files(monkeypatch, error):
 
 
 def _warned_here(record):
-    """Every warning names this test module, the caller of the runner's
-    `__call__`, not a frame inside mushin or pytest."""
-    return [Path(w.filename).name for w in record] == ["test_budget_parallel.py"] * len(
-        record
+    """Each budget warning (`_budget_fallback`'s) names this test module, the
+    caller of the runner's `__call__`, not a frame inside mushin or pytest.
+
+    Only those: the block also records what else the cell's process warns,
+    such as torch's once-per-process "Skipping device Apple Paravirtual
+    device" from the accelerator the runner records after the task
+    (`record_accelerator` asks `torch.backends.mps.is_available()`), which
+    names torch's frame. On a macOS runner that warning came in whichever
+    test asked first in its worker, and failed this one."""
+    budget = [w for w in record if str(w.message).startswith("`max_total_seconds`:")]
+    return bool(budget) and all(
+        Path(w.filename).name == "test_budget_parallel.py" for w in budget
     )
 
 
