@@ -1854,6 +1854,11 @@ class _GroupGlobalUndeclared:
             {"experiment": multirun(["e1", "wide"])},
             [4, 32],
         ),
+        (
+            {"defaults": ["_self_", {"experiment@_global_": "bare"}]},
+            {"experiment@_global_": multirun(["e1", "wide"])},
+            [4, 32],
+        ),
         (_GroupDeclaresNothing, {"to_dictconfig": True}, [4]),
     ],
     ids=[
@@ -1865,6 +1870,7 @@ class _GroupGlobalUndeclared:
         "a keyword sweep of experiments at an @package chooses it",
         "a keyword sweep of experiments over a key that holds None",
         "a sweep replaces a defaults list's experiment that does not",
+        "a sweep at an @package replaces the defaults list's experiment there",
         "a dataclass made a dict by to_dictconfig",
     ],
 )
@@ -1892,6 +1898,79 @@ def test_a_parameter_a_config_groups_option_gives_is_not_refused(
         return
     assert [_seen(wd, job)["width"] for job in range(len(widths))] == widths
     assert workflow.to_xarray()["v"].values.ravel().tolist() == widths
+
+
+@pytest.mark.config_group("opt")
+@pytest.mark.parametrize(
+    "defaults, given, lrs",
+    [
+        ([{"opt@_global_": "sgd"}], {"opt@_global_": "adam"}, [0.01]),
+        (
+            [{"opt@_global_": "sgd"}],
+            {"opt@_global_": multirun(["sgd", "adam"])},
+            [0.1, 0.01],
+        ),
+        ([{"opt": "sgd"}], {"opt@_global_": "adam"}, [0.01]),
+        ([{"opt@foo": "sgd"}], {"opt@_global_": "adam"}, [0.01]),
+        ([], {"opt@_global_": multirun(["sgd", "adam"])}, [0.1, 0.01]),
+    ],
+    ids=[
+        "the defaults list chooses it at that package",
+        "swept, where the defaults list chooses it at that package",
+        "the defaults list chooses it at its own package",
+        "the defaults list chooses it at another package",
+        "the defaults list does not choose it",
+    ],
+)
+def test_a_keyword_choosing_a_group_at_a_package_composes_as_hydra_matches_it(
+    tmp_path, restore_config_group, defaults, given, lrs
+):
+    """A keyword choosing a config group's option at a package
+    (`**{"opt@_global_": ...}`) overrides the defaults list's entry for the
+    group at that package, the one entry Hydra's `opt@_global_=adam`
+    matches, and appends the group (`+opt@_global_=adam`) wherever the list
+    has none at it: so each cell's task gets the `lr` its option gives.
+
+    Regression: the key was looked up whole among the run's groups, which
+    hold `opt`, so it was taken for a field the config lacks and always
+    appended: over the list's `opt@_global_: sgd`, Hydra refuses that
+    ("Multiple values for opt@_global_"), no job composed, and run()
+    refused `lr` as given by nothing, though the raw `opt@_global_=adam`
+    ran."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="opt", name="sgd", node={"lr": 0.1})
+    store.store(group="opt", name="adam", node={"lr": 0.01})
+    workflow = _Lr({"defaults": ["_self_", *defaults]})
+    workflow.run(working_dir=(_fresh(tmp_path) / "s").as_posix(), **given)
+    assert workflow.to_xarray()["v"].values.ravel().tolist() == lrs
+
+
+@pytest.mark.config_group("opt")
+def test_a_keyword_sweep_at_a_package_names_the_cell_whose_option_lacks_the_parameter(
+    tmp_path, restore_config_group
+):
+    """Over a defaults list that chooses `opt` at `_global_`, a keyword sweep
+    of its options at that package, one of which gives no `lr`, is refused
+    before launch, naming that cell, as the raw override's sweep is.
+
+    Regression: the keyword was appended (`+opt@_global_=...`), which Hydra
+    refuses there, so no cell composed and the refusal could not say which
+    option lacks the parameter."""
+    from hydra.core.config_store import ConfigStore
+
+    store = ConfigStore.instance()
+    store.store(group="opt", name="sgd", node={"lr": 0.1})
+    store.store(group="opt", name="nolr", node={"momentum": 0.9})
+    wd = _fresh(tmp_path) / "s"
+    workflow = _Lr({"defaults": ["_self_", {"opt@_global_": "sgd"}]})
+    with pytest.raises(ValueError, match=r"not in the cell where opt@_global_=nolr"):
+        workflow.run(
+            working_dir=wd.as_posix(),
+            **{"opt@_global_": multirun(["sgd", "nolr"])},
+        )
+    assert not wd.exists()
 
 
 class _EncoderDepth(MultiRunMetricsWorkflow):

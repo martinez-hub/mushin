@@ -1766,10 +1766,18 @@ def _cfg_missing_or_none(cfg, key: str, groups: Collection[str] | None = None) -
     other appended, as it was before the field and key look-ups above,
     which took the `+` away from a group named like a required field, a
     default_factory or a dict's key.
+
+    A group at a package (``opt@_global_``) is looked up by its group, and
+    overridden only where the defaults list names the group at that same
+    package, the one entry Hydra's override matches: looked up whole, the
+    key named no group, so it took `+` over the list's ``opt@_global_:
+    sgd``, which Hydra refuses ("Multiple values for opt@_global_"), and
+    run() refused a parameter its options give, as none composed.
     """
     if "." not in key:
-        if key in groups if groups is not None else _names_config_group(key):
-            return not _defaults_name_group(cfg, key)
+        group, at, package = key.partition("@")
+        if group in groups if groups is not None else _names_config_group(group):
+            return not _defaults_name_group(cfg, group, package if at else None)
         if isinstance(cfg, Mapping):
             return key not in cfg.keys() or _holds_none(cfg, key)
         if dataclasses.is_dataclass(cfg):
@@ -1885,7 +1893,7 @@ def _primary_defaults(cfg: Any) -> list[Any]:
     return list(defaults)
 
 
-def _defaults_name_group(cfg: Any, group: str) -> bool:
+def _defaults_name_group(cfg: Any, group: str, package: str | None = None) -> bool:
     """Whether the defaults list of the primary config ``cfg``
     (`_primary_defaults`) names the config group ``group``: whether a dict
     entry's key is the group (``{"model": "small"}``, ``{"model": None}``),
@@ -1894,13 +1902,20 @@ def _defaults_name_group(cfg: Any, group: str) -> bool:
     Hydra loads ``"model/small"`` as a config, which ``model=big`` does not
     override ("No match in the defaults list") and ``+model=big`` adds the
     group beside. A nested group's key (``"model/encoder"``) is not
-    ``model``."""
+    ``model``.
+
+    Given a ``package`` (an override's ``model@foo``), only an entry at that
+    package counts (``{"model@foo": ...}``): Hydra's ``model@foo=big``
+    overrides that entry and no other ("Could not override 'model@foo'"
+    over ``{"model": ...}``), and ``+model@foo=big`` adds the group at
+    ``foo`` beside any other."""
     for entry in _primary_defaults(cfg):
         for key in entry if isinstance(entry, Mapping) else ():
             text = str(key).strip()
             while text.startswith(("override ", "optional ")):
                 text = text.split(" ", 1)[1].lstrip()
-            if text.lstrip("/").split("@", 1)[0] == group:
+            name, at, at_package = text.lstrip("/").partition("@")
+            if name == group and (package is None or (at and at_package == package)):
                 return True
     return False
 
