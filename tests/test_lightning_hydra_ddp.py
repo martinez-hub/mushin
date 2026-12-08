@@ -12,6 +12,7 @@ so the CPU run checks the same launch, reattach and teardown.
 """
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -966,6 +967,96 @@ def test_a_stages_end_hooks_run_on_every_rank_in_its_group(hook):
             ) == "fit"
 
 
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+def test_a_child_rank_destroys_its_group_before_it_exits():
+    """A rank HydraDDP starts destroys its process group as its stage
+    returns, after the stage's end hooks, whose collective still runs on
+    every rank: its group is gone by the time its process exits. One left
+    to the interpreter's shutdown can abort the rank or keep it from
+    exiting (`launchers._destroy_rank_group`), which fails a stage that
+    ended.
+
+    Regression: unreleased: rank 1 exited with its group alive, and on
+    torch 2.4 with Python 3.11 aborted at exit now and then ("terminate
+    called without an active exception", exit code -6)."""
+    from _ddp_tasks import RecordsItsGroupAtExit
+
+    Config = make_config(
+        trainer=_rank_trainer(
+            [builds(RecordsItsGroupAtExit)], max_epochs=1, fast_dev_run=True
+        ),
+        module=builds(SimpleLightningModule),
+    )
+    job = launch(Config, task_fits, **version_base_kwargs(VERSION_BASE_DEFAULT))
+    assert job.return_value == [0]
+    out = _output_dir(job)
+    for rank in (0, 1):
+        gathered = (out / f"gathered_rank{rank}.txt").read_text(encoding="utf-8")
+        assert gathered == "[[0.0], [1.0]]"
+    at_exit = (out / "group_at_exit_rank1.txt").read_text(encoding="utf-8")
+    assert at_exit == "False"
+
+
+@pytest.mark.skipif(
+    not Path("/proc/self/task").is_dir(),
+    reason="reads this process's threads from /proc (Linux)",
+)
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_child_ranks_task_ends_its_groups_threads(tmp_path):
+    """`_pl_main.task`, a child rank's entry point, destroys the process
+    group once its stage returns, and the destroy joins every thread the
+    group started, though the Trainer that ran a DDP fit on it is still
+    alive: none is left to free a tensor as the interpreter shuts down
+    (`launchers._destroy_rank_group`). That holds only while nothing but
+    torch's own tables holds the group (Lightning unwraps DDP's module in
+    its teardown), which this pins on the installed torch and Lightning,
+    their floors among them."""
+    import torch.distributed as dist
+
+    def threads() -> set[str]:
+        return set(os.listdir("/proc/self/task"))
+
+    # Lightning's launcher sets these for the ranks it would start.
+    environ = dict(os.environ)
+    before = threads()
+    store = f"file://{(tmp_path / 'store').as_posix()}"
+    dist.init_process_group("gloo", init_method=store, rank=0, world_size=1)
+    try:
+        group = threads() - before
+        assert group, "the gloo group started no thread of its own"
+        trainer = Trainer(
+            accelerator="cpu",
+            devices=1,
+            strategy="ddp",
+            fast_dev_run=True,
+            logger=False,
+            enable_checkpointing=False,
+            enable_progress_bar=False,
+            enable_model_summary=False,
+            default_root_dir=str(tmp_path),
+        )
+        pl_main_task(trainer, SimpleLightningModule())
+        assert not dist.is_initialized()
+        # A joined thread can still be listed for a moment: as a thread
+        # exits, Linux wakes `pthread_join` when it clears the thread's id,
+        # and takes the thread off /proc/self/task only later, which a busy
+        # CPU can delay. An immediate check saw the transport's loop thread,
+        # joined last, there (#529's min-versions run, four workers on four
+        # CPUs). A thread the destroy left running stays listed, so the wait
+        # keeps the check's power.
+        deadline = time.monotonic() + 10
+        while group & threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not group & threads()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        os.environ.clear()
+        os.environ.update(environ)
+
+
 class _FitsOnTwoRanks(MultiRunMetricsWorkflow):
     @staticmethod
     def task(trainer, module, seed):
@@ -1142,8 +1233,8 @@ def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
     all-reduce. The collective fails rather than hang: over gloo, once the
     rank's process is gone (at once over its TCP transport, at the
     strategy's `timeout` over libuv's, `FORMS_WITHIN` here), and over NCCL because
-    mushin's observer aborts rank 0's communicators (torch 2.7 and later;
-    the GPU check, as runbook T1 says). Cell 0 is recorded failed, the driver goes
+    mushin's observer aborts rank 0's communicators (the GPU check, as
+    runbook T1 says). Cell 0 is recorded failed, the driver goes
     on, and cell 1 runs and completes.
 
     Regression: unreleased (found in review): Lightning's observer SIGKILLed
@@ -1161,30 +1252,3 @@ def test_a_rank_that_fails_while_rank_0_waits_in_a_collective_fails_its_cell(
     val = wf.to_xarray()["val"].values.tolist()
     assert np.isnan(val[0]) and val[1] == 1.0
     assert not torch.distributed.is_initialized()
-
-
-def test_a_torch_without_a_public_nccl_abort_is_said_once(tmp_path, monkeypatch):
-    """On a torch with no public `ProcessGroup.abort` (before 2.7), over
-    NCCL, rank 0 says once per process, as its first stage starts, that a
-    rank failing while it waits in an NCCL collective is bounded only by
-    NCCL's timeout, and what lifts it: not for each stage, nor each cell of
-    a sweep run in the driver's process. (NCCL is stood in for here: the
-    ranks run over gloo, and the check says its group is NCCL with no
-    abort.)"""
-    import warnings
-
-    import mushin.lightning.launchers as L
-
-    monkeypatch.setattr(L, "_nccl_without_public_abort", lambda: True)
-    monkeypatch.setattr(L, "_WARNED_NO_NCCL_ABORT", False)
-    trainer = _rank_trainer([], max_epochs=1, fast_dev_run=True)
-    wf = _FitsOnTwoRanks(
-        make_config(trainer=trainer, module=builds(SimpleLightningModule))
-    )
-    with warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("always")
-        wf.run(seed=multirun([0, 1]), working_dir=str(tmp_path / "sweep"))
-    said = [str(w.message) for w in seen if "ProcessGroup.abort" in str(w.message)]
-    assert len(said) == 1, said
-    assert "torch 2.7" in said[0] and "submitit" in said[0]
-    assert wf.to_xarray()["val"].values.tolist() == [0.0, 1.0]

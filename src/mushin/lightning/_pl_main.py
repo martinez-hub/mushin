@@ -28,6 +28,7 @@ from mushin.lightning.launchers import (
     CKPT_PATH_ENV,
     WEIGHTS_ONLY_ENV,
     _append_atomically,
+    _destroy_rank_group,
     _ReportStageFailure,
 )
 
@@ -74,6 +75,12 @@ def task(
     else:
         log.info(f"Rank {pl_local_rank}: Launched subprocess using Training.fit")
         trainer.fit(module, datamodule=datamodule, **stage)
+    # The stage has returned, its end hooks with it: destroy this rank's
+    # process group now, while the interpreter runs, not at its exit, where
+    # the group's threads can abort or hang the rank (`_destroy_rank_group`).
+    # Not when the stage raised (above): a destroy then could wait on a
+    # collective a dead peer never finishes.
+    _destroy_rank_group()
 
 
 # On Hydra 1.4, which deprecates version_base, it is not passed (as in run()).
