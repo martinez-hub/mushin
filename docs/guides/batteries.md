@@ -29,9 +29,8 @@ from mushin.benchmark import list_tasks
 list_tasks()  # {name: description} for every registered task
 ```
 
-Every battery flows through the same [`compare`](compare.md) / [`Study`](study.md)
-machinery: the same pairwise significance tests, Holm correction, and the
-resilient [`IncompleteSweepError`](resilience.md) resume path. Pass the task name
+Every battery flows through the same [`compare`](compare.md)
+machinery: the same pairwise significance tests and Holm correction. Pass the task name
 as `task="<name>"`; mushin runs each model over your `data` loader (which yields
 `(x, y)` batches), calls `predict_fn(model, x)`, updates the battery's metrics
 against `y`, and returns a `BenchmarkResult` with `.summary()`, `.comparisons`,
@@ -164,11 +163,13 @@ is trustworthy precisely **because** each method carries real variance across
 seeds: had a method scored the same on every seed (a deterministic model that
 ignores the seed), `compare` would warn, and had both methods done so, it
 would mask their comparison rather than treat the duplicated points as
-independent samples:
-the same guard the [LLM path](llm.md#seeds-and-stochasticity) uses. This is also why the seed grid
-matters for resilience: a long real sweep can lose individual `(method, seed)`
-cells to crashes, and mushin resumes from a partial grid via
-[`IncompleteSweepError`](resilience.md) rather than discarding the whole run.
+independent samples: the same guard the
+[LLM path](llm.md#seeds-and-stochasticity) uses. This is also why the seed grid
+matters for resilience: a long real training sweep can lose individual
+`(method, seed)` cells to crashes. Under `on_error="nan"` it records them, a
+comparison of the partial grid raises
+[`IncompleteSweepError`](resilience.md), and `resume=True` runs only the lost
+cells again rather than the whole sweep.
 
 ## Classification
 

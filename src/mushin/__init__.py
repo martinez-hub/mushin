@@ -15,8 +15,9 @@ Main entry points:
   collection or Lightning training.
 - ``mushin.benchmark.compare_methods``: paired, corrected comparisons of methods
   across seeds (needs the ``eval`` extra).
-- ``mushin.Study`` and ``mushin.compare``: train-then-compare, and metric
-  batteries for torch models (need the ``eval`` extra).
+- ``mushin.compare``: metric batteries for torch models (needs the ``eval``
+  extra). ``mushin.Study``, which trains and then compares, is deprecated in
+  0.22 and removed in 0.23.
 
 AI coding agents: run ``python -m mushin guide`` for a usage guide matching this
 version.

@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .._zen import _warn_from_caller
 from ._load import evaluate_checkpoints
 from ._sweep import TrainFn, run_training_sweep
 
@@ -52,12 +53,36 @@ def _fresh_sweep_dir() -> Path:
             return candidate
 
 
+#: Why `Study` warns: it is deprecated in 0.22 and goes in 0.23. It wraps two
+#: steps a user writes in a few lines (a sweep whose task trains and saves the
+#: model of each method and seed, then `compare` on the saved models), and it
+#: reaches into `compare`'s private `_prepare` and the resume fingerprint to
+#: do so.
+DEPRECATION = (
+    "Study is deprecated and will be removed in mushin 0.23: train each method "
+    "for each seed in a mushin sweep whose task saves the model, then call "
+    "mushin.compare on the saved models (the Studies guide, 'Moving off "
+    "Study', shows both steps); to compare checkpoints already trained, call "
+    "mushin.compare({method: [load_fn(path), ...]}, data, ...)."
+)
+
+
 class Study:
     """Run a method x seed training sweep and compare the trained models.
 
     Use the constructor for the full motion (train + compare), or
     ``Study.from_checkpoints`` to compare already-trained checkpoints.
     Nothing runs until `run`.
+
+    Deprecated since 0.22 and removed in 0.23. To train and compare, sweep
+    ``method`` and ``seed`` with a task that trains one model and saves it at
+    a path named by both, then pass the saved models to `mushin.compare` with
+    the evaluation arguments given here; it numbers the seed axis 0, 1, ...,
+    so label it with your seeds by
+    ``result.data = result.data.assign_coords(seed=list(seeds))``. To compare
+    checkpoints already trained, pass the loaded models to `mushin.compare`:
+    ``compare({method: [load_fn(path), ...]}, data, ...)``. The Studies guide
+    shows both.
 
     Parameters
     ----------
@@ -131,6 +156,12 @@ class Study:
     working_dir : str or None
         The directory of the training sweep, resolved, once `run` starts
         training.
+
+    Warns
+    -----
+    DeprecationWarning
+        When an instance is made, by the constructor or by
+        ``from_checkpoints``.
     """
 
     def __init__(
@@ -154,6 +185,9 @@ class Study:
         resume: bool = False,
         capture_env: bool = False,
     ):
+        # Here and not in `run`: an instance is made only to run it, and
+        # `from_checkpoints` makes one through here, so it warns once too.
+        _warn_from_caller(DEPRECATION, DeprecationWarning)
         # `methods` and `seeds` are both None for `from_checkpoints`, which
         # evaluates the checkpoints it is given instead of training. Training
         # needs seeds: `list(seeds)` raises TypeError here for `seeds=None`.

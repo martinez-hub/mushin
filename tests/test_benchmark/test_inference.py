@@ -824,15 +824,22 @@ def _read_by_each_entry_point(value):
     def score_of(result, var="score"):
         return float(result.data[var].values[0, 0])  # method "a", seed 0
 
+    def llms(*args, **kwargs):
+        # In the call, which `_within` may make on another thread: every
+        # warning but compare_llms' own deprecation (0.22) stays an error.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", r"mushin\.llm\.compare_llms is deprecated", DeprecationWarning
+            )
+            return compare_llms(*args, **kwargs)
+
     calls = {
         "battery": lambda: expand_metric_value("m", value)["m"],
         "callable": lambda: score_of(
-            compare_llms(
-                {"a": system}, ["q"], lambda o, r: value, seeds=[0], item_bootstrap=0
-            )
+            llms({"a": system}, ["q"], lambda o, r: value, seeds=[0], item_bootstrap=0)
         ),
         "torchmetrics": lambda: score_of(
-            compare_llms({"a": system}, ["q"], Computes(), seeds=[0], item_bootstrap=0),
+            llms({"a": system}, ["q"], Computes(), seeds=[0], item_bootstrap=0),
             "computes",
         ),
         "scores": lambda: score_of(

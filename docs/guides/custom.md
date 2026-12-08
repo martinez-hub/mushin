@@ -7,10 +7,10 @@
 
 mushin's metric batteries and prediction logic are fully replaceable.
 
-!!! note "`compare` and `Study` both take them"
-    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**,
-    and `Study` (and `Study.from_checkpoints`) take them too and forward them
-    to `compare`. To reuse one evaluation across calls, pass a `Task` object
+!!! note "`compare` takes them"
+    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**
+    (the deprecated `Study` and `Study.from_checkpoints` forward them to
+    it). To reuse one evaluation across calls, pass a `Task` object
     (or a registered task name) as `task=` instead: its
     `battery`/`predict_fn`/`prob_metrics` are honored. See
     [Define a reusable task](#define-a-reusable-task) below.
@@ -237,7 +237,7 @@ register_task("audio_metrics", audio_task)
 result = compare({"demucs": demucs_seeds}, data=val_loader, task="audio_metrics")
 ```
 
-`Study(task=audio_task)` takes it too. Give a registered task a name of your
+Give a registered task a name of your
 own: until 0.23 the built-in tasks hold `"audio"`, `"detection"`,
 `"retrieval"` and `"image_quality"`, and `register_task` refuses a taken name
 without `overwrite=True`.

@@ -3,7 +3,8 @@
 """What 0.22 deprecates warns where it is used, says what to use instead, and
 keeps working until 0.23 removes it: the detection, image quality, audio and
 retrieval batteries (with their built-in tasks), the battery names on the
-top-level namespace, the tuners, `RobustnessCurve` and the MCP server.
+top-level namespace, the tuners, `RobustnessCurve`, the MCP server, `Study`,
+and `mushin.llm.compare_llms` with the aliases that type its arguments.
 
 Each warning is a DeprecationWarning attributed to the caller's own line,
 which Python shows by default in a script or notebook."""
@@ -301,3 +302,218 @@ def test_the_console_script_says_it_once_on_stderr(monkeypatch, capsys):
     assert captured.out == ""
     assert captured.err.count("DEPRECATION: mushin's MCP server") == 1
     assert REMOVAL in captured.err
+
+
+# --- Study ---------------------------------------------------------------------
+
+
+def test_study_warns_once_when_made_and_says_what_to_use():
+    import torch
+
+    import mushin
+    from _study_checkpoints import loader, save_models
+    from mushin import Study
+
+    def load(path):
+        return torch.load(path, weights_only=False)
+
+    with pytest.warns(DeprecationWarning, match=r"^Study is deprecated") as rec:
+        Study({"m": lambda seed: "x"}, load, [0], loader(), num_classes=3)
+    assert len(_ours(rec)) == 1
+    assert rec[0].filename == __file__
+    message = str(rec[0].message)
+    assert REMOVAL in message
+    assert "then call mushin.compare on the saved models" in message
+    assert "mushin.compare({method: [load_fn(path), ...]}" in message
+    # from_checkpoints makes its Study through the constructor: one warning,
+    # from the line that called from_checkpoints.
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        Study.from_checkpoints(
+            save_models(_tmp(), ["a", "b"]), load, loader(), num_classes=3
+        )
+    ours = _ours(rec)
+    assert len(ours) == 1, [str(w.message) for w in ours]
+    assert ours[0].filename == __file__
+    # Deprecated, not moved: still listed, and reading the name says nothing.
+    assert "Study" in mushin.__all__
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        assert mushin.Study is Study
+    assert not _ours(rec)
+
+
+def _tmp():
+    import tempfile
+    from pathlib import Path
+
+    return Path(tempfile.mkdtemp())
+
+
+def test_compare_on_the_loaded_checkpoints_is_what_from_checkpoints_gave(tmp_path):
+    """The message's advice for checkpoints already trained: compare on the
+    loaded models gives the result Study.from_checkpoints(...).run() gave."""
+    import pandas as pd
+    import torch
+    import xarray as xr
+
+    from _study_checkpoints import loader, save_models
+    from mushin import Study
+    from mushin.benchmark import compare
+
+    def load(path):
+        return torch.load(path, weights_only=False)
+
+    checkpoints = save_models(tmp_path, ["a", "b"], n_seeds=3)
+    with pytest.warns(DeprecationWarning):
+        old = Study.from_checkpoints(checkpoints, load, loader(), num_classes=3)
+    expected = old.run()
+    got = compare(
+        {m: [load(p) for p in paths] for m, paths in checkpoints.items()},
+        loader(),
+        num_classes=3,
+    )
+    xr.testing.assert_equal(got.data, expected.data)
+    pd.testing.assert_frame_equal(got.comparisons, expected.comparisons)
+
+
+# --- compare_llms and its argument types -----------------------------------------
+
+
+def _systems():
+    """Two fake systems whose scores vary by seed, so both axes have a
+    sampling distribution to compare."""
+    import random
+
+    def careful(inputs, seed):
+        rng = random.Random(seed)
+        return [str(x if rng.random() < 0.9 else -1) for x in inputs]
+
+    def sloppy(inputs, seed):
+        rng = random.Random(1000 + seed)
+        return [str(x if rng.random() < 0.6 else -1) for x in inputs]
+
+    return {"careful": careful, "sloppy": sloppy}
+
+
+def _exact(output, reference):
+    return float(output == reference)
+
+
+def _near(output, reference):
+    """A fractional score, so a run's mean is not exact in floating point."""
+    return 1 / (1 + abs(int(output) - int(reference)))
+
+
+def test_compare_llms_warns_on_every_call_from_the_callers_line():
+    from mushin import llm
+
+    data = [{"input": i, "reference": str(i)} for i in range(6)]
+    for _ in range(2):  # every call: no once-per-process registry hides one
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            llm.compare_llms(_systems(), data, _exact, seeds=[0, 1, 2])
+        ours = _ours(rec)
+        assert len(ours) == 1, [str(w.message) for w in ours]
+        assert ours[0].category is DeprecationWarning
+        assert ours[0].filename == __file__
+        message = str(ours[0].message)
+        assert message.startswith("mushin.llm.compare_llms is deprecated")
+        assert "mushin.llm.compare_scores" in message
+    # Deprecated, not moved: still listed. What stays says nothing.
+    assert "compare_llms" in llm.__all__
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        llm.compare_scores({"a": [1.0, 0.0, 1.0], "b": [0.0, 0.0, 1.0]})
+        judge = llm.llm_judge(lambda prompt, seed: "Score: 0.75", "Rate 0-1.")
+        assert judge("an answer", "a reference") == 0.75
+    assert not _ours(rec)
+
+
+def test_compare_llms_warns_before_it_checks_or_calls_anything():
+    """The warning comes first, so a call that fails still says it."""
+    from mushin.llm import compare_llms
+
+    with pytest.warns(DeprecationWarning, match=r"^mushin\.llm\.compare_llms"):
+        with pytest.raises(ValueError, match="`systems` is empty"):
+            compare_llms({}, [], _exact)
+
+
+def test_compare_scores_over_the_same_items_is_what_compare_llms_gave():
+    """The message's advice: score each item, and compare_scores over the
+    (seed, item) scores gives the comparison compare_llms gave, on both axes,
+    once its seed axis is labelled with the seeds (it numbers them 0, 1, ...)
+    and up to rounding in the means (np.mean sums pairwise, compare_llms
+    summed in order). Seeds other than 0..n-1 and fractional scores, so
+    neither difference can pass unseen."""
+    import pandas as pd
+    import xarray as xr
+
+    from mushin.llm import compare_llms, compare_scores
+
+    data = [{"input": i, "reference": str(i)} for i in range(24)]
+    seeds = [3, 7, 11, 19]
+    with pytest.warns(DeprecationWarning):
+        old = compare_llms(_systems(), data, _near, seeds=seeds, test="welch")
+    inputs = [ex["input"] for ex in data]
+    refs = [ex["reference"] for ex in data]
+    scores = {
+        name: [
+            [_near(o, r) for o, r in zip(system(inputs, seed), refs, strict=True)]
+            for seed in seeds
+        ]
+        for name, system in _systems().items()
+    }
+    new = compare_scores(scores, test="welch")
+    # A real comparison on both axes, not a masked or degenerate one.
+    assert not old.comparisons[["p_value", "item_p"]].isna().any().any()
+    assert list(new.data["seed"].values) == [0, 1, 2, 3]
+    new.data = new.data.assign_coords(seed=seeds)
+    pd.testing.assert_frame_equal(
+        new.comparisons, old.comparisons, check_exact=False, rtol=1e-12
+    )
+    xr.testing.assert_allclose(new.data, old.data, rtol=1e-12)
+
+
+@pytest.mark.parametrize("name", ["System", "Metric", "Example"])
+def test_an_alias_compare_llms_takes_warns_on_every_read(name):
+    import mushin.llm
+    from mushin.llm import _types
+
+    for _ in range(2):  # not cached, so the next read warns too
+        with pytest.warns(
+            DeprecationWarning, match=rf"^mushin\.llm\.{name} is deprecated"
+        ) as rec:
+            value = getattr(mushin.llm, name)
+        assert rec[0].filename == __file__
+        assert REMOVAL in str(rec[0].message)
+        assert value is getattr(_types, name)
+    assert name not in vars(mushin.llm)
+    assert name not in mushin.llm.__all__
+    assert name not in dir(mushin.llm)
+    namespace: dict = {}
+    with pytest.warns(DeprecationWarning, match=rf"^mushin\.llm\.{name}"):
+        exec(f"from mushin.llm import {name}", namespace)
+    assert namespace[name] is getattr(_types, name)
+
+
+def test_an_unknown_name_on_mushin_llm_is_still_an_attribute_error():
+    import mushin.llm
+
+    with pytest.raises(AttributeError, match="has no attribute 'Systems'"):
+        mushin.llm.Systems  # noqa: B018 - the read is the test
+    assert not hasattr(mushin.llm, "Systems")
+
+
+def test_reading_mushin_llm_whole_says_nothing_deprecated():
+    """help(mushin.llm), inspect and a star-import read every listed name:
+    none of them is a deprecated alias, and compare_llms warns only when
+    called."""
+    import mushin.llm
+
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        pydoc.render_doc(mushin.llm)
+        inspect.getmembers(mushin.llm)
+        exec("from mushin.llm import *", {})
+    assert not _ours(rec), [str(w.message) for w in _ours(rec)]

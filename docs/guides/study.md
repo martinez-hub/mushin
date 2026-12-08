@@ -1,5 +1,12 @@
 # Studies
 
+!!! warning "Deprecated in 0.22, removed in 0.23"
+    `Study` warns with a `DeprecationWarning` when one is made, and is removed
+    in mushin 0.23. It runs two steps you can write in a few lines: a sweep
+    that trains each method for each seed, then `mushin.compare` on the
+    trained models. [Moving off Study](#moving-off-study) shows them; they give
+    the same `BenchmarkResult`.
+
 !!! note "Requires the `eval` extra"
     `Study` builds on `compare`, mushin's optional evaluation layer:
     `pip install "mushin-py[eval]"`. See [Installation](../install.md#optional-extras).
@@ -9,8 +16,74 @@ define your training functions once, specify seeds and evaluation data, and get
 back a `BenchmarkResult`: no intermediate bookkeeping, no manual checkpoint
 management.
 
-> **Prefer to follow along?** [Notebook 03: Studies](../notebooks/03_study.ipynb)
-> runs a full `Study` (train + compare) end to end with outputs and a plot.
+## Moving off Study
+
+[`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py)
+runs both steps on synthetic data, and the test suite checks that it gives the
+result a `Study` of the same models gives. First, a sweep whose task trains one
+model and saves it at a path named by its method and seed:
+
+```python
+--8<--
+examples/train_then_compare.py:train
+--8<--
+```
+
+Then run the sweep and pass the saved models to `mushin.compare`, with the
+evaluation arguments you gave `Study` (`task`, `num_classes`, `test` and the
+rest; the defaults are the same):
+
+```python
+--8<--
+examples/train_then_compare.py:lazy
+examples/train_then_compare.py:run
+--8<--
+```
+
+`LoadedOnAccess` loads each model only when `compare` reaches it, as `Study`
+did, so one model is in memory at a time; a list of loaded models works too.
+The sweep is an ordinary one: `on_error="nan"`, `resume=True` and
+`capture_env=True` work on it as they did on a `Study`'s training (`run`
+passes them to the sweep), and `run` raises `IncompleteSweepError` while a
+training run is missing rather than compare the methods on the seeds that
+trained, as `Study.run` did (see the
+[Resilient & resumable sweeps guide](resilience.md)).
+
+`Study.run` checked the evaluation arguments (the method names, `task`,
+`num_classes`, the test and correction names) before it trained anything;
+`compare` checks them when it is called, after training. If it refuses one,
+fix it and call `run` again with `resume=True`: every model is saved, so the
+sweep trains none of them again. `compare` also numbers each method's models
+`0, 1, ...` on its `seed` axis, where `Study` labelled them with the seeds, so
+`run` relabels them.
+
+To compare checkpoints you already have, in place of
+`Study.from_checkpoints(checkpoints, load_fn, data, ...).run()`, call
+`compare` on them:
+
+```python
+from mushin import compare
+
+result = compare(
+    {
+        method: [load_fn(path) for path in paths]
+        for method, paths in checkpoints.items()
+    },
+    data,
+    num_classes=10,
+)
+```
+
+This loads every model first; a `LoadedOnAccess` of each method's paths, as
+above, loads one at a time.
+
+If your task can score its model itself, it needs no checkpoint at all: return
+the metrics from the sweep's task, with the methods swept as `method`, and
+compare them with `mushin.benchmark.compare_methods(ds)` on the dataset the
+sweep returns, as [From exploration to a paper](exploration-to-paper.md) does.
+
+> **Prefer to follow along?** [Notebook 03: Train, then compare](../notebooks/03_study.ipynb)
+> runs both steps end to end with outputs and a plot.
 
 ## Full motion: train + compare
 

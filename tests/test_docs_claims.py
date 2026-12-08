@@ -960,3 +960,30 @@ def test_the_guides_progress_command_runs_before_during_and_after_a_run(tmp_path
     started, finished = poll().strip("()").split(", ")
     assert re.fullmatch(r"'\d{4}-\d{2}-\d{2}T[\d:.+]+'", started), started
     assert finished == "True"
+
+
+def test_the_resilience_guides_training_recipe_runs_on_the_example(
+    tmp_path, monkeypatch
+):
+    """The resilience guide's "Training runs, then compare" recipe, run as
+    written with `train` from the example the Studies guide shows (as the
+    guide says to): every run trains, and each model is saved.
+
+    Regression: unreleased (found in review): the recipe swept methods the
+    example does not define, so every run failed. It is here, not with the
+    example's other tests, because the docs job runs this file on every PR."""
+    from train_then_compare import train
+
+    page = ROOT / "docs" / "guides" / "resilience.md"
+    text = page.read_text(encoding="utf-8")
+    section = text.split("## Training runs, then compare", 1)[1]
+    block = section.split("```python\n", 1)[1].split("\n```", 1)[0]
+    placeholder = '"/abs/path/to/checkpoints"'
+    assert placeholder in block
+    checkpoints = tmp_path / "checkpoints"
+    block = block.replace(placeholder, repr(str(checkpoints)))
+    monkeypatch.chdir(tmp_path)
+    exec(compile(block, str(page), "exec"), {"train": train})
+    assert train.workflow.is_complete
+    saved = sorted(p.name for p in checkpoints.iterdir())
+    assert saved == [f"{m}_seed{s}.pt" for m in ("linear", "mlp") for s in (0, 1, 2)]
