@@ -4,7 +4,8 @@
 
 One test per bug fixed in ``mushin.benchmark``'s statistics: the effect sizes,
 the corrections, ``to_dataset``, the underpowered-test warning, the
-incompleteness guard, constant-method masking, ``allow_incomplete`` and
+incompleteness guard, constant-method masking, the rank tests' ties,
+``allow_incomplete`` and
 ``BenchmarkResult.summary``. Each quantifies over the inputs the bug lived in
 and asserts the invariant its fix restored; the originally reported input is
 pinned with ``@example``. The ``compare`` facades, the LLM layer and ``Study``
@@ -27,6 +28,7 @@ import pytest
 import xarray as xr
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
+from scipy import stats
 
 from mushin.benchmark import (
     BenchmarkResult,
@@ -36,6 +38,9 @@ from mushin.benchmark import (
 from mushin.benchmark._aggregate import to_dataset
 from mushin.benchmark._stats import (
     _CORRECTIONS,
+    _best_case_p,
+    _mannwhitney_p,
+    _wilcoxon_p,
     available_corrections,
     available_tests,
     cohens_d,
@@ -101,7 +106,10 @@ def _best_case(n_methods: int, n_seeds: int, masked=()) -> np.ndarray:
     """Scores as separated as a rank test can see: every pair's paired
     differences are distinct and of one sign (Wilcoxon's exact floor), and the
     methods' ranges do not overlap (Mann-Whitney's). A masked method is constant
-    across seeds, so ``compare_methods`` takes its pairs out of the family."""
+    across seeds, at a score that keeps its range apart from the others': its
+    pair with another masked method leaves the family, and its pairs with the
+    varying ones reach the same floor (Mann-Whitney's only with the constant
+    group's ties counted exactly)."""
     i = np.arange(n_methods, dtype=float)[:, None]
     s = np.arange(n_seeds, dtype=float)[None, :]
     scores = i * 1000.0 + (s + 1.0) * (i + 1.0)
@@ -334,15 +342,22 @@ def _family_dataset(k, n, masks) -> xr.Dataset:
 @example(case=("wilcoxon", 4, 7, "bonferroni", 0.05, {"acc": set()}))
 @example(case=("wilcoxon", 2, 5, "holm", 0.0625, {"acc": set()}))
 @example(case=("wilcoxon", 3, 6, "holm", 0.05, {"acc": {0}, "loss": set()}))
+@example(case=("wilcoxon", 4, 5, "holm", 0.05, {"acc": {0, 2}}))
+@example(case=("mannwhitney", 2, 2, "holm", 1 / 3, {"acc": {0}}))
+@example(case=("mannwhitney", 2, 9, "holm", 3e-4, {"acc": {0}}))
 def test_the_underpowered_warning_holds_for_exactly_the_metrics_no_pair_can_win(case):
     """On perfectly separated methods, the "cannot reach alpha" warning covers
     a metric (by name, or every metric when unscoped) exactly when no pair of
     that metric is significant after the correction over that metric's own
-    family of pairs (a method masked as constant leaves the family).
+    family of pairs (a pair of two constant methods leaves the family).
 
     Regression: 0.17.0 (5d9ccc4, #269): the warning judged a single pair, so it
     stayed silent at 6 Wilcoxon seeds with 3 methods under Holm, where no pair
-    can be significant; and a best case landing exactly on alpha did not warn."""
+    can be significant; and a best case landing exactly on alpha did not warn.
+    And once a constant method was tested against a varying one, scipy's
+    Mann-Whitney took its normal approximation on the constant group's ties:
+    p = 0.22 at 2 seeds, below the floor of 1/3 the warning named, and at 9
+    seeds the tie correction went below the approximate floor."""
     test, k, n, correction, alpha, masks = case
     ds = _family_dataset(k, n, masks)
     df, messages = _with_warnings(
@@ -464,46 +479,52 @@ def test_the_recorded_missing_cells_are_counted_as_cells_in_any_vintage(
 # --- Constant (zero-variance) methods -----------------------------------------
 
 
-def _assert_masked_as_if_dropped(ds: xr.Dataset, masked: set[str], **kwargs) -> None:
-    """Every pair with a masked method is NaN and not significant, and every
-    other pair, its corrected p-value included, is what comparing the dataset
-    without the masked methods gives."""
+def _assert_only_constant_pairs_masked(
+    ds: xr.Dataset, constant: set[str], **kwargs
+) -> None:
+    """Every pair of two ``constant`` methods is NaN and not significant; every
+    other pair is tested as it would be alone, and corrected over the pairs
+    tested (a NaN pair leaves the family)."""
     full = _quietly(compare_methods, ds, **kwargs)
-    kept = [str(m) for m in ds["method"].values if str(m) not in masked]
-    rest = (
-        _quietly(compare_methods, ds.sel({"method": kept}), **kwargs)
-        if len(kept) > 1
-        else None
-    )
+    correct = _CORRECTIONS[kwargs.get("correction", "holm")]
+    tested = []
     for row in full.itertuples(index=False):
-        if row.method_a in masked or row.method_b in masked:
+        if row.method_a in constant and row.method_b in constant:
             assert math.isnan(row.p_value), row
             assert math.isnan(row.p_corrected), row
             assert math.isnan(row.effect_size), row
             assert not row.significant, row
             continue
-        ref = _row(rest, row.method_a, row.method_b, row.metric)
-        for col in ("mean_diff", "effect_size", "p_value", "p_corrected"):
+        pair = ds.sel({"method": [row.method_a, row.method_b]})
+        ref = _row(
+            _quietly(compare_methods, pair, **kwargs), row.method_a, row.method_b
+        )
+        for col in ("mean_diff", "effect_size", "p_value"):
             assert _same(getattr(row, col), float(ref[col])), (col, row, ref)
-        assert row.significant == ref["significant"]
+        tested.append(row)
+    pvalues = [row.p_value for row in tested]
+    expected = correct(pvalues) if len(pvalues) > 1 else pvalues
+    for row, pc in zip(tested, expected, strict=True):
+        assert _same(row.p_corrected, float(pc)), (row, pc)
+        assert row.significant == (pc < kwargs.get("alpha", 0.05)), row
 
 
 @st.composite
 def _with_constant_methods(draw):
-    """``(values, masked)``: k methods over n seeds of small integer scores,
-    the ``masked`` ones constant across seeds and every other one varying."""
+    """``(values, constant)``: k methods over n seeds of small integer scores,
+    the ``constant`` ones constant across seeds and every other one varying."""
     k = draw(st.integers(2, 5))
     n = draw(st.integers(3, 8))
-    masked = draw(st.sets(st.integers(0, k - 1), min_size=1))
+    constant = draw(st.sets(st.integers(0, k - 1), min_size=1))
     rows = []
     for i in range(k):
-        if i in masked:
+        if i in constant:
             rows.append([draw(st.integers(0, 20))] * n)
         else:
             row = draw(st.lists(st.integers(0, 20), min_size=n, max_size=n))
             assume(len(set(row)) > 1)
             rows.append(row)
-    return np.array(rows, dtype=float), {f"m{i}" for i in masked}
+    return np.array(rows, dtype=float), {f"m{i}" for i in constant}
 
 
 @settings(deadline=None)
@@ -517,35 +538,48 @@ def _with_constant_methods(draw):
     test="welch",
     correction="holm",
 )
-def test_a_method_constant_across_seeds_is_masked_as_if_it_were_absent(
-    case, test, correction
-):
-    """A method with the same score at every seed has no sampling distribution:
-    its pairs are NaN and never significant, and the other pairs are tested and
-    corrected exactly as if it were not in the comparison.
+@example(
+    case=(np.array([[5, 5, 5], [7, 7, 7], [2, 4, 9]], dtype=float), {"m0", "m1"}),
+    test="mannwhitney",
+    correction="holm",
+)
+def test_only_a_pair_of_constant_methods_is_masked(case, test, correction):
+    """A method with the same score at every seed has no sampling distribution,
+    but its pair with a varying method has one (the paired differences, or the
+    other group, vary). So only a pair of two constant methods is NaN and never
+    significant; every other pair gets the p-value it gets alone, and the
+    correction runs over those pairs only.
 
     Regression: 0.4.0 (cf10162, #49): `compare` ran the test on constant methods,
     reporting catastrophic-cancellation significance (p~1e-32) and counting
-    those pairs in the Holm family."""
-    values, masked = case
-    _assert_masked_as_if_dropped(
-        _dataset(values), masked, test=test, correction=correction
-    )
+    those pairs in the Holm family. Then every pair with a constant method was
+    masked, so a method scoring AUROC 1.0 on every seed could never be found
+    better than one that varies."""
+    values, constant = case
+    ds = _dataset(values)
+    _assert_only_constant_pairs_masked(ds, constant, test=test, correction=correction)
+    full = _quietly(compare_methods, ds, test=test, correction=correction)
+    one_constant = full[
+        full["method_a"].isin(constant) != full["method_b"].isin(constant)
+    ]
+    assert not one_constant["p_value"].isna().any(), one_constant
 
 
 @st.composite
-def _incomplete_with_a_constant_method(draw):
-    """A grid with NaN (missing) cells and one method, ``m0``, constant over
-    the seeds it completed (at least two, with at least one missing). The other
-    methods' scores are distinct across seeds, so none is constant on any
-    subset of them."""
+def _incomplete_with_constant_methods(draw):
+    """A grid with NaN (missing) cells where ``m0`` and ``m1`` are each
+    constant over the seeds they completed (at least two, with at least one
+    missing). The other methods' scores are distinct across seeds, so none is
+    constant on any two of them."""
     k = draw(st.integers(2, 4))
     n = draw(st.integers(3, 8))
-    const = np.full(n, float(draw(st.integers(-20, 20))))
-    holes = draw(st.sets(st.integers(0, n - 1), min_size=1, max_size=n - 2))
-    const[list(holes)] = np.nan
-    rows = [const]
-    for _ in range(k - 1):
+    rows = []
+    for _ in range(2):
+        const = np.full(n, float(draw(st.integers(-20, 20))))
+        holes = draw(st.sets(st.integers(0, n - 1), min_size=1, max_size=n - 2))
+        const[list(holes)] = np.nan
+        rows.append(const)
+    for _ in range(k - 2):
         row = np.array(
             draw(st.lists(st.integers(-50, 50), min_size=n, max_size=n, unique=True)),
             dtype=float,
@@ -558,30 +592,107 @@ def _incomplete_with_a_constant_method(draw):
 
 @settings(deadline=None)
 @given(
-    values=_incomplete_with_a_constant_method(),
+    values=_incomplete_with_constant_methods(),
     test=st.sampled_from(TESTS),
     correction=st.sampled_from(CORRECTIONS),
 )
 @example(
-    values=np.array([[7, 7, np.nan, 7, 7], [1, 9, 4, 2, 8], [3, 5, 6, 0, 11]]),
+    values=np.array(
+        [[7, 7, np.nan, 7, 7], [2, np.nan, 2, 2, 2], [1, 9, 4, 2, 8], [3, 5, 6, 0, 11]]
+    ),
     test="welch",
     correction="holm",
 )
-def test_a_method_constant_over_its_completed_seeds_is_masked_on_a_partial_grid(
-    values, test, correction
-):
+def test_constant_methods_are_judged_on_their_completed_seeds(values, test, correction):
     """On a partial grid compared with ``allow_incomplete=True``, a method
-    constant over the seeds it completed is masked exactly as a constant method
-    is on a complete grid: its pairs are NaN, and the others are corrected as if
-    it were absent.
+    constant over the seeds it completed counts as constant: its pair with
+    another such method is NaN and out of the family, as on a complete grid,
+    and its pairs with the varying methods are tested over the seeds both
+    completed.
 
     Regression: 0.10.1 (2aa2ff1, #147): constancy was judged with the NaN cells
     in, which defeat `allclose`, so a deterministic method leaked into a
     reported significance on the `allow_incomplete` path."""
     ds = _dataset(values, attrs={"mushin_skipped": json.dumps(["seed=2"])})
-    _assert_masked_as_if_dropped(
-        ds, {"m0"}, test=test, correction=correction, allow_incomplete=True
+    _assert_only_constant_pairs_masked(
+        ds, {"m0", "m1"}, test=test, correction=correction, allow_incomplete=True
     )
+
+
+# --- The rank tests' ties --------------------------------------------------------
+
+#: scipy's permutation test over every split (or sign pattern) of the seeds:
+#: the exact p-value, on every supported scipy version.
+EVERY_ARRANGEMENT = stats.PermutationMethod(n_resamples=np.inf)
+#: Small integer scores, so ties are common.
+TIED = st.lists(st.integers(0, 4), min_size=2, max_size=6)
+
+
+@settings(deadline=None)
+@given(a=TIED, b=TIED)
+@example(a=[0, 0], b=[1, 2])
+@example(a=[0, 1, 1], b=[2, 3, 3])
+@example(a=[5] * 6, b=[1, 2, 3, 4, 5, 6])
+def test_mannwhitney_gives_the_exact_p_value_with_ties(a, b):
+    """``mannwhitney``'s p-value is the permutation test's over every split of
+    the pooled seeds, a tie scored at its mid-rank, however the scores tie.
+
+    Regression: scipy's ``mannwhitneyu`` takes its normal approximation on any
+    tie, which at a few seeds is far below the exact value: 0.22 for [0, 0]
+    against [1, 2], where p is 1/3. Once a constant method (tied with itself on
+    every seed) was tested against a varying one, that made a pair significant
+    below the floor the underpowered warning named."""
+    expected = stats.mannwhitneyu(a, b, method=EVERY_ARRANGEMENT).pvalue
+    assert math.isclose(_mannwhitney_p(a, b), expected, rel_tol=1e-12)
+
+
+@settings(deadline=None)
+@given(d=st.lists(st.integers(-3, 3), min_size=2, max_size=7).filter(any))
+@example(d=[4, 3, 2, 1, -1, -2])
+@example(d=[1, -1, 2, -2, 3, 0])
+def test_wilcoxon_gives_the_exact_p_value_with_ties_and_zeros(d):
+    """``wilcoxon``'s p-value is the permutation test's over every sign pattern
+    of the nonzero differences (a zero dropped, scipy's default), a tie scored
+    at its mid-rank, on any scipy version.
+
+    Regression: scipy 1.13, the floor, compared tied ranks with the untied
+    distribution (0.3125 for 4, 3, 2, 1, -1, -2, exactly 0.34375) and took the
+    normal approximation on any zero (0.50 for 1, -1, 2, -2, 3, 0, exactly
+    0.6875); later releases count the sign patterns, so the same scores got
+    another p-value on another scipy."""
+    a = np.asarray(d, dtype=float)
+    b = np.zeros(len(d))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # scipy's notes on zeros and sample size
+        expected = stats.wilcoxon(a, b, method=EVERY_ARRANGEMENT).pvalue
+    assert math.isclose(_wilcoxon_p(a, b), expected, rel_tol=1e-12)
+
+
+@settings(deadline=None)
+@given(
+    test=st.sampled_from(RANK_TESTS),
+    n=st.integers(2, 12),
+    data=st.data(),
+)
+@example(test="mannwhitney", n=2, data=None)
+@example(test="mannwhitney", n=9, data=None)
+def test_no_tie_takes_a_rank_test_below_its_floor(test, n, data):
+    """No scores at ``n`` seeds a method, tied or not, give a rank test a
+    p-value below the floor ``_best_case_p`` reports, which the underpowered
+    warning promises no pair can beat. A method constant across seeds and
+    entirely below the other is the tied case closest to it.
+
+    Regression: on a constant method's ties, scipy's Mann-Whitney gave 0.22 at
+    2 seeds (floor 1/3) and, through its tie correction, 1.6e-4 at 9 (its
+    approximate floor 4.1e-4)."""
+    if data is None:  # the reported case: a constant method below the other
+        a, b = [0.0] * n, [float(i) for i in range(1, n + 1)]
+    else:
+        a = data.draw(st.lists(st.integers(0, 4), min_size=n, max_size=n))
+        b = data.draw(st.lists(st.integers(0, 4), min_size=n, max_size=n))
+        assume(any(x != y for x, y in zip(a, b, strict=True)))
+    p = (_wilcoxon_p if test == "wilcoxon" else _mannwhitney_p)(a, b)
+    assert p >= _best_case_p(test, n)
 
 
 # --- allow_incomplete ---------------------------------------------------------

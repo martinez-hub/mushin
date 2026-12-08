@@ -161,10 +161,11 @@ methods it has nothing to correct, and six metrics tested at once are six
 chances of a false positive, so name the metric you care about in advance (or
 correct across the metrics yourself). The verdict
 is trustworthy precisely **because** each method carries real variance across
-seeds: had a method produced identical scores on every seed (a deterministic
-model that ignores the seed), `compare` would warn and refuse to treat the
-duplicated points as independent samples: the same guard the
-[LLM path](llm.md#seeds-and-stochasticity) uses. This is also why the seed grid
+seeds: had a method scored the same on every seed (a deterministic model that
+ignores the seed), `compare` would warn, and had both methods done so, it
+would mask their comparison rather than treat the duplicated points as
+independent samples:
+the same guard the [LLM path](llm.md#seeds-and-stochasticity) uses. This is also why the seed grid
 matters for resilience: a long real sweep can lose individual `(method, seed)`
 cells to crashes, and mushin resumes from a partial grid via
 [`IncompleteSweepError`](resilience.md) rather than discarding the whole run.
@@ -217,19 +218,23 @@ method    metric     mean   ci_low  ci_high significant_vs_ref
   good    recall 1.000000 1.000000 1.000000
   good     auroc 1.000000 1.000000 1.000000
   good       ece 0.000091 0.000091 0.000091
-   bad  accuracy 0.276042 0.195243 0.356841
-   bad        f1 0.268352 0.221906 0.314797
-   bad precision 0.298513 0.252285 0.344741
-   bad    recall 0.273085 0.206776 0.339394
-   bad     auroc 0.479942 0.387758 0.572127
-   bad       ece 0.212327 0.081076 0.343579
+   bad  accuracy 0.276042 0.195243 0.356841                  *
+   bad        f1 0.268352 0.221906 0.314797                  *
+   bad precision 0.298513 0.252285 0.344741                  *
+   bad    recall 0.273085 0.206776 0.339394                  *
+   bad     auroc 0.479942 0.387758 0.572127                  *
+   bad       ece 0.212327 0.081076 0.343579                  *
 ```
 
 The `good` models memorize the labels (perfect, zero-variance scores); the `bad`
-untrained baselines land near chance. Because `good` is deterministic across
-seeds, `compare` emits a warning and leaves `significant_vs_ref` blank rather
-than reporting a false positive; see the [walkthrough](#walkthrough-comparing-two-classifiers)
-for a version with real seed variance.
+untrained baselines land near chance. `good` scores the same on every seed, so
+`compare` warns that it is deterministic, and its comparison with `bad`
+measures only `bad`'s seed variance: Welch's test then asks whether `bad`'s
+seeds could average `good`'s constant score, and they cannot. Two methods that
+both score the same on every seed have no seed variance to test at all, and
+their comparison is masked (`significant_vs_ref` blank). See the
+[walkthrough](#walkthrough-comparing-two-classifiers) for a version with real
+seed variance on both sides.
 
 ## Segmentation
 
