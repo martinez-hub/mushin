@@ -44,9 +44,6 @@ class SimpleLightningModuleNoData(LightningModule):
         self.log("fit_number_metric", 1.0)
         return loss
 
-    def training_step_end(self, training_step_outputs):
-        return training_step_outputs
-
     def validation_step(self, batch, batch_idx):
         output = self(batch)
         loss = self.loss(batch, output)

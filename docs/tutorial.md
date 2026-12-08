@@ -74,5 +74,5 @@ reference (first method listed) after Holm correction at `alpha=0.05`.
 
 - [Core concepts](concepts.md): the mental model behind mushin
 - [Comparing methods](guides/compare.md): deeper coverage of `compare`
-- [Studies](guides/study.md): combine training and comparison in one call
+- [Studies](guides/study.md): train in a sweep, then compare the trained models (`Study` itself is deprecated)
 - [Understanding the statistics](guides/statistics.md): which test to choose

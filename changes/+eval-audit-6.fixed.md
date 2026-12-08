@@ -1,0 +1,6 @@
+The evaluation layer does what its docs say:
+
+- **`compare_llms` examples may be any mapping.** An `{"input": ..., "reference": ...}` example was read as one only when it was a `dict`. Examples written in a Hydra config (OmegaConf `DictConfig`s), or any other mapping, were taken as bare inputs: the system got the whole mapping and every reference was `None`, so a perfect system scored 0, with no warning.
+- **`classification_battery` applies `ignore_index`.** It accepted the argument and did not apply it, warning that AUROC and ECE could not take it; all six metrics can. `compare(task="classification", ignore_index=...)` now leaves out the samples with that target in every metric, so scores computed with it before change.
+- **`ms_ssim` needs images of at least 176 px per side**, not more than 160 as the `image_quality_battery` docstring, the batteries and custom-task guides and `examples/batteries.py` said: 161 to 175 px raise.
+- **The LLM examples notebook's two demos show what their text says.** "When the two axes disagree" said the item axis was not decisive while its data made it as decisive as the seed axis, and its clustering demo added the group effect to both systems, where it cancels in their difference. Each now uses data with the property it teaches, and labels its interval from the numbers.

@@ -828,11 +828,17 @@ def llm_judge(
     label inside braces is not read. A reply read by its verdict or leading
     number is refused if it mentions a score in any other form. One read by
     its labels is refused unless every mention states the score read. Pass
-    `parse=` for another reply format or scale."""
+    `parse=` for another reply format or scale.
+
+    The metric also takes `seed=`, which it passes to `judge` in place of the
+    `seed` given here: pass each trial's seed when you score a run,
+    `metric(output, reference, seed=seed)`, so a stochastic judge is tied to,
+    and reproducible per, the trial."""
 
     def metric(output: Any, reference: Any, seed: int = seed) -> float:
-        # `seed` defaults to the llm_judge seed; compare_llms overrides it with the
-        # per-trial seed so a stochastic judge is tied to (and reproducible per) run.
+        # `seed` defaults to the llm_judge seed; the caller passes the trial's
+        # seed (compare_llms did), so a stochastic judge is tied to (and
+        # reproducible per) run.
         prompt = template(rubric, output, reference)
         return parse(judge(prompt, seed))
 

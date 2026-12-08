@@ -285,7 +285,7 @@ jobs:
       - name: Register python3 kernel
         run: uv run python -m ipykernel install --user --name python3 --display-name "Python 3"
       - name: Execute example notebooks
-        # --extra eval: notebooks 02/03/05 use compare / Study / LLM eval, which
+        # --extra eval: notebooks 02/03/05 use compare / LLM eval, which
         # live in the eval extra; --extra lightning: notebooks 01-04 import
         # torch; --extra viz for the plotting cells.
         # --extra netcdf: notebook 07 recommends the netCDF4 engine; without it

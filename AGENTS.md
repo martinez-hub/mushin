@@ -11,7 +11,8 @@ breaking them.
 A boilerplate-free sweep engine built on Hydra: decorate an experiment, sweep
 its parameters, and get the results back as a labeled `xarray.Dataset`. The core
 install is that sweep -> dataset path. An optional evaluation layer (`compare`,
-the metric batteries, LLM evaluation, `Study`) lives behind the `eval` extra.
+the metric batteries, LLM evaluation, and the deprecated `Study`) lives behind
+the `eval` extra.
 The PyPI distribution is `mushin-py`; the import name is `mushin`.
 
 mushin launches sweeps through Hydra itself and no longer imports hydra-zen,
@@ -109,8 +110,8 @@ therefore does not cover these, and you should not claim it does.
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning (`tune_batch_size`, `tune_learning_rate`: deprecated in 0.22, removed in 0.23) and GPU packing. |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). The detection, retrieval, image-quality and audio batteries and their built-in tasks are deprecated in 0.22 and removed in 0.23, with the `detection`, `image` and `audio` extras. |
-| `src/mushin/llm/` | `compare_llms`, `compare_scores`, `llm_judge` (`eval` extra). |
-| `src/mushin/study/` | `Study`: a training sweep routed into `compare`. Its features need the `eval` extra, but `import mushin` loads it. |
+| `src/mushin/llm/` | `compare_scores`, `llm_judge` and `compare_llms` (`eval` extra). `compare_llms`, its output cache and its `System`, `Metric` and `Example` aliases are deprecated in 0.22 and removed in 0.23. |
+| `src/mushin/study/` | `Study`: a training sweep routed into `compare`, deprecated in 0.22 and removed in 0.23. Its features need the `eval` extra, but `import mushin` loads it. |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
 | `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra). It also serves the agent guide as the `guide` prompt and the `mushin://guide` resource. Deprecated in 0.22 and removed in 0.23, with the `mcp` extra. |
 | `src/hydra_plugins/mushin_submitit/` | The launchers `run()` uses in place of `submitit_slurm`/`submitit_local`: the plugin's own, but a cell that needs no job (left out by `sample=`, reused by a resume, a `cache_dir` hit) is settled in the driver instead of submitted, every job is waited on, and a job that ends without a result is a failed cell, unless its cell recorded the result the job could not return. With `cells_per_job` above 1, each job runs several cells in turn (`_CellGroup`). Each launch records its job ids for `show` until its jobs have been waited on. A `submitit_local` job's controller is submitit's, started through `src/hydra_plugins/mushin_submitit/_controller.py`, which makes the job's log folder before the controller opens its logs there. Hydra imports this module in every Hydra app, so it imports nothing heavy and, without the `slurm` extra, defines nothing. |
@@ -198,8 +199,8 @@ therefore does not cover these, and you should not claim it does.
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not
   yet); add one with any new floor. The `min-versions` job runs the suite with
-  the core, the `eval`, `detection`, `image` and `audio` extras and the dev
-  group at their floors, and installs nothing beyond that resolution
+  the core, the `eval`, `lightning`, `detection`, `image` and `audio` extras
+  and the dev group at their floors, and installs nothing beyond that resolution
   (`make test-lowest` reproduces it in Docker). The other extras' packages are
   in the dev group or the core, so every floor is floor-tested
   (`tests/test_dependency_floors.py`). No dependency carries a platform

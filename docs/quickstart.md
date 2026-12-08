@@ -3,9 +3,12 @@
 This page walks through the flagship example: run a parameter sweep and get the
 results back as a labeled `xarray.Dataset`.
 
-The decorator flow below runs as `examples/parallel_sweep.py` in the
-repository; `examples/sweep_to_dataset.py` is the same flow written with the
-class API (`MultiRunMetricsWorkflow`), which this page introduces further down.
+The decorator flow below runs every cell in this process, one after another.
+`examples/parallel_sweep.py` in the repository runs the same decorator flow
+across worker processes with `launcher="joblib"`, which needs
+`pip install hydra-joblib-launcher` (no mushin extra installs it), and
+`examples/sweep_to_dataset.py` runs a sweep in-process with the class API
+(`MultiRunMetricsWorkflow`), which this page introduces further down.
 
 Decorate a function with `@mushin.sweep`, sweep it over a grid, and get results
 back as a labeled `xarray.Dataset`: no subclassing, no callbacks. Whatever the
@@ -157,5 +160,5 @@ uv run python examples/sweep_to_dataset.py
 
 - [Workflows & sweeps guide](guides/workflows.md): more on `BaseWorkflow` and `MultiRunMetricsWorkflow`
 - [Comparing methods guide](guides/compare.md): evaluate trained models with statistics
-- [Studies guide](guides/study.md): combine training + compare in one call
+- [Studies guide](guides/study.md): train in a sweep, then compare the trained models (`Study` itself is deprecated)
 - [API Reference: workflows](reference/workflows.md)

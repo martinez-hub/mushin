@@ -11,10 +11,16 @@ this: **fail-soft** runs, **resume**, and **provenance**.
 
 ## Fail-soft: `on_error="nan"`
 
-By default a failing job aborts the whole sweep and re-raises the exception
-(`on_error="raise"`). Pass `on_error="nan"` instead and mushin keeps going: the
-failing cell is recorded, its grid position becomes `NaN`, a `UserWarning` is
-emitted, and every other cell completes normally.
+By default (`on_error="raise"`) a failing job does not stop the others in its
+batch: Hydra's launchers run every job of a batch to its end, and `run()` then
+re-raises the first failed cell's exception instead of returning results (the
+cells that completed are recorded, and a rerun with `resume=True` reuses them).
+A sweep is one batch unless you set `hydra.sweeper.max_batch_size`; then
+Hydra's sweeper raises once the batch holding the failure has run, and the
+batches after it do not run (a rerun with `resume=True` runs them). Pass
+`on_error="nan"` instead and mushin returns the results: the failing cell is recorded, its grid
+position becomes `NaN`, a `UserWarning` is emitted, and every other cell
+completes normally.
 
 ```python
 from mushin import multirun
@@ -65,8 +71,8 @@ what makes a resume possible.
 ## Statistics refuse an incomplete sweep
 
 You cannot compare methods on a grid that has holes in it: the missing cells are
-*missing data*, not measurements. Both `compare` (`compare_methods`) and `Study`
-detect the completeness signal and refuse:
+*missing data*, not measurements. `compare_methods` detects the completeness
+signal and refuses:
 
 ```python
 from mushin.benchmark import compare_methods, IncompleteSweepError
@@ -139,6 +145,17 @@ ran. A record from mushin 0.21.0 or earlier holds none: where its value
 names its cell (a scalar swept value) it is read the same, and where it
 does not (a dict merged into its key's default) the reload refuses the
 sweep, naming the dir, rather than count a cell that ran as not run.
+
+A completed cell whose status record is lost after its run (removed by
+hand, or left out of a copy or a sync), or whose whole dir is, has no
+result: no reader takes a metrics file that no record vouches for. The
+reload counts the cell not run (in `skipped`), `mushin.show` lists no row
+of it and counts it not started in its progress line, and a resume runs it
+again. When the run's manifest lists the cell completed, each of them (the
+reload, `show`, `best`, `diff`, the export and the resume) warns, naming
+the cell and its dir; where the dir remains, the MCP server lists its
+metrics file under `unreadable`, saying why. A sweep from before records,
+whose manifest names no run, is read by its manifest, as before.
 
 ## Resume: fill only the failed cells
 
@@ -322,7 +339,7 @@ calling `run()`.
 run(on_error="nan")  ──►  inspect wf.failures  ──►  fix the cause
         ▲                                                │
         │                                                ▼
-   compare / Study  ◄── run(working_dir=…, resume=True) ◄┘
+      compare       ◄── run(working_dir=…, resume=True) ◄┘
    (once is_complete)
 ```
 
@@ -377,12 +394,13 @@ yourself before the task writes its own there.
 ## Provenance
 
 Every run (fail-soft or not) writes a per-job provenance record,
-`mushin_provenance.json`, into each job directory *before* the task executes, so
-even a failing cell leaves its lineage behind. It captures the git state of
-the work tree that holds the task's source (else of the directory you launched
-from): its `root`, the SHA, and whether it was dirty (untracked files count,
-whatever your git config hides), key package versions, the interpreter and platform of the process that
-ran the cell, the config as written (an interpolation such as
+`mushin_provenance.json`, into each job directory *before* the task executes
+(and before `pre_task`), so even a failing cell leaves its lineage behind. It
+captures the git state of the work tree that holds the task's source (else of
+the directory you launched from): its `root`, the SHA, and whether it was dirty
+(untracked files count, whatever your git config hides), key package versions,
+the interpreter and platform of the process that ran the cell, the config as
+written (an interpolation such as
 `${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
 file, and a secret-looking value is redacted) and, once the task has returned,
 the accelerator as the cell's process saw it (the CUDA build, the cuDNN version
@@ -408,7 +426,20 @@ tokenizer's `eos_token` are kept) or when it is shaped like a provider token
 be read as one is recorded as `null`, and the record's own `error` says why. A record that
 cannot be written at all does not stop the cell: the cell runs without it,
 and its process warns once for each distinct failure, naming it, so a dataset
-missing its `provenance` attr says why:
+missing its `provenance` attr says why; a record an earlier run left in the
+directory is removed, not kept as the cell's.
+
+A cell whose result is reused rather than computed (a completed cell a resume
+keeps, a `cache_dir` hit) holds the record of the run that computed that
+result, copied into its directory: a `cache_dir` entry keeps the record of the
+cell that made it. An entry made by a mushin from before entries kept one has
+none, so a hit on it leaves the cell no record rather than another
+computation's. The cell's status record (`reused`) tells a reused cell from one
+that ran. A cell that computes nothing and reuses nothing (left out by
+`sample=`, skipped once `max_total_seconds` ran out, or one whose job died
+before it started) holds no record: one an earlier run left in a reused
+directory is removed, so `wf.provenance` and the dataset's `provenance` attr
+describe this run's cells.
 
 ```python
 wf.provenance  # dict: {"git": {"sha": ...}, "packages": {...}, "config": {...}, ...}
@@ -429,31 +460,39 @@ sweep's results stand:
 wf.run(..., working_dir="runs/experiment", capture_env=True)
 ```
 
-## Using it from `Study`
+## Training runs, then compare
 
-`Study` threads the same options through to its training sweep, so you get
-fail-soft, resumable *training* runs with the same guarantees: an incomplete
-training sweep raises `IncompleteSweepError` from `Study.run` rather than
-comparing partially-trained checkpoints:
+A sweep that trains each method for each seed and saves its models takes the
+same options, so you get fail-soft, resumable *training* runs with the same
+guarantees. Check `is_complete` before comparing the saved models, so an
+incomplete training sweep stops there rather than compare the methods on the
+seeds that trained. With `train` the sweep from
+[Moving off Study](study.md#moving-off-study), whose task trains one model and
+saves it:
 
 ```python
-from mushin import Study
+import mushin
+from mushin.benchmark import IncompleteSweepError
 
-study = Study(
-    methods={"cnn": train_cnn, "mlp": train_mlp},
-    load_fn=load_model,
-    seeds=[0, 1, 2, 3, 4],
-    data=test_loader,
-    num_classes=10,
-    working_dir="runs/study",
+train.run(
+    method=mushin.multirun(["linear", "mlp"]),  # the example's methods
+    seed=mushin.multirun([0, 1, 2]),
+    checkpoints="/abs/path/to/checkpoints",  # absolute: each cell has its own dir
+    working_dir="runs/train",
     on_error="nan",  # fail-soft training
     capture_env=True,  # snapshot the environment
 )
-study.run()  # raises IncompleteSweepError if any (method, seed) failed
-# ...fix the cause, then re-run with resume=True on the same working_dir:
-study = Study(..., working_dir="runs/study", resume=True)
-result = study.run()
+if not train.workflow.is_complete:
+    # Fix the cause, then make the same call again with resume=True: it trains
+    # only the (method, seed) runs that failed.
+    raise IncompleteSweepError(f"training failed: {train.workflow.failures}")
 ```
+
+Then pass the saved models to `mushin.compare`. The `run` of
+[`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py)
+does both steps and passes these options to the sweep. `Study`, deprecated in
+0.22 and removed in 0.23, took the same options and raised the same way from
+`Study.run`.
 
 ## See also
 

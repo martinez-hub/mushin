@@ -16,7 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
-from ._sweep_io import _atomic_write_text
+from ._sweep_io import PROVENANCE_FILE, _atomic_write_text
 
 _PKGS = ("mushin-py", "torch", "numpy", "pytorch-lightning", "hydra-core", "hydra-zen")
 
@@ -351,7 +351,7 @@ def record_accelerator(job_dir, written: Any) -> None:
     seen = _seen_accelerator()
     if seen is None or written is NOT_WRITTEN or written == seen:
         return
-    path = Path(job_dir) / "mushin_provenance.json"
+    path = Path(job_dir) / PROVENANCE_FILE
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
@@ -464,7 +464,7 @@ def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> A
     # exists, and a write to one that does not raises into the runner's
     # best-effort guard rather than inventing it.
     _atomic_write_text(
-        Path(job_dir) / "mushin_provenance.json",
+        Path(job_dir) / PROVENANCE_FILE,
         json.dumps(record, indent=2, default=str),
         mkdir=False,
     )

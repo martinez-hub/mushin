@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .._zen import _warn_from_caller
 from ._load import evaluate_checkpoints
 from ._sweep import TrainFn, run_training_sweep
 
@@ -52,11 +53,115 @@ def _fresh_sweep_dir() -> Path:
             return candidate
 
 
+#: Why `Study` warns: it is deprecated in 0.22 and goes in 0.23. It wraps two
+#: steps a user writes in a few lines (a sweep whose task trains and saves the
+#: model of each method and seed, then `compare` on the saved models), and it
+#: reaches into `compare`'s private `_prepare` and the resume fingerprint to
+#: do so.
+DEPRECATION = (
+    "Study is deprecated and will be removed in mushin 0.23: train each method "
+    "for each seed in a mushin sweep whose task saves the model, then call "
+    "mushin.compare on the saved models (the Studies guide, 'Moving off "
+    "Study', shows both steps); to compare checkpoints already trained, call "
+    "mushin.compare({method: [load_fn(path), ...]}, data, ...)."
+)
+
+
 class Study:
     """Run a method x seed training sweep and compare the trained models.
 
     Use the constructor for the full motion (train + compare), or
     ``Study.from_checkpoints`` to compare already-trained checkpoints.
+    Nothing runs until `run`.
+
+    Deprecated since 0.22 and removed in 0.23. To train and compare, sweep
+    ``method`` and ``seed`` with a task that trains one model and saves it at
+    a path named by both, then pass the saved models to `mushin.compare` with
+    the evaluation arguments given here; it numbers the seed axis 0, 1, ...,
+    so label it with your seeds by
+    ``result.data = result.data.assign_coords(seed=list(seeds))``. To compare
+    checkpoints already trained, pass the loaded models to `mushin.compare`:
+    ``compare({method: [load_fn(path), ...]}, data, ...)``. The Studies guide
+    shows both.
+
+    Parameters
+    ----------
+    methods : dict[str, callable] or None
+        ``{method_name: train_fn}``, where ``train_fn(seed: int)`` trains a
+        model, saves it and returns the checkpoint's path (a ``str`` or
+        ``os.PathLike``; returning ``None`` raises ``ValueError``). Each
+        checkpoint is put at
+        ``<working_dir>/study_checkpoints/m<i>__seed<seed>.ckpt`` (``i``
+        the method's position): moved there if it was saved under the run's
+        own directory (the current directory while ``train_fn`` runs), and
+        copied, leaving the original, if it was saved anywhere else, so a
+        method may return the same file for every seed (a pretrained
+        baseline).
+    load_fn : callable
+        ``load_fn(path) -> torch.nn.Module``: loads one checkpoint for
+        evaluation.
+    seeds : Sequence[int] or None
+        The seeds to train each method on; required to train.
+    data : Iterable
+        A re-iterable batch source (e.g. a ``DataLoader``), streamed once per
+        model.
+    num_classes : int or None
+        Required (when ``metrics`` is not provided) only for tasks whose
+        battery needs it (``"classification"`` and ``"segmentation"``).
+    task : str or Task
+        A registered task name or a ``Task`` object, as for `compare`.
+    test : str
+        Statistical test for the pairwise comparisons, as for `compare`
+        (default ``"wilcoxon"``).
+    alpha : float
+        Significance level for the corrected comparisons.
+    correction : str
+        Multiple-comparison correction, as for `compare` (default
+        ``"holm"``).
+    ignore_index : int or None
+        Label to exclude from segmentation metrics.
+    predict_fn : callable or None
+        ``(model, x) -> (preds, probs)``; defaults to the task's.
+    metrics : dict[str, torchmetrics.Metric] or None
+        Replaces the task's battery, as for `compare`.
+    prob_metrics : frozenset[str] or None
+        Battery entries fed probabilities, as for `compare`.
+    working_dir : str or None
+        The directory the training sweep runs in, with the checkpoints in
+        its ``study_checkpoints`` subdirectory. ``None`` (the default) runs
+        it in a new ``multirun/<date>/<time>`` directory under the current
+        directory; after `run` starts training, ``study.working_dir`` names
+        the directory, which a resume then takes.
+    on_error : str
+        ``"raise"`` (the default) or ``"nan"``. Under either, every run of
+        the sweep trains, as Hydra's launchers run each job to its end:
+        ``"raise"`` then raises the first failed run's error, and ``"nan"``
+        records the failures, after which `run` raises
+        ``IncompleteSweepError``.
+    resume : bool
+        Re-run only the runs of the sweep in ``working_dir`` (required) that
+        failed or never ran, and reuse the checkpoints of the rest. A change
+        to the methods (a method's code, a name, their order, one added or
+        removed) re-runs every run, with a warning, as does a change to a
+        project file their modules import: the sweep's fingerprint covers
+        the methods together, not each one.
+    capture_env : bool
+        Write a full dependency snapshot alongside each run's provenance.
+
+    Attributes
+    ----------
+    checkpoints : dict[str, list[str]] or None
+        ``{method_name: [path_per_seed]}``: after a training `run`, the paths
+        under ``study_checkpoints``; for `from_checkpoints`, the paths given.
+    working_dir : str or None
+        The directory of the training sweep, resolved, once `run` starts
+        training.
+
+    Warns
+    -----
+    DeprecationWarning
+        When an instance is made, by the constructor or by
+        ``from_checkpoints``.
     """
 
     def __init__(
@@ -80,6 +185,9 @@ class Study:
         resume: bool = False,
         capture_env: bool = False,
     ):
+        # Here and not in `run`: an instance is made only to run it, and
+        # `from_checkpoints` makes one through here, so it warns once too.
+        _warn_from_caller(DEPRECATION, DeprecationWarning)
         # `methods` and `seeds` are both None for `from_checkpoints`, which
         # evaluates the checkpoints it is given instead of training. Training
         # needs seeds: `list(seeds)` raises TypeError here for `seeds=None`.
@@ -119,7 +227,21 @@ class Study:
         metrics: dict | None = None,
         prob_metrics: frozenset[str] | None = None,
     ) -> Study:
-        """Build a Study that compares already-trained checkpoints (no training)."""
+        """Build a Study that compares already-trained checkpoints (no training).
+
+        The parameters other than ``checkpoints`` are those of `Study`.
+
+        Parameters
+        ----------
+        checkpoints : dict[str, Sequence[str]]
+            ``{method_name: [path_per_seed]}``; every method needs one path per
+            seed. Must not be empty.
+
+        Returns
+        -------
+        Study
+            A study whose `run` evaluates and compares the checkpoints.
+        """
         if not checkpoints:
             raise ValueError("checkpoints must not be empty")
         study = cls(
@@ -141,6 +263,29 @@ class Study:
         return study
 
     def run(self) -> BenchmarkResult:
+        """Train every method on every seed (unless built by
+        `from_checkpoints`), then evaluate and compare the checkpoints.
+
+        The comparison's settings (method names, task, test, correction,
+        ``num_classes``) are checked before any training.
+
+        Returns
+        -------
+        BenchmarkResult
+            As `compare` returns, with the ``seed`` coordinate holding the
+            seeds trained on.
+
+        Raises
+        ------
+        IncompleteSweepError
+            Under ``on_error="nan"``, when a training run failed; re-run with
+            ``resume=True`` and the same ``working_dir``.
+        ValueError
+            ``resume=True`` without a ``working_dir``; a ``train_fn`` that
+            returned no path; a comparison setting `compare` would refuse.
+        FileNotFoundError
+            A ``train_fn`` that returned a path where there is nothing.
+        """
         # Local imports: keep `import mushin` from pulling in the benchmark
         # subsystem (see mushin/study/_load.py for the same pattern).
         from mushin.benchmark._aggregate import check_method_names

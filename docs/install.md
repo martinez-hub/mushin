@@ -21,12 +21,12 @@ uv add mushin-py
 ## Optional extras
 
 The core install is the sweep → dataset workflow. The **evaluation layer**
-(`compare`, the metric batteries, LLM evaluation, and `Study`) is the `eval`
+(`compare`, the metric batteries, and LLM evaluation) is the `eval`
 extra. Accessing those features without it raises a clear install hint.
 
 | Extra | What it adds | Install |
 |---|---|---|
-| `eval` | `compare`, metric batteries, LLM eval, `Study` (adds torchmetrics, scipy) | `pip install "mushin-py[eval]"` |
+| `eval` | `compare`, metric batteries, LLM eval, and until 0.23 the deprecated `Study` (adds torchmetrics, scipy) | `pip install "mushin-py[eval]"` |
 | `viz` | matplotlib (for plotting results) | `pip install "mushin-py[viz]"` |
 | `netcdf` | netCDF4 (save/load datasets as `.nc` files) | `pip install "mushin-py[netcdf]"` |
 | `mcp` | MCP server (`mushin-mcp`) for Claude Code integration. Deprecated in 0.22, removed in 0.23 with the server: see [the MCP guide](guides/mcp.md) | `pip install "mushin-py[mcp]"` |
@@ -93,4 +93,5 @@ A few notes:
   instead (the same results, more slowly when you reload a large sweep).
 - The `detection`, `image` and `audio` extras install from wheels on every
   platform above, Windows included.
-- These floors are enforced by the `min-versions` CI job on every pull request.
+- These floors are enforced by the `min-versions` CI job, which runs the test
+  suite at them (Python 3.11 on Linux) on every pull request that changes code.

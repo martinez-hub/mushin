@@ -65,7 +65,7 @@ assume torch models and won't apply to a scikit-learn estimator:
   `detection`, `retrieval`, `image_quality` and `audio` batteries are
   deprecated in 0.22 and removed in 0.23.
 
-The evaluation layer (`compare`, the batteries, LLM eval, `Study`) is the
+The evaluation layer (`compare`, the batteries, LLM eval) is the
 optional [`eval` extra](install.md#optional-extras)
 (`pip install "mushin-py[eval]"`), so the core sweep→dataset install stays lean.
 
@@ -109,7 +109,7 @@ selection and the Holm correction.
 
 ## The task registry seam
 
-`compare` and `Study` accept a `task=` parameter that selects the metric battery
+`compare` accepts a `task=` parameter that selects the metric battery
 and the default prediction logic:
 
 | `task=` | Battery | Default predict_fn |

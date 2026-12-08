@@ -432,11 +432,23 @@ def test_both_spellings_run_on_mushins_launcher(tmp_path, raw):
 
 def test_a_resume_reuses_a_sweep_the_plugins_launcher_ran(tmp_path, monkeypatch):
     """A 0.19 sweep ran on the plugin's launcher; resuming it here reuses it."""
+    from submitit.local import local
+
     import mushin.workflows as workflows
+    from hydra_plugins.mushin_submitit import launcher
 
     wd = str(tmp_path / "s")
     with monkeypatch.context() as m:
         m.setattr(workflows, "_route_to_mushin_launchers", lambda o: o)
+        # The plugin's launcher starts each job's controller as submitit
+        # does, before the folder its log goes in is made, and on a loaded
+        # machine the controller dies of it (#471; macOS 3.13 in CI). Its
+        # jobs here start theirs as mushin's launcher does, which makes that
+        # folder first: the sweep is still the plugin's launcher's, written
+        # as it writes one.
+        mine = launcher._local_executor()
+        if mine is not None:
+            m.setattr(local.LocalExecutor, "_submit_command", mine._submit_command)
         first = tasks.record_pid.run(seed=multirun([0, 1]), working_dir=wd, **LOCAL)
     assert "hydra_submitit_launcher" in (tmp_path / "s/0/.hydra/hydra.yaml").read_text()
     again = tasks.record_pid.run(
@@ -453,6 +465,49 @@ def test_resume_submits_only_the_cells_it_must_compute(tmp_path):
         seed=multirun([0, 1, 2]), working_dir=str(wd), resume=True, **LOCAL
     )
     assert len(_job_dirs(wd)) == before
+
+
+def _provenance_by_seed(wd: Path) -> dict[int, bytes | None]:
+    """The provenance record beside each completed cell's result, by seed."""
+    from mushin._resume import read_cell_status
+    from mushin._sweep_io import PROVENANCE_FILE
+
+    out = {}
+    for d in wd.iterdir():
+        record = read_cell_status(d) if d.name.isdigit() else None
+        if record is not None and record.get("status") == "completed":
+            path = d / PROVENANCE_FILE
+            out[record["combo"]["seed"]] = path.read_bytes() if path.exists() else None
+    return out
+
+
+def test_a_cell_the_driver_settles_holds_the_record_of_its_result(tmp_path):
+    """The driver settles a cell a resume reuses or a `cache_dir` entry
+    serves, with no job; its provenance record is the one written by the
+    run that computed its result, as a cell settled in its job's process.
+    A seed prepended moves each completed cell into the next cell's dir."""
+    wd = tmp_path / "s"
+    cache = str(tmp_path / "cache")
+    tasks.record_pid.run(
+        seed=multirun([0, 1]), working_dir=str(wd), cache_dir=cache, **LOCAL
+    )
+    computed = _provenance_by_seed(wd)
+    assert all(computed.values())
+    before = len(_job_dirs(wd))
+    tasks.record_pid.run(
+        seed=multirun([5, 0, 1]), working_dir=str(wd), resume=True, **LOCAL
+    )
+    assert len(_job_dirs(wd)) == before + 1  # only seed 5 had a job
+    after = _provenance_by_seed(wd)
+    assert {0: after[0], 1: after[1]} == computed
+    assert json.loads(after[5])["config"]["seed"] == 5
+
+    hit = tmp_path / "hit"
+    tasks.record_pid.run(
+        seed=multirun([1, 0]), working_dir=str(hit), cache_dir=cache, **LOCAL
+    )
+    assert _job_dirs(hit) == []  # both served from the cache
+    assert _provenance_by_seed(hit) == computed
 
 
 def _result_too_late_for(monkeypatch, seed):

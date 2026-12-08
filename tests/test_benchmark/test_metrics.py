@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from mushin.benchmark._inference import accumulate_metric
@@ -40,13 +41,32 @@ def test_segmentation_battery_ignore_index():
     assert out["pixel_acc"] == 1.0
 
 
-def test_classification_battery_warns_on_ignore_index():
-    import pytest
+def test_classification_battery_leaves_out_the_ignored_samples():
+    """Regression: ``ignore_index`` was accepted and not applied, with a
+    warning that said AUROC and ECE could not take it; they can. Each of the
+    six metrics now scores as on the other samples alone."""
+    import warnings
 
     from mushin.benchmark._metrics import classification_battery
 
-    with pytest.warns(UserWarning, match="ignore_index"):
-        classification_battery(3, ignore_index=0)
+    g = torch.Generator().manual_seed(0)
+    probs = torch.softmax(torch.randn(40, 3, generator=g), dim=-1)
+    target = torch.randint(0, 3, (40,), generator=g)
+    target[::5] = -100
+    kept = target != -100
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no warning any more
+        ignoring = _one_shot(
+            classification_battery(3, ignore_index=-100), probs, target
+        )
+    alone = _one_shot(classification_battery(3), probs[kept], target[kept])
+    assert (
+        set(ignoring)
+        == set(alone)
+        == {"accuracy", "f1", "precision", "recall", "auroc", "ece"}
+    )
+    for name, value in alone.items():
+        assert ignoring[name] == pytest.approx(value), name
 
 
 def test_a_dict_metric_expands_to_one_value_per_key():

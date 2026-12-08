@@ -223,10 +223,12 @@ def test_resume_after_hard_kill_skips_completed_cells(tmp_path):
 
 def test_resume_of_legacy_sweep_without_status_sidecars(tmp_path):
     # Backward compat: a sweep dir created by pre-feature mushin has an end-of-run
-    # manifest + metrics sidecars but NO per-cell status sidecars. Resume must
-    # still skip completed cells (via the legacy-manifest seed), not recompute all.
-
-    from mushin._resume import STATUS_FILE
+    # manifest + metrics sidecars but NO per-cell status sidecars, and names no
+    # run (`as_before_records`). Resume must still skip completed cells (via the
+    # legacy-manifest seed), not recompute all. A manifest that names its run
+    # was written by a mushin that records every cell first: there, a missing
+    # record is a lost one (tests/test_lost_records.py).
+    from _sweep_files import as_before_records
 
     calls = {"n": 0}
 
@@ -238,8 +240,7 @@ def test_resume_of_legacy_sweep_without_status_sidecars(tmp_path):
 
     wd = tmp_path / "s"
     W().run(seed=multirun([0, 1, 2]), working_dir=str(wd))
-    for p in wd.rglob(STATUS_FILE):
-        p.unlink()
+    as_before_records(wd)
 
     calls["n"] = 0
     wf = W()
