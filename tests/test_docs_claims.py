@@ -329,6 +329,14 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
 
 
+def test_the_workflows_guide_quotes_how_many_group_combinations_run_composes():
+    from mushin.workflows import _HELD_COMPOSES
+
+    text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert f"options, up to {_HELD_COMPOSES:,} of them;" in guide
+
+
 def test_the_adaptive_sweeper_refusal_names_a_section_of_the_workflows_guide():
     """run()'s refusal of the Optuna, Nevergrad and Ax sweepers sends the
     reader to a section of the workflows guide by its title: the section
