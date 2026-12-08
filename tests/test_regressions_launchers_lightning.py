@@ -2404,8 +2404,12 @@ def test_rank_0_gives_a_cleanly_exited_childs_key_a_grace(
 def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
     """A child rank waits for rank 0 at the closing step with no bound, but
     the wait errors at once if rank 0's process, which serves the store,
-    dies: the child cannot wait for ever on a rank 0 that is gone."""
-    import socket
+    dies: the child cannot wait for ever on a rank 0 that is gone.
+
+    The store's process binds a port the system picks (port 0) and says
+    which. A port this process picked was bound there only once torch had
+    imported, seconds later, and something else on a busy runner could take
+    it in between ("Address already in use", #530's macOS 3.14 run)."""
     import subprocess
     import sys
     import threading
@@ -2418,20 +2422,21 @@ def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
     import mushin.lightning.launchers as L
     from mushin.lightning import HydraDDP
 
-    with socket.socket() as free:
-        free.bind(("127.0.0.1", 0))
-        port = free.getsockname()[1]
     ready = tmp_path / "ready"
     server = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import sys, time, pathlib; from datetime import timedelta; "
+            "import os, time, pathlib; from datetime import timedelta; "
             "from torch.distributed import TCPStore; "
-            f"s = TCPStore('127.0.0.1', {port}, None, True, timedelta(seconds=60), "
+            "s = TCPStore('127.0.0.1', 0, None, True, timedelta(seconds=60), "
             # Without libuv, which torch's Windows builds lack (`_rank_0_store`).
             "wait_for_workers=False, use_libuv=False); "
-            f"pathlib.Path({str(ready)!r}).write_text('up', encoding='utf-8'); "
+            # Written whole, then moved into place: the port is read once the
+            # file exists, and a write seen halfway would be a wrong port.
+            f"tmp = pathlib.Path({str(ready)!r} + '.tmp'); "
+            "tmp.write_text(str(s.port), encoding='utf-8'); "
+            f"os.replace(tmp, {str(ready)!r}); "
             "time.sleep(600)",
         ]
     )
@@ -2441,6 +2446,7 @@ def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
                 break
             threading.Event().wait(0.1)
         assert ready.exists(), "the store's process did not start"
+        port = int(ready.read_text(encoding="utf-8"))
         with mock.patch.dict(os.environ):
             os.environ.update(
                 LOCAL_RANK="1",
