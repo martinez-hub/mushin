@@ -12,6 +12,7 @@ so the CPU run checks the same launch, reattach and teardown.
 """
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1038,6 +1039,16 @@ def test_a_child_ranks_task_ends_its_groups_threads(tmp_path):
         )
         pl_main_task(trainer, SimpleLightningModule())
         assert not dist.is_initialized()
+        # A joined thread can still be listed for a moment: as a thread
+        # exits, Linux wakes `pthread_join` when it clears the thread's id,
+        # and takes the thread off /proc/self/task only later, which a busy
+        # CPU can delay. An immediate check saw the transport's loop thread,
+        # joined last, there (#529's min-versions run, four workers on four
+        # CPUs). A thread the destroy left running stays listed, so the wait
+        # keeps the check's power.
+        deadline = time.monotonic() + 10
+        while group & threads() and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not group & threads()
     finally:
         if dist.is_initialized():
