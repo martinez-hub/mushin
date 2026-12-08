@@ -467,6 +467,49 @@ def test_resume_submits_only_the_cells_it_must_compute(tmp_path):
     assert len(_job_dirs(wd)) == before
 
 
+def _provenance_by_seed(wd: Path) -> dict[int, bytes | None]:
+    """The provenance record beside each completed cell's result, by seed."""
+    from mushin._resume import read_cell_status
+    from mushin._sweep_io import PROVENANCE_FILE
+
+    out = {}
+    for d in wd.iterdir():
+        record = read_cell_status(d) if d.name.isdigit() else None
+        if record is not None and record.get("status") == "completed":
+            path = d / PROVENANCE_FILE
+            out[record["combo"]["seed"]] = path.read_bytes() if path.exists() else None
+    return out
+
+
+def test_a_cell_the_driver_settles_holds_the_record_of_its_result(tmp_path):
+    """The driver settles a cell a resume reuses or a `cache_dir` entry
+    serves, with no job; its provenance record is the one written by the
+    run that computed its result, as a cell settled in its job's process.
+    A seed prepended moves each completed cell into the next cell's dir."""
+    wd = tmp_path / "s"
+    cache = str(tmp_path / "cache")
+    tasks.record_pid.run(
+        seed=multirun([0, 1]), working_dir=str(wd), cache_dir=cache, **LOCAL
+    )
+    computed = _provenance_by_seed(wd)
+    assert all(computed.values())
+    before = len(_job_dirs(wd))
+    tasks.record_pid.run(
+        seed=multirun([5, 0, 1]), working_dir=str(wd), resume=True, **LOCAL
+    )
+    assert len(_job_dirs(wd)) == before + 1  # only seed 5 had a job
+    after = _provenance_by_seed(wd)
+    assert {0: after[0], 1: after[1]} == computed
+    assert json.loads(after[5])["config"]["seed"] == 5
+
+    hit = tmp_path / "hit"
+    tasks.record_pid.run(
+        seed=multirun([1, 0]), working_dir=str(hit), cache_dir=cache, **LOCAL
+    )
+    assert _job_dirs(hit) == []  # both served from the cache
+    assert _provenance_by_seed(hit) == computed
+
+
 def _result_too_late_for(monkeypatch, seed):
     """submitit's `results()` raises for `seed`'s job as it does when a job's
     result appears only after submitit stopped waiting for it (a slow shared

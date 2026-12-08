@@ -526,9 +526,10 @@ def test_a_study_whose_sweep_fails_still_names_its_directory(cleandir):
         )
 
     study = make()
-    with pytest.raises(IncompleteSweepError):
+    with pytest.raises(IncompleteSweepError) as raised:
         study.run()
     assert study.working_dir is not None
+    assert f"working_dir={study.working_dir!r}" in str(raised.value)
     resumed = make(working_dir=study.working_dir, resume=True)
     result = resumed.run()
     assert resumed.working_dir == study.working_dir

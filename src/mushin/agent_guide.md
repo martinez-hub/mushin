@@ -395,7 +395,8 @@ runs/compare-v1/
     mushin_metrics.json        the dict the task returned (none if it returned None)
     mushin_error.txt           "mushin run: <id>", then the traceback or job log path
                                (failed cells, on_error="nan")
-    mushin_provenance.json     git commit, package versions, hardware if torch ran (cells that ran)
+    mushin_provenance.json     git commit, package versions, hardware if torch ran
+                               (cells that ran; a reused cell holds its result's)
     mushin_workflow.log, .hydra/
 ```
 

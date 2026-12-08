@@ -18,7 +18,10 @@ rows in a dashboard you have to export.
       recomputing finished cells. See [resilience](guides/resilience.md).
     - **Laptop → cluster, one code path:** out-of-process launchers
       (`launcher="joblib"` / submitit) and multi-GPU / multi-node training
-      (`HydraDDP` / `HydraFSDP`, GPU packing), validated on real cluster hardware.
+      (`HydraDDP` / `HydraFSDP`, GPU packing). These were validated on real
+      cluster hardware with mushin 0.7.0; mushin's own SLURM launcher, used since
+      0.20.0, has not yet run on a cluster
+      ([#419](https://github.com/martinez-hub/mushin/issues/419)).
       See [multi-node training](guides/multinode.md).
     - **Lean core, opt-in eval:** the evaluation layer (`compare`, the batteries,
       LLM eval, `Study`) is the optional
@@ -80,9 +83,10 @@ ds["accuracy"].mean("seed")  # average over seeds, per learning rate
 - [Quickstart](quickstart.md): run the flagship sweep example end-to-end
 - [Tutorial](tutorial.md): a longer guided pass through a real sweep
 - [Core concepts](concepts.md): the mental model behind workflows and datasets
-- [Example notebooks](notebooks/01_sweep_to_dataset.ipynb): seven runnable
+- [Example notebooks](notebooks/01_sweep_to_dataset.ipynb): eight runnable
   notebooks, executed in CI: sweeps → datasets, compare & batteries, studies,
-  resilient sweeps, LLM eval, scikit-learn, and analyzing results
+  resilient sweeps, LLM eval, scikit-learn, analyzing results, and LLM examples
+  end to end
 - [Guides](guides/workflows.md): workflows, compare, Study, segmentation, and
   the MCP server (deprecated in 0.22, removed in 0.23)
 - [API Reference](reference/benchmark.md): full auto-generated docs

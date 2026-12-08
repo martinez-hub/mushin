@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 METRICS_FILE = "mushin_metrics.json"
+#: A cell's provenance record (`_provenance.write_provenance`).
+PROVENANCE_FILE = "mushin_provenance.json"
 MANIFEST_FILE = "mushin_sweep_manifest.json"
 #: A failed cell's error text (under ``on_error="nan"``), its first line
 #: naming the run that wrote it (`error_file_text`).
@@ -702,6 +704,135 @@ def remove_sidecar(path: Path) -> bool:
     return True
 
 
+def carry_provenance(source, dest) -> None:
+    """Make the provenance record in ``dest`` the one in ``source``: a copy
+    of it, or none when ``source`` holds none (or none that reads).
+
+    A cell reused from another dir (by a resume) or from a ``cache_dir``
+    entry carries the record of the run that computed its result, as a cell
+    that computes holds its own; and the cell's result going into the cache
+    takes its record with it. ``dest`` may hold another cell's record (a dir
+    the grid moved to it) or an earlier computation's (a reused
+    ``working_dir``): left there, it would describe a computation that is not
+    the result's. A copy that cannot be written leaves no record rather than
+    that one, and one that cannot be removed either is named in a warning.
+    Never raises an ``OSError``: a record of where a result came from is not
+    worth the result."""
+    src = Path(source) / PROVENANCE_FILE
+    try:
+        if os.path.samefile(src.parent, dest):
+            return  # reused in its own dir, where its record is
+    except OSError:
+        pass  # one of the two is gone: not the same dir
+    place_provenance(dest, read_provenance_text(source))
+
+
+def read_provenance_text(cell_dir) -> str | None:
+    """The text of ``cell_dir``'s provenance record, or None when it holds
+    none (or none that reads)."""
+    try:
+        return (Path(cell_dir) / PROVENANCE_FILE).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def place_provenance(dest, text: str | None) -> None:
+    """Make ``dest``'s provenance record ``text``, or none when it is None
+    (`carry_provenance`, from a record already read). Never raises an
+    ``OSError``."""
+    dst = Path(dest) / PROVENANCE_FILE
+    if text is not None:
+        try:
+            _atomic_write_text(dst, text, mkdir=False)
+            return
+        except OSError:
+            pass
+    if not remove_sidecar(dst):
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            f"provenance: {dst} could be neither replaced nor removed; it may "
+            "describe a computation other than the one whose result is "
+            "reused there."
+        )
+
+
+def publish_cache_entry(entry, metrics: dict[str, Any], record: str | None) -> None:
+    """Publish a ``cache_dir`` entry at ``entry``: the metrics a cell computed
+    and the text of its provenance record (None: the cell has none), whole.
+
+    Both files are written into a dir staged beside ``entry``, which is then
+    renamed to it, so no reader finds one file without the other, nor one
+    computation's metrics beside another's record: two cells of the same key
+    (concurrent sweeps on one ``cache_dir``) each wrote both files in place,
+    and the entry could end up with the metrics of one and the record of the
+    other. An entry already published (one holding its metrics) is kept:
+    either computation's result is the key's, and readers may be reading it.
+    One without metrics (one whose cell failed after it was written, or a
+    computation killed mid-write before this) is set aside and replaced.
+    Raises an ``OSError`` when the entry cannot be published."""
+    import shutil
+
+    entry = Path(entry)
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    tag = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    stage = entry.with_name(f".{entry.name}.{tag}.tmp")
+    stage.mkdir()
+    try:
+        if record is not None:
+            _atomic_write_text(stage / PROVENANCE_FILE, record, mkdir=False)
+        write_metrics_sidecar(stage, metrics)
+        # Each pass that finds a broken entry sets it aside; a writer that
+        # publishes in between wins, and the next pass keeps its entry.
+        for _ in range(3):
+            try:
+                _while_held(lambda: os.rename(stage, entry))
+                return
+            except OSError:
+                if not entry.exists():
+                    raise  # not a taken name: the rename's own error
+            if read_metrics_sidecar(entry) is not None:
+                return  # published by another cell of this key: kept
+            aside = entry.with_name(f".{entry.name}.{tag}.old")
+            try:
+                _while_held(lambda aside=aside: os.rename(entry, aside))
+            except FileNotFoundError:
+                continue  # another writer set it aside first
+            shutil.rmtree(aside, ignore_errors=True)
+        raise OSError(f"cache entry {entry} kept changing while it was published")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def read_cache_entry(entry) -> tuple[dict, str | None] | None:
+    """The metrics of the ``cache_dir`` entry ``entry`` and the text of its
+    provenance record (None: it has none), read as a pair; None when it
+    holds no metrics that read.
+
+    An entry is published whole (`publish_cache_entry`) and never written in
+    place, so its two files are one computation's while the path names the
+    same entry: the entry's identity is checked before and after both are
+    read, and a pass that saw it replaced reads it again. Taken once, so the
+    record placed in a cell is the one read with its metrics."""
+    entry = Path(entry)
+    for _ in range(3):
+        try:
+            before = os.stat(entry)
+        except OSError:
+            return None
+        metrics = read_metrics_sidecar(entry)
+        if metrics is None:
+            return None
+        record = read_provenance_text(entry)
+        try:
+            after = os.stat(entry)
+        except OSError:
+            return None
+        if (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino):
+            return metrics, record
+    return None
+
+
 def _atomic_write_json(path: Path, payload: Any, as_text: list | None = None) -> str:
     # Normalize every sidecar to strict-JSON-native values (nested numpy,
     # non-finite floats -> None, non-native -> str) so a write never emits
@@ -824,7 +955,11 @@ class Manifest:
 
     @classmethod
     def from_cell_status(
-        cls, root, params: list[str], output_subdir: Any = SNAPSHOT_DIR
+        cls,
+        root,
+        params: list[str],
+        output_subdir: Any = SNAPSHOT_DIR,
+        lost: list | None = None,
     ) -> Manifest:
         """Reconstruct a manifest, kill-durably, by scanning per-cell status
         sidecars in the sweep's cell dirs (`cell_dirs`, at any depth, by
@@ -851,7 +986,15 @@ class Manifest:
         the newest, ``others`` the rest, each by its `cell_name`. A resume's job reuses the first
         whose fingerprints match its own (`_TaskRunner._settle`): only the
         job can take them. A cell with no completed record takes its newest
-        record's status."""
+        record's status.
+
+        Only a manifest of a sweep from before runs were named seeds a
+        completed cell whose dir holds no record. One that names its run was
+        written by a mushin that records every cell, so such a cell lost its
+        record since (`lost_records`), and the metrics file beside it is no
+        result any reader takes: the resume runs it again, unless another
+        record names it completed. ``lost``, when given, collects ``(key,
+        dir)`` of each such cell that none does, for the resume to name."""
         from ._resume import read_cell_status
 
         root = Path(root)
@@ -876,6 +1019,13 @@ class Manifest:
         for key, entry in list(m.cells.items()):
             if held.get(str(entry.get("dir")), key) != key:
                 del m.cells[key]
+        # A completed cell of a run that names itself, whose dir holds no
+        # record: not a sweep from before records, whose manifest alone says
+        # where a cell completed. A record of the cell elsewhere (an earlier
+        # run's dir, an entry set aside) still names it below.
+        gone = lost_records(m, m.run_id)
+        for key, _ in gone:
+            del m.cells[key]
         store = _displaced_root(root)
         for key, wheres in displaced_records(root).items():
             for where in wheres:
@@ -893,6 +1043,14 @@ class Manifest:
             else:
                 _, where, status = records[0]
                 m.cells[key] = {"dir": where, "status": status}
+        if lost is not None:
+            # Only those no other record names completed: one that does (an
+            # earlier run's dir in a reused working_dir) is reused from it.
+            lost.extend(
+                (key, where)
+                for key, where in gone
+                if m.cells.get(key, {}).get("status") != "completed"
+            )
         return m
 
     def mark(
@@ -957,9 +1115,10 @@ def is_displaced(where: str) -> bool:
 
 def set_aside(root, key: str, where: str) -> str:
     """Set aside the completed cell ``key`` whose record is in ``root /
-    where``, before a resume launches any job: its status record and
-    metrics file, as they are now, go into an entry of their own, whose
-    path (relative to ``root``) the resume then reads the cell from.
+    where``, before a resume launches any job: its status record, metrics
+    file and provenance record, as they are now, go into an entry of their
+    own, whose path (relative to ``root``) the resume then reads the cell
+    from.
 
     A resume runs its cells in grid order, each job writing its own dir
     first; a completed cell the grid moved (a value prepended to an axis)
@@ -995,7 +1154,11 @@ def set_aside(root, key: str, where: str) -> str:
     # so entries of one time sort the same way on every listing, the
     # earlier first (`_newest_first`).
     prefix = hashlib.sha256(f"{key}\0{where}".encode()).hexdigest()[:32]
-    files = [f for f in (METRICS_FILE, STATUS_FILE) if (source / f).exists()]
+    # The provenance record too, which a resume that reuses the cell from
+    # the entry carries into the cell's dir (`carry_provenance`).
+    files = [
+        f for f in (METRICS_FILE, STATUS_FILE, PROVENANCE_FILE) if (source / f).exists()
+    ]
     numbers = [-1]
     for entry in sorted(store.glob(f"{prefix}-*")) if store.exists() else ():
         number = entry.name[len(prefix) + 1 :]
@@ -1029,7 +1192,11 @@ def _holds_the_same(entry: Path, source: Path, files: list[str]) -> bool:
 
     from ._resume import STATUS_FILE
 
-    held = [f for f in (METRICS_FILE, STATUS_FILE) if (entry / f).exists()]
+    # An entry made before the provenance record was set aside holds none,
+    # and is not the same as one that does: the new one is made beside it.
+    held = [
+        f for f in (METRICS_FILE, STATUS_FILE, PROVENANCE_FILE) if (entry / f).exists()
+    ]
     if held != files:
         return False
     try:
@@ -1509,6 +1676,64 @@ def read_without_record(
         found[0],
         found[1],
         dated=manifest_is_snapshots(manifest.run_id, manifest_mtime, snapshot),
+    )
+
+
+def lost_records(
+    manifest: Manifest, run_id: Any, *, within=None
+) -> list[tuple[str, str]]:
+    """``(key, dir)`` of each cell the sweep ``manifest`` lists completed
+    whose dir holds no status record (or is gone), when the manifest is run
+    ``run_id``'s. A run that names itself records every cell it runs in the
+    cell's dir before it writes its manifest, so a completed cell with no
+    record there has lost it since: removed by hand, left out of a copy or a
+    sync, or a write that failed. No reader takes a metrics file no record
+    vouches for (`read_without_record`, `latest_run_dirs`): the cell counts
+    as not run, and a resume runs it again. Each reader says so, naming the
+    cells (`lost_records_text`), rather than drop a completed cell in
+    silence.
+
+    Empty when the manifest names no run (a sweep from before runs were
+    named, whose cells may have no record) or another than ``run_id``. A
+    record ``within`` fails (the MCP server's ``--root``) is not looked
+    for."""
+    from ._resume import STATUS_FILE
+
+    if not isinstance(run_id, str) or manifest.run_id != run_id:
+        return []
+    lost = []
+    for key, entry in manifest.cells.items():
+        where = entry.get("dir")
+        if (
+            entry.get("status") != "completed"
+            or not isinstance(where, str)
+            or is_displaced(where)
+        ):
+            continue
+        record = Path(manifest.root) / where / STATUS_FILE
+        if within is not None and not within(record):
+            continue
+        # A record that is there but cannot be read is another case, which
+        # each reader names as it reads it; a dangling link is there too.
+        if not os.path.lexists(record):
+            lost.append((key, where))
+    return lost
+
+
+def lost_records_text(root, lost: list[tuple[str, str]]) -> str:
+    """The start of a reader's warning of the cells `lost_records` found in
+    the sweep at ``root``: how many, and the first five, each by its key and
+    dir. The reader says what it does with them."""
+    from ._resume import STATUS_FILE
+
+    named = "; ".join(
+        f"cell {key!r} in {str(Path(root) / where)!r}" for key, where in lost[:5]
+    )
+    return (
+        f"{len(lost)} cell(s) the run in {str(root)!r} completed, by its "
+        f"manifest, have no status record ({STATUS_FILE}) in their dir: {named}"
+        + (" ..." if len(lost) > 5 else "")
+        + ". No record vouches for a metrics file there"
     )
 
 

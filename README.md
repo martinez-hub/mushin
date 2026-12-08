@@ -33,7 +33,10 @@ labeled `xarray.Dataset`, not rows in a dashboard you have to export.
 - **Reproducible:** every run captures its config + provenance, and sweeps
   resume durably after a hard kill or cluster preemption.
 - **Scalable:** the *same* task runs in-process, across cores, or on a multi-node
-  SLURM cluster (validated on real GPU hardware); change only the launcher.
+  SLURM cluster; change only the launcher. The cluster path was validated on
+  real GPU hardware with mushin 0.7.0; mushin's own SLURM launcher, used since
+  0.20.0, has not yet run on a cluster
+  ([#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **Framework-agnostic:** your task just returns a `dict`, so scikit-learn,
   XGBoost, or any Python model works, not only PyTorch.
 
@@ -64,22 +67,24 @@ experiment.workflow.to_dataframe()  #    lr  seed  accuracy
 # 0  0.01    0      ...
 ```
 
-The decorator version above runs as
-[`examples/parallel_sweep.py`](examples/parallel_sweep.py);
-[`examples/sweep_to_dataset.py`](examples/sweep_to_dataset.py) is the same flow
-written with the class API. Need the full tool (`.failures`, provenance, custom
+The decorator version above runs every cell in this process;
+[`examples/parallel_sweep.py`](examples/parallel_sweep.py) runs it across worker
+processes (`launcher="joblib"`, which needs `pip install hydra-joblib-launcher`),
+and [`examples/sweep_to_dataset.py`](examples/sweep_to_dataset.py) runs a sweep
+in-process with the class API. Need the full tool (`.failures`, provenance, custom
 analysis)? Drop to `experiment.workflow`, or subclass
 `MultiRunMetricsWorkflow`.
 
 Prefer to start from a notebook? There are
-[seven runnable ones](https://martinez-hub.github.io/mushin/notebooks/01_sweep_to_dataset/),
+[eight runnable ones](https://martinez-hub.github.io/mushin/notebooks/01_sweep_to_dataset/),
 executed in CI so they cannot rot: sweeps → datasets,
 [compare & batteries](https://martinez-hub.github.io/mushin/notebooks/02_compare_and_batteries/),
 [studies](https://martinez-hub.github.io/mushin/notebooks/03_study/),
 [resilient sweeps](https://martinez-hub.github.io/mushin/notebooks/04_resilience/),
 [LLM eval](https://martinez-hub.github.io/mushin/notebooks/05_llm_eval/),
 [scikit-learn](https://martinez-hub.github.io/mushin/notebooks/06_sklearn_framework_agnostic/),
-and [analyzing results](https://martinez-hub.github.io/mushin/notebooks/07_analyzing_results/).
+[analyzing results](https://martinez-hub.github.io/mushin/notebooks/07_analyzing_results/)
+and [LLM examples](https://martinez-hub.github.io/mushin/notebooks/08_llm_examples/).
 
 ## Using mushin with an AI agent
 
@@ -129,7 +134,8 @@ Each links to a guide with a runnable example:
   `run(..., launcher="joblib")` or submitit; stdlib-picklable dispatch.
 - **[Multi-node & sharded training](https://martinez-hub.github.io/mushin/guides/multinode/)**:
   `HydraDDP` / `HydraFSDP` and `pin_gpu_round_robin` GPU packing, validated on a real
-  SLURM cluster.
+  SLURM cluster with mushin 0.7.0 (not since; see
+  [#419](https://github.com/martinez-hub/mushin/issues/419)).
 - **[Auto-tuning](https://martinez-hub.github.io/mushin/guides/auto-tuning/)**:
   `tune_batch_size` / `tune_learning_rate`, pinned for reproducibility.
   Deprecated in 0.22, removed in 0.23.

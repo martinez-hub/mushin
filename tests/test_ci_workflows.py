@@ -1218,6 +1218,17 @@ def test_a_dependabot_pr_that_edits_pyproject_waits_for_a_person(tmp_path, head)
     assert "Left for review: it edits pyproject.toml" in printed
 
 
+def test_dependabot_moves_only_the_lock_of_the_python_dependencies():
+    """Under its default strategy Dependabot raised floors in pyproject.toml
+    whenever [project].description differed from the latest release's PyPI
+    summary (#154; #516 took pandas from 2.2.2 to 3.1.2). `lockfile-only`
+    keeps its uv updates to uv.lock; the check above holds back any PR that
+    edits pyproject.toml all the same."""
+    config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text("utf-8"))
+    (uv,) = [u for u in config["updates"] if u["package-ecosystem"] == "uv"]
+    assert uv.get("versioning-strategy") == "lockfile-only"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
 @pytest.mark.parametrize(
     "outcome, update, reason",

@@ -198,8 +198,8 @@ therefore does not cover these, and you should not claim it does.
   `pyproject.toml` carry a comment saying why they are that version
   (`omegaconf`, `torchmetrics`, `netCDF4`, `lpips`, `pystoi` and `mcp` do not
   yet); add one with any new floor. The `min-versions` job runs the suite with
-  the core, the `eval`, `detection`, `image` and `audio` extras and the dev
-  group at their floors, and installs nothing beyond that resolution
+  the core, the `eval`, `lightning`, `detection`, `image` and `audio` extras
+  and the dev group at their floors, and installs nothing beyond that resolution
   (`make test-lowest` reproduces it in Docker). The other extras' packages are
   in the dev group or the core, so every floor is floor-tested
   (`tests/test_dependency_floors.py`). No dependency carries a platform
@@ -284,11 +284,11 @@ therefore does not cover these, and you should not claim it does.
 - **Patch-only Dependabot PRs merge themselves.**
   `.github/workflows/dependabot-auto-merge.yml` turns on auto-merge for a
   Dependabot PR whose largest bump is a patch, unless its `uv.lock` collapses a
-  package locked more than once or it edits `pyproject.toml` (Dependabot raises
-  floors there while the description differs from the last release's PyPI
-  summary; see `.github/dependabot.yml`), and the PR merges when `ci-ok`
-  passes. Pushing your own commit to a Dependabot PR turns auto-merge off, so
-  it then merges only when someone merges it. A merge made this way starts no
+  package locked more than once or it edits `pyproject.toml` (its uv updates
+  are `lockfile-only`, so it should not; it raised floors there before, see
+  `.github/dependabot.yml`), and the PR merges when `ci-ok` passes. Pushing
+  your own commit to a Dependabot PR turns auto-merge off, so it then merges
+  only when someone merges it. A merge made this way starts no
   workflows on `main` (no CI run, no docs deploy); `.github/workflows/docs.yml`
   checks once a day and deploys when the site is behind `main`.
 - **Public API** is the top-level `mushin` namespace plus the documented

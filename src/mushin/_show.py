@@ -24,6 +24,7 @@ from typing import Any
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._sweep_io import (
+    PROVENANCE_FILE,
     SNAPSHOT_CONFIG,
     SNAPSHOT_DIR,
     SNAPSHOT_HYDRA,
@@ -181,6 +182,7 @@ def _scan(
     stacklevel: int = 3,
     within=None,
     outside: list | None = None,
+    lost: list | None = None,
 ) -> tuple[list[dict], float]:
     """``_read_cells`` plus the mtime of the sweep's manifest (0.0 when none
     is usable, `_manifest_mtime`), read once so the two never disagree. Each
@@ -215,7 +217,11 @@ def _scan(
     is left out as a dir that holds no cell. ``outside``, when given,
     collects each such dir with the files ``within`` failed (the dir itself
     among them, when it did), so the server can say which cells it did not
-    judge, and why."""
+    judge, and why.
+
+    ``lost``, when given, collects the key of each cell the latest run's
+    manifest lists completed whose dir holds no record (`lost_records`):
+    no row is its, and the scan warns of it. `show` counts it not started."""
     from ._resume import STATUS_FILE
     from ._sweep_io import (
         MANIFEST_FILE,
@@ -227,6 +233,8 @@ def _scan(
         job_override_texts,
         judge_record,
         latest_run_dirs,
+        lost_records,
+        lost_records_text,
         read_recorded_metrics,
         read_without_record,
         run_failed_cell,
@@ -427,6 +435,30 @@ def _scan(
             + "; ".join(ignored[:5])
             + (" ..." if len(ignored) > 5 else "")
             + ". Each is listed completed, with no metrics.",
+            stacklevel=stacklevel,
+        )
+    # A completed cell of the run whose record is gone has no row above (no
+    # reader takes a metrics file no record vouches for), and the run's
+    # manifest still counts it completed: said, not dropped in silence. One
+    # that has a row after all is not lost: a record in another dir names
+    # it (its dir moved since, or an earlier run's in a reused working_dir).
+    # An empty combo is a cell too: a run with no swept axis has one, which
+    # its manifest keys "".
+    listed = {combo_key(c["combo"]) for c in cells if isinstance(c.get("combo"), dict)}
+    gone = [
+        (key, where)
+        for key, where in lost_records(manifest, latest.run_id, within=within)
+        if key not in listed
+    ]
+    if lost is not None:
+        lost.extend(key for key, _ in gone)
+    if gone:
+        from ._console import warn_best_effort
+
+        warn_best_effort(
+            lost_records_text(root, gone)
+            + ", so none of them is listed, a reload counts each not run, and a "
+            "resume runs it again.",
             stacklevel=stacklevel,
         )
     return _one_row_per_cell(cells, latest), manifest_mtime
@@ -889,9 +921,11 @@ class SweepProgress:
         run has finished, they are its manifest's verdicts on every cell of
         its grid, which include a cell whose job died before it recorded
         anything, except a completed cell whose metrics file is not its
-        record's, which counts failed, as its row says, and two cells of an
-        interpolated axis whose values resolve alike, which share one
-        verdict and count by their own rows' statuses.
+        record's, which counts failed, as its row says; one whose record
+        is gone since, which no reader takes a result of: it counts as not
+        started, as a reload counts it not run, with a warning; and two
+        cells of an interpolated axis whose values resolve alike, which
+        share one verdict and count by their own rows' statuses.
     earlier : int
         Rows in the table that another run wrote, not counted above: a
         ``queued`` row of an earlier run's launch whose job has not started,
@@ -971,11 +1005,15 @@ class SweepProgress:
 _STATUSES = ("completed", "failed", "skipped", "running", "queued")
 
 
-def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress | None:
+def _progress(
+    root: Path, cells: list[dict], latest: _Latest, lost: list[str] = ()
+) -> SweepProgress | None:
     """The latest run's progress over ``cells`` (``show``'s rows before
     rendering, each with its record's ``run_id``), or None when the
     directory names no run (``latest``, its `_Latest`): no readable
-    ``multirun.yaml``, or one from before runs were named."""
+    ``multirun.yaml``, or one from before runs were named. ``lost`` are the
+    keys of the cells the run's manifest lists completed whose record is
+    gone (`_scan`'s), which no reader takes a result of."""
     from ._collect import grid_size
     from ._sweep_io import Manifest, combo_key
 
@@ -1005,6 +1043,12 @@ def _progress(root: Path, cells: list[dict], latest: _Latest) -> SweepProgress |
             key = combo_key(c["combo"]) if c.get("refused") else None
             if c.get("run_id") == run_id and verdicts.get(key) == "completed":
                 verdicts[key] = "failed"
+        # A cell the run completed whose record is gone has no result in any
+        # reader (a reload counts it not run, a resume runs it again): not
+        # counted done, so it is one of the grid's cells not started.
+        for key in lost:
+            if verdicts.get(key) == "completed":
+                verdicts[key] = None
         # The manifest keys cells by their values, so two cells of an
         # interpolated axis whose values resolve alike (`${base_lr}` and
         # 0.1) share an entry, while the table and the dataset keep both
@@ -1254,10 +1298,11 @@ def show(
     root = Path(root)
     # Read once, for the rows and the progress line alike.
     latest = _latest_run(root, stacklevel=3) if root.is_dir() else _Latest()
-    cells, _ = _scan(root, records=records, latest=latest)
+    lost: list[str] = []
+    cells, _ = _scan(root, records=records, latest=latest, lost=lost)
     queued, replaced = _queued(root, cells, records)
     cells = [c for i, c in enumerate(cells) if i not in replaced] + queued
-    progress = _progress(root, cells, latest)
+    progress = _progress(root, cells, latest, lost)
     # A row another run wrote (`SweepProgress.earlier`: an earlier run's
     # record in a dir of this run, or a queued cell of its launch) looks
     # like this run's but for the run it names: a `run` column says whose
@@ -1754,7 +1799,7 @@ def _read_provenance(cells: list[dict]) -> dict | None:
     first, or None if none is readable."""
     from ._provenance import representative_record
 
-    return representative_record(c["dir"] / "mushin_provenance.json" for c in cells)
+    return representative_record(c["dir"] / PROVENANCE_FILE for c in cells)
 
 
 # Fields that vary per cell / per run rather than describing the environment;

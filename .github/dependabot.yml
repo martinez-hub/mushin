@@ -5,6 +5,12 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Move uv.lock only, never pyproject.toml: its floors and caps are
+    # decisions about what mushin supports, not version bumps (see the note on
+    # floors below). A new version that needs a manifest change, such as one
+    # past a cap (`mcp < 3`, the docs group's `mkdocs-material < 10` and
+    # `mkdocstrings < 2`), gets no PR: raise the cap by hand.
+    versioning-strategy: lockfile-only
     open-pull-requests-limit: 5
     groups:
       # Bundle minor + patch bumps into one PR to avoid PR sprawl;
@@ -22,14 +28,15 @@ updates:
     #     `uv lock --upgrade-package <name>`. If it does propose a bump for such
     #     a package, its `uv lock --upgrade-package <name>==<ver>` collapses
     #     every entry to that one version, so check the uv.lock diff.
-    #   - Runtime floors in pyproject.toml stay put only while
-    #     [project].description matches the PyPI summary of the latest
-    #     release; when they differ, Dependabot raises floors (#154), the dev
-    #     group's too, and the PR still counts as the lock's bump: #516, a
-    #     patch bump of the locked pandas, took its floor from 2.2.2 to 3.1.2
-    #     after #445 reworded the description, which PyPI shows only from the
-    #     next release. The auto-merge workflow leaves any PR that edits
-    #     pyproject.toml for a person: put the floors back before merging it.
+    #   - Under the default strategy, floors in pyproject.toml stayed put
+    #     only while [project].description matched the PyPI summary of the
+    #     latest release; when they differed, Dependabot raised floors (#154),
+    #     the dev group's too, and the PR still counted as the lock's bump:
+    #     #516, a patch bump of the locked pandas, took its floor from 2.2.2
+    #     to 3.1.2 after #445 reworded the description, which PyPI shows only
+    #     from the next release. `lockfile-only` above stops that. The
+    #     auto-merge workflow still leaves any PR that edits pyproject.toml
+    #     for a person, should one arrive.
     ignore:
       # setuptools lives in [build-system] requires, which the uv ecosystem
       # updater does not edit at all — same "Declaration not found" failure,

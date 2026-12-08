@@ -75,13 +75,17 @@ TrainerConfig = builds(
 
 ## Reproducibility
 
-Seed each rank deterministically so a 64-GPU run reproduces a 1-GPU run:
+Seed each rank deterministically, so that a rerun on the same number of GPUs
+reproduces the run:
 
 ```python
 from mushin import seed_everything_per_rank
 
 seed_everything_per_rank(1234)  # each rank: 1234 + global_rank
 ```
+
+Each rank draws from a seed of its own, so a run on another number of GPUs (a
+64-GPU run against a 1-GPU one) draws differently and does not reproduce it.
 
 ## Metrics
 
@@ -139,10 +143,10 @@ Two multi-rank cautions:
   that SLURM preempts and requeues after the deadline still runs, since it
   started before it.
 - Every rank of a cell runs the task function, but only global rank 0
-  writes the cell's status record, its metrics file and its `cache_dir`
-  entry: the cell's result is rank 0's, and what is on disk does not depend
-  on which rank finished last. Each rank still writes its own provenance
-  record and, under `on_error="nan"`, the traceback of a failure of its own;
+  writes the cell's status record, its metrics file, its provenance record
+  and its `cache_dir` entry: the cell's result is rank 0's, and what is on
+  disk does not depend on which rank finished last. Each rank still writes,
+  under `on_error="nan"`, the traceback of a failure of its own;
   `MetricsCallback`'s `.pt` files are rank-0-only by design. The cell fails
   when the task raises on any rank, or a rank dies, under either `on_error`.
 - Every rank's `mushin_resume` holds the same `attempt`, `is_resume` and
