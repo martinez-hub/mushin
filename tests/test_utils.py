@@ -219,6 +219,79 @@ def test_load_from_checkpoint_missing_model_attr_raises(tmp_path):
         load_from_checkpoint(model, ckpt=ckpt, model_attr="no_such_submodule")
 
 
+def _set_home(monkeypatch, home) -> None:
+    """Point ``Path.home()`` at ``home``: through ``HOME`` on POSIX, and
+    ``USERPROFILE`` on Windows, where Python reads that and not ``HOME``."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def test_set_home_moves_path_home_on_every_platform(tmp_path, monkeypatch):
+    """What the checkpoint tests below rely on, checked where they run, and
+    as Windows reads it (`ntpath`) wherever they run."""
+    import ntpath
+
+    _set_home(monkeypatch, tmp_path / "home")
+    assert Path.home() == tmp_path / "home"
+    assert ntpath.expanduser("~") == str(tmp_path / "home")
+
+
+def test_load_from_checkpoint_names_the_path_it_was_given(tmp_path, monkeypatch):
+    """A missing file was retried under ~/.torch/models, and torch then
+    named only that path, one the caller never gave."""
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    _set_home(monkeypatch, tmp_path / "home")
+    model = torch.nn.Linear(1, 1, bias=False)
+    with pytest.raises(FileNotFoundError, match=r"'nope\.pt' not found") as err:
+        load_from_checkpoint(model, ckpt="nope.pt")
+    assert str(tmp_path / "home" / ".torch" / "models" / "nope.pt") in str(err.value)
+
+
+def test_load_from_checkpoint_looks_under_torch_models(tmp_path, monkeypatch):
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    home = tmp_path / "home"
+    (home / ".torch" / "models").mkdir(parents=True)
+    torch.save({"weight": torch.full((1, 1), 3.0)}, home / ".torch/models/m.pt")
+    _set_home(monkeypatch, home)
+    monkeypatch.chdir(tmp_path)  # where no m.pt is
+    model = load_from_checkpoint(torch.nn.Linear(1, 1, bias=False), ckpt="m.pt")
+    assert model.weight.item() == 3.0
+
+
+@pytest.mark.parametrize("prefix", ["model", "model."])
+def test_weights_key_strip_loads_only_the_weights_under_the_prefix(tmp_path, prefix):
+    """The docstring said the prefix is removed from each key; the weights
+    without it are left out, as a LightningModule's other weights must be."""
+    import torch
+
+    from mushin._utils import load_from_checkpoint
+
+    ckpt = tmp_path / "m.ckpt"
+    torch.save(
+        {
+            "state_dict": {
+                "model.weight": torch.full((1, 1), 2.0),
+                "model.bias": torch.full((1,), 5.0),
+                "head.weight": torch.zeros(3, 3),  # another module's: left out
+            }
+        },
+        ckpt,
+    )
+    model = load_from_checkpoint(
+        torch.nn.Linear(1, 1),
+        ckpt=ckpt,
+        weights_key="state_dict",
+        weights_key_strip=prefix,
+    )
+    assert (model.weight.item(), model.bias.item()) == (2.0, 5.0)
+
+
 def _weights(module):
     return {k: v.clone() for k, v in module.state_dict().items()}
 

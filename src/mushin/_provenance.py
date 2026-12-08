@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import re
 import subprocess
 import sys
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -19,44 +21,101 @@ from ._sweep_io import PROVENANCE_FILE, _atomic_write_text
 _PKGS = ("mushin-py", "torch", "numpy", "pytorch-lightning", "hydra-core", "hydra-zen")
 
 _REDACTED = "***REDACTED***"
-# Config keys whose values are secrets (redacted regardless of their content).
-_REDACT_KEY_RE = re.compile(
-    r"(?i)(api[_-]?key|secret|token|password|passwd|credential|auth)"
+# The words of a config key that name a secret, whose value is redacted
+# whatever it holds (`_secret_key`). Whole words of the key, not text inside
+# one: as text, `token` and `auth` redacted `max_tokens`, `tokenizer`,
+# `pad_token_id` and `author`, so a swept `max_tokens` left the records
+# unable to tell its cells apart.
+_SECRET_WORDS = frozenset(
+    {
+        "secret",
+        "secrets",
+        "password",
+        "passwords",
+        "passwd",
+        "credential",
+        "credentials",
+        "auth",
+        "oauth",
+        "authorization",
+        "authentication",
+        "apikey",
+        "apikeys",
+    }
 )
-# Secret-shaped values that may hide under an innocent key (provider tokens).
+# Two words that name a secret together (`api_key`, `apiKey`, `private_key`).
+_SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key")})
+# The word `token` names a credential wherever it stands in a key
+# (`hf_token`, `AUTH_TOKEN`, `access_token_value`), but a tokenizer's special
+# tokens are named so too, after the token they stand for (`pad_token: "<pad>"`,
+# `eos_token_id`).
+_SPECIAL_TOKENS = frozenset(
+    {"pad", "eos", "bos", "unk", "sep", "cls", "mask", "stop", "start", "end"}
+)
+# Secret-shaped values that may hide under an innocent key (provider tokens),
+# at the start of a word: inside one (`mask-rcnn_R_50`, `task-classification`,
+# `dataset_hf_mirror`) the prefix is the word's text, not a token's.
 _REDACT_VALUE_RE = re.compile(
-    r"(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
+    r"(?<![A-Za-z0-9_])(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
 )
 
 
-def _git() -> dict:
+def _git(where: str | None = None) -> dict:
+    """The git state of the work tree that holds directory ``where`` (the
+    directory of the sweep's own source, `_source_dir`), else of the one
+    that holds this process's working directory: its ``root``, the commit
+    (``sha``), the ``branch``, and whether the tree is ``dirty``. Each is
+    None when git cannot say."""
     # git writes ref names and paths in UTF-8 whatever the locale: decoding
     # them in the locale's encoding recorded a non-ASCII branch as mojibake on
     # Windows, or as None where the decode raised. "replace" keeps a stray
     # byte from losing the field.
     utf8 = {"encoding": "utf-8", "errors": "replace"}
 
-    def run(*a):
+    def run(*a, cwd=None):
         try:
-            return (
-                subprocess.run(a, capture_output=True, timeout=5, **utf8).stdout.strip()
-                or None
-            )
+            done = subprocess.run(a, capture_output=True, timeout=5, cwd=cwd, **utf8)
+            # A failed call is no answer, whatever it printed: in a repository
+            # with no commit yet, `git rev-parse HEAD` exits 128 and prints
+            # "HEAD", which was recorded as the commit (and as the branch).
+            return (done.stdout.strip() or None) if done.returncode == 0 else None
         # No git on PATH (FileNotFoundError) or one that cannot run (another
-        # OSError), or a call past its timeout (TimeoutExpired): no answer.
+        # OSError, a `cwd` that is gone among them), or a call past its
+        # timeout (TimeoutExpired): no answer.
         except (OSError, subprocess.SubprocessError):
             return None
 
-    sha = run("git", "rev-parse", "HEAD")
+    # The source's work tree, else the working directory's: a task in no
+    # work tree (a script in a scratch directory) records the one it was
+    # launched from, as every sweep did before the source was looked for.
+    root = (
+        None if where is None else run("git", "rev-parse", "--show-toplevel", cwd=where)
+    )
+    if root is None:
+        root = run("git", "rev-parse", "--show-toplevel")
+    sha = None if root is None else run("git", "rev-parse", "HEAD", cwd=root)
     if sha is None:
-        return {"sha": None, "dirty": None, "branch": None}
+        return {"root": root, "sha": None, "dirty": None, "branch": None}
     # `dirty` must distinguish "verified clean" (False) from "could not verify"
     # (None): the shared `run` helper maps a failure AND clean-empty output to
     # None, which would record a confident dirty=False for a status call that
     # timed out (plausible on a large repo / slow cluster filesystem).
+    # Untracked files and submodules counted whatever the user's git config
+    # says: `status.showUntrackedFiles=no`, common in a large repository,
+    # hid an uncommitted module the task imports, and the record said clean.
     try:
         st = subprocess.run(
-            ("git", "status", "--porcelain"), capture_output=True, timeout=5, **utf8
+            (
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ),
+            capture_output=True,
+            timeout=5,
+            cwd=root,
+            **utf8,
         )
         dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
     # The failures `run` reads as no answer (a git that cannot run, or a
@@ -65,10 +124,42 @@ def _git() -> dict:
     except (OSError, subprocess.SubprocessError):
         dirty = None
     return {
+        "root": root,
         "sha": sha,
         "dirty": dirty,
-        "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+        "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD", cwd=root),
     }
+
+
+def _source_dir(roots) -> str | None:
+    """The directory of the file that defines the sweep's own code: the first
+    of ``roots`` (the task, then the code a Study trains, then the workflow
+    class), or a function it wraps (a partial's, a decorator's
+    ``__wrapped__``), whose module is the project's rather than mushin's,
+    the standard library's or a non-editable install's. None when none has a
+    file: a function defined in a notebook, or at an interactive prompt."""
+    import types
+
+    from ._resume import _is_foreign_module, _root_layers
+
+    for root in roots:
+        for layer in _root_layers(root):
+            if isinstance(layer, types.MethodType):
+                layer = layer.__func__
+            if isinstance(layer, types.FunctionType):
+                # The function's own globals: a `@mushin.sweep` task is a copy
+                # under another qualname, and a notebook cell's code names a
+                # temporary file, while its globals hold no `__file__`.
+                name, file = layer.__module__, layer.__globals__.get("__file__")
+            else:
+                cls = layer if isinstance(layer, type) else type(layer)
+                name = cls.__module__
+                file = getattr(sys.modules.get(name), "__file__", None)
+            if not isinstance(name, str) or not isinstance(file, str) or not file:
+                continue
+            if not _is_foreign_module(name, file):
+                return os.path.dirname(os.path.abspath(file))
+    return None
 
 
 def _versions() -> dict:
@@ -300,18 +391,24 @@ def representative_record(paths) -> dict | None:
     return first
 
 
-def capture_base() -> dict:
-    """The sweep-constant part of a provenance record: python/platform plus the
-    git state and package versions, which are identical for every cell in a
-    sweep but expensive to compute (``_git()`` spawns three git subprocesses),
-    so a sweep captures it ONCE and reuses it for all cells rather than paying
-    it per cell (3N git subprocesses for an N-cell sweep). The accelerator is
-    not part of it: it belongs to the process that runs the cell (``capture``,
-    then ``record_accelerator`` once the task has run)."""
+def capture_base(roots=()) -> dict:
+    """The sweep-constant part of a provenance record: the git state and
+    package versions, which are identical for every cell in a sweep but
+    expensive to compute (``_git()`` spawns four git subprocesses), so a
+    sweep captures it ONCE and reuses it for all cells rather than paying it
+    per cell (4N git subprocesses for an N-cell sweep). The git state is
+    that of the work tree holding the source of ``roots`` (`_source_dir`),
+    else of the working directory: ``cd data && python ~/code/train.py``
+    recorded the data directory's tree, or none, and could call it clean
+    while the task's own code was not. It holds the
+    python and platform of the process that called ``run()`` too, which
+    ``capture`` replaces with the cell's own, as it does the accelerator: a
+    cell runs elsewhere under submitit (a compute node, perhaps under another
+    interpreter), and its record named the login node's."""
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "git": _git(),
+        "git": _git(_source_dir(roots)),
         "packages": _versions(),
     }
 
@@ -319,9 +416,10 @@ def capture_base() -> dict:
 def capture(config: Any = None, base: dict | None = None) -> dict:
     """A full provenance record. ``base`` is the sweep-constant part from
     ``capture_base()``; when omitted it is computed fresh (so a standalone call
-    still works). ``timestamp``, ``config`` and the accelerator vary per cell:
-    the accelerator is this process's view, never another process's (a base
-    from before 0.17 may carry one; it is replaced). A config that cannot be
+    still works). ``timestamp``, ``config``, the python, the platform and the
+    accelerator vary per cell: each is this process's view, never another
+    process's (a base from before 0.17 may carry an accelerator; it is
+    replaced). A config that cannot be
     read as one is recorded as None, and ``error`` says why
     (``"config: ValueError: ..."``)."""
     if base is None:
@@ -329,6 +427,10 @@ def capture(config: Any = None, base: dict | None = None) -> dict:
     record = {
         "timestamp": datetime.now(UTC).isoformat(),
         **base,
+        # This process's: the base's are those of the process that called
+        # run(), which need not be where the cell runs (`capture_base`).
+        "python": platform.python_version(),
+        "platform": platform.platform(),
         "accelerator": _seen_accelerator(),
         "config": None,
     }
@@ -363,15 +465,16 @@ def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> A
 def _redact_config(obj: Any) -> Any:
     """Redact secret-shaped config values before they are written to disk.
 
-    A value under a secret-named key (``api_key``, ``token``, ...) is redacted
-    wholesale; a provider-token-shaped string (``sk-...``, ``hf_...``) is
-    redacted even under an innocent key. Structure and non-secret values are
-    preserved so the record stays useful. A value json cannot write (a Path)
-    is taken as its text, and redacted as a string is (#398).
+    A value under a secret-named key (``api_key``, ``hf_token``, ...;
+    `_secret_key`) is redacted wholesale; a provider-token-shaped string
+    (``sk-...``, ``hf_...``) is redacted even under an innocent key.
+    Structure and non-secret values are preserved so the record stays
+    useful. A value json cannot write (a Path) is taken as its text, and
+    redacted as a string is (#398).
     """
     if isinstance(obj, dict):
         return {
-            k: (_REDACTED if _REDACT_KEY_RE.search(str(k)) else _redact_config(v))
+            k: (_REDACTED if _secret_key(k) else _redact_config(v))
             for k, v in obj.items()
         }
     if isinstance(obj, list):
@@ -380,6 +483,48 @@ def _redact_config(obj: Any) -> Any:
         return obj
     text = obj if isinstance(obj, str) else str(obj)
     return _REDACTED if _REDACT_VALUE_RE.search(text) else text
+
+
+# The words `_secret_key` reads, which a part of a key spelled in a case of
+# its own (`toKeN`, `aPi`) still is, rather than humps.
+_KEY_WORDS = _SECRET_WORDS | {w for pair in _SECRET_PAIRS for w in pair} | {"token"}
+
+
+def _key_words(key: str) -> list[str]:
+    """The words of a config key, lower-cased: split at every character that
+    is not a letter or a digit, and a camel-cased part at its humps
+    (``hfToken``, ``APIKey``), unless the part is itself one of the words a
+    secret is named by (`_KEY_WORDS`), in whatever case."""
+    words: list[str] = []
+    for part in re.split(r"[^A-Za-z0-9]+", key):
+        if not part:
+            continue
+        lowered = part.lower()
+        humps = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", part)
+        if len(humps) > 1 and lowered not in _KEY_WORDS:
+            words.extend(h.lower() for h in humps)
+        else:
+            words.append(lowered)
+    return words
+
+
+def _secret_key(key: Any) -> bool:
+    """Whether config key ``key`` names a secret: one of its words is a
+    secret word, two of them name one together, or one is ``token``
+    (``hf_token``, ``access_token_value``), but for a tokenizer's special
+    token (``eos_token``, ``pad_token_id``)."""
+    words = _key_words(str(key))
+    if any(w in _SECRET_WORDS for w in words):
+        return True
+    if any(pair in _SECRET_PAIRS for pair in pairwise(words)):
+        return True
+    # Anywhere in the key, not only at its end: `access_token_value` holds a
+    # credential as surely as `access_token` does, and was redacted while
+    # `token` was matched as text.
+    return any(
+        word == "token" and (i == 0 or words[i - 1] not in _SPECIAL_TOKENS)
+        for i, word in enumerate(words)
+    )
 
 
 class UnreadableConfig:

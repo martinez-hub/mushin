@@ -7310,7 +7310,12 @@ class BaseWorkflow:
 
         from ._provenance import capture_base
 
-        _base_provenance = capture_base()
+        # The git state of the work tree holding the sweep's own code: the
+        # task, the code a Study trains, else the workflow class, the first
+        # defined in the project's files; else of the working directory.
+        _base_provenance = capture_base(
+            (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
+        )
 
         # Kill-durable resume state (only when resuming) — built here so the
         # runner can hold it. Slimmed to the completed {combo_key: dir} map:

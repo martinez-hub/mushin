@@ -235,10 +235,12 @@ rules:
   compared without a word. Check `wf.is_complete` before comparing. Rename
   yours if needed (`ds.rename({"model": "method"})`). To pick one method, use
   `ds.sel({"method": "new"})`: `ds.sel(method="new")` does not select, since
-  `method` is also a keyword of `sel`. A method whose score is the same for
-  every seed in a metric gets NaN for its pairs in that metric, and
-  `significant` False: untested, not a tie. `compare_methods` warns only
-  when that holds in every metric, so check the NaN p-values.
+  `method` is also a keyword of `sel`. Two methods whose scores are each the
+  same for every seed in a metric get NaN for their pair in that metric, and
+  `significant` False: untested, not a tie. Against a method that varies, one
+  that does not is tested, on the other's seed variance alone.
+  `compare_methods` warns of such a method only when it holds in every
+  metric, so check the NaN p-values.
 - **Seeds.** With `k` methods there are `m = k * (k - 1) / 2` pairs, and with
   Wilcoxon a pair can only be significant at 0.05 if
   `m * 2 ** (1 - n) < 0.05` for `n` seeds. So use at least 6 seeds for 2
@@ -262,7 +264,8 @@ rules:
   (in the order of `ds["method"]`), which keeps the record of failed cells.
 - **Commit before the final runs.** Each cell's `mushin_provenance.json`
   records the git commit and whether the tree was dirty, and untracked files
-  count. Add `runs/`, `__pycache__/` and any logs to `.gitignore`, commit,
+  count. The tree is the one holding the task's source (`git.root`), else the
+  one you launched from. Add `runs/`, `__pycache__/` and any logs to `.gitignore`, commit,
   and check that `git status --porcelain` prints nothing before the final run.
 - **Record the environment of the final run** with `capture_env=True`: it
   writes the full package list to `mushin_env.txt` in the sweep directory.

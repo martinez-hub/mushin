@@ -18,8 +18,9 @@ def separated(
     n_methods: int, n_seeds: int, metrics: Sequence[str] = ("score",)
 ) -> xr.Dataset:
     """Methods separated perfectly. Each method's scores vary across seeds (a
-    method constant across seeds gets NaN), and each pair's differences are
-    distinct and nonzero (tied differences make the Wilcoxon p approximate)."""
+    pair of methods constant across seeds gets NaN), and each pair's
+    differences are distinct and nonzero (tied differences make the Wilcoxon p
+    approximate)."""
     scores = np.array([(np.arange(n_seeds) + 1.0) * (i + 1) for i in range(n_methods)])
     return xr.Dataset(
         # One buffer per metric, so masking a method in one leaves the others.
