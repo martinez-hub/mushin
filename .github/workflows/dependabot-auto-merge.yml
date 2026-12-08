@@ -9,8 +9,9 @@ name: Dependabot auto-merge
 # A PR that edits pyproject.toml waits too, whatever its bump: a uv update that
 # only moves the lock leaves pyproject.toml as it is, so an edit there moves a
 # floor or a cap. #516 was a "patch" bump of the locked pandas that also raised
-# its floor from 2.2.2 to 3.1.2, a major version, and merged itself; see the
-# note on floors in .github/dependabot.yml for why Dependabot raises them.
+# its floor from 2.2.2 to 3.1.2, a major version, and merged itself. The uv
+# updates are now `lockfile-only` (.github/dependabot.yml), which should keep
+# Dependabot out of pyproject.toml; this check stays as the guard if it does not.
 #
 # Action bumps arrive as majors (the workflows pin `@v7`-style tags), so they
 # always wait for review too. That matters because PR CI never runs the actions
