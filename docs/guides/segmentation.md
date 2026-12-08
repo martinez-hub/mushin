@@ -97,11 +97,16 @@ result = mushin.compare(
     task="segmentation",
     num_classes=21,
     ignore_index=255,
+    test="welch",  # the default Wilcoxon cannot reach p < 0.05 over 3 seeds
 )
 ```
 
-`Study`, which took the same arguments, is deprecated in 0.22 and removed in
-0.23.
+`compare` tests with the paired Wilcoxon by default, which needs at least 6
+seeds to reach `alpha=0.05` for two methods (more for more methods), and
+warns when it cannot. Over 3 seeds, as here and in the runnable example
+above, pass `test="welch"`, or train more seeds: see
+[Statistics](statistics.md#underpowered-test-warning). `Study`, which took
+the same arguments, is deprecated in 0.22 and removed in 0.23.
 
 !!! tip "Pitfalls"
     - **Input shape:** Models must accept `(N, C, H, W)` and return

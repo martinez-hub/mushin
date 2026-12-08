@@ -11,10 +11,16 @@ this: **fail-soft** runs, **resume**, and **provenance**.
 
 ## Fail-soft: `on_error="nan"`
 
-By default a failing job aborts the whole sweep and re-raises the exception
-(`on_error="raise"`). Pass `on_error="nan"` instead and mushin keeps going: the
-failing cell is recorded, its grid position becomes `NaN`, a `UserWarning` is
-emitted, and every other cell completes normally.
+By default (`on_error="raise"`) a failing job does not stop the others in its
+batch: Hydra's launchers run every job of a batch to its end, and `run()` then
+re-raises the first failed cell's exception instead of returning results (the
+cells that completed are recorded, and a rerun with `resume=True` reuses them).
+A sweep is one batch unless you set `hydra.sweeper.max_batch_size`; then
+Hydra's sweeper raises once the batch holding the failure has run, and the
+batches after it do not run (a rerun with `resume=True` runs them). Pass
+`on_error="nan"` instead and mushin returns the results: the failing cell is recorded, its grid
+position becomes `NaN`, a `UserWarning` is emitted, and every other cell
+completes normally.
 
 ```python
 from mushin import multirun
@@ -139,6 +145,17 @@ ran. A record from mushin 0.21.0 or earlier holds none: where its value
 names its cell (a scalar swept value) it is read the same, and where it
 does not (a dict merged into its key's default) the reload refuses the
 sweep, naming the dir, rather than count a cell that ran as not run.
+
+A completed cell whose status record is lost after its run (removed by
+hand, or left out of a copy or a sync), or whose whole dir is, has no
+result: no reader takes a metrics file that no record vouches for. The
+reload counts the cell not run (in `skipped`), `mushin.show` lists no row
+of it and counts it not started in its progress line, and a resume runs it
+again. When the run's manifest lists the cell completed, each of them (the
+reload, `show`, `best`, `diff`, the export and the resume) warns, naming
+the cell and its dir; where the dir remains, the MCP server lists its
+metrics file under `unreadable`, saying why. A sweep from before records,
+whose manifest names no run, is read by its manifest, as before.
 
 ## Resume: fill only the failed cells
 
