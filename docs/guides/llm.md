@@ -1,40 +1,119 @@
 # LLM evaluation
 
 !!! note "Requires the `eval` extra"
-    LLM evaluation (`compare_llms`, `llm_judge`) is part of mushin's optional
+    LLM evaluation (`compare_scores`, `llm_judge`) is part of mushin's optional
     evaluation layer, installed with `pip install "mushin-py[eval]"`. See
     [Installation](../install.md#optional-extras).
 
+!!! warning "`compare_llms` is deprecated in 0.22 and removed in 0.23"
+    `compare_llms` ran your systems as well as comparing them, and from 0.23
+    mushin keeps only the comparison: score each item yourself, as the
+    Quickstart below does, and pass the scores to `compare_scores`, which runs
+    the same tests, corrections and item-level bootstrap. Its `System`,
+    `Metric` and `Example` aliases go with it; `compare_scores` and
+    `llm_judge` stay. [Moving off `compare_llms`](#moving-off-compare_llms)
+    gives the replacement for each of its arguments.
+
 The "vibes eval" problem: it's common to eyeball a handful of outputs and
 declare a new prompt or model "better", but that impression may be pure
-sampling noise. `mushin.llm.compare_llms` runs each system across
-reproducible stochastic seeds, scores every `(system, seed)` pair with a
-user-supplied metric, and reports pairwise significance (Holm-corrected by
-default; pass `correction=` for Bonferroni, Benjamini–Hochberg FDR, or none). The
-same statistical spine that powers `mushin.benchmark.compare` for torch
-models works here; you just bring the systems, data, and metric.
+sampling noise. Run each system across reproducible stochastic seeds, score
+every item, and `mushin.llm.compare_scores` reports pairwise significance
+across the seeds (Holm-corrected by default; pass `correction=` for Bonferroni,
+Benjamini–Hochberg FDR, or none) and across the items. The same statistical
+spine that powers `mushin.benchmark.compare` for torch models works here; you
+bring the systems, data, and metric.
 
 > **Prefer to follow along?** [Notebook 05: LLM evaluation](../notebooks/05_llm_eval.ipynb)
-> runs a full `compare_llms` example with outputs and a per-seed score plot.
+> runs a full example with outputs and a per-seed score plot.
 
 ## Quickstart
 
 ```python
 --8<--
-examples/compare_llms_demo.py:run
+examples/compare_llms_demo.py:systems
 --8<--
 ```
 
-`systems` maps a name to a callable `system(inputs, seed) -> outputs`. The
-seed is passed so each system can wire it to its own sampling parameter
-(provider `seed` param, local RNG, temperature). mushin manages no concurrency
-or rate limiting; that's the system's responsibility.
+Each system is a callable `system(inputs, seed) -> outputs`. The seed is
+passed so each system can wire it to its own sampling parameter (provider
+`seed` param, local RNG, temperature). Run each one once per seed, score every
+output, and compare the scores:
+
+```python
+--8<--
+examples/compare_llms_demo.py:scores
+--8<--
+```
+
+A system's scores are one row per seed and one score per item, and every
+system scores the same items in the same order: item *i* of one system is
+paired with item *i* of the others. mushin manages no concurrency or rate
+limiting; the loop that calls your systems does.
+
+## Moving off `compare_llms`
+
+`compare_llms(systems, data, metric, seeds)` ran the Quickstart's loop for you
+and compared the scores as `compare_scores` does, with the same tests,
+corrections and item-level bootstrap: `run(data)` in
+[`examples/compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py)
+makes the Quickstart's comparison through `compare_llms`, and the test suite
+checks that the two agree. The loop differs from it in four ways:
+
+- `compare_scores` numbers the runs `0, 1, ...` on its `seed` axis, where
+  `compare_llms` labelled them with your seeds; `run_with_scores` relabels
+  them with `result.data.assign_coords(seed=list(SEEDS))`.
+- `compare_scores` averages a system's item scores with NumPy, where
+  `compare_llms` summed them in order, so a mean can differ in its last
+  digit.
+- `compare_llms` checked its arguments before it called a system: the test and
+  correction names, one `clusters=` label per item, and no seed given twice (a
+  repeated seed is the same trial, not another sample). `compare_scores`
+  checks its own when you call it, after the systems have run, and cannot
+  see your seeds. Keep the scores apart from the comparison, as `score_items`
+  does, or save them, so a mistake in the comparison costs no calls; and give
+  each seed once.
+- `compare_llms` passed each output and reference through JSON before the
+  metric saw them, so a tuple became a list and a dict's integer keys became
+  strings. The loop hands your metric what the system returned; convert there
+  if your metric relied on that.
+
+Each of its other arguments has a replacement:
+
+| `compare_llms` took | in its place |
+| --- | --- |
+| `metric=`, a callable | call it on each output and its reference in the loop, as the Quickstart calls `exact_match` |
+| `metric=llm_judge(...)` | the same, passing the trial's seed, `judge(output, reference, seed=seed)`, as `compare_llms` did, so a stochastic judge is tied to the trial |
+| `metric=`, a dict of metrics | one `compare_scores` call per metric, with `metric_name=` naming it |
+| `metric=`, a torchmetrics metric | a sweep whose task returns it ([below](#a-metric-with-no-per-item-scores)); `compare_llms` gave it no item statistics either |
+| `test=`, `alpha=`, `correction=`, `item_bootstrap=`, `clusters=` | the same arguments of `compare_scores` |
+| a hydra-zen config as a system | `hydra_zen.instantiate` it once, before the loop, as `compare_llms` did |
+| `cache=` | keep each system's outputs yourself (a JSON file per system and seed, say) and score from them, or use your harness's cache |
+
+### A metric with no per-item scores
+
+A corpus-level metric (corpus BLEU, a torchmetrics error rate over the whole
+run) scores a run at once, so there are no per-item scores for
+`compare_scores`, and `compare_llms` gave it only the seed-axis test (its item
+columns were `NaN`). Run the systems as a mushin sweep over `method` and
+`seed` whose task returns the metric, and compare the methods with
+`compare_methods` on the dataset the sweep returns:
+
+```python
+--8<--
+examples/compare_llms_demo.py:corpus
+--8<--
+```
+
+That gives the seed-axis columns `compare_llms` gave for such a metric, which
+the test suite checks too. The sweep records each cell's result as it
+finishes, so running it again with `resume=True` runs only the cells a
+previous run did not finish.
 
 ## Seeds and stochasticity
 
-Each `(system, seed)` pair is one "trial". mushin runs each system once per
-seed and computes a single aggregate score (mean over examples) for that trial.
-The variance **across seeds** is what the significance test operates on.
+Each `(system, seed)` pair is one "trial": one row of a system's scores.
+mushin means the row into a single score for that trial, and the variance
+**across seeds** is what the significance test operates on.
 
 A deterministic system (same output for every seed) produces zero
 within-system variance. Two such systems have no seed variance to test, so
@@ -52,22 +131,12 @@ one's seed variance. That is exactly the same behavior as the torch path (see
     whose item-level interval straddles 0 (`item_p = 0.22`, i.e. ~11% of
     resampled eval sets reverse the winner).
 
-    That is why `compare_llms` also runs a **paired item-level bootstrap** and
+    That is why `compare_scores` also runs a **paired item-level bootstrap** and
     puts it in the same table; see [Item-level uncertainty](#item-level-uncertainty).
     Read both. A seed-significant result whose item interval straddles 0 is not
     a result you should report.
 
-```python
-result = compare_llms(
-    {"gpt4": gpt4_system, "claude": claude_system},
-    data=eval_data,
-    metric=exact_match,
-    seeds=range(10),  # 10 seeds → more power
-    test="welch",
-)
-```
-
-More seeds narrow the confidence interval, so prefer more when you can afford
+More seeds (`SEEDS = range(10)` in the Quickstart) narrow the confidence interval, so prefer more when you can afford
 them; how many you need depends on the effect size and the seed-to-seed
 variance, not on a fixed threshold. What a given seed count can rule out is
 fixed, though: the parametric tests (`welch`, the default, and `ttest_rel`) can
@@ -77,7 +146,7 @@ systems, because a paired Wilcoxon bottoms out at p = 0.25 over 3 seeds; with
 more systems the default Holm correction raises the floor (7 Wilcoxon seeds for
 3 systems, 8 for 4; see
 [Understanding the statistics](statistics.md#underpowered-test-warning)).
-`compare_llms` warns when the test you chose cannot reach `alpha` for the system
+`compare_scores` warns when the test you chose cannot reach `alpha` for the system
 pairs it corrects over (the warning comes from `compare_methods` and calls them
 method pairs, as the comparisons table calls systems `method_a` and
 `method_b`).
@@ -92,7 +161,7 @@ method pairs, as the comparisons table calls systems `method_a` and
 
 ## Item-level uncertainty
 
-Alongside the seed-based test, `compare_llms` resamples the **eval items** with
+Alongside the seed-based test, `compare_scores` resamples the **eval items** with
 replacement (a paired bootstrap, Koehn 2004) and reports five extra columns on
 `result.comparisons`:
 
@@ -116,11 +185,10 @@ row["item_ci_low"], row["item_ci_high"]  # would other prompts agree?
 
 Two caveats worth knowing:
 
-- **Only for per-item metrics.** Plain callables (including `llm_judge`) are
-  scored per example, so they get item statistics. torchmetrics metrics are
-  `update(batch)` → `compute()` and expose only an aggregate, so their item
-  columns are `NaN`; scoring them per example would change what the metric
-  means (corpus BLEU is not the mean of sentence BLEU).
+- **Only for per-item scores.** A corpus-level metric exposes only an
+  aggregate, and scoring it per example would change what it means (corpus
+  BLEU is not the mean of sentence BLEU); compare it across seeds alone, as
+  [A metric with no per-item scores](#a-metric-with-no-per-item-scores) does.
 - **It does not rescue two deterministic systems.** Item variance exists at
   temperature 0, so the bootstrap still answers the eval-set question there,
   but the seed-based columns of their pair remain masked.
@@ -138,7 +206,7 @@ independent and reports an interval that is too narrow.
 Pass a per-item group label and the bootstrap resamples **whole groups** instead:
 
 ```python
-result = compare_llms(..., clusters=passage_id_per_item)
+result = compare_scores(scores, clusters=passage_id_per_item)
 ```
 
 In this repo's tests (25 groups of 8, true difference 0), ignoring the grouping
@@ -159,8 +227,8 @@ omit it; with one item per group the two paths are numerically identical.
 ## Bring your own scores
 
 If another harness already produced per-item results (inspect-ai, lm-eval-harness,
-your own runner), you do not have to hand mushin your execution loop to get the
-analysis:
+your own runner), pass them to `compare_scores` as they are, as the Quickstart
+passes its own:
 
 ```python
 from mushin.llm import compare_scores
@@ -260,98 +328,7 @@ against the item axis, which is the **sorted question-id order** that
 `scores_from_logs` returns as its second value; build the labels from that list,
 not from the log order.
 
-## Metric options
-
-### Plain callable
-
-A per-example scorer `(output, reference) -> float`. mushin means the
-per-example scores into one value per `(system, seed)`. A score is a number (a
-bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
-tensor. Text is not read as a number, even text that spells one: a scorer that
-returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
-it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
-does. A `np.longdouble` is read as the nearest float64, and a finite number
-past float64's range raises an `OverflowError` rather than scoring as
-infinity.
-
-```python
-def exact_match(output, reference):
-    return float(output.strip() == reference.strip())
-
-
-result = compare_llms(systems, data, metric=exact_match, seeds=range(5))
-```
-
-### torchmetrics text metrics
-
-Pass any `torchmetrics.Metric` object. mushin calls `metric.update(outputs,
-references)` with the full batch then `metric.compute()`, resetting between
-`(system, seed)` pairs. The error-rate metrics, which take flat string lists,
-plug in directly:
-
-```python
-from torchmetrics.text import CharErrorRate, WordErrorRate
-
-result = compare_llms(
-    systems,
-    data,  # each example's `reference` is a plain string
-    metric={"wer": WordErrorRate(), "cer": CharErrorRate()},
-    seeds=range(5),
-)
-```
-
-A metric whose `compute()` returns a **dict** (e.g. `SQuAD` → `exact_match`,
-`f1`) expands into one data variable per key. In a **named battery**
-(`metric={"squad": SQuAD()}`) each key is prefixed with your name →
-`squad_exact_match`, `squad_f1`; a **single bare metric** (`metric=SQuAD()`)
-keeps the raw subkeys → `exact_match`, `f1`. A metric value that is a
-**per-example sequence/tensor** (e.g. `BERTScore`'s per-prediction
-`precision`/`recall`/`f1`) is averaged over the examples to a single trial score.
-Each value it holds must be a number, as a plain callable's score must; text,
-`None` or a complex value raises a `TypeError` naming the metric.
-
-!!! warning "Shape `output`/`reference` to the metric"
-    mushin passes your raw `output`s and `reference`s straight to
-    `metric.update(outputs, references)`; it does **not** reshape them. Each
-    torchmetrics text metric expects a specific shape, so shape your example
-    `reference` (and `output`) accordingly:
-
-    | metric | `output` | `reference` (per example) |
-    |---|---|---|
-    | `WordErrorRate`, `CharErrorRate`, `MatchErrorRate` | `str` | `str` |
-    | `BLEUScore`, `SacreBLEUScore`, `CHRFScore` | `str` | **`list[str]`** (one or more references) |
-    | `SQuAD` | `{"prediction_text": str, "id": str}` | `{"answers": {...}, "id": str}` |
-
-    Passing a plain `str` reference to `BLEUScore` does **not** error but scores
-    wrong; passing plain strings to `SQuAD` raises. If a metric doesn't fit this
-    `(output, reference)` shape, wrap it in a plain `Callable[[output,
-    reference], float]` instead.
-
-!!! note "Extra deps"
-    Some torchmetrics text metrics need optional packages. `WordErrorRate`,
-    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras.
-    `ROUGEScore` needs `nltk` (`uv add nltk`) for its default `rougeLsum` key
-    and for `use_stemmer=True`; `ROUGEScore(rouge_keys=("rouge1", "rouge2",
-    "rougeL"))` does without. `rougeLsum` also needs NLTK's sentence
-    tokenizer, which torchmetrics downloads on first use; on a machine
-    without internet, download it beforehand (`nltk.download("punkt_tab")`
-    for current torchmetrics releases).
-
-### A battery of metrics
-
-Pass a `dict[str, Metric]` to score with multiple metrics at once; each
-becomes its own data variable in the result:
-
-```python
-result = compare_llms(
-    systems,
-    data,
-    metric={"exact": exact_match, "wer": WordErrorRate()},
-    seeds=range(5),
-)
-```
-
-### `llm_judge`
+## `llm_judge`
 
 Turn a judge LLM into a pointwise metric. You supply the judge callable
 `judge(prompt, seed) -> reply` (wrapping any provider/local model); mushin
@@ -366,9 +343,13 @@ def my_judge(prompt, seed):
     ...
 
 
-metric = llm_judge(my_judge, rubric="Is this answer factually correct?")
-result = compare_llms(systems, data, metric=metric, seeds=range(5))
+judge = llm_judge(my_judge, rubric="Is this answer factually correct?")
+score = judge(output, reference, seed=seed)  # in the scoring loop, per trial
 ```
+
+Pass the trial's seed, as the Quickstart passes it to each system, so a
+stochastic judge is reproducible per trial; without it the judge gets the
+`seed=` given to `llm_judge` (0 by default) on every trial.
 
 The default template asks the judge to "Reply with `yes` or `no`, or
 `score: <a number from 0 to 1>`. A reply read by its verdict or leading number
@@ -477,7 +458,140 @@ the default template should reply in one of the forms above; pass your own
 
 See [API Reference: llm](../reference/llm.md) for the full signature.
 
-## Hydra-zen system configs
+## Pitfalls
+
+- **Deterministic / seed-ignoring systems → false significance.** If a system
+  ignores the seed (temperature 0, or an API call with no seed param), its
+  scores are identical across all seeds: duplicated points, not independent
+  samples. Two such systems with different means would otherwise get a tiny
+  p-value (false significance), so their comparison is masked, and
+  `compare_scores` **warns** when a system scored the same on all seeds.
+  Against a system that varies, a seed-ignoring one is still tested, but that
+  test measures only the other system's seed variance. Wire the seed to sampling
+  (temperature, a provider seed) to get real variance, or treat that system's
+  score as a single point estimate rather than a distribution.
+- **Too few seeds for the chosen test.** The rank tests can't reach p < 0.05
+  below their floor (`wilcoxon` needs 6 seeds and `mannwhitney` 4 for two
+  systems, more under Holm for more systems; a paired Wilcoxon bottoms out at
+  p = 0.25 over 3 seeds); `compare_scores` warns when the test you picked cannot
+  reach `alpha` for the system pairs it corrects over. The parametric
+  tests (`welch`, the default, and `ttest_rel`) can reach `alpha` at 3 seeds,
+  but how many seeds you actually need depends on the effect size and the
+  seed-to-seed variance.
+- **Wrong output length.** A system must return one output per input, in
+  order. The Quickstart's `zip(..., strict=True)` raises if it returns too
+  many or too few, where a plain `zip` would pair outputs with the wrong
+  references, or silently drop items.
+- **Seeds must be unique.** Each seed is one trial; a repeated seed is the same
+  `(system, seed)` trial, not an independent sample, so duplicates would
+  understate variance and inflate significance. `compare_scores` sees only the
+  rows you pass, so it cannot tell; use `range(n)` or check your seeds.
+  (`compare_llms` refused a repeated seed with a `ValueError`.)
+- **System names must stay distinct as labels.** The result's `method`
+  coordinate holds what numpy makes of the names: it drops trailing NUL
+  characters and turns names of mixed types into strings, so `"a"` and
+  `"a\x00"`, or `1` and `"1"`, would be one system. `compare_scores` raises a
+  `ValueError` naming them, as `compare_llms` did (before any system ran, and
+  for battery keys that read the same as text, `1` and `"1"`).
+
+## `compare_llms` (deprecated)
+
+`compare_llms` still runs in 0.22, and warns. What follows is what it did,
+for code that calls it until it moves to `compare_scores`
+([Moving off `compare_llms`](#moving-off-compare_llms)).
+
+### Metric options
+
+#### Plain callable
+
+A per-example scorer `(output, reference) -> float`. mushin means the
+per-example scores into one value per `(system, seed)`. A score is a number (a
+bool counts as 0 or 1), or holds exactly one, as a one-element list, array or
+tensor. Text is not read as a number, even text that spells one: a scorer that
+returns a judge's reply as it came (`"0.8"`) raises a `TypeError`, so convert
+it with `float()` or parse it, as [`llm_judge`](#llm_judge)'s `parse`
+does. A `np.longdouble` is read as the nearest float64, and a finite number
+past float64's range raises an `OverflowError` rather than scoring as
+infinity.
+
+```python
+def exact_match(output, reference):
+    return float(output.strip() == reference.strip())
+
+
+result = compare_llms(systems, data, metric=exact_match, seeds=range(5))
+```
+
+#### torchmetrics text metrics
+
+Pass any `torchmetrics.Metric` object. mushin calls `metric.update(outputs,
+references)` with the full batch then `metric.compute()`, resetting between
+`(system, seed)` pairs. The error-rate metrics, which take flat string lists,
+plug in directly:
+
+```python
+from torchmetrics.text import CharErrorRate, WordErrorRate
+
+result = compare_llms(
+    systems,
+    data,  # each example's `reference` is a plain string
+    metric={"wer": WordErrorRate(), "cer": CharErrorRate()},
+    seeds=range(5),
+)
+```
+
+A metric whose `compute()` returns a **dict** (e.g. `SQuAD` → `exact_match`,
+`f1`) expands into one data variable per key. In a **named battery**
+(`metric={"squad": SQuAD()}`) each key is prefixed with your name →
+`squad_exact_match`, `squad_f1`; a **single bare metric** (`metric=SQuAD()`)
+keeps the raw subkeys → `exact_match`, `f1`. A metric value that is a
+**per-example sequence/tensor** (e.g. `BERTScore`'s per-prediction
+`precision`/`recall`/`f1`) is averaged over the examples to a single trial score.
+Each value it holds must be a number, as a plain callable's score must; text,
+`None` or a complex value raises a `TypeError` naming the metric.
+
+!!! warning "Shape `output`/`reference` to the metric"
+    mushin passes your raw `output`s and `reference`s straight to
+    `metric.update(outputs, references)`; it does **not** reshape them. Each
+    torchmetrics text metric expects a specific shape, so shape your example
+    `reference` (and `output`) accordingly:
+
+    | metric | `output` | `reference` (per example) |
+    |---|---|---|
+    | `WordErrorRate`, `CharErrorRate`, `MatchErrorRate` | `str` | `str` |
+    | `BLEUScore`, `SacreBLEUScore`, `CHRFScore` | `str` | **`list[str]`** (one or more references) |
+    | `SQuAD` | `{"prediction_text": str, "id": str}` | `{"answers": {...}, "id": str}` |
+
+    Passing a plain `str` reference to `BLEUScore` does **not** error but scores
+    wrong; passing plain strings to `SQuAD` raises. If a metric doesn't fit this
+    `(output, reference)` shape, wrap it in a plain `Callable[[output,
+    reference], float]` instead.
+
+!!! note "Extra deps"
+    Some torchmetrics text metrics need optional packages. `WordErrorRate`,
+    `CharErrorRate`, `BLEUScore`, and `SQuAD` work without extras.
+    `ROUGEScore` needs `nltk` (`uv add nltk`) for its default `rougeLsum` key
+    and for `use_stemmer=True`; `ROUGEScore(rouge_keys=("rouge1", "rouge2",
+    "rougeL"))` does without. `rougeLsum` also needs NLTK's sentence
+    tokenizer, which torchmetrics downloads on first use; on a machine
+    without internet, download it beforehand (`nltk.download("punkt_tab")`
+    for current torchmetrics releases).
+
+#### A battery of metrics
+
+Pass a `dict[str, Metric]` to score with multiple metrics at once; each
+becomes its own data variable in the result:
+
+```python
+result = compare_llms(
+    systems,
+    data,
+    metric={"exact": exact_match, "wer": WordErrorRate()},
+    seeds=range(5),
+)
+```
+
+### Hydra-zen system configs
 
 Systems can be hydra-zen configs (`builds(...)` output) instead of raw
 callables. mushin instantiates each system **once** before the seed loop, so a
@@ -505,7 +619,7 @@ result = compare_llms(
 mushin delegates the actual device placement and loading to the loader class;
 it only `instantiate`s and calls it. API systems simply omit device fields.
 
-## Output cache
+### Output cache
 
 Pass `cache=<dir>` to enable an on-disk output cache. mushin stores system
 outputs keyed by `(system_name, seed, sha256(input))` in JSONL files.
@@ -538,43 +652,13 @@ instead of raised.
     outputs are replayed and your comparison is silently stale. Any change to
     a system means a fresh cache directory (or a new system name).
 
-## Pitfalls
+### Pitfalls of `compare_llms`
 
-- **Deterministic / seed-ignoring systems → false significance.** If a system
-  ignores the seed (temperature 0, or an API call with no seed param), its
-  scores are identical across all seeds: duplicated points, not independent
-  samples. Two such systems with different means would otherwise get a tiny
-  p-value (false significance), so their comparison is masked, and
-  `compare_llms` **warns** when a system scored the same on all seeds. Against
-  a system that varies, a seed-ignoring one is still tested, but that test
-  measures only the other system's seed variance. Wire the seed to sampling
-  (temperature, a provider seed) to get real variance, or treat that system's
-  score as a single point estimate rather than a distribution.
-- **Too few seeds for the chosen test.** The rank tests can't reach p < 0.05
-  below their floor (`wilcoxon` needs 6 seeds and `mannwhitney` 4 for two
-  systems, more under Holm for more systems; a paired Wilcoxon bottoms out at
-  p = 0.25 over 3 seeds); `compare_llms` warns when the test you picked cannot
-  reach `alpha` for the system pairs it corrects over. The parametric
-  tests (`welch`, the default, and `ttest_rel`) can reach `alpha` at 3 seeds,
-  but how many seeds you actually need depends on the effect size and the
-  seed-to-seed variance.
-- **Wrong output length.** A system must return exactly `len(inputs)` outputs
-  in the same order; mushin raises `ValueError` immediately if it doesn't.
-- **Seeds must be unique.** Each seed is one trial; a repeated seed is the same
-  `(system, seed)` trial, not an independent sample, so duplicates would
-  understate variance and inflate significance. `compare_llms` rejects a
-  non-unique `seeds` with a `ValueError` (before any system runs).
 - **Metric output names must not collide.** In a battery, a dict-returning
   metric expands to `<name>_<subkey>`. If that collides with another entry (e.g.
-  `{"squad": SQuAD(), "squad_f1": custom}` produces two `squad_f1`), `compare_llms`
+  `{"squad": SQuAD(), "squad_f1": custom}` produces two `squad_f1`), it
   raises a `ValueError` rather than silently overwriting one score. Rename the
   battery key to disambiguate.
-- **System names must stay distinct as labels.** The result's `method`
-  coordinate holds what numpy makes of the names: it drops trailing NUL
-  characters and turns names of mixed types into strings, so `"a"` and
-  `"a\x00"`, or `1` and `"1"`, would be one system. `compare_llms` raises a
-  `ValueError` naming them before any system runs, and likewise for battery
-  keys that read the same as text (`1` and `"1"`).
 - **Cache keys and input types.** The cache key is a **type-preserving** hash of
   the input's content, so distinct inputs never collide: `{1: "x"}` vs
   `{"1": "x"}`, or a tuple vs a list, hash differently (plain JSON would

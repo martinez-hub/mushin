@@ -292,6 +292,9 @@ filterwarnings = [
     "ignore:mushin\\.tune_(batch_size|learning_rate) is deprecated:DeprecationWarning",
     "ignore:RobustnessCurve is deprecated:DeprecationWarning",
     "ignore:mushin's MCP server:DeprecationWarning",
+    "ignore:Study is deprecated:DeprecationWarning",
+    "ignore:mushin\\.llm\\.compare_llms is deprecated:DeprecationWarning",
+    "ignore:mushin\\.llm\\.(System|Metric|Example) is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]

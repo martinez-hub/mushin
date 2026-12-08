@@ -7,10 +7,10 @@
 
 mushin's metric batteries and prediction logic are fully replaceable.
 
-!!! note "`compare` and `Study` both take them"
-    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**,
-    and `Study` (and `Study.from_checkpoints`) take them too and forward them
-    to `compare`. To reuse one evaluation across calls, pass a `Task` object
+!!! note "`compare` takes them"
+    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**
+    (the deprecated `Study` and `Study.from_checkpoints` forward them to
+    it). To reuse one evaluation across calls, pass a `Task` object
     (or a registered task name) as `task=` instead: its
     `battery`/`predict_fn`/`prob_metrics` are honored. See
     [Define a reusable task](#define-a-reusable-task) below.
@@ -237,7 +237,7 @@ register_task("audio_metrics", audio_task)
 result = compare({"demucs": demucs_seeds}, data=val_loader, task="audio_metrics")
 ```
 
-`Study(task=audio_task)` takes it too. Give a registered task a name of your
+Give a registered task a name of your
 own: until 0.23 the built-in tasks hold `"audio"`, `"detection"`,
 `"retrieval"` and `"image_quality"`, and `register_task` refuses a taken name
 without `overwrite=True`.
@@ -319,7 +319,7 @@ batteries. Each is `requires_num_classes=False`; the default `predict_fn` return
 | task | default metrics | `target` (the `y` in each batch) |
 |---|---|---|
 | `regression` | mse, mae, rmse, r2, pearson, spearman | continuous tensor `(N,)` or `(N, 1)`: single-target only |
-| `image_quality` | ssim, psnr, ms_ssim, lpips | reference image `(N, C, H, W)`: `ms_ssim` needs `H, W > 160` |
+| `image_quality` | ssim, psnr, ms_ssim, lpips | reference image `(N, C, H, W)`: `ms_ssim` needs `H, W >= 176` |
 | `audio` | si_sdr, si_snr, stoi | reference waveform `(N, T)` |
 | `retrieval` | retrieval_map, ndcg, mrr, precision, recall | a `(relevance, indexes)` tuple: `relevance` binary 0/1 (only `ndcg` accepts graded) |
 
@@ -327,7 +327,7 @@ Notes on the contracts: `regression` is single-target: multi-output `(N, D>1)`
 targets crash `pearson`/`spearman` (build a custom `Task` with `num_outputs=D` for
 those). `retrieval`'s `relevance` must be binary for `retrieval_map`/`mrr`/
 `precision`/`recall`; only `ndcg` handles graded judgments. `image_quality`'s
-`ms_ssim` needs images larger than 160 px per side (torchmetrics' 5-scale default);
+`ms_ssim` needs images at least 176 px per side (torchmetrics' 5-scale default);
 drop it or customize it for smaller images.
 
 ```python

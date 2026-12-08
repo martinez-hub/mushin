@@ -1,4 +1,7 @@
-"""compare_llms: run systems across seeds, score, and compare with significance."""
+"""compare_llms: run systems across seeds, score, and compare with significance.
+
+`compare_llms` is deprecated in 0.22 and removed in 0.23; `compare_scores`
+stays."""
 
 from __future__ import annotations
 
@@ -6,7 +9,7 @@ import json
 import os
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -30,15 +33,32 @@ from mushin.benchmark._stats import (
     paired_item_bootstraps,
 )
 
+from .._zen import _warn_from_caller
 from ._cache import OutputCache, input_keys
 from ._system import as_system
 from ._types import Metric
+
+#: Why `compare_llms` warns: it is deprecated in 0.22 and goes in 0.23, with
+#: its output cache and the `System`, `Metric` and `Example` aliases that type
+#: its arguments. It runs the systems as well as comparing them, which a mushin
+#: sweep (with its resume and cache) or a harness built for LLMs does; what
+#: only mushin adds, the comparison, is `compare_scores`, which stays.
+DEPRECATION = (
+    "mushin.llm.compare_llms is deprecated and will be removed in mushin 0.23: "
+    "run each system yourself, once per seed (in a loop, a mushin sweep, or "
+    "another harness such as inspect-ai), score every item, and compare the "
+    "per-item scores with mushin.llm.compare_scores, which runs the same tests, "
+    "corrections and item-level bootstrap."
+)
 
 
 def _normalize_examples(data: Sequence[Any]) -> tuple[list[Any], list[Any]]:
     inputs, refs = [], []
     for ex in data:
-        if isinstance(ex, dict) and "input" in ex:
+        # Any mapping, not just a dict: examples written in a Hydra config are
+        # OmegaConf `DictConfig`s, which a dict check took for bare inputs, so
+        # the system got the whole mapping and every reference was None.
+        if isinstance(ex, Mapping) and "input" in ex:
             inputs.append(ex["input"])
             refs.append(ex.get("reference"))
         else:
@@ -304,6 +324,17 @@ def compare_llms(
     have an item interval that includes 0. The LLM evaluation guide walks
     through reading both.
 
+    Deprecated since 0.22 and removed in 0.23. Run each system yourself, once
+    per seed (in a loop, a mushin sweep, or another harness such as
+    inspect-ai), score every item, and pass the scores to `compare_scores`,
+    which runs the same seed-axis test, correction and item-level bootstrap.
+    It numbers the seed axis 0, 1, ...; label it with your seeds by
+    ``result.data = result.data.assign_coords(seed=list(seeds))``. For a
+    metric with no per-item scores (a torchmetrics corpus metric), sweep
+    ``method`` (the system names) and ``seed`` with a task that returns the
+    metric, and compare with ``mushin.benchmark.compare_methods(ds)``. The LLM
+    evaluation guide shows both.
+
     Parameters
     ----------
     systems : dict[str, System]
@@ -372,7 +403,13 @@ def compare_llms(
     TypeError
         Before any system is called: a system that is neither callable nor a
         config of one, or an ``item_bootstrap`` that is not an int.
+
+    Warns
+    -----
+    DeprecationWarning
+        On every call.
     """
+    _warn_from_caller(DEPRECATION, DeprecationWarning)
     if not systems:
         raise ValueError("`systems` is empty")
     # Validate up front so a typo'd test name (or any bad value below) fails
@@ -657,10 +694,14 @@ def compare_scores(
 ) -> BenchmarkResult:
     """Compare systems from **already-computed per-item scores**.
 
-    Use this when another harness (inspect-ai, lm-eval-harness, your own runner)
-    already produced per-item results and you only want the analysis: you get the
-    same ``BenchmarkResult``, corrections and item-level bootstrap as
-    ``compare_llms`` without handing mushin your execution loop.
+    Run each system yourself, once per seed, and score every item (in your own
+    loop, or in a harness such as inspect-ai or lm-eval-harness): this is the
+    analysis, a ``BenchmarkResult`` with the seed-based test, its correction and
+    the item-level bootstrap. It replaces ``compare_llms``, deprecated in 0.22
+    and removed in 0.23, which ran the systems as well. For the same scores it
+    gives what ``compare_llms`` gave, up to floating-point rounding in the
+    means, except that it numbers the seed axis 0, 1, ... where
+    ``compare_llms`` labelled it with the seeds.
 
     ``scores`` maps a system name to either
 

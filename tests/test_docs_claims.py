@@ -647,6 +647,79 @@ def test_the_judge_mention_rule_is_stated_the_same_everywhere():
         assert flat.count("every mention") == flat.count(MENTION_RULE), where
 
 
+def _ms_ssim_accepts(size: int) -> bool:
+    import torch
+    from torchmetrics.image import MultiScaleStructuralSimilarityIndexMeasure
+
+    metric = MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)
+    image = torch.rand(1, 1, size, size, generator=torch.Generator().manual_seed(0))
+    try:
+        metric.update(image, image)
+        metric.compute()
+    except ValueError:
+        return False
+    return True
+
+
+def test_the_docs_give_the_smallest_image_ms_ssim_takes():
+    """Regression: four places said ``ms_ssim`` needs ``H, W > 160`` (the
+    number in torchmetrics' own error), so 161 to 175 px were said to work
+    and raised. Each place quotes the smallest size, which works, one less
+    does not."""
+    places = {
+        "src/mushin/benchmark/_metrics.py": r"``H, W >= (\d+)``",
+        "docs/guides/batteries.md": r"`ms_ssim` needs `H, W >= (\d+)`",
+        "docs/guides/custom.md": r"`ms_ssim` needs `H, W >= (\d+)`",
+        "examples/batteries.py": r"ms_ssim needs H, W >= (\d+)",
+    }
+    quoted = set()
+    for rel, pattern in places.items():
+        found = re.findall(pattern, (ROOT / rel).read_text(encoding="utf-8"))
+        assert found, rel
+        quoted.update(int(n) for n in found)
+    custom = (ROOT / "docs/guides/custom.md").read_text(encoding="utf-8")
+    quoted.update(int(n) for n in re.findall(r"at least (\d+) px per side", custom))
+    (smallest,) = quoted
+    assert _ms_ssim_accepts(smallest)
+    assert not _ms_ssim_accepts(smallest - 1)
+
+
+def test_the_llm_notebooks_demos_show_what_their_text_says(capsys):
+    """Regression: notebook 08's "When the two axes disagree" said the item
+    axis was not decisive while its data made it as decisive as the seed
+    axis (its label "straddles 0" was hard-coded), and its clustering demo
+    added the group effect to both systems, where it cancels in their
+    difference, so the clustered interval was wider only by the luck of the
+    draw. The demos' code, run in order, now shows each claim."""
+    import json
+
+    path = ROOT / "docs" / "notebooks" / "08_llm_examples.ipynb"
+    cells = json.loads(path.read_text(encoding="utf-8"))["cells"]
+    text = "\n".join(
+        "".join(c["source"]) for c in cells if c["cell_type"] == "markdown"
+    )
+    assert "the seed axis is decisive and the item\naxis is not" in text
+    assert "The clustered interval is wider" in text
+    namespace: dict = {}
+    for cell in cells:
+        source = "".join(cell["source"])
+        if cell["cell_type"] != "code":
+            continue
+        if "compare_llms" in source and "import" in source:
+            break  # section 3 runs systems: not part of these two demos
+        exec(compile(source, str(path), "exec"), namespace)
+    capsys.readouterr()
+    row = namespace["row"]
+    assert row["p_value"] < 0.05  # the seed axis: decisive
+    assert namespace["straddles"]  # the item axis: not
+    assert row["item_ci_low"] < 0 < row["item_ci_high"]
+
+    def width(r):
+        return r["item_ci_high"] - r["item_ci_low"]
+
+    assert width(namespace["grouped"]) > width(namespace["naive"])
+
+
 _NUMBER_WORDS = dict(
     zip(
         "one two three four five six seven eight nine ten eleven twelve".split(),
@@ -960,3 +1033,30 @@ def test_the_guides_progress_command_runs_before_during_and_after_a_run(tmp_path
     started, finished = poll().strip("()").split(", ")
     assert re.fullmatch(r"'\d{4}-\d{2}-\d{2}T[\d:.+]+'", started), started
     assert finished == "True"
+
+
+def test_the_resilience_guides_training_recipe_runs_on_the_example(
+    tmp_path, monkeypatch
+):
+    """The resilience guide's "Training runs, then compare" recipe, run as
+    written with `train` from the example the Studies guide shows (as the
+    guide says to): every run trains, and each model is saved.
+
+    Regression: unreleased (found in review): the recipe swept methods the
+    example does not define, so every run failed. It is here, not with the
+    example's other tests, because the docs job runs this file on every PR."""
+    from train_then_compare import train
+
+    page = ROOT / "docs" / "guides" / "resilience.md"
+    text = page.read_text(encoding="utf-8")
+    section = text.split("## Training runs, then compare", 1)[1]
+    block = section.split("```python\n", 1)[1].split("\n```", 1)[0]
+    placeholder = '"/abs/path/to/checkpoints"'
+    assert placeholder in block
+    checkpoints = tmp_path / "checkpoints"
+    block = block.replace(placeholder, repr(str(checkpoints)))
+    monkeypatch.chdir(tmp_path)
+    exec(compile(block, str(page), "exec"), {"train": train})
+    assert train.workflow.is_complete
+    saved = sorted(p.name for p in checkpoints.iterdir())
+    assert saved == [f"{m}_seed{s}.pt" for m in ("linear", "mlp") for s in (0, 1, 2)]
