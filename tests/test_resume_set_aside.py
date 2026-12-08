@@ -31,6 +31,7 @@ from mushin._resume import STATUS_FILE, read_cell_status, write_cell_status
 from mushin._sweep_io import (
     MANIFEST_FILE,
     METRICS_FILE,
+    PROVENANCE_FILE,
     Manifest,
     combo_key,
     displaced_records,
@@ -110,10 +111,11 @@ def test_the_prior_map_never_names_a_dir_holding_another_cells_record(
 
 @pytest.mark.parametrize("links", [True, False], ids=["hard-link", "copy"])
 def test_an_entry_keeps_the_cell_as_it_was_set_aside(tmp_path, monkeypatch, links):
-    """An entry holds the cell's record and metrics as they were when it was
-    set aside, whether the filesystem links or copies them, however the dir
-    is rewritten after (a record replaced, a metrics file removed, as the
-    job that takes the dir does); the dir keeps its files."""
+    """An entry holds the cell's record, metrics and provenance record as
+    they were when it was set aside, whether the filesystem links or copies
+    them, however the dir is rewritten after (a record replaced, a metrics
+    file removed, as the job that takes the dir does); the dir keeps its
+    files."""
     if not links:
 
         def no_link(*args, **kwargs):
@@ -122,14 +124,19 @@ def test_an_entry_keeps_the_cell_as_it_was_set_aside(tmp_path, monkeypatch, link
         monkeypatch.setattr(os, "link", no_link)
     root = _fresh(tmp_path)
     d = _cell(root, "0", 1, value=1.5)
+    (d / PROVENANCE_FILE).write_text('{"cell": 1}')
     key = combo_key({"x": 1})
     where = set_aside(root, key, "0")
     assert _sweep_io.is_displaced(where)
     assert (d / STATUS_FILE).exists() and (d / METRICS_FILE).exists()
+    assert (d / PROVENANCE_FILE).exists()
     write_cell_status(d, status="running", combo={"x": 2}, attempt=1)
     (d / METRICS_FILE).unlink()
+    # As the job that takes the dir writes its own record (write_provenance).
+    _sweep_io._atomic_write_text(d / PROVENANCE_FILE, '{"cell": 2}', mkdir=False)
     entry = root / where
     assert json.loads((entry / METRICS_FILE).read_text()) == {"v": 1.5}
+    assert (entry / PROVENANCE_FILE).read_text() == '{"cell": 1}'
     assert json.loads((entry / STATUS_FILE).read_text())["combo"] == {"x": 1}
     assert displaced_records(root) == {key: [where]}
     # Set aside again (a later resume) while the dir holds the same files:
@@ -148,6 +155,13 @@ def test_an_entry_keeps_the_cell_as_it_was_set_aside(tmp_path, monkeypatch, link
     assert json.loads((root / again / METRICS_FILE).read_text()) == {"v": 2.5}
     assert json.loads((root / once / METRICS_FILE).read_text()) == {"v": 1.5}
     assert sorted(displaced_records(root)[key]) == sorted([where, once, again])
+    # An entry without a provenance record (as one set aside by a mushin from
+    # before entries took it) is not the same as the dir that holds one.
+    (d1 / PROVENANCE_FILE).write_text('{"cell": 1}')
+    latest = set_aside(root, key, "1")
+    assert latest not in (once, again)
+    assert (root / latest / PROVENANCE_FILE).read_text() == '{"cell": 1}'
+    assert set_aside(root, key, "1") == latest
 
 
 def test_only_complete_entries_of_completed_cells_are_read(tmp_path):

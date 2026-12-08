@@ -24,6 +24,7 @@ from typing import Any
 from ._console import echo
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._sweep_io import (
+    PROVENANCE_FILE,
     SNAPSHOT_CONFIG,
     SNAPSHOT_DIR,
     SNAPSHOT_HYDRA,
@@ -1798,7 +1799,7 @@ def _read_provenance(cells: list[dict]) -> dict | None:
     first, or None if none is readable."""
     from ._provenance import representative_record
 
-    return representative_record(c["dir"] / "mushin_provenance.json" for c in cells)
+    return representative_record(c["dir"] / PROVENANCE_FILE for c in cells)
 
 
 # Fields that vary per cell / per run rather than describing the environment;

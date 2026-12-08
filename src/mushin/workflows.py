@@ -3385,11 +3385,13 @@ def _record_dead_cell(
     run's in a reused dir, which names another run or none) gets the one
     ``run_job`` would have written, so a reload finds this job's config
     beside its record. A metrics file a prior attempt left is removed,
-    unless ``keep_metrics`` (another job's, in a dir two cells share), and
-    a failed cell under ``on_error="nan"`` gets mushin_error.txt: the line
-    naming this run (`_sweep_io.error_file_text`), the one-line summary,
-    which names the job's log, then submitit's message (under ``"raise"``
-    the raised error carries submitit's message alone).
+    unless ``keep_metrics`` (another job's, in a dir two cells share), as
+    is a provenance record where ``prior`` is not this run's (the job never
+    started, so the record is an earlier run's). A failed cell under
+    ``on_error="nan"`` gets mushin_error.txt: the line naming this run
+    (`_sweep_io.error_file_text`), the one-line summary, which names the
+    job's log, then submitit's message (under ``"raise"`` the raised error
+    carries submitit's message alone).
 
     The record is written first: it is what a reload, a resume and a later
     run read, and over the job's own completed record (#406) it must say
@@ -3403,7 +3405,7 @@ def _record_dead_cell(
     from omegaconf import OmegaConf
 
     from ._resume import STATUS_FILE, write_cell_status
-    from ._sweep_io import METRICS_FILE, remove_sidecar
+    from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, remove_sidecar
 
     try:
         cell_dir = _job_dir(ret)
@@ -3473,6 +3475,13 @@ def _record_dead_cell(
     # that is not this job's success reads as one.
     if not keep_metrics and not remove_sidecar(cell_dir / METRICS_FILE):
         stays.append(cell_dir / METRICS_FILE)
+    # A provenance record is this job's once its runner wrote this run's
+    # 'running' (which removed an earlier run's, `_TaskRunner.__call__`);
+    # one in a dir the job never recorded in is an earlier run's, which
+    # `wf.provenance` would take for this run's. Nothing reads it as the
+    # cell's result, so one that cannot be removed is not warned about.
+    if not keep_metrics and run_id is not None and prior.get("run_id") != run_id:
+        remove_sidecar(cell_dir / PROVENANCE_FILE)
     if status == "failed" and on_error == "nan":
         try:
             # UTF-8 whatever the locale: the error stream is the job's output.
@@ -4030,7 +4039,7 @@ class _TaskRunner:
         # Grid subsampling: the set of Hydra job numbers to actually run (None =
         # run every cell). A cell whose job.num is not selected is skipped
         # (NaN), keyed on the deterministic job index so it's launcher- and
-        # axis-type-agnostic and identical across a resume.
+        # axis-type-agnostic and the same on every run of the grid.
         self.sampled_indices = sampled_indices
         # Content-addressed cross-working_dir cache: a directory keyed on
         # (config fingerprint, code fingerprint, project-code fingerprints). A
@@ -4374,8 +4383,10 @@ class _TaskRunner:
         from ._resume import cell_project_record
         from ._sweep_io import (
             METRICS_FILE,
+            PROVENANCE_FILE,
             combo_key,
-            read_metrics_sidecar,
+            place_provenance,
+            read_cache_entry,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -4383,8 +4394,9 @@ class _TaskRunner:
         # (0) sampling skip — BEFORE resume/budget/compute. A cell whose Hydra
         # job number is not in the selected sample never runs (NaN); keying on
         # the job index (not the combo) makes the selection launcher- and
-        # axis-type-agnostic and identical across a resume. An un-sampled cell is
-        # recorded 'skipped', so a later resume WITHOUT `sample` fills it in.
+        # axis-type-agnostic, and the same on every run of the grid. An
+        # un-sampled cell is recorded 'skipped', so a later resume WITHOUT
+        # `sample` fills it in.
         # No job number -> don't skip.
         if self.sampled_indices is not None:
             if job_num is not None and job_num not in self.sampled_indices:
@@ -4404,8 +4416,11 @@ class _TaskRunner:
                     # A skipped cell has no valid metrics; drop any sidecar a
                     # prior sweep left in this reused dir so show/export don't
                     # list old metrics on a 'skipped' row while to_xarray
-                    # NaN-fills it.
+                    # NaN-fills it. Nor a provenance record: one there is the
+                    # prior sweep's, which `wf.provenance` and the dataset's
+                    # attrs took for this run's.
                     remove_sidecar(cwd / METRICS_FILE)
+                    remove_sidecar(cwd / PROVENANCE_FILE)
 
                 return _SkippedRun("not sampled"), None, skipped
 
@@ -4443,17 +4458,22 @@ class _TaskRunner:
         # the manifest and an offline load see a normal completed cell.
         cache_key = self._cache_key(chash, deps)
         if cache_key is not None:
-            cache_cell = Path(self.cache_dir) / cache_key
-            cached = read_metrics_sidecar(cache_cell)
-            if cached is not None:
+            entry = read_cache_entry(Path(self.cache_dir) / cache_key)
+            if entry is not None:
+                cached, record = entry
                 combo = self._combo(cfg, self.swept_names)
 
-                def cache_hit(cached=cached, combo=combo):
+                def cache_hit(cached=cached, record=record, combo=combo):
                     # 'running' first, as for a reuse (`_reuse`): the dir may
                     # hold another cell's completed record, which a kill
                     # between the two files must not leave beside this
                     # cell's result.
                     write_status(cwd, status="running", combo=combo, attempt=1)
+                    # The record of the run that computed the result, read
+                    # from the entry with its metrics; an entry from before
+                    # entries held one has none, and the dir then keeps none
+                    # either, rather than an earlier computation's.
+                    place_provenance(cwd, record)
                     written = write_metrics_sidecar(cwd, cached)
                     write_status(
                         cwd,
@@ -4611,6 +4631,7 @@ class _TaskRunner:
         from ._resume import merge_project_records, wrote_no_metrics
         from ._sweep_io import (
             METRICS_FILE,
+            carry_provenance,
             read_recorded_metrics,
             remove_sidecar,
             write_metrics_sidecar,
@@ -4705,6 +4726,10 @@ class _TaskRunner:
 
         def running():
             write_status(cwd, status="running", combo=sc, attempt=1, **kept)
+            # The provenance record of the run that computed the result, from
+            # where it was reused: ``cwd`` may hold another cell's (the grid
+            # moved the cells) or none. A no-op when it is ``cell_dir``.
+            carry_provenance(cell_dir, cwd)
 
         if cached is not None:
             # Refresh THIS job dir so its metrics/status match the config
@@ -5276,6 +5301,9 @@ class _TaskRunner:
         )
         from ._sweep_io import (
             METRICS_FILE,
+            PROVENANCE_FILE,
+            publish_cache_entry,
+            read_provenance_text,
             remove_sidecar,
             write_metrics_sidecar,
         )
@@ -5385,6 +5413,7 @@ class _TaskRunner:
                 )
                 # Same reused-dir hygiene as the sampling skip above.
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
                 return _SkippedRun()
 
         # (2) fail-soft wraps everything below, only when on_error == "nan"
@@ -5416,12 +5445,15 @@ class _TaskRunner:
             # reused dir, #355) is not this cell's result: this attempt writes
             # its own or none, so a reload must not take that one for it. The
             # task that records the cell removes it, before its 'running'
-            # write. A runner pickled before `run_id` existed (an array queued
-            # before an upgrade) has none, and leaves the file, as before
-            # this rule.
+            # write, and the provenance record beside it, which describes
+            # that result: this attempt writes its own, and one that fails
+            # before it can leaves none, not the earlier sweep's. A runner
+            # pickled before `run_id` existed (an array queued before an
+            # upgrade) has none, and leaves the files, as before this rule.
             earlier = read_cell_status(cwd) or {}
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
+                remove_sidecar(cwd / PROVENANCE_FILE)
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -5442,6 +5474,23 @@ class _TaskRunner:
             # resolves the job's config in place, and a config read after
             # that holds every resolved `${oc.env:...}` value (#383).
             authored = authored_config(cfg)
+            written = NOT_WRITTEN
+            # The first task's alone, as the status record is: every task
+            # wrote one to the same file, so the record in the dir (and the
+            # one a cache entry copies) was whichever task wrote last.
+            # Written before pre_task, so a cell whose pre_task raises (a
+            # seeding hook, a config its wrapper cannot resolve) leaves its
+            # lineage too, as the task's failure does.
+            if first:
+                try:
+                    written = write_provenance(cwd, authored, base=self.base_provenance)
+                except Exception as error:  # noqa: BLE001 - the cell runs, and the warning says it has no record
+                    _warn_no_provenance(error)
+                    # A record already in the dir is an earlier computation's
+                    # (a reused working_dir): the cell has none, as the
+                    # warning says.
+                    remove_sidecar(cwd / PROVENANCE_FILE)
+            has_record = written is not NOT_WRITTEN
             # The cell's user code starts here, in this process: a later
             # cell's pin_gpu_round_robin in the same process (a reused
             # worker) cannot tell whether this one started CUDA's driver.
@@ -5452,11 +5501,6 @@ class _TaskRunner:
                 # resilience guide's pattern), so the checkpoint is looked for
                 # after it, as it was when the hook ran first.
                 rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
-            written = NOT_WRITTEN
-            try:
-                written = write_provenance(cwd, authored, base=self.base_provenance)
-            except Exception as error:  # noqa: BLE001 - the cell runs, and the warning says it has no record
-                _warn_no_provenance(error)
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -5513,9 +5557,17 @@ class _TaskRunner:
                 cache_key = self._cache_key(chash, deps)
                 if cache_key is not None:
                     try:
-                        cache_cell = Path(self.cache_dir) / cache_key
-                        cache_cell.mkdir(parents=True, exist_ok=True)
-                        write_metrics_sidecar(cache_cell, metrics)
+                        # With the record of the computation that made it,
+                        # which a hit carries into its cell's dir: a cell's
+                        # record describes its result, wherever it came from.
+                        # A cell that wrote none leaves the entry none.
+                        # Published whole, so no hit takes the metrics
+                        # without their record, nor another computation's.
+                        publish_cache_entry(
+                            Path(self.cache_dir) / cache_key,
+                            metrics,
+                            read_provenance_text(cwd) if has_record else None,
+                        )
                     except OSError:
                         pass
             write_status(
@@ -7028,8 +7080,9 @@ class BaseWorkflow:
 
         sample : int | None (default: None)
             Run a random ``sample``-cell subset of the grid (rest NaN) for fast
-            exploration; deterministic and resume-safe. ``sample_seed`` varies
-            the subset.
+            exploration; deterministic (``sample_seed`` varies the subset). It
+            cannot be combined with ``resume=True``: a later resume without
+            ``sample`` keeps the sampled cells and runs the rest.
 
         cache_dir : str | None (default: None)
             Content-addressed cache of completed cells shared across
@@ -8330,7 +8383,7 @@ class BaseWorkflow:
 
         # Grid subsampling: pick a deterministic random subset of the job indices
         # 0..num_cells-1. Seeding on (num_cells, sample, sample_seed) makes the
-        # selection reproducible AND identical across a resume, and the runner
+        # selection reproducible (`resume` refuses `sample`), and the runner
         # skips any cell whose job.num is not selected. `sample >= num_cells`
         # runs the whole grid (nothing to subsample).
         sampled_indices = None
@@ -8792,9 +8845,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         job's ``mushin_provenance.json``: the first that has an accelerator,
         else the first. ``None`` if no record is found."""
         from ._provenance import representative_record
+        from ._sweep_io import PROVENANCE_FILE
 
         dirs = self.multirun_working_dirs or []
-        return representative_record(Path(d) / "mushin_provenance.json" for d in dirs)
+        return representative_record(Path(d) / PROVENANCE_FILE for d in dirs)
 
     _JOBDIR_NAME: str = "job_dir"
     # Each task's result is its cell's metrics (`BaseWorkflow`).
@@ -9156,14 +9210,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             Run only a random subset of ``sample`` cells from the full grid for
             fast exploration; the remaining cells are skipped (NaN, and
             ``self.skipped``). The subset is chosen deterministically (see
-            ``sample_seed``) so it is reproducible and identical across a resume;
-            resuming WITHOUT ``sample`` fills in the remaining cells. The full
-            grid is still composed by Hydra, and launched too (only the sampled
-            cells run), but on mushin's submitit launchers, which usually submit
-            jobs only for the sampled cells (not when the sweep has Hydra
-            callbacks). ``sample >= n_cells`` runs
-            everything. A sampled sweep is intentionally incomplete
-            (``is_complete`` is False).
+            ``sample_seed``), so it is reproducible: the same grid, ``sample``
+            and ``sample_seed`` run the same cells. It cannot be combined with
+            ``resume=True``; resuming WITHOUT ``sample`` fills in the remaining
+            cells. The full grid is still composed by Hydra, and launched too
+            (only the sampled cells run), but on mushin's submitit launchers,
+            which usually submit jobs only for the sampled cells (not when the
+            sweep has Hydra callbacks). ``sample >= n_cells`` runs everything.
+            A sampled sweep is intentionally incomplete (``is_complete`` is
+            False).
         sample_seed : int (default: 0)
             Seeds the ``sample`` selection; change it to draw a different
             reproducible subset of the same grid.
