@@ -274,3 +274,261 @@ def test_every_whole_record_reads_back_and_the_notice_counts_the_bad_lines(steps
             assert str(Path(path)) in notices[0]
         else:
             assert notices == []
+
+
+# The keys `_key` gave these JSON-typed inputs before arrays were keyed by
+# content. They must not change: a changed key makes every cache made before
+# it miss, so every system is called again on every input.
+_KEYS_BEFORE = {
+    "what is 2+2?": "b8a50d65b3e296dabce07fdade6b234343e5ded68a2664d33f2d85dbaabb34c4",
+    7: "71a5c0150833f7bc2b99a8ad08af09f6e9ab327b6deb0474ffa2db9aff1b107b",
+    1.5: "c4a486833d747f4bc1c96ca7b675d2fba034bab66af2aced562ac5e57a88b100",
+    None: "45a544e3656c045a985458ca664531e60771d74fdfa465fceab8bcd8e391c768",
+    b"\x00\xff": "a46c0a62ade5ea3b115c7bf005a59f54c84d9ea36fdeaddbbe7c9b943459ea9c",
+    ("a", 1): "e0842718c0655b4962cda746d92a9a93d7957ad57fa863fba3a5bcfe35bb430a",
+}
+
+
+def test_json_inputs_keep_the_keys_they_had():
+    assert {inp: _key(inp) for inp in _KEYS_BEFORE} == _KEYS_BEFORE
+    assert (
+        _key(["a", 1])
+        == "9c67c0ec7ab61b87eb9b56ef993425d2746aa271bea33c159c540b29b992ccc3"
+    )
+    assert (
+        _key({"q": "x", "n": [1, 2.0, None]})
+        == "d7de43133e7f32d4a08088a343d4745fb77d134cb710a80c61d6f6b4750ba178"
+    )
+
+
+def _arrays_alike_but_one_value():
+    """Pairs that differ in one value inside the part of the array that
+    numpy's and torch's repr leave out (``...`` past 1000 elements)."""
+    import numpy as np
+    import torch
+
+    a = np.zeros((64, 64), dtype=np.float32)
+    b = a.copy()
+    b[32, 32] = 1.0
+    t = torch.zeros(40, 40)
+    u = t.clone()
+    u[20, 20] = 1.0
+    return {
+        "ndarray": (a, b),
+        "tensor": (t, u),
+        "bfloat16 tensor": (t.to(torch.bfloat16), u.to(torch.bfloat16)),
+        "object ndarray": (a.astype(object), b.astype(object)),
+    }
+
+
+@pytest.mark.parametrize("kind", list(_arrays_alike_but_one_value()))
+def test_arrays_that_differ_where_their_repr_is_cut_get_their_own_keys(kind):
+    a, b = _arrays_alike_but_one_value()[kind]
+    assert repr(a) == repr(b)  # what the key was made of
+    assert _key(a) != _key(b)
+    assert _key([a]) != _key({"image": b})  # inside a structure too
+
+
+def test_equal_arrays_key_alike_however_they_are_stored():
+    """A key is the values, not the memory: a strided view and its copy, or
+    a tensor and its clone, are one input."""
+    import numpy as np
+    import torch
+
+    a = np.arange(5000, dtype=np.float64).reshape(50, 100)
+    assert _key(a[:, ::2]) == _key(np.ascontiguousarray(a[:, ::2]))
+    t = torch.arange(5000.0).reshape(50, 100)
+    assert _key(t.t()) == _key(t.t().contiguous())
+    assert _key(t) == _key(t.clone().requires_grad_())
+    # a view the library resolves lazily keys as its values
+    z = torch.tensor([1 + 2j])
+    assert _key(z.conj()) == _key(torch.tensor([1 - 2j]))
+    assert _key(z.conj().imag) == _key(torch.tensor([-2.0]))  # stride 2, negated
+    assert _key(torch.eye(3).to_sparse()) == _key(torch.eye(3))
+    # but the dtype is part of the input
+    assert _key(a) != _key(a.astype(np.float32))
+    assert _key(t) != _key(t.double())
+
+
+def test_object_arrays_alike_but_for_their_dtype_get_their_own_keys():
+    """An array holding objects is keyed by its values and its dtype.
+
+    Regression: the key held only `tolist()`, which drops a structured
+    dtype's field names and types, so records alike but for them (a
+    ``prompt`` field and a ``context`` one) shared a key, and a replay gave
+    one the other's output."""
+    import numpy as np
+
+    def record(dtype):
+        return np.array([("x", 1)], dtype=dtype)
+
+    prompt = record([("prompt", object), ("n", "i4")])
+    assert _key(prompt) != _key(record([("context", object), ("n", "i4")]))
+    assert _key(prompt) != _key(record([("prompt", object), ("n", "i8")]))
+    assert _key(prompt[0]) != _key(record([("context", object), ("n", "i4")])[0])
+    assert _key(prompt) == _key(record([("prompt", object), ("n", "i4")]))
+
+
+def test_an_array_subclass_is_keyed_with_what_it_adds():
+    """A subclass adds state to its values: a masked array its mask, a tensor
+    subclass its attributes. Arrays alike but for that state get two keys;
+    alike in it too, one.
+
+    Regression: the key read a masked array through `np.asarray`, which drops
+    the mask, so [1, --] and [--, 2] (the same data, the masks swapped)
+    shared a key, and a replay gave one the other's output."""
+    import numpy as np
+    import torch
+
+    def masked(mask):
+        return np.ma.array([1, 2], mask=mask)
+
+    assert _key(masked([False, True])) != _key(masked([True, False]))
+    assert _key(masked([False, True])) == _key(masked([False, True]))
+    assert _key(masked([False, False])) != _key(np.array([1, 2]))
+
+    class Boxes(torch.Tensor):
+        pass
+
+    def boxes(canvas_size):
+        b = torch.tensor([0.0, 1.0]).as_subclass(Boxes)
+        b.canvas_size = canvas_size
+        return b
+
+    assert _key(boxes((4, 4))) != _key(boxes((8, 8)))
+    assert _key(boxes((4, 4))) == _key(boxes((4, 4)))
+
+
+def test_a_tensor_whose_values_cannot_be_read_is_refused():
+    """A tensor subclass with no storage of its own (a masked tensor) cannot
+    be read as a plain tensor: refused, naming it, rather than keyed by less
+    than it holds."""
+    import torch
+    from torch.masked import masked_tensor
+
+    from mushin.llm._cache import input_keys
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # torch.masked is a prototype
+        mt = masked_tensor(torch.tensor([1.0, 2.0]), torch.tensor([True, False]))
+    with pytest.raises(TypeError, match="input 0, a MaskedTensor: cannot read its"):
+        input_keys([mt])
+
+
+def test_other_objects_are_keyed_by_their_whole_content():
+    """A pandas Series' repr shows its head and tail: two that differ in
+    the middle read alike and shared a key."""
+    import pandas as pd
+
+    s = pd.Series([f"prompt {i}" for i in range(200)])
+    t = s.copy()
+    t[100] = "another prompt"
+    assert repr(s) == repr(t)
+    assert _key(s) != _key(t)
+    assert _key(s) == _key(s.copy())
+
+
+def test_a_set_keys_alike_whatever_the_hash_seed():
+    """A set of strings iterates in an order that changes with
+    PYTHONHASHSEED: keyed in that order, every run would miss."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "from mushin.llm._cache import _key;"
+        "words = [f'w{i}' for i in range(50)];"
+        "print(_key(set(words)), _key({'tags': frozenset(words)}))"
+    )
+    keys = {
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(keys) == 1, keys
+
+
+def test_a_replay_gives_each_array_its_own_output(tmp_path):
+    from mushin.llm import compare_llms
+
+    a, b = _arrays_alike_but_one_value()["ndarray"]
+    data = [{"input": a, "reference": 0.0}, {"input": b, "reference": 1.0}]
+
+    def system(inputs, seed):
+        return [float(x.sum()) for x in inputs]
+
+    runs = []
+    for _ in range(2):  # the first run fills the cache; the second replays it
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = compare_llms(
+                {"s": system},
+                data,
+                lambda o, r: float(o == r),
+                seeds=[0, 1],
+                cache=tmp_path,
+                item_bootstrap=0,
+            )
+        runs.append(res.data["score"].values.tolist())
+    assert runs[0] == runs[1] == [[1.0, 1.0]]
+
+
+def test_an_input_the_cache_cannot_key_is_refused_before_any_call(tmp_path):
+    from mushin.llm import compare_llms
+
+    class Local:  # a class inside a function cannot be pickled
+        pass
+
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return ["x"] * len(inputs)
+
+    with pytest.raises(TypeError, match=r"cannot key input 1, a .*Local"):
+        compare_llms(
+            {"s": system}, ["ok", Local()], lambda o, r: 1.0, seeds=[0], cache=tmp_path
+        )
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_put_many_names_an_input_without_a_key_not_its_output(tmp_path):
+    """An unkeyable input is not reported as an output that is not JSON, and
+    the file is left as it was."""
+    c = OutputCache(tmp_path)
+    c.put_many("sys", 0, [("a", "A")])
+    path = next(tmp_path.rglob("*.jsonl"))
+    before = path.read_bytes()
+    with pytest.raises(TypeError, match=r"cannot key input 1, a function") as err:
+        c.put_many("sys", 0, [("b", "B"), (lambda: 0, "C")])
+    assert "JSON-serializable" not in str(err.value)
+    assert path.read_bytes() == before
+
+
+def test_each_input_is_keyed_once_per_call(tmp_path, monkeypatch):
+    """Not once per (system, seed): keying an image hashes all of it."""
+    from mushin.llm import _cache, compare_llms
+
+    keyed = []
+    real = _cache._key
+    monkeypatch.setattr(_cache, "_key", lambda v: keyed.append(v) or real(v))
+
+    def system(inputs, seed):
+        return ["x"] * len(inputs)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        compare_llms(
+            {"s": system, "t": system},
+            ["p", "q", "r"],
+            lambda o, r: 1.0,
+            seeds=[0, 1, 2],
+            cache=tmp_path,
+        )
+    assert keyed == ["p", "q", "r"]

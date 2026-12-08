@@ -139,7 +139,9 @@ sweep. Some details:
   `"nan"` it returns the dataset with failed cells NaN, and warns.
 - A job that died gives no result file. `collect` waits once, up to 15
   seconds, for the result files of all such jobs (a shared filesystem can
-  show a file late), then records their cells.
+  show a file late), then records their cells. It waits 30 seconds when it
+  cannot refresh its view of the jobs' folder (one another user owns), as
+  submitit does.
 - With `max_total_seconds`, the budget runs from the first computed cell, so
   time a job spends queued after that counts, as with a waiting driver.
 - Every batch of a `hydra.sweeper.max_batch_size` sweep is submitted at once,
@@ -277,6 +279,11 @@ cell's directory holds, after a first line naming the run, the traceback, or,
 for a job that ended without returning, what ended it and where its log is. A reload of the sweep
 (`load_from_dir`) can then report the cell failed too, as the run did. The
 [resilience guide](resilience.md) covers failed cells and checkpoints.
+
+A job that ended without returning leaves no result file. A waiting driver
+gives each such job up to 15 seconds from when it saw the job end for its
+file to show (a shared filesystem can show one late), so the waits for
+several dead jobs run together rather than one after another.
 
 A job of several cells (`cells_per_job`, below) goes on to its next cell
 after one raises. When the job itself ends without returning, the cells it
