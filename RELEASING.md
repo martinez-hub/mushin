@@ -19,8 +19,11 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
    keeps breaking changes in the minor slot, so a patch release carrying a
    `changes/*.removed.md` fragment is refused). It runs
    `scripts/release.py prepare`, which:
-   - renames each `+<slug>` fragment after the PR whose squash merge added it,
-     so its entry carries the PR number;
+   - renames each `+<slug>` fragment after the PR whose squash merge added it
+     (`<PR>.<type>.md`, then `<PR>.<type>.1.md` and on for the PR's further
+     fragments of that type), so its entry carries the PR number; a PR's
+     second `misc` fragment is removed instead, since Misc lists only PR
+     numbers;
    - builds the new `CHANGELOG.md` section from `changes/` (towncrier) and
      deletes the consumed fragments;
    - sets the version in `pyproject.toml` and `uv.lock`;

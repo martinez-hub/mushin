@@ -98,12 +98,37 @@ def check_fragments(fragments: list[str], current: str, new: str) -> None:
         )
 
 
+def _numbered_name(changes: Path, pr: str, kind: str) -> Path:
+    """The first free name for a fragment of PR `pr`: `<PR>.<type>.md`, then
+    `<PR>.<type>.1.md`, `.2.md`... towncrier reads the trailing number as a
+    counter, so every one of them renders as an entry of its own tagged with
+    the PR. A PR often adds two fragments of one type (a fix and a second fix,
+    a change and its migration), and before the counter all but the first
+    kept their slug and went out untagged."""
+    target = changes / f"{pr}.{kind}.md"
+    counter = 0
+    while target.exists():
+        counter += 1
+        target = changes / f"{pr}.{kind}.{counter}.md"
+    return target
+
+
+def _has_entry(changes: Path, pr: str, kind: str) -> bool:
+    """Whether PR `pr` has a numbered `kind` fragment already, with or without
+    a counter. The name alone decides: changes/ also holds README.md."""
+    pattern = re.compile(rf"{pr}\.{re.escape(kind)}(\.\d+)?\.md")
+    return any(pattern.fullmatch(p.name) for p in changes.iterdir())
+
+
 def number_fragments(root: Path = ROOT) -> list[tuple[str, str]]:
-    """Rename each `+<slug>.<type>.md` fragment to `<PR>.<type>.md`, so the
+    """Rename each `+<slug>.<type>.md` fragment to `<PR>.<type>.md`, or
+    `<PR>.<type>.<n>.md` when the PR has one of that type already, so the
     changelog entry carries its PR number. The PR is the one whose squash merge
     added the fragment: its subject ends in `(#123)`. A fragment with no such
-    commit, or whose numbered name is already taken, keeps its slug. Returns
-    the (old, new) name pairs."""
+    commit keeps its slug. In a section that shows only PR numbers (`misc`,
+    `showcontent = false`), a PR's second fragment would list the PR twice, so
+    it is removed instead. Returns the (old, new) name pairs of the renames."""
+    numbers_only = {t["directory"] for t in _towncrier_types() if not t["showcontent"]}
     renamed = []
     for path in sorted((root / "changes").glob("+*.md")):
         subjects = subprocess.run(
@@ -114,11 +139,22 @@ def number_fragments(root: Path = ROOT) -> list[tuple[str, str]]:
             check=True,
         ).stdout.splitlines()
         match = re.search(r"\(#(\d+)\)$", subjects[0]) if subjects else None
-        target = match and path.with_name(f"{match[1]}.{path.name.split('.')[-2]}.md")
-        if target is None or target.exists():
-            why = "its name is taken" if target else "no PR number found"
-            print(f"{path.name}: {why}, so it keeps its slug", file=sys.stderr)
+        if match is None:
+            print(
+                f"{path.name}: no PR number found, so it keeps its slug",
+                file=sys.stderr,
+            )
             continue
+        kind = fragment_type(path.name)
+        if kind in numbers_only and _has_entry(path.parent, match[1], kind):
+            print(
+                f"{path.name}: #{match[1]} is listed under {kind} already, so it "
+                "is removed",
+                file=sys.stderr,
+            )
+            subprocess.run(["git", "rm", "-q", path.name], cwd=path.parent, check=True)
+            continue
+        target = _numbered_name(path.parent, match[1], kind)
         # `git mv`, so towncrier's later `git rm` of the fragment still works.
         subprocess.run(
             ["git", "mv", path.name, target.name], cwd=path.parent, check=True
