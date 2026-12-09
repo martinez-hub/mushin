@@ -489,8 +489,8 @@ def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
     if hosts:
         raise RuntimeError(
             f"mushin.collect: this run's submitit_local jobs ran on {sorted(hosts)}, "
-            "and only that host can tell whether they have ended. Collect it "
-            "there; nothing was written."
+            "and only that host, in the pid namespace they ran in, can tell "
+            "whether they have ended. Collect it there; nothing was written."
         )
     if states:
         count = sum(states.values())

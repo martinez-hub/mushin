@@ -15,6 +15,8 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -333,18 +335,23 @@ def _until(condition, seconds=30) -> bool:
 
 def _table(monkeypatch, read) -> None:
     """Stand ``read`` in for the process table mushin reads: a dict of each
-    pid's state and command line, or None when it cannot be read. Not
+    pid's state, command line and start, or None when it cannot be read. Not
     `raising`: each test that sets it also asserts what the real table
     gives, which a renamed seam would leave in place, failing the test."""
     monkeypatch.setattr(_jobs, "_processes", read, raising=False)
 
 
-def _local(wd: Path, pid: int, host: str | None = None) -> Path:
+def _local(
+    wd: Path, pid: int, host: str | None = None, start: str | None = None
+) -> Path:
+    """A local launch of one job, ``pid``, with its controller's ``start``
+    recorded where given (a launch an older mushin wrote has none)."""
     return launch(
         wd,
         R1,
         [(0, str(pid))],
         executor="local",
+        starts={str(pid): start} if start else None,
         host=socket.gethostname() if host is None else host,
     )
 
@@ -413,10 +420,10 @@ def test_a_zombie_has_ended_whatever_its_command_line_reads(tmp_path, monkeypatc
     wd = tmp_path / "s"
     path = _local(wd, os.getpid())
     command = f"python -m submitit.local._local {_ours(wd)}/%j"
-    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command, None)})
     with pytest.raises(ValueError, match="queued or running"):
         _run(wd)
-    _table(monkeypatch, lambda pids: {os.getpid(): ("Z", command)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("Z", command, None)})
     assert _run(wd)["v"].values.tolist() == [0.1, 0.2]
     assert not path.exists()
 
@@ -431,7 +438,7 @@ def test_a_controller_whose_command_line_cannot_be_read_yet_is_running(
     be told, so it counts as running, as any process that cannot be read."""
     wd = tmp_path / "s"
     path = _local(wd, os.getpid())
-    _table(monkeypatch, lambda pids: {os.getpid(): ("R", None)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("R", None, None)})
     with pytest.raises(ValueError, match="queued or running"):
         _run(wd)
     assert path.exists()
@@ -442,30 +449,36 @@ linux = pytest.mark.skipif(
 )
 
 
-def _stat(pid: int, name: str, state: str, flags: int) -> str:
-    """A ``/proc/<pid>/stat`` line, its fields up to the flags as Linux
-    writes them, then a few of those after."""
-    return f"{pid} ({name}) {state} 1 {pid} {pid} 0 -1 {flags} 120 0 0 0\n"
+def _stat(pid: int, name: str, state: str, flags: int, start: int) -> str:
+    """A ``/proc/<pid>/stat`` line as Linux writes it, up to its start (the
+    22nd field) and a few fields after."""
+    return (
+        f"{pid} ({name}) {state} 1 {pid} {pid} 0 -1 {flags} 120 0 0 0 1 2 0 0 "
+        f"20 0 1 0 {start} 1000 50\n"
+    )
 
 
 @linux
-def test_the_proc_table_tells_a_process_between_programs_from_a_kernel_thread(
-    tmp_path, monkeypatch
-):
+def test_the_proc_table_reads_each_process_and_its_start(tmp_path, monkeypatch):
     """An empty command line on a live process is no command it runs: a
     kernel thread's (flag ``PF_KTHREAD``), which is no job, or a program's
     process between programs, whose command cannot be read yet. A zombie's
-    is empty too, and the state says it has ended."""
+    is empty too, and the state says it has ended. Each process's start is
+    its tick since boot, with the boot and the pid namespace the table
+    numbers its pids in."""
     proc = tmp_path / "proc"
-    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "ns").mkdir(parents=True)
+    (proc / "self" / "ns" / "pid").symlink_to("pid:[42]")
+    (proc / "sys" / "kernel" / "random").mkdir(parents=True)
+    (proc / "sys" / "kernel" / "random" / "boot_id").write_text("b1\n")
     controller = b"python\0-m\0submitit.local._local\0/s/.submitit/%j\0"
     entries = {
-        10: (_stat(10, "python", "R", 0x400000), b""),
-        11: (_stat(11, "kworker/0:1", "I", 0x04208060), b""),
-        12: (_stat(12, "python", "Z", 0x40040C), b""),
-        13: (_stat(13, "python", "S", 0x400000), controller),
+        10: (_stat(10, "python", "R", 0x400000, 110), b""),
+        11: (_stat(11, "kworker/0:1", "I", 0x04208060, 111), b""),
+        12: (_stat(12, "python", "Z", 0x40040C, 112), b""),
+        13: (_stat(13, "python", "S", 0x400000, 113), controller),
         # A name holding `) ` is read from its last `)`.
-        14: (_stat(14, "a) S (b", "S", 0x400000), controller),
+        14: (_stat(14, "a) S (b", "S", 0x400000, 114), controller),
     }
     for pid, (stat, argv) in entries.items():
         (proc / str(pid)).mkdir()
@@ -473,16 +486,24 @@ def test_the_proc_table_tells_a_process_between_programs_from_a_kernel_thread(
         (proc / str(pid) / "cmdline").write_bytes(argv)
     monkeypatch.setattr(_jobs, "_PROC", str(proc))
     command = "python -m submitit.local._local /s/.submitit/%j"
+    P = _jobs._Process
     assert _jobs._processes([*entries, 99]) == {
-        10: ("R", None),
-        11: ("I", ""),
-        12: ("Z", ""),
-        13: ("S", command),
-        14: ("S", command),
+        10: P("R", None, "proc:pid:[42]/b1:110"),
+        11: P("I", "", "proc:pid:[42]/b1:111"),
+        12: P("Z", "", "proc:pid:[42]/b1:112"),
+        13: P("S", command, "proc:pid:[42]/b1:113"),
+        14: P("S", command, "proc:pid:[42]/b1:114"),
     }
-    # A line without its flags is not a table this reads.
-    (proc / "10" / "stat").write_text("10 (python) R 1 10\n")
-    assert _jobs._processes([10]) is None
+    assert _jobs.starts_of([13, 13, 99]) == {13: "proc:pid:[42]/b1:113"}
+    # A pid namespace or a boot that cannot be read is read as such.
+    (proc / "self" / "ns" / "pid").unlink()
+    (proc / "sys" / "kernel" / "random" / "boot_id").unlink()
+    assert _jobs.starts_of([13]) == {13: "proc:?/?:113"}
+    # A line without its flags, or without its start, is not a table this
+    # reads.
+    for line in ("10 (python) R 1 10\n", _stat(10, "python", "R", 0, 7)[:-12]):
+        (proc / "10" / "stat").write_text(line)
+        assert _jobs._processes([10]) is None
 
 
 @linux
@@ -497,7 +518,7 @@ def test_a_kernel_thread_is_not_a_job(tmp_path):
     if not threads:
         pytest.skip("no kernel thread is visible here (a pid namespace)")
     found = _jobs._processes(threads[:1])
-    assert found is not None and found[threads[0]][1] == ""
+    assert found is not None and found[threads[0]].command == ""
     assert not _jobs._any_alive(threads[:1], _ours(tmp_path / "s"))
 
 
@@ -513,13 +534,146 @@ def _kernel_thread(entry: Path) -> bool:
 @pytest.mark.parametrize("runs", CONTROLLERS)
 def test_a_controller_probed_as_popen_returns_is_running(tmp_path, runs):
     """The race itself, on real processes: each stand-in controller is
-    probed the moment `Popen` returns. On Linux, reading only the command
-    line, that judged a running controller ended in 21 of 300 starts."""
+    probed the moment `Popen` returns, its start read first, as the
+    launcher reads it. Until its `exec` is through, a controller's command
+    line reads empty, or its parent's (min-versions' CI, on 44129a5): read
+    by its command line alone, a running controller was taken for an ended
+    job in 21 of 300 starts on Linux. Its start is its own from its fork."""
     folder = _ours(tmp_path / "s")
     for _ in range(100):
         with _controller(tmp_path, folder, runs) as (proc, _):
+            starts = _jobs.starts_of([proc.pid])
             seen = _jobs._processes([proc.pid])
-            assert _jobs._any_alive([proc.pid], folder), seen
+            assert proc.pid in starts, seen
+            assert _jobs._any_alive([proc.pid], folder, starts), seen
+
+
+@posix
+def test_a_controller_is_judged_by_its_start_whatever_its_command_line_reads(
+    tmp_path, monkeypatch
+):
+    """A launch that recorded its controller's start judges the process
+    holding the pid by it. The same start is the controller, running
+    whatever its command line reads (its parent's while it starts, as on
+    min-versions' CI); another is a process given the pid since, whatever
+    it runs, as is one after a reboot; a start that cannot be read is not
+    known to have ended. So judge run()'s guard and collect (by command
+    line), and `show` and `cancel` (`ended_locally`)."""
+    wd = tmp_path / "s"
+    here = _jobs._table_context()
+    path = _local(wd, os.getpid(), start=f"{here}/b1:100")
+    (read,), _ = _jobs.read_launches(wd)
+    assert read.cells[0].start == f"{here}/b1:100"
+    parent = "python -u -c import sys;exec(eval(sys.stdin.readline()))"
+    ours = f"python -m submitit.local._local {_ours(wd)}/%j"
+
+    def holder(command, start, state="R"):
+        _table(monkeypatch, lambda pids: {os.getpid(): (state, command, start)})
+
+    def judged():
+        return (
+            _jobs._local_state(read, read.cells, own_command=True),
+            _jobs.ended_locally(read),
+        )
+
+    for command, start in [(parent, f"{here}/b1:100"), (None, f"{here}/b1:100")]:
+        holder(command, start)
+        assert judged() == ("live", False)
+    holder(ours, None)
+    assert judged() == ("live", False)
+    holder(ours, f"{here}/b1:100", "Z")
+    assert judged() == ("ended", True)
+    for start in (f"{here}/b1:101", f"{here}/b2:100"):
+        holder(ours, start)
+        assert judged() == ("ended", True)
+    holder(parent, f"{here}/b1:100")
+    with pytest.raises(ValueError, match="queued or running"):
+        _run(wd)
+    holder(ours, f"{here}/b1:101")
+    assert _run(wd)["v"].values.tolist() == [0.1, 0.2]
+    assert not path.exists()
+
+
+@posix
+def test_a_launch_from_another_pid_namespace_is_not_judged_here(tmp_path, monkeypatch):
+    """A pid names a process of the pid namespace that numbered it, and a
+    container with a namespace of its own may keep its host's name: a
+    launch whose starts were read in another table than this process reads
+    tells nothing of this one's processes. The run warns and goes ahead, as
+    for another host's launch, and the table is not read."""
+    wd = tmp_path / "s"
+    path = _local(wd, os.getpid(), start="proc:pid:[1]/b1:100")
+    _table(monkeypatch, lambda pids: pytest.fail(f"the table was read for {pids}"))
+    (read,), _ = _jobs.read_launches(wd)
+    assert _jobs._local_state(read, read.cells, own_command=True) == "unknown"
+    assert not _jobs.ended_locally(read)
+    with pytest.warns(UserWarning) as caught:
+        assert _run(wd)["v"].values.tolist() == [0.1, 0.2]
+    assert any(str(path) in str(w.message) for w in caught)
+    assert path.exists()
+    # Nor for no pids at all (a detached launch whose cells all settled).
+    assert _jobs.starts_of([]) == {}
+
+
+@posix
+def test_ps_gives_each_process_its_start(tmp_path, monkeypatch):
+    """Where there is no ``/proc`` (macOS; on Linux, here hidden), ``ps``
+    gives each process's start, to the second: a controller's is the same
+    before its exec and after, another's is not the job, and a zombie has
+    ended."""
+    if shutil.which("ps") is None:
+        pytest.skip("no ps here")
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(_jobs, "_PROC", str(tmp_path / "no-proc"))
+    assert _jobs._table_context() == "ps"
+    folder = _ours(tmp_path / "s")
+    with _controller(tmp_path, folder) as (proc, release):
+        starts = _jobs.starts_of([proc.pid])
+        stamp = r"[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d \d{4}"
+        assert re.fullmatch(f"ps/{stamp}", starts[proc.pid])
+        assert _jobs._any_alive([proc.pid], folder, starts)
+
+        def runs() -> bool:
+            command = (_jobs._processes([proc.pid]) or {})[proc.pid].command
+            return _jobs._runs_controller(command or "", folder)
+
+        assert _until(runs)
+        assert _jobs.starts_of([proc.pid]) == starts
+        other = {proc.pid: "ps/Thu Jan 1 00:00:00 1970"}
+        assert not _jobs._any_alive([proc.pid], folder, other)
+        release.touch()
+        assert _until(lambda: _zombie(proc.pid))
+        assert not _jobs._any_alive([proc.pid], folder, starts)
+
+
+def test_a_launch_file_keeps_each_jobs_start_and_refuses_a_bad_one(tmp_path):
+    """A local launch's file keeps each job's controller's start, one for
+    the cells of a job of several (`cells_per_job`). A start that is not a
+    table's reading, or two for one job, make the file one this cannot
+    read, as any field not as written does; a file an older mushin wrote
+    has none."""
+    wd = tmp_path / "s"
+    path = launch(
+        wd,
+        R1,
+        [(0, "11"), (1, "11"), (2, "12")],
+        executor="local",
+        starts={"11": "ps/a", "12": "ps/b"},
+    )
+    (read,), bad = _jobs.read_launches(wd)
+    assert [c.start for c in read.cells] == ["ps/a", "ps/a", "ps/b"] and bad == []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    first, second = data["cells"][:2]
+    for cells in (
+        [{**first, "start": 11}],
+        [{**first, "start": "no table"}],
+        [first, {**second, "start": "ps/c"}],
+    ):
+        path.write_text(json.dumps({**data, "cells": cells}), encoding="utf-8")
+        assert _jobs.read_launches(wd) == ([], [path])
+    del first["start"]
+    path.write_text(json.dumps({**data, "cells": [first]}), encoding="utf-8")
+    assert _jobs.read_launches(wd)[0][0].cells[0].start is None
 
 
 @contextlib.contextmanager
@@ -653,7 +807,7 @@ def test_a_local_launch_from_another_host_warns_and_runs(tmp_path, monkeypatch):
     it: elsewhere the run warns and goes ahead, and the file stays."""
     wd = tmp_path / "s"
     command = f"python -m submitit.local._local {_ours(wd)}/%j"
-    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command, None)})
     here = _local(wd, os.getpid())
     with pytest.raises(ValueError, match="queued or running"):
         _run(wd)
@@ -672,9 +826,9 @@ def test_show_and_cancel_count_a_zombie_as_ended(tmp_path, monkeypatch):
     wd = tmp_path / "s"
     command = "python -m submitit.local._local /elsewhere/%j"
     path = _local(wd, os.getpid())
-    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("S", command, None)})
     assert [r["status"] for r in mushin.show(wd).rows] == ["queued"]
-    _table(monkeypatch, lambda pids: {os.getpid(): ("Z", command)})
+    _table(monkeypatch, lambda pids: {os.getpid(): ("Z", command, None)})
     assert mushin.show(wd).rows == []
     mushin.cancel(wd)
     assert not path.exists()

@@ -82,16 +82,21 @@ def fake_slurm(monkeypatch) -> Scheduler:
     return sched
 
 
-def launch(wd, run, cells, *, executor="slurm", folder=None, **fields):
+def launch(wd, run, cells, *, executor="slurm", folder=None, starts=None, **fields):
     """A launch file as the launcher writes it, naming ``cells`` (``(num,
-    job_id)``)."""
+    job_id)``), with the start of each job's controller ``starts`` gives
+    (by job id) for a local launch."""
     defaults = dict(clusters=None, host="login1", depth=1)
+    starts = starts or {}
     return _jobs.record_launch(
         wd,
         run_id=run,
         executor=executor,
         folder=str(wd / ".submitit") if folder is None else folder,
-        cells=[_jobs.LaunchCell(n, j, {"lr": n / 10}) for n, j in cells],
+        cells=[
+            _jobs.LaunchCell(n, j, {"lr": n / 10}, start=starts.get(j))
+            for n, j in cells
+        ],
         **{**defaults, **fields},
     )
 
