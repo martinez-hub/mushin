@@ -131,15 +131,61 @@ def _readers(base: Path) -> dict:
     }
 
 
-# A name every OS keeps as written: Windows drops a name's trailing dots
-# and spaces, so one of nothing else (".", "..", " ", ". .") is the
-# directory it is in, which exists. On Windows the nightly property run
-# drew `parts=[" "]`, a path to the test's own directory.
+# Windows' DOS device names: a path whose last part is one of them, in any
+# case and before any extension or trailing spaces ("nul", "Con.txt",
+# "LPT1 "), names the device, which exists in every directory. Which forms
+# count varies across Windows versions, so this errs as Python's
+# `ntpath.isreserved` does, and counts them all.
+_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in range(10)}
+)
+
+
+def _kept_as_written(name: str) -> bool:
+    """Whether every OS reads ``name`` as a name of its own: Windows drops a
+    name's trailing dots and spaces, so one of nothing else (".", "..",
+    " ", ". .") is the directory it is in, and reads a device name as the
+    device. Both exist, so neither is a missing directory. On Windows the
+    nightly property run drew `parts=[" "]`, a path to the test's own
+    directory, and then `parts=["NUL"]` (#543)."""
+    return bool(name.strip(". ")) and (
+        name.partition(".")[0].rstrip(" ").upper() not in _DEVICE_NAMES
+    )
+
+
 _NAMES = st.text(
     st.sampled_from(string.ascii_letters + string.digits + "_-. "),
     min_size=1,
     max_size=8,
-).filter(lambda s: s.strip(". "))
+).filter(_kept_as_written)
+
+
+@pytest.mark.parametrize(
+    ("name", "kept"),
+    [
+        ("no_such_sweep", True),
+        ("NULL", True),
+        ("CONSOLE", True),
+        ("COM10", True),
+        ("a.NUL", True),
+        (" ", False),
+        ("..", False),
+        ("NUL", False),
+        ("nul", False),
+        ("Con.txt", False),
+        ("aux .x", False),
+        ("LPT1 ", False),
+        ("com0", False),
+    ],
+)
+def test_the_drawn_names_leave_out_what_windows_reads_as_existing(name, kept):
+    """The names `test_every_reader_refuses_a_missing_directory` draws leave
+    out those Windows reads as an existing directory or device, on every
+    OS, so the property means the same everywhere.
+
+    Regression: unreleased (#543): the Windows nightly drew `NUL`."""
+    assert _kept_as_written(name) is kept
 
 
 @_SETTINGS

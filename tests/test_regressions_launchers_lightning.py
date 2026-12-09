@@ -2498,15 +2498,21 @@ def test_rank_0s_group_is_destroyed_alongside_the_reap(monkeypatch):
     started, release = threading.Event(), threading.Event()
     seen_at_wait = []
 
+    # Neither wait below may end on a clock: on the Windows nightly, under
+    # load, a 30 s bound on the destroy's ran out before the reap looked,
+    # so the destroy had returned and nothing was named (#543). The destroy
+    # ends only when the test releases it (the `finally` below always does);
+    # the child's wait returns as soon as the destroy has begun, and its
+    # bound only keeps a regression from hanging the run.
     class _ExitsOnceRank0Destroys(_Child):
         def wait(self, timeout=None):
-            seen_at_wait.append(started.wait(5))
+            seen_at_wait.append(started.wait(120))
             self.code = 0
             return super().wait(timeout)
 
     def destroy(environment):
         started.set()
-        release.wait(30)
+        release.wait()
 
     monkeypatch.setattr(L, "_destroy_launched_process_group", destroy)
     launcher = _launcher_with(_ExitsOnceRank0Destroys(4601, None, False))
