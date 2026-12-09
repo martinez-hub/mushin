@@ -388,16 +388,38 @@ if _plugin_launcher is not None:
 
                 from submitit.core.utils import JobPaths
 
-                from mushin._jobs import LaunchCell, SettledCell, record_launch
+                from mushin._jobs import (
+                    LaunchCell,
+                    SettledCell,
+                    record_launch,
+                    starts_of,
+                )
 
                 detached = settled is not None
                 combos = runner.submitted_combos([p[0] for p in job_params])
+                # A local job's id is its controller's pid, which the system
+                # may give another process once the controller is reaped.
+                # Its start tells the two apart, and none of this driver's
+                # controllers has been reaped yet: only a wait on its job
+                # reaps it.
+                ids = [str(job.job_id) for job in jobs]
+                starts = (
+                    {
+                        str(pid): start
+                        for pid, start in starts_of(
+                            int(i) for i in ids if i.isdigit()
+                        ).items()
+                    }
+                    if self._EXECUTOR == "local"
+                    else {}
+                )
                 cells = [
                     LaunchCell(
                         params[2],
                         str(job.job_id),
                         combo,
                         tuple(params[0]) if detached else None,
+                        starts.get(str(job.job_id)),
                     )
                     for job, params, combo in zip(jobs, job_params, combos, strict=True)
                 ]

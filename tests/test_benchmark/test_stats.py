@@ -797,8 +797,8 @@ def test_the_constant_method_warning_counts_the_seeds_a_method_completed():
     )
     (message,) = _constant_warnings(ds)
     assert message.startswith(
-        "method 'det' scored the same on all 4-5 completed seeds (to float32 "
-        "rounding) in every metric:"
+        "method 'det' scored the same on all 4-5 seeds it has a score on (to "
+        "float32 rounding) in every metric:"
     )
     complete = ds.fillna(1.0)
     (message,) = _constant_warnings(complete)
@@ -824,18 +824,60 @@ def test_a_method_with_too_few_completed_seeds_is_not_called_deterministic():
     )
     (message,) = _constant_warnings(ds)
     assert message.startswith(
-        "method 'sparse' completed fewer than two seeds in every metric: a "
-        "comparison involving it has no sampling distribution and is masked"
+        "method 'sparse' has a score on fewer than two seeds in every metric "
+        "(NaN on the others: a cell that failed or was skipped, or a metric its "
+        "predictions leave undefined, such as a correlation over constant "
+        "predictions): a comparison involving it has no sampling distribution "
+        "and is masked"
     )
     assert "deterministic" not in message
     ds["f1"] = (("method", "seed"), [[0.3, 0.3, 0.3], [0.6, 0.7, 0.65]])
     (message,) = _constant_warnings(ds)
     assert message.startswith(
-        "method 'sparse' completed fewer than two seeds in some metrics, and "
-        "scored the same on every seed it completed in the others (to float32 "
-        "rounding): where it completed fewer than two, a comparison involving "
-        "it has no sampling distribution and is masked"
+        "method 'sparse' has a score on fewer than two seeds in some metrics "
+        "(NaN on the others: a cell that failed or was skipped, or a metric its "
+        "predictions leave undefined, such as a correlation over constant "
+        "predictions), and scored the same on every seed it has a score on in "
+        "the others (to float32 rounding): where it has fewer than two, a "
+        "comparison involving it has no sampling distribution and is masked"
     )
+
+
+def test_a_metric_undefined_on_every_seed_is_not_called_unfinished():
+    """A method whose predictions leave a metric undefined on every seed (a
+    correlation over constant predictions is NaN) ran every seed: the
+    warning says it has too few scores there, never that it completed too
+    few seeds, and the dataset needs no `allow_incomplete`.
+
+    Regression: 0.22.0's notebook 02 warned that a constant regressor
+    "completed fewer than two seeds", though all three ran, so a reader
+    looked for failed runs that were not there."""
+    ds = xr.Dataset(
+        {
+            "mse": (("method", "seed"), [[5.7, 5.7, 5.7], [0.1, 0.2, 0.15]]),
+            "pearson": (
+                ("method", "seed"),
+                [[np.nan, np.nan, np.nan], [0.9, 0.95, 0.92]],
+            ),
+        },
+        coords={"method": ["bad", "good"], "seed": [0, 1, 2]},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rows = compare_methods(ds, test="welch")
+    (message,) = [
+        str(w.message) for w in caught if str(w.message).startswith("method ")
+    ]
+    assert message.startswith(
+        "method 'bad' has a score on fewer than two seeds in some metrics (NaN "
+        "on the others: a cell that failed or was skipped, or a metric its "
+        "predictions leave undefined"
+    )
+    assert "completed" not in message
+    pairs = rows.set_index(["metric", "method_a", "method_b"])
+    # The undefined metric's pair is masked; the defined one is tested.
+    assert np.isnan(pairs.loc[("pearson", "bad", "good"), "p_value"])
+    assert not np.isnan(pairs.loc[("mse", "bad", "good"), "p_value"])
 
 
 def _messages(call):

@@ -129,9 +129,12 @@ single-pair floor applies however many methods there are.
 
 ## Methods constant across seeds
 
-A method is constant on a metric when its completed scores agree to float32
-rounding: a peak-to-peak spread of at most 4 float32 epsilons of their largest
-magnitude (all-equal infinities count too), or fewer than two completed seeds.
+A method is constant on a metric when its scores agree to float32 rounding: a
+peak-to-peak spread of at most 4 float32 epsilons of their largest magnitude
+(all-equal infinities count too), or it has a score on fewer than two seeds.
+A NaN score is left out: a cell that failed or was skipped (compared under
+`allow_incomplete=True`), or a metric its predictions leave undefined, such
+as a correlation over constant predictions.
 The tolerance is relative, so a metric's units do not decide it. It is float32
 rounding because metrics are mostly computed in float32 (torchmetrics), and a
 GPU reduction can round a deterministic method's score differently from run to
@@ -157,10 +160,10 @@ run in its last bits.
   `p_value` 1.0 (two constant ones are masked, as above).
 - A method constant in every metric warns that it `scored the same on all N
   seeds (to float32 rounding) in every metric`: it is deterministic or
-  ignores the seed. Under `allow_incomplete=True` the seeds it completed are
-  counted, not the grid's, and a method that completed fewer than two seeds
-  in a metric is warned of as such instead, since that says nothing of the
-  seed.
+  ignores the seed. The seeds it has a score on are counted, not the grid's
+  (`all 4-5 seeds it has a score on`), and a method with a score on fewer
+  than two seeds in a metric is warned of as such instead (`has a score on
+  fewer than two seeds`), since that says nothing of the seed.
 
 - **A method scoring `inf`** on every seed (a diverged loss) gets a NaN
   p-value from the t-tests, as scipy gives on such scores, which leaves the

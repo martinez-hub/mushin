@@ -151,7 +151,8 @@ sweep. Some details:
 - Collecting a run collected already, or run with the default `wait=True`,
   only reloads it (`load_from_dir`), and writes nothing.
 - A `launcher="submitit_local"` job's id is a process id on the machine that
-  submitted it, so collect such a run on that host.
+  submitted it, so collect such a run on that host, and in the container it
+  ran in if that has its own process ids (a pid namespace).
 - `wait` is `run()`'s own parameter. A task, `pre_task` or config field of
   that name takes its value as an override, `overrides=["++wait=..."]`;
   `run(wait=...)` for such a sweep raises a `ValueError` giving that
