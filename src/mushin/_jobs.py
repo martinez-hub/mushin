@@ -43,6 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import warnings
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -522,6 +523,14 @@ def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
 _LOCAL_CONTROLLERS = ("submitit.local._local", "mushin_submitit/_controller.py")
 #: How long reading the process table with ``ps`` may take.
 _PS_TIMEOUT_S = 10
+#: How long a running process whose command line reads empty is read again.
+#: On Linux, a process that is starting its program shows an empty one in
+#: ``/proc`` until the kernel has laid out the program's arguments, which it
+#: does after the parent that started it has gone on (`subprocess.Popen`
+#: has returned): a controller read in that moment would be taken for
+#: another process, and its job for ended. A kernel thread's command line
+#: stays empty.
+_EXEC_WAIT_S = 2.0
 
 
 def _any_alive(pids: list[int], folder: str | None) -> bool:
@@ -533,8 +542,10 @@ def _any_alive(pids: list[int], folder: str | None) -> bool:
     take the exit status from the driver's own handle on it. With
     ``folder``, a process counts only if its command line runs submitit's
     local controller on a path under ``folder``, since the system may have
-    given an ended job's pid to any process. A pid whose process cannot be
-    read counts as running: it is not known to have ended."""
+    given an ended job's pid to any process; one whose command line reads
+    empty is read again for up to `_EXEC_WAIT_S`, since that is how a
+    controller still starting reads. A pid whose process cannot be read
+    counts as running: it is not known to have ended."""
     existing = []
     for pid in pids:
         try:
@@ -550,6 +561,8 @@ def _any_alive(pids: list[int], folder: str | None) -> bool:
     if not existing:
         return False
     found = _processes(existing)
+    if folder is not None:
+        found = _started(found)
     if found is None:
         return True
     for pid in existing:
@@ -561,6 +574,30 @@ def _any_alive(pids: list[int], folder: str | None) -> bool:
         if folder is None or _runs_controller(command, folder):
             return True
     return False
+
+
+def _started(
+    found: dict[int, tuple[str, str]] | None,
+) -> dict[int, tuple[str, str]] | None:
+    """``found`` (from `_processes`), each running process whose command
+    line read empty read again until it reads one, it exits, or
+    `_EXEC_WAIT_S` passes; None where the process table cannot be read."""
+    deadline = time.monotonic() + _EXEC_WAIT_S
+    while found is not None:
+        blank = [
+            pid
+            for pid, (state, command) in found.items()
+            if not command and not state.startswith("Z")
+        ]
+        if not blank or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.01)
+        again = _processes(blank)
+        if again is None:
+            return None
+        # A blank pid missing from `again` has exited since.
+        found = {pid: v for pid, v in found.items() if pid not in blank} | again
+    return found
 
 
 def _processes(pids: list[int]) -> dict[int, tuple[str, str]] | None:

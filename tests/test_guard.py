@@ -421,6 +421,58 @@ def test_a_zombie_has_ended_whatever_its_command_line_reads(tmp_path, monkeypatc
     assert not path.exists()
 
 
+@posix
+def test_a_controller_read_as_it_starts_is_read_again(tmp_path, monkeypatch):
+    """A process starting its program reads with an empty command line
+    until the kernel has laid out its arguments, after `Popen` has returned
+    (main's CI, 53ca980): read then, a running job's controller was taken
+    for another process, and its job for ended. It is read again."""
+    wd = tmp_path / "s"
+    _local(wd, os.getpid())
+    command = f"python -m submitit.local._local {_ours(wd)}/%j"
+    reads: list[list[int]] = []
+
+    def read(pids):
+        reads.append(list(pids))
+        return {os.getpid(): ("R", "" if len(reads) < 3 else command)}
+
+    _table(monkeypatch, read)
+    with pytest.raises(ValueError, match="queued or running"):
+        _run(wd)
+    assert reads == [[os.getpid()]] * 3
+
+
+@posix
+def test_a_command_line_that_stays_empty_is_not_the_job(tmp_path, monkeypatch):
+    """A kernel thread's command line is always empty: a pid the system gave
+    one after the job ended is not the job, once the reads give up."""
+    wd = tmp_path / "s"
+    path = _local(wd, os.getpid())
+    monkeypatch.setattr(_jobs, "_EXEC_WAIT_S", 0.05)
+    reads: list[list[int]] = []
+
+    def read(pids):
+        reads.append(list(pids))
+        return {os.getpid(): ("S", "")}
+
+    _table(monkeypatch, read)
+    assert _run(wd)["v"].values.tolist() == [0.1, 0.2]
+    assert not path.exists()
+    assert len(reads) > 1  # read again before giving up
+
+
+@posix
+@pytest.mark.parametrize("runs", CONTROLLERS)
+def test_a_controller_probed_as_popen_returns_is_running(tmp_path, runs):
+    """The race itself, on real processes: each stand-in controller is
+    probed the moment `Popen` returns. On Linux, before the probe read
+    again, that judged a running controller ended in 21 of 300 starts."""
+    folder = _ours(tmp_path / "s")
+    for _ in range(100):
+        with _controller(tmp_path, folder, runs) as (proc, _):
+            assert _jobs._any_alive([proc.pid], folder)
+
+
 @contextlib.contextmanager
 def _exited(tmp_path: Path):
     """A stand-in controller that has exited and that this process has not
