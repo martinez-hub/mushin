@@ -119,12 +119,15 @@ def test_the_release_starts_its_notebook_refresh_unconditionally():
     assert "||" not in dispatches[0] and "&&" not in dispatches[0], dispatches
 
 
-def test_the_link_check_skips_settings_pages_and_nothing_else():
+def test_the_link_check_skips_settings_pages_and_badges_and_nothing_else():
     """A repository's settings pages answer 404 to anyone but its admins, the
     link check's token included, so the weekly check filed the one that
-    RELEASING.md links as broken (#446): it skips them, and no other link.
-    Judged on URLs written here, not on the pages: a docs-only PR, which
-    CI's test job skips, may change what they link."""
+    RELEASING.md links as broken (#446). A shields.io badge answers 200 for
+    a package or repository that does not exist, so the check can never
+    find one broken, only time out while shields.io is slow (#524). It skips
+    both, and no other link: not the pages the badges link to, nor another
+    host's badge. Judged on URLs written here, not on the pages: a docs-only
+    PR, which CI's test job skips, may change what they link."""
     steps = _workflow("link-check.yml")["jobs"]["links"]["steps"]
     (step,) = [s for s in steps if s.get("id") == "lychee"]
     args = shlex.split(step["with"]["args"])
@@ -134,6 +137,9 @@ def test_the_link_check_skips_settings_pages_and_nothing_else():
         "https://github.com/martinez-hub/mushin/settings/environments",
         "https://github.com/martinez-hub/mushin/settings",
         "https://github.com/someone/else/settings/secrets/actions",
+        "https://img.shields.io/pypi/v/mushin-py.svg",
+        "https://img.shields.io/github/v/release/martinez-hub/mushin?label=release",
+        "https://img.shields.io/badge/License-MIT-yellow.svg",
     ):
         assert any(e.search(skipped) for e in excludes), skipped
     for kept in (
@@ -144,6 +150,11 @@ def test_the_link_check_skips_settings_pages_and_nothing_else():
         "https://github.com/settings/tokens",
         "https://example.org/a/b/settings/c",
         "https://pypi.org/project/mushin-py/",
+        "https://github.com/martinez-hub/mushin/releases/latest",
+        "https://github.com/martinez-hub/mushin/actions/workflows/ci.yml/badge.svg",
+        "https://zenodo.org/badge/DOI/10.5281/zenodo.21436444.svg",
+        "https://shields.io/badges",
+        "https://example.org/?img.shields.io/",
     ):
         assert not any(e.search(kept) for e in excludes), kept
 
