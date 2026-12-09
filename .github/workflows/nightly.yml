@@ -17,7 +17,10 @@ name: Nightly
 #   night until it is fixed.
 #
 # Like latest-deps.yml, neither can block a merge. A failure files an issue,
-# one per kind (the `report` job), or comments on the open one.
+# one per kind (the `report` job), or comments on the open one. A night whose
+# properties pass closes that kind's issue: they ran the saved failing
+# examples first. A shuffled run that passes does not close its kind's: it
+# ran another order than the one that failed.
 on:
   schedule:
     # Daily, at an hour outside the busiest for GitHub's runners.
@@ -173,21 +176,23 @@ jobs:
   # One job files the issues, after every leg, so that legs failing on the
   # same night add to one issue instead of racing to open one each. A
   # scheduled job whose failure shows only in the Actions tab is a job
-  # nobody reads (latest-deps.yml files its issues the same way).
+  # nobody reads (latest-deps.yml files its issues the same way). It runs
+  # on a night that passes too, to close what a passing kind answers.
   report:
     needs: [random-order, properties]
-    if: ${{ !cancelled() && contains(needs.*.result, 'failure') }}
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       issues: write
     steps:
       - uses: actions/download-artifact@v8
+        if: ${{ contains(needs.*.result, 'failure') }}
         with:
           pattern: nightly-report-*
           merge-multiple: true
           path: nightly-report
 
-      - name: File or update an issue per failing kind
+      - name: File, update or close an issue per kind
         if: ${{ !cancelled() }}
         shell: bash
         env:
@@ -225,6 +230,29 @@ jobs:
                 "This issue is reused while it stays open: a later failing night comments here instead of opening another.")"
             fi
           }
+          # $1 its job's result, $2 the label, $3 the title, $4 what passed.
+          # On the default branch only: a run dispatched from a branch says
+          # nothing about it. Only this workflow's own issue: its label, its
+          # title and the bot as author, so an issue a person filed under
+          # the same label stays open.
+          close() {
+            [ "$1" = success ] || return 0
+            local default
+            default=$(gh api "repos/$GH_REPO" --jq .default_branch)
+            if [ "$GITHUB_REF_NAME" != "$default" ]; then
+              echo "Ran on $GITHUB_REF_NAME, not $default: no issue closed."
+              return 0
+            fi
+            local open n author title
+            open=$(gh api "repos/$GH_REPO/issues?state=open&labels=$2&per_page=100" \
+              --jq '.[] | select(.pull_request | not) | [.number, .user.login, .title] | @tsv')
+            while IFS=$'\t' read -r n author title; do
+              [ "$author" = "github-actions[bot]" ] && [ "$title" = "$3" ] || continue
+              gh issue close "$n" --reason completed --comment "$(printf '%s\n' \
+                "$4: $RUN_URL" "" \
+                "Closed by this run. A later failure opens a new issue.")"
+            done <<< "$open"
+          }
           file random-order "$RANDOM_ORDER" nightly-random-order \
             "A test fails in a shuffled order" \
             "The suite ran once in an order shuffled across modules (pytest-random-order, \`--random-order-bucket=global\`), with a fresh seed. A test that passes in the usual order and fails here depends on what ran before it: an earlier test left state behind, or this one relies on another's side effect." \
@@ -240,3 +268,8 @@ jobs:
               "1. Reproduce: add the test's \`@reproduce_failure\` line below as a decorator (with the Hypothesis version it names), or download the run's \`hypothesis-db-*\` artifact into \`.hypothesis/examples\` and rerun the failing test with \`--hypothesis-profile nightly\`." \
               "2. Fix the code or the property, then add the failing input as an \`@example\` so a PR's run keeps it." \
               "3. A timing failure (a timeout with no failing test) points at a slow property: lower its examples, do not raise the job's timeout.")"
+          # Not the shuffled run's: a pass in tonight's order says nothing of
+          # the order that failed.
+          close "$PROPERTIES" nightly-properties \
+            "A property fails under the nightly Hypothesis profile" \
+            "Every leg passed under the nightly profile, the saved failing examples first"
