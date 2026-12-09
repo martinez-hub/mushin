@@ -15,9 +15,12 @@ Tag and release workflow runs `notes`; both work the same way locally.
         version, so tests/test_release_metadata.py passes. Prints the new
         version.
 
-    python scripts/release.py notes X.Y.Z
+    python scripts/release.py notes X.Y.Z [--limit BYTES --full-notes-at URL]
         Prints that version's CHANGELOG.md section, without its heading, as
-        the GitHub Release notes.
+        the GitHub Release notes. With --limit, notes longer than that are cut
+        to whole entries that fit, opening with a line that links the full
+        section in the CHANGELOG.md at URL (GitHub refuses a PR body over
+        65,536 characters and a release body over 125,000).
 
 `prepare` imports towncrier, so run it in the dev environment; `notes` needs
 only the standard library.
@@ -219,6 +222,97 @@ def release_notes(changelog: str, version: str) -> str:
     return changelog[start : end.start() if end else len(changelog)].strip() + "\n"
 
 
+# GitHub refuses a pull request body over 65,536 characters and a release body
+# over 125,000. The 0.22.0 notes ran to 137,879: the Prepare release workflow
+# could not open its PR, and Tag and release would have pushed the tag, then
+# failed to create the Release, so publish.yml never started.
+PR_BODY_LIMIT = 65_536
+RELEASE_BODY_LIMIT = 125_000
+
+# The order in which sections give up entries when notes must be cut: Misc
+# lists only PR numbers and Fixed is the longest, while a removal, a
+# deprecation or a change of behavior is what a reader must not miss.
+_TRIM_ORDER = ("Misc", "Fixed", "Added", "Changed", "Deprecated", "Removed")
+
+
+def heading_anchor(heading: str) -> str:
+    """GitHub's anchor for a Markdown heading: lowercased, with every
+    character but letters, digits, `_`, `-` and spaces dropped and each space
+    made a `-`. `## [0.22.0] - 2026-12-09` is `0220---2026-12-09`."""
+    text = re.sub(r"[^\w\- ]", "", heading.lstrip("#").strip().lower())
+    return text.replace(" ", "-")
+
+
+def _sections(notes: str) -> tuple[str, list[list]]:
+    """Split notes into the text before the first `### ` heading and, per
+    section, [heading block, entries], each entry an `- ` item with its
+    continuation lines and the blank lines after it, verbatim."""
+    preamble, sections = [], []
+    for line in notes.splitlines(keepends=True):
+        if line.startswith("### "):
+            sections.append([line, []])
+        elif not sections:
+            preamble.append(line)
+        elif line.startswith("- "):
+            sections[-1][1].append(line)
+        elif sections[-1][1]:
+            sections[-1][1][-1] += line
+        else:
+            sections[-1][0] += line
+    return "".join(preamble), sections
+
+
+def _left_out(count: int) -> str:
+    return (
+        f"- {count} more {'entry' if count == 1 else 'entries'} in the full notes.\n\n"
+    )
+
+
+def fit_notes(notes: str, limit: int, full_notes: str) -> str:
+    """`notes` as they are when they fit in `limit` bytes of UTF-8 (never fewer
+    than the characters GitHub counts). Otherwise they keep whole entries
+    only: the last entries of each section in _TRIM_ORDER go first, each cut
+    section ends with a line counting what it left out, and the notes open
+    with a line saying so and linking `full_notes`, the complete section."""
+    if len(notes.encode()) <= limit:
+        return notes
+    preamble, sections = _sections(notes)
+    order = sorted(
+        range(len(sections)),
+        key=lambda i: (
+            _TRIM_ORDER.index(name)
+            if (name := sections[i][0][4:].strip()) in _TRIM_ORDER
+            else len(_TRIM_ORDER)
+        ),
+    )
+    kept = [len(entries) for _, entries in sections]
+
+    def render() -> str:
+        cut = sum(len(e) for _, e in sections) - sum(kept)
+        header = (
+            f"These notes leave out {cut} {'entry' if cut == 1 else 'entries'} "
+            "to fit GitHub's length limit; each section that lost some says how "
+            f"many at its end. The full notes: {full_notes}\n\n"
+        )
+        body = "".join(
+            head
+            + "".join(entries[:n])
+            + (_left_out(len(entries) - n) if n < len(entries) else "")
+            for (head, entries), n in zip(sections, kept, strict=True)
+        )
+        return (header + preamble + body).rstrip() + "\n"
+
+    for i in order:
+        while kept[i] and len(render().encode()) > limit:
+            kept[i] -= 1
+    text = render()
+    if len(text.encode()) > limit:
+        raise SystemExit(
+            f"the notes do not fit in {limit} bytes even without their entries"
+        )
+    return text
+
+
 def _read(name: str) -> str:
     return (ROOT / name).read_text(encoding="utf-8")
 
@@ -280,13 +374,21 @@ def prepare(spec: str) -> str:
 
 
 def main(argv: list[str]) -> None:
-    if len(argv) != 2 or argv[0] not in ("prepare", "notes"):
-        raise SystemExit(__doc__)
-    command, arg = argv
-    if command == "prepare":
-        print(prepare(arg))
-    else:
-        sys.stdout.write(release_notes(_read("CHANGELOG.md"), arg))
+    match argv:
+        case ["prepare", spec]:
+            print(prepare(spec))
+        case ["notes", version]:
+            sys.stdout.write(release_notes(_read("CHANGELOG.md"), version))
+        case ["notes", version, "--limit", limit, "--full-notes-at", url] if (
+            limit.isdigit()
+        ):
+            changelog = _read("CHANGELOG.md")
+            heading = f"## [{version}] - {section_date(changelog, version)}"
+            notes = release_notes(changelog, version)
+            full = f"{url}#{heading_anchor(heading)}"
+            sys.stdout.write(fit_notes(notes, int(limit), full))
+        case _:
+            raise SystemExit(__doc__)
 
 
 if __name__ == "__main__":
