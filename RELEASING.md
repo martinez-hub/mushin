@@ -36,13 +36,20 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
    version.
 
    It then opens a `release: X.Y.Z` PR with the **`changelog-exempt`** label,
-   which the changelog gate needs because the PR rewrites `CHANGELOG.md`.
+   which the changelog gate needs because the PR rewrites `CHANGELOG.md`. The
+   PR body carries the release notes, cut to whole entries when they are past
+   60,000 bytes (GitHub refuses a PR body over 65,536 characters) and then
+   opening with a link to the full section on the release branch. If the run
+   fails after pushing `release/X.Y.Z`, the next run refuses to push over it:
+   open the PR by hand (below), or delete the branch and run it again.
 3. Review the PR, and tidy the changelog wording by pushing to its branch if
    needed. GitHub holds the CI runs of a PR that a workflow opened: approve
    them on the PR. Merge once CI is green.
 4. Merging runs **Tag and release**. It tags the merge commit `vX.Y.Z` (even
    if `main` has moved on), creates the GitHub Release with that version's
-   `CHANGELOG.md` section as its notes, and starts `publish.yml` on the tag,
+   `CHANGELOG.md` section as its notes (cut to whole entries, with a link to
+   the full section at the tag, when they are past GitHub's 125,000-character
+   limit for a release), and starts `publish.yml` on the tag,
    which checks `tag == version`, builds and smoke-tests the wheel, and
    publishes to PyPI. It also starts **Refresh notebook outputs**, which
    re-runs the example notebooks at the tag and opens a `docs: refresh the
@@ -70,7 +77,8 @@ that run fails, tag and publish from the release merge commit yourself:
 sha=$(gh pr view <release-PR-number> --json mergeCommit --jq .mergeCommit.oid)
 git tag vX.Y.Z "$sha"   # the release merge commit, even if main has moved on
 git push origin vX.Y.Z
-python scripts/release.py notes X.Y.Z > notes.md
+python scripts/release.py notes X.Y.Z --limit 125000 \
+    --full-notes-at https://github.com/martinez-hub/mushin/blob/vX.Y.Z/CHANGELOG.md > notes.md
 gh release create vX.Y.Z --title vX.Y.Z --notes-file notes.md
 ```
 
