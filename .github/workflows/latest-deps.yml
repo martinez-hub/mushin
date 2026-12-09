@@ -272,3 +272,34 @@ jobs:
                 "" \
                 "This issue is reused while it stays open, so it will be commented on rather than duplicated.")"
           fi
+
+      # A run that passes closes the issue an earlier one filed, so a
+      # failure that went away does not sit open (#508, #509 and #511 did,
+      # for days after their runs passed again).
+      - name: Close the issue a passing run answers
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: ${{ matrix.label }}
+          TITLE: ${{ matrix.title }}
+          PASSED: The `${{ matrix.name }}` entry passed every step this issue reports on
+        run: |
+          # On the default branch only: a run dispatched from a branch
+          # says nothing about it. Only this workflow's own issue: its
+          # label, its title and the bot as author, so an issue a person
+          # filed under the same label stays open.
+          default=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          if [ "$GITHUB_REF_NAME" != "$default" ]; then
+            echo "Ran on $GITHUB_REF_NAME, not $default: no issue closed."
+            exit 0
+          fi
+          open=$(gh api "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100" \
+            --jq '.[] | select(.pull_request | not) | [.number, .user.login, .title] | @tsv')
+          while IFS=$'\t' read -r n author title; do
+            [ "$author" = "github-actions[bot]" ] && [ "$title" = "$TITLE" ] || continue
+            gh issue close "$n" --reason completed --comment "$(printf '%s\n' \
+              "$PASSED: $RUN_URL" "" \
+              "Closed by this run. A later failure opens a new issue.")"
+          done <<< "$open"

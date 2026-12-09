@@ -492,13 +492,17 @@ def test_the_nightly_property_run_keeps_its_example_database():
 
 
 def test_the_nightly_report_files_one_issue_per_kind():
-    """After both jobs, when one failed: an issue per kind under its own
-    label, from the reports the failing legs upload."""
+    """After both jobs, whatever they did: an issue per failing kind under
+    its own label, from the reports the failing legs upload, and the
+    passing kinds' issues closed
+    (`test_a_passing_night_closes_the_properties_issue`)."""
     jobs = _nightly()["jobs"]
     report = jobs["report"]
     assert set(report["needs"]) == {"random-order", "properties"}
-    assert report["if"] == "${{ !cancelled() && contains(needs.*.result, 'failure') }}"
+    assert report["if"] == "${{ !cancelled() }}"
     download = _step(report["steps"], uses="actions/download-artifact@v8")
+    # A night that passes uploads no report: nothing to download.
+    assert download["if"] == "${{ contains(needs.*.result, 'failure') }}"
     assert download["with"] == {
         "pattern": "nightly-report-*",
         "merge-multiple": True,
@@ -521,6 +525,219 @@ def test_the_nightly_report_files_one_issue_per_kind():
         ("properties", "PROPERTIES", "nightly-properties"),
     ]
     assert 'nightly-report/"$1"--*.md' in issues["run"]
+
+
+#: The workflows that file an issue when a scheduled run fails, each with
+#: the job that files it.
+_FILERS = {
+    "latest-deps.yml": "latest",
+    "advisories.yml": "audit",
+    "link-check.yml": "links",
+}
+
+
+def _matrix_legs(job: dict) -> list[dict]:
+    return job.get("strategy", {}).get("matrix", {}).get("include", [{}])
+
+
+def _resolved(value: str, leg: dict) -> str:
+    """``value`` with a matrix leg's `${{ matrix.x }}` filled in."""
+    return re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: str(leg[m[1]]), value)
+
+
+def _filed_and_closed() -> list[tuple[str, dict, dict, dict]]:
+    """(workflow, matrix leg, filing step, closing step) per issue a
+    workflow files and closes on its own."""
+    found = []
+    for name, job_name in _FILERS.items():
+        job = _workflow(name)["jobs"][job_name]
+        [filer] = [s for s in job["steps"] if "gh issue create" in s.get("run", "")]
+        [closer] = [s for s in job["steps"] if "gh issue close" in s.get("run", "")]
+        found += [(name, leg, filer, closer) for leg in _matrix_legs(job)]
+    return found
+
+
+def _filed_title(filer: dict, leg: dict) -> str:
+    [title] = re.findall(r'gh issue create --title "([^"]+)"', filer["run"])
+    return _resolved(filer["env"]["TITLE"], leg) if title == "$TITLE" else title
+
+
+def _filed_label(filer: dict, leg: dict) -> str:
+    [label] = re.findall(r"gh label create (\S+)", filer["run"])
+    return _resolved(filer["env"]["LABEL"], leg) if label == '"$LABEL"' else label
+
+
+@pytest.mark.parametrize(
+    "name, leg, filer, closer",
+    _filed_and_closed(),
+    ids=lambda v: v if isinstance(v, str) else None,
+)
+def test_each_issue_a_run_files_a_passing_run_closes(name, leg, filer, closer):
+    """Under the label and title the failing run filed it with, as the
+    job's last step, once every step before it passed: #508, #509 and #511
+    sat open for days after their runs passed again."""
+    steps = _workflow(name)["jobs"][_FILERS[name]]["steps"]
+    assert steps[-1] is closer and steps.index(filer) < steps.index(closer)
+    assert closer["if"] == "success()"
+    env = {k: _resolved(str(v), leg) for k, v in closer["env"].items()}
+    assert env["LABEL"] == _filed_label(filer, leg)
+    assert env["TITLE"] == _filed_title(filer, leg)
+
+
+def test_the_nightly_report_closes_the_properties_issue_only():
+    """A night whose properties pass ran the saved failing examples first,
+    so it answers that kind's issue; a shuffled run that passes ran another
+    order than the one that failed, so it answers nothing."""
+    [issues] = [
+        s
+        for s in _nightly()["jobs"]["report"]["steps"]
+        if "gh issue" in s.get("run", "")
+    ]
+    filed = dict(
+        re.findall(r'^file \S+ "\$\w+" (\S+) \\\n\s+"([^"]+)"', issues["run"], re.M)
+    )
+    closed = re.findall(r'^close "\$(\w+)" (\S+) \\\n\s+"([^"]+)"', issues["run"], re.M)
+    assert closed == [("PROPERTIES", "nightly-properties", filed["nightly-properties"])]
+
+
+_FAKE_GH = """#!/usr/bin/env bash
+# `gh`, as far as the closing steps use it: `gh api URL --jq FILTER` runs the
+# canned response for URL through the step's own filter; the rest is logged.
+printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$1" = api ]; then
+  case "$2" in
+    "repos/$GH_REPO") body=$FAKE_REPO ;;
+    "repos/$GH_REPO/issues?"*) body=$FAKE_ISSUES ;;
+    *) echo "unexpected: $*" >&2; exit 1 ;;
+  esac
+  [ "$3" = --jq ] || { echo "no --jq: $*" >&2; exit 1; }
+  jq -r "$4" <<< "$body"
+elif [ "$1 $2" = "issue list" ]; then
+  :
+fi
+"""
+
+
+def _open_issues(title: str) -> list[dict]:
+    bot = {"login": "github-actions[bot]"}
+    return [
+        {"number": 1, "title": title, "user": bot},
+        {"number": 2, "title": title, "user": {"login": "someone"}},
+        {"number": 3, "title": f"{title} (2)", "user": bot},
+        {"number": 4, "title": title, "user": bot, "pull_request": {"url": "x"}},
+        {"number": 5, "title": title, "user": bot},
+    ]
+
+
+def _run_closing(tmp_path: Path, script: str, env: dict, title: str, ref: str):
+    """Runs ``script`` as a step would, against the fake `gh`: on ``ref``,
+    with the open issues of `_open_issues`. Returns the calls it made."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text(_FAKE_GH)
+    gh.chmod(0o755)
+    log = tmp_path / "gh.log"
+    log.write_text("")
+    done = subprocess.run(
+        [
+            shutil.which("bash") or "bash",
+            "--noprofile",
+            "--norc",
+            "-eo",
+            "pipefail",
+            "-c",
+            script,
+        ],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GH_LOG": str(log),
+            "GH_REPO": "owner/repo",
+            "GITHUB_REF_NAME": ref,
+            "RUN_URL": "https://github.com/owner/repo/actions/runs/7",
+            "FAKE_REPO": json.dumps({"default_branch": "main"}),
+            "FAKE_ISSUES": json.dumps(_open_issues(title)),
+            **env,
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return log.read_text().splitlines()
+
+
+def _closed(calls: list[str]) -> list[str]:
+    return [c.split()[2] for c in calls if c.startswith("issue close ")]
+
+
+_needs_bash_and_jq = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("jq"),
+    reason="the steps run in Linux's bash; the fake gh filters with jq",
+)
+
+
+@_needs_bash_and_jq
+@pytest.mark.parametrize(
+    "name, leg, filer, closer",
+    _filed_and_closed(),
+    ids=lambda v: v if isinstance(v, str) else None,
+)
+@pytest.mark.parametrize("ref", ["main", "a-branch"])
+def test_a_passing_run_closes_its_own_issue(tmp_path, name, leg, filer, closer, ref):
+    """On the default branch, every open issue the workflow filed: its
+    label, its title, the bot its author. Not an issue a person filed under
+    that label, nor another title, nor a pull request; and nothing from a
+    run on a branch, which says nothing about the default one."""
+    env = {
+        k: _resolved(str(v), leg)
+        for k, v in closer["env"].items()
+        if k in ("LABEL", "TITLE", "PASSED")
+    }
+    calls = _run_closing(tmp_path, closer["run"], env, env["TITLE"], ref)
+    if ref != "main":
+        assert _closed(calls) == []
+        assert not any("/issues?" in c for c in calls), calls
+        return
+    [listing] = [c for c in calls if "/issues?" in c]
+    assert "state=open" in listing and f"labels={env['LABEL']}&" in listing
+    assert _closed(calls) == ["1", "5"]
+    closing = [c for c in calls if c.startswith("issue close ")]
+    assert all("--reason completed" in c for c in closing)
+    assert all(env["PASSED"] in c and "/actions/runs/7" in c for c in closing)
+
+
+@_needs_bash_and_jq
+@pytest.mark.parametrize(
+    "random_order, properties, closes",
+    [
+        ("success", "success", True),
+        ("failure", "success", True),
+        ("success", "failure", False),
+        ("success", "skipped", False),
+    ],
+)
+def test_a_passing_night_closes_the_properties_issue(
+    tmp_path, random_order, properties, closes
+):
+    """Through the report job's own script, both kinds' results given."""
+    [issues] = [
+        s
+        for s in _nightly()["jobs"]["report"]["steps"]
+        if "gh issue" in s.get("run", "")
+    ]
+    title = "A property fails under the nightly Hypothesis profile"
+    calls = _run_closing(
+        tmp_path,
+        issues["run"],
+        {"RANDOM_ORDER": random_order, "PROPERTIES": properties},
+        title,
+        "main",
+    )
+    assert _closed(calls) == (["1", "5"] if closes else [])
+    assert not any("labels=nightly-random-order" in c for c in calls), calls
 
 
 def _nightly_report():

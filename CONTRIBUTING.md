@@ -40,7 +40,12 @@ commit, and a test that leaves global state changed (the working directory,
 an environment variable, Hydra's, OmegaConf's or PyYAML's global state, a
 torch process group) fails wherever it runs; [AGENTS.md](AGENTS.md#commands) says how to replay a shuffled order
 from its seed. A nightly workflow runs a shuffled order and many more
-Hypothesis examples, and files an issue when either fails.
+Hypothesis examples, and files an issue when either fails. A later night whose
+properties pass closes theirs, since it tries the saved failing examples
+first. The shuffled order's issue stays open until a fix closes it: the next
+night tries another order. The other scheduled workflows (the newest
+dependencies, advisories, external links) close their issue too, once a run
+passes again.
 
 Another CI job runs the suite against a pre-release of Hydra, OmegaConf and
 Hydra's launcher plugins, installed over the lock, with Hydra's deprecation
