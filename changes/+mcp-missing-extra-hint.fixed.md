@@ -1,1 +1,0 @@
-`mushin-mcp` on an install without the `mcp` extra again says to install it (`pip install "mushin-py[mcp]"`) instead of failing with a bare `ModuleNotFoundError`; a missing module other than `mcp` itself is raised as it is, not hidden behind that hint.
