@@ -1,1 +1,0 @@
-`examples/multinode_ddp.py` runs on Hydra 1.4: its Trainer config now converts its arguments (`hydra_convert="all"`), since Hydra 1.4 hands a target its config's lists read-only while it is built, and the Trainer adds its own callbacks to the `callbacks` list it is given (`ReadonlyConfigError`). A Trainer config of your own that lists `callbacks` needs the same on Hydra 1.4.

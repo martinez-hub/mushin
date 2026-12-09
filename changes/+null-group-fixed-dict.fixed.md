@@ -1,1 +1,0 @@
-A fixed dict override that holds an interpolation, on the key of a config group the defaults list names with no option (`optim: null`), is recorded as the value its jobs received, in the run and on a reload, where 0.20.0 recorded it as `None`.

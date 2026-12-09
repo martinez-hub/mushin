@@ -1,1 +1,0 @@
-The sharding guide says why `HydraDDP` and `HydraFSDP` can take tens of seconds to form each process group on macOS (the python.org Python, run headless, waits 35 s on each lookup of the machine's name or a loopback address), how to check for it, and what to run instead.

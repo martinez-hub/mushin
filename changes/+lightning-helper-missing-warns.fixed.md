@@ -1,1 +1,0 @@
-`HydraDDP` and `HydraFSDP` warn at launch, once per process, when the installed Lightning has moved one of the two private helpers mushin mirrors from its launcher (the observer that stops child ranks when rank 0 dies, and the cap on each rank's threads), where they went on without it and said nothing.

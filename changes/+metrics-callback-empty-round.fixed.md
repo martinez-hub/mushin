@@ -1,1 +1,0 @@
-`MetricsCallback` counts a test round that logs no metric: the series of a metric first logged in a later round are backfilled with NaN for it, so each series has one entry per round, as the fit's series already did. Before, such rounds left no trace and a series' index no longer matched its round.

@@ -1,1 +1,0 @@
-A `HydraDDP` or `HydraFSDP` job started outside a Hydra job now says to train under `mushin.run()` or in a `@hydra.main` app, rather than failing with Hydra's bare "HydraConfig was not set". And `mushin.original_cwd()` inside a run whose `hydra.runtime.cwd` is not a path raises a `ValueError` naming it, where Hydra's `get_original_cwd` used an assert that `python -O` strips.

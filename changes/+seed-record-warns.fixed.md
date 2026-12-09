@@ -1,1 +1,0 @@
-`seed_everything_per_rank` warns, naming the seed and the path, when it cannot record the seed in the working directory (a read-only one, say), where it said nothing; training goes on as before, but the run's artifacts then do not hold its seed.

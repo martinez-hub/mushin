@@ -1,3 +1,0 @@
-mushin requires torch 2.8 or later (was 2.4.1), and its `detection` and `image` extras torchvision 0.23 or later (was 0.19.1), the release that pairs with torch 2.8. Every rank of a `HydraDDP` or `HydraFSDP` job must destroy its process group before it exits, and before torch 2.8 that destroy can deadlock on the group's own threads, so no older torch can end a rank safely. With it goes the warning, over NCCL, that a torch before 2.7 cannot abort rank 0's group (`ProcessGroup.abort`).
-
-Migration: an environment that pins torch below 2.8, or torchvision below 0.23, cannot install this release; upgrade them, or stay on mushin 0.21.x.
