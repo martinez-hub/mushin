@@ -422,55 +422,104 @@ def test_a_zombie_has_ended_whatever_its_command_line_reads(tmp_path, monkeypatc
 
 
 @posix
-def test_a_controller_read_as_it_starts_is_read_again(tmp_path, monkeypatch):
-    """A process starting its program reads with an empty command line
-    until the kernel has laid out its arguments, after `Popen` has returned
-    (main's CI, 53ca980): read then, a running job's controller was taken
-    for another process, and its job for ended. It is read again."""
-    wd = tmp_path / "s"
-    _local(wd, os.getpid())
-    command = f"python -m submitit.local._local {_ours(wd)}/%j"
-    reads: list[list[int]] = []
-
-    def read(pids):
-        reads.append(list(pids))
-        return {os.getpid(): ("R", "" if len(reads) < 3 else command)}
-
-    _table(monkeypatch, read)
-    with pytest.raises(ValueError, match="queued or running"):
-        _run(wd)
-    assert reads == [[os.getpid()]] * 3
-
-
-@posix
-def test_a_command_line_that_stays_empty_is_not_the_job(tmp_path, monkeypatch):
-    """A kernel thread's command line is always empty: a pid the system gave
-    one after the job ended is not the job, once the reads give up."""
+def test_a_controller_whose_command_line_cannot_be_read_yet_is_running(
+    tmp_path, monkeypatch
+):
+    """A process starting its program has no command line until the kernel
+    has laid out its arguments, which it does after `Popen` has returned
+    (main's CI, 53ca980). The table gives None for it: what it runs cannot
+    be told, so it counts as running, as any process that cannot be read."""
     wd = tmp_path / "s"
     path = _local(wd, os.getpid())
-    monkeypatch.setattr(_jobs, "_EXEC_WAIT_S", 0.05)
-    reads: list[list[int]] = []
+    _table(monkeypatch, lambda pids: {os.getpid(): ("R", None)})
+    with pytest.raises(ValueError, match="queued or running"):
+        _run(wd)
+    assert path.exists()
 
-    def read(pids):
-        reads.append(list(pids))
-        return {os.getpid(): ("S", "")}
 
-    _table(monkeypatch, read)
-    assert _run(wd)["v"].values.tolist() == [0.1, 0.2]
-    assert not path.exists()
-    assert len(reads) > 1  # read again before giving up
+linux = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="Linux's /proc process table"
+)
+
+
+def _stat(pid: int, name: str, state: str, flags: int) -> str:
+    """A ``/proc/<pid>/stat`` line, its fields up to the flags as Linux
+    writes them, then a few of those after."""
+    return f"{pid} ({name}) {state} 1 {pid} {pid} 0 -1 {flags} 120 0 0 0\n"
+
+
+@linux
+def test_the_proc_table_tells_a_process_between_programs_from_a_kernel_thread(
+    tmp_path, monkeypatch
+):
+    """An empty command line on a live process is no command it runs: a
+    kernel thread's (flag ``PF_KTHREAD``), which is no job, or a program's
+    process between programs, whose command cannot be read yet. A zombie's
+    is empty too, and the state says it has ended."""
+    proc = tmp_path / "proc"
+    (proc / "self").mkdir(parents=True)
+    controller = b"python\0-m\0submitit.local._local\0/s/.submitit/%j\0"
+    entries = {
+        10: (_stat(10, "python", "R", 0x400000), b""),
+        11: (_stat(11, "kworker/0:1", "I", 0x04208060), b""),
+        12: (_stat(12, "python", "Z", 0x40040C), b""),
+        13: (_stat(13, "python", "S", 0x400000), controller),
+        # A name holding `) ` is read from its last `)`.
+        14: (_stat(14, "a) S (b", "S", 0x400000), controller),
+    }
+    for pid, (stat, argv) in entries.items():
+        (proc / str(pid)).mkdir()
+        (proc / str(pid) / "stat").write_text(stat)
+        (proc / str(pid) / "cmdline").write_bytes(argv)
+    monkeypatch.setattr(_jobs, "_PROC", str(proc))
+    command = "python -m submitit.local._local /s/.submitit/%j"
+    assert _jobs._processes([*entries, 99]) == {
+        10: ("R", None),
+        11: ("I", ""),
+        12: ("Z", ""),
+        13: ("S", command),
+        14: ("S", command),
+    }
+    # A line without its flags is not a table this reads.
+    (proc / "10" / "stat").write_text("10 (python) R 1 10\n")
+    assert _jobs._processes([10]) is None
+
+
+@linux
+def test_a_kernel_thread_is_not_a_job(tmp_path):
+    """On a real table: a pid the system gave a kernel thread after the job
+    ended is not the job."""
+    threads = [
+        int(entry.name)
+        for entry in Path("/proc").iterdir()
+        if entry.name.isdigit() and _kernel_thread(entry)
+    ]
+    if not threads:
+        pytest.skip("no kernel thread is visible here (a pid namespace)")
+    found = _jobs._processes(threads[:1])
+    assert found is not None and found[threads[0]][1] == ""
+    assert not _jobs._any_alive(threads[:1], _ours(tmp_path / "s"))
+
+
+def _kernel_thread(entry: Path) -> bool:
+    try:
+        fields = (entry / "stat").read_text().rpartition(")")[2].split()
+    except OSError:
+        return False  # it exited
+    return bool(int(fields[6]) & 0x00200000)
 
 
 @posix
 @pytest.mark.parametrize("runs", CONTROLLERS)
 def test_a_controller_probed_as_popen_returns_is_running(tmp_path, runs):
     """The race itself, on real processes: each stand-in controller is
-    probed the moment `Popen` returns. On Linux, before the probe read
-    again, that judged a running controller ended in 21 of 300 starts."""
+    probed the moment `Popen` returns. On Linux, reading only the command
+    line, that judged a running controller ended in 21 of 300 starts."""
     folder = _ours(tmp_path / "s")
     for _ in range(100):
         with _controller(tmp_path, folder, runs) as (proc, _):
-            assert _jobs._any_alive([proc.pid], folder)
+            seen = _jobs._processes([proc.pid])
+            assert _jobs._any_alive([proc.pid], folder), seen
 
 
 @contextlib.contextmanager
