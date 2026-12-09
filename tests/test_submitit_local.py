@@ -2014,6 +2014,12 @@ def test_cancel_leaves_a_local_launch_to_its_host(tmp_path, monkeypatch, mushin_
                 **_gated(),
             )
         (launch,) = _launches(wd)
+        # Each job's controller's start, read at submission: theirs, as the
+        # running processes still have it.
+        (read,), _ = _jobs.read_launches(wd)
+        starts = {int(cell.job_id): cell.start for cell in read.cells}
+        assert None not in starts.values()
+        assert starts == _jobs.starts_of(starts)
         with pytest.warns(UserWarning, match="process ids"):
             assert mushin.cancel(wd) == []
         assert _launches(wd) == [launch]
@@ -2191,9 +2197,10 @@ def left():
             continue
         except ChildProcessError:
             pass
-        state, command = (_jobs._processes([pid]) or {}).get(pid, ("Z", ""))
+        state, command, _ = (_jobs._processes([pid]) or {}).get(pid, ("Z", "", None))
+        # A command that cannot be read yet (None) is no proof of ours.
         if not state.startswith("Z") and _jobs._runs_controller(
-            command, str(wd / ".submitit")
+            command or "", str(wd / ".submitit")
         ):
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGKILL)
@@ -3105,7 +3112,7 @@ def test_another_process_collects_while_the_submitting_one_lives(tmp_path, left)
         def zombies() -> bool:
             found = _jobs._processes(pids) or {}
             return len(found) == len(pids) and all(
-                state.startswith("Z") for state, _ in found.values()
+                state.startswith("Z") for state, *_ in found.values()
             )
 
         assert _until(zombies, 60)

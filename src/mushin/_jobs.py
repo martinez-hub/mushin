@@ -48,7 +48,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, NamedTuple
 
 from ._slurm import _SCONTROL_TIMEOUT_S
 
@@ -88,12 +88,17 @@ class LaunchCell:
     combo may differ, as a typed field converts a value). A job that runs
     several cells in turn names one ``job_id`` for each of them, so the
     cells, not the ids, are one per entry. A detached launch also keeps the
-    cell's Hydra ``overrides``, which collect composes the cell from."""
+    cell's Hydra ``overrides``, which collect composes the cell from. A
+    local launch records the ``start`` of each job's controller, as
+    `starts_of` read it at submission, which tells the controller from a
+    process the system has since given its pid (None where it could not be
+    read, and in a file an older mushin wrote)."""
 
     num: int
     job_id: str
     combo: dict
     overrides: tuple[str, ...] | None = None
+    start: str | None = None
 
 
 #: What the driver settled a cell with, for collect to give it as the
@@ -191,6 +196,7 @@ def record_launch(
                     if cell.overrides is None
                     else {"overrides": list(cell.overrides)}
                 ),
+                **({} if cell.start is None else {"start": cell.start}),
             }
             for cell in cells
         ],
@@ -400,11 +406,15 @@ def _launch(path: Path, data: Any, mtime_ns: int, restore) -> Launch | None:
     ):
         return None
     read, nums = [], set()
+    # Each job's controller's start: the cells of a job of several
+    # (`cells_per_job`) name one process, so one start.
+    starts: dict[str, str | None] = {}
     for cell in cells:
         if not isinstance(cell, dict):
             return None
         num, job_id, combo = cell.get("num"), cell.get("job_id"), cell.get("combo")
         overrides = _overrides(cell.get("overrides"))
+        start = cell.get("start")
         if not (
             type(num) is int  # not a bool
             and num >= 0
@@ -413,6 +423,8 @@ def _launch(path: Path, data: Any, mtime_ns: int, restore) -> Launch | None:
             and _JOB_ID.fullmatch(job_id)
             and isinstance(combo, dict)
             and overrides is not False
+            and (start is None or (isinstance(start, str) and "/" in start))
+            and starts.setdefault(job_id, start) == start
         ):
             return None
         nums.add(num)
@@ -420,7 +432,7 @@ def _launch(path: Path, data: Any, mtime_ns: int, restore) -> Launch | None:
             combo = {k: restore(v) for k, v in combo.items()}
         except RecursionError:  # nested too deep to restore: as stored
             pass
-        read.append(LaunchCell(num, job_id, combo, overrides))
+        read.append(LaunchCell(num, job_id, combo, overrides, start))
     kept = []
     for cell in settled:
         if not isinstance(cell, dict):
@@ -479,10 +491,12 @@ def ended_locally(launch: Launch) -> bool:
     though no driver removed its file (the driver was killed or
     interrupted). A process that has exited but that its parent has not
     reaped (a zombie) has ended. A pid the system has since given another
-    process still counts as running: the launch is then read as before. A
-    driver still in its wait on the jobs (`waiting_on`) has yet to record
-    the end of one that died before its cell began, so its launch has not
-    ended."""
+    process is no job where the launch recorded its controller's start
+    (`starts_of`), which no other process has; in a file without one (an
+    older mushin's) it still counts as running, and the launch is then
+    read as before. A driver still in its wait on the jobs (`waiting_on`)
+    has yet to record the end of one that died before its cell began, so
+    its launch has not ended."""
     return (
         launch.executor == "local"
         and _local_state(launch, launch.cells) == "ended"
@@ -493,9 +507,13 @@ def ended_locally(launch: Launch) -> bool:
 def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
     """``"ended"`` when none of ``cells``' jobs of local ``launch`` still
     runs, ``"live"`` when one may, and ``"unknown"`` where that cannot be
-    told: on another host than the one that submitted it, on Windows, or
-    for an id that is not a pid. With ``own_command``, a process counts as
-    a job only if its command line is the launch's controller's."""
+    told: on another host than the one that submitted it, on Windows, for
+    an id that is not a pid, and where the launch read its controllers'
+    starts in another process table than this process reads (another pid
+    namespace: a container may keep its host's name). A job whose
+    controller's start the launch recorded is judged by it (`_any_alive`);
+    of the others, with ``own_command``, a process counts as a job only if
+    its command line is the launch's controller's."""
     import socket  # here, not at the top: the module stays cheap to import
 
     if launch.host != socket.gethostname():
@@ -508,8 +526,14 @@ def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
     if not all(cell.job_id.isdigit() for cell in cells):
         return "unknown"
     pids = [int(cell.job_id) for cell in cells]
+    starts = {int(c.job_id): c.start for c in cells if c.start is not None}
+    # Numbered in another pid namespace, a pid names another process here,
+    # or none: neither tells whether the job runs.
+    here = _table_context()
+    if any(start.rpartition("/")[0] != here for start in starts.values()):
+        return "unknown"
     folder = launch.folder if own_command else None
-    return "live" if _any_alive(pids, folder) else "ended"
+    return "live" if _any_alive(pids, folder, starts) else "ended"
 
 
 #: What a submitit_local job's controller runs, as submitit's
@@ -522,19 +546,77 @@ def _local_state(launch: Launch, cells, *, own_command: bool = False) -> str:
 _LOCAL_CONTROLLERS = ("submitit.local._local", "mushin_submitit/_controller.py")
 #: How long reading the process table with ``ps`` may take.
 _PS_TIMEOUT_S = 10
+#: Where Linux shows the process table (a seam for the tests).
+_PROC = "/proc"
+#: The flag ``/proc/<pid>/stat`` sets on a kernel thread (``PF_KTHREAD`` in
+#: the kernel's ``include/linux/sched.h``), whose command line is empty.
+_PF_KTHREAD = 0x00200000
+#: How ``ps`` writes a process's start in the C locale (strftime's ``%c``,
+#: its runs of spaces made one): `Wed Dec 9 21:01:02 2026`.
+_LSTART = re.compile(r"[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \d{4}")
 
 
-def _any_alive(pids: list[int], folder: str | None) -> bool:
+class _Process(NamedTuple):
+    """A process as the system's table shows it: its ``state`` code (``Z``
+    for a zombie), its ``command`` line, its arguments joined by spaces
+    (None where it cannot be read yet), and its ``start`` (`starts_of`;
+    None where the table shows none)."""
+
+    state: str
+    command: str | None
+    start: str | None
+
+
+def starts_of(pids: Iterable[int]) -> dict[int, str]:
+    """When each of ``pids`` that names a process started, as a string no
+    other process given the pid can have: the table it was read in
+    (`_table_context`), then, after a ``/``, the boot and the clock tick
+    of its start from Linux's ``/proc``, or its start to the second from
+    ``ps`` (macOS gives out pids in turn, so one comes round again only
+    after its whole range has). `fork` sets a process's start, `exec` keeps
+    it, and no process can change its own, so a controller has its start
+    from its fork, before its command line can be read, until it is
+    reaped. The launcher records the starts at submission, before its
+    driver can reap a controller, so each is that controller's."""
+    pids = list(dict.fromkeys(pids))
+    found = _processes(pids) if pids else {}
+    return {pid: p.start for pid, p in (found or {}).items() if p.start is not None}
+
+
+def _table_context() -> str:
+    """Which process table this process reads (`_processes`): Linux's
+    ``/proc``, named with this process's pid namespace, in which the pids
+    it shows are numbered, or ``ps``."""
+    if not (sys.platform.startswith("linux") and os.path.isdir(f"{_PROC}/self")):
+        return "ps"
+    try:
+        namespace = os.readlink(f"{_PROC}/self/ns/pid")
+    except OSError:
+        namespace = "?"
+    return f"proc:{namespace}"
+
+
+def _any_alive(
+    pids: list[int], folder: str | None, starts: dict[int, str] | None = None
+) -> bool:
     """Whether any of ``pids`` names a process that still runs: one that
     exists and is not a zombie. A job's controller is a child of the driver
     that submitted it, so once it exits it stays a zombie until that driver
     reaps it, which a driver interrupted mid-wait in a live process (Ctrl-C
     in a notebook) may never do. It is not reaped here either: that would
-    take the exit status from the driver's own handle on it. With
-    ``folder``, a process counts only if its command line runs submitit's
-    local controller on a path under ``folder``, since the system may have
-    given an ended job's pid to any process. A pid whose process cannot be
-    read counts as running: it is not known to have ended."""
+    take the exit status from the driver's own handle on it.
+
+    The system may have given an ended job's pid to any process. A pid
+    with a start in ``starts`` (its controller's, `starts_of`) names the
+    controller while its process has that start, whatever its command line
+    reads: one still starting shows none yet, or its parent's. Another pid
+    names a job, with ``folder``, only if its command line runs submitit's
+    local controller on a path under ``folder``, or cannot be read yet;
+    a controller read before it shows its own (a launch an older mushin
+    made, read as it starts) is missed. A pid whose process, or whose
+    start, cannot be read counts as running: it is not known to have
+    ended."""
+    starts = starts or {}
     existing = []
     for pid in pids:
         try:
@@ -555,53 +637,78 @@ def _any_alive(pids: list[int], folder: str | None) -> bool:
     for pid in existing:
         if pid not in found:
             continue  # it exited after `os.kill` found it
-        state, command = found[pid]
+        state, command, start = found[pid]
         if state.startswith("Z"):
             continue
-        if folder is None or _runs_controller(command, folder):
+        recorded = starts.get(pid)
+        if recorded is not None:
+            if start is None or start == recorded:
+                return True
+        elif folder is None or command is None or _runs_controller(command, folder):
             return True
     return False
 
 
-def _processes(pids: list[int]) -> dict[int, tuple[str, str]] | None:
-    """Each of ``pids`` that names a process, mapped to its state code
-    (``Z`` for a zombie) and its command line, its arguments joined by
-    spaces; None when the process table cannot be read. From ``/proc`` on
+def _processes(pids: list[int]) -> dict[int, _Process] | None:
+    """Each of ``pids`` that names a process, as the system's table shows it
+    (`_Process`); None when the table cannot be read. From ``/proc`` on
     Linux; elsewhere (macOS) from ``ps``, run here rather than through
     `_run`, which is the scheduler's (the tests fail it closed)."""
-    if sys.platform.startswith("linux") and os.path.isdir("/proc/self"):
-        found = {}
+    context = _table_context()
+    if context != "ps":
+        try:
+            boot = (
+                Path(f"{_PROC}/sys/kernel/random/boot_id")
+                .read_text(encoding="utf-8", errors="replace")
+                .strip()
+            )
+        except OSError:
+            boot = ""
+        found: dict[int, _Process] = {}
         for pid in pids:
             try:
-                stat = Path(f"/proc/{pid}/stat").read_text(
+                stat = Path(f"{_PROC}/{pid}/stat").read_text(
                     encoding="utf-8", errors="replace"
                 )
-                argv = Path(f"/proc/{pid}/cmdline").read_bytes()
+                argv = Path(f"{_PROC}/{pid}/cmdline").read_bytes()
             except (FileNotFoundError, ProcessLookupError):
                 continue  # it has exited
             except OSError:
                 return None
-            # `<pid> (<name>) <state> ...`: the name may hold spaces and
-            # parentheses, so the state is the first field after the last `)`.
-            state = stat.rpartition(")")[2].split()[:1]
-            if not state:
+            # `<pid> (<name>) <state> <ppid> <pgrp> <session> <tty> <tpgid>
+            # <flags> ...` (proc(5)): the name may hold spaces and
+            # parentheses, so the fields are counted from the last `)`. The
+            # 22nd is the start, in clock ticks since boot.
+            fields = stat.rpartition(")")[2].split()
+            if len(fields) < 20 or not (fields[6].isdigit() and fields[19].isdigit()):
                 return None
-            # Arguments end in NUL; a zombie's command line is empty.
-            command = argv.replace(b"\0", b" ").decode("utf-8", "replace").strip()
-            found[pid] = (state[0], command)
+            state, start = fields[0], f"{context}/{boot or '?'}:{fields[19]}"
+            if argv or state.startswith("Z") or int(fields[6]) & _PF_KTHREAD:
+                # Arguments end in NUL; a zombie's command line is empty, and
+                # so is a kernel thread's, which is no job.
+                command = argv.replace(b"\0", b" ").decode("utf-8", "replace")
+                found[pid] = _Process(state, command.strip(), start)
+            else:
+                # No command line on a live process of a program: it is
+                # between programs, its new one's arguments not laid out yet
+                # (main's CI, 53ca980).
+                found[pid] = _Process(state, None, start)
         return found
     try:
         out = subprocess.run(
             # A flag per column: POSIX leaves a comma after `=` open to
             # reading as part of the header.
-            ["ps", "-ww", "-o", "pid=", "-o", "stat=", "-o", "command="]
-            + ["-p", ",".join(map(str, pids))],
+            ["ps", "-ww", "-o", "pid=", "-o", "stat=", "-o", "lstart="]
+            + ["-o", "command=", "-p", ",".join(map(str, pids))],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=_PS_TIMEOUT_S,
             check=False,
+            # A start written alike wherever it is read: in UTC, with C's
+            # names for days and months.
+            env={**os.environ, "TZ": "UTC0", "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -613,8 +720,18 @@ def _processes(pids: list[int]) -> dict[int, tuple[str, str]] | None:
         fields = line.split(None, 2)
         if len(fields) < 2 or not fields[0].isdigit():
             return None
-        # A zombie's command reads `<defunct>` on macOS.
-        found[int(fields[0])] = (fields[1], fields[2] if len(fields) > 2 else "")
+        state, rest = fields[1], fields[2] if len(fields) > 2 else ""
+        # The start is five words, the command whatever follows.
+        words = rest.split(None, 5)
+        if _LSTART.fullmatch(" ".join(words[:5])):
+            start, command = f"ps/{' '.join(words[:5])}", "".join(words[5:])
+        elif words[:1] == ["-"]:
+            # No start shown, as macOS's ps shows a zombie's; its command
+            # reads `<defunct>`.
+            start, command = None, rest.split(None, 1)[1] if len(words) > 1 else ""
+        else:
+            return None
+        found[int(fields[0])] = _Process(state, command, start)
     return found
 
 
@@ -986,18 +1103,22 @@ def refuse_live_launches(working_dir) -> list[Path]:
       other clusters (``--clusters``), whose jobs plain scontrol would call
       purged.
     - a local job's id is its controller's process id: on the host that
-      submitted it, a process that runs submitit's local controller on the
-      launch's folder, and is not a zombie, refuses the run.
+      submitted it, the controller, still running (not a zombie), refuses
+      the run. The process holding the pid is the controller while it has
+      the start the launch recorded for it; in a file an older mushin
+      wrote, with none, while it runs submitit's local controller on the
+      launch's folder.
 
     Where the jobs cannot be checked at all (no scontrol here, or a local
-    launch of another host), the run warns and goes ahead: the check is a
-    net for the likely mistake, not a lock, and refusing would block every
-    run on a machine without SLURM whose dir once ran there. Not for a run
-    submitted with ``wait=False`` and not yet collected (a detached
-    launch): going ahead would replace its multirun.yaml, and
-    `mushin.collect` could no longer find it, so the run is refused with a
-    RuntimeError. Each message names the launch file to delete once its
-    jobs are known to be over."""
+    launch of another host, or of another pid namespace on this one, in
+    which its pids name other processes), the run warns and goes ahead:
+    the check is a net for the likely mistake, not a lock, and refusing
+    would block every run on a machine without SLURM whose dir once ran
+    there. Not for a run submitted with ``wait=False`` and not yet
+    collected (a detached launch): going ahead would replace its
+    multirun.yaml, and `mushin.collect` could no longer find it, so the run
+    is refused with a RuntimeError. Each message names the launch file to
+    delete once its jobs are known to be over."""
     root = Path(working_dir)
     launches, bad = read_launches(root)
     if bad:
