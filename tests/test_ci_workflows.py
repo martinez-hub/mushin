@@ -494,7 +494,7 @@ def test_the_nightly_property_run_keeps_its_example_database():
 def test_the_nightly_report_files_one_issue_per_kind():
     """After both jobs, whatever they did: an issue per failing kind under
     its own label, from the reports the failing legs upload, and the
-    passing kinds' issues closed
+    properties kind's closed when it passed
     (`test_a_passing_night_closes_the_properties_issue`)."""
     jobs = _nightly()["jobs"]
     report = jobs["report"]
