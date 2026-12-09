@@ -52,7 +52,14 @@ jobs:
             echo "::error::PR title '$TITLE' does not match the merged version $version"
             exit 1
           fi
-          python3 scripts/release.py notes "$version" > "$RUNNER_TEMP/notes.md"
+          # GitHub refuses a release body over 125,000 characters. Cut before
+          # the tag is pushed, so notes too long to post cannot leave a tag
+          # with no Release, and no publish, behind them: longer notes keep
+          # whole entries and open with a link to the full section at the tag.
+          python3 scripts/release.py notes "$version" \
+            --limit 125000 \
+            --full-notes-at "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/v$version/CHANGELOG.md" \
+            > "$RUNNER_TEMP/notes.md"
           git tag "v$version" "$SHA"
           git push origin "v$version"
           gh release create "v$version" --verify-tag --title "v$version" \

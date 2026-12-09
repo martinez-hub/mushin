@@ -119,6 +119,62 @@ def test_the_release_starts_its_notebook_refresh_unconditionally():
     assert "||" not in dispatches[0] and "&&" not in dispatches[0], dispatches
 
 
+def _release_limits():
+    spec = importlib.util.spec_from_file_location(
+        "release", ROOT / "scripts" / "release.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.PR_BODY_LIMIT, module.RELEASE_BODY_LIMIT
+
+
+def _notes_call(run: str) -> list[str]:
+    """The arguments of the one `release.py notes` command in ``run``."""
+    joined = re.sub(r"\\\n\s*", " ", run)
+    (line,) = [x for x in joined.splitlines() if "release.py notes" in x]
+    return shlex.split(line)
+
+
+def _option(args: list[str], name: str) -> str:
+    return args[args.index(name) + 1]
+
+
+def test_release_notes_are_cut_to_what_github_accepts():
+    """GitHub refuses a PR body over 65,536 characters and a Release body over
+    125,000. The 0.22.0 notes ran to 137,879: Prepare release pushed the
+    branch and failed to open the PR, and Tag and release would have pushed
+    the tag, then failed to create the Release, so publish.yml never ran."""
+    pr_limit, release_limit = _release_limits()
+    steps = _workflow("release-prepare.yml")["jobs"]["prepare"]["steps"]
+    (prepare,) = [s["run"] for s in steps if "release.py notes" in s.get("run", "")]
+    (body,) = [s["run"] for s in steps if "gh pr create" in s.get("run", "")]
+    args = _notes_call(prepare)
+    # The body is the notes plus text the PR step writes: its script is longer
+    # than that text, so this leaves room for it.
+    assert int(_option(args, "--limit")) + len(body) <= pr_limit
+    assert _option(args, "--full-notes-at").endswith(
+        "/blob/release/$version/CHANGELOG.md"
+    )
+
+    (tag,) = _runs(_workflow("release-tag.yml"))
+    args = _notes_call(tag)
+    assert int(_option(args, "--limit")) <= release_limit
+    assert _option(args, "--full-notes-at").endswith("/blob/v$version/CHANGELOG.md")
+    # Cut before the tag is pushed: notes that cannot be posted must not leave
+    # a tag with no Release behind them.
+    assert tag.index("release.py notes") < tag.index("git push origin")
+
+
+def test_prepare_release_refuses_a_branch_an_earlier_run_left():
+    """A run that pushed its branch and then failed leaves the branch behind,
+    and the next run's push of a new one is refused with a bare "rejected".
+    The PR step checks for it first and says what to do."""
+    steps = _workflow("release-prepare.yml")["jobs"]["prepare"]["steps"]
+    (body,) = [s["run"] for s in steps if "gh pr create" in s.get("run", "")]
+    check = body.index('git ls-remote --exit-code --heads origin "$branch"')
+    assert check < body.index('git switch -c "$branch"') < body.index("git push")
+
+
 def test_the_link_check_skips_settings_pages_and_badges_and_nothing_else():
     """A repository's settings pages answer 404 to anyone but its admins, the
     link check's token included, so the weekly check filed the one that

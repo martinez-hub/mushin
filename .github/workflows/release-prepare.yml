@@ -63,7 +63,14 @@ jobs:
         run: |
           version=$(uv run --no-sync python scripts/release.py prepare "$VERSION_INPUT")
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          uv run --no-sync python scripts/release.py notes "$version" > "$RUNNER_TEMP/notes.md"
+          # GitHub refuses a PR body over 65,536 characters, and the 0.22.0
+          # notes alone ran to 137,879. The body adds under 2,000 to the notes,
+          # so notes past 60,000 bytes are cut to whole entries, opening with a
+          # link to the full section on the release branch.
+          uv run --no-sync python scripts/release.py notes "$version" \
+            --limit 60000 \
+            --full-notes-at "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/release/$version/CHANGELOG.md" \
+            > "$RUNNER_TEMP/notes.md"
 
       - name: Open the release PR
         env:
@@ -72,6 +79,12 @@ jobs:
           VERSION_INPUT: ${{ inputs.version }}
         run: |
           branch="release/$VERSION"
+          # A run that pushed the branch and then failed leaves it behind, and
+          # pushing a new one over it is refused with a bare "rejected".
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "::error::$branch exists already, from an earlier run. Open its PR by hand (RELEASING.md, \"By hand\"), or delete the branch and run Prepare release again."
+            exit 1
+          fi
           git switch -c "$branch"
           git add -A
           git -c user.name="github-actions[bot]" \

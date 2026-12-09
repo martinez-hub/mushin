@@ -304,3 +304,144 @@ def test_the_first_line_check_catches_each_list_marker_and_heading(text):
 )
 def test_the_first_line_check_passes_prose(text):
     assert not _NOT_A_FIRST_LINE.match(text)
+
+
+_FULL = "https://github.com/o/r/blob/v9.9.9/CHANGELOG.md#999---2026-01-01"
+# The line a cut section ends with; the notes' last one keeps one newline.
+_MARK = re.compile(r"- \d+ more (entry|entries) in the full notes\.\n\n?")
+
+
+def _entry(section: str, i: int) -> str:
+    return f"- {section} entry {i}: " + "x" * 200 + f" (#{i})\n"
+
+
+def _long_notes() -> str:
+    """Notes shaped as towncrier writes them: one-line entries, one of several
+    paragraphs, and every section a release can have."""
+    return (
+        "### Added\n\n"
+        + _entry("added", 1)
+        + _entry("added", 2)
+        + "\n### Changed\n\n- changed entry 3: a lead line\n\n  Migration: "
+        + "y" * 300
+        + "\n\n  (#3)\n- changed entry 4 (#4)\n"
+        + "\n### Fixed\n\n"
+        + "".join(_entry("fixed", i) for i in range(5, 25))
+        + "\n### Deprecated\n\n"
+        + _entry("deprecated", 25)
+        + "\n### Misc\n\n- #26, #27, #28\n"
+    )
+
+
+def test_notes_that_fit_are_left_as_they_are():
+    notes = _long_notes()
+    assert release.fit_notes(notes, len(notes.encode()), _FULL) == notes
+
+
+@pytest.mark.parametrize("limit", [4500, 3000, 2000])
+def test_notes_too_long_keep_whole_entries_cutting_misc_then_fixed(limit):
+    notes = _long_notes()
+    assert len(notes.encode()) > limit
+    fitted = release.fit_notes(notes, limit, _FULL)
+    assert len(fitted.encode()) <= limit
+
+    header, body = fitted.split("\n\n", 1)
+    assert header.startswith("These notes leave out ") and header.endswith(_FULL)
+    _, original = release._sections(notes)
+    _, kept = release._sections(body)
+    assert [h for h, _ in kept] == [h for h, _ in original]
+    left_out = 0
+    for (heading, entries), (_, before) in zip(kept, original, strict=True):
+        marks = [e for e in entries if _MARK.fullmatch(e)]
+        real = [e for e in entries if e not in marks]
+        # Whole entries only, in their order, from the top of the section.
+        assert real == before[: len(real)], heading
+        assert len(marks) == (len(real) < len(before)), heading
+        if marks:
+            count = int(marks[0].split()[1])
+            assert count == len(before) - len(real), heading
+            left_out += count
+        if heading.startswith(("### Added", "### Changed", "### Deprecated")):
+            # Misc and Fixed are cut first: these stay whole at every limit
+            # here.
+            assert real == before, heading
+    assert f"leave out {left_out} " in header
+
+
+def test_notes_are_measured_in_bytes_not_characters():
+    # GitHub counts characters; a UTF-8 byte count is never fewer, so notes
+    # cut to it fit whatever is counted.
+    notes = "### Fixed\n\n" + "".join(f"- → {i} {'é' * 50}\n" for i in range(40))
+    limit = len(notes) + 10  # characters fit, bytes do not
+    assert len(notes.encode()) > limit
+    assert len(release.fit_notes(notes, limit, _FULL).encode()) <= limit
+
+
+def test_notes_refuse_a_limit_their_headings_cannot_meet():
+    with pytest.raises(SystemExit, match="do not fit"):
+        release.fit_notes(_long_notes(), 100, _FULL)
+
+
+def test_every_released_section_fits_what_github_accepts():
+    # The workflows cut the PR body's notes to 60,000 bytes and the Release's
+    # to 125,000. Every section CHANGELOG.md holds must come out within both.
+    changelog = _read("CHANGELOG.md")
+    versions = re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", changelog)
+    assert versions
+    for version in versions:
+        notes = release.release_notes(changelog, version)
+        for limit in (60_000, release.RELEASE_BODY_LIMIT):
+            fitted = release.fit_notes(notes, limit, _FULL)
+            assert len(fitted.encode()) <= limit, version
+            assert fitted == notes or fitted.startswith("These notes leave out")
+
+
+@pytest.mark.parametrize(
+    "heading, anchor",
+    [
+        ("## [0.22.0] - 2026-12-09", "0220---2026-12-09"),
+        ("### Added", "added"),
+        ("## Some_heading: with `code`", "some_heading-with-code"),
+    ],
+)
+def test_heading_anchor_is_githubs(heading, anchor):
+    assert release.heading_anchor(heading) == anchor
+
+
+def _notes_cli(*args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "notes", *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_the_notes_command_cuts_to_its_limit_and_links_the_full_section():
+    version = _current()
+    changelog = _read("CHANGELOG.md")
+    heading = f"## [{version}] - {release.section_date(changelog, version)}"
+    full = "https://example.org/CHANGELOG.md"
+    limit = len(release.release_notes(changelog, version).encode()) // 2
+    run = _notes_cli(version, "--limit", str(limit), "--full-notes-at", full)
+    assert run.returncode == 0, run.stderr
+    assert len(run.stdout.encode()) <= limit
+    first = run.stdout.splitlines()[0]
+    assert first.endswith(f"{full}#{release.heading_anchor(heading)}"), first
+    # Without --limit, the whole section, as before.
+    whole = _notes_cli(version)
+    assert whole.stdout == release.release_notes(changelog, version)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--limit", "many", "--full-notes-at", "https://example.org"],
+        ["--limit", "100"],
+        ["--full-notes-at", "https://example.org", "--limit", "100"],
+    ],
+)
+def test_the_notes_command_refuses_options_it_does_not_take(args):
+    run = _notes_cli(_current(), *args)
+    assert run.returncode != 0
+    assert "release.py notes" in run.stderr
