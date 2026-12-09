@@ -17,9 +17,12 @@ Python's own and not only the blocks' labels.
 from __future__ import annotations
 
 import builtins
+import io
 import itertools
 import keyword
+import re
 import sys
+import tokenize
 import typing
 
 import pytest
@@ -42,7 +45,8 @@ _RESERVED = {
     "Alias2", "Row", "Later", "M", "typing", "dataclasses", "sys", "json", "run",
     "ds", "a", "x", "d", "s", "k", "n", "f", "c", "y", "self", "cls", "unrelated",
     "fit", "make", "Optional", "Literal", "Annotated", "TypeAlias", "TypeVar",
-    "flag", "args", "kwargs", "results", "summary", "z",
+    "flag", "args", "kwargs", "results", "summary", "z", "b", "m", "ns", "v",
+    "add", "bound", "real", "Outer", "division",
 }  # fmt: skip
 
 
@@ -57,6 +61,66 @@ def _ok_name(name: str) -> bool:
 
 #: A module-level name the edit rebinds: any identifier the templates leave free.
 names = st.from_regex(r"[A-Za-z][A-Za-z0-9_]{0,7}", fullmatch=True).filter(_ok_name)
+
+
+#: The templates that spell the module's name ``lr`` themselves: the class
+#: body properties that use them draw no name; ``lr`` is theirs.
+_SPELL_LR = {"BODY_STATEMENTS", "SHADOWED_READS", "SHADOWING_FIRST"}
+
+
+def _template_texts(value: object):
+    """Each template string in ``value``, a module-level collection of them."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _template_texts(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _template_texts(item)
+
+
+def _spelled(template: str) -> set[str]:
+    """Every name ``template`` spells outside its placeholders, as tokens: a
+    parameter, a local, a keyword's name, a definition's. Not an attribute
+    after a dot, which no drawn name can collide with. A fragment (a
+    decorator line, a default) is read as far as it tokenizes."""
+    text = re.sub(r"\{[A-Za-z]+\}", " ", template)
+    spelled, after_dot = set(), False
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.NAME and not after_dot:
+                spelled.add(token.string)
+            after_dot = token.type == tokenize.OP and token.string == "."
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    return spelled
+
+
+def test_no_name_a_case_draws_is_one_a_template_spells():
+    """`names` never draws a name that a template spells itself
+    (`_RESERVED`): a drawn name equal to a template's parameter or local
+    would be read as that, not as the module's name, so the case's
+    expectation would be wrong rather than the record.
+
+    Regression: the nightly profile drew `b`, the parameter of the
+    `inner global` use's inner function (`def inner(b): return b * {N}`):
+    its read was the parameter's, and the property expected the module's
+    name read where the script reads none (#520)."""
+    unreserved = {
+        collection: sorted(
+            name
+            for text in _template_texts(value)
+            for name in _spelled(text)
+            if _ok_name(name)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,7}", name)
+            and not (name == "lr" and collection in _SPELL_LR)
+        )
+        for collection, value in globals().items()
+        if collection.isupper() and not collection.startswith("_")
+    }
+    assert {k: v for k, v in unreserved.items() if v} == {}
+
 
 #: Statements the task never reaches, anywhere among the case's own: a grid,
 #: a print, an import, an unrelated helper. And statements that name the task

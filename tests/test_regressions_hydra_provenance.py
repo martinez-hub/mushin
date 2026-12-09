@@ -240,6 +240,10 @@ _ENV_NAMES = [f"{_ENV_PREFIX}{i}" for i in range(3)]
     tree={"root": {"data": Path("hf_123456789abcdef"), "color": Color.RED}},
     env_values=["envpw000000000001", "envpw000000000002", "envpw000000000003"],
 ).via("#398: a token-shaped Path was written unredacted, an Enum lost the record")
+@example(
+    tree={"root": Path("datask-00000000")},
+    env_values=["envpw000000000000", "envpw0000000000000", "sk-00000000"],
+).via("#520: a text the tree holds, written as written, holds an env value")
 def test_the_record_is_the_config_as_written_with_its_secrets_redacted(
     tree, env_values
 ):
@@ -252,7 +256,11 @@ def test_the_record_is_the_config_as_written_with_its_secrets_redacted(
     `${oc.env:SECRET}` was written resolved, and literal secrets passed
     through verbatim. Regression: 0.20.0 (4120a51, #398): a Path holding a
     token was written as its text unredacted, and an Enum or a Path cost
-    the cell its record.
+    the cell its record. The property itself (#520): it looked for each
+    secret in the whole file, config included, where a text the tree holds
+    and the record writes as written may hold one (`datask-00000000`, not
+    token-shaped, holds an environment value `sk-00000000` that no
+    interpolation reads).
     """
     with pytest.MonkeyPatch.context() as mp:
         for name, value in zip(_ENV_NAMES, env_values):
@@ -260,10 +268,13 @@ def test_the_record_is_the_config_as_written_with_its_secrets_redacted(
         d = tempfile.mkdtemp()
         write_provenance(d, OmegaConf.create(tree))
         text = (Path(d) / "mushin_provenance.json").read_text(encoding="utf-8")
-    assert json.loads(text)["config"] == _as_recorded(tree)
+    record = json.loads(text)
+    # The config, exactly: no interpolation resolved, every secret redacted.
+    assert record["config"] == _as_recorded(tree)
+    # The rest of the record holds no secret at all, as json writes it.
+    rest = json.dumps({k: v for k, v in record.items() if k != "config"})
     for secret in [*env_values, *_secrets_in(tree)]:
-        # json writes text escaped; compare with what json would write.
-        assert json.dumps(secret)[1:-1] not in text, secret
+        assert json.dumps(secret)[1:-1] not in rest, secret
 
 
 # --- through the runner --------------------------------------------------------

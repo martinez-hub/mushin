@@ -1240,6 +1240,18 @@ def _dataset_values(ds, params: list) -> dict:
     return values
 
 
+def _as_coordinate(values: list) -> list:
+    """``values``, one axis's, as the dataset's coordinate holds them: run()
+    passes an axis's values to xarray as one list, which types them together
+    (an int beside a float is the float, `1` beside `1000.0` is `1.0`;
+    beside a text, the text `'1'`). A NaN is None, as `_dataset_values`
+    reads it."""
+    import xarray as xr
+
+    held = xr.Dataset(coords={"x": values})["x"].values.tolist()
+    return [None if isinstance(c, float) and c != c else c for c in held]
+
+
 def _exported_value(text: str):
     """A value of the export's CSV as its reader reads it back: None for an
     empty cell (none of these tests sweeps ''), and a dict or list from the
@@ -1649,6 +1661,12 @@ def _what_a_run_says(wf, params: list) -> dict:
 # Two that reach the task as one value: refused.
 @example(case=("str", "choice", ["1.5", "1.50"]), order=None, fails=False)
 @example(case=("float", "list", ["1", "1.0"]), order=None, fails=False)
+# An untyped field's int beside a float: the dataset's axis is float (#520),
+# through choice() and shuffle(), a cell that fails among them.
+@example(case=("any", "choice", ["1", "1e3"]), order=None, fails=False)
+@example(case=("any", "shuffle", ["1", "1e3"]), order=None, fails=False)
+@example(case=("any", "shuffle", ["1", "1e3"]), order=None, fails=True)
+@example(case=("any", "choice", ["1e3", "1"]), order=None, fails=True)
 def test_every_reader_names_a_cell_by_the_value_its_job_received(
     tmp_path, case, order, fails
 ):
@@ -1658,14 +1676,20 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
     every reader names each cell by the value its job received, with its
     value: `show`, the export, `diff`, the MCP server's `get_failures`, and
     the dataset, failures, skipped cells and completeness of the run in
-    process and of its reload. Two values that reach the task as one are
-    refused by run(), before anything is written.
+    process and of its reload. The dataset names it by that value as its
+    axis's coordinate holds it, typed with the axis's other values
+    (`_as_coordinate`): an untyped field's `1` beside `1e3` is `1.0`. Two
+    values that reach the task as one are refused by run(), before anything
+    is written.
 
     Regression: unreleased (round 12): the dataset's grid held each element
     as written, so a cell keyed by its job's value was in no grid cell: its
     result was dropped (NaN, counted not run), in process and on reload,
     while `show` listed it completed. (Round 13, K3): so was one whose job
-    received None, which no coordinate took."""
+    received None, which no coordinate took. The property itself (#520):
+    it named the dataset's cell by the job's own value, so the nightly
+    profile's int `1` beside a float on an untyped field, which the float
+    axis holds as `1.0`, failed it though every reader found the cell."""
     from mushin._sweep_io import METRICS_FILE
 
     field, form, xs = case
@@ -1710,17 +1734,24 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
         for k, r in zip(keys, received, strict=True)
         if k not in failed
     }
+    # The dataset's cells, by the values as its coordinate holds them; `show`,
+    # the export and `diff` name each by its record, the job's own value.
+    in_dataset = {
+        combo_key({"x": label}): _received_metric(r)
+        for label, r, k in zip(_as_coordinate(received), received, keys, strict=True)
+        if k not in failed
+    }
     assert (
         in_process
         == reloaded
         == {
-            "values": done,
+            "values": in_dataset,
             "failed": failed,
             "skipped": [],
             "complete": not fails,
         }
     )
-    assert said["reload"] == done
+    assert said["reload"] == in_dataset
     assert sorted(said["reload_failed"]) == sorted(said["mcp"]) == failed
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
