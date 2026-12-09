@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -198,16 +199,108 @@ def test_number_fragments_takes_the_pr_from_the_commit_that_added_it(tmp_path):
         git("commit", "-q", "-m", subject)
 
     git("init", "-q")
+    # changes/ holds these beside the fragments; numbering must pass them by.
+    add("README.md", "docs: how to write a fragment")
+    add(".gitkeep", "chore: keep the directory")
     add("+one.fixed.md", "fix: one (#12)")
     add("+two.misc.md", "ci: pushed straight to main, no PR")
     add("13.added.md", "feat: three (#13)")
     add("+four.added.md", "feat: a second fragment of #13 (#13)")
+    add("+five.added.md", "feat: a third fragment of #13 (#13)")
+    add("+six.fixed.md", "fix: one's sibling, of another type than #13's (#13)")
+    # Misc shows only PR numbers: a PR's second misc fragment would list it
+    # twice, so it goes, while #14's first misc one is numbered as usual.
+    add("+seven.misc.md", "ci: a misc change (#13)")
+    add("+eight.misc.md", "ci: another misc change of #13 (#13)")
+    add("14.misc.1.md", "ci: numbered by hand, with a counter (#14)")
+    add("+nine.misc.md", "ci: a second misc change of #14 (#14)")
 
-    assert release.number_fragments(tmp_path) == [("+one.fixed.md", "12.fixed.md")]
-    # No PR number to take, and a numbered name already in use: both keep slugs.
-    assert sorted(p.name for p in changes.iterdir()) == [
-        "+four.added.md",
-        "+two.misc.md",
-        "12.fixed.md",
-        "13.added.md",
+    assert release.number_fragments(tmp_path) == [
+        ("+eight.misc.md", "13.misc.md"),
+        ("+five.added.md", "13.added.1.md"),
+        ("+four.added.md", "13.added.2.md"),
+        ("+one.fixed.md", "12.fixed.md"),
+        ("+six.fixed.md", "13.fixed.md"),
     ]
+    # Only the fragment no PR merge added keeps its slug.
+    assert sorted(p.name for p in changes.iterdir()) == [
+        "+two.misc.md",
+        ".gitkeep",
+        "12.fixed.md",
+        "13.added.1.md",
+        "13.added.2.md",
+        "13.added.md",
+        "13.fixed.md",
+        "13.misc.md",
+        "14.misc.1.md",
+        "README.md",
+    ]
+    # The removal is staged, as towncrier's `git rm` of the rest will be. (The
+    # files are all empty, so rename detection would pair them at random.)
+    staged = subprocess.run(
+        ["git", "status", "--porcelain", "--no-renames", "--", "changes"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert "D  changes/+nine.misc.md" in staged
+    assert "D  changes/+seven.misc.md" in staged
+
+
+def test_a_numbered_fragment_renders_tagged_with_its_pr(tmp_path):
+    # The counter in `13.added.1.md` must read to towncrier as a second entry
+    # of #13, not as a fragment of an issue named "13.added" or a file it
+    # skips: the release relies on that to tag every entry with its PR.
+    changes = tmp_path / "changes"
+    changes.mkdir()
+    (tmp_path / "pyproject.toml").write_text(_read("pyproject.toml"), encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text(_read("CHANGELOG.md"), encoding="utf-8")
+    for name, text in [
+        ("13.added.md", "First."),
+        ("13.added.1.md", "Second."),
+        ("13.added.2.md", "Third."),
+    ]:
+        (changes / name).write_text(text, encoding="utf-8")
+    draft = subprocess.run(
+        [sys.executable, "-m", "towncrier", "build", "--draft", "--version", "9.9.9"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert {"- First. (#13)", "- Second. (#13)", "- Third. (#13)"} <= set(
+        draft.splitlines()
+    ), draft
+
+
+# A list marker or heading where a fragment's text starts: towncrier puts its
+# own "- " in front, so a fragment written as a list renders as "- - item", the
+# first item a list inside an empty entry.
+_NOT_A_FIRST_LINE = re.compile(r"(?:[-*+]|\d+[.)]|#+)(?:\s|$)")
+
+
+def test_every_fragment_opens_with_a_line_of_prose():
+    for name in release.list_fragments():
+        text = (ROOT / "changes" / name).read_text(encoding="utf-8").lstrip()
+        assert not _NOT_A_FIRST_LINE.match(text), (
+            f"changes/{name} opens with a list marker or heading; open it with "
+            "a line of prose and put the list after a blank line "
+            "(changes/README.md)"
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["- item", "* item", "+ item", "1. item", "2) item", "# Title", "-"],
+)
+def test_the_first_line_check_catches_each_list_marker_and_heading(text):
+    assert _NOT_A_FIRST_LINE.match(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["`compare` no longer crashes.", "-0.0 and 0 are one label now.", "**Bold** lead:"],
+)
+def test_the_first_line_check_passes_prose(text):
+    assert not _NOT_A_FIRST_LINE.match(text)

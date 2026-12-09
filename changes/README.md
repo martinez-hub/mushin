@@ -35,6 +35,22 @@ For example, `changes/123.fixed.md` containing:
 
 renders as a bullet under **Fixed** at release time, tagged `(#123)`.
 
+A fragment with several items opens with a line of prose and puts the list
+after a blank line:
+
+```
+Three fixes to SLURM sweeps:
+
+- **The first fix.** What it changes.
+- **The second fix.** What it changes.
+```
+
+towncrier writes its own `- ` before a fragment's first line, so one that
+opens with a list item, or a heading, renders as a doubled bullet;
+`tests/test_release_script.py` refuses it. A PR may also add several fragments
+of one type (`+fix-a.fixed.md`, `+fix-b.fixed.md`): each renders as an entry of
+its own, tagged with the PR.
+
 A `misc` fragment is the escape hatch for PRs with nothing user-facing (CI,
 refactors, typos): it satisfies the gate but adds no substantive entry. At
 release it renders only a terse line under a **Misc** section — prefer a numbered

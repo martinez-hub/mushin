@@ -1,3 +1,5 @@
+Three fixes to SLURM sweeps and the docs that describe them:
+
 - **`mushin.collect` finishes a run with a dead job under `on_error="raise"`.**
   A job that ended without a result (killed out of memory, by `scancel`, on a
   failed node) made every `collect` wait, raise and keep the run's launch
