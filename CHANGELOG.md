@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.22.1] - 2026-12-10
+
+### Fixed
+
+- The warning `compare` and `compare_methods` give for a method constant across seeds no longer says the method "completed fewer than two seeds" when a metric is NaN on seeds that ran, as a correlation over a constant method's predictions is: it says the method "has a score on fewer than two seeds" in that metric, and names both causes of a NaN score, a cell that failed or was skipped and a metric its predictions leave undefined. A method constant over the seeds it has a score on is likewise warned of over "all 4-5 seeds it has a score on", not "all 4-5 completed seeds". (#546)
+- `mushin.collect`, and the check by which `run()` refuses to start while an earlier `submitit_local` launch's jobs still run, no longer take a job's controller that is just starting for an ended job. A local job's id is its controller's process id, and mushin told the controller from a process the system had since given that id by its command line. Until a starting process's new program is in place, its command line reads empty, or as its parent's, so a controller read in that moment was taken for another process: `collect` then went on to the job's files, and `run()` could start over jobs still running. A launch now records when each controller started, which no later holder of its process id shares, and the controller is judged by that alone, whatever its command line reads. `mushin.show` and `mushin.cancel` judge by it too, so a launch whose process ids the system has given to other processes since no longer counts as running there: `show` stops listing its cells as queued, and `cancel` removes its file. A launch read from another pid namespace than the one it ran in (a container with process ids of its own) cannot be checked, as one from another host cannot. A launch file an older mushin wrote records no starts and is judged by command line as before. (#547)
+
+### Misc
+
+- #544, #545
+
+
 ## [0.22.0] - 2026-12-09
 
 ### Added
@@ -1118,7 +1130,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.0...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.1...HEAD
+[0.22.1]: https://github.com/martinez-hub/mushin/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/martinez-hub/mushin/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/martinez-hub/mushin/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/martinez-hub/mushin/compare/v0.19.0...v0.20.0
