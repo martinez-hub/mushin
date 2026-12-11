@@ -140,11 +140,14 @@ jobs:
             --title "docs: refresh the notebook outputs for $version" \
             --body-file "$RUNNER_TEMP/body.md")
           number="${url##*/}"
-          git mv "changes/+notebooks-$version.misc.md" "changes/$number.misc.md"
-          git commit -m "chore: number the changelog fragment now that the PR is #$number"
-          git push origin "$branch"
-          # Turned on after the last push, with the squash commit's message set
-          # here so it doesn't list the two bot commits.
+          # The branch is pushed once, before the PR opens: GitHub holds the CI
+          # runs of each commit a workflow pushes to its PR, and only the head's
+          # are approved, so a commit pushed after the PR opened left its
+          # predecessor's held runs to fail when the PR merged (#549). The
+          # fragment keeps its slug for that reason; the release numbers it
+          # from the squash commit's `(#N)` (scripts/release.py).
+          # The squash commit's message is set here so it doesn't list the bot's
+          # commit.
           gh pr merge "$url" --auto --squash \
             --subject "docs: refresh the notebook outputs for $version (#$number)" \
             --body "Re-executed at $TAG by the Refresh notebook outputs workflow."

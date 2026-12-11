@@ -175,6 +175,77 @@ def test_prepare_release_refuses_a_branch_an_earlier_run_left():
     assert check < body.index('git switch -c "$branch"') < body.index("git push")
 
 
+def _commands(run: str) -> list[str]:
+    """The lines of a `run:` script that are commands, stripped: no blank
+    lines, no comments."""
+    lines = (line.strip() for line in run.splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def test_a_workflow_that_opens_a_pr_pushes_its_branch_only_before_it():
+    """GitHub holds the CI runs of each commit a workflow pushes to a PR it
+    opened, and only the head's runs are approved: a push after `gh pr
+    create` left the commit before it with held runs, which GitHub failed
+    when the PR merged. The notebook refresh did this to number its
+    changelog fragment (#549). So the branch is pushed before the PR opens,
+    and nothing in that job pushes after."""
+    opens = re.compile(r"(^|\$\()gh pr create\b")
+    openers = []
+    for path in WORKFLOWS:
+        for name, job in _workflow(path.name)["jobs"].items():
+            lines = [
+                line
+                for step in job.get("steps", [])
+                for line in _commands(step.get("run", ""))
+            ]
+            created = [i for i, line in enumerate(lines) if opens.search(line)]
+            if not created:
+                continue
+            openers.append(path.name)
+            pushes = [i for i, line in enumerate(lines) if line.startswith("git push")]
+            assert pushes, (path.name, name)
+            assert max(pushes) < min(created), (path.name, name, lines)
+    # The scan finds both workflows that open a PR.
+    assert sorted(openers) == ["notebooks-refresh.yml", "release-prepare.yml"]
+
+
+def test_the_release_numbers_the_notebook_refresh_fragment(tmp_path):
+    """The refresh's fragment keeps its slug, since numbering it would take a
+    push after the PR opened (above). The release numbers it instead, from
+    the squash commit that added it, so the subject the refresh sets must end
+    in the `(#N)` that scripts/release.py reads."""
+    (run,) = [
+        r for r in _runs(_workflow("notebooks-refresh.yml")) if "gh pr merge" in r
+    ]
+    joined = re.sub(r"\\\n\s*", " ", run)
+    fragment = re.search(r': > "changes/([^"]+)"', joined)[1]
+    subject = re.search(r'gh pr merge .*--subject "([^"]+)"', joined)[1]
+
+    def render(text: str) -> str:
+        return text.replace("$version", "0.0.1").replace("$number", "549")
+
+    spec = importlib.util.spec_from_file_location(
+        "release", ROOT / "scripts/release.py"
+    )
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+
+    (tmp_path / "changes").mkdir()
+    (tmp_path / "changes" / render(fragment)).write_text("", encoding="utf-8")
+    for args in (
+        ["init", "-q"],
+        ["add", "changes"],
+        ["commit", "-q", "-m", render(subject)],
+    ):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+    assert release.number_fragments(tmp_path) == [(render(fragment), "549.misc.md")]
+
+
 def test_the_link_check_skips_settings_pages_and_badges_and_nothing_else():
     """A repository's settings pages answer 404 to anyone but its admins, the
     link check's token included, so the weekly check filed the one that
