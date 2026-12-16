@@ -1584,6 +1584,31 @@ def test_dependabot_moves_only_the_lock_of_the_python_dependencies():
     assert uv.get("versioning-strategy") == "lockfile-only"
 
 
+def test_a_dependabot_pr_is_known_by_its_author():
+    """`github.actor` names whoever started a run, not who opened the PR. When
+    a person brought main into Dependabot's #551 ("Update branch"), the
+    changelog job's exemption, which read the actor, no longer held, and the
+    job failed the PR for a fragment Dependabot never writes. So each
+    condition that picks out Dependabot's PRs reads the PR's author."""
+    conditions: dict[tuple[str, str], list[str]] = {}
+    for path in WORKFLOWS:
+        text = path.read_text("utf-8")
+        # However it is spelled (in a condition, an env value or a script),
+        # the actor is never what tells Dependabot's PR apart.
+        assert not re.search(r"\b(triggering_)?actor\b[^\n]*dependabot", text), path
+        for name, job in yaml.safe_load(text)["jobs"].items():
+            for where in (job, *job.get("steps", [])):
+                if "dependabot[bot]" in str(where.get("if", "")):
+                    conditions.setdefault((path.name, name), []).append(where["if"])
+    assert {
+        ("ci.yml", "changelog"),
+        ("dependabot-auto-merge.yml", "auto-merge"),
+    } <= conditions.keys()
+    for where, ifs in conditions.items():
+        for condition in ifs:
+            assert "github.event.pull_request.user.login" in condition, where
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
 @pytest.mark.parametrize(
     "outcome, update, reason",

@@ -314,7 +314,13 @@ jobs:
     runs-on: ubuntu-latest
     # PRs only (the check diffs the base branch); never on push to main, and
     # exempt Dependabot (lockfile/deps PRs carry no user-facing fragment).
-    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
+    # Dependabot's PR is known by its author, not by `github.actor`, which
+    # names whoever started this run: a person who brings main into the PR
+    # ("Update branch") starts it, and the job then failed the PR for a
+    # fragment Dependabot never writes (#551).
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.user.login != 'dependabot[bot]'
     permissions:
       contents: read
       issues: read            # the PR's current labels (last step but one)
