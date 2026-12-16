@@ -8953,9 +8953,9 @@ class BaseWorkflow:
             _forget_run(self)
             self._awaiting_collect = True
         else:
-            for launch in read_launches(self.working_dir)[0]:
-                if launch.run_id == runner.run_id:
-                    forget_launch(launch.path)
+            for held in read_launches(self.working_dir)[0]:
+                if held.run_id == runner.run_id:
+                    forget_launch(held.path)
         return {
             "working_dir": str(self.working_dir),
             "run_id": runner.run_id,
