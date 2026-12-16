@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 from omegaconf import OmegaConf
 
@@ -94,7 +94,16 @@ def test_a_job_without_a_job_node_has_no_number_and_no_id():
     assert job.num is None and job.id is None and job.choices is None
 
 
-@given(value=st.text(min_size=1))
+# Text OmegaConf holds as it is. One with `${` in it is an interpolation,
+# which OmegaConf resolves when it is read, or refuses to hold when it does
+# not parse (the nightly drew `\x00\x82${`, #553). Hydra writes
+# `hydra.job.id` into a config like any other value, so no job has such an id.
+_IDS = st.text(min_size=1).filter(lambda text: "${" not in text)
+
+
+@given(value=_IDS)
+@example(value="$ {")
+@example(value="{$}")
 def test_a_job_reads_a_non_empty_id(value):
     assert JobContext(OmegaConf.create({"job": {"id": value}})).id == value
 
@@ -106,6 +115,7 @@ def test_a_job_reads_a_non_empty_id(value):
         pytest.param("???", id="missing"),
         pytest.param(None, id="null"),
         pytest.param(7, id="int"),
+        pytest.param("${nowhere}", id="unresolvable"),
     ],
 )
 def test_a_job_without_a_text_id_has_none(value):
