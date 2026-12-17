@@ -9072,6 +9072,48 @@ def _coerce_list_of_arraylikes(v: list[Any]):
 _EXACT_IN_FLOAT = 2**53
 
 
+def _is_missing(value: Any) -> bool:
+    """Whether a logged metric value is a missing one: None, or a float NaN,
+    as a metrics file holds None (`_sweep_io.as_recorded`)."""
+    return value is None or (isinstance(value, float | np.floating) and value != value)
+
+
+def _float_holds(value: Any) -> bool:
+    """Whether a float64 holds ``value`` as it is: a float, or an int (not a
+    bool) of at most `_EXACT_IN_FLOAT` in magnitude."""
+    if isinstance(value, float | np.floating):
+        return True
+    return (
+        isinstance(value, int | np.integer)
+        and not isinstance(value, bool | np.bool_)
+        and abs(int(value)) <= _EXACT_IN_FLOAT
+    )
+
+
+def _leaves(value: Any) -> Iterator[Any]:
+    """The values in a logged list, at every depth."""
+    if isinstance(value, list | tuple):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _cell_array(value: Any) -> np.ndarray:
+    """A cell's value of a metric as an array: an object one where the value
+    is a list holding a missing value (`_is_missing`) beside a value a float
+    does not hold (`_float_holds`), which numpy would make a float of (a
+    bool, an int past 2**53) or the missing value a string of (``'nan'``,
+    which ``isnull()`` does not see)."""
+    if isinstance(value, list | tuple):
+        leaves = list(_leaves(value))
+        if any(_is_missing(x) for x in leaves) and not all(
+            _is_missing(x) or _float_holds(x) for x in leaves
+        ):
+            return np.asarray(value, dtype=object)
+    return np.asarray(value)
+
+
 def _missing_value(dtype: np.dtype, arrays: Iterable[np.ndarray]) -> tuple[Any, Any]:
     """``(dtype, missing value)`` of a metric column of ``dtype`` (the one
     numpy gives the cells' values, ``arrays``) that holds a missing value:
@@ -9113,14 +9155,22 @@ def _metric_column(
     long as its longest cell's, as when xarray aligns them. A metric whose
     number of dimensions differs between cells, or that a cell logs as lists
     of unequal lengths inside one list, is no one array: a ValueError names
-    it and the cells."""
+    it and the cells.
+
+    A cell that logs the metric as None (a float NaN in its metrics file) has
+    no value of it either, and a None or NaN inside a logged list is missing
+    there (`_cell_array`): the column's type is the other values', so a
+    string metric one cell logged as None held the string 'nan' there, and
+    an int one beside it was rounded past 2**53."""
     n = len(combos)
+    values = {i: value for i, value in values.items() if not _is_missing(value)}
+    unwrapped = {i: value for i, value in unwrapped.items() if i in values}
     if not values:
         return np.full(n, np.nan)
     arrays = {}
     for i, value in values.items():
         try:
-            arrays[i] = np.asarray(value)
+            arrays[i] = _cell_array(value)
         except ValueError as error:  # numpy's own names no metric
             raise ValueError(
                 f"to_xarray: cell {combos[i]} logged metric {name!r} as lists "
@@ -9133,7 +9183,7 @@ def _metric_column(
         # one of them, not a number.
         for i, value in unwrapped.items():
             values[i] = value
-            arrays[i] = np.asarray(value)
+            arrays[i] = _cell_array(value)
     shapes = {a.shape for a in arrays.values()}
     if len({len(shape) for shape in shapes}) > 1:
         (first, a), *rest = arrays.items()
@@ -9145,11 +9195,15 @@ def _metric_column(
             f"of shape {b.shape}. Log it with the same nesting in every cell."
             + _results_kept(working_dir)
         )
-    if len(shapes) == 1:
+    if len(shapes) == 1 and all(a.dtype.kind != "O" for a in arrays.values()):
         present = np.asarray(_coerce_list_of_arraylikes(list(values.values())))
         if len(values) == n:
             return present
         dtype = present.dtype
+    elif len(shapes) == 1:
+        # A cell's object array (`_cell_array`), which numpy would take apart
+        # again into one type for them all.
+        dtype = np.dtype(object)
     else:
         try:
             dtype = np.result_type(*(a.dtype for a in arrays.values()))

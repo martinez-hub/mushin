@@ -223,6 +223,53 @@ def test_a_cell_without_a_result_is_missing_and_changes_no_other(tmp_path):
     _assert_same(ran, _reload(tmp_path))
 
 
+def _logs_none(x: int):
+    """A cell that logs each metric as None (x == 2), among cells that log a
+    string, a large int, a bool, a series and a list of strings."""
+    if x == 2:
+        return {"label": None, "stamp": None, "ok": None, "series": None}
+    return {
+        "label": f"run{x}",
+        "stamp": 2**60 + x,
+        "ok": x == 1,
+        "series": [float(x)] * x,
+        "tags": ["a", None] if x == 1 else ["b", "c"],
+    }
+
+
+def test_a_metric_a_cell_logs_as_none_is_missing_there(tmp_path):
+    """Regression (review of the fix above): a metric a cell logged as None,
+    which its metrics file holds as NaN, was a value of the column, so numpy
+    gave the column one type for it and the others: a string metric held
+    the string 'nan' there, which `isnull()` does not see, an int past 2**53
+    was rounded in every cell, a bool became a float, and a series one cell
+    logged as None was refused for its dimensions. Inside a list of
+    strings, a None was the string 'nan' too."""
+    ran = mushin.sweep(_logs_none).run(x=multirun([1, 2, 3]), working_dir=tmp_path)
+    for name in ("label", "stamp", "ok"):
+        assert ran[name].isnull().values.tolist() == [False, True, False], name
+    assert ran["label"].sel(x=[1, 3]).values.tolist() == ["run1", "run3"]
+    stamps = ran["stamp"].sel(x=[1, 3]).values.tolist()
+    assert stamps == [2**60 + 1, 2**60 + 3]
+    assert all(type(s) is int for s in stamps)
+    oks = ran["ok"].sel(x=[1, 3]).values.tolist()
+    assert oks == [True, False] and all(type(o) is bool for o in oks)
+    np.testing.assert_array_equal(
+        ran["series"].values,
+        [[1.0, np.nan, np.nan], [np.nan] * 3, [3.0, 3.0, 3.0]],
+    )
+    tags = ran["tags"]
+    assert tags.dtype == object
+    assert tags.isnull().values.tolist() == [
+        [False, True],
+        [True, True],
+        [False, False],
+    ]
+    assert tags.sel(x=1).values.tolist()[0] == "a"
+    assert tags.sel(x=3).values.tolist() == ["b", "c"]
+    _assert_same(ran, _reload(tmp_path))
+
+
 def _early_stopping(patience: int):
     epochs = patience  # each cell stops at its own epoch
     return {
