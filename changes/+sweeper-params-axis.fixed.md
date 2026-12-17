@@ -1,0 +1,1 @@
+`run()` refuses before launch a sweep written into the config's own `hydra.sweeper.params`, whose values shared one cell of the dataset and `show`, so every result but one value's was lost; give the axis to `run()` as a keyword or in `overrides=`.
