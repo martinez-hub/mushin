@@ -79,16 +79,24 @@ def _assert_fields(root, n=4):
         assert isinstance(status["choices"], dict), (root, status)
 
 
+# What the task of the test below computed. Module state, not a list its
+# task closes over: a task's fingerprint covers the values it closes over,
+# as they are when the run starts, so a list that grows between the sweeps
+# would make each one compute its cells again.
+_COMPUTED: list = []
+
+
 def test_skipped_cached_and_resumed_cells_record_them_too(tmp_path):
     """The status writes that bypass the task (a cell outside the sample, a
     cache hit, a resumed cell) record the fields as a computed cell does.
     Each is checked before the next sweep rewrites the sidecars."""
-    computed = []
+    _COMPUTED.clear()
+    computed = _COMPUTED
 
     class C(MultiRunMetricsWorkflow):
         @staticmethod
         def task(a):
-            computed.append(a)
+            _COMPUTED.append(a)
             return dict(m=float(a))
 
     def sweep(root, **kwargs):

@@ -48,6 +48,7 @@ from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
+    JobDirs,
     UnresolvedSweepDir,
     hydra_at_least_14,
     initialized,
@@ -3079,6 +3080,19 @@ def _record_combo(record: Any) -> dict | None:
     return {k: _restore_tags(v) for k, v in combo.items()}
 
 
+def _as_recorded_value(value: Any) -> Any:
+    """A swept value a job received as its status record gives it back
+    (`_record_combo` of what `write_cell_status` writes): a value JSON holds
+    as itself unchanged, any other as its JSON form (an Enum's member as
+    its text, ``'Color.RED'``, an ``IntEnum``'s as its int), which is all a
+    reload has of it. ``_NOT_TAKEN`` as it is."""
+    from ._sweep_io import exact_json, restore_exact
+
+    if value is _NOT_TAKEN:
+        return value
+    return restore_exact(json.loads(json.dumps(exact_json(value))))
+
+
 def _tag_nan(value: Any) -> Any:
     """A coordinate or fixed value as the manifest keeps it: each NaN in it
     tagged, inside a list or dict too, as a null would read back as None
@@ -4031,8 +4045,13 @@ def _remember_deadline(budget_id: str, deadline: float) -> None:
 
 def _job_dir(job) -> Path:
     """A launched job's dir: the `working_dir` Hydra reports for it, resolved
-    against the original cwd."""
-    return Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir
+    against the original cwd, each ``..`` folded away as the file system
+    folds it. Hydra joins the subdir as it resolves it, so a swept value
+    holding ``..`` under ``${hydra:job.override_dirname}`` left one in the
+    path, and the manifest named the cell by a dir no reader finds."""
+    return Path(
+        os.path.normpath(Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir)
+    )
 
 
 def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
@@ -4041,14 +4060,18 @@ def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
     naming its run (``hydra.job.mushin_run_id``; any multirun.yaml, for a
     job that names none), and the jobs must agree on it.
 
-    Each job climbs from as many levels up as its ``hydra.sweep.subdir``'s
-    text has parts (`subdir_depth`, the rule `_cell_sweep_root` resolves in
-    the job), since a launched job's config cannot resolve it: a swept value
-    holding ``/`` under ``${hydra:job.override_dirname}`` puts the job deeper
-    than counted, never shallower, and the climb finds its root all the
-    same. A nested subdir (``a_${a}/b_${b}``) puts the root more than one
-    level up: it was taken as the first job dir's parent, which held no
-    multirun.yaml, and run() raised once every cell had run.
+    A job that names its run climbs from its dir's parent: only its sweep
+    root holds a multirun.yaml naming the run. One that names none (a
+    runner pickled by an earlier mushin) climbs from as many levels up as
+    its ``hydra.sweep.subdir``'s text has parts (`subdir_depth`), since a
+    launched job's config cannot resolve it, so a multirun.yaml between
+    them (of an earlier sweep into a cell's parent) is not taken for its
+    root: a swept value holding ``/`` under ``${hydra:job.override_dirname}``
+    puts the job deeper than counted, and one holding ``..`` shallower
+    (``a_${a}/${b}`` with b=``../c`` is one level down), where that climb
+    passed the root by. A nested subdir (``a_${a}/b_${b}``) puts the root
+    more than one level up: it was taken as the first job dir's parent,
+    which held no multirun.yaml, and run() raised once every cell had run.
 
     Raises FileNotFoundError, naming ``hydra.sweep.subdir``, where a job
     finds no such dir or the jobs find different ones."""
@@ -4074,7 +4097,11 @@ def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
     for job, d in zip(jobs, dirs, strict=True):
         run = hydra_run_stamp(job.hydra_cfg)
         parents = d.parents
-        start = max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        start = (
+            0
+            if run is not None
+            else max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        )
         root = next((p for p in parents[start:] if names(p, run)), None)
         found.setdefault(root, []).append(d)
     if len(found) == 1 and None not in found:
@@ -4115,6 +4142,366 @@ def _cells_inside_cells(dirs: Sequence[Path]) -> list[tuple[Path, Path]]:
     it. No reader of the sweep looks inside a cell's dir (`cell_dirs`)."""
     own = set(dirs)
     return [(d, p) for d in dirs for p in d.parents if p in own]
+
+
+def _folds_case(where: str) -> bool:
+    """Whether the file system that holds, or will hold, the dir ``where``
+    takes two names that differ only in case for one name (macOS's and
+    Windows' do by default; Linux's mostly do not): told by a file of its
+    own, made in the nearest dir of ``where`` that exists and removed at
+    once. False where that cannot be told (no such dir can be written in),
+    so names are then compared as written."""
+    d = Path(where)
+    while not d.is_dir():
+        if d.parent == d:
+            return False
+        d = d.parent
+    probe = d / f".mushin-case-probe-{uuid.uuid4().hex}-A"
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError:
+        return False
+    try:
+        return (d / probe.name.lower()).exists()
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
+def _refuse_cells_sharing_a_dir(dirs: JobDirs) -> None:
+    """Refuse a sweep whose ``hydra.sweep.subdir`` gives two of its cells
+    one dir, or a cell a dir that is not below the sweep's own, before any
+    of its jobs runs: ``dirs`` is where each will run (`mushin._hydra.
+    job_dirs`), which `launch` reads once it has composed the sweep's
+    config.
+
+    Each cell's job writes Hydra's snapshot, its records and its results
+    in its dir, and every reader of the sweep (a reload, a resume, `show`)
+    finds a cell by its dir below the sweep's. In a dir several cells
+    shared, the last to write left its files: the run returned every
+    result, said nothing, and its sweep held one cell for them on disk (a
+    subdir leaving a swept key out, as Hydra's
+    ``hydra.job.config.override_dirname.exclude_keys`` does, or two values
+    naming one path, ``data`` and ``data/``). A cell in the sweep's own
+    dir, or outside it, no reader found. Dirs are compared as
+    the file system resolves them: each ``..`` and doubled ``/`` folded
+    away (`job_dirs`), and case too where the file system ignores it
+    (`_folds_case`, asked only when two dirs differ only in case)."""
+    root = dirs.root
+    # Each dir below the root, by its path from it as compared: as written,
+    # and the jobs that run there.
+    below: dict[str, tuple[str, list[list[str]]]] = {}
+    astray: list[tuple[list[str], str]] = []
+    for overrides, where in dirs.jobs:
+        try:
+            path = os.path.relpath(where, root)
+        except ValueError:  # on another drive (Windows)
+            path = os.pardir
+        if path in (os.curdir, os.pardir) or path.startswith(os.pardir + os.sep):
+            astray.append((overrides, where))
+        else:
+            below.setdefault(path, (path, []))[1].append(overrides)
+    if len({path.lower() for path in below}) < len(below) and _folds_case(root):
+        folded: dict[str, tuple[str, list[list[str]]]] = {}
+        for path, jobs in below.values():
+            folded.setdefault(path.lower(), (path, []))[1].extend(jobs)
+        below = folded
+    shared = [(path, jobs) for path, jobs in below.values() if len(jobs) > 1]
+    if not shared and not astray:
+        return
+
+    def cells(jobs: list[list[str]]) -> str:
+        named = [repr(" ".join(job)) for job in jobs[:3]]
+        if len(jobs) > 3:
+            named.append(f"{len(jobs) - 3} more")
+        return " and ".join([", ".join(named[:-1]), named[-1]] if named[1:] else named)
+
+    why = [f"the cells {cells(jobs)} share the dir {path!r}" for path, jobs in shared]
+    why += [
+        f"the cell {cells([job])} runs in "
+        + ("the sweep's own dir" if where == root else f"{where!r}, outside it")
+        for job, where in astray
+    ]
+    raise ValueError(
+        f"hydra.sweep.subdir={dirs.subdir!r} lays out the cells of this "
+        f"sweep, in {root!r}, so that {'; '.join(why[:3])}"
+        + (f"; and {len(why) - 3} more so" if len(why) > 3 else "")
+        + ". Paths are compared as the file system resolves them: each '..' "
+        "and doubled '/' folded away, and case where it ignores case. Each "
+        "cell's job writes Hydra's snapshot, its records and its results in "
+        "its own dir, where every reader of the sweep (a reload, a resume, "
+        "show) finds the cell: cells sharing a dir would write over one "
+        "another's, and a cell outside the sweep's dir is found by none. "
+        "Give each cell a dir of its own below it: a subdir that names every "
+        "swept parameter (one that hydra.job.config.override_dirname."
+        "exclude_keys leaves out names no dir) by values that are not "
+        "paths, or Hydra's default, ${hydra.job.num}."
+    )
+
+
+#: The prefix of the file by which a job claims its cell's dir for its run
+#: (`_claim_cell_dir`); the run's id completes the name.
+_CLAIM_PREFIX = ".mushin_claim."
+
+# How many times a job reads a claim whose creator is between its create
+# and its write, before it takes the claim for one it cannot read: 2 ms
+# apart at first, then longer, about a second in all. The tasks of one job
+# (a multi-node DDP job) claim their cell's dir together, and on a network
+# file system one may see another's claim made but not yet written: read
+# too soon, a task would refuse the cell its job's other tasks run.
+_CLAIM_READS = 30
+
+
+def _read_claim(path: Path) -> dict | None:
+    """The claim at ``path`` (`_claim_cell_dir`), or None where it cannot be
+    read whole: its creator writes it, newline last, in one write right
+    after creating it, so an incomplete one is read again
+    (`_CLAIM_READS`)."""
+    import time
+
+    for attempt in range(_CLAIM_READS):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            text = ""
+        if text.endswith("\n"):
+            try:
+                claim = json.loads(text)
+            except ValueError:
+                return None
+            return claim if isinstance(claim, dict) else None
+        if attempt < _CLAIM_READS - 1:
+            time.sleep(min(0.002 * (attempt + 1), 0.05))
+    return None
+
+
+def _job_snapshot_files(cfg: Any) -> dict[str, str]:
+    """The snapshot Hydra's ``run_job`` wrote for the job this process runs,
+    whose task config is ``cfg`` (`mushin._hydra.job_snapshot`): each
+    file's path, from the job's dir, and its text; none outside a job or
+    where it wrote none. From the job's dir, so a job that writes another
+    job's snapshot back writes it into its own dir, where the two jobs
+    share it, however each spells its path (a scheduler's nodes may mount
+    the dir at different paths)."""
+    from ._hydra import job_snapshot
+
+    try:
+        made = job_snapshot(cfg)
+    except Exception:  # noqa: BLE001 - the user's config may not serialize; the snapshot then stays as Hydra wrote it
+        return {}
+    if made is None:
+        return {}
+    output_subdir, texts = made
+    return {
+        str(snapshot_path("", name, output_subdir)): texts[kind]
+        for name, kind in (
+            (SNAPSHOT_CONFIG, "config"),
+            (SNAPSHOT_HYDRA, "hydra"),
+            (SNAPSHOT_OVERRIDES, "overrides"),
+        )
+    }
+
+
+def _write_snapshot(cell_dir: Path, files: Any) -> None:
+    """Write each of ``files`` (a path from ``cell_dir`` and its text,
+    `_job_snapshot_files`) whole: into a file of its own beside it, made as
+    Hydra's ``_save_config`` makes the file (text mode, UTF-8, the umask's
+    mode), then moved over it (``os.replace``, atomic), so a reader, or a
+    job writing the same file, never meets half of one. Best effort: a file
+    that cannot be written is left as it is."""
+    if not isinstance(files, dict):
+        return
+    for name, text in files.items():
+        if not (isinstance(name, str) and isinstance(text, str)):
+            continue
+        path = cell_dir / name
+        temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(temp, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+
+def _remove_snapshot(cell_dir: Path, files: dict[str, str]) -> None:
+    """Remove each of ``files`` (`_job_snapshot_files`) from ``cell_dir``
+    that still holds its text, then its folder if that leaves it empty: the
+    snapshot a refused job's ``run_job`` wrote in the sweep's own dir, where
+    no cell's belongs. A file another job wrote since holds other text, and
+    stays. Best effort."""
+    paths = [cell_dir / name for name in files]
+    for path, text in zip(paths, files.values(), strict=True):
+        with contextlib.suppress(OSError, ValueError):
+            if path.read_text(encoding="utf-8") == text:
+                path.unlink()
+    for folder in {path.parent for path in paths}:
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+
+
+def _claim_cell_dir(
+    cell_dir: Path,
+    run_id: str,
+    num: int,
+    overrides: list[str] | None,
+    snapshot: dict[str, str] | None = None,
+) -> str | None:
+    """Claim ``cell_dir`` for job ``num`` of run ``run_id``, whose overrides
+    are ``overrides`` and whose snapshot Hydra wrote as ``snapshot``
+    (`_job_snapshot_files`): None where the job may run its cell there,
+    else why it may not.
+
+    run() refuses a sweep that would give two cells one dir before it
+    launches (`_refuse_cells_sharing_a_dir`), where it can tell where each
+    job will run: under Hydra's basic sweeper, from a subdir that resolves
+    alike there and in the job. This is for the rest (a sweeper that picks
+    its jobs as it runs; a subdir read from a clock; a launcher that runs
+    each job in a process of its own, where a subdir may read that process:
+    the scheduler's job id, which the cells of one job share under
+    ``cells_per_job``, or its environment; a file system that takes two
+    names for one beyond case), before anything of the cell is written in
+    the dir. The records and results of the cell that claimed the dir first
+    stay whole, and the job that comes second is not run, saying which
+    cells share the dir.
+
+    Hydra's ``run_job`` writes each job's snapshot (``.hydra/``) into its
+    dir before the job's task runs, so before any claim: the second job's
+    over the first's. So the claim holds its job's snapshot, the job that
+    holds it writes that snapshot again once it has claimed the dir, and a
+    job refused it writes the holder's snapshot back, from the claim,
+    before it returns. Each of these writes replaces a whole file
+    (`_write_snapshot`), and Hydra writes a job's snapshot before the job
+    claims, so in every order the jobs can run in, the last snapshot
+    written is the holder's.
+
+    The claim is a file named after the run, made only where none is
+    (``O_EXCL``, atomic on a local file system and on NFS from v3), holding
+    the job's number: a requeued job, or another task of a job of several,
+    finds its own number in it and runs, while a later run (a resume) has
+    another id, and removes the earlier runs' claims once it holds its own.
+    A claim that cannot be read whole is taken for another job's. One that
+    cannot be made (a dir that takes no new file) is not: the job runs, as
+    before claims were made.
+
+    The dir must not be the sweep's own either: a subdir that resolves to
+    nothing, or to ``a/..``, put the cell there, where a multirun.yaml
+    naming the run is. The snapshot the job wrote there is removed."""
+    from ._hydra import YamlReadError
+    from ._hydra_yaml import hydra_run_stamp
+
+    snapshot = snapshot or {}
+    record = multirun_path(cell_dir)
+    if record.is_file():
+        try:
+            stamp = hydra_run_stamp(load_from_yaml(record))
+        except (OSError, YamlReadError):
+            stamp = None  # names no run it can be told by
+        if stamp == run_id:
+            _remove_snapshot(cell_dir, snapshot)
+            return (
+                f"job {num} ({' '.join(overrides or [])}) would run its cell in "
+                f"the sweep's own dir {str(cell_dir)!r}: hydra.sweep.subdir "
+                "resolves to no dir below it for this job. Its cell was not run. "
+                "Give each cell a dir of its own below the sweep's."
+            )
+    path = cell_dir / f"{_CLAIM_PREFIX}{run_id}"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        claim = _read_claim(path)
+        if claim is None or claim.get("num") != num:
+            if claim is not None:
+                _write_snapshot(cell_dir, claim.get("snapshot"))
+            other = (
+                f"job {claim.get('num')} ({' '.join(claim.get('overrides') or [])})"
+                if claim is not None
+                else f"another job, whose claim {str(path)!r} cannot be read"
+            )
+            return (
+                f"job {num} ({' '.join(overrides or [])}) would run its cell in "
+                f"{str(cell_dir)!r}, which {other} of the same run claimed "
+                "first: hydra.sweep.subdir gives the two cells one dir, and "
+                "this one would write over the other's records and results. "
+                "Its cell was not run. Give each cell a dir of its own (run() "
+                "refuses such a sweep before it launches where it can tell "
+                "where each job runs, and could not tell for this one)."
+            )
+    except OSError:
+        return None
+    else:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {"num": num, "overrides": overrides, "snapshot": snapshot}
+                    )
+                    + "\n"
+                )
+        except OSError:
+            # A claim left half written would refuse this job's own
+            # requeue: none, rather.
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return None
+    # This job holds the dir (its requeue, or another task of its job, as
+    # well): its snapshot over any other job's of the run, written since.
+    _write_snapshot(cell_dir, snapshot)
+    try:
+        with os.scandir(cell_dir) as entries:
+            stale = [
+                Path(entry.path)
+                for entry in entries
+                if entry.name.startswith(_CLAIM_PREFIX) and entry.name != path.name
+            ]
+    except OSError:
+        stale = []
+    for earlier in stale:  # earlier runs' claims
+        with contextlib.suppress(OSError):
+            earlier.unlink()
+    return None
+
+
+def _warn_jobs_received_one_cell(
+    jobs: Sequence[Any], keyed: dict[str, tuple[dict, list[int]]]
+) -> None:
+    """Warn that jobs of a run received the same swept values, so ran one
+    cell, which the run's results and every reader hold once: ``keyed``
+    maps each cell's key to its swept values and the indices in ``jobs`` of
+    the jobs that ran it.
+
+    run() refuses two values that reach the task as one before it launches
+    (its duplicate-value guard), but for two lists or dicts that each job
+    merges into its key's default (``{"lr": 0.1}`` and ``{"mom": 0.9}``
+    onto ``{"lr": 0.1, "mom": 0.9}``): only each job's compose makes that
+    merge. The cell's result is right, its jobs having run one config, but
+    the axis holds fewer values than the sweep gave it, and a job's work
+    was spent again; nothing said so."""
+    shared = [(combo, nums) for combo, nums in keyed.values() if len(nums) > 1]
+    if not shared:
+        return
+    import warnings
+
+    combo, nums = shared[0]
+    named = " and ".join(
+        repr(" ".join(getattr(jobs[i], "overrides", None) or [])) for i in nums[:3]
+    )
+    values = ", ".join(f"{name}={value!r}" for name, value in combo.items())
+    more = f", and {len(shared) - 1} more cell(s) so" if len(shared) > 1 else ""
+    warnings.warn(
+        f"{sum(len(n) for _, n in shared)} jobs of this sweep ran "
+        f"{len(shared)} cell(s), each held once in the results: {named} each "
+        f"received {values}{more}. Two swept lists or dicts that each job "
+        "merges into its key's default can reach the task as one value, which "
+        "run() cannot tell before the launch. Sweep values that differ once "
+        "merged (each written in full).",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _cell_sweep_root() -> Path:
@@ -4227,6 +4614,27 @@ def _config_failure(resolved: Any) -> str:
         return f"resolved ({_error_line(resolved.error)})"
     error = resolved_config_error(resolved)
     return "fingerprinted" if error is None else f"fingerprinted ({_error_line(error)})"
+
+
+def _checkpoint_refused(combo, refused, resolved) -> str:
+    """The warning for a resumed cell that trains from scratch because this
+    run has no fingerprint to show that the checkpoint an earlier run left
+    in its dir is of this config and task code (``refused``, from
+    `checkpoint_refused`)."""
+    from ._sweep_io import combo_key
+
+    checkpoint, lacks = refused
+    why = []
+    if "config" in lacks:
+        why.append(f"its config could not be {_config_failure(resolved)}")
+    if "task code" in lacks:
+        why.append("no source of the task can be read")
+    return (
+        f"resume: cell {combo_key(combo)!r}: {' and '.join(why)}, so the "
+        f"checkpoint an earlier run left in its dir ({checkpoint.name}) cannot "
+        "be shown to be of this config and task code; it is not resumed "
+        "from, and the cell trains from scratch."
+    )
 
 
 def _error_line(error: BaseException) -> str:
@@ -4629,9 +5037,9 @@ class _TaskRunner:
         A resume reuses a completed cell from one of the records its prior
         sweep holds of it (`_reuse_prior`): the newest of its own records
         (`_prior_record`) whose fingerprints match, else the newest with none
-        to compare; never when the cell's config has no fingerprint while
-        the record has one (the job runs it, with a warning: a result cannot
-        be checked against a config that cannot be resolved).
+        to compare; never when the cell's config has no fingerprint (the job
+        runs it, with a warning: a result cannot be checked against a config
+        that cannot be resolved).
 
         ``strict`` is the driver's. A resume does not reuse a cell whose
         prior record has a fingerprint this process cannot take (a config it
@@ -4776,13 +5184,20 @@ class _TaskRunner:
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
         record lacks (a pre-fingerprint sweep) cannot be checked, so it is
-        no reason to re-run: legacy sweeps still resume. One this run lacks
-        while the record has it cannot be shown to match: a config that
-        cannot be resolved runs the cell, with a warning (the job defines
-        the config); the driver (``strict``) leaves it to the job."""
+        no reason to re-run: legacy sweeps still resume. A config this run
+        has no fingerprint of (one that cannot be resolved) cannot be shown
+        to match any record, and a task with no source cannot be shown to
+        match a record that has its code's: the cell runs, with a warning
+        (the job defines the config); the driver (``strict``) leaves it to
+        the job. A task with no source under a record with none is reused,
+        as a run of it warns (`code_fingerprint`). A record whose config
+        fingerprint is the one mushin 0.22.1 and earlier took
+        (`config_hash_from_before_types`), which does not tell this config
+        from another, is not reused either: the cell runs once, with a
+        warning saying why."""
         import warnings
 
-        from ._resume import changed_project_code
+        from ._resume import changed_project_code, config_hash_from_before_types
 
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
@@ -4815,15 +5230,27 @@ class _TaskRunner:
             deps_changed = bool(changed_deps)
             if strict and prior_deps is not None and not _covers(deps, prior_deps):
                 return _COMPUTE
-            # A prior result computed under a config fingerprint cannot be
-            # shown to be this config's when this one has none (it cannot be
-            # resolved, or serialized): the cell runs, as the job defines
-            # it, rather than return a result its config cannot be checked
-            # against.
-            unchecked = prior_config is not None and chash is None
+            # No prior result can be shown to be this config's when this one
+            # has no fingerprint (it cannot be resolved, or holds a value
+            # with no faithful text), whether or not the record has one: the
+            # cell runs, as the job defines it, rather than return a result
+            # its config cannot be checked against.
+            unchecked = chash is None
+            # Nor one computed under a fingerprint of the task's code when
+            # this run has none (its source cannot be read).
+            code_unchecked = prior_code is not None and self.code_hash is None
+            # A fingerprint taken as mushin 0.22.1 and earlier took it, which
+            # wrote this config's keys and values that JSON lacks as text, or
+            # took none: it does not tell this config from another.
+            earlier = (
+                not unchecked
+                and prior_config != chash
+                and config_hash_from_before_types(prior_config, resolved)
+            )
             if strict and (
                 unchecked
-                or (prior_code is not None and self.code_hash is None)
+                or code_unchecked
+                or earlier
                 or (prior_deps is not None and changed_deps is None)
                 or config_changed
                 or code_changed
@@ -4835,6 +5262,23 @@ class _TaskRunner:
                     f"resume: cell {key!r}: its config could not be "
                     f"{_config_failure(resolved)}; its prior result cannot be "
                     "checked against it, so it runs instead of being reused."
+                )
+                continue
+            if code_unchecked:
+                refusal = refusal or (
+                    f"resume: cell {key!r}: no source of the task can be read "
+                    "in this run, so its prior result, recorded under a "
+                    "fingerprint of the task's code, cannot be checked against "
+                    "it; it runs instead of being reused."
+                )
+                continue
+            if earlier:
+                refusal = refusal or (
+                    f"resume: cell {key!r} was recorded by mushin 0.22.1 or "
+                    "earlier, whose config fingerprint did not tell this config "
+                    "from others (it wrote a key or value of a type JSON lacks, "
+                    "an int or enum key, a path, as text, or took none); it "
+                    "runs again, once, instead of being reused."
                 )
                 continue
             if config_changed or code_changed or deps_changed:
@@ -4904,12 +5348,10 @@ class _TaskRunner:
         )
 
         # A record's fingerprints are those its result was accepted under:
-        # computed there, or taken on at a reuse. A reused cell keeps the
-        # prior record's where this run has none (a task whose source cannot
-        # be read), or a later resume under other code would have nothing to
-        # compare and would reuse it (#396). A config without one is never
-        # reused over a prior with one (`_reuse_prior`), so `chash` is the
-        # prior's. Where the prior has none (a record from before
+        # computed there, or taken on at a reuse. A config without one is
+        # never reused, nor a task without one over a prior with one
+        # (`_reuse_prior`), so each is the prior's where the prior has it
+        # (#396). Where the prior has none (a record from before
         # fingerprints, reused unchecked), the cell takes this run's, so a
         # later resume under another config or code runs it rather than
         # reusing it unchecked again; `taken_on` names them for the warning
@@ -5557,17 +5999,19 @@ class _TaskRunner:
             _CURRENT_CONFIG,
             _CURRENT_RESUME,
             attempt_identity,
-            build_resume_context,
+            checkpoint_refused,
             discover_last_ckpt,
             read_cell_status,
             recorded_checkpoint,
             resolved_config,
             resolved_config_hash,
             restart_count,
+            resume_context_and_mark,
         )
         from ._sweep_io import (
             METRICS_FILE,
             PROVENANCE_FILE,
+            as_recorded,
             publish_cache_entry,
             read_provenance_text,
             remove_sidecar,
@@ -5586,6 +6030,25 @@ class _TaskRunner:
         # project's file cap it is most of a sidecar's size.
         job_num, choices = _current_job_fields()
         job_id = _current_job_id()
+        # The cell's dir is this job's alone in its run, claimed before
+        # anything of the cell is written there (`_claim_cell_dir`). A job
+        # refused it writes nothing of its own there, not even its failure,
+        # and puts back the snapshot Hydra wrote its own over: the dir holds
+        # the other cell's records. Its snapshot is made from `cfg` as
+        # `run_job` passed it: nothing above changes it (`resolved_config`
+        # only reads it).
+        if job_num is not None and self.run_id is not None:
+            taken = _claim_cell_dir(
+                Path.cwd(),
+                self.run_id,
+                job_num,
+                _current_job_overrides(),
+                _job_snapshot_files(cfg),
+            )
+            if taken is not None:
+                if self.on_error == "nan":
+                    return _FailedRun(RuntimeError(taken))
+                raise RuntimeError(taken)
         # In a job of several tasks (a multi-node DDP job, `tasks_per_node >
         # 1`) every task runs this cell, but only the first (global rank 0)
         # writes its records, its result and its cache entry: a task that
@@ -5689,11 +6152,15 @@ class _TaskRunner:
             # The prior sidecar (attempt, is_resume) is read before the write
             # below replaces it. In a job of several tasks, the first decides
             # the attempt's context and records it with 'running'; the others
-            # wait for that record and take the context from it. Only the
-            # tasks of a submitit job share this runner, so its run id: a
-            # sweep driver that torchrun or srun starts once per rank has a
-            # run id of its own in each, and no record of its attempt comes.
-            rc = build_resume_context(
+            # wait for that record and take the context from it, and the
+            # mark its checkpoint was found under (kept for the look after
+            # pre_task below): one that decided from the prior record could
+            # be handed a checkpoint the first task's record marks foreign
+            # (#391). Only the tasks of a submitit job share this runner, so
+            # its run id: a sweep driver that torchrun or srun starts once
+            # per rank has a run id of its own in each, and no record of its
+            # attempt comes.
+            rc, mark = resume_context_and_mark(
                 cwd,
                 combo,
                 adopt=None
@@ -5701,6 +6168,7 @@ class _TaskRunner:
                 else attempt_identity(
                     run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
                 ),
+                fingerprint=(self.run_id, chash, self.code_hash),
             )
             if several:
                 write_status = functools.partial(
@@ -5721,6 +6189,15 @@ class _TaskRunner:
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
                 remove_sidecar(cwd / PROVENANCE_FILE)
+            # A checkpoint another run left that the 'running' record below
+            # takes as foreign only because this run has no fingerprint to
+            # show it is of this config and task code (#391): said once the
+            # cell is known to train from scratch, below.
+            refused = (
+                checkpoint_refused(cwd, combo, self.run_id, chash, self.code_hash)
+                if first and rc.is_resume
+                else None
+            )
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -5767,7 +6244,14 @@ class _TaskRunner:
                 # pre_task may stage a checkpoint into the cell dir (the
                 # resilience guide's pattern), so the checkpoint is looked for
                 # after it, as it was when the hook ran first.
-                rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
+                rc = dataclasses.replace(
+                    rc, last_ckpt=discover_last_ckpt(cwd, mark=mark)
+                )
+                if refused is not None and rc.last_ckpt is None:
+                    # warn <- here (__call__) <- its caller
+                    warn_best_effort(
+                        _checkpoint_refused(combo, refused, resolved), stacklevel=2
+                    )
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -5811,11 +6295,21 @@ class _TaskRunner:
                 # from before the task.
                 record_accelerator(cwd, written)
             written = None
-            if first and isinstance(result, Mapping):
-                # Any Mapping the run takes as metrics, written as a dict
-                # (#369): a UserDict or DictConfig wrote no file, and a reload
-                # raised for it.
-                metrics = _as_metrics(result)
+            # Any Mapping the run takes as metrics, written as a dict (#369):
+            # a UserDict or DictConfig wrote no file, and a reload raised for
+            # it.
+            metrics = _as_metrics(result) if isinstance(result, Mapping) else None
+            # The cell's result as run() holds it is what its metrics file
+            # holds (`as_recorded`), as a reused or cached cell's and a
+            # reload's are, taken now: the task's own object may be one it
+            # goes on changing after the cell ends. A workflow that reads
+            # its results itself gets them as returned.
+            returned = (
+                as_recorded(metrics)
+                if self.returns_metrics and metrics is not None
+                else result
+            )
+            if first and metrics is not None:
                 written = write_metrics_sidecar(cwd, metrics)
                 # Store the freshly-computed cell in the content-addressed cache
                 # so a future sweep with the same config+code reuses it. Keyed on
@@ -5852,7 +6346,7 @@ class _TaskRunner:
                 # reads that, not a lost file (#364).
                 no_metrics=result is None,
             )
-            return result
+            return returned
         except Exception as exc:  # fail-soft sentinel or re-raise
             if not failed_recorded:
                 # A SETUP-phase failure (combo extraction, the 'running' status
@@ -5945,23 +6439,36 @@ class _SignedTask:
     annotations name what is not defined when the run starts (3.14+, #330).
     It carries the task's names and docstring for a custom wrapper and for
     zen's messages, copied one by one: ``functools.update_wrapper`` would copy
-    3.14's ``__annotate__`` too, and set ``__wrapped__``. Picklable: it holds
-    the module-level task and a ``Signature`` whose annotations are text."""
+    3.14's ``__annotate__`` too, and set ``__wrapped__``. It pickles whenever
+    its task does: it pickles the task and not the ``Signature``, which is
+    read from the task again where it is asked for."""
 
     def __init__(self, task, sig):
         import types
 
         self._task = task
-        self._sig = sig
+        self._sig = self._shown(sig)
         # A function's own; another callable's would be its class's (a
         # partial's module is `functools`), so `__repr__` names it instead.
         if type(task) is types.FunctionType:
             for name in ("__name__", "__qualname__", "__module__", "__doc__"):
                 setattr(self, name, getattr(task, name))
 
+    def _shown(self, sig):
+        """The signature a wrapper sees of a task whose own is ``sig``."""
+        return sig
+
     @property
     def __signature__(self):  # inspect.signature / zen read this
+        if self._sig is None:  # unpickled
+            self._sig = self._shown(_task_signature(self._task)[0])
         return self._sig
+
+    def __getstate__(self):
+        # A Signature pickles each default by value: one that does not pickle
+        # (a lock, a lambda) kept a task that pickles by reference (a
+        # module's function) from reaching a parallel launcher's workers.
+        return {**self.__dict__, "_sig": None}
 
     def __repr__(self) -> str:  # zen's messages name the task
         return repr(self._task)
@@ -5975,14 +6482,11 @@ class _ResumeInjector(_SignedTask):
     task's `mushin_resume` parameter from its wrapper, `zen` (via a stripped
     __signature__, so zen never tries to resolve it from config) and injects the
     current cell's ResumeContext from a contextvar at call time. Unlike a closure,
-    an instance holding a module-level task + a Signature is stdlib-picklable."""
+    an instance holding a module-level task is stdlib-picklable."""
 
-    def __init__(self, task, sig):
-        super().__init__(task, sig)
-        self._sig = self._sig.replace(
-            parameters=[
-                p for n, p in self._sig.parameters.items() if n != "mushin_resume"
-            ]
+    def _shown(self, sig):
+        return sig.replace(
+            parameters=[p for n, p in sig.parameters.items() if n != "mushin_resume"]
         )
 
     def __call__(self, /, *args, **kwargs):
@@ -6201,7 +6705,10 @@ class BaseWorkflow:
         stands: its cell is read from that record.
 
     metrics : Dict[str, List[Any]]
-        Dictionary of metrics for across all jobs.
+        Dictionary of metrics for across all jobs. In a
+        `MultiRunMetricsWorkflow`, each metric's list holds one value per
+        job, in job order (``jobs``, ``cfgs``): NaN for a job whose cell has
+        no result (failed, skipped) or that did not log the metric.
 
     workflow_overrides : Dict[str, Any]
         Present for backward compatibility; not populated. The swept parameters
@@ -6895,7 +7402,11 @@ class BaseWorkflow:
                 # reload, every cell NaN (round 18, R2).
                 return self._recorded_value(i, name)
             if in_run:
-                return value
+                # As the job's record holds it, which a reload reads: the
+                # member an Enum field received labelled the run's cell,
+                # and its text the reload's, so `ds.sel` by one raised
+                # KeyError on the other.
+                return _as_recorded_value(value)
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job with no record (it died before its first, or the
                 # record was lost): its config's value, as its snapshot
@@ -8187,6 +8698,11 @@ class BaseWorkflow:
         }
         axes = {k: list(v) for k, v in _grid.items() if isinstance(v, multirun)}
         fixed = {k: v for k, v in _grid.items() if not isinstance(v, multirun)}
+        # Its dataset keeps a fixed value in its attrs, under its name, and
+        # labels each swept value in a coordinate.
+        _refuse_own_attr_names(fixed, getattr(self, "_DATASET_ATTRS", {}))
+        for k, vals in axes.items():
+            _refuse_trailing_nul(k, vals)
         num_cells = 1
         for v in axes.values():
             num_cells *= len(v)
@@ -8817,8 +9333,12 @@ class BaseWorkflow:
             prior_manifest=_prior_manifest,
             # The task's source, through decorators and partials, and the
             # arguments a partial binds (`code_identity`): a resume after
-            # changing them re-runs its cells.
-            code_hash=code_fingerprint(self.task),
+            # changing them re-runs its cells. What it cannot cover is
+            # warned about only where it matters: on a resume, or with
+            # cache_dir.
+            code_hash=code_fingerprint(
+                self.task, resume=resume, caching=bool(cache_dir)
+            ),
             max_total_seconds=max_total_seconds,
             sampled_indices=sampled_indices,
             cache_dir=cache_dir,
@@ -8870,6 +9390,9 @@ class BaseWorkflow:
                 config_name=config_name,
                 job_name=job_name,
                 with_log_configuration=with_log_configuration,
+                # Two cells in one dir, or one outside the sweep's: refused
+                # once the sweep's config is composed, before any job runs.
+                check_dirs=_refuse_cells_sharing_a_dir,
             )
         except Exception as e:
             amended = _with_launcher_hint(e, launcher)
@@ -9010,12 +9533,7 @@ def _refuse_name_clashes(
     ``working_subdir`` was replaced by the data variable of that name."""
     # The cells ran and their records are kept: `show` reads them, labelling
     # such a metric's column as the metric's.
-    kept = (
-        ""
-        if working_dir is None
-        else f" The cells' results are kept: `mushin.show({str(working_dir)!r})` "
-        "lists them."
-    )
+    kept = _results_kept(working_dir)
     clashes = [k for k in metric_keys if k in params]
     if clashes:
         kinds = [
@@ -9042,10 +9560,233 @@ def _refuse_name_clashes(
         )
 
 
+#: The attrs `MultiRunMetricsWorkflow.to_xarray` writes of its own, each
+#: with what it records. Beside them, the dataset keeps each fixed
+#: parameter's value in its attrs under the parameter's name.
+_OWN_DATASET_ATTRS: Mapping[str, str] = {
+    "mushin_failures": "the sweep's failed cells",
+    "mushin_skipped": "the cells `max_total_seconds` skipped",
+    "mushin_notes": "the sweep's `notes`",
+    "mushin_tags": "the sweep's `tags`",
+    "provenance": "the sweep's provenance",
+}
+
+
+def _refuse_own_attr_names(fixed: Iterable[str], own: Mapping[str, str]) -> None:
+    """Refuse a fixed parameter (``fixed``, its names) named like an attr
+    the dataset holds of its own (``own``, `_OWN_DATASET_ATTRS`). Each name
+    means something a reader relies on (``ds.attrs["provenance"]`` is the
+    sweep's provenance, a fixed ``lr`` is ``ds.attrs["lr"]``), so neither
+    can move: the workflow's own was written over the parameter's, which
+    the dataset then lost. Refused before launch, as no dataset of the
+    sweep could keep both."""
+    clashes = [k for k in fixed if k in own]
+    if not clashes:
+        return
+    names = ", ".join(f"`{k}`" for k in clashes)
+    held = "; ".join(f"`{k}` holds {own[k]}" for k in clashes)
+    raise ValueError(
+        f"{names} {'is' if len(clashes) == 1 else 'are'} given a fixed value, "
+        f"but the sweep's dataset has an attr of its own of that name ({held}), "
+        "and `to_xarray` keeps a fixed parameter's value in the dataset's attrs "
+        "under its name: one would replace the other. Rename the parameter, or "
+        f"sweep it (`{clashes[0]}=multirun([...])`, one value or more): a swept "
+        "parameter is a coordinate, not an attr."
+    )
+
+
+def _refuse_trailing_nul(key: str, values: Sequence[Any]) -> None:
+    """Refuse a swept string (one of axis ``key``'s ``values``) that ends in
+    a NUL character, which no label of a coordinate holds: numpy, which
+    xarray reads a coordinate and the label ``ds.sel`` is given through,
+    drops a string's trailing NULs. So ``"a"`` and ``"a\\x00"``, two cells
+    every guard keys apart, were labelled ``'a'`` both, and on an axis of
+    objects (one holding None too) ``ds.sel`` by ``"a\\x00"`` found another
+    cell or none: there is no label to give such a value."""
+    for value in values:
+        if isinstance(value, str) and value.endswith("\x00"):
+            stripped = value.rstrip("\x00")
+            raise ValueError(
+                f"`{key}` sweeps {value!r}, a string that ends in a NUL "
+                "character, which no label of the dataset's coordinate can "
+                "hold: numpy, which xarray reads labels through (`ds.sel`'s "
+                "too), drops a string's trailing NUL characters, so it would "
+                f"be labelled {stripped!r}, a label another value may have, or "
+                "one `ds.sel` cannot find. Sweep text that does not end in a "
+                "NUL (an escaped form, such as `value.encode().hex()`) and make "
+                "the value in the task."
+            )
+
+
+def _results_kept(working_dir: Any) -> str:
+    """The sentence of a `to_xarray` refusal that says the cells' results
+    are kept on disk, where `show` lists them; empty without a dir."""
+    if working_dir is None:
+        return ""
+    return (
+        f" The cells' results are kept: `mushin.show({str(working_dir)!r})` lists them."
+    )
+
+
 def _coerce_list_of_arraylikes(v: list[Any]):
     if v and hasattr(v[0], "__array__"):
         return [np.asarray(i) for i in v]
     return v
+
+
+#: Every integer of at most this magnitude is a float64 exactly, so a
+#: column of them with a cell missing can be a float one (`_missing_value`).
+_EXACT_IN_FLOAT = 2**53
+
+
+def _is_missing(value: Any) -> bool:
+    """Whether a logged metric value is a missing one: None, or a float NaN,
+    as a metrics file holds None (`_sweep_io.as_recorded`)."""
+    return value is None or (isinstance(value, float | np.floating) and value != value)
+
+
+def _float_holds(value: Any) -> bool:
+    """Whether a float64 holds ``value`` as it is: a float, or an int (not a
+    bool) of at most `_EXACT_IN_FLOAT` in magnitude."""
+    if isinstance(value, float | np.floating):
+        return True
+    return (
+        isinstance(value, int | np.integer)
+        and not isinstance(value, bool | np.bool_)
+        and abs(int(value)) <= _EXACT_IN_FLOAT
+    )
+
+
+def _leaves(value: Any) -> Iterator[Any]:
+    """The values in a logged list, at every depth."""
+    if isinstance(value, list | tuple):
+        for item in value:
+            yield from _leaves(item)
+    else:
+        yield value
+
+
+def _cell_array(value: Any) -> np.ndarray:
+    """A cell's value of a metric as an array: an object one where the value
+    is a list holding a missing value (`_is_missing`) beside a value a float
+    does not hold (`_float_holds`), which numpy would make a float of (a
+    bool, an int past 2**53) or the missing value a string of (``'nan'``,
+    which ``isnull()`` does not see)."""
+    if isinstance(value, list | tuple):
+        leaves = list(_leaves(value))
+        if any(_is_missing(x) for x in leaves) and not all(
+            _is_missing(x) or _float_holds(x) for x in leaves
+        ):
+            return np.asarray(value, dtype=object)
+    return np.asarray(value)
+
+
+def _missing_value(dtype: np.dtype, arrays: Iterable[np.ndarray]) -> tuple[Any, Any]:
+    """``(dtype, missing value)`` of a metric column of ``dtype`` (the one
+    numpy gives the cells' values, ``arrays``) that holds a missing value:
+    xarray's, NaN in a float column (an int one too, when a float holds each
+    of its values exactly) and NaT in a datetime one, and otherwise NaN in an
+    object column, which keeps every other value as it was. A float column
+    rounded an int past 2**53 in every cell, made a bool 1.0, and a string
+    column held the string 'nan', which ``isnull()`` does not see."""
+    if dtype.kind in "fc":
+        return np.promote_types(dtype, np.float64), np.nan
+    if dtype.kind in "iu" and all(
+        a.size == 0
+        or (int(a.min()) >= -_EXACT_IN_FLOAT and int(a.max()) <= _EXACT_IN_FLOAT)
+        for a in arrays
+    ):
+        return np.dtype(np.float64), np.nan
+    if dtype.kind in "mM":
+        return dtype, dtype.type("NaT")
+    return np.dtype(object), np.nan
+
+
+def _metric_column(
+    name: str,
+    values: dict[int, Any],
+    unwrapped: dict[int, list],
+    combos: list[dict],
+    working_dir: Any,
+) -> np.ndarray:
+    """Metric ``name`` over the grid as one array, ``(len(combos), *cell
+    shape)``: ``values`` maps the index of each grid cell (``combos``, in
+    grid order) that has a value to its value, a length-1 list unwrapped to
+    its element (``unwrapped`` holds those lists), as `_process_metrics`
+    does.
+
+    A cell without a value holds a missing value (`_missing_value`). So
+    does each position past a cell's own length in a metric whose length
+    differs between cells (a per-epoch series under early stopping, a
+    length-1 one among them a list again): the metric's dimensions are as
+    long as its longest cell's, as when xarray aligns them. A metric whose
+    number of dimensions differs between cells, or that a cell logs as lists
+    of unequal lengths inside one list, is no one array: a ValueError names
+    it and the cells.
+
+    A cell that logs the metric as None (a float NaN in its metrics file) has
+    no value of it either, and a None or NaN inside a logged list is missing
+    there (`_cell_array`): the column's type is the other values', so a
+    string metric one cell logged as None held the string 'nan' there, and
+    an int one beside it was rounded past 2**53."""
+    n = len(combos)
+    values = {i: value for i, value in values.items() if not _is_missing(value)}
+    unwrapped = {i: value for i, value in unwrapped.items() if i in values}
+    if not values:
+        return np.full(n, np.nan)
+    arrays = {}
+    for i, value in values.items():
+        try:
+            arrays[i] = _cell_array(value)
+        except ValueError as error:  # numpy's own names no metric
+            raise ValueError(
+                f"to_xarray: cell {combos[i]} logged metric {name!r} as lists "
+                f"of unequal lengths inside one list ({error}), which no array "
+                "holds. Log lists of one length at each depth (padded with "
+                "NaN), or a metric per list." + _results_kept(working_dir)
+            ) from error
+    if len({a.ndim for a in arrays.values()}) > 1 and unwrapped:
+        # A list of length 1 in a metric other cells log as longer lists is
+        # one of them, not a number.
+        for i, value in unwrapped.items():
+            values[i] = value
+            arrays[i] = _cell_array(value)
+    shapes = {a.shape for a in arrays.values()}
+    if len({len(shape) for shape in shapes}) > 1:
+        (first, a), *rest = arrays.items()
+        other, b = next((i, b) for i, b in rest if b.ndim != a.ndim)
+        raise ValueError(
+            f"to_xarray: the cells log metric {name!r} with different numbers "
+            f"of dimensions, so no one array holds it: cell {combos[first]} "
+            f"logged a value of shape {a.shape}, and cell {combos[other]} one "
+            f"of shape {b.shape}. Log it with the same nesting in every cell."
+            + _results_kept(working_dir)
+        )
+    if len(shapes) == 1 and all(a.dtype.kind != "O" for a in arrays.values()):
+        present = np.asarray(_coerce_list_of_arraylikes(list(values.values())))
+        if len(values) == n:
+            return present
+        dtype = present.dtype
+    elif len(shapes) == 1:
+        # A cell's object array (`_cell_array`), which numpy would take apart
+        # again into one type for them all.
+        dtype = np.dtype(object)
+    else:
+        try:
+            dtype = np.result_type(*(a.dtype for a in arrays.values()))
+        except TypeError:  # no one type holds them (numbers and text)
+            dtype = np.dtype(object)
+    dtype, missing = _missing_value(dtype, arrays.values())
+    cell_shape = tuple(max(lengths) for lengths in zip(*shapes, strict=True))
+    column = np.full((n, *cell_shape), missing, dtype=dtype)
+    for i, a in arrays.items():
+        if dtype.kind == "O" and a.ndim == 0:
+            # Its value, not a 0-d array of it, as numpy gives an object
+            # column each element of a longer array.
+            column[i] = a.item()
+        else:
+            column[(i, *(slice(0, length) for length in a.shape))] = a
+    return column
 
 
 def _metric_coordinate(name: str, cells: list[tuple[dict, Any]]) -> Any:
@@ -9083,6 +9824,34 @@ def _metric_coordinate(name: str, cells: list[tuple[dict, Any]]) -> Any:
     return first
 
 
+def _axis_labels(values: Sequence[Any]) -> Any:
+    """The coordinate of ``values`` (a swept axis's, or an override's of the
+    dirs `target_job_dirs` names) as `to_xarray` hands it to xarray:
+    ``values`` as they are, for xarray to make one array of, unless that
+    array would lose a None among them; then an object index of the array's
+    labels, each None put back, which xarray keeps as given. Under pandas 3,
+    xarray reads an object array of strings and None as text, each None
+    NaN (pandas 2 kept the None): ``[None, nan, "auto"]`` was labelled
+    ``[nan, nan, 'auto']``, two cells every guard of run() keys apart under
+    one label, and ``[None, "auto"]`` ``[nan, 'auto']``, where ``ds.sel``
+    by the value the task received raised KeyError. A run and a reload of
+    it build the same."""
+    import pandas as pd
+    import xarray as xr
+
+    values = list(values)
+    if not any(v is None for v in values):
+        return values
+    try:
+        labels = xr.Variable(("_",), values).values.tolist()
+    except (TypeError, ValueError):  # no one array: the Dataset says why
+        return values
+    pairs = list(zip(values, labels, strict=True))
+    if all(label is None for v, label in pairs if v is None):
+        return values
+    return pd.Index([None if v is None else label for v, label in pairs], dtype=object)
+
+
 def _as_coordinate(value: Any) -> Any:
     """One cell's logged coordinate as an array (a tensor's values, a
     length-1 list's element as `to_xarray` unwraps it), at least 1-d."""
@@ -9098,8 +9867,13 @@ def _same_values(a: Any, b: Any) -> bool:
         return False
     try:
         return bool(np.array_equal(a, b, equal_nan=True))
-    except TypeError:  # values that are not numbers: no NaN to equate
-        return bool(np.array_equal(a, b))
+    except TypeError:  # values that are not all numbers: one by one
+        # An object array may still hold a NaN (beside a None or a text),
+        # which `array_equal` called unequal to itself.
+        return all(
+            x == y or (_is_nan(x) and _is_nan(y))
+            for x, y in zip(a.ravel().tolist(), b.ravel().tolist(), strict=True)
+        )
 
 
 def _unwrap_scalar(item: Any) -> Any:
@@ -9251,6 +10025,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return representative_record(Path(d) / PROVENANCE_FILE for d in dirs)
 
     _JOBDIR_NAME: str = "job_dir"
+    # The attrs `to_xarray` writes of its own, which run() keeps a fixed
+    # parameter from being named like (`_refuse_own_attr_names`).
+    _DATASET_ATTRS: Mapping[str, str] = _OWN_DATASET_ATTRS
     # Each task's result is its cell's metrics (`BaseWorkflow`).
     _task_returns_metrics = True
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
@@ -9428,7 +10205,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             one cell of a ``job_dir`` sweep dimension, and the task receives
             that cell's directory as its ``job_dir`` argument. Use this to
             post-process completed runs (e.g. evaluate saved checkpoints)
-            instead of sweeping parameter values.
+            instead of sweeping parameter values. ``to_xarray`` labels the
+            ``job_dir`` dimension with each override of the directories'
+            own jobs that differs between them (each one with
+            ``non_multirun_params_as_singleton_dims``), under its name, or
+            as ``job_dir.<name>`` where the dataset has that name already:
+            a parameter of this sweep (``seed``, swept again to evaluate
+            each checkpoint), a metric, or ``job_dir`` itself, in an
+            evaluation of an evaluation's directories.
         on_error : str (default: "raise")
             ``"raise"`` propagates the first failing cell's exception once
             its batch has run: Hydra's launchers run each job of a batch to
@@ -9462,7 +10246,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             not (so neither does a prompt a decorator reads from a
             docstring). The task function's own source is compared as text,
             as before, so any edit to it re-runs its cells, a comment
-            included. A task defined in the driver script is compared by what
+            included, and so are the values it closes over and the defaults
+            of its parameters that its source does not write as literals (a
+            task a factory makes: ``def task(x, factor=scale)``), compared as
+            a ``partial``'s arguments are, a function among any of them by its
+            own code, defaults and closure. A task whose source no
+            file holds (piped to ``python``, ``python -c``, made by ``exec``)
+            has no code fingerprint: a resume does not see an edit to it, and
+            ``cache_dir`` is not used; a run with either says so. A task
+            defined in the driver script is compared by what
             its definition can reach by name in the script (a helper, a
             constant, a star import, a definition a project decorator
             registers, in the main block too), not by the run call, other
@@ -9487,8 +10279,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             a copy such as ``dataclass(slots=True)(C)``) is not read, but
             re-runs them whenever that cell runs again and after a restart. A
             resume on another Python version can also re-run the cells of a
-            class stated more than once in its cell. No value is compared (a
-            number, a string, a dict config): pass one as a swept parameter,
+            class stated more than once in its cell. No value the notebook
+            holds is compared (a number, a string, a dict config): pass one as
+            a swept parameter,
             or use a new ``working_dir`` after editing it. A re-run
             warns, naming the file (``helpers (file)``) or the notebook name
             (``helper (notebook)``). Files are compared as
@@ -9638,6 +10431,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             the project code cannot be fingerprinted (a warning says so), the
             cache is not used for that cell, and a partial task never uses the
             cache, as on main: the key cannot see into the data it binds.
+            Nor does a task with no readable source, or one closing over a
+            value mushin cannot compare (a run with ``cache_dir`` says so).
         notes : str | None (default: None)
             A free-form note recorded for the sweep, in the manifest, on
             ``wf.notes``, and as the dataset attr ``mushin_notes``. Lineage for
@@ -9684,7 +10479,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             error gives the override's form and the exact override for that
             default. A task parameter named
             ``hydra``, Hydra's own config node, can be given no value at all:
-            run() refuses it before launch (rename the parameter).
+            run() refuses it before launch (rename the parameter). Nor can a
+            fixed value go to a parameter named like an attr the dataset has
+            of its own (``provenance``, ``mushin_failures``,
+            ``mushin_skipped``, ``mushin_notes``, ``mushin_tags``): the
+            dataset keeps a fixed value in its attrs under its name, so
+            run() refuses it before launch. Rename the parameter, or sweep
+            it (``multirun([value])``), which makes it a coordinate.
         """
         with self._checking_own(notes=notes):
             if notes is not None and not isinstance(notes, str):
@@ -9930,6 +10731,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self.failures = []
         self.skipped = []
         job_metrics: list[Any] = []
+        # Each cell's key, with its swept values and the jobs that ran it.
+        keyed: dict[str, tuple[dict, list[int]]] = {}
         for i, (job, cfg, wdir) in enumerate(
             zip(self.jobs, self.cfgs, self.multirun_working_dirs, strict=True)
         ):
@@ -9941,10 +10744,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             swept_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
             job_combo = self._job_combo(swept_combo, i)
             key = combo_key(swept_combo)
+            keyed.setdefault(key, (swept_combo, []))[1].append(i)
             # A key an earlier job took: two swept values its jobs received
-            # as one (a sweep run() refuses, `_received_coordinates`). One
-            # cell, the last of its jobs, as the manifest marks it and every
-            # reader takes it (`_one_row_per_cell`).
+            # as one (a sweep run() refuses, `_received_coordinates`, but for
+            # two lists or dicts its jobs merge into one value, said below).
+            # One cell, the last of its jobs, as the manifest marks it and
+            # every reader takes it (`_one_row_per_cell`).
             if key in self._metrics_by_combo or any(
                 f["combo"] == key for f in (*self.failures, *self.skipped)
             ):
@@ -10019,6 +10824,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._sweep_io import clear_displaced
 
         clear_displaced(self.working_dir)
+
+        _warn_jobs_received_one_cell(self.jobs, keyed)
 
         if self.failures:
             import warnings
@@ -10354,12 +11161,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return None
 
     @staticmethod
-    def _process_metrics(job_metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    def _process_metrics(job_metrics: list[dict[str, Any] | None]) -> dict[str, Any]:
+        """`metrics`: each metric's values, one per job of ``job_metrics``
+        (a job's metrics, None for one whose cell has no result), in job
+        order. NaN stands for the value of a job whose cell has none or that
+        did not log the metric, as in the dataset: a column that left them
+        out paired a job's value of one metric with another job's of the
+        next."""
+        names = dict.fromkeys(k for m in job_metrics if m is not None for k in m)
         metrics = defaultdict(list)
         for task_metrics in job_metrics:
-            if task_metrics is None:
-                continue
-            for k, v in task_metrics.items():
+            for k in names:
+                if task_metrics is None or k not in task_metrics:
+                    metrics[k].append(np.nan)
+                    continue
+                v = task_metrics[k]
                 # get item if it's a single element array
                 if isinstance(v, list) and len(v) == 1:
                     v = v[0]
@@ -10901,11 +11717,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         metrics_filename : str | Sequence[str]
             The filename(s) or glob-pattern(s) used to load the metrics.
             Required (unlike ``to_xarray``/``load_from_dir``, this method does
-            not accept ``None``).
+            not accept ``None``). A pattern does not match the records
+            mushin keeps in each cell dir (``mushin_cell_status.json``,
+            ``mushin_provenance.json``), which hold no metrics; a name
+            given whole loads its file.
 
         Returns
         -------
         metrics : Dict[str, List[Any]]
+            Each metric's values, one per job dir in job order: NaN for a
+            cell that has no result or did not log the metric.
 
         Raises
         ------
@@ -10953,8 +11774,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if isinstance(metrics_filename, str):
             metrics_filename = [metrics_filename]
 
-        from ._resume import wrote_no_metrics
-        from ._sweep_io import METRICS_FILE, metrics_not_recorded
+        from ._resume import STATUS_FILE, wrote_no_metrics
+        from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, metrics_not_recorded
 
         # Each record judged once (`_judged`), for loading its metrics here
         # and for keying the cell they belong to; and the manifest read once,
@@ -11024,6 +11845,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 files = sorted(dir_.glob(name))
                 if i in ignored:
                     files = [f for f in files if f != dir_ / METRICS_FILE]
+                # A pattern (``*.json``) takes no record mushin keeps of a
+                # cell for metrics: loaded, their fields (``status``,
+                # ``config``, ``git``, ...) were metrics, and replaced a
+                # metric of the task's of the same name. Named, one loads.
+                files = [
+                    f
+                    for f in files
+                    if f.name not in (STATUS_FILE, PROVENANCE_FILE)
+                    or f.relative_to(dir_) == Path(name)
+                ]
                 if (
                     not files
                     and Path(name) == Path(METRICS_FILE)
@@ -11064,11 +11895,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # absent — the column-aligned `self.metrics` cannot express holes.
         self._job_metrics_by_index = job_metrics
         self.metrics = self._process_metrics(job_metrics)
+        # Drop the metrics held before (an earlier load's, or what the run's
+        # tasks returned) so `to_xarray` rebuilds them from these, and the
+        # dataset holds the files loaded, as `metrics` does.
+        self._metrics_by_combo = {}
         if not self.jobs:
-            # A loaded workflow: rebuild the record of cells without a result,
-            # and drop data cached from an earlier load so `to_xarray` rebuilds
-            # it from these metrics and the two agree.
-            self._metrics_by_combo = {}
+            # A loaded workflow: rebuild the record of cells without a result.
             self._record_cells_without_result(
                 job_metrics, judged, refused, manifest, own_keys
             )
@@ -11261,7 +12093,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         results : xarray.Dataset
             A dataset whose dimensions and coordinate-values are determined by the
             quantities over which the multi-run was performed. The data variables
-            correspond to the named results returned by the jobs.
+            correspond to the named results returned by the jobs, each value
+            as the cell's metrics file holds it (a reload of the sweep reads
+            the same). A cell without a value of a metric (failed, skipped,
+            or one that did not log it) holds NaN: in a float variable, an
+            int one too when a float holds each of its values exactly; NaT
+            in a datetime one; else in an object variable, which keeps the
+            other cells' strings, bools and ints as they are. A metric whose
+            length differs between cells (a per-epoch series under early
+            stopping) is as long as its longest cell's, each shorter one
+            padded with NaN in the same way.
 
         Raises
         ------
@@ -11273,10 +12114,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             ``<metric>_dim<n>``, the name of another metric's own dimension.
             The message names it; the cells' records are kept. Also when
             `coord_from_metrics` is not a metric, or differs between completed
-            cells.
+            cells, and when a metric has a different number of dimensions in
+            different cells, or a cell logs it as lists of unequal lengths
+            inside one list: no one array holds it, and the message names it
+            and the cells.
         RuntimeError
             When the run was submitted with ``wait=False`` and has not been
-            collected."""
+            collected.
+
+        Warns
+        -----
+        UserWarning
+            For a sweep an earlier mushin ran with a fixed parameter named
+            like an attr the dataset has of its own (``provenance``, say),
+            which run() now refuses: the attr holds the dataset's own value,
+            and the warning names where the parameter's is."""
         import xarray as xr
 
         if getattr(self, "_awaiting_collect", False):
@@ -11317,7 +12169,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         attrs = {k: v for k, v in cast_overrides.items() if not _non_str_sequence(v)}
 
         # we will add additional coordinates as-needed for multi-dim metrics
-        coords: dict[str, Any] = orig_coords.copy()
+        # Each axis labelled as `_axis_labels` keeps its values apart; the
+        # grid keys its cells by `orig_coords`' values themselves.
+        coords: dict[str, Any] = {k: _axis_labels(v) for k, v in orig_coords.items()}
         shape = tuple(len(v) for v in coords.values())
 
         # Assemble the metric data in *grid order*, keyed by each cell's config
@@ -11341,9 +12195,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # job-aligned `_job_metrics_by_index` from `load_metrics` (it expresses
         # holes: None marks a failed/skipped cell, which simply NaN-fills).
         # Otherwise fall back to inverting the column-aligned `self.metrics`,
-        # which is only sound when every column aligns 1:1 with `self.cfgs` —
-        # `_process_metrics` drops None jobs / absent keys, so a ragged column
-        # would mis-map; guard and only reconstruct full-length columns.
+        # which is only sound when every column aligns 1:1 with `self.cfgs`
+        # (`_process_metrics` makes them so; one an earlier release built, or
+        # one set by hand, may skip jobs): only full-length columns are read.
         if not self._metrics_by_combo and self.cfgs:
             n_jobs = len(self.cfgs)
             aligned = getattr(self, "_job_metrics_by_index", None)
@@ -11405,31 +12259,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     _seen.add(k)
                     metric_keys.append(k)
 
-        def _grid_column(key: str) -> list[Any]:
-            col: list[Any] = []
-            missing: list[int] = []
+        def _grid_column(key: str) -> np.ndarray:
+            """Metric ``key`` over the grid (`_metric_column`): each grid
+            cell's value, a cell without one holding a missing value."""
+            values: dict[int, Any] = {}
+            unwrapped: dict[int, list] = {}
             for i, combo in enumerate(grid_combos):
                 m = self._metrics_by_combo.get(_lookup_key(combo))
                 if m is not None and key in m:
                     val = m[key]
                     # match `_process_metrics`: unwrap length-1 lists to a scalar
                     if isinstance(val, list) and len(val) == 1:
+                        unwrapped[i] = val
                         val = val[0]
-                    col.append(val)
-                else:
-                    col.append(None)
-                    missing.append(i)
-            # NaN-fill missing cells, broadcasting to the metric's per-cell shape
-            missing_set = set(missing)
-            per_cell_shape: tuple[int, ...] = ()
-            for i, c in enumerate(col):
-                if i not in missing_set:
-                    per_cell_shape = np.asarray(c).shape
-                    break
-            fill = np.nan if per_cell_shape == () else np.full(per_cell_shape, np.nan)
-            for i in missing:
-                col[i] = fill
-            return col
+                    values[i] = val
+            return _metric_column(key, values, unwrapped, grid_combos, self.working_dir)
 
         _refuse_name_clashes(
             metric_keys,
@@ -11438,7 +12282,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             working_subdir=include_working_subdirs_as_data_var,
             working_dir=self.working_dir,
         )
-        metrics_to_add = {k: _grid_column(k) for k in metric_keys}
+        metrics_to_add: dict[str, Any] = {k: _grid_column(k) for k in metric_keys}
         if (
             include_working_subdirs_as_data_var
             and self.multirun_working_dirs is not None
@@ -11477,9 +12321,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if coord_from_metrics and k == coord_from_metrics:
                 continue
 
-            v = _coerce_list_of_arraylikes(v)
-
-            datum = np.asarray(v).reshape(shape + np.asarray(v[0]).shape)
+            column = np.asarray(v)  # a metric's column, or `working_subdir`'s texts
+            datum = column.reshape(shape + column.shape[1:])
 
             k_coords = list(orig_coords)
             for n in range(datum.ndim - len(orig_coords)):
@@ -11514,40 +12357,70 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # Stored as a JSON string: a raw list of strings is not a portable
         # netCDF attr (the scipy engine rejects it, and netCDF4 collapses a
         # 1-element list to a bare str on reload).
+        own: dict[str, Any] = {}  # the attrs of `_OWN_DATASET_ATTRS`
         if self.failures:
-            attrs["mushin_failures"] = json.dumps([f["combo"] for f in self.failures])
+            own["mushin_failures"] = json.dumps([f["combo"] for f in self.failures])
         # Budget-skipped cells (NaN-filled, not errors) carry their own signal so
         # a reloaded dataset knows the sweep is incomplete-by-budget, distinct
         # from failures.
         if getattr(self, "skipped", None):
-            attrs["mushin_skipped"] = json.dumps([s["combo"] for s in self.skipped])
+            own["mushin_skipped"] = json.dumps([s["combo"] for s in self.skipped])
         # Lineage annotations travel with the dataset (tags as a JSON string:
         # netCDF attrs cannot portably hold a list of strings).
         if self.notes is not None:
-            attrs["mushin_notes"] = self.notes
+            own["mushin_notes"] = self.notes
         if self.tags:
-            attrs["mushin_tags"] = json.dumps(self.tags)
+            own["mushin_tags"] = json.dumps(self.tags)
         # Attach best-effort per-run provenance (git/versions/config) from one
         # job's sidecar, so a saved/re-loaded dataset carries its lineage. Stored
         # as a JSON string (nested dicts are not valid netCDF-serializable attrs).
         prov = self.provenance
         if prov is not None:
-            attrs["provenance"] = json.dumps(prov)
+            own["provenance"] = json.dumps(prov)
+        # A fixed parameter named like one of these, which run() refuses
+        # before launch (`_refuse_own_attr_names`), in a sweep an earlier
+        # mushin ran: the attr is mushin's, as a reader takes it, and the
+        # warning says where the parameter's value is.
+        for name in sorted(set(own) & set(attrs)):
+            _warn_from_caller(
+                f"to_xarray: the sweep gives its fixed parameter `{name}` the "
+                f"value {attrs[name]!r}, but the dataset's attr `{name}` holds "
+                f"{_OWN_DATASET_ATTRS[name]}, as it does in every sweep (run() "
+                "refuses such a parameter before launch). The parameter's value "
+                f"is `multirun_task_overrides[{name!r}]`.",
+                UserWarning,
+            )
+        attrs.update(own)
         out = xr.Dataset(coords=coords, data_vars=data, attrs=attrs)
 
         if self._JOBDIR_NAME in set(out.coords):
             exp_dir = out.coords[self._JOBDIR_NAME]
             coords = {}
+            # An override named like a name the dataset holds already (a
+            # parameter of this sweep, a metric, or `job_dir` itself, which
+            # an evaluation's dirs hold when they are evaluated in turn) is
+            # `job_dir.<name>`: under its own name it replaced that one, so
+            # a metric, the sweep's own labels or the dim's were lost.
+            taken = set(out.variables) | set(out.dims)
             for k, v in self.target_dir_multirun_overrides.items():
-                if len(v) == len(exp_dir):
-                    if (
-                        len(set(np.unique(v))) > 1
-                        or non_multirun_params_as_singleton_dims
-                    ):
-                        coords[k] = (
-                            [self._JOBDIR_NAME],
-                            [self._sanitize_coordinate_for_xarray(item) for item in v],
-                        )
+                if len(v) != len(exp_dir):
+                    continue
+                # Told apart by type and text: `np.unique` sorted them,
+                # which raised TypeError on None beside a number, and
+                # flattened lists, so a list each dir had alike varied.
+                varies = len({_scalar_repr(item) for item in v}) > 1
+                if not (varies or non_multirun_params_as_singleton_dims):
+                    continue
+                name = k
+                while name in taken:
+                    name = f"{self._JOBDIR_NAME}.{name}"
+                taken.add(name)
+                coords[name] = (
+                    [self._JOBDIR_NAME],
+                    _axis_labels(
+                        [self._sanitize_coordinate_for_xarray(item) for item in v]
+                    ),
+                )
             out = out.assign_coords(coords)
         return out
 
@@ -11726,8 +12599,10 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             resume=resume,
             capture_env=capture_env,
             **workflow_overrides,
-            # for multiple multi-run params, epsilon should fastest-varying param;
-            # i.e. epsilon should be the trailing dim in the multi-dim array of results
+            # epsilon after the other parameters, so it varies fastest of them
+            # and is the trailing dim of each metric among them. The `job_dir`
+            # dim of `target_job_dirs` comes after it: `MultiRunMetricsWorkflow`
+            # puts it last, as it does in the sweep that replaces this class.
             target_job_dirs=target_job_dirs,
             epsilon=epsilon,
         )
