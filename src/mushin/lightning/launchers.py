@@ -824,6 +824,19 @@ def _seed_per_rank_call() -> str | None:
     return raw if os.environ.get("PL_GLOBAL_SEED") == str(seed) else None
 
 
+def _seed_per_rank_base() -> int | None:
+    """The ``base`` of the `seed_everything_per_rank` call this process
+    made, while the seed it set is still Lightning's (`_seed_per_rank_call`),
+    else None."""
+    raw = _seed_per_rank_call()
+    if raw is None:
+        return None
+    try:
+        return int(json.loads(raw)["base"])
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 def _subprocess_call(
     local_rank: int,
     global_rank: int,
@@ -1152,6 +1165,22 @@ class _HydraReattachMixin:
                         "this rank, has exited, so this rank cannot end its "
                         "stage with it: the stage failed."
                     ) from exc
+
+    @property
+    def distributed_sampler_kwargs(self) -> dict[str, Any]:
+        # Lightning seeds the DistributedSampler it injects with
+        # PL_GLOBAL_SEED, which `seed_everything_per_rank` sets to base +
+        # rank, and which must stay so: DDP's and FSDP's setup re-seed each
+        # rank from it. Seeded by rank, each rank shuffled the dataset by a
+        # permutation of its own and took its share of that one, so an
+        # epoch gave some examples to two ranks and others to none
+        # (torch's sampler needs one seed on every rank). While that call's
+        # seed holds, the sampler takes its base, the same on every rank.
+        kwargs = dict(super().distributed_sampler_kwargs)
+        base = _seed_per_rank_base()
+        if base is not None:
+            kwargs.setdefault("seed", base)
+        return kwargs
 
     def _ends_stage_with_rank_0(self) -> bool:
         """Whether this rank is on the single-node path, where rank 0

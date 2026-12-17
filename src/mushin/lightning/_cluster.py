@@ -131,6 +131,15 @@ def seed_everything_per_rank(base: int, workers: bool = True) -> int:
     config, and they do not run the task: a stage that starts them while
     this call's seed holds has each make the same call with its own rank.
 
+    Lightning seeds the ``DistributedSampler`` it injects with the seed in
+    ``PL_GLOBAL_SEED``, which this sets to ``base + global_rank``, and the
+    ranks must share that sampler's seed to split one shuffle of the data
+    between them. HydraDDP and HydraFSDP give it ``base`` while this call's
+    seed holds. Under another strategy, each rank shuffles by its own seed,
+    so an epoch gives some examples to two ranks and others to none: pass
+    ``use_distributed_sampler=False`` to the Trainer and a
+    ``DistributedSampler(dataset, seed=base)`` to the DataLoader.
+
     Raises
     ------
     ValueError

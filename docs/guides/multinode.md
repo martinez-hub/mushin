@@ -90,6 +90,14 @@ config, and those ranks do not run the task: each makes the task's call
 itself, with its own rank, unless a later `seed_everything` replaced the
 seed the call set (every rank then takes that one seed).
 
+The `DistributedSampler` Lightning injects shuffles the data by one seed on
+every rank, so that the ranks split one permutation of it: `HydraDDP` and
+`HydraFSDP` give it the call's `base`. Lightning would give it the seed the
+call set, each rank's own, so under another strategy pass
+`use_distributed_sampler=False` to the Trainer and a
+`DistributedSampler(dataset, seed=1234)` to your DataLoader, or an epoch
+gives some examples to two ranks and others to none.
+
 Each rank draws from a seed of its own, so a run on another number of GPUs (a
 64-GPU run against a 1-GPU one) draws differently and does not reproduce it.
 

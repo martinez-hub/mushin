@@ -122,7 +122,8 @@ class WriteOnPredictEnd(Callback):
 class RecordsItsSeed(Callback):
     """Calls ``seed_everything_per_rank(base)`` in its ``setup``, which every
     rank runs, where ``base`` is given; then records, as training starts,
-    the seed this rank's torch draws from and the rank's working directory
+    the seed this rank's torch draws from, the seed of the sampler Lightning
+    injected into its training DataLoader, and the rank's working directory
     (``seed_rank{rank}.json`` in the job's dir)."""
 
     def __init__(self, base: int | None = None):
@@ -139,7 +140,12 @@ class RecordsItsSeed(Callback):
         import os
 
         path = _job_dir() / f"seed_rank{trainer.global_rank}.json"
-        record = dict(seed=torch.initial_seed(), cwd=os.getcwd())
+        sampler = trainer.train_dataloader.sampler
+        record = dict(
+            seed=torch.initial_seed(),
+            sampler_seed=getattr(sampler, "seed", None),
+            cwd=os.getcwd(),
+        )
         path.write_text(json.dumps(record), encoding="utf-8")
 
 

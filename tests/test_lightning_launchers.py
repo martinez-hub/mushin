@@ -792,6 +792,50 @@ def test_a_child_rank_gets_the_seed_everything_per_rank_call_that_holds(
         assert SEED_PER_RANK_ENV not in env
 
 
+@pytest.mark.parametrize("strategy", ["HydraDDP", "HydraFSDP"])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("then", [None, "seed_everything", "none"])
+def test_the_distributed_sampler_takes_the_base_of_a_per_rank_seed(
+    monkeypatch, tmp_path, strategy, rank, then
+):
+    """Lightning seeds the DistributedSampler it injects with
+    ``PL_GLOBAL_SEED``, which `seed_everything_per_rank` sets to ``base +
+    rank``; HydraDDP and HydraFSDP give the sampler the call's ``base``
+    instead, the same on every rank, while the call's seed holds. After a
+    `seed_everything` of the user's, or with no call, they leave the seed
+    to Lightning, which then holds one seed on every rank.
+
+    Regression: found by review of the launchers audit's fixes: each rank
+    shuffled the dataset by its own seed and took its share of that
+    permutation, so an epoch gave some examples to two ranks and others to
+    none."""
+    from pytorch_lightning import seed_everything
+
+    from mushin.lightning import HydraDDP, HydraFSDP, seed_everything_per_rank
+    from mushin.lightning._cluster import SEED_PER_RANK_ENV
+
+    for name in ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MUSHIN_PL_CHILD_RANK", str(rank))
+    # Lightning's seed_everything exports these, and mushin the call; set
+    # through monkeypatch first, they are put back after the test.
+    for name in ("PL_GLOBAL_SEED", "PL_SEED_WORKERS", SEED_PER_RANK_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)  # where the call records its seed
+    if then != "none":
+        assert seed_everything_per_rank(1234) == 1234 + rank
+    if then == "seed_everything":
+        seed_everything(99)
+    kwargs = {"HydraDDP": HydraDDP, "HydraFSDP": HydraFSDP}[
+        strategy
+    ]().distributed_sampler_kwargs
+    if then is None:
+        assert kwargs["seed"] == 1234
+    else:
+        assert "seed" not in kwargs
+
+
 @pytest.mark.parametrize("entry", ["fit", "validate", "test", "predict"])
 @pytest.mark.parametrize(
     "environment",
