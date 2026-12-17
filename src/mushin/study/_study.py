@@ -104,7 +104,8 @@ class Study:
         The seeds to train each method on; required to train.
     data : Iterable
         A re-iterable batch source (e.g. a ``DataLoader``), streamed once per
-        model.
+        model, that gives the same batches on every pass (``shuffle=False``,
+        no random transforms), as `compare` requires.
     num_classes : int or None
         Required (when ``metrics`` is not provided) only for tasks whose
         battery needs it (``"classification"`` and ``"segmentation"``).

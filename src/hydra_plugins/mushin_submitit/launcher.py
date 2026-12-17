@@ -488,11 +488,14 @@ if _plugin_launcher is not None:
             read once (submitit caches nothing, and waits on a job with no
             result before it raises), and whose outcome stands for each of
             them. Such a job returns a `_GroupReturns`, from which each cell
-            takes its own return, as a one-cell job's is its first result. A
-            cell in it with no return of its own comes back as a dead job's
-            cell: one that raised (`_Unreturned`) as a job that pickled an
-            error in place of its result, one not run (or missing) as a job
-            that gave no result.
+            takes its own return, as a one-cell job's is its first result:
+            loaded from the cell's own pickle, so a return this process
+            cannot load (its type comes from a module only the job imports)
+            is that cell's error alone, read as a one-cell job's result that
+            would not load is. A cell in it with no return of its own comes
+            back as a dead job's cell: one that raised (`_Unreturned`) as a
+            job that pickled an error in place of its result, one not run
+            (or missing) as a job that gave no result.
 
             For mushin's runner, a job that ended without a result comes
             back as its cell's record says (`_dead_return`), each of its
@@ -502,6 +505,8 @@ if _plugin_launcher is not None:
             composed here) is raised once every job has been waited on. Any
             other task function sees the first error at once, as the plugin
             raises it (it never runs several cells per job)."""
+            import pickle
+
             from submitit.core.utils import FailedJobError, UncompletedJobError
 
             collects = getattr(self.task_function, "_mushin_collects_dead_jobs", False)
@@ -526,11 +531,19 @@ if _plugin_launcher is not None:
                         )
                         continue
                     entry = first.get(params[2])
-                    if not isinstance(entry, _Unreturned) and entry is not None:
+                    ended = True
+                    if isinstance(entry, bytes):
+                        try:
+                            returns.append(pickle.loads(entry))
+                            continue
+                        except Exception as exc:  # noqa: BLE001 - any load error is this cell's
+                            error = exc
+                    elif not isinstance(entry, _Unreturned) and entry is not None:
+                        # A return held as itself: a job an older mushin's
+                        # `_CellGroup` ran (a detached run collected now).
                         returns.append(entry)
                         continue
-                    ended = True
-                    if entry is not None and entry.why == "raised":
+                    elif entry is not None and entry.why == "raised":
                         error = FailedJobError(entry.text)
                     elif entry is not None:
                         error = UncompletedJobError(entry.text)
@@ -1267,7 +1280,13 @@ if _plugin_launcher is not None:
         not here: refused before anything is written, the
         run can still be collected where it loads. `_wait` loads each again,
         through submitit's `job.results()`, which takes none loaded
-        before."""
+        before.
+
+        Each cell's return in a job of several cells (`_CellGroup`) is a
+        pickle of its own, loaded and refused here as a one-cell job's
+        result is."""
+        import pickle
+
         from submitit.core.utils import pickle_load
 
         errors = []
@@ -1277,9 +1296,21 @@ if _plugin_launcher is not None:
                 if not path.exists():
                     continue  # the task died: `_wait` records its cell
                 try:
-                    pickle_load(path)
+                    output = pickle_load(path)
                 except Exception as exc:  # noqa: BLE001 - raised below
                     errors.append(f"{path}: {exc!r}")
+                    continue
+                # submitit saves `("success", result)`.
+                result = output[1] if isinstance(output, tuple) else None
+                if not isinstance(result, _GroupReturns):
+                    continue
+                for num, entry in result.items():
+                    if not isinstance(entry, bytes):
+                        continue
+                    try:
+                        pickle.loads(entry)
+                    except Exception as exc:  # noqa: BLE001 - raised below
+                        errors.append(f"{path} (cell #{num}): {exc!r}")
         if errors:
             more = f" and {len(errors) - 3} more" if len(errors) > 3 else ""
             raise RuntimeError(
@@ -1501,9 +1532,10 @@ if _plugin_launcher is not None:
             self.why, self.text = why, text
 
     class _GroupReturns(dict):
-        """What a job of several cells returns: each cell's return, a
-        `JobReturn` or an `_Unreturned`, by its Hydra job number (#348).
-        `_wait` tells it from a one-cell job's `JobReturn` by its type."""
+        """What a job of several cells returns: each cell's return, its
+        `JobReturn` pickled apart, or an `_Unreturned`, by its Hydra job
+        number (#348). `_wait` tells it from a one-cell job's `JobReturn`
+        by its type."""
 
     class _CellGroup:
         """The callable each job of several cells runs (#348): the cells'
@@ -1521,7 +1553,7 @@ if _plugin_launcher is not None:
         controller stops a job with `SIGINT`.
 
         ``done`` maps a finished cell's job number to ``(how, value)``: its
-        return (``"returned"``), or the traceback of a cell that
+        return, pickled (``"returned"``), or the traceback of a cell that
         ``"raised"``."""
 
         def __init__(self, launcher, done=()):
@@ -1542,15 +1574,21 @@ if _plugin_launcher is not None:
                         continue  # finished before a requeue
                     try:
                         ret = self.launcher(*params)
-                        # Loaded back as the driver will load it: a return
-                        # that pickles but does not unpickle (an exception
-                        # whose __init__ takes two arguments) would make the
-                        # whole job's result unreadable. The copy is kept: a
+                        # Each cell's return is a pickle of its own, which
+                        # the driver loads apart from the others: one it
+                        # cannot load (a type from a module only the job
+                        # imports) is that cell's error, not the whole job's,
+                        # and the job's result, bytes and text, always
+                        # pickles. Loaded back here too: a return that
+                        # pickles but does not unpickle anywhere (an
+                        # exception whose __init__ takes two arguments) is
+                        # the cell's error, said in the job. Pickled now: a
                         # task that refills and returns one dict for every
                         # cell would otherwise leave each cell the last's
                         # values by the time the job returns (#412).
-                        ret = pickle.loads(cloudpickle.dumps(ret))
-                        done[num] = ("returned", ret)
+                        data = cloudpickle.dumps(ret)
+                        pickle.loads(data)
+                        done[num] = ("returned", data)
                     except Exception:  # noqa: BLE001 - the cell's, not the job's
                         done[num] = ("raised", traceback.format_exc())
                     self.done = dict(done)

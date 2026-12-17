@@ -113,7 +113,11 @@ across all method pairs.
     - **Too few seeds:** Wilcoxon cannot reach p < 0.25 with only 3 seeds.
       Use `test="welch"` or increase seed count.
     - **Reusing the test loader:** `data` must be re-iterable (a `DataLoader`,
-      not a bare generator); mushin iterates it once per model.
+      not a bare generator) and give the same batches on every pass: mushin
+      iterates it once per model, and scores every model on the same items.
+      Use `shuffle=False` and deterministic evaluation transforms; a pass
+      that gives other batches (a shuffling loader, a random augmentation)
+      raises a `ValueError`.
     - **Forgetting `num_classes`:** `task="classification"` and
       `task="segmentation"` require it when `metrics` is not provided; the
       other batteries ignore it.

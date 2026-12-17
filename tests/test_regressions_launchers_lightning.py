@@ -482,7 +482,9 @@ def test_each_stage_on_one_trainer_starts_its_own_ranks(entries, devices, fsdp):
 @contextlib.contextmanager
 def _rank_0_store(environment, use_libuv=False):
     """The c10d store rank 0 serves, at ``environment``'s main address and
-    port, as a process group's rendezvous would start it.
+    port, as a process group's rendezvous would start it: multi-tenant, so
+    the server rank 0 holds for its stage (`_hold_main_port`), in this
+    process, is this one.
 
     Without libuv by default: the only kind torch's Windows builds can
     start, and the kind its rendezvous starts there. TCPStore asks for
@@ -498,6 +500,7 @@ def _rank_0_store(environment, use_libuv=False):
         True,
         timedelta(seconds=30),
         wait_for_workers=False,
+        multi_tenant=True,
         use_libuv=use_libuv,
     )
     try:

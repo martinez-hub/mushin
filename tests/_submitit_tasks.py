@@ -19,7 +19,7 @@ from hydra.experimental.callback import Callback
 from omegaconf import OmegaConf
 
 import mushin
-from mushin.workflows import MultiRunMetricsWorkflow
+from mushin.workflows import BaseWorkflow, MultiRunMetricsWorkflow
 
 # In a job of several tasks, the second (global rank 1) starts this many
 # seconds after the first when `MUSHIN_TEST_RANK1_DELAY` says so, as the tasks
@@ -532,6 +532,43 @@ def two_arg_error_on_one(seed):
     if seed == 1:
         raise TwoArgError(seed, 3.0)
     return dict(v=float(seed), tag=Tag(str(seed)))
+
+
+class UnpicklableValue(BaseWorkflow):
+    """A workflow that reads its results itself, so its jobs return what its
+    task returns as it is, where a metrics workflow's return a cell's
+    metrics as plain JSON types: on seed 0 a lock, which pickle cannot hold,
+    on the others a plain dict."""
+
+    @staticmethod
+    def task(seed):
+        if seed == 0:
+            import threading
+
+            return threading.Lock()
+        return dict(v=float(seed))
+
+    def jobs_post_process(self):
+        pass
+
+
+class JobsOnlyValue(BaseWorkflow):
+    """A workflow that reads its results itself, so its jobs return what its
+    task returns as it is, where a metrics workflow's return a cell's
+    metrics as plain JSON types. Seed 0 returns an object whose type comes
+    from `_mushin_jobs_only_value`, a module a test puts on the jobs'
+    PYTHONPATH only, so the driver cannot load that cell's return."""
+
+    @staticmethod
+    def task(seed):
+        if seed == 0:
+            import _mushin_jobs_only_value
+
+            return _mushin_jobs_only_value.Value(seed)
+        return float(seed) * 10
+
+    def jobs_post_process(self):
+        pass
 
 
 @mushin.sweep

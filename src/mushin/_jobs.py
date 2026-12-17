@@ -43,6 +43,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import warnings
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -59,6 +60,19 @@ except ImportError:  # Windows, where submitit's local executor does not run
     fcntl = None
 
 log = logging.getLogger(__name__)
+
+#: How long a lock call on a launch's marker may take (`_flock_within`).
+#: On a network filesystem a lock is a request to its lock server, which may
+#: not answer (a lock daemon that died), whatever ``LOCK_NB`` says.
+_LOCK_TIMEOUT_S = 10
+
+#: The markers this process holds locked (`waiting_on`), by the identity of
+#: the file, ``(st_dev, st_ino)``, with this process's id. A check from this
+#: process (`_driver_waits`) reads this, not the lock: where `flock` is
+#: emulated with POSIX locks (Linux's NFS and CIFS clients), a lock is the
+#: process's, so its own check finds it free, and the check's closing of
+#: the marker then lets go of the lock for every other process too.
+_HELD: dict[tuple[int, int], int] = {}
 
 # How `cancel` finds and runs SLURM's commands: seams the tests replace, so
 # no test needs SLURM or ever reaches a real one.
@@ -263,21 +277,84 @@ def waiting_on(path) -> Iterator[None]:
     killed driver's marker never reads as a live one's, as a pid the system
     has since given another process would.
 
+    This process knows its own markers (`_HELD`): a check from it, or a
+    thread of it, does not ask the lock, which on a filesystem that emulates
+    `flock` with POSIX locks it could not read.
+
     Nothing is held when ``path`` is None (no launch file was written), or
-    when the marker cannot be made or locked (no `fcntl`, as on Windows, or
-    a filesystem without locks): the launch is then read by its jobs alone,
-    as before the marker."""
+    when the marker cannot be made or locked (no `fcntl`, as on Windows, a
+    filesystem without locks, or a lock server that does not answer within
+    `_LOCK_TIMEOUT_S`): the launch is then read by its jobs alone, as before
+    the marker."""
     marker = None if path is None else waiting_path(path)
     fd = None if marker is None else _lock_marker(marker)
+    held = None
+    if fd is not None:
+        info = os.fstat(fd)
+        held = (info.st_dev, info.st_ino)
+        _HELD[held] = os.getpid()
     try:
         yield
     finally:
         if fd is not None:
             # Removed before the lock is released: a reader that opens it in
             # between finds it locked, and the driver does still wait until
-            # this returns.
+            # this returns. Forgotten first: a file made later may take its
+            # inode.
+            _HELD.pop(held, None)
             _unlink_marker(marker)
             os.close(fd)
+
+
+def _flock_within(fd: int, operation: int) -> bool | None:
+    """``fcntl.flock(fd, operation)``, waited on for at most
+    `_LOCK_TIMEOUT_S`: True once it holds the lock (``fd`` stays the
+    caller's), False when it was refused (`BlockingIOError`, under
+    ``LOCK_NB``), None when it has not returned by then. Any other error it
+    raises is raised here.
+
+    The call runs in a thread of its own, since on a network filesystem it
+    can block whatever ``LOCK_NB`` says. Unless it holds the lock, ``fd`` is
+    closed: at once, or by that thread once the call returns, when it has not
+    returned in time or the wait is interrupted (Ctrl-C), so a lock it takes
+    late goes with it."""
+    result: list = []
+    gave_up = threading.Event()
+    guard = threading.Lock()
+
+    def call() -> None:
+        try:
+            fcntl.flock(fd, operation)
+            got: Any = True
+        except BlockingIOError:
+            got = False
+        except BaseException as exc:  # noqa: BLE001 - raised in the waiting thread
+            got = exc
+        with guard:
+            result.append(got)
+            late = gave_up.is_set()
+        if late or got is not True:
+            os.close(fd)
+
+    thread = threading.Thread(target=call, name="mushin-marker-lock", daemon=True)
+    thread.start()
+    try:
+        thread.join(_LOCK_TIMEOUT_S)
+    except BaseException:
+        with guard:
+            if not result:
+                gave_up.set()
+            elif result[0] is True:
+                os.close(fd)
+        raise
+    with guard:
+        if not result:
+            gave_up.set()
+            return None
+    got = result[0]
+    if isinstance(got, BaseException):
+        raise got
+    return got
 
 
 def _lock_marker(marker: Path) -> int | None:
@@ -293,15 +370,22 @@ def _lock_marker(marker: Path) -> int | None:
     try:
         # `flock`, not `lockf`: its lock belongs to this open descriptor, so
         # another descriptor of the file in this same process (a `show`
-        # called while the driver waits) finds it held too.
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        # called while the driver waits) finds it held too, where `flock` is
+        # the system's own (`waiting_on` covers where it is emulated).
+        locked = _flock_within(fd, fcntl.LOCK_EX)
     except BaseException as exc:  # Ctrl-C included: nothing is left behind
-        os.close(fd)
         # Unlocked, it would say nothing: no marker, as on Windows.
         _unlink_marker(marker)
         if not isinstance(exc, OSError):
             raise
         log.debug(f"mushin could not lock the marker {marker} ({exc!r})")
+        return None
+    if not locked:
+        _unlink_marker(marker)
+        log.debug(
+            f"mushin could not lock the marker {marker} within "
+            f"{_LOCK_TIMEOUT_S} s: its filesystem's lock server did not answer"
+        )
         return None
     return fd
 
@@ -318,24 +402,33 @@ def _driver_waits(launch: Launch) -> bool:
     in its wait on the launch's jobs (`waiting_on`). False with no marker
     (none was made, it is removed, or the launch is from before the
     marker), with an unlocked one (its driver was killed), and where the
-    lock cannot be read."""
+    lock cannot be read. A marker this process holds is known here
+    (`_HELD`), without asking its lock. True when the lock does not answer
+    within `_LOCK_TIMEOUT_S` (a network filesystem's lock server that does
+    not answer): the driver may still wait."""
     if fcntl is None:
         return False
+    marker = waiting_path(launch.path)
     try:
-        fd = os.open(waiting_path(launch.path), os.O_RDONLY)
+        info = os.stat(marker)
+    except OSError:
+        return False
+    if _HELD.get((info.st_dev, info.st_ino)) == os.getpid():
+        return True
+    try:
+        fd = os.open(marker, os.O_RDONLY)
     except OSError:
         return False
     try:
         # A shared lock, released at once: taken only to see whether the
         # driver's exclusive one is held.
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
+        locked = _flock_within(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         return False
-    finally:
+    if locked:
         os.close(fd)
-    return False
+        return False
+    return True
 
 
 def read_launches(root) -> tuple[list[Launch], list[Path]]:

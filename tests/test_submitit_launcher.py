@@ -9,6 +9,7 @@ how `run()` chooses it.
 
 import hashlib
 import inspect
+import pickle
 import subprocess
 import sys
 import textwrap
@@ -1523,7 +1524,6 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     cell whose Hydra job raises outside its task, or whose return would not
     load in the driver, is that cell's `_Unreturned`, and the job goes on to
     its next cell; its result stays one the driver can load."""
-    import pickle
     import threading
 
     import cloudpickle
@@ -1547,7 +1547,9 @@ def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     out = _CellGroup(fake)(_cells(1, 2, 3, 4, 5, 6))
     assert fake.calls == [1, 2, 3, 4, 5, 6]
     assert type(out) is _GroupReturns
-    assert {n: out[n] for n in (1, 4, 6)} == {1: "ret1", 4: "ret4", 6: "ret6"}
+    # Each return a pickle of its own, which the driver loads apart.
+    returned = {n: pickle.loads(out[n]) for n in (1, 4, 6)}
+    assert returned == {1: "ret1", 4: "ret4", 6: "ret6"}
     for num, error in [
         (2, "RuntimeError: outside the task"),
         (3, "cannot pickle '_thread.lock' object"),
@@ -1597,7 +1599,7 @@ def test_an_error_between_cells_marks_the_rest_not_run():
     fake = _Cells()
     out = Interrupted(fake)(_cells(1, 2, 3, 4))
     assert fake.calls == [1, 2]
-    assert (out[1], out[2]) == ("ret1", "ret2")
+    assert (pickle.loads(out[1]), pickle.loads(out[2])) == ("ret1", "ret2")
     for num in (3, 4):
         assert isinstance(out[num], _Unreturned) and out[num].why == "not run"
         assert "timed-out too many times" in out[num].text
@@ -1629,7 +1631,8 @@ def test_a_checkpoint_carries_the_finished_cells():
     assert isinstance(delayed, DelayedSubmission) and delayed.args == (cells,)
     del fake.outcomes[2]
     fake.calls.clear()
-    assert delayed.result() == {1: "ret1", 2: "ret2", 3: "ret3"}
+    returned = {n: pickle.loads(data) for n, data in delayed.result().items()}
+    assert returned == {1: "ret1", 2: "ret2", 3: "ret3"}
     assert fake.calls == [2, 3]
 
 
@@ -1675,3 +1678,42 @@ def test_a_job_of_several_cells_is_waited_on_once(launcher):
     ]
     assert "RuntimeError: boom" in str(returns[1][2])
     assert returns[4] == ("dead", 14, lost)
+
+
+def test_a_cell_whose_return_the_driver_cannot_load_is_dead_alone(launcher):
+    """In a job of several cells, a return that loaded in its job but does
+    not load in the driver (a type from a module only the job imports) is
+    that cell's error, read as a one-cell job's result that would not load:
+    the job's other cells take their own returns."""
+    from hydra_plugins.mushin_submitit.launcher import _GroupReturns
+
+    # A pickle naming a module this process cannot import.
+    unloadable = pickle.dumps(_Job("x")).replace(
+        b"test_submitit_launcher", b"no_such_module_here___"
+    )
+    group = _GroupReturns(
+        {10: pickle.dumps("r10"), 11: unloadable, 12: pickle.dumps("r12")}
+    )
+    returns = launcher._wait([_Job(group)] * 3, PARAMS[:3])
+    assert returns[0] == "r10" and returns[2] == "r12"
+    assert returns[1][:2] == ("dead", 11)
+    assert isinstance(returns[1][2], ModuleNotFoundError)
+
+
+def test_collect_refuses_a_group_cell_it_cannot_load(tmp_path):
+    """collect loads each cell's return in a job of several cells before it
+    writes anything, as it loads a one-cell job's result, and names the
+    cell whose return does not load."""
+    import cloudpickle
+
+    from hydra_plugins.mushin_submitit.launcher import _GroupReturns, load_results
+
+    path = tmp_path / "7_0_result.pkl"
+    group = _GroupReturns({3: pickle.dumps("r3"), 4: b"not a pickle"})
+    path.write_bytes(cloudpickle.dumps(("success", group)))
+    paths = type("Paths", (), {"result_pickle": path})
+    job = type("Job", (), {"_sub_jobs": [], "paths": paths})
+    with pytest.raises(RuntimeError, match=r"7_0_result\.pkl \(cell #4\)"):
+        load_results([job])
+    path.write_bytes(cloudpickle.dumps(("success", _GroupReturns({3: b"\x80\x04N."}))))
+    load_results([job])
