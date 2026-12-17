@@ -138,9 +138,9 @@ sweep. Some details:
 - `collect` loads the jobs' submission and result files under
   `<working_dir>/.submitit/` and imports your task's code, as the jobs did:
   keep that folder until you have collected, run `collect` where the code
-  and the types your task returns import as in the jobs, and only on a
-  `working_dir` you trust. A result that does not load stops `collect`, with
-  nothing written.
+  and the types your task returns or raises import as in the jobs, and only
+  on a `working_dir` you trust. A result that does not load stops `collect`,
+  with nothing written.
 - Collect a run in the dir it was submitted in: the run's launch file names
   that dir, so `collect` refuses a copy or a move of it. A `submitit_folder`
   outside the `working_dir` is fine. With a relative `working_dir`, collect

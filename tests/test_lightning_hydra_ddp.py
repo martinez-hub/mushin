@@ -994,13 +994,16 @@ def test_seed_everything_per_rank_seeds_each_rank_by_its_own_rank(monkeypatch, w
     """``seed_everything_per_rank(base)`` seeds each rank with ``base`` plus
     its global rank, called in the task (which the rank HydraDDP starts
     does not run) or in a callback's `setup`; each rank records its seed in
-    the working directory, which is the same on both.
+    the working directory, which is the same on both. The sampler Lightning
+    injects is seeded with ``base`` on both ranks, so they split one
+    shuffle of the data.
 
     Regression: found in an audit of the launchers: called in the task, it
     seeded rank 0 alone, and rank 1 took rank 0's seed from the
     ``PL_GLOBAL_SEED`` it inherits; in the SLURM shell, rank 1 read its
     rank from the ``SLURM_PROCID=0`` it inherits. Both ranks drew one
-    random stream (dropout, augmentation)."""
+    random stream (dropout, augmentation). Then, seeded by rank, each
+    rank's sampler shuffled by its own seed (found by review)."""
     import json
 
     from _ddp_tasks import RecordsItsSeed
@@ -1033,6 +1036,7 @@ def test_seed_everything_per_rank_seeds_each_rank_by_its_own_rank(monkeypatch, w
         for rank in (0, 1)
     }
     assert [seen[rank]["seed"] for rank in (0, 1)] == [1234, 1235]
+    assert [seen[rank]["sampler_seed"] for rank in (0, 1)] == [1234, 1234]
     assert Path(seen[1]["cwd"]).resolve() == Path(seen[0]["cwd"]).resolve()
     recorded = {
         path.name: json.loads(path.read_text(encoding="utf-8"))

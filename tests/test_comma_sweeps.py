@@ -196,16 +196,18 @@ def test_another_sweeper_is_handed_what_ran_before(tmp_path):
     """A sweeper of another plugin writes its jobs its own way, so nothing
     is rewritten for it: it is handed ``choice(...)``, as before, but for
     an axis holding None, which ``choice()`` does not take, which it is
-    handed as a comma sweep of the values as written."""
+    handed as a comma sweep of the values as written. A string such a
+    writer could hand over as another value is refused instead
+    (`test_override_grid.py`), so what it is handed reads back as written."""
     with pytest.MonkeyPatch.context() as m:
         handed = _launched(
             m,
             _Seen(),
-            a=multirun(["true", "it's"]),
+            a=multirun(["x", "y z"]),
             overrides=["hydra/sweeper=local_test"],
         )
-    assert "+a=choice('true','it\\'s')" in handed
-    values = ["1", "true", "null", "it's", "é", "", None]
+    assert "+a=choice('x','y z')" in handed
+    values = ["x", "y z", 1, None]
     with pytest.MonkeyPatch.context() as m:
         handed = _launched(
             m, _Seen(), a=multirun(values), overrides=["hydra/sweeper=local_test"]
@@ -214,6 +216,14 @@ def test_another_sweeper_is_handed_what_ran_before(tmp_path):
     parsed = _PARSER.parse_overrides([sweep])[0]
     got = [v.text if hasattr(v, "text") else v for v in parsed.sweep_iterator()]
     assert got == values
+    with pytest.MonkeyPatch.context() as m, pytest.raises(ValueError) as err:
+        _launched(
+            m,
+            _Seen(),
+            a=multirun(_ONCE_REFUSED),
+            overrides=["hydra/sweeper=local_test"],
+        )
+    assert "'true' would reach the task as True" in str(err.value)
 
 
 # Each misread or unparsed under choice(), and None, which it refused.

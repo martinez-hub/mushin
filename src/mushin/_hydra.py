@@ -31,7 +31,7 @@ import contextlib
 import functools
 import os
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -211,68 +211,263 @@ def job_context() -> JobContext | None:
     return JobContext(HydraConfig.get())
 
 
-@contextlib.contextmanager
-def no_hydra_config() -> Iterator[None]:
-    """No HydraConfig installed while this lasts, as in a process outside
-    any Hydra job, so that Hydra's ``hydra`` resolver (and `job_context`)
-    finds none; the one the process held, if any, is put back after, on an
-    error too.
+def job_snapshot(task_cfg: Any) -> tuple[Any, dict[str, str]] | None:
+    """The snapshot Hydra's ``run_job`` wrote for the job this process runs,
+    whose task config is ``task_cfg`` (the config ``run_job`` passed the
+    task): the job's ``hydra.output_subdir``, the folder below its dir that
+    holds it, and the text of each file by what it holds (``config``,
+    ``hydra``, ``overrides``), made as ``run_job``'s ``_save_config`` makes
+    them on Hydra 1.3 and 1.4: ``OmegaConf.to_yaml`` of the task config, of
+    the installed HydraConfig (on 1.4 with its ``hydra.job.env_set``
+    resolved, as ``run_job`` leaves it installed) and of its
+    ``hydra.overrides.task``. None outside a Hydra job, or where
+    ``hydra.output_subdir`` is None: the job wrote no snapshot.
 
-    For a reader of a job's config outside that job (the driver, a reload):
-    a ``${hydra:...}`` there means the job's HydraConfig, which only the job
-    had, so it must fail to resolve rather than read the process's. Inside a
-    ``@hydra.main`` app's body that is the app's own, and a node resolved
-    against it named a cell by the app's output dir, not its job's (#450).
-    The config the singleton holds is set aside, as `callers_hydra_state`
-    sets it aside for a launch."""
-    from hydra.core.hydra_config import HydraConfig
-
-    hydra_config = HydraConfig.instance()
-    callers_cfg = hydra_config.cfg
-    hydra_config.cfg = None
-    try:
-        yield
-    finally:
-        hydra_config.cfg = callers_cfg
-
-
-@contextlib.contextmanager
-def job_hydra_config(record: Any) -> Iterator[None]:
-    """The HydraConfig a job ran under, as its own snapshot records it,
-    installed while this lasts, so that Hydra's ``hydra`` resolver reads
-    the job's values (``${hydra:runtime.output_dir}``, its own dir) as the
-    job read them; the one the process held, if any, is put back after, on
-    an error too. ``record`` is the job's ``hydra.yaml`` as
-    `_hydra_yaml.load_hydra_record` reads it (a parsed tree, or a config),
-    which holds the ``hydra`` node; None installs none (`no_hydra_config`).
-
-    For a reader of a job's config outside that job whose record of the
-    values the job received is lost (#465): the snapshot is then the only
-    witness of what the job's config resolved to, and resolving against no
-    HydraConfig, or the reading process's, names the cell by a value its
-    job never had. Set as the singleton's config, as `no_hydra_config`
-    clears it, not through Hydra's ``set_config``, which takes only a
-    structured ``HydraConf`` (the record, read back, is plain) and makes
-    the node it is given read-only (the record is copied, so the caller's
-    is left as it was). A node of the record that is itself an
-    interpolation (``${now:...}`` in ``hydra.run.dir``) resolves in the
-    reader, as does any interpolation of the job's config the reader
-    resolves (``${oc.env:...}``)."""
-    if record is None:
-        with no_hydra_config():
-            yield
-        return
+    Read from the installed HydraConfig, as `job_context` reads the job:
+    the snapshot is its config as written."""
     from hydra.core.hydra_config import HydraConfig
     from omegaconf import OmegaConf
 
-    cfg = OmegaConf.create(record)
-    hydra_config = HydraConfig.instance()
-    callers_cfg = hydra_config.cfg
-    hydra_config.cfg = cfg
+    hydra_cfg = HydraConfig.instance().cfg
+    if hydra_cfg is None or hydra_cfg.hydra.output_subdir is None:
+        return None
+    return (
+        hydra_cfg.hydra.output_subdir,
+        {
+            "config": OmegaConf.to_yaml(task_cfg),
+            "hydra": OmegaConf.to_yaml(hydra_cfg),
+            "overrides": OmegaConf.to_yaml(hydra_cfg.hydra.overrides.task),
+        },
+    )
+
+
+@contextlib.contextmanager
+def read_as_job(cfg: Any, record: Any = None) -> Iterator[Any]:
+    """``cfg``, a job's config, as a reader outside that job reads it (the
+    driver, a reload, `show`): each ``${hydra:...}`` in it reads the job's
+    own HydraConfig, as ``record`` holds it, the job's ``hydra.yaml`` as
+    `_hydra_yaml.load_hydra_record` reads it (a parsed tree, or a config),
+    so the reader resolves a node as its job did (its own dir for
+    ``${hydra:runtime.output_dir}``); with ``record`` None, it fails to
+    resolve, as in a process outside any job. Yields ``cfg`` itself where
+    nothing in it calls Hydra's ``hydra`` resolver, else a copy that calls
+    `_JOB_HYDRA_RESOLVER` in its place (`_hydra_calls_renamed`), registered
+    while this lasts. ``cfg`` itself is left as it was.
+
+    For a reader of a job's config the job's HydraConfig is not the
+    process's: none in the driver or a reload, and inside a ``@hydra.main``
+    app's body the app's own, against which a node named its cell by the
+    app's output dir (#450). Where the record of the value the job received
+    is lost, its snapshot is the only witness of it (#465). The process's
+    HydraConfig is neither read nor set: this read swapped it once, and a
+    job running in another thread meanwhile (a sweep in one thread, `show`
+    polling it from another) read the reader's record, or none, as its own
+    context (`job_context`), and its config's ``${hydra:...}`` too. A
+    ``${hydra:...}`` whose resolver name is itself an interpolation
+    (``${${name}:x}``) is not renamed, and reads the process's; so does a
+    resolver of the caller's own that reads ``HydraConfig``. A node of the
+    record that is itself an interpolation resolves in the reader: a
+    ``${hydra:...}`` there reads the record, as the job's HydraConfig read
+    itself, and any other (``${now:...}`` in ``hydra.run.dir``) resolves as
+    it would anywhere, as does any interpolation of the job's config the
+    reader resolves (``${oc.env:...}``). A string that writes a container
+    out as its text holds the copy's name for a call in it: a value read
+    from the copy goes through `as_job_wrote`, which names it ``hydra``
+    again, as the job wrote it."""
+    renamed = _hydra_calls_renamed(cfg)
+    if renamed is None:
+        yield cfg
+        return
+    _hold_job_hydra_resolver()
+    outer = getattr(_job_hydra_reads, "held", None)
+    _job_hydra_reads.held = _Held(record)
     try:
-        yield
+        yield renamed
     finally:
-        hydra_config.cfg = callers_cfg
+        _job_hydra_reads.held = outer
+        _release_job_hydra_resolver()
+
+
+#: The resolver `read_as_job`'s copy of a job's config calls in place of
+#: Hydra's ``hydra`` resolver, registered while a read holds it. A name no
+#: config holds: Hydra registers its own resolvers without a namespace.
+_JOB_HYDRA_RESOLVER = "mushin.job_hydra"
+
+
+class _Held:
+    """The record a `read_as_job` holds for `_job_hydra`, with its config
+    made from it once, at its first ``${hydra:...}``."""
+
+    __slots__ = ("cfg", "record")
+
+    def __init__(self, record: Any) -> None:
+        self.record = record
+        self.cfg: Any = None
+
+
+#: The record of the `read_as_job` this thread is inside, as ``held``: one
+#: per thread, so a read in one thread never gives another thread's read its
+#: record. A read holds no ``await``, so no other task of an event loop
+#: reads in its thread while it lasts.
+_job_hydra_reads = threading.local()
+
+
+def _job_hydra(path: str) -> Any:
+    """The resolver of `_JOB_HYDRA_RESOLVER`: Hydra's own ``hydra``
+    resolver (``OmegaConf.select(HydraConfig.get(), path)``,
+    ``hydra/core/utils.py``'s ``setup_globals``), reading the record the
+    `read_as_job` it is called in holds, and raising where it holds none,
+    as Hydra's does where no HydraConfig is set. At module level, so that it
+    pickles by reference while registered, as `_no_text` does."""
+    from omegaconf import OmegaConf
+
+    held = getattr(_job_hydra_reads, "held", None)
+    if held is None or held.record is None:
+        raise ValueError("HydraConfig was not set")
+    if held.cfg is None:
+        record = OmegaConf.create(held.record)
+        # A call in the record itself (`hydra.run.dir:
+        # ${hydra:runtime.cwd}/runs`) reads the record too, as the job's
+        # HydraConfig read itself; left as Hydra's, it read the process's.
+        held.cfg = _hydra_calls_renamed(record) or record
+    return OmegaConf.select(held.cfg.hydra, path)
+
+
+#: How many `read_as_job` reads hold `_JOB_HYDRA_RESOLVER` now, and the lock
+#: under which a read registers and clears it, as for `_MARK_RESOLVER`.
+_job_hydra_holders = 0
+_JOB_HYDRA_LOCK = threading.Lock()
+
+
+def _hold_job_hydra_resolver() -> None:
+    """Register `_JOB_HYDRA_RESOLVER` unless a read holds it already, and
+    count this read among its holders."""
+    global _job_hydra_holders
+    with _JOB_HYDRA_LOCK:
+        if not _job_hydra_holders:
+            _register_resolver(_JOB_HYDRA_RESOLVER, _job_hydra)
+        _job_hydra_holders += 1
+
+
+def _release_job_hydra_resolver() -> None:
+    """Count this read out of `_JOB_HYDRA_RESOLVER`'s holders, and clear it
+    once none is left."""
+    global _job_hydra_holders
+    from omegaconf import OmegaConf
+
+    with _JOB_HYDRA_LOCK:
+        _job_hydra_holders -= 1
+        if not _job_hydra_holders:
+            OmegaConf.clear_resolver(_JOB_HYDRA_RESOLVER)
+
+
+def _hydra_calls_renamed(cfg: Any) -> Any:
+    """A copy of the config ``cfg`` in which each call of Hydra's ``hydra``
+    resolver calls `_JOB_HYDRA_RESOLVER` instead, with the same arguments,
+    or None where ``cfg`` holds none (`_renamed_hydra_calls`). Copied whole,
+    as a node may read another (``${paths.out}``) that calls it, with its
+    types and flags; each string written back in place of its own, under
+    its container's ``read_write``."""
+    import copy
+
+    from omegaconf import OmegaConf, read_write
+
+    if not OmegaConf.is_config(cfg):
+        return None
+    raw = OmegaConf.to_container(cfg, resolve=False)
+    found: list[tuple[list[Any], str]] = []
+    stack: list[tuple[list[Any], Any]] = [([], raw)]
+    while stack:
+        path, node = stack.pop()
+        items = node.items() if isinstance(node, dict) else enumerate(node)
+        for key, value in items:
+            # A tuple too: OmegaConf 2.4's TupleConfig gives one back.
+            if isinstance(value, (dict, list, tuple)):
+                stack.append(([*path, key], value))
+            elif isinstance(value, str):
+                renamed = _renamed_hydra_calls(value)
+                if renamed is not None:
+                    found.append(([*path, key], renamed))
+    if not found:
+        return None
+    job = copy.deepcopy(cfg)
+    for path, text in found:
+        parent = job
+        for key in path[:-1]:
+            parent = parent[key]
+        with read_write(parent):
+            _set_resolved(parent, path[-1], text)
+    return job
+
+
+@functools.lru_cache(maxsize=4096)
+def _renamed_hydra_calls(text: str) -> str | None:
+    """``text``, a string a config holds, with the name of each call of
+    Hydra's ``hydra`` resolver in it (``${hydra:runtime.output_dir}``, one
+    nested in another's argument too) written `_JOB_HYDRA_RESOLVER`; None
+    where it calls none, or does not parse (resolving it fails as it
+    would). Found by OmegaConf's own parser, as OmegaConf reads the string
+    when it resolves it, so an escaped ``\\${hydra:x}``, which is text, is
+    left as it is, and a call written with spaces (``${ hydra : x}``) is
+    found."""
+    if "${" not in text or "hydra" not in text:
+        return None
+    from omegaconf.errors import GrammarParseError
+    from omegaconf.grammar.gen.OmegaConfGrammarParser import OmegaConfGrammarParser
+    from omegaconf.grammar_parser import parse
+
+    try:
+        tree = parse(text)
+    except GrammarParseError:
+        return None
+    spans = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if (
+            isinstance(node, OmegaConfGrammarParser.ResolverNameContext)
+            and not node.interpolation()
+            and node.getText() == "hydra"
+        ):
+            spans.append((node.start.start, node.stop.stop))
+        stack.extend(getattr(node, "children", None) or [])
+    if not spans:
+        return None
+    # From the end, so each span's offsets still hold when it is replaced.
+    for start, stop in sorted(spans, reverse=True):
+        text = text[:start] + _JOB_HYDRA_RESOLVER + text[stop + 1 :]
+    return text
+
+
+#: A call `_renamed_hydra_calls` renamed, as text: the name between the
+#: ``${`` and the ``:`` that OmegaConf's grammar lets spaces surround.
+_RENAMED_CALL = r"(\$\{\s*)" + _JOB_HYDRA_RESOLVER.replace(".", r"\.") + r"(\s*:)"
+
+
+def as_job_wrote(value: Any) -> Any:
+    """``value``, read from `read_as_job`'s copy of a job's config and
+    resolved, as its job resolved it: each call of `_JOB_HYDRA_RESOLVER` a
+    string of it holds named ``hydra`` again, in a dict, list or tuple too.
+    A string holds one where it wrote a container out as its text, which
+    OmegaConf writes as the container holds it, its calls unresolved
+    (``label: '<${paths}>'`` with ``paths: {out: ${hydra:job.num}}`` is
+    ``<{'out': '${hydra:job.num}'}>`` in its job), so a reader of the copy
+    read the name the copy gives the call. No config holds that name
+    (`_JOB_HYDRA_RESOLVER`), so a call of it in such a string is one the
+    copy renamed."""
+    if isinstance(value, str):
+        if _JOB_HYDRA_RESOLVER not in value:
+            return value
+        import re
+
+        return re.sub(_RENAMED_CALL, r"\1hydra\2", value)
+    if isinstance(value, dict):
+        return {key: as_job_wrote(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [as_job_wrote(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(as_job_wrote(item) for item in value)
+    return value
 
 
 def subdir_depth(hydra: Any) -> int:
@@ -285,11 +480,16 @@ def subdir_depth(hydra: Any) -> int:
     job's live config does, while a launched job's detached config cannot
     resolve the job's own keys (``${a}``), so there the unresolved text is
     counted instead. Climbing from a job dir needs no read of
-    ``hydra.sweep.dir``, whose default holds a ``${now:...}``."""
+    ``hydra.sweep.dir``, whose default holds a ``${now:...}``.
+
+    The resolved subdir is counted as the file system resolves it, each
+    ``..`` taking back the part before it: a swept value ``a/b/..`` under
+    ``${hydra:job.override_dirname}`` puts its job one level down, not three,
+    and counted as written, a job climbed past its sweep root."""
     from pathlib import Path
 
     try:
-        return max(len(Path(str(hydra.sweep.subdir)).parts), 1)
+        return max(len(Path(os.path.normpath(str(hydra.sweep.subdir))).parts), 1)
     except Exception:  # noqa: BLE001 - not resolvable here: count the text
         pass
     try:
@@ -323,7 +523,14 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
 
     A dataclass config (a type or an instance, as ``builds`` makes) becomes
     a structured config that may hold any object: Hydra 1.4 stopped allowing
-    objects in one by default (hydra-zen#911). On Hydra 1.4, which checks
+    objects in one by default (hydra-zen#911). So does a plain dict or list,
+    as Hydra 1.3 built one: Hydra 1.4 refuses one holding an object (a
+    function, an instance) the way it refuses such a dataclass, so a task
+    whose default is a list of functions ran on 1.3 and failed on 1.4. Each
+    ``_target_`` in it given as an object is first written as its import
+    path, as both Hydras write it before they build the config
+    (`_targets_as_paths`): built as it is, a dataclass target would become a
+    config itself, not a callable. On Hydra 1.4, which checks
     each target against an execution whitelist and warns of one
     instantiated under none (Hydra 1.5 refuses it), the whitelist active
     here (``hydra.utils.execution_whitelist``; in a job, the one the caller
@@ -347,7 +554,40 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
         from omegaconf import OmegaConf
 
         config = OmegaConf.structured(config, flags={"allow_objects": True})
+    elif isinstance(config, (dict, list)):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.create(
+            _targets_as_paths(config), flags={"allow_objects": True}
+        )
     return hydra.utils.instantiate(config, *args, **kwargs)
+
+
+def _targets_as_paths(value: Any) -> Any:
+    """``value``, a plain dict or list, with each ``_target_`` in a plain
+    dict, at any depth through plain dicts and lists, that is a callable
+    written as its import path (``module.qualname``), and every other value
+    as it is.
+
+    Hydra 1.3 and 1.4 rewrite a plain container's targets this way before
+    they build the container into a config (``_convert_target_to_string``),
+    and `instantiate` now builds the config itself, allowing objects, so it
+    rewrites them first: a dataclass target, built into a config as it is,
+    becomes a structured node, and Hydra refuses it as no callable. A
+    dataclass instance in the container is a config of its own, which
+    neither Hydra looks into here, so neither does this."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                f"{item.__module__}.{item.__qualname__}"
+                if key == "_target_" and callable(item)
+                else _targets_as_paths(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_targets_as_paths(item) for item in value]
+    return value
 
 
 def resolve_in_place(cfg: Any) -> None:
@@ -1174,6 +1414,7 @@ def launch(
     config_name: str,
     job_name: str,
     with_log_configuration: bool,
+    check_dirs: Callable[[JobDirs], None] | None = None,
 ) -> Any:
     """Run ``task_function`` over the sweep ``overrides`` describe, on
     ``config``, as ``python app.py --multirun <overrides>`` would: Hydra's own
@@ -1191,7 +1432,11 @@ def launch(
     what it gives), and it calls the
     callbacks' ``on_multirun_end`` even when a job raises. ``Hydra.multirun``
     is internal, but takes the same arguments in every Hydra mushin supports
-    (1.3.7 to 1.4)."""
+    (1.3.7 to 1.4).
+
+    ``check_dirs``, given, is handed where the jobs will run (`job_dirs`)
+    once the sweep's config is composed, before any job runs, and may
+    raise to refuse the launch (`_reading_the_sweep_config`)."""
     import dataclasses
 
     # A dataclass config can come back from a sweep emptied: cloudpickle
@@ -1221,7 +1466,7 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        with _reading_the_sweep_config(hydra, launch_logging):
+        with _reading_the_sweep_config(hydra, launch_logging, check_dirs):
             jobs = hydra.multirun(
                 config_name=config_name,
                 task_function=task_function,
@@ -1944,13 +2189,315 @@ def refuse_adaptive_sweeper(cfg: Any) -> None:
     )
 
 
+def refuse_sweeper_params(cfg: Any) -> None:
+    """Raise when the sweep's config ``cfg`` sweeps a key through
+    ``hydra.sweeper.params``, Hydra's own way to write a sweep into a config
+    (a primary config's ``hydra: sweeper: params: {a: 3,4}``, or a
+    ``hydra/sweeper`` option holding it): the basic sweeper launches each of
+    its values, beside the overrides' axes. mushin reads a sweep's grid from
+    its overrides (``hydra.overrides.task``, multirun.yaml's for a reader of
+    its dir), which do not hold such an axis, so the values of each of its
+    cells shared one cell of the dataset, its reload and `show`, which kept
+    one value's result (``a: '3,4'`` beside ``b=1,2`` ran 4 jobs, and the
+    dataset held 2 cells, a=3's lost), and `show` counted 2 cells done.
+    Read off the composed config, before any job runs, as
+    `refuse_adaptive_sweeper` reads it; a key it sets to one value is a
+    fixed override, which every reader takes from the job's own config, and
+    is left to run. So is a key the sweep's overrides set too (``a: 3,4``
+    beside ``a=multirun([5, 6])``, or ``a=5``): the basic sweeper reads its
+    ``params`` first and then the overrides, each in place of the one
+    before it of the same key (`BasicSweeper.split_arguments`), so the
+    override's values are the ones it launches, and the ones mushin reads.
+    Of the same key as Hydra keys them (``get_key_element``): ``+a`` is
+    not ``a``, and both are launched."""
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.errors import OverrideParseException
+    from omegaconf import OmegaConf
+
+    params = OmegaConf.select(cfg, "hydra.sweeper.params", default=None)
+    if not OmegaConf.is_dict(params) or not params:
+        return
+    parser = OverridesParser.create()
+    # The keys the sweep's overrides set, as `Hydra.multirun` hands them to
+    # its sweeper (``hydra.overrides.task``, unresolved); one Hydra cannot
+    # parse fails there, with Hydra's error.
+    task = OmegaConf.select(cfg, "hydra.overrides.task", default=None)
+    overridden = set()
+    for text in (
+        OmegaConf.to_container(task, resolve=False) if OmegaConf.is_list(task) else ()
+    ):
+        try:
+            parsed = parser.parse_overrides([str(text)])
+        except OverrideParseException:
+            continue
+        overridden.update(override.get_key_element() for override in parsed)
+    swept = []
+    # Written as the basic sweeper writes them for its parser
+    # (``BasicSweeper._parse_config``), read unresolved: a value Hydra
+    # cannot parse fails there, with Hydra's error.
+    for key, value in OmegaConf.to_container(params, resolve=False).items():
+        text = f"{key}={value}"
+        try:
+            (override,) = parser.parse_overrides([text])
+        except OverrideParseException:
+            continue
+        if override.is_sweep_override() and (
+            override.get_key_element() not in overridden
+        ):
+            swept.append(text)
+    if not swept:
+        return
+    keys = ", ".join(f"`{text.split('=', 1)[0]}`" for text in swept)
+    raise ValueError(
+        f"run() cannot sweep {keys} through `hydra.sweeper.params` "
+        f"({', '.join(repr(text) for text in swept)}): it reads a sweep's grid "
+        "from its overrides, so the values of each of its cells would share "
+        "one cell of the dataset, its reload and `show`, and every result "
+        "but one value's would be lost. Sweep it as a keyword of run() "
+        "(`a=multirun([3, 4])`) or in `overrides=`, and leave "
+        "`hydra.sweeper.params` empty."
+    )
+
+
+#: Hydra's own ``hydra.sweep.subdir``: each job's number names its dir, so
+#: no two jobs of a sweep share one, and each is one level below its root.
+DEFAULT_SUBDIR = "${hydra.job.num}"
+
+#: Hydra's basic launcher, as a config's ``hydra.launcher._target_`` names
+#: it: it runs each job in the driver's own process, so a job's dir
+#: resolves there as it does in the driver. Every other launcher (mushin's
+#: submitit launchers, joblib, ray, rq) runs it in a process of its own.
+BASIC_LAUNCHER = "hydra._internal.core_plugins.basic_launcher.BasicLauncher"
+
+#: The resolvers a job's dir may read and still resolve in the driver as in
+#: the job's own process: Hydra's ``hydra`` (the job's config, which the
+#: driver composes as the job does, but for the fields `_SET_IN_THE_JOB`
+#: names), ``now`` (cached in the sweep's config, whose cache each job's
+#: config copies) and Hydra 1.4's ``hydra_override_dirname`` (the job's
+#: task overrides, but for those holding an interpolation, which it
+#: resolves, or an ``element_resolver``, which it calls).
+_READ_ALIKE = frozenset({"hydra", "now", "hydra_override_dirname"})
+
+#: The fields of a job's ``hydra`` node its own process sets: the job's id
+#: (the scheduler's, which the driver cannot know: it numbers the jobs, as
+#: the basic launcher does) and where the job composes its config and runs.
+_SET_IN_THE_JOB = frozenset(
+    {
+        ("hydra", "job", "id"),
+        ("hydra", "runtime", "cwd"),
+        ("hydra", "runtime", "output_dir"),
+    }
+)
+
+
+def reads_job_process(job: Any) -> bool:
+    """Whether the dir of the job whose config the driver composed as
+    ``job`` (``hydra.sweep.dir`` and ``hydra.sweep.subdir``) may resolve
+    otherwise in the job's own process than in the driver: through a
+    resolver `_READ_ALIKE` does not name, a field of the ``hydra`` node
+    `_SET_IN_THE_JOB` names, or a node either reaches, followed through the
+    config as written (``OmegaConf.to_container(job, resolve=False)``) to
+    what its value reads in turn, a relative one from the node that holds
+    it. Anything the walk cannot follow may: a key read through an
+    interpolation or an index, one the config does not hold, a value the
+    grammar does not parse, an argument to ``hydra`` that is not a plain
+    key. Nothing is resolved, so no resolver of the user's runs here."""
+    import re
+
+    from omegaconf import OmegaConf
+    from omegaconf.errors import GrammarParseError
+    from omegaconf.grammar.gen.OmegaConfGrammarParser import OmegaConfGrammarParser
+    from omegaconf.grammar_parser import parse
+
+    tree = OmegaConf.to_container(job, resolve=False)
+
+    def raw(path: tuple[str, ...]) -> Any:
+        node: Any = tree
+        for part in path:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                raise KeyError(path)
+        return node
+
+    try:
+        task_overrides = raw(("hydra", "overrides", "task"))
+    except KeyError:
+        return True
+    pending = [("hydra", "sweep", "dir"), ("hydra", "sweep", "subdir")]
+    seen: set[tuple[str, ...]] = set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        if path in _SET_IN_THE_JOB:
+            return True
+        try:
+            value = raw(path)
+        except KeyError:
+            return True
+        if isinstance(value, dict):
+            pending.extend((*path, str(key)) for key in value)
+            continue
+        if isinstance(value, list):
+            pending.extend((*path, str(i)) for i in range(len(value)))
+            continue
+        if not isinstance(value, str) or "${" not in value:
+            continue
+        try:
+            contexts = [parse(value)]
+        except GrammarParseError:
+            return True
+        while contexts:
+            context = contexts.pop()
+            contexts.extend(getattr(context, "getChildren", lambda: ())())
+            if isinstance(context, OmegaConfGrammarParser.InterpolationResolverContext):
+                name = context.resolverName().getText()
+                if name not in _READ_ALIKE:
+                    return True
+                args = context.sequence()
+                arg = "" if args is None else args.getText().strip()
+                if name == "hydra":
+                    if not re.fullmatch(r"[\w/-]+(\.[\w/-]+)*", arg):
+                        return True
+                    pending.append(("hydra", *arg.split(".")))
+                elif name == "hydra_override_dirname":
+                    if "element_resolver" in arg or any(
+                        "${" in str(override) for override in task_overrides
+                    ):
+                        return True
+                    pending.append(("hydra", "job", "config", "override_dirname"))
+            elif isinstance(context, OmegaConfGrammarParser.InterpolationNodeContext):
+                key = "".join(
+                    part.getText() for part in list(context.getChildren())[1:-1]
+                )
+                dots = len(key) - len(key.lstrip("."))
+                parts = tuple(key[dots:].split(".")) if key[dots:] else ()
+                if "${" in key or "[" in key or "" in parts or dots > len(path):
+                    return True
+                pending.append((*path[: len(path) - dots], *parts) if dots else parts)
+    return False
+
+
+class JobDirs(NamedTuple):
+    """Where the jobs of a sweep run, as `job_dirs` finds it."""
+
+    #: ``hydra.sweep.subdir``, as written.
+    subdir: str
+    #: The sweep's dir, ``hydra.sweep.dir``, absolute.
+    root: str
+    #: Each job's overrides, as its sweeper writes them, and its dir, as
+    #: ``run_job`` makes ``hydra.runtime.output_dir`` of it: absolute, each
+    #: ``..`` and doubled separator folded away.
+    jobs: list[tuple[list[str], str]]
+
+
+def job_dirs(hydra: Any, cfg: Any) -> JobDirs | None:
+    """Each job's dir in the sweep whose config ``Hydra.multirun`` has
+    composed as ``cfg``, with ``hydra`` the Hydra that composed it, before
+    it builds the sweeper: its jobs listed as Hydra's basic sweeper lists
+    them (``split_arguments``, over ``hydra.sweeper.params`` and the task's
+    overrides), each job's config composed and numbered as the basic
+    launcher composes and numbers it (``load_sweep_config``), and its dir
+    resolved as ``run_job`` resolves it, with that config installed as the
+    HydraConfig: ``hydra.sweep.dir`` joined with ``hydra.sweep.subdir``,
+    made absolute. The sweep's own dir is resolved first, so a
+    ``${now:...}`` there holds one time in every job, as the jobs take it
+    from the sweep config's cache. ``cfg`` is left as it was.
+
+    None where the subdir is Hydra's own (`DEFAULT_SUBDIR`), which no two
+    jobs share: a compose per job costs what the sweeper's own check of
+    each job's config costs, again. None under another sweeper too, whose
+    jobs are not known before it runs them.
+
+    Under Hydra's basic launcher (`BASIC_LAUNCHER`) each job runs in this
+    process, so its dir is what it resolves to here, and what composing a
+    job or resolving its dir raises is raised, as the launch would raise it
+    once the jobs before it had run. Under any other, a job resolves its
+    dir in a process of its own, so this tells only where it would resolve
+    alike: None where a job's dir may read that process (`reads_job_process`,
+    checked before it is resolved, so no resolver of the user's runs here
+    for it) or does not resolve here (an environment variable the job's
+    process alone sets), for the job to resolve. The HydraConfig the process
+    held is put back after, on an error too."""
+    import copy
+
+    from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.errors import HydraException
+    from omegaconf import OmegaConf, open_dict
+    from omegaconf.errors import OmegaConfBaseException
+
+    if OmegaConf.select(cfg, "hydra.sweeper._target_") != BASIC_SWEEPER:
+        return None
+    subdir = OmegaConf.to_container(cfg.hydra.sweep, resolve=False).get("subdir")
+    if subdir == DEFAULT_SUBDIR:
+        return None
+    loader = hydra.config_loader
+    params = OmegaConf.select(cfg, "hydra.sweeper.params")
+    arguments = [
+        f"{key}={value}"
+        for key, value in (
+            {} if params is None else OmegaConf.to_container(params, resolve=True)
+        ).items()
+    ]
+    arguments += OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
+    parsed = OverridesParser.create(config_loader=loader).parse_overrides(arguments)
+    (listed,) = BasicSweeper.split_arguments(parsed, None)
+    # The sweep's config is installed as Hydra 1.4's multirun installs it
+    # for its sweeper and launcher, but a copy: Hydra's `set_config` makes
+    # the ``hydra`` node it is given read-only, and 1.4's multirun writes
+    # ``hydra.mode`` into the config it composed once this has read it. The
+    # copy holds the config's resolver cache, which each job's config takes
+    # (`load_sweep_config`), as the jobs of the launch take the config's.
+    sweep = copy.deepcopy(cfg)
+    in_process = OmegaConf.select(cfg, "hydra.launcher._target_") == BASIC_LAUNCHER
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    try:
+        hydra_config.set_config(sweep)
+        root = os.path.abspath(str(OmegaConf.select(sweep, "hydra.sweep.dir")))
+        jobs = []
+        for num, overrides in enumerate(listed):
+            job = loader.load_sweep_config(sweep, list(overrides))
+            with open_dict(job):
+                job.hydra.job.id = str(num)
+                job.hydra.job.num = num
+            if not in_process and reads_job_process(job):
+                return None
+            hydra_config.set_config(job)
+            where = os.path.join(
+                str(OmegaConf.select(job, "hydra.sweep.dir")),
+                str(OmegaConf.select(job, "hydra.sweep.subdir")),
+            )
+            jobs.append((list(overrides), os.path.abspath(where)))
+    except (HydraException, OmegaConfBaseException):
+        if in_process:
+            raise
+        return None
+    finally:
+        hydra_config.cfg = callers_cfg
+    return JobDirs(str(subdir), root, jobs)
+
+
 @contextlib.contextmanager
-def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
+def _reading_the_sweep_config(
+    hydra: Any,
+    noted: LaunchLogging,
+    check_dirs: Callable[[JobDirs], None] | None = None,
+) -> Iterator[None]:
     """``hydra`` (the Hydra `initialized` made) reading the sweep's config
     as ``Hydra.multirun`` composes it, before it builds the sweeper: noting
     in ``noted`` what that config's logging configures (`LaunchLogging.note`),
     for `_callers_logging` to leave as new loggers once the launch is over,
-    and refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`).
+    refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`) or a
+    sweep it cannot read (`refuse_sweeper_params`), and handing
+    ``check_dirs`` where its jobs will run (`job_dirs`), to refuse a layout
+    before any job runs.
 
     Read off the config ``multirun`` composes, through its own
     ``compose_config``, rather than composed a second time, which would
@@ -1959,7 +2506,13 @@ def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None
     sends Hydra's state to its jobs (joblib's) then sends this Hydra as it
     was made. A Hydra whose multirun composed some other way would note
     nothing, and leave such a logger as the launch set it;
-    tests/test_regressions_launchers_misc.py fails on it."""
+    tests/test_regressions_launchers_misc.py fails on it.
+
+    Under Hydra's basic launcher, a job whose config does not compose, or
+    whose dir does not resolve (an unset environment variable), fails the
+    launch with Hydra's or OmegaConf's own error before any job runs, as
+    the launch would fail on it once the jobs before it had run. Under
+    another launcher it is left to its job (`job_dirs`)."""
     compose = hydra.compose_config
 
     def compose_reading(*args: Any, **kwargs: Any) -> Any:
@@ -1967,6 +2520,11 @@ def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None
         cfg = compose(*args, **kwargs)
         noted.note(cfg)
         refuse_adaptive_sweeper(cfg)
+        refuse_sweeper_params(cfg)
+        if check_dirs is not None:
+            dirs = job_dirs(hydra, cfg)
+            if dirs is not None:
+                check_dirs(dirs)
         return cfg
 
     hydra.compose_config = compose_reading

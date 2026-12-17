@@ -575,21 +575,38 @@ def _rank_task(seed):
             "nothing",
             "an earlier attempt",
             "and its checkpoint",
-            "and its checkpoint, under another config",
+            "and another config's checkpoint",
         ]
     ),
+    code=st.booleans(),
 )
 # The reported case: the second task read the first's 'running' record and
 # counted it as a prior attempt.
-@example(when=["during"], requeued=False, before="nothing")
-@example(when=["after", "before", "during"], requeued=True, before="and its checkpoint")
-# A task that started before the first, in a cell whose record is its own
-# under another config, with that config's checkpoint.
+@example(when=["during"], requeued=False, before="nothing", code=True)
 @example(
-    when=["before"], requeued=False, before="and its checkpoint, under another config"
+    when=["after", "before", "during"],
+    requeued=True,
+    before="and its checkpoint",
+    code=True,
+)
+# A task that started before the first, over a record of another config with
+# that config's checkpoint, which the first task's record marks foreign
+# (#391); and one over a checkpoint of a run this one cannot show is of its
+# task code.
+@example(
+    when=["before"], requeued=False, before="and another config's checkpoint", code=True
+)
+@example(
+    when=["after", "before", "during"],
+    requeued=True,
+    before="and another config's checkpoint",
+    code=True,
+)
+@example(
+    when=["before", "after"], requeued=False, before="and its checkpoint", code=False
 )
 def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided(
-    tmp_path, outside_hydra, monkeypatch, when, requeued, before
+    tmp_path, outside_hydra, monkeypatch, when, requeued, before, code
 ):
     """In a job of 2 to 4 tasks, whether each other task reaches the cell
     before the first task (global rank 0) writes 'running' (it waits for
@@ -598,15 +615,21 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     rises by exactly one per attempt of the job (a SLURM requeue, which
     keeps the job's id, is another); and only the first task writes the
     cell's records and result, so the final record and metrics are its own.
-    A checkpoint another config left goes to none of them.
+    The checkpoint an earlier run left is every task's when that run's
+    record shows nothing else (``code``: the run has its task's fingerprint,
+    as `run()` gives one for a task with source), and no task's when it is
+    of another config, or this run has no task fingerprint to show it is of
+    this code, which the first task warns of (the earlier run had its task's
+    fingerprint).
 
     Regression: none released; found by CI's comparison of a waited and a
     collected run: each task counted its attempt, and decided whether it
     resumed, over whatever record it found, its sibling's 'running' one
-    included. Regression: found in an audit of resume: a task that started
-    before the first decided from the prior record, which the first task's
-    record then marked another config's, and resumed from that config's
-    checkpoint while the first task started afresh."""
+    included. Then a task that read the cell's record before the first task
+    wrote decided from the record that one replaces, and was handed a
+    checkpoint the first task's record marks foreign (#391), or took an
+    attempt the first task did not; such a task now waits for the first
+    task's record (found in an audit of resume)."""
     from omegaconf import OmegaConf
 
     import mushin._resume as resume
@@ -619,7 +642,6 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     cell = _fresh(tmp_path) / "0"
     cell.mkdir()
     prior_attempt = 0
-    another = before == "and its checkpoint, under another config"
     if before != "nothing":
         resume.write_cell_status(
             cell,
@@ -627,10 +649,13 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
             combo={"seed": 0},
             attempt=3,
             run_id="earlier",
-            **({"config_hash": "another config"} if another else {}),
+            config_hash="another" if "another config" in before else None,
+            # The earlier run had its task's source: a run without it
+            # (``code`` False) cannot show its checkpoint is of this code.
+            code_hash="0123456789abcdef",
         )
         prior_attempt = 3
-    if before.startswith("and its checkpoint"):
+    if before.endswith("checkpoint"):
         (cell / "last.ckpt").write_text("weights")
     runner = _TaskRunner(
         task=zen(_rank_task),
@@ -641,6 +666,7 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
         inject_resume=True,
         prior_manifest=None,
         max_total_seconds=None,
+        code_hash="0123456789abcdef" if code else None,
     )
     # Inside a submitit job: its id, and this cell's job number and choices.
     monkeypatch.setattr(workflows, "_current_job_id", lambda: "7")
@@ -680,7 +706,7 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     recording.start()
     waiting.start()
     try:
-        _attempts(run, ntasks, when, requeued, before, cell, writers, attempts)
+        _attempts(run, ntasks, when, requeued, before, code, cell, writers, attempts)
     finally:
         waiting.stop()
         recording.stop()
@@ -688,7 +714,7 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     assert (cell / STATUS_FILE).exists()
 
 
-def _attempts(run, ntasks, when, requeued, before, cell, writers, attempts):
+def _attempts(run, ntasks, when, requeued, before, code, cell, writers, attempts):
     """Run each attempt of the job (two, after a requeue), each other task
     reading the cell's record where ``when`` puts it, and check what each
     task took and what was written."""
@@ -709,8 +735,10 @@ def _attempts(run, ntasks, when, requeued, before, cell, writers, attempts):
         writers.clear()
         # What no wait started (none waits for a record of its attempt that
         # is there) starts in turn.
-        while _TASKS["waiting"]:
-            _TASKS["waiting"].pop(0)()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            while _TASKS["waiting"]:
+                _TASKS["waiting"].pop(0)()
         for r, w in zip(others, when):
             if w == "after":
                 run(r, restart)
@@ -729,10 +757,15 @@ def _attempts(run, ntasks, when, requeued, before, cell, writers, attempts):
         assert record["status"] == "completed"
         assert (record["attempt"], record.get("restart", 0)) == (first.attempt, restart)
         assert read_metrics_sidecar(cell) == {"rank": 0.0}
-        if before == "and its checkpoint":
-            assert first.last_ckpt == cell / "last.ckpt"
-        if before == "and its checkpoint, under another config":
-            assert first.last_ckpt is None
+        if before.endswith("checkpoint"):
+            handed = before == "and its checkpoint" and code
+            assert first.last_ckpt == (cell / "last.ckpt" if handed else None)
+        refusals = [
+            w for w in caught if "cannot be shown to be of this" in str(w.message)
+        ]
+        # Once, by the attempt that replaced the earlier run's record.
+        refused = before == "and its checkpoint" and not code and restart == 0
+        assert len(refusals) == int(refused)
 
 
 @pytest.mark.parametrize("prior", [None, "an earlier attempt's"])

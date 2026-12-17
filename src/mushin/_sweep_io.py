@@ -459,6 +459,24 @@ def write_metrics_sidecar(job_dir, metrics: dict[str, Any]) -> str | None:
     return None if as_text else _digest(text)
 
 
+def as_recorded(metrics: dict[str, Any]) -> dict:
+    """``metrics`` as a cell's metrics file holds them, read back as every
+    reader of that file reads it (`read_metrics_sidecar`): a copy that
+    shares no object with ``metrics``, each array, tensor or tuple a list,
+    each NumPy or torch scalar a Python number, each key its text, None a
+    NaN and any other value its text (`_json_normalize`).
+
+    A cell's result as run() holds it: a reused or cached cell's result
+    and a reload of the sweep come from the file, so a computed cell's,
+    taken as the task returned it, could differ from what its file holds.
+    A length-1 array kept a dimension a list loses, a float32 stayed
+    float32, and a result the task kept mutating (a tracker's live summary)
+    held what a later cell made of it."""
+    return _restore_nonfinite(
+        json.loads(json.dumps(_json_normalize(metrics), allow_nan=False))
+    )
+
+
 def read_metrics_sidecar_written(job_dir, digest: str) -> dict | None:
     """The metrics file of ``job_dir`` when it is the one whose digest
     `write_metrics_sidecar` returned, else None; read once, so what is
@@ -1221,10 +1239,21 @@ def displaced_records(root) -> dict[str, list[str]]:
     record (a cell from a sweep from before records, set aside as its
     manifest said it completed), by the key the entry names. Empty when
     there is none."""
+    found: dict[str, list[str]] = {}
+    for key, where, _ in _displaced_entries(root):
+        found.setdefault(key, []).append(where)
+    return found
+
+
+def _displaced_entries(root) -> list[tuple[str, str, dict | None]]:
+    """``(combo_key, entry, combo)`` of each completed cell set aside in
+    ``root``, as `displaced_records` lists them: ``combo`` is the one its
+    record holds, or None for an entry with no record, which only its key
+    names."""
     from ._resume import STATUS_FILE, read_cell_status
 
     store = _displaced_root(root)
-    found: dict[str, list[str]] = {}
+    found: list[tuple[str, str, dict | None]] = []
     try:
         entries = sorted(store.iterdir())
     except OSError:  # none set aside (or unreadable: as none)
@@ -1241,12 +1270,12 @@ def displaced_records(root) -> dict[str, list[str]]:
                 key = (entry / _DISPLACED_KEY).read_text(encoding="utf-8")
             except (OSError, ValueError):
                 continue  # not an entry `set_aside` made
-            found.setdefault(key, []).append(where)
+            found.append((key, where, None))
             continue
         if record.get("status") == "completed" and isinstance(
             record.get("combo"), dict
         ):
-            found.setdefault(combo_key(record["combo"]), []).append(where)
+            found.append((combo_key(record["combo"]), where, record["combo"]))
     return found
 
 
@@ -1257,13 +1286,19 @@ def unclaimed_displaced(root) -> dict[str, list[str]]:
     and every reader takes a result (`metrics_not_recorded`: a completed
     record beside a metrics file it did not write holds none). Each may be
     the only copy of its cell's result: `clear_displaced` keeps them, a later
-    resume reuses them, and `show` counts them."""
+    resume reuses them, and `show` counts them.
+
+    A cell is matched as a resume matches it, by its combo as a record
+    stores it (`combo_text`), not by its key: ``x=1`` and ``x="1"`` share a
+    key, and a resume over the strings would otherwise count the int cells'
+    entries claimed, and let them go. An entry with no record, which only
+    its key names, is matched by that key."""
     from ._resume import read_cell_status
 
-    held = displaced_records(root)
+    held = _displaced_entries(root)
     if not held:
-        return held
-    recorded = set()
+        return {}
+    recorded, recorded_keys = set(), set()
     for d in cell_dirs(root):
         record = read_cell_status(d)
         if not (
@@ -1274,8 +1309,29 @@ def unclaimed_displaced(root) -> dict[str, list[str]]:
             continue
         not_its = metrics_not_recorded(d, record)
         if not_its is None or not not_its.refused:  # an ignored file: its result
-            recorded.add(combo_key(record["combo"]))
-    return {key: wheres for key, wheres in held.items() if key not in recorded}
+            recorded_keys.add(combo_key(record["combo"]))
+            text = _stored_text(record["combo"])
+            if text is not None:
+                recorded.add(text)
+    unclaimed: dict[str, list[str]] = {}
+    for key, where, combo in held:
+        if combo is None:
+            claimed = key in recorded_keys
+        else:
+            text = _stored_text(combo)
+            claimed = text is not None and text in recorded
+        if not claimed:
+            unclaimed.setdefault(key, []).append(where)
+    return unclaimed
+
+
+def _stored_text(combo: dict) -> str | None:
+    """A record's combo as `combo_text` writes it, the text `same_cell`
+    compares, or None for one it cannot write (which is no cell's)."""
+    try:
+        return combo_text(combo)
+    except Exception:  # noqa: BLE001 - no cell's, as for same_cell
+        return None
 
 
 def clear_displaced(root) -> None:

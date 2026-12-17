@@ -119,7 +119,9 @@ def test_a_dry_run_previews_a_sweep_whose_plugin_is_not_installed_here(
     previewed on a laptop), and a real run fails in `launch`, with Hydra's
     error and, for a launcher, the install hint. The guard on values that
     reach the task as one composes without the launcher, which types no
-    task field, and under another sweeper composes nothing.
+    task field, and with the sweeper, which it compares under too; where
+    that sweeper's plugin is not installed, the compose fails and the guard
+    compares nothing.
 
     Regression: unreleased (round 14, M6): the guard composed the sweep's
     config with the launcher and sweeper, before the dry-run preview, so a
@@ -157,7 +159,8 @@ def test_a_dry_run_previews_a_sweep_whose_plugin_is_not_installed_here(
         _W().run(a=multirun([1, 2]), working_dir=str(tmp_path / "s"), **plugin)
     assert launched
     if "sweeper" in plugin:
-        assert composed == []
+        assert composed
+        assert all("hydra/sweeper=mushin_absent" in tried for tried in composed)
     else:
         assert len(composed) == 2
         assert not [o for c in composed for o in c if "launcher" in o]
