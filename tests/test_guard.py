@@ -870,6 +870,90 @@ def test_a_record_does_not_end_a_job_of_several_tasks(tmp_path, slurm):
     assert slurm.asked == ["100"]
 
 
+@posix
+def test_a_record_does_not_end_a_job_of_several_cells(tmp_path):
+    """The cells of a job of several (`cells_per_job`) share its job id, so
+    one cell's recorded end is not the job's: the job runs its other cells
+    after it, and a run into the dir would write them too. Each cell's own
+    record (by its number) ends it, as `show` reads them.
+
+    Regression: a record naming the shared job id ended every cell of the
+    job, so a second run went ahead while the first one's job still ran,
+    and the job's later cells overwrote the second run's."""
+    wd = tmp_path / "s"
+    with _controller(tmp_path, _ours(wd)) as (proc, _):
+        pid = str(proc.pid)
+        path = launch(
+            wd,
+            R1,
+            [(0, pid), (1, pid)],
+            executor="local",
+            host=socket.gethostname(),
+        )
+        _record(wd, "0", run=R1, status="completed", num=0, job_id=pid)
+        with pytest.raises(ValueError, match="queued or running") as caught:
+            _run(wd)
+        assert pid in str(caught.value) and path.exists()
+        # Both cells' ends recorded: the launch is over, its process or not.
+        _record(wd, "1", run=R1, status="completed", num=1, job_id=pid)
+        assert _jobs.refuse_live_launches(wd) == [path]
+
+
+def test_with_no_scontrol_one_cells_end_does_not_end_its_shared_job(
+    tmp_path, slurm, monkeypatch
+):
+    """Where SLURM cannot be asked, a job of several cells is over only
+    when each of its cells has recorded its end: until then the run warns
+    that it could not check the job, as for any job it cannot ask about."""
+    wd = tmp_path / "s"
+    path = launch(wd, R1, [(0, "100"), (1, "100")])
+    _record(wd, "0", run=R1, status="completed", num=0, job_id="100")
+    monkeypatch.setattr(_jobs, "_which", lambda name: None)
+    with pytest.warns(UserWarning, match="100"):
+        assert _jobs.refuse_live_launches(wd) == []
+    assert path.exists()
+    _record(wd, "1", run=R1, status="completed", num=1, job_id="100")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _jobs.refuse_live_launches(wd) == [path]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda d: d.update(executor={"x": 1}), id="executor-dict"),
+        pytest.param(lambda d: d.update(executor=["local"]), id="executor-list"),
+        pytest.param(
+            lambda d: d["settled"][0].update(value=["skipped"]), id="settled-list"
+        ),
+    ],
+)
+def test_a_launch_file_with_an_unhashable_field_is_one_it_cannot_read(tmp_path, edit):
+    """A field of a type no launch file holds (a dict or a list where a
+    name belongs) makes the file one this cannot read, as any field not as
+    written does.
+
+    Regression: such a field was looked up in a set of names, which raised
+    a TypeError from every reader of launch files (`show`, `cancel` and the
+    check `run()` makes) instead of naming the file."""
+    path = _jobs.record_launch(
+        tmp_path,
+        run_id=R1,
+        executor="slurm",
+        folder=str(tmp_path / ".submitit"),
+        clusters=None,
+        host="login1",
+        depth=1,
+        cells=[_jobs.LaunchCell(0, "100", {"lr": 0.1})],
+        settled=[_jobs.SettledCell(1, ("lr=0.2",), "skipped")],
+    )
+    assert len(_jobs.read_launches(tmp_path)[0]) == 1
+    data = json.loads(path.read_text(encoding="utf-8"))
+    edit(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert _jobs.read_launches(tmp_path) == ([], [path])
+
+
 def test_a_launch_file_keeps_its_jobs_task_count(tmp_path):
     """Written and read back; a file from before the field reads as one task."""
     import json
