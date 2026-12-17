@@ -688,9 +688,11 @@ def test_a_field_under_a_swept_group_is_not_judged(tmp_path, restore_config_grou
     assert {str(r) for r in wf.to_xarray()["r"].values.ravel()} == {"'1'", "'2'"}
 
 
-def test_a_sweeper_the_defaults_list_names_is_left_to_write_its_jobs():
+def test_a_sweeper_the_defaults_list_names_writes_its_jobs_its_own_way():
     """A sweeper chosen in the config's defaults list writes the jobs, not
-    the basic one the check models: its sweep is not refused (#319)."""
+    the basic one: a string it would hand over as another value is refused,
+    as under `sweeper=`, and one that reaches the task as written is swept
+    (#319)."""
     from hydra_zen import make_config
 
     cfg = make_config(
@@ -700,8 +702,10 @@ def test_a_sweeper_the_defaults_list_names_is_left_to_write_its_jobs():
     class W(_Seen):
         pass
 
-    summary = W(cfg).run(a=multirun(["true", "x"]), dry_run=True)
-    assert summary["axes"]["a"] == ["true", "x"]
+    with pytest.raises(ValueError, match="'true' would reach the task as True"):
+        W(cfg).run(a=multirun(["true", "x"]), dry_run=True)
+    summary = W(cfg).run(a=multirun(["y", "x"]), dry_run=True)
+    assert summary["axes"]["a"] == ["y", "x"]
 
 
 @pytest.mark.config_group("g319")
@@ -750,14 +754,115 @@ def test_a_str_field_gets_no_advice_to_pass_a_type(tmp_path):
 @pytest.mark.parametrize(
     "how", [dict(sweeper="local_test"), dict(overrides=["hydra/sweeper=local_test"])]
 )
-def test_another_sweeper_is_left_to_write_its_jobs(how):
-    """The check models Hydra's basic sweeper; another sweeper writes its
-    jobs its own way, so its sweep is not refused (#319). The basic one,
-    chosen by name, is checked."""
-    summary = _Seen().run(a=multirun(["true"]), dry_run=True, **how)
-    assert summary["axes"]["a"] == ["true"]
+def test_another_sweeper_is_refused_a_string_it_could_misread(how):
+    """run() writes each job's override as the basic sweeper takes it;
+    another sweeper writes its jobs its own way, which run() cannot vouch
+    for, so a string such a writer would hand over as another value is
+    refused, on an axis the basic sweeper would get as a comma sweep too,
+    and the message names the sweeper and the way out (#319). The basic
+    one, chosen by name, takes such an axis."""
+    for values in (["true"], ["true", "x"]):
+        with pytest.raises(ValueError) as err:
+            _Seen().run(a=multirun(values), dry_run=True, **how)
+        message = str(err.value)
+        assert "`a`: 'true' would reach the task as True." in message
+        assert "a sweeper other than Hydra's basic one" in message
+        assert "local_basic_sweeper.LocalBasicSweeper" in message
+        assert "(`sweeper=None`)" in message
+        assert "passed as that type" in message
+        # The basic sweeper's ways out are not offered: there a fixed value
+        # or a second one keeps the quotes, which another may drop.
+        assert "second value" not in message
+    summary = _Seen().run(a=multirun(["y", "x"]), dry_run=True, **how)
+    assert summary["axes"]["a"] == ["y", "x"]
     with pytest.raises(ValueError, match="would reach the task as True"):
         _Seen().run(a=multirun(["true"]), dry_run=True, sweeper="basic")
+    assert _Seen().run(a=multirun(["true", "x"]), dry_run=True, sweeper="basic")
+
+
+class _Received(MultiRunMetricsWorkflow):
+    """Each cell records the value and type its task received."""
+
+    @staticmethod
+    def task(a):
+        return dict(got=repr(a))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["true", "1", "x"],
+        ["it's", "x"],
+        ["\u00e9", "x"],
+        [None, "null"],
+        ["1.5", "1.50"],
+    ],
+    ids=["read-as-other", "quote", "non-ascii", "comma-sweep", "same-value"],
+)
+def test_a_string_another_sweeper_would_misread_is_refused_before_launch(
+    tmp_path, values
+):
+    """`bare_text` (tests/plugins) writes each job's value as Hydra's Optuna
+    sweeper does, without its quotes, from a comma sweep as from `choice()`.
+
+    Regression: run() rewrote and refused nothing under a sweeper other
+    than the basic one, so under such a sweeper 'true' reached the task as
+    True and '1' as 1, and "it's" or a non-ASCII string failed inside the
+    launch: the swept strings did not reach the task as written. Now each
+    is refused before anything is written, naming it and the sweeper."""
+    working_dir = tmp_path / "s"
+    with pytest.raises(ValueError) as err:
+        _Received().run(
+            a=multirun(values), working_dir=str(working_dir), sweeper="bare_text"
+        )
+    message = str(err.value)
+    assert message.startswith("these swept strings would not reach the task")
+    assert "bare_text_sweeper.BareTextSweeper" in message
+    assert not working_dir.exists()
+
+
+def test_another_sweeper_runs_strings_that_reach_the_task_as_written(tmp_path):
+    """Only a string another sweeper could misread is refused: under
+    `bare_text`, which writes each value bare, a string that reads back as
+    itself reaches the task as written, and one a raw `choice(...)` misreads
+    is the caller's own Hydra syntax, read as Hydra reads it."""
+    wf = _Received()
+    wf.run(
+        a=multirun(["x", "y z", "1a"]),
+        working_dir=str(tmp_path / "s"),
+        sweeper="bare_text",
+    )
+    assert [str(r) for r in wf.to_xarray()["got"].values] == ["'x'", "'y z'", "'1a'"]
+    raw = _Received()
+    raw.run(
+        overrides=["+a=choice('true','x')"],
+        working_dir=str(tmp_path / "t"),
+        sweeper="bare_text",
+    )
+    assert sorted(str(r) for r in raw.to_xarray()["got"].values) == ["'x'", "True"]
+
+
+@pytest.mark.parametrize(
+    "type_, values",
+    [(float, ["1", "1.0"]), (float, [1, "1.0"]), (bool, [True, "yes"])],
+    ids=["float-strings", "float-mixed", "bool"],
+)
+def test_two_values_another_sweepers_jobs_take_as_one_are_refused(
+    tmp_path, type_, values
+):
+    """The duplicate guard reads each value as its job takes it, under any
+    sweeper: what is not refused as a misread string reaches the job as the
+    basic sweeper writes it from `choice()`, bare, as `bare_text` writes it.
+
+    Regression: the guard compared nothing under a sweeper other than the
+    basic one, so '1' and '1.0' on a `float` field ran as two jobs, both
+    1.0, and the dataset kept one cell, one job's result lost."""
+    working_dir = tmp_path / "s"
+    with pytest.raises(ValueError, match="duplicate sweep values"):
+        _typed(type_, type_())().run(
+            a=multirun(values), working_dir=str(working_dir), sweeper="bare_text"
+        )
+    assert not working_dir.exists()
 
 
 def test_only_values_written_as_strings_are_read_back(monkeypatch):
