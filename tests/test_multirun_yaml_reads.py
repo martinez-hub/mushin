@@ -207,12 +207,13 @@ def _marked_offsets(written: bytes) -> list[int]:
     short as a string (``overrides:\\n    hy``), and its ``task`` list,
     where a prefix holds the run's name (in ``hydra.overrides.hydra``,
     written before it) and part of the grid. Each other offset is drawn by
-    the property test below."""
-    text = written.decode()
-    start = text.index("  overrides:\n")
-    hydra = text.index("    - ", start)
-    task = text.index("    task:\n", start)
-    end = text.index("  job:\n", task)
+    the property test below. Searched in the bytes, with the file's own line
+    ending: Hydra writes ``\\r\\n`` on Windows."""
+    nl = b"\r\n" if b"\r\n" in written else b"\n"
+    start = written.index(b"  overrides:" + nl)
+    hydra = written.index(b"    - ", start)
+    task = written.index(b"    task:" + nl, start)
+    end = written.index(b"  job:" + nl, task)
     return [*range(start, hydra), *range(task, end + 1)]
 
 
