@@ -318,18 +318,41 @@ class Zen:
         kept = [p for name, p in parameters.items() if name != self.CFG_NAME]
         self._names = tuple(p.name for p in kept)
         self._positional_only = sum(p.kind is p.POSITIONAL_ONLY for p in kept)
-        # Each parameter a config field fills, by name, with its default
-        # (`Parameter.empty` for none). The defaults only, not the
-        # `Parameter`s: the wrapper is pickled with the run's runner, and an
-        # annotation that is a `ForwardRef` pickles its module's globals,
-        # which a parallel launcher cannot send when they hold a module
-        # (#330).
+        self._fields: dict[str, Any] | None = self._fields_of(parameters)
+
+    def _fields_of(self, parameters: Any) -> dict[str, Any]:
+        """Each parameter of ``parameters`` (``func``'s) that a config field
+        fills, by name, with its default (`Parameter.empty` for none)."""
+        import inspect
+
         skipped = (
             inspect.Parameter.POSITIONAL_ONLY,
             inspect.Parameter.VAR_POSITIONAL,
             inspect.Parameter.VAR_KEYWORD,
         )
-        self._fields = {p.name: p.default for p in kept if p.kind not in skipped}
+        return {
+            name: p.default
+            for name, p in parameters.items()
+            if name != self.CFG_NAME and p.kind not in skipped
+        }
+
+    def _defaults(self) -> dict[str, Any]:
+        """`_fields_of` ``func``'s parameters, read again once unpickled."""
+        if self._fields is None:
+            import inspect
+
+            self._fields = self._fields_of(inspect.signature(self.func).parameters)
+        return self._fields
+
+    def __getstate__(self) -> dict[str, Any]:
+        # Not the defaults: the wrapper is pickled with the run's runner,
+        # and a default pickles by value, so one that does not pickle (a
+        # lock, a lambda) kept a task that does (a module's function, by
+        # reference) from a parallel launcher's workers. Nor the
+        # `Parameter`s: an annotation that is a `ForwardRef` pickles its
+        # module's globals, which cannot be sent when they hold a module
+        # (#330). A worker reads them from `func`, as the driver did.
+        return {**self.__dict__, "_fields": None}
 
     def __repr__(self) -> str:
         name = getattr(self.func, "__name__", repr(self.func))
@@ -351,7 +374,7 @@ class Zen:
         # instantiating an earlier one could change what it reads. By key
         # (`config_field`), not by attribute as hydra-zen's reads them.
         kwargs = {}
-        for name, default in self._fields.items():
+        for name, default in self._defaults().items():
             if default is not inspect.Parameter.empty:
                 kwargs[name] = config_field(cfg, name, default)
             elif name in cfg.keys():
@@ -418,7 +441,7 @@ class Zen:
         # skipped the read, so such a field passed here and failed in every job.
         missing = [
             name
-            for name, default in self._fields.items()
+            for name, default in self._defaults().items()
             if not has_config_field(cfg, name) and default is inspect.Parameter.empty
         ]
         if missing:
