@@ -4300,6 +4300,54 @@ def test_a_string_dumps_alike_on_every_python():
         )
 
 
+def _as_python_3_12_4_parses(spec_parts):
+    """``f"{x:<spec>}"`` as Python 3.12.0 to 3.12.4 parse it: built here, so
+    the test runs on any Python. Those versions end a format spec that holds
+    a field with an empty string (3.12.5 dropped it)."""
+    import ast
+
+    spec = ast.JoinedStr(values=[*spec_parts, ast.Constant(value="")])
+    field = ast.FormattedValue(
+        value=ast.Name(id="x", ctx=ast.Load()), conversion=-1, format_spec=spec
+    )
+    return ast.Module(
+        body=[ast.Expr(value=ast.JoinedStr(values=[field]))], type_ignores=[]
+    )
+
+
+def test_a_nested_format_spec_dumps_alike_on_every_python():
+    """A file holding ``f"{x:<{w}}"`` dumps (and so digests) alike on Python
+    3.12.0 to 3.12.4 as on every other version, so a resume or a
+    ``cache_dir`` across them reuses the cells.
+
+    Regression: those patches' extra empty string was dumped, so the digest
+    of every project file holding such an f-string differed there, and a
+    resume moving from Ubuntu 24.04's Python 3.12.3 to a later 3.12 re-ran
+    every cell, warning of an edit no one made."""
+    import ast
+
+    from mushin._resume import _canonical_dump
+
+    def field(name):
+        return ast.FormattedValue(
+            value=ast.Name(id=name, ctx=ast.Load()), conversion=-1
+        )
+
+    for source, parts in [
+        ('f"{x:<{w}}"\n', [ast.Constant(value="<"), field("w")]),
+        ('f"{x:{w}}"\n', [field("w")]),
+        ('f"{x:{a}{b}}"\n', [field("a"), field("b")]),
+    ]:
+        built = _as_python_3_12_4_parses(parts)
+        assert _canonical_dump(built) == _canonical_dump(ast.parse(source)), source
+    # A spec with no field holds no part on any version, and an empty
+    # literal is still a string, so the dump keeps both apart.
+    assert _canonical_dump(ast.parse('f"{x:}"\n')) != _canonical_dump(
+        ast.parse('f"{x}"\n')
+    )
+    assert "Constant(value='')" in _canonical_dump(ast.parse('x = ""\n'))
+
+
 @pytest.mark.skipif(sys.version_info < (3, 15), reason="`lazy import` is 3.15+")
 def test_making_an_import_lazy_is_an_edit():
     import ast

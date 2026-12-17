@@ -971,17 +971,26 @@ def _canonical_dump(node) -> str:
     ``repr`` escapes what the running Python's Unicode database calls
     unprintable, and each minor ships a newer database, so a literal holding a
     character new in Unicode 17 would dump differently on 3.15 than on
-    3.14."""
+    3.14.
+
+    An f-string's parts leave out an empty string: Python 3.12.0 to 3.12.4
+    end a format spec that holds a field (``f"{x:<{width}}"``) with one,
+    which no other version writes (3.12.5 dropped it), so a file holding
+    one dumped differently there."""
     import ast
 
     if isinstance(node, ast.AST):
-        fields = [
-            f"{name}={_canonical_dump(value)}"
-            for name, value in ast.iter_fields(node)
-            if value is not None
-            and value != []
-            and not (name == "is_lazy" and value == 0)
-        ]
+        fields = []
+        for name, value in ast.iter_fields(node):
+            if isinstance(node, ast.JoinedStr) and name == "values":
+                value = [
+                    part
+                    for part in value
+                    if not (isinstance(part, ast.Constant) and part.value == "")
+                ]
+            if value is None or value == [] or (name == "is_lazy" and value == 0):
+                continue
+            fields.append(f"{name}={_canonical_dump(value)}")
         return f"{type(node).__name__}({','.join(fields)})"
     if isinstance(node, list):
         return "[" + ",".join(_canonical_dump(item) for item in node) + "]"
@@ -5866,7 +5875,11 @@ def changed_project_code(prior, current) -> list[str] | None:
     records, compared on the keys both have (a key one run has and the other
     lacks is not an edit: a module imported lazily in one process only). File
     digests read alike on every supported Python (syntax trees, not
-    bytecode), so records from two versions compare too. A script entry does
+    bytecode), so records from two versions compare too; one that mushin
+    0.22.1 or earlier took on Python 3.12.0 to 3.12.4, of a file holding an
+    f-string whose format spec holds a field (``f"{x:<{w}}"``), was of
+    another dump (`_canonical_dump`), so a resume of its cells re-runs them
+    once, naming the file. A script entry does
     too, but for one where a generic definition's text annotation names its
     own type parameter and a module binding shares that name: it differs
     between 3.12.0-3.12.4 and later (``_OWN_TYPE_PARAMS_RESOLVE``), so a
