@@ -14,8 +14,11 @@ public factories warn; the built-in tasks call the private ones below, and
 from __future__ import annotations
 
 import functools
+import threading
 import warnings
 import weakref
+from pathlib import Path
+from typing import Any
 
 import torch
 import torchmetrics
@@ -340,6 +343,54 @@ def _detection_battery(
         ) from e
 
 
+#: Held while `_lpips` builds torchmetrics' LPIPS metric with `_lpips_net`
+#: in place of the network class torchmetrics names: one build at a time,
+#: so no build puts back another's stand-in as torchmetrics' own class.
+_LPIPS_BUILD = threading.Lock()
+
+
+def _lpips_net(net: str, **kwargs: Any) -> Any:
+    """torchmetrics' LPIPS network (``_NoTrainLpips``) for backbone ``net``,
+    its linear layers loaded from the weights torchmetrics ships for it
+    (``lpips_models/<net>.pth``, beside the module that defines the
+    network), as torchmetrics loads them, but read with
+    ``weights_only=False``.
+
+    torchmetrics (1.0 to 1.9.0, the newest) ships those weights in torch's
+    format from before 1.6, not a zip file, and reads them with
+    ``torch.load``'s default, ``weights_only=True`` since torch 2.6. torch
+    2.16 refuses that format under ``weights_only=True``
+    (``UnpicklingError``), so the metric could not be built at all, and the
+    image_quality battery failed with it. The files ship inside torchmetrics,
+    so reading them in full trusts nothing its import did not."""
+    from torchmetrics.functional.image import lpips
+
+    model = lpips._NoTrainLpips(net=net, pretrained=False, **kwargs)
+    weights = Path(lpips.__file__).parent / "lpips_models" / f"{net}.pth"
+    state = torch.load(weights, map_location="cpu", weights_only=False)
+    model.load_state_dict(state, strict=False)
+    return model
+
+
+def _lpips(**kwargs: Any) -> Metric:
+    """torchmetrics' ``LearnedPerceptualImagePatchSimilarity(**kwargs)``,
+    with the network `_lpips_net` makes, which torch 2.16 can load, in
+    place of the one torchmetrics makes, which it cannot. The metric builds
+    the network class its module names (``_NoTrainLpips``), so the build
+    names `_lpips_net` there and then puts torchmetrics' class back. Every
+    torch builds it this way, so the metric is the same on each: the one
+    the tests check against torchmetrics' own (``test_image_quality.py``)."""
+    from torchmetrics.image import lpip
+
+    with _LPIPS_BUILD:
+        own = lpip._NoTrainLpips
+        lpip._NoTrainLpips = _lpips_net
+        try:
+            return lpip.LearnedPerceptualImagePatchSimilarity(**kwargs)
+        finally:
+            lpip._NoTrainLpips = own
+
+
 def _image_quality_battery(
     num_classes: int | None = None, ignore_index: int | None = None
 ) -> dict[str, Metric]:
@@ -352,17 +403,16 @@ def _image_quality_battery(
             StructuralSimilarityIndexMeasure,
         )
 
-        # LPIPS is imported from its submodule, not the top-level ``torchmetrics.image``
-        # namespace: torchmetrics only re-exports it at top level when its deps
-        # (torchvision + lpips) are present, so a clean env without the ``image``
-        # extra would AttributeError rather than reach the construction-time check.
-        from torchmetrics.image.lpip import LearnedPerceptualImagePatchSimilarity
-
         return {
             "ssim": StructuralSimilarityIndexMeasure(data_range=1.0),
             "psnr": PeakSignalNoiseRatio(data_range=1.0),
             "ms_ssim": MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0),
-            "lpips": LearnedPerceptualImagePatchSimilarity(normalize=True),
+            # From its submodule (`_lpips`), not the top-level
+            # ``torchmetrics.image`` namespace: torchmetrics only re-exports it
+            # there when its deps (torchvision + lpips) are present, so a clean
+            # env without the ``image`` extra would AttributeError rather than
+            # reach the construction-time check.
+            "lpips": _lpips(normalize=True),
         }
     except ImportError as e:
         raise ImportError(

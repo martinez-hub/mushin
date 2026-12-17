@@ -62,3 +62,120 @@ def test_image_quality_battery_end_to_end():
     assert val("ssim") > 0.9
     assert val("ms_ssim") > 0.9
     assert val("lpips") < 0.05
+
+
+def _shipped_lpips_weights(net="alex"):
+    """The weights torchmetrics ships for its LPIPS network, read in full."""
+    from pathlib import Path
+
+    from torchmetrics.functional.image import lpips
+
+    path = Path(lpips.__file__).parent / "lpips_models" / f"{net}.pth"
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _images():
+    g = torch.Generator().manual_seed(0)
+    ref = torch.rand(2, 3, 64, 64, generator=g)
+    gen = (ref + 0.05 * torch.randn(2, 3, 64, 64, generator=g)).clamp(0, 1)
+    return gen, ref
+
+
+def test_the_lpips_metric_is_torchmetrics_own_with_its_shipped_weights(monkeypatch):
+    """The battery's LPIPS is torchmetrics' metric, its network torchmetrics'
+    class holding the weights torchmetrics ships, and is the metric
+    torchmetrics builds itself where it can read them (any torch before 2.6,
+    whose ``torch.load`` read in full by default; played here on any torch):
+    the same network, in the same mode, with the same parameters trainable
+    (torchmetrics 1.0 leaves the linear layers trainable, later releases
+    freeze them), and the same scores."""
+    pytest.importorskip("torchvision")
+    from torchmetrics.functional.image import lpips
+    from torchmetrics.image import lpip
+
+    from mushin.benchmark._metrics import _lpips
+
+    built = _lpips(normalize=True)
+    assert lpip._NoTrainLpips is lpips._NoTrainLpips
+    assert type(built) is lpip.LearnedPerceptualImagePatchSimilarity
+    assert type(built.net) is lpips._NoTrainLpips
+    assert not built.net.training
+    state = built.net.state_dict()
+    for key, value in _shipped_lpips_weights().items():
+        assert torch.equal(state[key], value), key
+
+    load = torch.load
+
+    def in_full(f, *args, **kwargs):
+        kwargs["weights_only"] = False
+        return load(f, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "load", in_full)
+        own = lpip.LearnedPerceptualImagePatchSimilarity(normalize=True)
+    assert state.keys() == own.net.state_dict().keys()
+    for key, value in own.net.state_dict().items():
+        assert torch.equal(state[key], value), key
+    assert built.net.training == own.net.training
+    assert {name: p.requires_grad for name, p in built.net.named_parameters()} == {
+        name: p.requires_grad for name, p in own.net.named_parameters()
+    }
+    gen, ref = _images()
+    built.update(gen, ref)
+    own.update(gen, ref)
+    assert torch.equal(built.compute(), own.compute())
+
+
+def test_the_lpips_metric_builds_where_torch_refuses_its_shipped_weights(
+    monkeypatch,
+):
+    """Under torch 2.16, which refuses a checkpoint in the format from before
+    torch 1.6 under ``weights_only=True`` (``torch.load``'s default), the
+    image_quality battery still builds its LPIPS and scores with it. Torch's
+    refusal is played here on any torch, so every leg checks it.
+
+    Regression: torchmetrics (to 1.9.0, the newest) ships its LPIPS weights in
+    that format and reads them with the default, so on torch 2.16 the metric
+    raised UnpicklingError as it was built, and the battery failed."""
+    import pickle
+    import zipfile
+
+    pytest.importorskip("torchvision")
+    from torchmetrics.image import lpip
+
+    from mushin.benchmark._metrics import _image_quality_battery
+
+    load = torch.load
+
+    def refusing(f, *args, weights_only=None, **kwargs):
+        if weights_only is not False and not zipfile.is_zipfile(f):
+            raise pickle.UnpicklingError(
+                "Cannot use ``weights_only=True`` with a checkpoint that is not "
+                "in the zipfile format"
+            )
+        return load(f, *args, weights_only=weights_only, **kwargs)
+
+    monkeypatch.setattr(torch, "load", refusing)
+    with pytest.raises(pickle.UnpicklingError):
+        lpip.LearnedPerceptualImagePatchSimilarity(normalize=True)
+    metric = _image_quality_battery()["lpips"]
+    state = metric.net.state_dict()
+    for key, value in _shipped_lpips_weights().items():
+        assert torch.equal(state[key], value), key
+    gen, ref = _images()
+    metric.update(gen, ref)
+    assert 0 < float(metric.compute()) < 0.5
+
+
+def test_the_lpips_build_puts_torchmetrics_network_class_back_when_it_fails():
+    """A build that raises (here, a backbone torchmetrics does not have)
+    leaves torchmetrics' own network class where its metric looks it up."""
+    pytest.importorskip("torchvision")
+    from torchmetrics.functional.image import lpips
+    from torchmetrics.image import lpip
+
+    from mushin.benchmark._metrics import _lpips
+
+    with pytest.raises(ValueError, match="net_type"):
+        _lpips(net_type="resnet")
+    assert lpip._NoTrainLpips is lpips._NoTrainLpips
