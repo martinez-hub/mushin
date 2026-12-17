@@ -1782,6 +1782,7 @@ def latest_run_dirs(
     output_subdir: str | None = SNAPSHOT_DIR,
     run_id: Any = _READ_IT,
     multirun_cfg: Any = _READ_IT,
+    manifest: Any = _READ_IT,
 ) -> list[Path]:
     """The dirs among ``dirs`` (cell dirs under sweep root ``root``, in the
     caller's order, which is kept) that hold cells of the latest run in
@@ -1824,11 +1825,14 @@ def latest_run_dirs(
     ``multirun_cfg`` the file as `load_yaml` reads it (None when there is
     none to read), for a caller that has read it; else it is read here
     (`_read_multirun`): a file that is not there names no run, and one that
-    cannot be read names none either, with a warning naming it. Reads each
-    dir's status record, its snapshot only when the record does not settle
-    it, and never a metrics file. A snapshot that cannot be read for a job
-    number leaves its dir's number unknown (kept), with one warning naming
-    every such snapshot and why."""
+    cannot be read names none either, with a warning naming it. ``manifest``
+    is the sweep manifest (`Manifest`), for a caller that has read it, or
+    has not read it on purpose (the MCP server, where a symlink leads it out
+    of ``--root``: ``Manifest(root, [])``); else it is read here when it is
+    needed. Reads each dir's status record, its snapshot only when the
+    record does not settle it, and never a metrics file. A snapshot that
+    cannot be read for a job number leaves its dir's number unknown (kept),
+    with one warning naming every such snapshot and why."""
     from ._resume import read_cell_status, snapshot_run_stamp
 
     root = Path(root)
@@ -1849,6 +1853,7 @@ def latest_run_dirs(
             records=records,
             output_subdir=output_subdir,
             latest_run=run_id if isinstance(run_id, str) else None,
+            manifest=manifest,
         )
 
     if isinstance(run_id, str):
@@ -1863,14 +1868,16 @@ def latest_run_dirs(
                 kept.append(d)
         return per_cell(kept)
 
-    manifest = Manifest.load_or_new(root, []).cells
-    if manifest:
-        listed = {e["dir"] for e in manifest.values() if "dir" in e}
+    if manifest is _READ_IT:
+        manifest = Manifest.load_or_new(root, [])
+    cells = manifest.cells
+    if cells:
+        listed = {e["dir"] for e in cells.values() if "dir" in e}
         kept = []
         for d in dirs:
             combo = (records[d] or {}).get("combo")
             if isinstance(combo, dict):
-                entry = manifest.get(combo_key(combo))
+                entry = cells.get(combo_key(combo))
                 # A cell listed with no dir to read (a damaged entry) is
                 # found from its own record: this dir holds it. Leaving it
                 # out would hide a cell the manifest lists.
@@ -1929,6 +1936,7 @@ def one_dir_per_cell(
     records: dict | None = None,
     output_subdir: str | None = SNAPSHOT_DIR,
     latest_run: str | None = None,
+    manifest: Any = _READ_IT,
 ) -> list[Path]:
     """``dirs`` (cell dirs under sweep root ``root``, in the caller's
     order, which is kept) with one dir per cell. Where two or more hold a
@@ -1949,7 +1957,8 @@ def one_dir_per_cell(
     (`judge_record`, the judgement every reader takes, with
     ``latest_run``, the run the sweep's multirun.yaml names).
     ``records`` maps each dir to its status record, for a caller that has
-    read them."""
+    read them, and ``manifest`` is the sweep manifest, as for
+    `latest_run_dirs`: else it is read here, only when two dirs hold a cell."""
     root = Path(root)
     dirs = list(dirs)
     if records is None:
@@ -1974,11 +1983,12 @@ def one_dir_per_cell(
     held = {key: ds for key, ds in by_cell.items() if len(ds) > 1}
     if not held:
         return dirs
-    manifest = Manifest.load_or_new(root, []).cells
+    if manifest is _READ_IT:
+        manifest = Manifest.load_or_new(root, [])
     left_out: set[Path] = set()
     notes = []
     for (key, _), ds in held.items():
-        listed = manifest.get(key, {}).get("dir")
+        listed = manifest.cells.get(key, {}).get("dir")
         chosen = next((d for d in ds if cell_name(root, d) == listed), None)
         if chosen is None:
             chosen = min(ds, key=lambda d: _newest_first(d, root))

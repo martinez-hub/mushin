@@ -864,12 +864,17 @@ things differ:
   default refuses a YAML file of more than 10,000 nodes, which a config
   holding one long fixed list passes. mushin reads its own sweep files with a
   limit of 10,000,000 nodes instead, unless you set
-  `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. A file nested more
-  than 500 levels deep is refused: OmegaConf raises a `RecursionError` past
-  about 80 levels of mappings anyway, but 2.4.1 crashes the process on a
-  file nested some 30,000 levels deep. A file mushin cannot build a config
-  from (this one, YAML that does not parse, a value its tag cannot
-  construct, a bare scalar at the top, an empty file) raises a `ValueError`
+  `OMEGACONF_MAX_YAML_EXPANDED_NODES`, which then decides. On OmegaConf 2.3,
+  which bounds no YAML alias, mushin applies 2.4.1's bound itself: a file
+  whose aliases expand it past 1,000 nodes and to more than 100 times the
+  nodes it holds, or past 10,000,000 nodes, is refused, so a crafted file in
+  a sweep dir from elsewhere cannot take time out of all proportion to its
+  size. A file nested more than 500 levels deep is refused: OmegaConf raises
+  a `RecursionError` past about 80 levels of mappings anyway, but 2.4.1
+  crashes the process on a file nested some 30,000 levels deep. A file
+  mushin cannot build a config from (either of these, YAML that does not
+  parse, a value its tag cannot construct, a bare scalar at the top, an
+  empty file) raises a `ValueError`
   naming the file, chained from the parser's own error, and a file that
   cannot be read raises its `OSError`, from `load_from_dir` and from
   `mushin.collect`'s reload of the cells. A `multirun.yaml` that

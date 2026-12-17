@@ -51,6 +51,30 @@ def test_git_captured_once_per_sweep_not_per_cell(monkeypatch, tmp_path):
         assert prov["packages"]["mushin-py"]
 
 
+def test_recorded_versions_are_the_codes_and_include_omegaconf(monkeypatch):
+    """mushin's version is the imported code's: the installed distribution's
+    metadata describes the install, which a checkout on PYTHONPATH or an
+    editable install made before a version bump leaves behind the code that
+    ran. omegaconf is recorded too, since its version decides how a config
+    resolves and how the YAML Hydra writes reads back."""
+    from importlib import metadata
+
+    import mushin
+    from mushin import _provenance
+
+    real = metadata.version
+
+    def stale_install(name):
+        return "0.0.1" if name == "mushin-py" else real(name)
+
+    monkeypatch.setattr(metadata, "version", stale_install)
+    monkeypatch.setattr(_provenance, "version", stale_install)
+
+    packages = _provenance.capture_base()["packages"]
+    assert packages["mushin-py"] == mushin.__version__ != "0.0.1"
+    assert packages["omegaconf"] == real("omegaconf")
+
+
 def test_capture_records_this_process_accelerator():
     """GPU numerics depend on the CUDA/cuDNN build and the physical device,
     not just the torch wheel version -- the provenance record must carry them
@@ -587,6 +611,42 @@ def test_env_snapshot_asks_for_the_running_interpreters_packages(tmp_path, monke
     lines = (tmp_path / "c" / "mushin_env.txt").read_text().splitlines()
     assert lines[0].endswith("listed by importlib.metadata.")
     assert any(line.startswith("omegaconf==") for line in lines)
+
+
+@pytest.mark.parametrize("tool", ["uv", "pip"])
+def test_env_snapshot_holds_no_credential_of_a_url(tmp_path, monkeypatch, tool):
+    """`pip freeze` lists an editable install from a clone by its remote's
+    URL, token and all, for a clone made with one. Regression: found in an
+    invariant audit (the token landed in mushin_env.txt, beside results
+    that are shared)."""
+    import subprocess
+
+    from mushin.workflows import _write_env_snapshot
+
+    token = "ghp_FAKEFAKEFAKEFAKEFAKE1234567890abcd"
+    listing = (
+        f"-e git+https://someuser:{token}@github.com/org/private.git@bd926a0#egg=credpkg\n"
+        f"pkg @ https://{token}@example.com/pkg-1.0.tar.gz\n"
+        "-e git+ssh://git@github.com/org/public.git@bd926a0#egg=sshpkg\n"
+        "numpy==2.0.0\n"
+    )
+
+    def freeze(cmd, **kwargs):
+        if cmd[0] == "uv" and tool == "pip":
+            raise FileNotFoundError("uv")
+        return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", freeze)
+    _write_env_snapshot(tmp_path)
+    text = (tmp_path / "mushin_env.txt").read_text(encoding="utf-8")
+    assert token not in text and "someuser" not in text
+    assert text.splitlines()[1:] == [
+        "-e git+https://github.com/org/private.git@bd926a0#egg=credpkg",
+        "pkg @ https://example.com/pkg-1.0.tar.gz",
+        # ssh authenticates by key: the account name is no credential.
+        "-e git+ssh://git@github.com/org/public.git@bd926a0#egg=sshpkg",
+        "numpy==2.0.0",
+    ]
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv on PATH")
@@ -1228,16 +1288,15 @@ def _project_module(directory, name, monkeypatch):
 
 
 def _sweep_git(task, out):
-    """The git state each cell of a two-cell sweep of ``task`` records."""
+    """The git state each cell of a two-cell sweep of ``task`` records. The
+    sweep's workflow class is ``@mushin.sweep``'s, which is in the task's
+    module: one defined here would be code of the sweep's own in this file,
+    outside the trees the tests build."""
     import json
 
-    from mushin import multirun
+    from mushin import multirun, sweep
 
-    class W(MultiRunMetricsWorkflow):
-        pass
-
-    W.task = staticmethod(task)
-    W().run(x=multirun([0, 1]), working_dir=str(out))
+    sweep(task).run(x=multirun([0, 1]), working_dir=str(out))
     records = sorted(out.rglob("mushin_provenance.json"))
     assert len(records) == 2
     return [json.loads(record.read_text())["git"] for record in records]
@@ -1274,7 +1333,12 @@ def test_the_git_state_is_that_of_the_tasks_source(tmp_path, monkeypatch):
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_task_in_no_work_tree_records_the_launch_directorys(tmp_path, monkeypatch):
     """A task whose source is in no work tree (a script in a scratch
-    directory) records the tree it was launched from, as before."""
+    directory) records the tree it was launched from, as before, but not
+    that tree's commit as holding the code that ran: whether it is dirty is
+    unknown (None).
+
+    Regression: found in an audit of provenance. The record said clean, so
+    `sha` and `dirty=False` vouched for code that commit does not hold."""
     scratch, data = tmp_path / "scratch", tmp_path / "data"
     scratch.mkdir()
     data.mkdir()
@@ -1284,7 +1348,88 @@ def test_a_task_in_no_work_tree_records_the_launch_directorys(tmp_path, monkeypa
     monkeypatch.chdir(data)
     for git in _sweep_git(module.task, tmp_path / "out"):
         assert Path(git["root"]).resolve() == data.resolve()
+        assert git["sha"] is not None and git["dirty"] is None
+
+
+def _committed_repo(path):
+    """A repository at ``path`` whose one commit holds `train.py` and a
+    `.gitignore` that ignores `scratch/`."""
+    path.mkdir(exist_ok=True)
+    _git_here("init", "-q", cwd=path)
+    (path / "train.py").write_text("lr = 1\n")
+    (path / ".gitignore").write_text("scratch/\n")
+    _git_here("add", ".", cwd=path)
+    _git_here("commit", "-q", "-m", "first", cwd=path)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_committed_task_in_a_clean_tree_is_clean(tmp_path, monkeypatch):
+    """The control for the cases below: a task its tree's commit holds, in a
+    tree with nothing uncommitted, is recorded clean."""
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    module = _project_module(repo, "provenance_committed_task", monkeypatch)
+    _git_here("add", ".", cwd=repo)
+    _git_here("commit", "-q", "-m", "task", cwd=repo)
+    monkeypatch.chdir(repo)
+    for git in _sweep_git(module.task, tmp_path / "out"):
+        assert Path(git["root"]).resolve() == repo.resolve()
         assert git["sha"] is not None and git["dirty"] is False
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_task_under_an_ignored_folder_is_dirty(tmp_path, monkeypatch):
+    """A task in a folder `.gitignore` names (`scratch/`, `notebooks/`) is in
+    no commit, and `git status` does not list it.
+
+    Regression: found in an audit of provenance. The record said clean, so
+    `sha` and `dirty=False` vouched for code that commit does not hold."""
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    (repo / "scratch").mkdir()
+    module = _project_module(repo / "scratch", "provenance_ignored_task", monkeypatch)
+    monkeypatch.chdir(repo)
+    for git in _sweep_git(module.task, tmp_path / "out"):
+        assert Path(git["root"]).resolve() == repo.resolve()
+        assert git["sha"] is not None and git["dirty"] is True
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("mark", ["--assume-unchanged", "--skip-worktree"])
+def test_an_edit_git_status_is_told_to_skip_is_dirty(tmp_path, monkeypatch, mark):
+    """`git update-index --assume-unchanged` or `--skip-worktree` (a common
+    way to keep local edits out of `git status`) hides an edit from `git
+    status`, not from the code that runs.
+
+    Regression: found in an audit of provenance. The record said clean, so
+    `sha` and `dirty=False` vouched for code that commit does not hold."""
+    from mushin import _provenance
+
+    _committed_repo(tmp_path)
+    _git_here("update-index", mark, "train.py", cwd=tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert _provenance._git()["dirty"] is False  # marked, not edited
+    (tmp_path / "train.py").write_text("lr = 3\n")
+    assert _provenance._git()["dirty"] is True
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize(
+    "mark, dirty", [("--assume-unchanged", True), ("--skip-worktree", False)]
+)
+def test_a_marked_file_that_is_gone_is_dirty_unless_sparse(
+    tmp_path, monkeypatch, mark, dirty
+):
+    """A skip-worktree file absent from the tree is outside a sparse
+    checkout, which is how git leaves one; an assume-unchanged one was
+    deleted."""
+    from mushin import _provenance
+
+    _committed_repo(tmp_path)
+    _git_here("update-index", mark, "train.py", cwd=tmp_path)
+    (tmp_path / "train.py").unlink()
+    monkeypatch.chdir(tmp_path)
+    assert _provenance._git()["dirty"] is dirty
 
 
 def test_the_source_is_the_first_of_the_sweeps_own_code(tmp_path, monkeypatch):
@@ -1382,6 +1527,93 @@ def test_a_token_shape_is_read_at_the_start_of_a_word(value, redacted):
 
     recorded = capture(config={"name": value})["config"]["name"]
     assert recorded == ("***REDACTED***" if redacted else value)
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("access_key", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        ("aws_secret_access_key", "wJalrXUtnFEMI"),
+        ("db_pwd", "hunter2"),
+        ("passphrase", "correct horse battery staple"),
+        # A word that names only a credential redacts a number too.
+        ("db_password", 123456),
+        ("stripe_key", "sk_live_51HxAbCdEfGhIjKlMnOpQr"),
+        ("gh_pat", "github_pat_11ABCDEFG0123456789_abcdefghijklmnop"),
+        ("gh_app", "ghs_16C7e42F292c6912E7710c838347Ae178B4a"),
+        ("google_maps", "AIzaSyA-1234567890abcdefghijklmnopqrstu"),
+        ("gitlab", "glpat-xxxxxxxxxxxxxxxxxxxx"),
+        ("aws_session", "ASIAIOSFODNN7EXAMPLE"),
+        ("deploy", "-----BEGIN OPENSSH PRIVATE KEY-----b3BlbnNzaC1rZXktdjEAAAAA"),
+    ],
+)
+def test_a_credential_by_its_key_or_its_shape_is_redacted(key, value):
+    """Regression: found in an invariant audit (each was recorded as it
+    was)."""
+    from mushin._provenance import capture
+
+    assert capture(config={key: value})["config"] == {key: "***REDACTED***"}
+
+
+@pytest.mark.parametrize(
+    "value, recorded",
+    [
+        (
+            "postgresql://admin:hunter2@db.internal:5432/exp",
+            "postgresql://***REDACTED***@db.internal:5432/exp",
+        ),
+        (
+            "https://user:s3cretpass@mlflow.example.com",
+            "https://***REDACTED***@mlflow.example.com",
+        ),
+        # A password with an `@` in it, unescaped, as written by hand.
+        ("mysql://root:p@ss@db/x", "mysql://***REDACTED***@db/x"),
+        # A token as the user name, and a URL inside other text.
+        (
+            "clone a_https://x-token@git.example.com/r",
+            "clone a_https://***REDACTED***@git.example.com/r",
+        ),
+        # ssh authenticates by key: its bare user names an account.
+        (
+            "git+ssh://git@github.com/org/repo.git",
+            "git+ssh://git@github.com/org/repo.git",
+        ),
+        ("https://example.com/x?email=a@b.c", "https://example.com/x?email=a@b.c"),
+    ],
+)
+def test_a_urls_user_and_password_are_redacted_from_it(value, recorded):
+    """The URL stays, so the record still names the host. Regression: found
+    in an invariant audit (`database_url` kept its password)."""
+    from mushin._provenance import capture
+
+    assert capture(config={"database_url": value})["config"]["database_url"] == recorded
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("token_dropout", 0.1),
+        ("token_merging_ratio", 0.5),
+        ("token_budget", 4096),
+        ("num_token", 16),
+        ("vision_token_count", 576),
+        ("token_limit", 2048),
+        ("auth_level", 2),
+        ("secret_sauce_weight", 0.3),
+        ("use_auth_token", True),
+        ("aws_region", "ASIA_pacific_2020"),
+    ],
+)
+def test_a_number_under_token_secret_or_auth_is_kept(key, value):
+    """`token`, `secret` and `auth` name what hyperparameters are named after
+    too; a credential is text, so a number or a boolean under them is kept,
+    and cells swept over one stay apart. Regression: found in an invariant
+    audit (each was redacted)."""
+    from mushin._provenance import capture
+
+    assert capture(config={key: value})["config"] == {key: value}
+    if not isinstance(value, str):
+        assert capture(config={key: "abc123"})["config"] == {key: "***REDACTED***"}
 
 
 def test_the_record_names_the_cells_own_interpreter_and_platform():

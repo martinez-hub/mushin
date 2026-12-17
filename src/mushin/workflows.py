@@ -6148,9 +6148,18 @@ def _write_env_snapshot(working_dir: Path) -> None:
     exports the lockfile of whatever project the current directory is in,
     which says what a sync would install, not what is installed (an extra
     not synced, another project's lock). Raises what keeps any snapshot
-    from being written (`_capture_env_snapshot` warns of it)."""
+    from being written (`_capture_env_snapshot` warns of it).
+
+    The user and password of every URL in the listing are removed
+    (`redact_url_credentials`), whichever tool wrote it: ``pip freeze``
+    lists an editable install from a clone by its remote's URL, which held
+    a token for a clone made with one (``-e
+    git+https://user:token@github.com/...``), and the snapshot lands beside
+    results that are shared and archived."""
     import platform
     import subprocess
+
+    from ._provenance import redact_url_credentials
 
     working_dir = Path(working_dir)
     working_dir.mkdir(parents=True, exist_ok=True)
@@ -6196,7 +6205,8 @@ def _write_env_snapshot(working_dir: Path) -> None:
             # made holds no pip: that one exits non-zero, below.
             continue
         if res.returncode == 0 and res.stdout.strip():
-            out.write_text(header(tool) + res.stdout, encoding="utf-8")
+            listing = redact_url_credentials(res.stdout, replacement="")
+            out.write_text(header(tool) + listing, encoding="utf-8")
             return
 
     # Fallback: the distributions the running interpreter imports from.
@@ -6207,9 +6217,8 @@ def _write_env_snapshot(working_dir: Path) -> None:
         for d in distributions()
         if d.metadata["Name"]
     )
-    out.write_text(
-        header("importlib.metadata") + "\n".join(lines) + "\n", encoding="utf-8"
-    )
+    listing = redact_url_credentials("\n".join(lines) + "\n", replacement="")
+    out.write_text(header("importlib.metadata") + listing, encoding="utf-8")
 
 
 class BaseWorkflow:

@@ -492,6 +492,88 @@ def test_get_failures_reads_no_cell_a_symlink_leads_out_of_root(tmp_path):
     assert [f["combo"] for f in _get_failures(exp, root)["failures"]] == ["x=2"]
 
 
+def _sweep_out_of_root(tmp_path, xs, fail=None):
+    """A sweep ``<tmp>/allowed/s`` over ``x`` (the cell ``x=fail`` failing),
+    with a dir ``<tmp>/outside`` beside --root (``<tmp>/allowed``), and its
+    manifest as written."""
+    import json
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x):
+            if x == fail:
+                raise RuntimeError("boom")
+            return dict(v=float(x))
+
+    root, outside = tmp_path / "allowed", tmp_path / "outside"
+    outside.mkdir()
+    wd = root / "s"
+    W().run(x=multirun(xs), working_dir=str(wd), on_error="nan")
+    manifest = json.loads((wd / "mushin_sweep_manifest.json").read_text())
+    return root, outside, wd, manifest
+
+
+def _lead_out(link: Path, target: Path, text: str) -> None:
+    """``link`` replaced by a symlink to ``target``, which holds ``text``."""
+    target.write_text(text)
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+
+
+@pytest.mark.parametrize("file", ["multirun.yaml", "mushin_sweep_manifest.json"])
+def test_get_failures_reads_no_sweep_file_a_symlink_leads_out_of_root(tmp_path, file):
+    """The sweep's multirun.yaml names its latest run, and, without one, its
+    manifest lists its dirs: either one a symlink leads out of --root is not
+    read, so what the file there holds does not decide what is served, and
+    the result names it.
+
+    Regression: found in an audit of the MCP server. It read both, so an
+    outside multirun.yaml naming another run, or an outside manifest listing
+    the failed cell in another dir, served no failure, while ``unreadable``
+    said the manifest was not read."""
+    import json
+
+    from mushin.mcp.server import _OUTSIDE_ROOT, _get_failures
+
+    root, outside, wd, manifest = _sweep_out_of_root(tmp_path, [0, 1, 2], fail=1)
+    if file == "multirun.yaml":
+        text = (wd / file).read_text().replace(manifest["run_id"], "another-run")
+    else:
+        (wd / "multirun.yaml").unlink()  # a sweep from before runs were named
+        manifest["cells"]["x=1"]["dir"] = "9"
+        text = json.dumps(manifest)
+    _lead_out(wd / file, outside / file, text)
+
+    out = _get_failures(wd, root)
+    assert [f["combo"] for f in out["failures"]] == ["x=1"]
+    assert out["unreadable"] == {file: _OUTSIDE_ROOT}
+
+
+def test_a_manifest_out_of_root_does_not_choose_a_copied_cells_dir(tmp_path):
+    """Where two dirs hold one cell (a copy of a cell dir), the manifest
+    names the one read; one a symlink leads out of --root is not read, so it
+    does not choose which dir is served.
+
+    Regression: found in an audit of the MCP server, which read it for
+    `get_metrics`, `describe_experiment` and `get_config`."""
+    import json
+    import shutil
+
+    from mushin.mcp.server import _load_runs
+
+    root, outside, wd, manifest = _sweep_out_of_root(tmp_path, [0, 1])
+    shutil.copytree(wd / "0", wd / "7")  # the same record, and its time
+    manifest["cells"]["x=0"]["dir"] = "7"
+    _lead_out(
+        wd / "mushin_sweep_manifest.json",
+        outside / "manifest.json",
+        json.dumps(manifest),
+    )
+    with pytest.warns(UserWarning, match="more than one dir"):
+        served = {Path(run.working_dir).name for run in _load_runs(wd, root)}
+    assert served == {"0", "1"}  # by its record, as without a manifest
+
+
 def test_tensor_metrics_skipped_on_unsafe_torch(tmp_path):
     """A raw-tensor metrics file is skipped (never unsafely loaded) on old torch."""
     from mushin.mcp import server

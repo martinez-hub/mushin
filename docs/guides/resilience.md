@@ -422,12 +422,20 @@ Every run (fail-soft or not) writes a per-job provenance record,
 `mushin_provenance.json`, into each job directory *before* the task executes
 (and before `pre_task`), so even a failing cell leaves its lineage behind. It
 captures the git state of the work tree that holds the task's source (else of
-the directory you launched from): its `root`, the SHA, and whether it was dirty
-(untracked files count, whatever your git config hides), key package versions,
-the interpreter and platform of the process that ran the cell, the config as
-written (an interpolation such as
-`${oc.env:DB_URL}` is kept as its text, so the value it reads never reaches the
-file, and a secret-looking value is redacted) and, once the task has returned,
+the directory you launched from): its `root`, the SHA, and whether it was
+dirty, that is whether the code that ran differs from that commit. Untracked
+files count, whatever your git config hides, and so do an edit `git status` is
+told to skip (`git update-index --assume-unchanged` or `--skip-worktree`) and a
+file of the sweep's own code (the task's, the workflow class's) that is not
+committed, even one `.gitignore` names. `dirty` is `null` (unknown) when such a
+file is in no part of that tree (a script in a scratch directory, launched from
+a repository), since that commit cannot hold it. It also records key package
+versions (mushin's as the version of the code that ran, whatever is installed,
+then torch, numpy, Lightning, Hydra, hydra-zen and OmegaConf), the interpreter
+and platform of the process that ran the cell, the config as written (an
+interpolation such as `${oc.env:DB_URL}` is kept as its text, so the value it
+reads never reaches the file, and a secret-looking value is redacted) and, once
+the task has returned,
 the accelerator as the cell's process saw it (the CUDA build, the cuDNN version
 and the device once the task initialized CUDA, or the device when MPS is
 available). It is `null` when that process never imported torch. With torch
@@ -443,11 +451,24 @@ GPU, and records from 0.21 and earlier the cuDNN version, even for a task that
 stayed on the CPU, so `diff` against such a sweep reports that change once. A
 cell killed during its task keeps the view its process had
 before the task, and one whose record cannot be rewritten after its task keeps
-it too, with a warning naming the file. A value is secret-looking when a word
-of its key names a secret (`api_key`, `hf_token`, `access_token_value`,
-`db_password`, `Authorization`; whole words, so `max_tokens`, `tokenizer`, `author` and a
-tokenizer's `eos_token` are kept) or when it is shaped like a provider token
-(`sk-...`, `hf_...`, `ghp_...`) at the start of a word. A config that cannot
+it too, with a warning naming the file. A value is secret-looking when a whole
+word of its key names a credential, or when the value is shaped like one. The
+words `password`, `passwd`, `pwd`, `passphrase`, `credential` and `apikey`,
+and the pairs `api_key`, `access_key`, `secret_key` and `private_key`, singular
+or plural and in any case, redact whatever value their key holds
+(`db_password`, `aws_secret_access_key`). The words `token`, `secret`,
+`secrets`, `auth`, `oauth`, `authorization` and `authentication` (`hf_token`,
+`access_token_value`, `client_secret`, `Authorization`) redact any value but
+a number or a boolean, since hyperparameters are named after them too
+(`token_budget: 4096`, `auth_level: 2` and `use_auth_token: true` are kept).
+Whole words only, so `max_tokens`, `tokenizer`, `author` and a tokenizer's
+`eos_token` are kept.
+Under any key, a provider token at the start of a word (`sk-...`, `hf_...`,
+`ghp_...`, `github_pat_...`, `glpat-...`, `sk_live_...`, `AKIA...`, `AIza...`)
+or a private key block is redacted, and so are the user and password of a
+URL (`postgresql://user:password@host/db` is recorded as
+`postgresql://***REDACTED***@host/db`), but for the bare user of an ssh URL
+(`git+ssh://git@github.com/...`), which names an account. A config that cannot
 be read as one is recorded as `null`, and the record's own `error` says why. A record that
 cannot be written at all does not stop the cell: the cell runs without it,
 and its process warns once for each distinct failure, naming it, so a dataset
@@ -478,8 +499,11 @@ snapshot alongside the sweep: `mushin_env.txt`, the packages installed in the
 environment of the Python running the sweep (`uv pip freeze` asked about that
 interpreter, else its own `pip freeze`, else an `importlib.metadata` dump),
 under a comment line naming the interpreter, its Python version and the tool.
-A snapshot that cannot be written is warned of, with the reason, and the
-sweep's results stand:
+The user and password of any URL in the list are removed, as in the record's
+config: `pip freeze` lists a package installed editable from a clone by its
+remote's URL, which holds the token of a clone made with one
+(`-e git+https://user:token@github.com/...`). A snapshot that cannot be
+written is warned of, with the reason, and the sweep's results stand:
 
 ```python
 wf.run(..., working_dir="runs/experiment", capture_env=True)
