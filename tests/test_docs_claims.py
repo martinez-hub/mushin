@@ -321,12 +321,22 @@ def test_the_resilience_guide_shows_the_lightning_recipe():
 
 
 def test_the_workflows_guide_quotes_the_yaml_limits():
-    from mushin._hydra import YAML_MAX_NESTING, YAML_READ_NODE_LIMIT
+    from mushin._hydra import (
+        YAML_ALIAS_MIN_NODES,
+        YAML_ALIAS_RATIO,
+        YAML_MAX_NESTING,
+        YAML_READ_NODE_LIMIT,
+    )
 
     text = (ROOT / "docs" / "guides" / "workflows.md").read_text(encoding="utf-8")
     guide = " ".join(text.split())
     assert f"limit of {YAML_READ_NODE_LIMIT:,} nodes" in guide
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
+    assert (
+        f"past {YAML_ALIAS_MIN_NODES:,} nodes and to more than "
+        f"{YAML_ALIAS_RATIO} times the nodes it holds, or past "
+        f"{YAML_READ_NODE_LIMIT:,} nodes"
+    ) in guide
 
 
 def test_the_workflows_guide_quotes_how_many_group_combinations_run_composes():

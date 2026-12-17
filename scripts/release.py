@@ -11,9 +11,9 @@ Tag and release workflow runs `notes`; both work the same way locally.
         added it, builds the CHANGELOG.md section from changes/ (towncrier,
         which also deletes the fragments), sets the version in pyproject.toml
         and uv.lock (`uv version --no-sync`), and brings CITATION.cff, the
-        README's BibTeX block and the CHANGELOG.md footer links to the new
-        version, so tests/test_release_metadata.py passes. Prints the new
-        version.
+        README's BibTeX block, the CHANGELOG.md footer links and
+        `mushin.__version__` to the new version, so
+        tests/test_release_metadata.py passes. Prints the new version.
 
     python scripts/release.py notes X.Y.Z [--limit BYTES --full-notes-at URL]
         Prints that version's CHANGELOG.md section, without its heading, as
@@ -36,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REPO_URL = "https://github.com/martinez-hub/mushin"
+PACKAGE_INIT = "src/mushin/__init__.py"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
 
@@ -190,6 +191,15 @@ def update_readme(text: str, version: str, year: str) -> str:
     if (n_version, n_year) != (1, 1):
         raise SystemExit("README.md: the BibTeX block needs one version and one year")
     return text[: block.start()] + new_block + text[block.end() :]
+
+
+def update_package_version(text: str, version: str) -> str:
+    """Set `__version__` in `src/mushin/__init__.py`, which provenance
+    records as the version of the code that ran."""
+    text, n = re.subn(r'(?m)^__version__ = ".*"$', f'__version__ = "{version}"', text)
+    if n != 1:
+        raise SystemExit("src/mushin/__init__.py: expected one __version__ line")
+    return text
 
 
 def update_changelog_footer(text: str, version: str, previous: str) -> str:
@@ -370,6 +380,7 @@ def prepare(spec: str) -> str:
     _write("CHANGELOG.md", update_changelog_footer(changelog, new, current))
     _write("CITATION.cff", update_citation(_read("CITATION.cff"), new, date))
     _write("README.md", update_readme(_read("README.md"), new, date[:4]))
+    _write(PACKAGE_INIT, update_package_version(_read(PACKAGE_INIT), new))
     return new
 
 
