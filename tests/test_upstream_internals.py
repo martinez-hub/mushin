@@ -1843,3 +1843,249 @@ def test_the_nesting_check_stops_at_a_second_document():
 def test_the_nesting_check_leaves_bad_yaml_to_the_reader():
     check_yaml_nesting("a: [unclosed", "x.yaml")
     check_yaml_nesting("", "x.yaml")
+
+
+# --- a job's config, read as its job read it -----------------------------------
+
+#: A job's `hydra.yaml`, as `_hydra_yaml.load_hydra_record` reads one back.
+_A_JOBS_RECORD = {
+    "hydra": {"job": {"num": 7}, "runtime": {"output_dir": "/the/jobs/dir"}}
+}
+
+
+@pytest.mark.parametrize(
+    "text, received",
+    [
+        ("${hydra:job.num}", 7),
+        ("${ hydra : job.num }", 7),
+        ("at ${hydra:runtime.output_dir}/x", "at /the/jobs/dir/x"),
+        ("${hydra:job.num}-${hydra:job.num}", "7-7"),
+        ("${oc.select:missing,${hydra:runtime.output_dir}}", "/the/jobs/dir"),
+        ("${hydra:${which}}", 7),
+        ("${t.out}", "/the/jobs/dir"),
+    ],
+)
+def test_a_jobs_config_reads_hydra_as_its_job_did(text, received):
+    """Each call of Hydra's ``hydra`` resolver in a job's config, as OmegaConf
+    parses it (with spaces, nested in another's argument, its argument an
+    interpolation, reached through another node), reads the job's own
+    record; the config itself is left as written."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"a": text, "which": "job.num", "t": {"out": "${hydra:runtime.output_dir}"}}
+    )
+    OmegaConf.set_readonly(cfg, True)
+    with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as job:
+        assert job.a == received
+        assert OmegaConf.is_readonly(job)
+    assert OmegaConf.to_container(cfg)["a"] == text
+
+
+@pytest.mark.parametrize("record", [None, _A_JOBS_RECORD])
+def test_a_jobs_config_never_reads_the_process_hydra_config(monkeypatch, record):
+    """With no record of the job's HydraConfig, a ``${hydra:...}`` fails to
+    resolve, as outside any job, even where the process holds one (a
+    `@hydra.main` app's own, #450); with one, it reads the record. The
+    process's HydraConfig is neither read nor set aside meanwhile."""
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationResolutionError
+
+    # Hydra's own `hydra` resolver, as every launch registers it.
+    setup_globals()
+    the_apps = OmegaConf.create({"hydra": {"job": {"num": 3}}})
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", the_apps)
+    cfg = OmegaConf.create({"a": "${hydra:job.num}"})
+    with _hydra.read_as_job(cfg, record) as job:
+        assert HydraConfig.instance().cfg is the_apps
+        if record is None:
+            with pytest.raises(InterpolationResolutionError, match="not set"):
+                _ = job.a
+        else:
+            assert job.a == 7
+    assert cfg.a == 3
+
+
+@pytest.mark.parametrize("inside_an_app", [False, True])
+def test_a_hydra_call_in_the_record_reads_the_record_too(monkeypatch, inside_an_app):
+    """A ``${hydra:...}`` the job's record itself holds (``hydra.run.dir:
+    ${hydra:runtime.cwd}/runs``) reads that record, as the job's own
+    HydraConfig read itself: outside a Hydra app, and inside one, whose own
+    HydraConfig is never read.
+
+    Regression (Codex review of #566): only the job's config was renamed,
+    so the record's own call read the process's HydraConfig: it failed
+    outside an app, and gave the app's directory inside one."""
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+
+    if inside_an_app:
+        setup_globals()
+        the_apps = {"hydra": {"runtime": {"cwd": "/the/app"}}}
+        monkeypatch.setattr(HydraConfig.instance(), "cfg", OmegaConf.create(the_apps))
+    record = {
+        "hydra": {
+            "runtime": {"cwd": "/the/job"},
+            "run": {"dir": "${hydra:runtime.cwd}/runs"},
+        }
+    }
+    cfg = OmegaConf.create({"root_dir": "${hydra:run.dir}"})
+    with _hydra.read_as_job(cfg, record) as job:
+        assert job.root_dir == "/the/job/runs"
+    assert record["hydra"]["run"]["dir"] == "${hydra:runtime.cwd}/runs"
+
+
+def test_a_hydra_call_in_a_tuple_reads_the_record():
+    """A ``${hydra:...}`` in a tuple, nested in a dict or holding a list,
+    reads the job's record like any other: on OmegaConf 2.4 a tuple stays
+    a TupleConfig, which refuses item assignment, where 2.3 makes it a
+    list.
+
+    Regression (Codex review of #566): the renaming walked only dicts and
+    lists, so a call in a TupleConfig read the process's HydraConfig."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"d": {"t": (1, "${hydra:job.num}")}, "u": ("x", ["${hydra:job.num}"])}
+    )
+    with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as job:
+        assert list(job.d.t) == [1, 7]
+        assert list(job.u[1]) == [7]
+    written = OmegaConf.to_container(cfg, resolve=False)
+    assert list(written["d"]["t"]) == [1, "${hydra:job.num}"]
+    assert written["u"][1] == ["${hydra:job.num}"]
+
+
+def test_a_container_written_out_as_text_reads_as_its_job_wrote_it(monkeypatch):
+    """A string that writes out a container holding a ``${hydra:...}``
+    (``label: '<${m.paths}>'``) holds the call as the container holds it,
+    unresolved: each reader of a job's config outside the job (a swept
+    dict the driver or a reload reads, `show`'s, a dir that is not a cell
+    of the run) reads it as the job did, with the job's record and without.
+
+    Regression (Codex review of #566): `read_as_job`'s copy names the call
+    `_JOB_HYDRA_RESOLVER`, and each such reader read that name, which no
+    job's config holds."""
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+
+    from mushin._show import _dict_as_received
+    from mushin.workflows import MultiRunMetricsWorkflow, _node_as_read
+
+    cfg = OmegaConf.create(
+        {
+            "m": {
+                "paths": {"out": "${hydra:job.num}"},
+                "seq": ["${ hydra : job.num }", 2],
+                "label": "<${m.paths}>",
+                "items": ["at ${m.seq}"],
+            }
+        }
+    )
+    # The job's own read: Hydra's `hydra` resolver, against its HydraConfig.
+    setup_globals()
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", OmegaConf.create(_A_JOBS_RECORD))
+    received = OmegaConf.to_container(cfg.m, resolve=True)
+    assert "${hydra:job.num}" in received["label"]
+    assert "${ hydra : job.num }" in received["items"][0]
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", None)
+
+    assert _node_as_read(cfg, "m", _A_JOBS_RECORD) == (received, False)
+    assert _dict_as_received(cfg, "m", None, _A_JOBS_RECORD) == received
+    workflow = MultiRunMetricsWorkflow()
+    for name in ("label", "items"):
+        read = workflow._unkeyed_value(cfg, f"m.{name}", None, lambda name: None)
+        assert read == workflow._sanitize_coordinate_for_xarray(received[name])
+
+
+@pytest.mark.parametrize("text", ["\\${hydra:job.num}", "${hydra.job}", "plain", 1])
+def test_a_config_that_calls_no_hydra_resolver_is_read_as_it_is(text):
+    """An escaped ``\\${hydra:...}`` is text, and a ``${hydra.job}`` a key:
+    a config that calls no ``hydra`` resolver is read itself, uncopied,
+    and registers nothing."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create({"a": text, "hydra": {"job": 5}})
+    with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as job:
+        assert job is cfg
+        assert not OmegaConf.has_resolver(_hydra._JOB_HYDRA_RESOLVER)
+
+
+def test_reads_nest_and_clear_their_resolver_when_the_last_ends():
+    """A read inside another, in one thread, reads its own record, and the
+    outer one reads its own again after it; the resolver the reads call is
+    registered while one lasts, and cleared after the last, on an error
+    too."""
+    from omegaconf import OmegaConf
+
+    other = {"hydra": {"job": {"num": 8}}}
+    cfg = OmegaConf.create({"a": "${hydra:job.num}"})
+    with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as outer:
+        with _hydra.read_as_job(cfg, other) as inner:
+            assert (inner.a, outer.a) == (8, 8)
+        assert outer.a == 7
+        assert OmegaConf.has_resolver(_hydra._JOB_HYDRA_RESOLVER)
+    assert not OmegaConf.has_resolver(_hydra._JOB_HYDRA_RESOLVER)
+    with pytest.raises(RuntimeError), _hydra.read_as_job(cfg, _A_JOBS_RECORD):
+        raise RuntimeError
+    assert not OmegaConf.has_resolver(_hydra._JOB_HYDRA_RESOLVER)
+
+
+def test_a_read_in_one_thread_leaves_another_threads_job_its_own(monkeypatch):
+    """While a read holds one job's record in one thread, in the middle of
+    resolving its config, another thread's running job reads its own
+    context (`job_context`, a ``${hydra:...}``), and a read in that thread
+    its own record, as the first read does while the second lasts: what
+    the global swap these reads replaced did not (settling H20)."""
+    import threading
+
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+
+    from mushin._hydra import job_context
+
+    setup_globals()
+    held, let_go = threading.Event(), threading.Event()
+
+    def hold():
+        held.set()
+        let_go.wait(timeout=60)
+        return "held"
+
+    OmegaConf.register_new_resolver("mushin_test_hold_read", hold)
+    try:
+        running = OmegaConf.create({"hydra": {"job": {"num": 3}}})
+        monkeypatch.setattr(HydraConfig.instance(), "cfg", running)
+        # The reader is held before it reads ``a``.
+        cfg = OmegaConf.create(
+            {"b": "${mushin_test_hold_read:}", "a": "${hydra:job.num}"}
+        )
+        read = []
+
+        def reader():
+            with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as job:
+                read.append(OmegaConf.to_container(job, resolve=True))
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        try:
+            assert held.wait(timeout=60)
+            own = OmegaConf.create({"num": "${hydra:job.num}"})
+            seen = (job_context().num, own.num)
+            # The reader reads ``a`` while this thread's own read lasts.
+            with _hydra.read_as_job(cfg, {"hydra": {"job": {"num": 9}}}) as job:
+                let_go.set()
+                thread.join(timeout=60)
+                seen += (job.a,)
+        finally:
+            let_go.set()
+            thread.join(timeout=60)
+    finally:
+        OmegaConf.clear_resolver("mushin_test_hold_read")
+    assert seen == (3, 3, 9)
+    assert read == [{"b": "held", "a": 7}]

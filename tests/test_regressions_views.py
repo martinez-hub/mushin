@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import warnings
 from dataclasses import dataclass, make_dataclass
 from pathlib import Path
@@ -1906,10 +1907,14 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     from mushin._resume import STATUS_FILE
     from mushin._sweep_io import METRICS_FILE
 
-    # run()'s guards off, as before them, so the sweep runs: under another
-    # sweeper the guard on values as their field reads them compares
-    # nothing, and an earlier mushin let values equal in Python through.
-    monkeypatch.setattr(workflows, "_BASIC_SWEEPER", "an earlier mushin's")
+    # run()'s guards off, as before them, so the sweep runs: the guard on
+    # values as their field reads them takes none, and an earlier mushin
+    # let values equal in Python through.
+    monkeypatch.setattr(
+        workflows,
+        "_as_jobs_take",
+        lambda cfg, key, values: [workflows._NOT_TAKEN] * len(values),
+    )
     monkeypatch.setattr(workflows, "_equal_in_python", lambda values: [])
     wd = _fresh(tmp_path) / "s"
     _FAILING_JOBS.clear()
@@ -2570,6 +2575,135 @@ def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_recei
         "failed": [],
         "complete": True,
     }
+
+
+#: The name of the thread `_hold_the_reader` holds, and the resolver it is.
+_READER = "mushin-test-reader"
+_HOLD = "mushin_test_hold"
+#: Set by `_hold_the_reader` while it holds the reader; set by the job to
+#: let it go.
+_READER_HELD = threading.Event()
+_LET_GO = threading.Event()
+
+
+def _hold_the_reader() -> str:
+    """A resolver: in the thread `_READER`, at its first call, it signals
+    `_READER_HELD` and waits for `_LET_GO`, so the reader stops in the
+    middle of resolving a job's config; in any other thread, or after,
+    it returns at once."""
+    if threading.current_thread().name == _READER and not _READER_HELD.is_set():
+        _READER_HELD.set()
+        _LET_GO.wait(timeout=60)
+    return "held"
+
+
+#: The sweep dir `_SeesItsContext`'s task reloads, what each of its jobs
+#: read of its own context, and what each reload read; set per test.
+_RELOADING: list[Path] = []
+_SEEN: list = []
+_RELOADED: list = []
+
+
+class _SeesItsContext(MultiRunMetricsWorkflow):
+    """A task that reloads another sweep (`_RELOADING`) in a thread of its
+    own, and, while that reload is held in the middle of resolving a job's
+    config (`_hold_the_reader`), reads its own job's context, as
+    `job_context`, Hydra's ``HydraConfig`` and a ``${hydra:...}`` of a
+    config of its own read it."""
+
+    @staticmethod
+    def task(x):
+        from hydra.core.hydra_config import HydraConfig
+
+        from mushin._hydra import job_context
+        from mushin._sweep_io import METRICS_FILE
+
+        def reload():
+            try:
+                w = _Epochs().load_from_dir(_RELOADING[0], METRICS_FILE)
+                _RELOADED.append(w.to_xarray()["trainer"].values.tolist())
+            except Exception as e:  # noqa: BLE001 - the test reports it
+                _RELOADED.append(repr(e))
+
+        def read(how):
+            try:
+                return how()
+            except Exception as e:  # noqa: BLE001 - what the job read instead
+                return type(e).__name__
+
+        _READER_HELD.clear()
+        _LET_GO.clear()
+        reader = threading.Thread(target=reload, name=_READER)
+        reader.start()
+        try:
+            held = _READER_HELD.wait(timeout=60)
+            own = OmegaConf.create({"num": "${hydra:job.num}"})
+            _SEEN.append(
+                (
+                    held,
+                    read(lambda: job_context().num),
+                    read(lambda: HydraConfig.get().job.num),
+                    read(lambda: own.num),
+                )
+            )
+        finally:
+            _LET_GO.set()
+            reader.join(timeout=60)
+        return dict(v=float(x))
+
+
+def test_a_reload_in_another_thread_leaves_a_running_job_its_own_context(tmp_path):
+    """A reload of a sweep (`load_from_dir`, then `to_xarray`) in one
+    thread, held in the middle of resolving a job's config whose swept
+    dict merges into a default that reads Hydra's `hydra` resolver
+    (`root_dir: ${hydra:runtime.output_dir}`), leaves a job of another
+    sweep, running meanwhile in another thread, its own context: its
+    number, as `job_context`, Hydra's `HydraConfig` and a
+    `${hydra:job.num}` of its own read it; and the reload still names each
+    cell by the value its job received.
+
+    Regression: unreleased (settling H20): a reader of a job's config
+    resolved it with the process's HydraConfig set aside (none, or the
+    reloaded job's, as its snapshot records it), which every thread reads,
+    so a job running in another thread meanwhile read no job context, and
+    a `${hydra:...}` of its config failed ("HydraConfig was not set")."""
+    OmegaConf.register_new_resolver(_HOLD, _hold_the_reader)
+    _SEEN.clear()
+    _RELOADED.clear()
+    try:
+        reloading = _fresh(tmp_path) / "reloading"
+        config = OmegaConf.create(
+            {
+                "trainer": {
+                    "tag": "${" + _HOLD + ":}",
+                    "max_epochs": 10,
+                    "root_dir": "${hydra:runtime.output_dir}",
+                }
+            }
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            _Epochs(config).run(
+                trainer=multirun([{"max_epochs": 5}, {"max_epochs": 7}]),
+                working_dir=str(reloading),
+            )
+            _RELOADING[:] = [reloading]
+            _SeesItsContext().run(
+                x=multirun([1, 2]), working_dir=str(_fresh(tmp_path) / "s")
+            )
+        # Each job read its own number while the reload was held.
+        assert _SEEN == [(True, 0, 0, 0), (True, 1, 1, 1)]
+        received = [
+            {"tag": "held", "max_epochs": e, "root_dir": str(reloading / str(job))}
+            for job, e in enumerate((5, 7))
+        ]
+        assert _RELOADED == [received, received]
+    finally:
+        _LET_GO.set()
+        OmegaConf.clear_resolver(_HOLD)
+        _RELOADING.clear()
+        _SEEN.clear()
+        _RELOADED.clear()
 
 
 class _InCwd(MultiRunMetricsWorkflow):
