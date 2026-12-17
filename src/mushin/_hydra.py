@@ -601,7 +601,13 @@ def resolve_in_place(cfg: Any) -> None:
     interpolation, so the task read ``base``'s value where OmegaConf
     documents the literal text (and a plain Hydra task reads it), and one
     node reading another resolved before it read it resolved twice. A
-    string a resolver returns holding ``${`` is text as well. Each node is
+    string a resolver returns holding ``${`` is text as well. So is one
+    that is ``'???'`` (an ``${oc.env:NOTE}`` whose variable holds it),
+    which OmegaConf 2.3's lazy read hands a plain Hydra task, but which
+    ``OmegaConf.resolve`` writes back as its marker of a missing value, so
+    every cell failed reading it (`_missing_as_text`); OmegaConf 2.4.1 reads
+    any such value as missing, its lazy read too, and this raises its error
+    as ``resolve`` does. Each node is
     resolved once, in order, where it sits, as OmegaConf does: a node
     interpolation (``${model}``) after the node it names, then copied in,
     and a value that interpolates to a missing one (``b: ${a}`` where ``a:
@@ -685,7 +691,8 @@ def _no_text() -> str:
 class _TextMarks:
     """The marks one `resolve_in_place` call writes a string back behind
     while it resolves the rest: a string that resolved to text holding
-    ``${`` is held as `mark` and then its escaped text (`as_config_text`).
+    ``${``, or to ``'???'``, is held as `mark` and then its escaped text
+    (`as_config_text`).
 
     A node read alone (``${c.k}``, ``pre-${c.k}``, a resolver's argument)
     reads the text: the mark resolves to none and the escape to the text.
@@ -715,12 +722,12 @@ class _TextMarks:
 
     def text(self, value: Any) -> Any:
         """``value`` as `resolve_in_place` writes it back until every node
-        is resolved: a string that holds ``${`` marked, each marked string
-        a dict's text in it holds put back as the text it stands for; any
-        other value as it is."""
+        is resolved: a string that holds ``${``, or is ``'???'``, marked,
+        each marked string a dict's text in it holds put back as the text
+        it stands for; any other value as it is."""
         import re
 
-        if not isinstance(value, str) or "${" not in value:
+        if as_config_text(value) is value:
             return value
         if self.texts and self.mark in value:
             # Longest first: one marked string's repr may end another's.
@@ -828,14 +835,43 @@ def as_config_text(value: Any) -> Any:
     reads it back as this text, not as an interpolation: each ``${`` gets a
     backslash, and the backslashes before it are doubled, as OmegaConf's
     grammar reads them (``\\${`` is a literal ``${``, ``\\\\${x}`` a
-    backslash and an interpolation). Any other value as it is."""
+    backslash and an interpolation). The string ``'???'``, which OmegaConf
+    reads as its marker of a missing value, as text this OmegaConf reads
+    back as it (`_missing_as_text`), where there is one. Any other value as
+    it is."""
     import re
 
+    if isinstance(value, str) and value == "???":
+        text = _missing_as_text()
+        return value if text is None else text
     if not isinstance(value, str) or "${" not in value:
         return value
     return re.sub(
         r"(\\*)\$\{", lambda m: "\\" * (2 * len(m.group(1)) + 1) + "${", value
     )
+
+
+@functools.cache
+def _missing_as_text() -> str | None:
+    """Text the installed OmegaConf reads back as the string ``'???'``, not
+    as its marker of a missing value, or None where none does. Asked of
+    OmegaConf, not of its version: 2.4.1 reads its own escape, ``\\???``,
+    so; before it, no value is read as that string, but what a resolver
+    gives is (an ``${oc.env:...}`` that gives ``'???'``, as a plain Hydra
+    task reads it), so a call of OmegaConf's own ``oc.decode`` that gives it
+    is. 2.4.1 reads that one as a missing value, as it does whatever a
+    resolver gives that is ``'???'``."""
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    for text in ("\\???", "${oc.decode:'???'}"):
+        try:
+            node = OmegaConf.create({"v": text})
+            if not OmegaConf.is_missing(node, "v") and node.v == "???":
+                return text
+        except OmegaConfBaseException:
+            continue
+    return None
 
 
 def _execution_whitelist_active() -> bool:
@@ -2594,7 +2630,7 @@ def omegaconf_yaml_loader_factory() -> Any:
     hydra.yaml read (`mushin._hydra_yaml`) models, or None. OmegaConf 2.4.1
     moved it to ``omegaconf._yaml`` and rewrote it (it parses with libyaml,
     and limits alias expansion); the fast read does not model that one, so
-    every file goes to ``OmegaConf.load``. That is about 8 ms a hydra.yaml
+    every file goes to `yaml_config`. That is about 8 ms a hydra.yaml
     there, against about 2 ms for the fast read on 2.3 (and 10 ms for
     ``OmegaConf.load`` on 2.3): modelling 2.4.1's loader would win it back."""
     try:
@@ -2661,7 +2697,9 @@ class YamlReadError(ValueError):
 def load_yaml(path: Any) -> Any:
     """The config the YAML file at ``path`` holds, as ``OmegaConf.load``
     reads it (as hydra-zen's ``load_from_yaml`` called it): a ``DictConfig``,
-    or a ``ListConfig`` for a top-level list.
+    or a ``ListConfig`` for a top-level list; but a string OmegaConf writes
+    unquoted that its loader reads as a float (``1.0_e5``) is read as the
+    string it is (`_omegaconf_loader`).
 
     The file is read once (an ``OSError`` there is raised as it is: the
     only one this raises), then `yaml_config` builds the config from those
@@ -2671,14 +2709,62 @@ def load_yaml(path: Any) -> Any:
     return yaml_config(Path(path).read_bytes(), path)
 
 
+def yaml_unkept(
+    values: Iterable[str], keys: Iterable[str]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``{string: what it reads back as}`` for each string of ``values``,
+    held as a config's value, and (the second dict) of ``keys``, held as a
+    dict's key, that a sweep's YAML files do not give back as itself: written as Hydra writes a
+    config (``OmegaConf.to_yaml``) and read as mushin reads one back
+    (`yaml_config`), as written (interpolations unresolved). A string
+    holding ``${`` is written as its text (`as_config_text`), which holds
+    every character it does, and compared as that text.
+
+    Asked of the installed OmegaConf, whose writer differs between releases:
+    2.3 writes U+0085 (NEXT LINE) in a quoted string as a line break, which
+    its reader folds into a space, where 2.4.1 writes it escaped."""
+    from omegaconf import OmegaConf
+
+    values, keys = list(dict.fromkeys(values)), list(dict.fromkeys(keys))
+    if not values and not keys:
+        return {}, {}
+    # Each key in a mapping of its own: two that read back as one key would
+    # make one mapping a duplicate key, which OmegaConf's reader refuses.
+    written = {
+        "values": [as_config_text(v) for v in values],
+        "keys": [{as_config_text(k): 0} for k in keys],
+    }
+    read = OmegaConf.to_container(
+        yaml_config(
+            OmegaConf.to_yaml(written).encode("utf-8"),
+            "<a probe of the YAML round trip>",
+        ),
+        resolve=False,
+    )
+    as_values = {
+        string: back
+        for string, back in zip(values, read["values"], strict=True)
+        if not (isinstance(back, str) and back == as_config_text(string))
+    }
+    as_keys = {
+        string: back
+        for string, (back,) in zip(keys, read["keys"], strict=True)
+        if not (isinstance(back, str) and back == as_config_text(string))
+    }
+    return as_values, as_keys
+
+
 def yaml_config(data: bytes, where: Any) -> Any:
     """The config the YAML text ``data`` holds, read from ``where`` (a path,
     named in errors): `load_yaml` on bytes already read.
 
     Read as ``OmegaConf.load`` reads a file (UTF-8, universal newlines),
-    with `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless
-    the user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides;
-    a ``pathlib`` path written on Python 3.13 read back
+    parsed by OmegaConf's own loader (`yaml_data`, which reads back as
+    written a string OmegaConf's loader would read as a float) and built by
+    ``OmegaConf.create``, as ``OmegaConf.load`` builds it; with
+    `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
+    user set ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which then decides; a
+    ``pathlib`` path written on Python 3.13 read back
     (`patch_yaml_loader_for_paths`). A file nested deeper than
     `YAML_MAX_NESTING` is refused before OmegaConf reads it, and so is one
     whose top is no mapping or list (`_not_a_container`): a scalar, which
@@ -2690,17 +2776,12 @@ def yaml_config(data: bytes, where: Any) -> Any:
     while it was written reads as nothing, not as a config. Every such
     failure, and any error from the parse, is raised as `YamlReadError`
     from it; a ``MemoryError`` is raised as it is."""
-    import io
-
     from omegaconf import OmegaConf
 
-    def build(text: str) -> Any:
-        stream = io.StringIO(text)
-        if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
-            return OmegaConf.load(stream, max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
-        return OmegaConf.load(stream)
-
-    return _read_yaml(data, where, build)
+    # `_read_yaml` has refused a file whose top is no mapping or list, so
+    # what the parse gives is one, which `OmegaConf.load` hands to
+    # `OmegaConf.create`, as here (its node limit bounds only the parse).
+    return _read_yaml(data, where, lambda text: OmegaConf.create(_parsed(text)))
 
 
 def yaml_data(data: bytes, where: Any) -> Any:
@@ -2714,15 +2795,16 @@ def yaml_data(data: bytes, where: Any) -> Any:
     Parsed by OmegaConf's own loader, with `yaml_config`'s checks and node
     limit, and refused as `yaml_config` refuses: `YamlReadError`, or a
     ``MemoryError`` as it is."""
+    return _read_yaml(data, where, _parsed)
+
+
+def _parsed(text: str) -> Any:
+    """The values the YAML ``text`` holds, parsed by `_omegaconf_loader`."""
     import io
 
     import yaml
 
-    return _read_yaml(
-        data,
-        where,
-        lambda text: yaml.load(io.StringIO(text), Loader=_omegaconf_loader()),
-    )
+    return yaml.load(io.StringIO(text), Loader=_omegaconf_loader())
 
 
 def _omegaconf_loader() -> Any:
@@ -2731,15 +2813,66 @@ def _omegaconf_loader() -> Any:
     tags by `patch_yaml_loader_for_paths`), or 2.4.1's (the one
     ``omegaconf.omegaconf`` imported from ``omegaconf._yaml``) under
     `YAML_READ_NODE_LIMIT` unless the user set
-    ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which it then reads."""
-    factory = omegaconf_yaml_loader_factory()
-    if factory is not None:
-        return factory()
+    ``OMEGACONF_MAX_YAML_EXPANDED_NODES``, which it then reads.
+
+    But it reads a plain scalar that OmegaConf's dumper writes, unquoted,
+    only for a string as that string (`_written_bare`). OmegaConf's loader
+    adds a float pattern of its own, wider than what its dumper quotes (a
+    string that ``float()`` or PyYAML's YAML 1.1 resolvers read as no
+    string): ``'1.0_e5'``, ``'2.5_e3'`` are written bare and were read back
+    as 100000.0 and 2500.0, so a reload's configs, ``load_experiment`` and
+    `mushin.show` held a float where the task was given that string. A float
+    OmegaConf writes is never such text (PyYAML writes it as ``repr`` gives
+    it, with a signed exponent), so every float reads as before."""
     from omegaconf import omegaconf
 
-    if os.environ.get(NODE_LIMIT_ENV) is None and _load_takes_node_limit():
-        return omegaconf.get_yaml_loader(max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT)
-    return omegaconf.get_yaml_loader()
+    if _load_takes_node_limit():
+        if os.environ.get(NODE_LIMIT_ENV) is None:
+            loader = omegaconf.get_yaml_loader(
+                max_yaml_expanded_nodes=YAML_READ_NODE_LIMIT
+            )
+        else:
+            loader = omegaconf.get_yaml_loader()
+    else:
+        factory = omegaconf_yaml_loader_factory()
+        loader = omegaconf.get_yaml_loader() if factory is None else factory()
+    return _reading_strings_as_written(loader)
+
+
+#: PyYAML's tags of a float and of a string.
+_FLOAT_TAG = "tag:yaml.org,2002:float"
+_STR_TAG = "tag:yaml.org,2002:str"
+
+
+def _reading_strings_as_written(loader: type) -> type:
+    """``loader`` (a class OmegaConf made), but reading as a string a plain
+    scalar it resolves as a float where OmegaConf's dumper writes a string
+    so (`_written_bare`). ``resolve`` is the one method PyYAML's pure-Python
+    and libyaml composers both ask a scalar's tag of."""
+
+    class Loader(loader):  # type: ignore[valid-type, misc]
+        def resolve(self, kind: Any, value: Any, implicit: Any) -> Any:
+            tag = super().resolve(kind, value, implicit)
+            if tag == _FLOAT_TAG and isinstance(value, str) and _written_bare(value):
+                return _STR_TAG
+            return tag
+
+    return Loader
+
+
+@functools.lru_cache(maxsize=1024)
+def _written_bare(text: str) -> bool:
+    """Whether OmegaConf's dumper (`OmegaConf.to_yaml`, as Hydra writes a
+    config) writes the string ``text`` as this very text, unquoted. It
+    quotes a string that ``float()`` reads (both 2.3 and 2.4.1), so such
+    text is left to the loader without writing it."""
+    from omegaconf import OmegaConf
+
+    try:
+        float(text)
+    except ValueError:
+        return OmegaConf.to_yaml({"v": text}) == f"v: {text}\n"
+    return False
 
 
 def _read_yaml(data: bytes, where: Any, parse: Callable[[str], Any]) -> Any:

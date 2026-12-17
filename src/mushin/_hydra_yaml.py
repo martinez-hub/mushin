@@ -10,8 +10,9 @@ parses the file with PyYAML's pure-Python loader and then builds a config from
 it, which was about 90% of a 1000-cell reload. Here libyaml parses the file,
 the tree is checked as ``OmegaConf.create`` would check it, and the parse is
 used only for text that a YAML emitter wrote (see ``_parse_plain``). Any other
-file goes to `mushin._hydra.yaml_config` (``OmegaConf.load``), which gives the
-same result, or raises `mushin._hydra.YamlReadError` from OmegaConf's error.
+file goes to `mushin._hydra.yaml_config` (read as ``OmegaConf.load`` reads
+it), which gives the same result, or raises `mushin._hydra.YamlReadError`
+from OmegaConf's error.
 """
 
 from __future__ import annotations
