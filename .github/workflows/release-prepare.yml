@@ -5,10 +5,10 @@ name: Prepare release
 # changes, removes or deprecates something and a patch release otherwise;
 # `patch`, `minor`, `major` or an exact X.Y.Z overrides it. It builds the
 # CHANGELOG.md section from changes/ and brings pyproject.toml, uv.lock,
-# CITATION.cff, the README's BibTeX block and the CHANGELOG.md footer to the
-# new version (scripts/release.py), then opens `release: X.Y.Z` with the
-# `changelog-exempt` label the changelog gate needs. Merging that PR runs the
-# Tag and release workflow.
+# CITATION.cff, the README's BibTeX block, the CHANGELOG.md footer and
+# `mushin.__version__` to the new version (scripts/release.py), then opens
+# `release: X.Y.Z` with the `changelog-exempt` label the changelog gate needs.
+# Merging that PR runs the Tag and release workflow.
 #
 # Needs "Allow GitHub Actions to create and approve pull requests" in the
 # repository's Actions settings. GitHub holds the CI runs of a PR opened by a

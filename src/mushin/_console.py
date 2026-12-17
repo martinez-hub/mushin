@@ -120,10 +120,18 @@ def for_console(text: str, file: Any = STDOUT) -> str:
         text.encode(encoding, errors)
     except UnicodeEncodeError:
         handler = "backslashreplace" if errors == "strict" else _escaping(errors)
-        # Decoding with the same handler gives back what it wrote:
-        # surrogateescape's bytes return as the surrogates the stream will
-        # write as those bytes again.
-        return text.encode(encoding, handler).decode(encoding, errors)
+        try:
+            # Decoding with the same handler gives back what it wrote:
+            # surrogateescape's bytes return as the surrogates the stream
+            # will write as those bytes again.
+            return text.encode(encoding, handler).decode(encoding, errors)
+        # A stateful codec (ISO-2022) gives ASCII bytes a meaning: an ESC in
+        # the text (an ANSI colour code in a metric name) after an escape
+        # reads back as a shift sequence cut short, and the decode raised
+        # UnicodeDecodeError out of `echo`. ASCII escapes, as `echo` writes
+        # for a stream that lies about its encoding, fit every stream.
+        except UnicodeError:
+            return text.encode("ascii", "backslashreplace").decode("ascii")
     return text
 
 

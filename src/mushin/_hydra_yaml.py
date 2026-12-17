@@ -46,10 +46,12 @@ if CParser is not None:
         Hydra's 3 KB hydra.yaml it takes 0.4 ms, against 0.3 ms all in C and
         3 ms all in Python.
 
-        It refuses any alias (``*a``), which Hydra never writes, so the file
-        goes to OmegaConf. Writing an aliased tree back repeats each aliased
-        string once per alias, which lets a small crafted file take memory
-        that grows with the square of its size, and a cyclic alias would make
+        It refuses any alias (``*a``), which Hydra writes only where a config
+        holds one object twice (a Path), so the file goes to OmegaConf
+        (`mushin._hydra.load_yaml`, which bounds what aliases expand a file
+        to). Writing an aliased tree back repeats each aliased string once
+        per alias, which lets a small crafted file take memory that grows
+        with the square of its size, and a cyclic alias would make
         OmegaConf.create recurse until RecursionError.
 
         OmegaConf's loader also refuses a duplicate key. This one keeps the

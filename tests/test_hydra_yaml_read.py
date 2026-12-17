@@ -275,7 +275,7 @@ def test_plain_codecs_parse_in_c_and_compose_in_python():
     assert issubclass(loader, Composer)
     assert loader.compose_document is Composer.compose_document
     assert not issubclass(loader, yaml.CSafeLoader)
-    # It refuses any alias, which Hydra never writes.
+    # It refuses any alias, which sends the file to OmegaConf.
     with pytest.raises(yaml.composer.ComposerError, match="alias"):
         yaml.load("a: &x 1\nb: *x\n", Loader=loader)
     assert issubclass(libyaml_dumper, _hydra_yaml.CDumper)
@@ -442,6 +442,73 @@ def test_a_cyclic_alias_raises_as_before(tmp_path):
         outcome, error = _outcome(_read_as_before, p)
         assert outcome == "raises" and error in ("RecursionError", "ConstructorError")
         assert r.stdout.strip() == f"YamlReadError {error}", name
+
+
+def _alias_bomb(levels: int) -> str:
+    """The "billion laughs" file: each level a list of ten aliases of the one
+    before, so the text grows by 59 bytes a level and the tree it expands to
+    tenfold."""
+    lines = ['a0: &a0 ["lol"]']
+    for i in range(1, levels + 1):
+        lines.append(f"a{i}: &a{i} [" + ", ".join([f"*a{i - 1}"] * 10) + "]")
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        # A BOM inside the text: libyaml refuses it, the parser OmegaConf 2.3
+        # reads with takes it, so the aliases after it must still be counted.
+        "x: 1\n\ufeffb: a\n",
+    ],
+)
+def test_a_file_whose_aliases_expand_it_out_of_proportion_is_refused(tmp_path, prefix):
+    """A sweep dir may come from elsewhere (the MCP server, a shared results
+    folder). OmegaConf 2.4.1 refuses YAML whose aliases expand it past 100
+    times its own nodes; 2.3 bounds nothing, and read a 311-byte
+    multirun.yaml for nine seconds, ten times longer per 59 bytes more, in
+    `show` and `load_from_dir` alike. Regression: found in an invariant
+    audit."""
+    from mushin._hydra import load_yaml
+
+    path = tmp_path / "multirun.yaml"
+    path.write_text(prefix + _alias_bomb(4), encoding="utf-8")
+    with pytest.raises(YamlReadError, match="alias|expan"):
+        load_yaml(path)
+
+
+def test_the_alias_count_stops_where_the_expansion_passes_the_node_limit():
+    """Counted from the events, a document that would expand to 10**10 nodes
+    costs what its 600 bytes do."""
+    from mushin._hydra import YAML_READ_NODE_LIMIT, check_yaml_nesting
+
+    with pytest.raises(ValueError, match=f"past {YAML_READ_NODE_LIMIT} nodes"):
+        check_yaml_nesting(_alias_bomb(10), "x.yaml", aliases=True)
+    check_yaml_nesting(_alias_bomb(10), "x.yaml")  # the nesting check alone
+
+
+def test_a_sweep_whose_config_holds_one_path_twice_reads_back(tmp_path):
+    """Hydra writes a YAML alias where a config holds one object twice (a
+    Path): OmegaConf's dumper anchors it. Such a sweep reads back: the bound
+    on aliases is on their expansion, not on aliases as such."""
+    from mushin import MultiRunMetricsWorkflow, multirun
+    from mushin._hydra import load_yaml
+
+    shared = Path("/data/shared")
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, a, b, many):
+            return {"s": float(x)}
+
+    wf = W({"x": 0, "a": shared, "b": shared, "many": [shared] * 20})
+    wf.run(x=multirun([0, 1]), working_dir=str(tmp_path))
+    written = (tmp_path / "0" / ".hydra" / "config.yaml").read_text(encoding="utf-8")
+    assert "*id001" in written  # Hydra wrote aliases
+    assert load_yaml(tmp_path / "0" / ".hydra" / "config.yaml").b == shared
+    reloaded = W().load_from_dir(tmp_path, "mushin_metrics.json")
+    assert [cfg.many[-1] for cfg in reloaded.cfgs] == [shared, shared]
 
 
 # --- Same as before, on every kind of file -----------------------------------

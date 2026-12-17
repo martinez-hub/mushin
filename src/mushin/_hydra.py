@@ -2099,6 +2099,19 @@ YAML_READ_NODE_LIMIT = 10_000_000
 NODE_LIMIT_ENV = "OMEGACONF_MAX_YAML_EXPANDED_NODES"
 
 
+#: OmegaConf 2.4.1's bound on what YAML aliases may expand a document to,
+#: which mushin applies itself where OmegaConf applies none (2.2-2.3,
+#: `check_yaml_nesting`): past `YAML_ALIAS_MIN_NODES` nodes, at most
+#: `YAML_ALIAS_RATIO` times the nodes the document holds, and never past
+#: `YAML_READ_NODE_LIMIT`. Unbounded, a 311-byte multirun.yaml of nested
+#: aliases ("billion laughs") took OmegaConf 2.3 nine seconds to read, ten
+#: times longer for each 59 bytes more, and `show` with it. Hydra writes an
+#: alias only where a config holds one object twice (a Path), which expands
+#: a document by a few nodes each, so no file of a sweep comes near either.
+YAML_ALIAS_RATIO = 100
+YAML_ALIAS_MIN_NODES = 1_000
+
+
 #: A YAML file nested deeper than this is refused with RecursionError before
 #: OmegaConf reads it. OmegaConf builds a config by recursion and raises
 #: RecursionError past about 80 levels of mappings (110 of lists), on every
@@ -2315,7 +2328,9 @@ def _read_yaml(data: bytes, where: Any, parse: Callable[[str], Any]) -> Any:
         # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
         # a decoding error is the file's content, not its read.
         text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
-        check_yaml_nesting(text, where)
+        # OmegaConf 2.4.1 and later bound alias expansion themselves, as
+        # the user configures them (`NODE_LIMIT_ENV`); 2.2-2.3 do not.
+        check_yaml_nesting(text, where, aliases=not _load_takes_node_limit())
         top = _not_a_container(text)
         if top is None:
             return parse(text)
@@ -2354,46 +2369,109 @@ def _not_a_container(text: str) -> str | None:
     return "it holds no YAML document" if empty else None
 
 
-def check_yaml_nesting(text: str, where: Any) -> None:
+def check_yaml_nesting(text: str, where: Any, *, aliases: bool = False) -> None:
     """Raise RecursionError if ``text``'s first document nests deeper than
     `YAML_MAX_NESTING`. Counts YAML's events, which libyaml's parser produces
     without recursing, so the check itself cannot overflow. It stops where
     the reader would: at text libyaml cannot parse, and at a second
     document; the reader raises its own error for either. Text that nests
-    too deep before such an error is refused here first."""
+    too deep before such an error is refused here first.
+
+    With ``aliases`` (for OmegaConf 2.2-2.3, which bound no alias
+    expansion), also raise ValueError, as OmegaConf 2.4.1 refuses such a
+    document, for one whose aliases expand it beyond `YAML_ALIAS_RATIO`
+    times its own nodes (past `YAML_ALIAS_MIN_NODES`) or beyond
+    `YAML_READ_NODE_LIMIT` nodes. The count is of the events, so the check
+    costs what the text's size does, whatever the aliases would expand it
+    to. Text libyaml cannot parse is then counted again with PyYAML's own
+    parser, which those OmegaConfs read with, and which takes some text
+    libyaml refuses (a tab before a value): stopping at libyaml's error
+    would leave the aliases after it uncounted."""
     import yaml
 
-    loader = getattr(yaml, "CBaseLoader", None) or yaml.BaseLoader
+    c_loader = getattr(yaml, "CBaseLoader", None)
+    loaders = [c_loader or yaml.BaseLoader]
+    if aliases and c_loader is not None:
+        loaders.append(yaml.BaseLoader)
+    for loader in loaders:
+        try:
+            _count_yaml_events(text, where, loader, aliases)
+            return
+        except yaml.YAMLError as e:
+            # libyaml 0.2.6 (PyYAML 6.0.4) refuses nesting from 1,000 levels
+            # with an error of its own, which its scanner can raise before
+            # yielding any event counted; it means the same as the limit.
+            if "maximum nesting depth" in str(e):
+                raise RecursionError(
+                    f"{where}: YAML nested more than {YAML_MAX_NESTING} levels "
+                    "deep, deeper than OmegaConf can build a config"
+                ) from e
+
+
+def _count_yaml_events(text: str, where: Any, loader: Any, aliases: bool) -> None:
+    """`check_yaml_nesting`'s count of ``text``'s first document, parsed by
+    ``loader``'s parser; its parse errors propagate."""
+    import yaml
+
     opening = (yaml.MappingStartEvent, yaml.SequenceStartEvent)
     closing = (yaml.MappingEndEvent, yaml.SequenceEndEvent)
     depth = documents = 0
-    try:
-        for event in yaml.parse(text, Loader=loader):
-            if isinstance(event, yaml.DocumentStartEvent):
-                # The reader takes one document and refuses a second with its
-                # own error, before composing anything past it.
-                documents += 1
-                if documents > 1:
-                    return
-            elif isinstance(event, opening):
-                depth += 1
-                if depth > YAML_MAX_NESTING:
-                    raise RecursionError(
-                        f"{where}: YAML nested more than {YAML_MAX_NESTING} "
-                        "levels deep, deeper than OmegaConf can build a config"
-                    )
-            elif isinstance(event, closing):
-                depth -= 1
-    except yaml.YAMLError as e:
-        # libyaml 0.2.6 (PyYAML 6.0.4) refuses nesting from 1,000 levels with
-        # an error of its own, which its scanner can raise before yielding any
-        # event counted above; it means the same as the limit here.
-        if "maximum nesting depth" in str(e):
-            raise RecursionError(
-                f"{where}: YAML nested more than {YAML_MAX_NESTING} levels "
-                "deep, deeper than OmegaConf can build a config"
-            ) from e
-        return
+    # The nodes the document holds (`own`) and the nodes it expands to
+    # (`expanded`, each alias counted as the whole node it names); the
+    # expanded size of each anchored node, once it has closed; and, for
+    # each open collection, its anchor and the count it opened at.
+    own = expanded = 0
+    sizes: dict[str, int] = {}
+    open_nodes: list[tuple[str | None, int]] = []
+
+    def refuse(why: str) -> None:
+        raise ValueError(f"{where}: {why}, which OmegaConf 2.4.1 refuses too")
+
+    for event in yaml.parse(text, Loader=loader):
+        if isinstance(event, yaml.DocumentStartEvent):
+            # The reader takes one document and refuses a second with its
+            # own error, before composing anything past it.
+            documents += 1
+            if documents > 1:
+                break
+        elif isinstance(event, opening):
+            depth += 1
+            if depth > YAML_MAX_NESTING:
+                raise RecursionError(
+                    f"{where}: YAML nested more than {YAML_MAX_NESTING} "
+                    "levels deep, deeper than OmegaConf can build a config"
+                )
+            own += 1
+            expanded += 1
+            open_nodes.append((event.anchor, expanded - 1))
+        elif isinstance(event, closing):
+            depth -= 1
+            anchor, start = open_nodes.pop()
+            if anchor is not None:
+                sizes[anchor] = expanded - start
+        elif isinstance(event, yaml.ScalarEvent):
+            own += 1
+            expanded += 1
+            if event.anchor is not None:
+                sizes[event.anchor] = 1
+        elif aliases and isinstance(event, yaml.AliasEvent):
+            # An alias of no anchor, or of its own (a cyclic tree), counts as
+            # one node: the reader raises its own error for either
+            # (RecursionError for the cycle, at once).
+            expanded += sizes.get(event.anchor, 1)
+            if expanded > YAML_READ_NODE_LIMIT:
+                refuse(
+                    f"YAML aliases expand the document past {YAML_READ_NODE_LIMIT} nodes"
+                )
+    if (
+        aliases
+        and expanded > YAML_ALIAS_MIN_NODES
+        and expanded > own * YAML_ALIAS_RATIO
+    ):
+        refuse(
+            f"YAML aliases expand the document from {own} nodes to "
+            f"{expanded}, more than {YAML_ALIAS_RATIO} times as many"
+        )
 
 
 @functools.cache

@@ -31,13 +31,14 @@ from mushin._provenance import _REDACTED, write_provenance
 
 # --- strategies ---------------------------------------------------------------
 
-# Text that can be neither a secret-named key nor a token-shaped value: the
-# key pattern's words all hold an `a`, `e` or `o`, and every token prefix
-# holds `-`, `_` or upper case. So a mismatch below is the redaction's doing,
-# never a coincidence of the generated text.
+# Text that can be neither a secret-named key nor a credential-shaped value:
+# the key pattern's words all hold an `a`, `e` or `o` but `pwd`, which keys
+# are made without a `w` to miss; every token prefix holds `-`, `_` or upper
+# case, and a URL `:`. So a mismatch below is the redaction's doing, never a
+# coincidence of the generated text.
 _PLAIN = "bcdfghjklmnpqrstuvwxyz0123456789"
 _plain_text = st.text(_PLAIN, min_size=1, max_size=8)
-_plain_keys = st.text("bcdfghjklmnpqrstvwxyz", min_size=1, max_size=6)
+_plain_keys = st.text("bcdfghjklmnpqrstvxyz", min_size=1, max_size=6)
 
 _SECRET_WORDS = (
     "api_key",
@@ -78,7 +79,22 @@ _secret_keys = st.one_of(
     ),
 )
 
-_TOKEN_PREFIXES = ("sk-", "hf_", "ghp_", "gho_", "xoxb-", "xoxp-", "xoxs-", "AKIA")
+_TOKEN_PREFIXES = (
+    "sk-",
+    "hf_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxs-",
+    "sk_live_",
+    "rk_test_",
+    "AKIA",
+    "AIza",
+)
 # A provider-token-shaped value, alone or inside other text.
 _tokens = st.builds(
     lambda pre, prefix, body, suf: f"{pre}{prefix}{body}{suf}",
@@ -93,6 +109,15 @@ _tokens = st.builds(
 _SECRET_VALUE = re.compile(r"pw[a-z]{12,16}")
 _secret_values = st.text(string.ascii_lowercase, min_size=12, max_size=16).map(
     lambda s: f"pw{s}"
+)
+# A URL with a user, and perhaps a password, which the record keeps without
+# them; but the bare user of an ssh URL, which names an account, is kept.
+_urls = st.builds(
+    lambda scheme, user, password, host: f"{scheme}://{user}{password}@{host}/db",
+    st.sampled_from(["postgresql", "https", "git+https", "git+ssh"]),
+    _secret_values,
+    st.one_of(st.just(""), _secret_values.map(lambda s: f":{s}")),
+    st.text(_PLAIN, min_size=1, max_size=8),
 )
 # What an environment variable holds: of a shape no text in a tree has, so
 # finding it in the record means an interpolation was resolved.
@@ -130,6 +155,7 @@ def _tree(env_names: list[str]):
         st.floats(allow_nan=False, width=32),
         _plain_text,
         _tokens,
+        _urls,
         env,
         st.sampled_from(list(Color)),
         _plain_text.map(Path),
@@ -154,37 +180,70 @@ def _tree(env_names: list[str]):
     ).map(lambda tree: {"root": tree})
 
 
-def _secret_key(key) -> bool:
-    """A key the generators build: words between `_` and `-`."""
+def _secret_key(key) -> str | None:
+    """How a key the generators build (words between `_` and `-`) names a
+    secret: ``"credential"``, whose value is redacted whatever it is;
+    ``"text"`` (`token`, `secret`, `auth`, which name hyperparameters too:
+    `token_budget`), whose value is redacted unless it is a number or a
+    boolean; else None."""
     words = [w for w in re.split(r"[_-]+", str(key).lower()) if w]
-    return (
-        any(
-            w in {"apikey", "secret", "password", "passwd", "credential", "auth"}
-            for w in words
-        )
-        or ("api", "key") in itertools.pairwise(words)
-        # Plain words are never a special token's name (`eos_token`).
-        or "token" in words
+    if any(w in {"apikey", "password", "passwd", "credential"} for w in words) or (
+        ("api", "key") in itertools.pairwise(words)
+    ):
+        return "credential"
+    # Plain words are never a special token's name (`eos_token`).
+    if any(w in {"secret", "auth", "token"} for w in words):
+        return "text"
+    return None
+
+
+def _redacted_under(key, value) -> bool:
+    """Whether ``value`` under ``key`` is redacted by its key."""
+    named = _secret_key(key)
+    return named == "credential" or (
+        named == "text" and not isinstance(value, (bool, int, float))
     )
 
 
-# The token shape the provenance docs describe, as a spec of its own: at the
-# start of a word.
+# The credential shapes the provenance docs describe, as a spec of its own:
+# a provider token at the start of a word, AWS's temporary key id whole, a
+# private key's block.
 _TOKEN = re.compile(
-    r"(?<![A-Za-z0-9_])(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:sk-|hf_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|(?:sk|rk)_(?:live|test)_"
+    r"|AKIA|AIza)[A-Za-z0-9_-]{8,}"
+    r"|ASIA[A-Z0-9]{16}(?![A-Za-z0-9])"
+    r"|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
+    r")"
 )
+# A URL's user and password, up to the last `@` before its host.
+_USERINFO = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<info>[^/?#\s]*)@")
 
 
 def _token_shaped(text: str) -> bool:
     return _TOKEN.search(text) is not None
 
 
+def _credentials(url: re.Match) -> bool:
+    """Whether a URL's userinfo is a credential: not the bare user of ssh."""
+    return ":" in url["info"] or not url["scheme"].lower().endswith("ssh")
+
+
+def _without_credentials(text: str) -> str:
+    return _USERINFO.sub(
+        lambda url: f"{url['scheme']}://{_REDACTED}@" if _credentials(url) else url[0],
+        text,
+    )
+
+
 def _as_recorded(node):
     """The record a tree must get, by the rules the provenance docs give: as
-    written, a secret-named key's value and a token-shaped text redacted."""
+    written, a secret-named key's value and a token-shaped text redacted, a
+    URL's user and password redacted from it."""
     if isinstance(node, dict):
         return {
-            k: _REDACTED if _secret_key(k) else _as_recorded(v) for k, v in node.items()
+            k: _REDACTED if _redacted_under(k, v) else _as_recorded(v)
+            for k, v in node.items()
         }
     if isinstance(node, list):
         return [_as_recorded(v) for v in node]
@@ -193,7 +252,7 @@ def _as_recorded(node):
     if isinstance(node, Path):
         node = str(node)
     if isinstance(node, str):
-        return _REDACTED if _token_shaped(node) else node
+        return _REDACTED if _token_shaped(node) else _without_credentials(node)
     return node
 
 
@@ -203,7 +262,7 @@ def _secrets_in(node, under_secret_key=False) -> list[str]:
         return [
             s
             for k, v in node.items()
-            for s in _secrets_in(v, under_secret_key or _secret_key(k))
+            for s in _secrets_in(v, under_secret_key or _redacted_under(k, v))
         ]
     if isinstance(node, list):
         return [s for v in node for s in _secrets_in(v, under_secret_key)]
@@ -214,7 +273,12 @@ def _secrets_in(node, under_secret_key=False) -> list[str]:
         return [_TOKEN.search(text).group()]
     if under_secret_key and _SECRET_VALUE.fullmatch(text):
         return [text]
-    return []
+    return [
+        part
+        for url in _USERINFO.finditer(text)
+        if _credentials(url)
+        for part in url["info"].split(":")
+    ]
 
 
 #: The environment variables a tree may read, each set to a secret.
