@@ -29,12 +29,15 @@ def _method_identities(
     identities do not cover, by name.
 
     The identity is the one the task's resume guard takes
-    (`mushin._resume.code_identity`): a function's source hash; a
-    functools.partial's function and bound arguments, through any decorator
-    around it; a callable object's class source and state. A plain
-    function's, and a partial's or an object's over plain values, is what
-    this fingerprint always recorded, so a sweep recorded before resumes
-    without re-training. A method with no source is blind (identity "?");
+    (`mushin._resume.code_identity`): a function's source hash, with the
+    values it closes over and the defaults its source does not write as
+    literals; a functools.partial's function and bound
+    arguments, through any decorator around it; a callable object's class
+    source and state. A plain function's, and a partial's or an object's
+    over plain values, is what this fingerprint always recorded, so a sweep
+    recorded before resumes without re-training (as far as the methods
+    go: see `run_training_sweep`). A method with no source is blind
+    (identity "?");
     one whose identity leaves a bound value out names it. Both are decided
     by what `code_identity` reports, never by the identity's text, which
     holds the bound values' own (a URL's "?", say)."""
@@ -256,11 +259,16 @@ def run_training_sweep(
     renaming, reordering, adding/removing a method, or editing any method's
     body invalidates every completed cell (with a warning) rather than silently
     reusing checkpoints trained by different code. Coarse, but never stale.
-    The methods fingerprint covers each function's own source, not values it
-    closes over; the project files each method's module imports are guarded
+    The methods fingerprint covers each function's own source, the values it
+    closes over and the defaults its source does not write as literals; the
+    project files each method's module imports are guarded
     as for any sweep, so an edited helper re-runs the sweep's cells (every
     method's: one record covers them all) with a warning naming the file.
-    Installed packages and data are not covered.
+    Installed packages and data are not covered. A sweep recorded by mushin
+    0.22.1 or earlier re-trains its completed cells once on resume, with a
+    warning that the task code changed: the task below closes over the
+    methods and the checkpoint directory, which a task's fingerprint now
+    covers and then did not.
     """
     ckpt_dir = Path(ckpt_dir).resolve()
     seeds = list(seeds)
@@ -274,7 +282,9 @@ def run_training_sweep(
     import warnings
 
     _identities, _blind, _uncovered = _method_identities(methods)
-    if _blind:
+    # Said only on a resume: the fingerprint matters to nothing else, and a
+    # plain run records it in silence.
+    if _blind and resume:
         warnings.warn(
             f"resume cannot detect code changes for method(s) "
             f"{', '.join(map(repr, sorted(_blind)))}: their source is unreadable "
@@ -283,7 +293,7 @@ def run_training_sweep(
             UserWarning,
             stacklevel=2,
         )
-    if _uncovered:
+    if _uncovered and resume:
         parts = "; ".join(
             f"{n!r}: {', '.join(what)}" for n, what in sorted(_uncovered.items())
         )

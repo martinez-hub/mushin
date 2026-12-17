@@ -88,16 +88,25 @@ def test_decorated_sweep_resilience_and_resume(tmp_path):
     assert not ds2.attrs.get("mushin_failures")
 
 
+# What the experiment below saw, and whether it fails. Module state, not
+# values it closes over: a task's fingerprint covers those, as they are when
+# the run starts, so turning the failure off between the runs would make the
+# resume take it for another task and run every cell again.
+_SEEN: dict = {}
+_FAIL = {"on": True}
+
+
 def test_decorated_sweep_receives_mushin_resume(tmp_path):
-    seen = {}
-    FAIL = {"on": True}
+    _SEEN.clear()
+    _FAIL["on"] = True
+    seen, FAIL = _SEEN, _FAIL
 
     @mushin.sweep
     def experiment(seed, mushin_resume=None):
-        seen[seed] = mushin_resume
+        _SEEN[seed] = mushin_resume
         if mushin_resume is not None and mushin_resume.dir is not None:
             (mushin_resume.dir / "last.ckpt").write_text("state")
-        if seed == 0 and FAIL["on"]:
+        if seed == 0 and _FAIL["on"]:
             raise RuntimeError("boom")
         return dict(v=float(seed))
 
