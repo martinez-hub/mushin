@@ -695,11 +695,16 @@ def _serve_store(port: int) -> "distributed.TCPStore":
 
 
 def _free_port() -> int:
-    """A port no socket on this host holds now, picked as Lightning's
+    """A port the system picks as free, as Lightning's
     `find_free_network_port` picks one (bind port 0, close), without the
-    STANDALONE_PORT that it returns in place of a pick from Lightning 2.6."""
+    STANDALONE_PORT that it returns in place of a pick from Lightning 2.6.
+
+    Picked on the loopback address alone: the probe is never reachable
+    from another host, even for the moment it is open. The store served
+    there next binds every interface, and a port another address holds
+    only fails that serve, which picks again (`_serve_free_store`)."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.bind(("", 0))
+        probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
 
 
