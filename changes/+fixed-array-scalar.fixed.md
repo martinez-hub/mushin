@@ -1,0 +1,1 @@
+A NumPy or torch 0-d scalar (`np.int64(3)`, `np.float32(0.5)`, `torch.tensor(3)`) given to `run()` as a fixed value reaches the task as the Python number it holds, as it does in a sweep, instead of being refused with a `TypeError`.

@@ -658,16 +658,23 @@ def test_a_yaml_read_passes_a_node_limit_that_keeps_omegaconfs_alias_check(
     check only under one, so a file of aliases expanding past any size
     would be read. A limit the user set
     (``OMEGACONF_MAX_YAML_EXPANDED_NODES``) is left to OmegaConf.
-    OmegaConf's ``load`` is stood in for, so this runs on any version."""
-    given = []
-    real_load = OmegaConf.load
+    OmegaConf 2.4.1's loader, which ``OmegaConf.load`` parses with there
+    and mushin parses with, is stood in for, so this runs on any version."""
+    from omegaconf import omegaconf
 
-    def load(stream, **kwargs):
+    given = []
+    # 2.4.1's own, or 2.3's (which ``omegaconf.omegaconf`` does not hold).
+    installed = (
+        getattr(omegaconf, "get_yaml_loader", None)
+        or _hydra.omegaconf_yaml_loader_factory()
+    )
+
+    def get_yaml_loader(**kwargs):
         given.append(kwargs)
-        return real_load(stream)
+        return installed()
 
     monkeypatch.setattr(_hydra, "_load_takes_node_limit", lambda: True)
-    monkeypatch.setattr(OmegaConf, "load", staticmethod(load))
+    monkeypatch.setattr(omegaconf, "get_yaml_loader", get_yaml_loader, raising=False)
     monkeypatch.delenv(NODE_LIMIT_ENV, raising=False)
     assert yaml_config(b"a: 1\n", "x.yaml") == {"a": 1}
     monkeypatch.setenv(NODE_LIMIT_ENV, "50000")

@@ -217,6 +217,76 @@ def test_resolve_in_place_leaves_a_config_as_omegaconfs_resolve_does(config):
     )
 
 
+def _leaf_reads(cfg: Any) -> dict:
+    """What reading each leaf of ``cfg`` gives, by its path: its value and
+    type, or the type of the error the read raises."""
+    reads: dict = {}
+
+    def walk(node: Any, path: tuple) -> None:
+        keys = list(node.keys()) if OmegaConf.is_dict(node) else range(len(node))
+        for key in keys:
+            try:
+                value = node[key]
+            except Exception as e:  # noqa: BLE001 - the error is the outcome
+                reads[(*path, key)] = type(e)
+                continue
+            if OmegaConf.is_config(value):
+                walk(value, (*path, key))
+            else:
+                reads[(*path, key)] = (value, type(value) is str)
+
+    walk(cfg, ())
+    return reads
+
+
+@pytest.mark.parametrize("env", ["???", "\\???", "x"])
+def test_resolve_in_place_leaves_a_value_resolving_to_the_marker_as_read(
+    monkeypatch, env
+):
+    """A value that resolves to the text ``'???'`` (an ``${oc.env:...}``
+    whose variable holds it), and each value that reads it, reads after
+    `resolve_in_place` as OmegaConf's lazy read gives it, the read a plain
+    Hydra task makes: the string on OmegaConf 2.3; on 2.4.1, which reads any
+    value that resolves to ``'???'`` as missing, the call raises that read's
+    error, as ``OmegaConf.resolve`` does there. 2.4.1's escape (``\\???``)
+    reads back as the string it gives there.
+
+    Regression: unreleased (invariant audit, H4): the resolved ``'???'``
+    was written back as OmegaConf's marker of a missing value, so on 2.3
+    every read of it raised MissingMandatoryValue, and every cell of a sweep
+    whose config held it failed where a plain Hydra task got the string."""
+    monkeypatch.setenv("MUSHIN_TEST_NOTE", env)
+    config = {
+        "note": "${oc.env:MUSHIN_TEST_NOTE}",
+        "copy": "${note}",
+        "pre": "pre${note}",
+        "items": ["${oc.env:MUSHIN_TEST_NOTE}", 1],
+        "node": {"k": "${oc.env:MUSHIN_TEST_NOTE}"},
+    }
+    lazy = _leaf_reads(OmegaConf.create(config))
+    failed = {read for read in lazy.values() if isinstance(read, type)}
+    cfg = OmegaConf.create(config)
+    if failed:
+        with pytest.raises(tuple(failed)):
+            _hydra.resolve_in_place(cfg)
+        return
+    _hydra.resolve_in_place(cfg)
+    assert _leaf_reads(cfg) == lazy
+    # Resolved once: nothing reads the environment again.
+    monkeypatch.setenv("MUSHIN_TEST_NOTE", "changed")
+    assert _leaf_reads(cfg) == lazy
+
+
+@pytest.mark.parametrize("text", ["???", "${a}", "\\${a}", "a\\${a}", "x"])
+def test_config_text_reads_back_as_the_text(text):
+    """`as_config_text` writes a string so that OmegaConf reads it back as
+    that string: one holding ``${`` escaped, ``'???'`` as text this
+    OmegaConf reads as the string, not as its marker of a missing value."""
+    cfg = OmegaConf.create({"v": _hydra.as_config_text(text), "a": 1})
+    assert not OmegaConf.is_missing(cfg, "v")
+    assert cfg.v == text
+
+
 class _TupleConfigLike:
     """Stands in for OmegaConf 2.4's ``TupleConfig``: it refuses item
     assignment, and its own ``OmegaConf.resolve`` writes a resolved element

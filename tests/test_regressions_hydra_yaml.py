@@ -155,26 +155,26 @@ def test_load_yaml_refuses_a_file_too_deep_before_any_reader_sees_it(tmp_path, d
     path = Path(tempfile.mkdtemp(dir=tmp_path)) / "x.yaml"
     path.write_text(text, encoding="utf-8")
     reads = []
-    real_load = OmegaConf.load
-    # mushin reads `OmegaConf.load`'s signature once, to learn whether it
-    # takes a node limit (OmegaConf 2.4.1): read it now, and keep it on the
-    # spy, so the spy cannot change what the rest of the session passes.
-    _hydra._load_takes_node_limit()
+    # mushin parses with the loader OmegaConf parses with (`_omegaconf_loader`)
+    # and builds the config from what it gives: asking for that loader is
+    # where OmegaConf's read starts.
+    real_loader = _hydra._omegaconf_loader
 
-    @functools.wraps(real_load)
-    def spy(*args, **kwargs):
-        reads.append(args)
-        return real_load(*args, **kwargs)
+    @functools.wraps(real_loader)
+    def spy():
+        reads.append(path)
+        return real_loader()
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(OmegaConf, "load", staticmethod(spy))
+        mp.setattr(_hydra, "_omegaconf_loader", spy)
         ours = _outcome(lambda: load_yaml(path))
     if depth > _hydra.YAML_MAX_NESTING:
         assert ours[:2] == ("raises", "YamlReadError from RecursionError"), ours
         assert "nested more than" in ours[2]
         assert reads == []
     else:
-        theirs = _outcome(lambda: real_load(path))
+        assert reads == [path]
+        theirs = _outcome(lambda: OmegaConf.load(path))
         if theirs[0] == "raises":
             theirs = ("raises", f"YamlReadError from {theirs[1]}", theirs[2])
         assert ours[:2] == theirs[:2]
@@ -213,7 +213,12 @@ def _node_count(text: str) -> int:
     """The nodes OmegaConf 2.4.1 counts in a document without aliases: each
     scalar, sequence and mapping, a mapping's keys included."""
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-    stack, total = [yaml.compose(text, Loader=loader)], 0
+    return _nodes_in(yaml.compose(text, Loader=loader))
+
+
+def _nodes_in(node: yaml.Node | None) -> int:
+    """`_node_count` of a composed document."""
+    stack, total = [node], 0
     while stack:
         node = stack.pop()
         if node is None:
@@ -230,15 +235,20 @@ _DEFAULT = object()
 
 
 def _omegaconf_241_node_limit(mp: pytest.MonkeyPatch) -> None:
-    """Where the installed OmegaConf has no node limit, give `OmegaConf.load`
-    2.4.1's: a ``max_yaml_expanded_nodes`` argument, by default the user's
-    ``OMEGACONF_MAX_YAML_EXPANDED_NODES`` or else 10,000, and a file past it
-    refused with a ConstructorError."""
+    """Where the installed OmegaConf has no node limit, give it 2.4.1's, in
+    the loader that ``OmegaConf.load`` parses with there and mushin parses
+    with (``omegaconf.omegaconf.get_yaml_loader``): a
+    ``max_yaml_expanded_nodes`` argument, by default the user's
+    ``OMEGACONF_MAX_YAML_EXPANDED_NODES`` or else 10,000, and a document
+    past it refused with a ConstructorError before it is built. The loader
+    is otherwise the installed OmegaConf's."""
     if _hydra._load_takes_node_limit():
         return  # the real one decides
-    real_load = OmegaConf.load
+    from omegaconf import omegaconf
 
-    def load(file_, *, max_yaml_expanded_nodes=_DEFAULT):
+    installed = _hydra.omegaconf_yaml_loader_factory()
+
+    def get_yaml_loader(*, max_yaml_expanded_nodes=_DEFAULT):
         limit = max_yaml_expanded_nodes
         if limit is _DEFAULT:
             env = os.environ.get(NODE_LIMIT_ENV)
@@ -249,23 +259,20 @@ def _omegaconf_241_node_limit(mp: pytest.MonkeyPatch) -> None:
                 if env.strip().lower() == "none"
                 else int(env)
             )
-        if limit is not None:
-            # mushin reads the file once and hands OmegaConf its text.
-            text = (
-                file_.getvalue()
-                if hasattr(file_, "getvalue")
-                else Path(file_).read_text(encoding="utf-8")
-            )
-            count = _node_count(text)
-            if count > limit:
-                raise yaml.constructor.ConstructorError(
-                    None,
-                    None,
-                    f"YAML node expansion exceeds the configured limit of {limit}",
-                )
-        return real_load(file_)
 
-    mp.setattr(OmegaConf, "load", staticmethod(load))
+        class Loader(installed()):
+            def construct_document(self, node):
+                if limit is not None and _nodes_in(node) > limit:
+                    raise yaml.constructor.ConstructorError(
+                        None,
+                        None,
+                        f"YAML node expansion exceeds the configured limit of {limit}",
+                    )
+                return super().construct_document(node)
+
+        return Loader
+
+    mp.setattr(omegaconf, "get_yaml_loader", get_yaml_loader, raising=False)
     mp.setattr(_hydra, "_load_takes_node_limit", lambda: True)
 
 
@@ -537,3 +544,72 @@ def test_a_file_that_cannot_be_read_raises_oserror(tmp_path, read):
     with pytest.raises(OSError) as raised:
         read(tmp_path)
     assert not isinstance(raised.value, YamlReadError)
+
+
+# --- a string OmegaConf writes unquoted, read back -------------------------------
+
+# Text shaped like a number: digits, a point, underscores, an exponent, a sign.
+_NUMBER_LIKE = st.text(st.sampled_from("0123456789._eE+-"), min_size=1, max_size=8)
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(text=_NUMBER_LIKE | st.sampled_from(["inf", ".inf", "nan", "1:30.5", "1_0"]))
+@example(text="1.0_e5")
+@example(text="1._e5")
+@example(text="2.5_e3")
+@example(text="1.0__0e5")
+def test_a_string_omegaconf_writes_reads_back_as_that_string(tmp_path, text):
+    """Every string OmegaConf writes into a config (as Hydra writes a job's
+    config.yaml), as a value and as a key, reads back as that string,
+    through `load_yaml` and through the parse the MCP server reads with
+    (`yaml_data`).
+
+    Regression: unreleased (invariant audit, H2): OmegaConf writes a string
+    such as ``'1.0_e5'`` unquoted (``float()`` refuses it, and so does
+    PyYAML's YAML 1.1 float pattern), and its own loader's wider float
+    pattern read it back as 100000.0, on OmegaConf 2.3 and 2.4.1 alike, so a
+    reload's configs held a float where the task was given the string."""
+    path = Path(tempfile.mkdtemp(dir=tmp_path)) / "config.yaml"
+    path.write_text(OmegaConf.to_yaml({"v": text, "k": {text: 0}}), encoding="utf-8")
+    read = OmegaConf.to_container(load_yaml(path), resolve=False)
+    parsed = _hydra.yaml_data(path.read_bytes(), path)
+    for got in (read, parsed):
+        assert type(got["v"]) is str and got["v"] == text
+        ((key, _),) = got["k"].items()
+        assert type(key) is str and key == text
+
+
+@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(
+    value=st.floats() | st.floats(width=32) | st.integers(-(10**20), 10**20),
+)
+@example(value=1e5)
+@example(value=1e-300)
+@example(value=float("-inf"))
+def test_a_number_omegaconf_writes_reads_back_as_that_number(tmp_path, value):
+    """A float or an int OmegaConf writes reads back as itself, of its type,
+    as a value and as a key: `load_yaml` reads as a string only the text
+    OmegaConf writes for a string, never one it writes for a number."""
+    path = Path(tempfile.mkdtemp(dir=tmp_path)) / "config.yaml"
+    path.write_text(OmegaConf.to_yaml({"v": value, "k": {value: 0}}), encoding="utf-8")
+    read = OmegaConf.to_container(load_yaml(path), resolve=False)
+    ((key, _),) = read["k"].items()
+    for got in (read["v"], key):
+        assert type(got) is type(value)
+        assert got == value or (got != got and value != value)
+
+
+@pytest.mark.parametrize(
+    "text", ["v: 1e5\n", "v: 1_000.5\n", "v: .inf\n", "v: -.Inf\n", "v: 1.5e+3\n"]
+)
+def test_a_float_written_by_hand_reads_as_omegaconf_reads_it(tmp_path, text):
+    """Text OmegaConf never writes for a string (``float()`` or YAML 1.1
+    reads it as a number, so its writer quotes such a string), written by
+    hand, reads as ``OmegaConf.load`` reads it: OmegaConf's own float
+    pattern, which reads ``1e5`` as a float where YAML 1.1 does not, still
+    decides there."""
+    path = Path(tempfile.mkdtemp(dir=tmp_path)) / "config.yaml"
+    path.write_text(text, encoding="utf-8")
+    assert OmegaConf.to_container(load_yaml(path)) == OmegaConf.to_container(
+        OmegaConf.load(path)
+    )

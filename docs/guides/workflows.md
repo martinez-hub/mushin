@@ -204,6 +204,11 @@ from mushin import multirun, hydra_list
   one job per value.
 - `hydra_list(values)`: wraps a list as a single Hydra list override; all
   values are passed as a list to one job.
+- A NumPy or torch scalar (`np.int64(3)`, a 0-d tensor), fixed or swept,
+  reaches the task as the Python number it holds. An OmegaConf `ListConfig`
+  or `DictConfig` is written as the list or dict it holds, and each
+  interpolation in it (`${lr}`) is resolved by its job, against the job's
+  config, as one in a plain list or dict is.
 
 !!! tip "Pitfalls"
     - **task returns a dict of numbers:** `MultiRunMetricsWorkflow` collects
@@ -443,10 +448,14 @@ list of values, and every combination is one cell.
   written without its quotes is refused before launch, on an axis of any
   size, and the error names the sweeper: sweep it under the basic sweeper,
   or sweep values that reach the task as written and map them in the task.
-  The string `"???"` is refused under
-  any sweeper: OmegaConf reads it as a missing value wherever a config holds
-  it, so its cell would run with the key unset. `None` inside a swept list
-  or dict runs.
+  The string `"???"` is refused under any sweeper, swept or fixed, and
+  anywhere in a list or dict value: OmegaConf reads it as a missing value
+  wherever a config holds it, so its cell would run with that entry unset.
+  So is a string the sweep's YAML files would not give back as itself on
+  the installed OmegaConf: 2.3 writes U+0085 (NEXT LINE) as a line break,
+  which reads back as a space, so the run's dataset, a reload and
+  `mushin.show` would hold another string than the one its cell ran with
+  (2.4.1 keeps it). `None` inside a swept list or dict runs.
 - **A cell is named by the value its job received.** A typed field converts
   what it is given (a `float` field takes `multirun([1, 2])` as `1.0` and
   `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
