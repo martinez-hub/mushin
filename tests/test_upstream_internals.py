@@ -1864,6 +1864,36 @@ def test_a_jobs_config_never_reads_the_process_hydra_config(monkeypatch, record)
     assert cfg.a == 3
 
 
+@pytest.mark.parametrize("inside_an_app", [False, True])
+def test_a_hydra_call_in_the_record_reads_the_record_too(monkeypatch, inside_an_app):
+    """A ``${hydra:...}`` the job's record itself holds (``hydra.run.dir:
+    ${hydra:runtime.cwd}/runs``) reads that record, as the job's own
+    HydraConfig read itself: outside a Hydra app, and inside one, whose own
+    HydraConfig is never read.
+
+    Regression (Codex review of #566): only the job's config was renamed,
+    so the record's own call read the process's HydraConfig: it failed
+    outside an app, and gave the app's directory inside one."""
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+
+    if inside_an_app:
+        setup_globals()
+        the_apps = {"hydra": {"runtime": {"cwd": "/the/app"}}}
+        monkeypatch.setattr(HydraConfig.instance(), "cfg", OmegaConf.create(the_apps))
+    record = {
+        "hydra": {
+            "runtime": {"cwd": "/the/job"},
+            "run": {"dir": "${hydra:runtime.cwd}/runs"},
+        }
+    }
+    cfg = OmegaConf.create({"root_dir": "${hydra:run.dir}"})
+    with _hydra.read_as_job(cfg, record) as job:
+        assert job.root_dir == "/the/job/runs"
+    assert record["hydra"]["run"]["dir"] == "${hydra:runtime.cwd}/runs"
+
+
 @pytest.mark.parametrize("text", ["\\${hydra:job.num}", "${hydra.job}", "plain", 1])
 def test_a_config_that_calls_no_hydra_resolver_is_read_as_it_is(text):
     """An escaped ``\\${hydra:...}`` is text, and a ``${hydra.job}`` a key:

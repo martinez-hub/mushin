@@ -236,9 +236,11 @@ def read_as_job(cfg: Any, record: Any = None) -> Iterator[Any]:
     ``${hydra:...}`` whose resolver name is itself an interpolation
     (``${${name}:x}``) is not renamed, and reads the process's; so does a
     resolver of the caller's own that reads ``HydraConfig``. A node of the
-    record that is itself an interpolation (``${now:...}`` in
-    ``hydra.run.dir``) resolves in the reader, as does any interpolation of
-    the job's config the reader resolves (``${oc.env:...}``)."""
+    record that is itself an interpolation resolves in the reader: a
+    ``${hydra:...}`` there reads the record, as the job's HydraConfig read
+    itself, and any other (``${now:...}`` in ``hydra.run.dir``) resolves as
+    it would anywhere, as does any interpolation of the job's config the
+    reader resolves (``${oc.env:...}``)."""
     renamed = _hydra_calls_renamed(cfg)
     if renamed is None:
         yield cfg
@@ -290,7 +292,11 @@ def _job_hydra(path: str) -> Any:
     if held is None or held.record is None:
         raise ValueError("HydraConfig was not set")
     if held.cfg is None:
-        held.cfg = OmegaConf.create(held.record)
+        record = OmegaConf.create(held.record)
+        # A call in the record itself (`hydra.run.dir:
+        # ${hydra:runtime.cwd}/runs`) reads the record too, as the job's
+        # HydraConfig read itself; left as Hydra's, it read the process's.
+        held.cfg = _hydra_calls_renamed(record) or record
     return OmegaConf.select(held.cfg.hydra, path)
 
 
