@@ -1,0 +1,1 @@
+A cell without a value of a metric no longer changes the other cells' values in the dataset: a text, bool or large int metric keeps its values in an object variable with NaN for the missing cell (a string metric held the text `'nan'`, which `isnull()` does not see, an int past 2**53 was rounded in every cell, and a bool became 1.0 or 0.0).

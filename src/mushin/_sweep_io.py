@@ -459,6 +459,24 @@ def write_metrics_sidecar(job_dir, metrics: dict[str, Any]) -> str | None:
     return None if as_text else _digest(text)
 
 
+def as_recorded(metrics: dict[str, Any]) -> dict:
+    """``metrics`` as a cell's metrics file holds them, read back as every
+    reader of that file reads it (`read_metrics_sidecar`): a copy that
+    shares no object with ``metrics``, each array, tensor or tuple a list,
+    each NumPy or torch scalar a Python number, each key its text, None a
+    NaN and any other value its text (`_json_normalize`).
+
+    A cell's result as run() holds it: a reused or cached cell's result
+    and a reload of the sweep come from the file, so a computed cell's,
+    taken as the task returned it, could differ from what its file holds.
+    A length-1 array kept a dimension a list loses, a float32 stayed
+    float32, and a result the task kept mutating (a tracker's live summary)
+    held what a later cell made of it."""
+    return _restore_nonfinite(
+        json.loads(json.dumps(_json_normalize(metrics), allow_nan=False))
+    )
+
+
 def read_metrics_sidecar_written(job_dir, digest: str) -> dict | None:
     """The metrics file of ``job_dir`` when it is the one whose digest
     `write_metrics_sidecar` returned, else None; read once, so what is
