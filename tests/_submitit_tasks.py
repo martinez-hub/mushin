@@ -487,6 +487,19 @@ def two_arg_error_on_one(seed):
 
 
 @mushin.sweep
+def jobs_only_type_on_zero(seed):
+    """Seed 0 returns its metrics as a dict subclass from `_mushin_jobs_only`,
+    a module a test puts on the jobs' PYTHONPATH only, so the driver cannot
+    load that cell's return, though its record holds the metrics whole. The
+    others return a value only their job's result holds whole (`Tag`)."""
+    if seed == 0:
+        import _mushin_jobs_only
+
+        return _mushin_jobs_only.Metrics(v=float(seed))
+    return dict(v=float(seed), tag=Tag(str(seed)))
+
+
+@mushin.sweep
 def slow(seed):
     """Sleeps `MUSHIN_TEST_SLEEP` seconds (2 by default), for a budget a
     job's later cells start past."""

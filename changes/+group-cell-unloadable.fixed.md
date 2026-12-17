@@ -1,0 +1,1 @@
+A cell of a job of several cells (`cells_per_job` above 1) whose return the driver cannot load (a type only the job can import) is settled as in a job of its own, where the driver could load none of the job's returns and another cell of the job lost its result where its record could not stand for it (a value JSON keeps only as text).
