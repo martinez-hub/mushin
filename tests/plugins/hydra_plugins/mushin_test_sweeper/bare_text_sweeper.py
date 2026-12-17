@@ -16,8 +16,6 @@ sweeper other than the basic one does to a swept string. Defined under the
 
 import inspect
 import itertools
-from dataclasses import dataclass
-from typing import Any
 
 # The module, not the class: Hydra's plugin scan registers each Plugin class
 # a plugin module holds, and BasicSweeper is registered where Hydra defines
@@ -41,14 +39,15 @@ class BareTextSweeper(basic_sweeper.BasicSweeper):
         return [[list(batch) for batch in itertools.product(*lists)]]
 
 
-@dataclass
-class BareTextSweeperConf:
-    _target_: str = (
-        "hydra_plugins.mushin_test_sweeper.bare_text_sweeper.BareTextSweeper"
-    )
-    max_batch_size: int | None = None
-    params: Any = None
-
+# A plain dict, not a dataclass of this module: a submitit job unpickles the
+# driver's ConfigStore (Hydra's launcher hands each job the singletons'
+# state), and a structured node would name its class, which a job cannot
+# import, since only pytest puts `tests/plugins` on the path.
+_CONF = {
+    "_target_": "hydra_plugins.mushin_test_sweeper.bare_text_sweeper.BareTextSweeper",
+    "max_batch_size": None,
+    "params": None,
+}
 
 # As local_basic_sweeper.py stores its entry: Hydra 1.4 warns of a name
 # stored twice unless told to replace it; Hydra 1.3 has no `replace=`.
@@ -58,5 +57,5 @@ _replace = (
     else {}
 )
 ConfigStore.instance().store(
-    group="hydra/sweeper", name="bare_text", node=BareTextSweeperConf, **_replace
+    group="hydra/sweeper", name="bare_text", node=_CONF, **_replace
 )
