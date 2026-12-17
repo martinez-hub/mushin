@@ -269,13 +269,17 @@ def test_each_string_reaches_the_dataset_and_a_reload_as_written_or_is_refused(
 def test_a_raw_override_the_yaml_round_trip_changes_is_refused(tmp_path):
     """A raw override holding text the sweep's multirun.yaml would not give
     back is refused before launch, as a keyword's value is, on an OmegaConf
-    that loses it; where it keeps it, the run's dataset holds the value."""
+    that loses it; where it keeps it, the run's dataset holds the value.
+
+    A comma sweep, which keeps each element's quotes in its job's override:
+    ``choice()`` hands its job the element's bare text, which Hydra 1.4
+    does not parse back when it holds U+0085 (as plain Hydra does not)."""
     wd = _fresh(tmp_path) / "s"
     workflow = _Kept()
     try:
-        workflow.run(overrides=["+a=choice('a\x85b','c')"], working_dir=str(wd))
+        workflow.run(overrides=["+a='a\x85b','c'"], working_dir=str(wd))
     except ValueError as error:
-        assert "The override \"+a=choice('a\\x85b','c')\" holds text" in str(error)
+        assert "The override \"+a='a\\x85b','c'\" holds text" in str(error)
         assert not wd.exists()
         return
     assert list(workflow.to_xarray()["a"].values) == ["a\x85b", "c"]

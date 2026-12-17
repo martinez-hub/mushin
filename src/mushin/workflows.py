@@ -380,10 +380,16 @@ def _refuse_unkept_text(values: Mapping[str, Any], overrides: Sequence[str]) -> 
             )
 
 
+#: U+0085 (NEXT LINE), which OmegaConf before 2.4.1 writes as a line break.
+#: Made with `chr`: a runtime string literal stays ASCII
+#: (`tests/test_console_encoding.py`).
+_NEXT_LINE = chr(0x85)
+
+
 def _unkept_advice(text: str) -> str:
     """How to pass ``text``, refused by `_refuse_unkept_text`, so that it
     is kept."""
-    if "\x85" in text:
+    if _NEXT_LINE in text:
         return (
             "OmegaConf before 2.4.1 writes U+0085 (NEXT LINE) as a line break, "
             "which reads back as a space; pass the text without it (a newline "
