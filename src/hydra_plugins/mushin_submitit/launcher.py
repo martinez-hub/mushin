@@ -861,7 +861,12 @@ if _plugin_launcher is not None:
         so the driver waited on such a job forever. submitit's own
         `done()`, `wait()` and `results()` read the watcher, so all of them
         wait by this rule, and submitit asks sacct about a job until it
-        has ended by it: it stops asking about one it takes as done."""
+        has ended by it: it stops asking about one it takes as done.
+
+        It asks sacct of the clusters the jobs were sent to (``clusters``):
+        submitit's asks of the default cluster alone, which lists no job of
+        another, so each read UNKNOWN for good, and the driver waited
+        forever on one that had ended."""
         from submitit.slurm.slurm import SlurmInfoWatcher
 
         class _SlurmWatcher(SlurmInfoWatcher):
@@ -873,6 +878,16 @@ if _plugin_launcher is not None:
                 # on: a PREEMPTED one asks scontrol once per answer, not on
                 # each of submitit's polls.
                 self.verdicts: dict = {}
+
+            def _make_command(self):
+                # submitit's sacct command (None when no job is left to ask
+                # about), told the jobs' clusters, which sacct takes as a
+                # comma list; at its end, where sacct reads an option as
+                # anywhere. submitit has no public seam for the command.
+                command = SlurmInfoWatcher._make_command(self)
+                if command is None or self.clusters is None:
+                    return command
+                return [*command, f"--clusters={self.clusters}"]
 
             def is_done(self, job_id, mode="standard"):
                 from mushin._jobs import slurm_ended

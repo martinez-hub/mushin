@@ -125,9 +125,11 @@ sweep. Some details:
   (`SUSPENDED`) or will run again (`REQUEUED`) has not ended. Nor has a
   `PREEMPTED` one, until `scontrol` says it is `PREEMPTED` too, or no longer
   lists it: `sacct` also says `PREEMPTED` for a while of a job SLURM
-  requeues, which `scontrol` shows as requeued. A job `sacct` does not report
-  reads `UNKNOWN`, which also refuses: `sacct` may be missing here, may not
-  list the job yet, or may not see the job's cluster.
+  requeues, which `scontrol` shows as requeued. Jobs sent to other clusters
+  (`additional_parameters={"clusters": ...}`, or `SBATCH_CLUSTERS`) are
+  asked about there: `sacct --clusters=...`, and `scontrol -M <cluster>` for
+  each of them. A job `sacct` does not report reads `UNKNOWN`, which also
+  refuses: `sacct` may be missing here, or may not list the job yet.
 - `collect` loads the jobs' submission and result files under
   `<working_dir>/.submitit/` and imports your task's code, as the jobs did:
   keep that folder until you have collected, run `collect` where the code

@@ -127,6 +127,12 @@ ALLOWED: dict[str, dict[str, str]] = {
             "(tests/test_submitit_launcher.py pins the copy; "
             "tests/test_submitit_local.py runs the race it closes).",
         ),
+        "submitit.slurm.slurm.SlurmInfoWatcher._make_command": "The sacct "
+        "command submitit's SLURM watcher runs, which asks of the default "
+        "cluster alone: the launcher's watcher calls it and adds the jobs' "
+        "`--clusters`, or a job sent to another cluster reads UNKNOWN for "
+        "good. submitit has no public seam for the command "
+        "(tests/test_collect.py runs it against a faked sacct).",
     },
     "src/mushin/lightning/launchers.py": {
         "pytorch_lightning.strategies.launchers.subprocess_script."

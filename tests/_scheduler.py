@@ -34,9 +34,10 @@ def fail_closed(monkeypatch) -> None:
 
 class Scheduler:
     """`_jobs._run` answering from tables. ``jobs[id]`` is scontrol's answer
-    for ``id`` and ``scancel_answer`` scancel's: ``(exit code, stdout,
-    stderr)``, or an exception to raise. An id not in ``jobs`` fails the
-    test. Every command is recorded in ``calls``."""
+    for ``id``, ``jobs[(cluster, id)]`` its answer asked of another
+    ``cluster`` (``-M``), and ``scancel_answer`` scancel's: ``(exit code,
+    stdout, stderr)``, or an exception to raise. An id not in ``jobs`` fails
+    the test. Every command is recorded in ``calls``."""
 
     def __init__(self):
         self.jobs: dict = {}
@@ -51,8 +52,11 @@ class Scheduler:
         assert kwargs.get("timeout") and kwargs.get("check") is False
         if argv[0] == SCONTROL:
             *command, job_id = argv
+            cluster = command[2] if command[1:2] == ["-M"] else None
+            if cluster is not None:
+                del command[1:3]
             assert command == [SCONTROL, "--all", "--oneliner", "show", "job"]
-            answer = self.jobs[job_id]
+            answer = self.jobs[job_id if cluster is None else (cluster, job_id)]
         elif argv[0] == SCANCEL:
             answer = self.scancel_answer
         else:
@@ -66,6 +70,16 @@ class Scheduler:
     def asked(self) -> list[str]:
         """The ids scontrol was asked about, in order."""
         return [argv[-1] for argv in self.calls if argv[0] == SCONTROL]
+
+    @property
+    def asked_on(self) -> list[tuple]:
+        """Each ``(cluster, id)`` scontrol was asked about, in order: the
+        cluster ``-M`` named, or None for the default one."""
+        return [
+            (argv[2] if argv[1] == "-M" else None, argv[-1])
+            for argv in self.calls
+            if argv[0] == SCONTROL
+        ]
 
     @property
     def scancels(self) -> list[list[str]]:

@@ -966,37 +966,49 @@ def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
     job: accounting reports PREEMPTED for a job ended by preemption, and,
     until the requeued run's record is written, for one SLURM requeues,
     which the controller shows as COMPLETING, REQUEUED or PENDING instead.
-    ``scontrol`` is asked, as `cancel` asks it (`_ask`); where it cannot be
-    (not found here, no answer, or a job sent to other clusters, which plain
-    scontrol does not see), the job has not ended. Every other state has not
-    either: one SLURM resumes or runs the job again from (SUSPENDED,
-    REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one this does not know,
-    though submitit's own ``done()`` takes most of them for an end."""
+    ``scontrol`` is asked, as `cancel` asks it (`_ask`): of the default
+    cluster, or of each of ``clusters`` (a comma list, as sbatch takes it)
+    in turn, since scontrol asks one cluster at a time. A job one of them
+    shows is judged by its state there (by each one's, where more than one
+    shows it); one every cluster asked no longer lists has ended. Anything
+    else (scontrol not found here, no answer, an answer it cannot read) is
+    not an end. Every other state has not ended either: one SLURM resumes
+    or runs the job again from (SUSPENDED, REQUEUED, REQUEUE_HOLD,
+    RESIZING, ...), and one this does not know, though submitit's own
+    ``done()`` takes most of them for an end."""
     words = state.split()
     word = words[0].upper() if words else "UNKNOWN"
     if word in _ENDED:
         return True
-    if word != "PREEMPTED" or clusters is not None:
+    if word != "PREEMPTED":
         return False
     scontrol = _which("scontrol")
     if scontrol is None:
         return False
-    kind, lines = _ask(scontrol, job_id)
-    if kind == "gone":
-        return True
-    ended = _ENDED | {"PREEMPTED"}
-    return kind == "shown" and all(_STATE.search(line)[1] in ended for line in lines)
+    names = (
+        [None]
+        if clusters is None
+        else [name.strip() for name in clusters.split(",") if name.strip()]
+    )
+    answers = [_ask(scontrol, job_id, cluster=name) for name in names]
+    shown = [lines for kind, lines in answers if kind == "shown"]
+    if shown:
+        ended = _ENDED | {"PREEMPTED"}
+        return all(_STATE.search(line)[1] in ended for lines in shown for line in lines)
+    return bool(answers) and all(kind == "gone" for kind, _ in answers)
 
 
-def _ask(scontrol: str, array: str) -> tuple[str, Any]:
-    """scontrol's account of job ``array``: ``("shown", lines)``, a line per
-    job (or per run of pending array tasks); ``("gone", None)`` once SLURM
-    has forgotten it; ``("unknown", why)`` for an answer that tells
-    neither."""
+def _ask(scontrol: str, array: str, *, cluster: str | None = None) -> tuple[str, Any]:
+    """scontrol's account of job ``array``, on ``cluster`` (``-M``, one
+    cluster: scontrol takes no more) or the default one: ``("shown",
+    lines)``, a line per job (or per run of pending array tasks); ``("gone",
+    None)`` once SLURM has forgotten it; ``("unknown", why)`` for an answer
+    that tells neither."""
+    where = [] if cluster is None else ["-M", cluster]
     try:
         # `--all`, as `_slurm` asks: a job in a hidden partition is listed too.
         out = _run(
-            [scontrol, "--all", "--oneliner", "show", "job", array],
+            [scontrol, *where, "--all", "--oneliner", "show", "job", array],
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -292,10 +292,13 @@ def test_collect_needs_a_sweep_dir(tmp_path):
 # each sent to a job, none of whose submission files exist.
 
 
-def _detached(wd: Path, cells, *, executor="slurm", host="login1", detached=True):
+def _detached(
+    wd: Path, cells, *, executor="slurm", host="login1", detached=True, clusters=None
+):
     """``wd`` as a `run(wait=False)` leaves it before collect: the sweep's
     multirun.yaml naming run R, and a launch file naming ``cells``
-    (``(num, job_id)``)."""
+    (``(num, job_id)``), sent to SLURM ``clusters`` (None: the default
+    one)."""
     wd.mkdir(parents=True, exist_ok=True)
     # The jobs' folder, as submitit makes it on submission.
     (wd / ".submitit").mkdir(exist_ok=True)
@@ -317,7 +320,7 @@ def _detached(wd: Path, cells, *, executor="slurm", host="login1", detached=True
         run_id=R,
         executor=executor,
         folder=str(wd / ".submitit"),
-        clusters=None,
+        clusters=clusters,
         host=host,
         depth=1,
         cells=[
@@ -341,8 +344,11 @@ def _untouched(wd: Path) -> list[str]:
 def sacct(monkeypatch):
     """submitit's own sacct reader, its command answering from ``table``
     (job id -> state) as SLURM prints it; ``table["fail"] = True`` makes
-    the command fail, as where sacct is missing. A fresh watcher, so no
-    state carries over from another test."""
+    the command fail, as where sacct is missing. ``table["on"]`` holds the
+    jobs of other clusters (cluster -> job id -> state), which sacct lists
+    only when its ``--clusters`` names theirs, and then lists no job of
+    the default cluster. A fresh watcher, so no state carries over from
+    another test."""
     slurm = pytest.importorskip("submitit.slurm.slurm")
     from submitit.core import core
 
@@ -354,10 +360,20 @@ def sacct(monkeypatch):
     def command(self):
         if table.get("fail"):
             return [sys.executable, "-c", "raise SystemExit(1)"]
-        out = "JobID|State|NodeList\n" + "".join(
-            f"{job}|{state}|n1\n" for job, state in table.items()
+        here = {job: state for job, state in table.items() if job != "on"}
+        script = (
+            "import sys\n"
+            f"rows, on = {here!r}, {table.get('on', {})!r}\n"
+            # The options the launcher's reader adds after submitit's.
+            "asked = [a[11:] for a in sys.argv[1:] if a.startswith('--clusters=')]\n"
+            "if asked:\n"
+            "    rows = {}\n"
+            "    for name in asked[-1].split(','):\n"
+            "        rows.update(on.get(name, {}))\n"
+            "sys.stdout.write('JobID|State|NodeList\\n' + ''.join(\n"
+            "    f'{job}|{state}|n1\\n' for job, state in rows.items()))\n"
         )
-        return [sys.executable, "-c", f"import sys; sys.stdout.write({out!r})"]
+        return [sys.executable, "-c", script]
 
     monkeypatch.setattr(slurm.SlurmInfoWatcher, "_make_command", command)
     return table
@@ -467,15 +483,56 @@ def test_a_preempted_slurm_job_has_ended_once_the_controller_says_so(
     slurm = fake_slurm(monkeypatch)
     slurm.jobs["100_1"] = _answer(answer, str(tmp_path / ".submitit"))
     assert _jobs.slurm_ended("PREEMPTED", "100_1") is ended
-    assert slurm.asked == ["100_1"]
-    # A job sent to other clusters, which plain scontrol does not see, is
-    # not asked about.
-    assert _jobs.slurm_ended("PREEMPTED", "100_1", "other") is False
+    assert slurm.asked_on == [(None, "100_1")]
+    # A job sent to another cluster is asked about there.
+    slurm.jobs["other", "100_1"] = slurm.jobs.pop("100_1")
+    assert _jobs.slurm_ended("PREEMPTED", "100_1", "other") is ended
+    assert slurm.asked_on == [(None, "100_1"), ("other", "100_1")]
     for state, end in [("COMPLETED", True), ("CANCELLED by 1000", True)] + [
         (s, False) for s in ("SUSPENDED", "REQUEUED", "RUNNING", "", "UNKNOWN")
     ]:
         assert _jobs.slurm_ended(state, "100_1") is end, state
-    assert slurm.asked == ["100_1"]
+        assert _jobs.slurm_ended(state, "100_1", "a,b") is end, state
+    assert len(slurm.asked) == 2
+
+
+# A PREEMPTED job sent to clusters a and b: what scontrol answers on each,
+# and whether the job has ended by both answers.
+_ON_TWO_CLUSTERS = {
+    "forgotten by both": ((PURGED, PURGED), True),
+    "ended by preemption on b": ((PURGED, "PREEMPTED"), True),
+    "ended on a, another job of its id ended on b": (("PREEMPTED", "FAILED"), True),
+    "requeued on b": ((PURGED, "PENDING"), False),
+    "ended on a, another job of its id running on b": (
+        ("PREEMPTED", "RUNNING"),
+        False,
+    ),
+    "no answer from b": (
+        (PURGED, subprocess.TimeoutExpired(["scontrol"], 10)),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_ON_TWO_CLUSTERS))
+def test_a_preempted_job_on_other_clusters_is_asked_about_on_each(
+    tmp_path, monkeypatch, case
+):
+    """scontrol asks one cluster at a time (``-M``), so a job sent to
+    several is asked about on each, in turn. One shown on any is judged by
+    its state there (on each that shows it); one every cluster calls an
+    invalid id has ended; anything else has not.
+
+    Regression: found in an audit of the launchers: such a job was not
+    asked about, so it never ended, and a waiting driver waited on it
+    forever."""
+    (on_a, on_b), ended = _ON_TWO_CLUSTERS[case]
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    slurm.jobs["a", "100_1"] = _answer(on_a, folder)
+    slurm.jobs["b", "100_1"] = _answer(on_b, folder)
+    assert _jobs.slurm_ended("PREEMPTED", "100_1", "a, b") is ended
+    assert slurm.asked_on == [("a", "100_1"), ("b", "100_1")]
 
 
 def test_a_preempted_slurm_job_has_not_ended_where_scontrol_is_not_found(
@@ -509,16 +566,81 @@ def test_collect_takes_a_preempted_job_as_the_controller_does(
     assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
 
 
+# A job sent to another cluster: what sacct says of it there, scontrol's
+# answer there (for a PREEMPTED one), and whether it has ended.
+_ON_ANOTHER_CLUSTER = {
+    "failed": ("FAILED", None, True),
+    "ended by preemption, then forgotten": ("PREEMPTED", PURGED, True),
+    "ended by preemption": ("PREEMPTED", "PREEMPTED", True),
+    "requeued after preemption": ("PREEMPTED", "PENDING", False),
+    "running": ("RUNNING", None, False),
+}
+
+
+@needs_launchers
+@pytest.mark.parametrize("case", list(_ON_ANOTHER_CLUSTER))
+def test_collect_asks_about_a_job_on_the_cluster_it_was_sent_to(
+    tmp_path, sacct, monkeypatch, case
+):
+    """A launch's jobs sent to other clusters are asked about there: sacct
+    of their clusters, which lists no job of another's, and scontrol of
+    each (a PREEMPTED job). One that has ended there passes the check, and
+    collect goes on to its submission file (not written here); one that
+    has not is refused.
+
+    Regression: found in an audit of the launchers: sacct was asked of
+    the default cluster alone, so such a job read UNKNOWN for good, and
+    collect refused its run whatever became of the job."""
+    state, answer, ended = _ON_ANOTHER_CLUSTER[case]
+    wd = tmp_path / "s"
+    path = _detached(wd, [(0, "100_0"), (1, "100_1")], clusters="a,b")
+    # Job 100 ran on b; sacct also lists a task of a job 100 of a, not the sweep's.
+    sacct["on"] = {"a": {"100_7": "RUNNING"}, "b": {"100_0": "COMPLETED"}}
+    sacct["on"]["b"]["100_1"] = state
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["a", "100_1"] = PURGED
+    if answer is not None:
+        slurm.jobs["b", "100_1"] = _answer(answer, str(wd / ".submitit"))
+    with pytest.raises(RuntimeError) as caught:
+        mushin.collect(wd)
+    if ended:
+        assert "_submitted.pkl" in str(caught.value)
+    else:
+        assert f"1 of 2 jobs ({state}: 1)" in str(caught.value)
+    asked = [("a", "100_1"), ("b", "100_1")] if answer is not None else []
+    assert slurm.asked_on == asked
+    assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
+
+
+@needs_launchers
+def test_the_sacct_reader_names_the_jobs_clusters():
+    """sacct's own command, as the launcher's reader runs it: submitit's,
+    told the jobs' clusters (a comma list, as sacct takes it), and
+    untouched for jobs sent to the default cluster."""
+    from submitit.slurm.slurm import SlurmInfoWatcher
+
+    from hydra_plugins.mushin_submitit.launcher import _slurm_watcher
+
+    for clusters, more in [("a,b", ["--clusters=a,b"]), (None, [])]:
+        watcher = _slurm_watcher()(clusters)
+        assert watcher._make_command() is None  # no job to ask about
+        watcher.register_job("100_0")
+        command = watcher._make_command()
+        assert command == [*SlurmInfoWatcher._make_command(watcher), *more]
+        assert command[0] == "sacct" and "100" in command
+
+
 class _Waits:
     """What `_wait` reads of mushin's runner."""
 
     _mushin_collects_dead_jobs = True
 
 
-def _submitted_slurm_job(tmp_path, monkeypatch):
+def _submitted_slurm_job(tmp_path, monkeypatch, **params):
     """A SLURM job of one cell, as the waiting driver's `_submit` returns it
     (submitit's executor stood in for, its job submitit's own), with the
-    launcher, whose `_dead_return` notes each cell it is called for."""
+    launcher, given ``params``, whose `_dead_return` notes each cell it is
+    called for."""
     import submitit
     from omegaconf import OmegaConf
     from submitit.slurm.slurm import SlurmJob
@@ -540,7 +662,7 @@ def _submitted_slurm_job(tmp_path, monkeypatch):
             return [job]
 
     monkeypatch.setattr(submitit, "AutoExecutor", Executor)
-    launcher = MushinSlurmLauncher(submitit_folder=str(folder), timeout_min=1)
+    launcher = MushinSlurmLauncher(submitit_folder=str(folder), timeout_min=1, **params)
     launcher.config = OmegaConf.create({"hydra": {"sweep": {"dir": str(tmp_path)}}})
     launcher.task_function = _Waits()
     dead: list = []
@@ -607,6 +729,44 @@ def test_a_waiting_driver_records_a_job_ended_by_preemption(
     assert not thread.is_alive()
     assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
     assert slurm.asked == ["100_0"]  # once per sacct answer, not per poll
+
+
+@needs_launchers
+@pytest.mark.parametrize("sent", ["additional_parameters", "SBATCH_CLUSTERS"])
+@pytest.mark.parametrize("case", list(_ON_ANOTHER_CLUSTER))
+def test_a_waiting_driver_asks_about_a_job_on_the_cluster_it_was_sent_to(
+    tmp_path, sacct, monkeypatch, case, sent
+):
+    """A job sent to another cluster (``additional_parameters.clusters``,
+    or ``SBATCH_CLUSTERS`` in the driver's environment) is asked about
+    there: one that has ended there with no result is recorded so; one that
+    has not is waited on, until it ends.
+
+    Regression: found in an audit of the launchers: sacct was asked of
+    the default cluster alone, so the job read UNKNOWN for good, and the
+    driver waited on it forever, whatever became of it; and a PREEMPTED
+    one was not asked about at all."""
+    state, answer, ended = _ON_ANOTHER_CLUSTER[case]
+    if sent == "SBATCH_CLUSTERS":
+        monkeypatch.setenv("SBATCH_CLUSTERS", "a,b")
+        params = {}
+    else:
+        monkeypatch.delenv("SBATCH_CLUSTERS", raising=False)
+        params = {"additional_parameters": {"clusters": "a,b"}}
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch, **params)
+    sacct["on"] = {"a": {}, "b": {"100_0": state}}
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["a", "100_0"] = PURGED
+    if answer is not None:
+        slurm.jobs["b", "100_0"] = _answer(answer, str(tmp_path / ".submitit"))
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(30 if ended else 3)
+    if not ended:
+        assert thread.is_alive() and dead == []
+        sacct["on"]["b"]["100_0"] = "FAILED"
+        thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
 
 
 # A stand-in for submitit's local controller, as in tests/test_guard.py: its
