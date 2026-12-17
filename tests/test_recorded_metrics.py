@@ -480,3 +480,54 @@ def test_every_record_names_its_format(tmp_path):
     records = [read_cell_status(d) for d in sorted(wd.glob("[0-9]*"))]
     assert {r["status"] for r in records} >= {"completed", "failed"}
     assert all(r["format"] == RECORD_FORMAT for r in records), records
+
+
+class _OwnLoader(_W):
+    """Reads its metrics files with a `metric_load_fn` of its own."""
+
+    @staticmethod
+    def metric_load_fn(file_path: Path):
+        return json.loads(Path(file_path).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("workflow", [_W, _OwnLoader])
+def test_a_reload_parses_the_metrics_file_it_judged(tmp_path, monkeypatch, workflow):
+    """A cell's metrics file rewritten after a reload judged it its
+    record's, before it parsed it (a resume's next attempt, here forced at
+    the judgement): the default loader parses the text it judged, the
+    record's result; a loader of the workflow's own, which reads the file
+    itself, gives the cell no result, with the reason, as the file it read
+    is not the one the record wrote.
+
+    Regression (U-1): the reload read the file once to judge it and again
+    to parse it, so it loaded the other file's metrics as the cell's."""
+    import mushin._sweep_io as sweep_io
+
+    wd = _fresh(tmp_path)
+    _run(wd, [1, 2])
+    path = wd / "0" / METRICS_FILE
+    other = json.dumps({"v": 99.0}).encode()
+    judge = sweep_io._digest
+
+    def judged_then_rewritten(text: str) -> str:
+        digest = judge(text)
+        _replace(path, other)  # after the reload's judgement read the file
+        return digest
+
+    wf = workflow().load_from_dir(wd, None)  # the statuses alone
+    monkeypatch.setattr(sweep_io, "_digest", judged_then_rewritten)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wf.load_metrics(METRICS_FILE)
+    monkeypatch.undo()
+    assert path.read_bytes() == other  # rewritten, as a resume would
+    if workflow is _W:
+        assert wf.metrics["v"] == [_value(1), _value(2)]
+        assert wf.failures == []
+    else:
+        assert math.isnan(wf.metrics["v"][0])
+        assert wf.metrics["v"][1] == _value(2)
+        (failure,) = wf.failures
+        assert failure["combo"] == combo_key({"x": 1})
+        assert "rewritten while it was read" in failure["exception"]
+        assert any("rewritten while it was read" in str(w.message) for w in caught)

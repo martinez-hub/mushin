@@ -1,0 +1,1 @@
+A completed cell whose status record is cut short or emptied (a disk that filled, a sync stopped part way) is now counted and warned of like one whose record is missing: `show` counts it not started in its progress line and lists no row of it, and the reload counts it not run, each naming the cell; before, `show` counted it done and the reload dropped it, without a word.

@@ -2039,7 +2039,8 @@ def _as_before_status_sidecars(wd) -> None:
         status_file.unlink()
     for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
         text = path.read_text()
-        path.write_text(re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+        # The run's name and the override that sets it, which came with it.
+        path.write_text(re.sub(r"(?m)^.*mushin_run_id.*\n", "", text))
 
 
 def test_load_from_dir_record_of_a_sweep_from_before_status_sidecars(tmp_path):

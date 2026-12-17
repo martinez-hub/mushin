@@ -2225,6 +2225,43 @@ def refuse_adaptive_sweeper(cfg: Any) -> None:
     )
 
 
+def refuse_interpolated_output_subdir(cfg: Any) -> None:
+    """Raise when the sweep's config ``cfg`` sets ``hydra.output_subdir``,
+    the folder below each job's dir that Hydra writes the job's snapshot
+    in, to an interpolation. Hydra resolves it in each job, so it may name
+    a folder of each job's own (``.cfg_${hydra.job.num}``), while every
+    reader of the sweep (a reload, a resume, `show`, `collect`) finds each
+    job's snapshot, and so each cell whose record is lost, by the one
+    folder the sweep's multirun.yaml names, read after the run without the
+    job's config (`mushin._sweep_io.multirun_output_subdir`): there it
+    names another folder (a clock, the environment, a swept value), or
+    none (the job's number). run() succeeded, and every reader then raised.
+    Read off the composed config, as written, before any job runs."""
+    from omegaconf import OmegaConf
+
+    hydra = cfg.get("hydra") if OmegaConf.is_dict(cfg) else None
+    if not (
+        OmegaConf.is_dict(hydra)
+        and "output_subdir" in hydra
+        and OmegaConf.is_interpolation(hydra, "output_subdir")
+    ):
+        return
+    text = str(OmegaConf.to_container(hydra, resolve=False)["output_subdir"])
+    kinds = {type(node).__name__ for node in _grammar_nodes(text) or ()}
+    if not kinds & {"InterpolationNodeContext", "InterpolationResolverContext"}:
+        return  # an escaped `\${`: a folder named as written
+    raise ValueError(
+        f"hydra.output_subdir={text!r} is an interpolation, which each job "
+        "resolves for itself to name the folder it writes its Hydra snapshot "
+        "in, while every reader of the sweep (a reload, a resume, show) finds "
+        "each job's snapshot by the one folder the sweep's multirun.yaml "
+        "names, read after the run without the job's config: there it names "
+        "another folder (a clock, the environment, a swept value), or none "
+        "(the job's number). Give hydra.output_subdir the folder's name as it "
+        "is (Hydra's default is '.hydra'), or null for no snapshot."
+    )
+
+
 def refuse_sweeper_params(cfg: Any) -> None:
     """Raise when the sweep's config ``cfg`` sweeps a key through
     ``hydra.sweeper.params``, Hydra's own way to write a sweep into a config
@@ -2530,8 +2567,9 @@ def _reading_the_sweep_config(
     as ``Hydra.multirun`` composes it, before it builds the sweeper: noting
     in ``noted`` what that config's logging configures (`LaunchLogging.note`),
     for `_callers_logging` to leave as new loggers once the launch is over,
-    refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`) or a
-    sweep it cannot read (`refuse_sweeper_params`), and handing
+    refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`), a
+    sweep it cannot read (`refuse_sweeper_params`) and a snapshot folder its
+    readers cannot find (`refuse_interpolated_output_subdir`), and handing
     ``check_dirs`` where its jobs will run (`job_dirs`), to refuse a layout
     before any job runs.
 
@@ -2556,6 +2594,7 @@ def _reading_the_sweep_config(
         cfg = compose(*args, **kwargs)
         noted.note(cfg)
         refuse_adaptive_sweeper(cfg)
+        refuse_interpolated_output_subdir(cfg)
         refuse_sweeper_params(cfg)
         if check_dirs is not None:
             dirs = job_dirs(hydra, cfg)
@@ -2691,7 +2730,11 @@ class YamlReadError(ValueError):
     reads a sweep dir catches exactly ``(OSError, YamlReadError)``: the
     file could not be read, or what it holds is not a config. The parsers'
     own errors are of any type (an ``IndexError`` for an empty ``!!int``
-    tag, an ``AttributeError`` for a malformed ``!!timestamp``)."""
+    tag, an ``AttributeError`` for a malformed ``!!timestamp``). Raised too
+    by the readers of a sweep's multirun.yaml (`mushin._sweep_io`'s
+    `read_multirun`, `multirun_output_subdir`, `multirun_task`) for a config
+    that is not the one Hydra writes for a sweep: no ``hydra`` node, part
+    of one, no grid, or a snapshot folder that does not resolve."""
 
 
 def load_yaml(path: Any) -> Any:

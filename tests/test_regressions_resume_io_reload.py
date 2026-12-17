@@ -16,6 +16,7 @@ import math
 import os
 import random
 import shutil
+import sys
 import tempfile
 import types
 import warnings
@@ -958,3 +959,66 @@ def test_any_mapping_a_task_returns_reloads_as_its_metrics(tmp_path, wrap, grid)
     back = Wrapped().load_from_dir(wd, METRICS_FILE)
     assert _same_report(_seen(back, grid), _seen(wf, grid))
     assert all(back.to_xarray()["v"].sel(x=x) == _value(x) for x in grid)
+
+
+class _FailsOnOdd(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(a):
+        if a % 2:
+            raise RuntimeError("odd")
+        return dict(v=float(a))
+
+
+def _failed_and_dirs(wf):
+    """The failures' cells and dirs, and each cell's dir, as the dataset
+    names it, of a run or a reload."""
+    ds = wf.to_xarray(include_working_subdirs_as_data_var=True)
+    return (
+        ds.attrs["mushin_failures"],
+        [(f["combo"], f["working_dir"]) for f in wf.failures],
+        ds["working_subdir"].values.tolist(),
+        str(wf.working_dir),
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
+def test_a_working_dir_through_a_symlink_names_each_dir_alike(tmp_path):
+    """A working_dir reached through a symlink (a cluster's /scratch link,
+    macOS's /tmp): the run names each cell's dir as its reload does, by the
+    path the link leads to, as both name the sweep's `working_dir`.
+
+    Regression: the run's `working_subdir` and failures named each dir by
+    the link, and its reload by the path the link leads to."""
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    wd = tmp_path / "link" / "sweep"
+    wf = _FailsOnOdd()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the failed cell's warning
+        wf.run(a=multirun([1, 2]), working_dir=str(wd), on_error="nan")
+    back = _FailsOnOdd().load_from_dir(wd, METRICS_FILE)
+    assert _failed_and_dirs(wf) == _failed_and_dirs(back)
+    assert str(wf.working_dir) == str(wd.resolve())
+
+
+def test_a_shuffled_sweep_lists_its_failures_in_grid_order(tmp_path, monkeypatch):
+    """Hydra runs a `shuffle()` sweep's jobs in a random order (reversed
+    here): the run lists its failures in the grid's order, as its reload
+    and its dataset do.
+
+    Regression: the run listed them in the order its jobs ran, so its
+    ``mushin_failures`` and its reload's named the same cells in two
+    orders."""
+    import hydra.core.override_parser.types as override_types
+
+    monkeypatch.setattr(override_types, "shuffle", lambda cells: cells.reverse())
+    wd = _fresh(tmp_path)
+    wf = _FailsOnOdd()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the failed cells' warning
+        wf.run(overrides=["+a=shuffle(1,2,3,4)"], working_dir=str(wd), on_error="nan")
+    assert [cfg.a for cfg in wf.cfgs] == [4, 3, 2, 1]  # the jobs ran reversed
+    back = _FailsOnOdd().load_from_dir(wd, METRICS_FILE)
+    assert _failed_and_dirs(wf) == _failed_and_dirs(back)
+    assert json.loads(wf.to_xarray().attrs["mushin_failures"]) == ["a=1", "a=3"]

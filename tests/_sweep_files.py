@@ -36,9 +36,10 @@ def rewrite_metrics(cell_dir, text: str) -> None:
 
 def as_before_records(wd) -> None:
     """``wd``'s sweep as a mushin from before cell records left it: no
-    records, no run named in its snapshots, multirun.yaml or manifest, and
-    error files without the line naming their run. Each file rewritten keeps
-    its time: the run wrote it when it did."""
+    records, no run named in its snapshots, multirun.yaml or manifest (nor
+    the override that names it there, which came with the name), and error
+    files without the line naming their run. Each file rewritten keeps its
+    time: the run wrote it when it did."""
     wd = Path(wd)
 
     def rewrite(path: Path, text: str) -> None:
@@ -48,7 +49,7 @@ def as_before_records(wd) -> None:
 
     for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
         text = path.read_text(encoding="utf-8")
-        rewrite(path, re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+        rewrite(path, re.sub(r"(?m)^.*mushin_run_id.*\n", "", text))
     for record in wd.glob(f"*/{STATUS_FILE}"):
         record.unlink()
     for error in wd.glob(f"*/{ERROR_FILE}"):

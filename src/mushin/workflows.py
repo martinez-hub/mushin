@@ -76,7 +76,9 @@ from ._sweep_io import (
     array_scalar,
     cell_dirs,
     cell_name,
+    multirun_output_subdir,
     multirun_path,
+    multirun_task,
     read_multirun,
     snapshot_path,
 )
@@ -4345,6 +4347,17 @@ def _subdir_text(job) -> str:
         return "unreadable"
 
 
+def _rewritten_while_read(cell_dir: Path) -> str:
+    """`MultiRunMetricsWorkflow.load_metrics`'s reason for a completed cell
+    whose metrics file changed while a `metric_load_fn` of the workflow's
+    own read it (`_load_vouched`)."""
+    return (
+        f"the metrics file beside its record in {str(cell_dir)!r} was rewritten "
+        "while it was read, so what was read is not the one the record wrote, "
+        "and is not the cell's result"
+    )
+
+
 def _cells_inside_cells(dirs: Sequence[Path]) -> list[tuple[Path, Path]]:
     """``(inner, outer)`` for each of a sweep's job ``dirs`` that lies
     inside another's: one swept value a path prefix of another under
@@ -7061,7 +7074,7 @@ class BaseWorkflow:
         if not self._multirun_task_overrides:
             self._received_elements = {}
             loaded = read_multirun(self.working_dir)
-            task = loaded.hydra.overrides.task
+            task = multirun_task(loaded, self.working_dir)
             raw = _raw_override_texts(task)
             # Only a sweep with an interpolated override, and only a workflow
             # that keeps its cells (one that judges their records), reads its
@@ -7523,7 +7536,8 @@ class BaseWorkflow:
         in the grid's order (`_sweep_job_texts`, of the sweep's
         multirun.yaml): what a job's own override is matched against, as
         text (`_own_grid_keys`, `_received_coordinates`)."""
-        return _grid_job_texts(read_multirun(self.working_dir).hydra.overrides.task)
+        loaded = read_multirun(self.working_dir)
+        return _grid_job_texts(multirun_task(loaded, self.working_dir))
 
     def _received_coordinates(self, output: dict, raw: list[str]) -> tuple[dict, bool]:
         """`multirun_task_overrides` (``output``) with each element of an
@@ -10850,7 +10864,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         found: defaultdict[str, list[Any]] = defaultdict(list)
 
         loaded = load_from_yaml(multirun_cfg)
-        self.overrides = loaded.hydra.overrides.task
+        self.overrides = multirun_task(loaded, self.working_dir)
 
         # Use Hydra's override parser (rather than naive string splitting) so
         # that the job-dir sweep – e.g. `+job_dir=choice('a','b')` – and any
@@ -10902,7 +10916,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             self.multirun_working_dirs.append(_job_dir(job))
 
         # The sweep root, at any depth above the job dirs (`_sweep_root`).
-        self.working_dir = _sweep_root(self.jobs, self.multirun_working_dirs)
+        root = _sweep_root(self.jobs, self.multirun_working_dirs)
+        self.working_dir = root
+        # Each job dir under the root as `working_dir` holds it, resolved,
+        # as a reload finds them: through a symlink (a cluster's /scratch
+        # link, macOS's /tmp), the run's `working_subdir` and failures named
+        # each dir by the link, and its reload by the path the link leads to.
+        self.multirun_working_dirs = [
+            self.working_dir / d.relative_to(root) for d in self.multirun_working_dirs
+        ]
         nested = _cells_inside_cells(self.multirun_working_dirs)
         if nested:
             import warnings
@@ -11049,7 +11071,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 )
 
         self.metrics = self._process_metrics(job_metrics)
-
+        # In grid order, as a reload lists them and the dataset holds the
+        # cells, not in the order the jobs ran: a `shuffle()` sweep's run
+        # and its reload named the same cells in `mushin_failures` in two
+        # orders.
+        self.failures = self._in_grid_order(self.failures)
+        self.skipped = self._in_grid_order(self.skipped)
         # The coordinates this run gave an interpolated axis, which a reload
         # of this run reads rather than deciding them again (#353).
         manifest.interpolated = getattr(self, "_interpolated_decision", None)
@@ -11453,6 +11480,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         Returns
         -------
         loaded_workflow : Self
+
+        Raises
+        ------
+        ValueError
+            The sweep's ``multirun.yaml`` does not say what every reader
+            reads there (`mushin._hydra.YamlReadError`, naming the file and
+            what it lacks): it does not parse, holds no ``hydra`` node, no
+            grid at ``hydra.overrides.task``, a ``hydra.output_subdir`` that
+            does not resolve there, or only part of what Hydra writes (read
+            while Hydra writes it, as a run starts: read it again once the
+            run has started). Raised here, or when the grid is first read.
         """
         # Point at the new directory first: the setter refuses one that does
         # not exist, and then this workflow is left as it was.
@@ -11481,8 +11519,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._hydra_yaml import hydra_run_stamp
         from ._sweep_io import latest_run_dirs
 
+        # Where each job keeps its Hydra snapshot, as every reader of the
+        # sweep reads it: a file that holds no `hydra` node, or whose
+        # `output_subdir` does not resolve, raises naming the file and why.
         multirun_cfg = read_multirun(self.working_dir)
-        self.output_subdir = multirun_cfg.hydra.output_subdir
+        self.output_subdir = multirun_output_subdir(multirun_cfg, self.working_dir)
 
         # The latest run's job dirs only (`latest_run_dirs`): an earlier run
         # in this working_dir can leave a cell of the latest grid's combo in
@@ -11627,6 +11668,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
         return self
 
+    def _in_grid_order(self, cells: list[dict]) -> list[dict]:
+        """``cells`` (`failures` or `skipped`) in the order of the sweep's
+        grid (`_grid_keys`), as `_record_cells_without_result` lists a
+        reload's; a cell the grid does not key, after them, as they were."""
+        try:
+            place = {key: n for n, key in enumerate(self._grid_keys())}
+        except Exception:  # noqa: BLE001 - a grid mushin cannot enumerate: as they ran
+            return cells
+        return sorted(cells, key=lambda cell: place.get(cell["combo"], len(place)))
+
     def _grid_keys(self) -> list[str]:
         """The key of every cell of the sweep's grid, in grid order, as
         `to_xarray` looks each cell up."""
@@ -11687,7 +11738,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         here when None.
         """
         from ._resume import STATUS_FILE
-        from ._sweep_io import combo_key, manifest_is_runs, run_failed_cell
+        from ._sweep_io import (
+            combo_key,
+            failed_in_anothers_dir,
+            manifest_is_runs,
+            run_failed_cell,
+        )
 
         if manifest is None:
             manifest = self._reload_manifest()
@@ -11852,6 +11908,20 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             grid = self._grid_keys()
         except Exception:  # noqa: BLE001 - a grid mushin cannot enumerate: record
             grid = [*dirs]  # only the cells whose job dirs it found
+        # The cells the run failed in a dir another of its cells holds, which
+        # hold no dir of their own (`failed_in_anothers_dir`): failed, with
+        # the manifest's error, in that dir, as the run listed them.
+        claimed = failed_in_anothers_dir(
+            manifest[0],
+            self._latest_run_id,
+            {
+                cell_name(
+                    self.working_dir, self.multirun_working_dirs[i]
+                ): job_keys.get(key, key)
+                for i, key in self._job_keys_by_index.items()
+                if key is not None
+            },
+        )
         self.failures, self.skipped = [], []
         for key in grid:
             if key in with_result:
@@ -11884,6 +11954,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                         "working_dir": wdir,
                     }
                 )
+            elif dir_ is None and job_keys.get(key, key) in claimed:
+                entry = claimed[job_keys.get(key, key)]
+                self.failures.append(
+                    {
+                        "combo": key,
+                        "exception": entry.get("error"),
+                        "working_dir": str(
+                            (self.working_dir / entry["dir"]).absolute()
+                        ),
+                    }
+                )
             else:
                 self.skipped.append({"combo": key, "working_dir": wdir})
         if not self._statuses_quietly:
@@ -11911,11 +11992,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # resolves (``lr=${hydra:job.num}``) has a grid key no manifest key
         # equals, and a lost cell whose dir is gone has no dir to map its
         # grid key by.
-        gone = [
-            (key, where)
-            for key, where in lost_records(manifest, self._latest_run_id)
-            if key not in taken
-        ]
+        gone = lost_records(manifest, self._latest_run_id, known=taken)
         if not gone:
             return
         from ._console import warn_best_effort
@@ -11944,7 +12021,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         a current record (its ``format``) that says its task returned None
         is not loaded either: no task of that attempt wrote it, so the cell
         stays completed with no metrics, with one warning; other files the
-        task wrote load as before.
+        task wrote load as before. The file is read once: the text judged
+        the record's is the text parsed. A `metric_load_fn` of the
+        workflow's own reads the file itself, and a cell whose file is
+        rewritten while it reads it (a resume's next attempt) has no
+        result, as above.
 
         A job dir with no status record that reads loads no metrics when its
         run's manifest calls its cell failed, or its Hydra snapshot names a
@@ -12020,7 +12101,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             metrics_filename = [metrics_filename]
 
         from ._resume import STATUS_FILE, wrote_no_metrics
-        from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, metrics_not_recorded
+        from ._sweep_io import (
+            METRICS_FILE,
+            PROVENANCE_FILE,
+            judged_metrics_text,
+            vouches_for_metrics,
+        )
 
         # Each record judged once (`_judged`), for loading its metrics here
         # and for keying the cell they belong to; and the manifest read once,
@@ -12070,7 +12156,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             # write cut short, a file rewritten since) has no result, by the
             # rule every reader takes (`metrics_not_recorded`), whichever
             # files this load reads: the cell loads as NaN, a failed cell.
-            not_its = metrics_not_recorded(dir_, record)
+            # Read once: the text judged is the text this load parses of the
+            # file (`_load_vouched`), as `show` parses it.
+            text, not_its = judged_metrics_text(dir_, record)
+            vouched = text if not_its is None and vouches_for_metrics(record) else None
             if not_its is not None and not_its.refused:
                 refused[i] = not_its.why
                 job_metrics.append(None)
@@ -12132,8 +12221,17 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     )
 
                 for f_ in files:
-                    _metrics.update(self.metric_load_fn(f_))
-            job_metrics.append(_metrics)
+                    if vouched is not None and f_ == dir_ / METRICS_FILE:
+                        loaded = self._load_vouched(f_, vouched)
+                        if loaded is None:
+                            refused[i] = _rewritten_while_read(dir_)
+                            break
+                        _metrics.update(loaded)
+                    else:
+                        _metrics.update(self.metric_load_fn(f_))
+                if i in refused:
+                    break
+            job_metrics.append(None if i in refused else _metrics)
 
         # Keep the job-aligned view (None = failed/skipped cell) so `to_xarray`
         # can rebuild `_metrics_by_combo` per cell even when some cells are
@@ -12155,6 +12253,28 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self._warn_not_recorded(ignored, judged, ignored=True)
 
         return self.metrics
+
+    def _load_vouched(self, path: Path, text: str) -> Mapping[str, Any] | None:
+        """The metrics of mushin's own metrics file at ``path``, whose text
+        ``text`` its record vouches for (`load_metrics` judged it): that
+        text parsed, as `metric_load_fn` parses a JSON file, where it is the
+        default; a `metric_load_fn` of the workflow's own reads the file
+        itself, and its metrics are taken only while the file still holds
+        that text. None where it does not: rewritten while it was read, the
+        file is not the one the record wrote, and the cell has no result.
+        Before, the file was read once to judge it and again to parse it,
+        so a file rewritten between the two (a resume's next attempt) was
+        judged the record's and loaded as another."""
+        from ._sweep_io import _restore_nonfinite
+
+        if self.metric_load_fn is MultiRunMetricsWorkflow.metric_load_fn:
+            return _restore_nonfinite(json.loads(text))
+        loaded = self.metric_load_fn(path)
+        try:
+            same = path.read_text(encoding="utf-8") == text
+        except (OSError, ValueError):  # gone, or no longer UTF-8 text
+            same = False
+        return loaded if same else None
 
     def _reload_manifest(self) -> tuple[Any, float]:
         """The sweep's ``(Manifest, mtime)`` as a reload reads it, or an

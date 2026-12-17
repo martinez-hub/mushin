@@ -1,11 +1,12 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """A cell the run completed whose status record is gone since (removed by
-hand, left out of a copy or a sync): no reader takes the metrics file no
-record vouches for, so the cell counts as not run, and a resume runs it
-again. Every reader now says so, naming the cell, rather than drop a cell
-its run's manifest calls completed in silence; and a resume no longer
-reuses that file unchecked, as if the sweep were from before records."""
+hand, left out of a copy or a sync, or cut short or emptied by one): no
+reader takes the metrics file no record vouches for, so the cell counts as
+not run, and a resume runs it again. Every reader now says so, naming the
+cell, rather than drop a cell its run's manifest calls completed in
+silence; and a resume no longer reuses that file unchecked, as if the sweep
+were from before records."""
 
 from __future__ import annotations
 
@@ -64,9 +65,19 @@ def swept(tmp_path) -> Path:
     return wd
 
 
+#: How a cell's record is lost: removed, its whole dir removed, or left
+#: there unreadable (an interrupted copy or sync, a full disk).
+_WAYS = ["record", "dir", "cut short", "emptied"]
+
+
 def _lose(wd: Path, what: str) -> None:
+    record = wd / "0" / STATUS_FILE
     if what == "record":
-        (wd / "0" / STATUS_FILE).unlink()
+        record.unlink()
+    elif what == "cut short":
+        record.write_text(record.read_text(encoding="utf-8")[:40], encoding="utf-8")
+    elif what == "emptied":
+        record.write_text("", encoding="utf-8")
     else:
         shutil.rmtree(wd / "0")
 
@@ -85,13 +96,15 @@ def _says_the_cell(message: str, wd: Path) -> None:
     assert f"({STATUS_FILE})" in message
 
 
-@pytest.mark.parametrize("what", ["record", "dir"])
+@pytest.mark.parametrize("what", _WAYS)
 def test_the_views_name_a_completed_cell_whose_record_is_lost(swept, what):
     """`show` lists no row of the cell, warns which it is, and counts it
     not started in its progress line, where it read "6 of 6 cells done".
 
     Regression: `show` listed 5 rows under "6 of 6 cells done (5
-    completed, 1 failed); finished", and no view said why one was gone."""
+    completed, 1 failed); finished", and no view said why one was gone; a
+    record cut short or emptied still read so after that was fixed for a
+    record that is gone."""
     _lose(swept, what)
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
@@ -120,7 +133,7 @@ def test_the_views_name_a_completed_cell_whose_record_is_lost(swept, what):
 
 
 @pytest.mark.parametrize("metrics", [METRICS_FILE, None])
-@pytest.mark.parametrize("what", ["record", "dir"])
+@pytest.mark.parametrize("what", _WAYS)
 def test_a_reload_names_a_completed_cell_whose_record_is_lost(swept, what, metrics):
     """Once per load, with the metrics or the statuses alone.
 
@@ -143,7 +156,7 @@ def test_a_reload_names_a_completed_cell_whose_record_is_lost(swept, what, metri
         assert float(score.sel(a=1, seed=1)) == 11.0
 
 
-@pytest.mark.parametrize("what", ["record", "dir"])
+@pytest.mark.parametrize("what", _WAYS)
 def test_a_resume_runs_a_completed_cell_whose_record_is_lost_again(swept, what):
     """Regression: with the record lost, a resume reused the metrics file
     the reload would not read, warning that the result was "recorded before
@@ -343,18 +356,23 @@ def test_lost_records_names_only_a_completed_cell_of_the_run_with_no_record(
     tmp_path,
 ):
     root = tmp_path
-    for d in ("kept", "lost", "failed", "dangling", "outside"):
+    for d in ("kept", "lost", "failed", "dangling", "cut", "nocell", "outside"):
         (root / d).mkdir()
-    (root / "kept" / STATUS_FILE).write_text("{}")
+    (root / "kept" / STATUS_FILE).write_text('{"combo": {"x": "kept"}}')
     (root / "dangling" / STATUS_FILE).symlink_to(root / "nowhere.json")
+    (root / "cut" / STATUS_FILE).write_text('{"combo": {"x": "cu')
+    (root / "nocell" / STATUS_FILE).write_text("{}")
     cells = {
         "x=kept": {"dir": "kept", "status": "completed"},
         "x=lost": {"dir": "lost", "status": "completed"},
         "x=gone": {"dir": "gone", "status": "completed"},  # no dir at all
         "x=failed": {"dir": "failed", "status": "failed"},
-        # A record that is there, if unreadable, is not lost: its reader
-        # names it as it reads it.
+        # A record that is there but reads as no cell's is lost as well:
+        # every reader passes it over (it was not, and was dropped in
+        # silence).
         "x=dangling": {"dir": "dangling", "status": "completed"},
+        "x=cut": {"dir": "cut", "status": "completed"},
+        "x=nocell": {"dir": "nocell", "status": "completed"},
         "x=aside": {"dir": ".mushin/displaced/abc-0000", "status": "completed"},
         "x=nodir": {"status": "completed"},
         "x=outside": {"dir": "outside", "status": "completed"},
@@ -363,8 +381,21 @@ def test_lost_records_names_only_a_completed_cell_of_the_run_with_no_record(
     outside = root / "outside"
     assert lost_records(
         manifest, "r1", within=lambda f: outside not in Path(f).parents
-    ) == [("x=lost", "lost"), ("x=gone", "gone")]
+    ) == [
+        ("x=lost", "lost"),
+        ("x=gone", "gone"),
+        ("x=dangling", "dangling"),
+        ("x=cut", "cut"),
+        ("x=nocell", "nocell"),
+    ]
     assert ("x=outside", "outside") in lost_records(manifest, "r1")
+    # A cell the caller has a verdict of is not looked for.
+    assert lost_records(manifest, "r1", known={"x=lost", "x=cut"}) == [
+        ("x=gone", "gone"),
+        ("x=dangling", "dangling"),
+        ("x=nocell", "nocell"),
+        ("x=outside", "outside"),
+    ]
     # Only the latest run's manifest is its word, and only one that names a
     # run was written by a mushin that records every cell.
     assert lost_records(manifest, "r2") == []
