@@ -49,8 +49,8 @@ class ResumeContext:
         cell wrote under another config or task code (a resume after either
         changed), nor one an earlier run wrote when this run cannot show it
         is under the same (its config has no fingerprint, or its task no
-        source; a requeue of the same run is handed it): ``is_resume`` can
-        then be True while this is None.
+        source where that run's had; a requeue of the same run is handed
+        it): ``is_resume`` can then be True while this is None.
     attempt : int
         1 on the first run; increments on each re-execution of this combo.
 
@@ -307,29 +307,38 @@ def _foreign_mark(
 def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
     """Whether a record of a cell from another run can be shown to have the
     config and task code of the record about to replace it, so that the
-    checkpoints it left are the new record's to resume from (#391).
+    checkpoints it left are the new record's to resume from (#391). The rule
+    is resume reuse's for a completed result
+    (`workflows._TaskRunner._reuse_prior`), so a cell is resumed from its
+    checkpoint where its result would have been reused.
 
-    Only a hash the new record has can show that. One it lacks (a config
-    with no fingerprint: one that holds a value mushin cannot compare, such
-    as an object a resolver returns, or that cannot be resolved; a task with
-    no source) matches no record, whatever the prior holds: two runs of a
+    A config with no fingerprint (one that holds a value mushin cannot
+    compare, such as an object a resolver returns, or that cannot be
+    resolved) matches no record, whatever the prior holds: two runs of a
     config whose resolver returns an object would otherwise share
     checkpoints however that object's settings changed between them.
 
+    Task code the new record has no fingerprint of (its source cannot be
+    read) matches no prior that has one. Under a prior that has none either,
+    neither run's task has source; a resume does not see an edit to such a
+    task, which `run()` warns of, and its checkpoints are handed on as its
+    completed results are reused.
+
     A hash the new record has, under a prior that lacks it, is not compared:
     such a prior was written before mushin recorded that fingerprint, and
-    resume reuse takes its result unchecked too
-    (`workflows._TaskRunner._reuse_prior`), so a sweep begun under that
+    resume reuse takes its result unchecked too, so a sweep begun under that
     mushin resumes from its checkpoints after an upgrade, as its completed
-    cells are reused. A record written since by a run that had no
+    cells are reused. A record written since by a run that had no config
     fingerprint reads the same (a record omits a hash it has not), so its
-    checkpoints go to the next run whose config and code have theirs, and
-    from that run on every attempt is checked against them."""
+    checkpoints go to the next run whose config has one, and from that run
+    on every attempt is checked against it."""
+    if config_hash is None:
+        return False
     for was, now in (
         (prior.get("config_hash"), config_hash),
         (prior.get("code_hash"), code_hash),
     ):
-        if now is None or (was is not None and was != now):
+        if was is not None and was != now:
             return False
     return True
 
@@ -343,15 +352,11 @@ def checkpoint_refused(
     from another run, and no hash both have differs, so the attempt's record
     marks that run's checkpoints foreign (`_same_fingerprint`) where it
     would hand over the one `discover_last_ckpt` finds now. None when the
-    attempt has both, or the record is this run's or another cell's, or of
-    another config or task code, or there is no checkpoint to hand over;
-    the runner warns of the refusal (#391)."""
-    lacks = [
-        what
-        for what, now in (("config", config_hash), ("task code", code_hash))
-        if now is None
-    ]
-    if not lacks:
+    attempt lacks nothing `_same_fingerprint` asks of it, or the record is
+    this run's or another cell's, or of another config or task code, or
+    there is no checkpoint to hand over; the runner warns of the refusal
+    (#391)."""
+    if config_hash is not None and code_hash is not None:
         return None
     prior = read_cell_status(cell_dir)
     if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
@@ -359,6 +364,13 @@ def checkpoint_refused(
     if not same_cell(prior["combo"], combo):
         return None
     if run_id is not None and prior.get("run_id") == run_id:
+        return None
+    lacks = []
+    if config_hash is None:
+        lacks.append("config")
+    if code_hash is None and prior.get("code_hash") is not None:
+        lacks.append("task code")
+    if not lacks:
         return None
     for was, now in (
         (prior.get("config_hash"), config_hash),

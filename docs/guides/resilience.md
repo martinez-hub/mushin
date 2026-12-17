@@ -422,9 +422,11 @@ A checkpoint goes only to an attempt under the config and task code that wrote
 it. When either has changed since, `last_ckpt` is None and the cell trains from
 scratch, though `is_resume` is still True. So does a later run that cannot show
 they are the same: one whose config has no fingerprint (it holds a value mushin
-cannot compare, or cannot be resolved) or whose task has no source, with a
-warning saying why. A requeued attempt of the same run is still handed its
-checkpoint. To continue from the old checkpoint
+cannot compare, or cannot be resolved) or whose task has no source where the
+earlier run's had, with a warning saying why. A requeued attempt of the same
+run is still handed its checkpoint. A task with no source in either run is
+handed it, as its completed cells are reused: a resume does not see an edit to
+such a task. To continue from the old checkpoint
 on purpose (a raised `max_epochs`, say), load it from `mushin_resume.dir`
 yourself before the task writes its own there.
 

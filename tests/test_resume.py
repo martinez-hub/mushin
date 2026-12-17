@@ -978,30 +978,54 @@ def test_a_resume_of_a_config_with_no_fingerprint_starts_fresh(tmp_path, optimiz
     assert "_Optimizer" in said[0] and "(last.ckpt)" in said[0]
 
 
-def test_a_requeued_attempt_with_no_fingerprint_keeps_its_checkpoints(tmp_path):
+@pytest.mark.parametrize(
+    "earlier, now, refused",
+    [
+        pytest.param(
+            dict(config_hash=None, code_hash="c"),
+            dict(config_hash=None, code_hash="c"),
+            ["config"],
+            id="no config fingerprint",
+        ),
+        pytest.param(
+            dict(config_hash="a", code_hash="c"),
+            dict(config_hash="a", code_hash=None),
+            ["task code"],
+            id="task source lost since",
+        ),
+        # Neither run's task has source: its completed cells are reused
+        # (a resume does not see an edit to such a task, which run() warns
+        # of), so its checkpoints are handed on alike.
+        pytest.param(
+            dict(config_hash="a", code_hash=None),
+            dict(config_hash="a", code_hash=None),
+            None,
+            id="no task source in either run",
+        ),
+    ],
+)
+def test_a_requeued_attempt_with_no_fingerprint_keeps_its_checkpoints(
+    tmp_path, earlier, now, refused
+):
     """Within one run an attempt's checkpoints stay its cell's, with no
     fingerprint of its config or of its task's code (a requeue of the job);
-    an attempt of another run is not handed them, nor warned of more than
-    that it has no fingerprint."""
+    an attempt of another run is not handed them where it cannot show it
+    is of the config and task code that left them, and is warned of no more
+    than the fingerprint it lacks."""
     from mushin._resume import checkpoint_refused
 
-    for config_hash, code_hash in ((None, "c"), ("a", None)):
-        d = tmp_path / f"{config_hash}-{code_hash}"
-        d.mkdir()
-        hashes = dict(config_hash=config_hash, code_hash=code_hash)
-        _write(d, "running", run_id="r1", **hashes)
-        (d / "last.ckpt").write_text("own")
-        _write(d, "failed", run_id="r1", **hashes)
-        assert checkpoint_refused(d, {"x": 1}, "r1", **hashes) is None
-        _write(d, "running", run_id="r1", **hashes)  # the requeue
-        assert discover_last_ckpt(d).read_text() == "own"
-        lacks = "config" if config_hash is None else "task code"
-        assert checkpoint_refused(d, {"x": 1}, "r2", **hashes) == (
-            d / "last.ckpt",
-            [lacks],
-        )
-        _write(d, "running", run_id="r2", **hashes)  # another run's attempt
-        assert discover_last_ckpt(d) is None
+    _write(tmp_path, "running", run_id="r1", **earlier)
+    (tmp_path / "last.ckpt").write_text("own")
+    _write(tmp_path, "failed", run_id="r1", **earlier)
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r1", **earlier) is None
+    _write(tmp_path, "running", run_id="r1", **earlier)  # the requeue
+    assert discover_last_ckpt(tmp_path).read_text() == "own"
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r2", **now) == (
+        None if refused is None else (tmp_path / "last.ckpt", refused)
+    )
+    _write(tmp_path, "running", run_id="r2", **now)  # another run's attempt
+    found = discover_last_ckpt(tmp_path)
+    assert (found is None) == (refused is not None)
 
 
 def test_a_skipped_record_passes_on_the_checkpoint_it_found(tmp_path):

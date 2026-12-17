@@ -586,7 +586,7 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     (``code``: the run has its task's fingerprint, as `run()` gives one for a
     task with source), and no task's when it is of another config, or this
     run has no task fingerprint to show it is of this code, which the first
-    task warns of.
+    task warns of (the earlier run had its task's fingerprint).
 
     Regression: none released; found by CI's comparison of a waited and a
     collected run: each task counted its attempt, and decided whether it
@@ -615,6 +615,9 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
             attempt=3,
             run_id="earlier",
             config_hash="another" if "another config" in before else None,
+            # The earlier run had its task's source: a run without it
+            # (``code`` False) cannot show its checkpoint is of this code.
+            code_hash="0123456789abcdef",
         )
         prior_attempt = 3
     if before.endswith("checkpoint"):
