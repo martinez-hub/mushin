@@ -30,7 +30,8 @@ def _method_identities(
 
     The identity is the one the task's resume guard takes
     (`mushin._resume.code_identity`): a function's source hash, with the
-    values it closes over; a functools.partial's function and bound
+    values it closes over and the defaults its source does not write as
+    literals; a functools.partial's function and bound
     arguments, through any decorator around it; a callable object's class
     source and state. A plain function's, and a partial's or an object's
     over plain values, is what this fingerprint always recorded, so a sweep
@@ -258,8 +259,9 @@ def run_training_sweep(
     renaming, reordering, adding/removing a method, or editing any method's
     body invalidates every completed cell (with a warning) rather than silently
     reusing checkpoints trained by different code. Coarse, but never stale.
-    The methods fingerprint covers each function's own source and the values
-    it closes over; the project files each method's module imports are guarded
+    The methods fingerprint covers each function's own source, the values it
+    closes over and the defaults its source does not write as literals; the
+    project files each method's module imports are guarded
     as for any sweep, so an edited helper re-runs the sweep's cells (every
     method's: one record covers them all) with a warning naming the file.
     Installed packages and data are not covered. A sweep recorded by mushin

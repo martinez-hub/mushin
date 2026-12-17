@@ -16,7 +16,14 @@ import re
 import sys
 import weakref as _weakref
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import (
+    Path,
+    PosixPath,
+    PurePath,
+    PurePosixPath,
+    PureWindowsPath,
+    WindowsPath,
+)
 from typing import Any
 
 from ._console import warn_best_effort
@@ -40,7 +47,10 @@ class ResumeContext:
         another cell left in ``dir`` before this cell took it over (a sweep
         over another grid in the same ``working_dir``) is not, nor is one this
         cell wrote under another config or task code (a resume after either
-        changed): ``is_resume`` can then be True while this is None.
+        changed), nor one an earlier run wrote when this run cannot show it
+        is under the same (its config has no fingerprint, or its task no
+        source; a requeue of the same run is handed it): ``is_resume`` can
+        then be True while this is None.
     attempt : int
         1 on the first run; increments on each re-execution of this combo.
 
@@ -191,7 +201,9 @@ def write_cell_status(
     # left in the dir; this cell is never handed one of them, and its later
     # records carry the mark (#355). So does one of this cell under another
     # config or task code (#391).
-    mark = _foreign_mark(Path(cell_dir), combo, run_id, config_hash, code_hash)
+    mark = _foreign_mark(
+        Path(cell_dir), combo, run_id, config_hash, code_hash, status=status
+    )
     if mark is not None:
         payload["foreign_ckpts"] = mark
     _atomic_write_json(Path(cell_dir) / STATUS_FILE, payload)
@@ -240,49 +252,122 @@ def wrote_no_metrics(record: Any) -> bool:
     )
 
 
+# `_foreign_mark`'s and `discover_last_ckpt`'s default: read the record in
+# the dir now, rather than one the caller read.
+_UNREAD = object()
+
+
 def _foreign_mark(
     cell_dir: Path,
     combo: Any,
     run_id: str | None = None,
     config_hash: str | None = None,
     code_hash: str | None = None,
+    status: str | None = None,
+    prior: Any = _UNREAD,
 ) -> dict | None:
     """For the record of ``combo`` about to be written in ``cell_dir``: the
     mark of a record of this cell, carried; when it replaces another cell's
     record (or one that cannot be read, failing closed), or a record of this
-    cell under another config or task code (`_same_fingerprint`), the
-    checkpoints there (`_checkpoints_mark`); None over no record.
+    cell under another config or task code, or one it cannot be shown to
+    share them with (`_same_fingerprint`), the checkpoints there
+    (`_checkpoints_mark`); None over no record.
 
     A record of this run (``run_id``) is this cell's whatever its
     fingerprint: a requeued attempt, or another task of the job, composes its
     config anew, and a resolver that reads a clock or a rank can give it
-    another hash (#391)."""
-    prior = read_cell_status(cell_dir)
+    another hash (#391). So is a ``"skipped"`` record that keeps the prior's
+    fingerprint (`workflows._kept_fingerprint`: ``sample=`` left the cell
+    out, or the budget ran out): it runs no attempt, so it hands no
+    checkpoint to one, and passes the prior's on as they were, for the next
+    attempt to be judged against that fingerprint as if it replaced the
+    prior itself.
+
+    ``prior`` is the record there, when the caller has read it already
+    (`resume_context_and_mark`): the mark is then decided over the record its
+    context was."""
+    if prior is _UNREAD:
+        prior = read_cell_status(cell_dir)
     if prior is None:
         if not (cell_dir / STATUS_FILE).exists():
             return None
         return _checkpoints_mark(cell_dir)
     if isinstance(prior.get("combo"), dict) and same_cell(prior["combo"], combo):
         ours = run_id is not None and prior.get("run_id") == run_id
-        if ours or _same_fingerprint(prior, config_hash, code_hash):
+        kept = status == "skipped" and (config_hash, code_hash) == (
+            prior.get("config_hash"),
+            prior.get("code_hash"),
+        )
+        if ours or kept or _same_fingerprint(prior, config_hash, code_hash):
             carried = prior.get("foreign_ckpts")
             return carried if _is_mark(carried) else None
     return _checkpoints_mark(cell_dir)
 
 
 def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
-    """Whether a record of a cell has the config and task code of the record
-    about to replace it. A hash the prior record lacks (one from before
-    fingerprints, or a task with no source of its own) is not compared, as
-    resume reuse does not; one the new record lacks, under a prior that has
-    it, cannot be shown the same, so it counts as another (#391)."""
+    """Whether a record of a cell from another run can be shown to have the
+    config and task code of the record about to replace it, so that the
+    checkpoints it left are the new record's to resume from (#391).
+
+    Only a hash the new record has can show that. One it lacks (a config
+    with no fingerprint: one that holds a value mushin cannot compare, such
+    as an object a resolver returns, or that cannot be resolved; a task with
+    no source) matches no record, whatever the prior holds: two runs of a
+    config whose resolver returns an object would otherwise share
+    checkpoints however that object's settings changed between them.
+
+    A hash the new record has, under a prior that lacks it, is not compared:
+    such a prior was written before mushin recorded that fingerprint, and
+    resume reuse takes its result unchecked too
+    (`workflows._TaskRunner._reuse_prior`), so a sweep begun under that
+    mushin resumes from its checkpoints after an upgrade, as its completed
+    cells are reused. A record written since by a run that had no
+    fingerprint reads the same (a record omits a hash it has not), so its
+    checkpoints go to the next run whose config and code have theirs, and
+    from that run on every attempt is checked against them."""
     for was, now in (
         (prior.get("config_hash"), config_hash),
         (prior.get("code_hash"), code_hash),
     ):
-        if was is not None and was != now:
+        if now is None or (was is not None and was != now):
             return False
     return True
+
+
+def checkpoint_refused(
+    cell_dir, combo: Any, run_id: str | None, config_hash: Any, code_hash: Any
+) -> tuple[Path, list[str]] | None:
+    """The checkpoint an attempt of ``combo`` about to record itself in
+    ``cell_dir`` is refused only for a fingerprint it lacks, with what it
+    lacks (``"config"``, ``"task code"``): the record there is this cell's,
+    from another run, and no hash both have differs, so the attempt's record
+    marks that run's checkpoints foreign (`_same_fingerprint`) where it
+    would hand over the one `discover_last_ckpt` finds now. None when the
+    attempt has both, or the record is this run's or another cell's, or of
+    another config or task code, or there is no checkpoint to hand over;
+    the runner warns of the refusal (#391)."""
+    lacks = [
+        what
+        for what, now in (("config", config_hash), ("task code", code_hash))
+        if now is None
+    ]
+    if not lacks:
+        return None
+    prior = read_cell_status(cell_dir)
+    if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
+        return None
+    if not same_cell(prior["combo"], combo):
+        return None
+    if run_id is not None and prior.get("run_id") == run_id:
+        return None
+    for was, now in (
+        (prior.get("config_hash"), config_hash),
+        (prior.get("code_hash"), code_hash),
+    ):
+        if was is not None and now is not None and was != now:
+            return None
+    found = discover_last_ckpt(cell_dir)
+    return None if found is None else (found, lacks)
 
 
 def _checkpoints_mark(cell_dir: Path) -> dict | None:
@@ -621,7 +706,8 @@ def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str 
     Complements ``config_fingerprint`` in the resume guard: a task whose
     *body* was edited between runs (same config, same combo key) would
     otherwise have its stale cached metrics silently returned. Only the task
-    function's own source, the values it closes over, and the arguments a
+    function's own source, the values it closes over, the defaults of its
+    parameters not written as literals in that source, and the arguments a
     ``functools.partial`` binds to it, are hashed; the project code it
     reaches (helpers, module-level constants) is covered by
     ``project_fingerprints``, installed packages and data files by neither,
@@ -638,11 +724,12 @@ def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str 
     (`_unfingerprinted`): the fingerprint matters to nothing else, so a
     plain run records it and says nothing.
 
-    A plain function's hash is its source's, as it always was, so a sweep
-    recorded before partials were covered resumes without re-running; a
-    partial's covers its arguments too, so such a sweep re-runs once, as
-    does one of a function that closes over values, recorded by mushin
-    0.22.1 or earlier."""
+    A plain function's hash is its source's, as it always was (one whose
+    defaults are all literals too), so a sweep recorded before partials were
+    covered resumes without re-running; a partial's covers its arguments
+    too, so such a sweep re-runs once, as does one of a function that closes
+    over values or has a default its source does not fix (``factor=scale``),
+    recorded by mushin 0.22.1 or earlier."""
     identity, uncovered = code_identity(fn)
     if (resume or caching) and (uncovered or identity is None):
         warn_best_effort(
@@ -679,7 +766,8 @@ def _unfingerprinted(
         resumed = (
             "A resume does not see an edit to it: it reuses each cell recorded "
             "with no fingerprint of the task's code, and runs again each one "
-            "recorded with one."
+            "recorded with one; a cell it runs does not resume from a "
+            "checkpoint an earlier run left."
         )
     said = [f"resume/cache_dir: {lacks}."]
     if resume:
@@ -712,11 +800,17 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     resume guard (`code_fingerprint`) and Study's methods fingerprint, and
     what it could not cover, as phrases for a warning.
 
-    A function with source is its source's hash, and one that closes over
-    values (a function a factory makes) ``<its source's>:closure:<each
-    value>``, so two such functions over other values differ: a module by
-    its name, and any other value as a bound value below, as it is when the
-    identity is taken. Decorators
+    A function with source is its source's hash. What the source does not
+    fix follows it, as it is when the identity is taken: the defaults of
+    its parameters, ``:defaults[<name>=<value>,...]``, but for one written
+    in the source as a literal (``lr=0.1``, ``name="x"``, ``(1, 2)``, which
+    `ast.literal_eval` reads) that it still equals (`_unfixed_defaults`),
+    and the values it closes over, ``:closure[<name>=<value>,...]``, so two
+    functions a factory makes over other values (``def transform(x,
+    factor=scale)``, or a body that reads ``scale``) differ; a function with
+    neither is its source's hash alone, as mushin always wrote it. A module
+    among them is written by its name (its code is the project record's),
+    any other value as a bound value below. Decorators
     (``functools.wraps``) and ``functools.partial`` are unwrapped in any
     order and depth: a partial is ``partial:<its function's>:<args>:
     <sorted keywords>``, so two partials of one function over other
@@ -727,15 +821,17 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     recorded sweeps resume without re-training), else as `_value_text`; one
     neither can represent (an object of an arbitrary class) is written
     ``?`` and named in what is not covered. A function or partial found in
-    a bound value, at any depth (one closed over, held in a list closed
-    over, bound by a partial), is written by its own identity, through this
-    walk, its closure's values included; one that refers back to a
-    function or partial being written is written ``<cycle>``, and one with
-    no source ``?``, named in what is not covered. None when no source of the code
-    can be read: there is none (a builtin, a function defined at the
-    prompt), or what is read is not the code that runs (its file changed
-    since it was imported, and tokenizing the lines found there failed),
-    which is named in what is not covered."""
+    a bound value, at any depth (one closed over or taken as a default, one
+    held in a list closed over, one bound by a partial), is written by its
+    own identity, through this walk; one that refers back to a function or
+    partial being written is written ``<cycle>``, and one with no source
+    ``?``, named in what is not covered. Each part is delimited (a group in
+    brackets, a value self-delimiting by `_value_text`), so two functions
+    are written alike only where their sources and values are. None when no
+    source of the code can be read: there is none (a builtin, a function
+    defined at the prompt), or what is read is not the code that runs (its
+    file changed since it was imported, and tokenizing the lines found
+    there failed), which is named in what is not covered."""
     import inspect
     import tokenize
     import types
@@ -763,6 +859,15 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             return "?"
         return _code_text(code, inner)
 
+    def held(value: Any, what: str, depth: int) -> str:
+        # A value a function holds (closed over, or a parameter's default).
+        if isinstance(value, types.ModuleType):
+            return f"module:{_name_text(value.__name__)}"  # the project record's
+        # As a partial's bound value: a list or dict by its items, as they
+        # are when the run starts (one the task appends to then differs at
+        # the next run in the same process, which runs its cells again).
+        return bound(value, what, depth)
+
     def closed_over(fn: Any, depth: int) -> str:
         return ",".join(
             f"{name}={cell_text(cell, name, fn, depth)}"
@@ -775,12 +880,14 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             value = cell.cell_contents
         except ValueError:  # a name its enclosing function never bound
             return "<unbound>"
-        if isinstance(value, types.ModuleType):
-            return f"module:{value.__name__}"  # code: the project record's
-        # As a partial's bound value: a list or dict by its items, as they
-        # are when the run starts (one the task appends to then differs at
-        # the next run in the same process, which runs its cells again).
-        return bound(value, what, depth)
+        return held(value, what, depth)
+
+    def defaulted(fn: Any, depth: int) -> str:
+        return ",".join(
+            f"{name}="
+            + held(value, f"the default of {name!r} in {fn.__qualname__}", depth)
+            for name, value in _unfixed_defaults(fn)
+        )
 
     # The functions and partials being written: one that a value they hold
     # refers back to (a local function that calls itself, a list closed
@@ -829,10 +936,17 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             return None
         else:
             # A function a factory makes (`make_task(scale)`) has one source
-            # for every value it closes over, and neither the config nor the
-            # project-code record holds that value.
-            if inspect.isfunction(target) and target.__closure__:
-                return f"{source}:closure:{closed_over(target, depth)}"
+            # for every value it closes over, or that a default of its
+            # parameters takes (`def transform(x, factor=scale)`), and
+            # neither the config nor the project-code record holds that
+            # value.
+            if not inspect.isfunction(target):
+                return source
+            defaults = defaulted(target, depth)
+            if defaults:
+                source += f":defaults[{defaults}]"
+            if target.__closure__:
+                source += f":closure[{closed_over(target, depth)}]"
             return source
         if inspect.isroutine(target) or isinstance(target, type):
             return None
@@ -855,6 +969,131 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     return identity(fn, 0), uncovered
 
 
+def _unfixed_defaults(fn) -> list[tuple[str, Any]]:
+    """The defaults of function ``fn``'s parameters that its source does not
+    fix, by name, in the order of its parameters: each but one written in
+    its source as a literal (`ast.literal_eval` reads it: ``lr=0.1``,
+    ``name="x"``, ``(1, 2)``, ``-1``, ``None``) that the default still is
+    (of its type and ``repr``: a list one the function appends to is not).
+    Every default where its definition cannot be found in its source, or
+    not that one alone (two lambdas on one line): which is which is then
+    unknown (`_literal_defaults`)."""
+    code = fn.__code__
+    positional = code.co_varnames[: code.co_argcount]
+    kwonly = code.co_varnames[
+        code.co_argcount : code.co_argcount + code.co_kwonlyargcount
+    ]
+    given: list[tuple[str, Any]] = []
+    values = fn.__defaults__
+    if type(values) is tuple:
+        # Aligned with the last positional parameters, as a call takes them:
+        # a value past their number is never used.
+        count = min(len(values), len(positional))
+        given += zip(
+            positional[len(positional) - count :],
+            values[len(values) - count :],
+            strict=True,
+        )
+    keyword = fn.__kwdefaults__
+    if type(keyword) is dict:
+        given += [(name, keyword[name]) for name in kwonly if name in keyword]
+    if not given:
+        return []
+    literals = _literal_defaults(fn)
+    return [
+        (name, value)
+        for name, value in given
+        if literals is None
+        or name not in literals
+        or type(literals[name]) is not type(value)
+        or repr(literals[name]) != repr(value)
+    ]
+
+
+def _literal_defaults(fn) -> dict[str, Any] | None:
+    """The defaults of function ``fn``'s parameters that its definition
+    writes as literals, by name, with the value each literal reads as; None
+    when its definition cannot be found in its source file (as
+    `inspect.getsource` reads it), or not alone: by its name, the line it
+    starts on (its first decorator's, or its ``lambda``'s) and its
+    parameters' names, as the code object holds them. Two lambdas on one
+    line with one parameter list are not told apart."""
+    import ast
+    import inspect
+
+    code = fn.__code__
+    try:
+        lines, _ = inspect.findsource(fn)
+    except (OSError, TypeError, IndexError):
+        return None
+    tree = _parsed_source("".join(lines))
+    if tree is None:
+        return None
+    found = [node for node in ast.walk(tree) if _defines(node, code)]
+    if len(found) != 1:
+        return None
+    args = found[0].args
+    positional = args.posonlyargs + args.args
+    written = list(
+        zip(
+            positional[len(positional) - len(args.defaults) :],
+            args.defaults,
+            strict=True,
+        )
+    )
+    written += [
+        (arg, default)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True)
+        if default is not None
+    ]
+    literals = {}
+    for arg, default in written:
+        try:
+            literals[arg.arg] = ast.literal_eval(default)
+        except (ValueError, TypeError, RecursionError, MemoryError):
+            continue  # a name, a call, an attribute: not fixed by the source
+    return literals
+
+
+def _defines(node: Any, code: Any) -> bool:
+    """Whether AST ``node`` is the definition that compiled to ``code``, as
+    far as its name, its first line and its parameters' names tell."""
+    import ast
+
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if node.name != code.co_name:
+            return False
+        start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    elif isinstance(node, ast.Lambda):
+        if code.co_name != "<lambda>":
+            return False
+        start = node.lineno
+    else:
+        return False
+    if start != code.co_firstlineno:
+        return False
+    args = node.args
+    count, kwcount = code.co_argcount, code.co_kwonlyargcount
+    return [a.arg for a in args.posonlyargs + args.args] == list(
+        code.co_varnames[:count]
+    ) and [a.arg for a in args.kwonlyargs] == list(
+        code.co_varnames[count : count + kwcount]
+    )
+
+
+@functools.lru_cache(maxsize=8)
+def _parsed_source(text: str) -> Any:
+    """A source file's text parsed, or None where it does not parse (a file
+    changed since it was imported); kept for the next function of the same
+    file."""
+    import ast
+
+    try:
+        return ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+
 def _plain(value: Any, depth: int = 0) -> bool:
     """Whether ``repr(value)`` is a faithful text of it: None, a bool, int,
     float, string or bytes, or a list, tuple or dict of such."""
@@ -874,23 +1113,36 @@ def _plain(value: Any, depth: int = 0) -> bool:
 
 def _value_text(value: Any, depth: int = 0, code: Any = None) -> str:
     """A faithful text of a bound value, the same in every process that
-    holds an equal value: the type and value of a scalar, string, bytes or
-    path, a container's items in order (a dict's and a set's sorted by their
-    texts), a numpy array's dtype, shape and a hash of its bytes, an enum
-    member by its class and name, a class or builtin by its qualified name
-    and source, and a function or partial by its qualified name and full
-    identity (`code_identity`, its closure's values included), which
-    ``code`` writes when the value is part of a walk of code (`code_identity`
-    passes its own, which ends a cycle back to what it is writing). Raises
-    `_Unrepresented` for anything else (an
-    instance of an arbitrary class, an array of objects): its ``repr`` is
+    holds an equal value, and never the same for two others: the type and
+    value of a scalar, string, bytes or path, a container's items in order
+    (a dict's and a set's sorted by their texts), a numpy array's or
+    scalar's dtype, shape and a hash of its bytes, an enum member by its
+    class and name, a class or builtin by its qualified name and source,
+    and a function or partial by its qualified name and full identity
+    (`code_identity`, its defaults and closure's values included), which
+    ``code`` writes when the value is part of a walk of code
+    (`code_identity` passes its own, which ends a cycle back to what it is
+    writing). Raises `_Unrepresented` for anything else (an instance of an
+    arbitrary class, an array of objects, a numpy array of a subclass, such
+    as a masked array, whose bytes are not all it holds): its ``repr`` is
     not faithful (it is truncated for a large array, and holds a memory
     address for an object), so two other values could read alike, or one
-    value differently in each process."""
+    value differently in each process.
+
+    Each text reads back to one value: it opens with its kind, and every
+    part of it is either quoted as a Python literal (a string's ``repr``),
+    bracketed, or holds none of the characters that delimit the texts of a
+    container's items (`_PLAIN_PATH`, `_name_text`), so where an item ends
+    is never in doubt. A path is written as its text where that is plain,
+    as every ordinary POSIX path's is, and as that text's ``repr``
+    otherwise; a numpy scalar and an array of shape ``()`` differ. What is
+    written by its name alone (an enum member's class, a class with no
+    source) is written alike for two classes of one dotted name (module
+    ``a.b``'s ``C`` and module ``a``'s ``b.C``, or a class a function makes
+    on each call): that name is what a worker looks it up by."""
     import enum
     import inspect
     import tokenize
-    from pathlib import PurePath
 
     if depth > _VALUE_DEPTH:
         raise _Unrepresented("nested too deep")
@@ -910,17 +1162,39 @@ def _value_text(value: Any, depth: int = 0, code: Any = None) -> str:
         items = ",".join(sorted(_value_text(v, depth + 1, code) for v in value))
         return f"{kind.__name__}{{{items}}}"
     if isinstance(value, enum.Enum):
-        return f"enum:{kind.__module__}.{kind.__qualname__}.{value.name}"
+        module, qualname = str(kind.__module__), kind.__qualname__
+        if (
+            _PLAIN_NAME.fullmatch(module)
+            and _PLAIN_NAME.fullmatch(qualname)
+            and str(value.name).isidentifier()
+        ):
+            return f"enum:{module}.{qualname}.{value.name}"
+        # A name made by `Enum("E", [("a,b", 1)])`: quoted, so it cannot
+        # read as the end of the item and the start of another.
+        return f"enum:{(module, qualname, str(value.name))!r}"
     if isinstance(value, PurePath):
-        return f"{kind.__name__}:{value!s}"
+        text = str(value)
+        if not _PLAIN_PATH.fullmatch(text):
+            text = repr(text)
+        if kind not in _PATH_KINDS:
+            # A subclass of the user's: by its qualified name, which no
+            # other kind's text has.
+            return f"{_name_text(f'{kind.__module__}.{kind.__qualname__}')}:{text}"
+        return f"{kind.__name__}:{text}"
     numpy = sys.modules.get("numpy")
-    if numpy is not None and isinstance(value, (numpy.ndarray, numpy.generic)):
+    if numpy is not None and (
+        kind is numpy.ndarray
+        or (isinstance(value, numpy.generic) and kind.__module__ == "numpy")
+    ):
         array = numpy.asarray(value)
         if array.dtype.hasobject:
             raise _Unrepresented("a numpy array of objects")
         data = numpy.ascontiguousarray(array).tobytes()
+        # A numpy scalar's shape is `()`; an array of that shape is not one
+        # (`isinstance(numpy.float64(1), float)` holds), so it says so.
+        shape = "array()" if kind is numpy.ndarray and not array.ndim else array.shape
         # `descr`, not `str`: a structured dtype's fields are named there.
-        return f"numpy:{array.dtype.descr!r}:{array.shape}:{_short_hash(data)}"
+        return f"numpy:{array.dtype.descr!r}:{shape}:{_short_hash(data)}"
     if inspect.isfunction(value) or isinstance(value, functools.partial):
         if code is not None:
             return code(value)
@@ -936,17 +1210,47 @@ def _value_text(value: Any, depth: int = 0, code: Any = None) -> str:
     if inspect.isclass(value) or inspect.isbuiltin(value):
         name = f"{getattr(value, '__module__', None)}.{value.__qualname__}"
         try:
-            return f"code:{name}:{_short_hash(inspect.getsource(value).encode())}"
+            source = _short_hash(inspect.getsource(value).encode())
         except (OSError, TypeError):
             # A builtin, or a class defined where no file holds it: its
             # name, which is what a worker looks it up by.
-            return f"code:{name}"
+            return f"code:{_name_text(name)}"
         except (tokenize.TokenError, SyntaxError) as error:
             # Its file changed since it was imported (see code_identity).
             raise _Unrepresented(
                 f"the source of {name} ({_error_kind(error)})"
             ) from error
+        return f"code:{_name_text(name)}:{source}"
     raise _Unrepresented(f"a value of type {kind.__qualname__}")
+
+
+#: A qualified name `_value_text` writes as it is: one of word characters,
+#: dots and the angle brackets of ``<locals>`` and ``<lambda>``, which hold
+#: no character that delimits an item's text (`_name_text`).
+_PLAIN_NAME = re.compile(r"[\w.<>]+")
+
+#: A path's text `_value_text` writes as it is: one with none of the
+#: characters that delimit an item's text (``,`` between items, ``:`` after
+#: a kind or a dict's key, brackets and braces around a container, ``=``
+#: after a name in `code_identity`), no quote or backslash (a quoted text
+#: opens with a quote), and no control character. Any other is written as
+#: its ``repr``.
+_PLAIN_PATH = re.compile(r"[^,:=\[\]{}'\"\\\x00-\x1f\x7f]+")
+
+
+#: pathlib's own path classes, which `_value_text` names by their names, as
+#: it always did; a subclass of the user's is named in full.
+_PATH_KINDS = frozenset(
+    {PurePath, PurePosixPath, PureWindowsPath, Path, PosixPath, WindowsPath}
+)
+
+
+def _name_text(name: str) -> str:
+    """A qualified name as `_value_text` writes it: as it is where it holds
+    only the characters of one (`_PLAIN_NAME`), as every name Python gives
+    a module, class or function does, else as its ``repr``, which a quote
+    opens, so it cannot read as a plain name followed by more."""
+    return name if _PLAIN_NAME.fullmatch(name) else repr(name)
 
 
 def _code_name(code: Any) -> str:
@@ -961,12 +1265,13 @@ def _code_text(code: Any, identity: str) -> str:
     """A function or partial written as a bound value, from its identity
     (`code_identity`): a partial as its identity, which names its function,
     and a function as ``code:<module.qualname>:<identity>``, which is
-    ``code:<name>:<its source's hash>`` for one that closes over nothing, as
-    mushin always wrote a function bound to a partial, so the sweeps it
-    recorded resume as before."""
+    ``code:<name>:<its source's hash>`` for one whose source fixes all it
+    holds (no closure, no default but a literal), as mushin always wrote a
+    function bound to a partial, so the sweeps it recorded resume as
+    before."""
     if isinstance(code, functools.partial):
         return identity
-    return f"code:{_code_name(code)}:{identity}"
+    return f"code:{_name_text(_code_name(code))}:{identity}"
 
 
 def _short_hash(data: bytes) -> str:
@@ -1142,8 +1447,9 @@ def _is_foreign_module(name: str, file: str | None = None) -> bool:
 def partial_task_cacheable(task) -> bool:
     """Whether a task may use ``cache_dir``: any task but a partial, as on
     main, and but one whose code fingerprint leaves something out
-    (`code_identity`: a value a function closes over, or an object's state,
-    that it cannot represent, or a function with no source). The code
+    (`code_identity`: a value a function closes over or takes as a default,
+    or an object's state, that it cannot represent, or a function with no
+    source). The code
     fingerprint covers a partial's bound arguments only where it can
     represent them: over one it cannot (an object), two partials over
     different data would share an entry, and an entry is shared across
@@ -6161,14 +6467,16 @@ def read_cell_status(cell_dir) -> dict | None:
     return data
 
 
-def discover_last_ckpt(cell_dir) -> Path | None:
+def discover_last_ckpt(cell_dir, *, mark: Any = _UNREAD) -> Path | None:
     """Best-effort: the checkpoint a resuming task should load. Prefers an exact
     ``last.ckpt``; otherwise the most-recently-modified ``*.ckpt`` in ``cell_dir``.
     Returns None if there is none. A checkpoint the cell's record marks as
     another cell's (``foreign_ckpts``: there when this cell took the dir
-    over, and no newer since) is never one (#355)."""
+    over, and no newer since) is never one (#355), nor one ``mark`` marks,
+    when given in place of the record's (`resume_context_and_mark`)."""
     d = Path(cell_dir)
-    mark = (read_cell_status(d) or {}).get("foreign_ckpts")
+    if mark is _UNREAD:
+        mark = (read_cell_status(d) or {}).get("foreign_ckpts")
 
     def own(path: Path) -> bool:
         if not _is_mark(mark) or path.name.lower() not in mark["names"]:
@@ -6270,7 +6578,11 @@ def _of_attempt(record: dict, identity: dict) -> bool:
 
 
 def build_resume_context(
-    cell_dir, combo: dict[str, Any], *, adopt: dict[str, Any] | None = None
+    cell_dir,
+    combo: dict[str, Any],
+    *,
+    adopt: dict[str, Any] | None = None,
+    fingerprint: tuple[Any, Any, Any] | None = None,
 ) -> ResumeContext:
     """Compute the ResumeContext for a cell about to (re-)execute in ``cell_dir``.
 
@@ -6292,17 +6604,57 @@ def build_resume_context(
     record with its own), and the context is computed from it as the first
     task computes it. Raises when a record of the attempt lacks the context
     or names a checkpoint that is not there: the tasks would then resume
-    from different points."""
+    from different points.
+
+    ``fingerprint`` is the ``(run_id, config_hash, code_hash)`` of the
+    record the attempt writes (the first task's). Given, a checkpoint is
+    looked for as that record will mark the dir's (`_foreign_mark`), not as
+    the record it replaces marked them: the first task takes its context
+    before it writes its record, and another task of the job may read the
+    dir before it does, so both must be handed what that record allows. Over
+    a record of another config, or one this run cannot show is of its config
+    and task code (`_same_fingerprint`), a task that looked as the old
+    record marked the dir was handed a checkpoint the first task's record
+    marks foreign, and the tasks resumed from different points (#391). A
+    task whose config has another fingerprint than the first task's (a
+    resolver that reads the task's rank) can still decide otherwise over
+    another run's record, when it reads before the first task writes."""
+    return resume_context_and_mark(
+        cell_dir, combo, adopt=adopt, fingerprint=fingerprint
+    )[0]
+
+
+def resume_context_and_mark(
+    cell_dir,
+    combo: dict[str, Any],
+    *,
+    adopt: dict[str, Any] | None = None,
+    fingerprint: tuple[Any, Any, Any] | None = None,
+) -> tuple[ResumeContext, Any]:
+    """`build_resume_context`, and the foreign mark its ``last_ckpt`` was
+    found under, for `discover_last_ckpt` to look again as it looked then
+    (the runner looks again after ``pre_task``, which may stage a
+    checkpoint), whichever record is in the dir by that time: the one this
+    task read, or, for a task that read before its job's first task wrote,
+    that task's."""
     cell_dir = Path(cell_dir)
     prior = read_cell_status(cell_dir)
     if adopt is not None and prior is not None and _of_attempt(prior, adopt):
-        return _adopted_context(cell_dir, prior)
+        return _adopted_context(cell_dir, prior), prior.get("foreign_ckpts")
+    if fingerprint is None:
+        mark = (prior or {}).get("foreign_ckpts")
+    else:
+        run_id, config_hash, code_hash = fingerprint
+        mark = _foreign_mark(
+            cell_dir, combo, run_id, config_hash, code_hash, prior=prior
+        )
     matches = prior is not None and same_cell(prior.get("combo"), combo)
-    last = discover_last_ckpt(cell_dir) if matches else None
+    last = discover_last_ckpt(cell_dir, mark=mark) if matches else None
     attempt = attempt_of(prior.get("attempt")) + 1 if matches else 1
-    return ResumeContext(
+    context = ResumeContext(
         dir=cell_dir, is_resume=matches, last_ckpt=last, attempt=attempt
     )
+    return context, mark
 
 
 def _adopted_context(cell_dir: Path, record: dict) -> ResumeContext:

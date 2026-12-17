@@ -778,6 +778,175 @@ def test_a_task_over_a_list_of_other_functions_is_not_reused_or_cached(
 
 
 # --------------------------------------------------------------------------
+# The defaults of a function's parameters: in its identity where its source
+# does not fix them.
+
+
+def _make_defaulted(scale):
+    """A task a factory makes whose scale is a parameter's default: one
+    source for every scale, and no closure."""
+
+    def task(x, factor=scale):
+        _RAN.append(x)
+        return dict(v=float(x) * factor)
+
+    return task
+
+
+def _literal_defaults(x, lr=0.1, name="x", shape=(1, 2), sign=-1, none=None, *, k=1):
+    return x
+
+
+#: Lambdas a comprehension makes: one source, each with its own default.
+_SCALERS = [lambda x, s=s: x * s for s in range(3)]
+
+#: Two lambdas on one line, which their defaults alone tell apart.
+_ONE, _OTHER = (lambda x, k=1: x * k), (lambda x, k=2: x * k)
+
+
+def test_a_default_a_factory_gives_is_part_of_a_tasks_fingerprint(tmp_path):
+    """Two tasks a factory makes with other defaults have other
+    fingerprints: a resume of one's sweep under the other runs its cells,
+    and ``cache_dir`` hands neither's results to the other; the same task
+    is reused and found there.
+
+    Regression: a function's defaults were not part of its identity, and
+    ``def task(x, factor=scale)`` has one source and no closure, so a
+    resume under ``factor=1000`` returned ``factor=1``'s results."""
+    one, other = _make_defaulted(1), _make_defaulted(1000)
+    assert code_fingerprint(one) != code_fingerprint(other)
+    assert code_fingerprint(one) == code_fingerprint(_make_defaulted(1))
+    assert code_identity(one) == (
+        f"{_resume._short_hash(inspect.getsource(one).encode())}:defaults[factor=1]",
+        [],
+    )
+    cache, wd = str(tmp_path / "cache"), str(tmp_path / "s")
+    _RAN.clear()
+    _caught(_workflow(one).run, x=multirun([1, 2]), working_dir=wd, cache_dir=cache)
+    assert _RAN == [1, 2]
+
+    _RAN.clear()
+    wf = _workflow(other)
+    _, said = _caught(
+        wf.run, x=multirun([1, 2]), working_dir=wd, resume=True, cache_dir=cache
+    )
+    assert _RAN == [1, 2]
+    assert wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+    assert any("different task code" in m for m in said), said
+
+    _RAN.clear()
+    wf = _workflow(_make_defaulted(1000))
+    _caught(
+        wf.run, x=multirun([1, 2]), working_dir=str(tmp_path / "t"), cache_dir=cache
+    )
+    assert _RAN == [] and wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+
+
+@pytest.fixture
+def transform():
+    """``${mushin_test_transform:<scale>}`` resolves to a config holding
+    the function `_make_defaulted` makes over that scale (in a config that
+    allows objects, as a task's resolution keeps it); cleared after the
+    test."""
+    from omegaconf import OmegaConf
+
+    def build(scale):
+        held = {"fn": _make_defaulted(scale)}
+        return OmegaConf.create(held, flags={"allow_objects": True})
+
+    OmegaConf.register_new_resolver("mushin_test_transform", build)
+    yield "${mushin_test_transform:%s}"
+    OmegaConf.clear_resolver("mushin_test_transform")
+
+
+def _applies(x, transform):
+    return transform["fn"](x)
+
+
+def test_a_default_is_part_of_a_config_functions_fingerprint(tmp_path, transform):
+    """A function a resolver puts in the config counts by its defaults too:
+    a resume under the function a factory made over another default runs
+    the cells again, its config having another fingerprint.
+
+    Regression: a config's function was written by its name and source
+    alone, so the two configs had one fingerprint, and the resume returned
+    the results of ``factor=1`` for ``factor=1000``."""
+    from mushin._resume import resolved_config_hash
+
+    assert resolved_config_hash({"fn": _make_defaulted(1)}) != resolved_config_hash(
+        {"fn": _make_defaulted(1000)}
+    )
+    wd = str(tmp_path / "s")
+    _RAN.clear()
+    wf = _workflow(_applies)
+    _caught(wf.run, x=multirun([1, 2]), transform=transform % 1, working_dir=wd)
+    assert _RAN == [1, 2] and wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+    _RAN.clear()
+    wf = _workflow(_applies)
+    _, said = _caught(
+        wf.run,
+        x=multirun([1, 2]),
+        transform=transform % 1000,
+        working_dir=wd,
+        resume=True,
+    )
+    assert _RAN == [1, 2], said
+    assert wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+    assert any("different config" in m for m in said), said
+
+
+def test_a_literal_default_is_covered_by_the_source_alone():
+    """A default written as a literal (a number, a string, a tuple, a
+    negative number, None, keyword-only too) is fixed by the source: the
+    function's identity is its source's hash alone, as mushin always took
+    it, so the sweeps it recorded resume as before."""
+    source = _resume._short_hash(inspect.getsource(_literal_defaults).encode())
+    assert code_identity(_literal_defaults) == (source, [])
+    assert code_fingerprint(_literal_defaults) == source
+
+
+def test_a_literal_default_changed_since_counts():
+    """A default no longer the literal its source writes (``__defaults__``
+    reassigned, a list one the function appended to) is not fixed by the
+    source, and counts by its value.
+
+    Regression: defaults were not part of a function's identity."""
+    source = _resume._short_hash(inspect.getsource(_literal_defaults).encode())
+    defaults = _literal_defaults.__defaults__
+    try:
+        _literal_defaults.__defaults__ = (0.2, *defaults[1:])
+        assert code_identity(_literal_defaults) == (f"{source}:defaults[lr=0.2]", [])
+    finally:
+        _literal_defaults.__defaults__ = defaults
+    assert code_identity(_literal_defaults) == (source, [])
+
+
+def test_lambdas_a_comprehension_makes_are_told_apart_by_their_defaults():
+    """Lambdas a comprehension makes (``lambda x, s=s: ...``) share their
+    source, and two on one line can only be told apart by their defaults:
+    each counts by its own.
+
+    Regression: each had its source's hash alone, so they had one
+    fingerprint."""
+    assert len({code_fingerprint(f) for f in _SCALERS}) == len(_SCALERS)
+    assert code_fingerprint(_ONE) != code_fingerprint(_OTHER)
+    # The same values give the same fingerprint, in any call.
+    assert code_fingerprint(_SCALERS[1]) == code_fingerprint(_SCALERS[1])
+
+
+def test_a_default_it_cannot_compare_is_named():
+    """A default with no faithful text (an object of a class of the
+    test's) is named in what the fingerprint leaves out, as a value closed
+    over is, and keeps the task out of ``cache_dir``."""
+    task = _defaulting(_Opaque())
+    _, uncovered = code_identity(task)
+    assert uncovered == [
+        f"the default of 'thing' in {task.__qualname__} (a value of type _Opaque)"
+    ]
+    assert not _resume.partial_task_cacheable(task)
+
+
+# --------------------------------------------------------------------------
 # A task with no source (a script piped to python, python -c, exec).
 
 
@@ -836,8 +1005,17 @@ def _scaled_by(x, thing):
     return dict(v=float(x) * thing.scale)
 
 
+def _defaulting(thing):
+    def task(x, thing=thing):
+        _RAN.append(x)
+        return dict(v=float(x) * thing.scale)
+
+    return task
+
+
 _UNFINGERPRINTED = {
     "closure": lambda: _over(_Opaque()),
+    "default": lambda: _defaulting(_Opaque()),
     "partial": lambda: functools.partial(_scaled_by, thing=_Opaque()),
     "no source": lambda: _sourceless("x * 3"),
 }

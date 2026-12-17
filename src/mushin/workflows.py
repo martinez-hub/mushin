@@ -4229,6 +4229,27 @@ def _config_failure(resolved: Any) -> str:
     return "fingerprinted" if error is None else f"fingerprinted ({_error_line(error)})"
 
 
+def _checkpoint_refused(combo, refused, resolved) -> str:
+    """The warning for a resumed cell that trains from scratch because this
+    run has no fingerprint to show that the checkpoint an earlier run left
+    in its dir is of this config and task code (``refused``, from
+    `checkpoint_refused`)."""
+    from ._sweep_io import combo_key
+
+    checkpoint, lacks = refused
+    why = []
+    if "config" in lacks:
+        why.append(f"its config could not be {_config_failure(resolved)}")
+    if "task code" in lacks:
+        why.append("no source of the task can be read")
+    return (
+        f"resume: cell {combo_key(combo)!r}: {' and '.join(why)}, so the "
+        f"checkpoint an earlier run left in its dir ({checkpoint.name}) cannot "
+        "be shown to be of this config and task code; it is not resumed "
+        "from, and the cell trains from scratch."
+    )
+
+
 def _error_line(error: BaseException) -> str:
     """``Type: first line of the message``: OmegaConf's errors go on to
     list the key and the object's type on lines of their own."""
@@ -5591,13 +5612,14 @@ class _TaskRunner:
             _CURRENT_CONFIG,
             _CURRENT_RESUME,
             attempt_identity,
-            build_resume_context,
+            checkpoint_refused,
             discover_last_ckpt,
             read_cell_status,
             recorded_checkpoint,
             resolved_config,
             resolved_config_hash,
             restart_count,
+            resume_context_and_mark,
         )
         from ._sweep_io import (
             METRICS_FILE,
@@ -5725,8 +5747,13 @@ class _TaskRunner:
             # below replaces it. In a job of several tasks, the first decides
             # the attempt's context and records it with 'running'; the others
             # take it from that record, or compute the same from the prior
-            # one it replaces, when they read first.
-            rc = build_resume_context(
+            # one it replaces, when they read first. Either way the
+            # checkpoint is the one the first task's record allows (its
+            # mark, kept for the look after pre_task below): a task that
+            # looked as the prior record allowed was handed one of another
+            # config, or of a run this one cannot show is of its config and
+            # code, that the first task's record marks foreign (#391).
+            rc, mark = resume_context_and_mark(
                 cwd,
                 combo,
                 adopt=None
@@ -5734,6 +5761,7 @@ class _TaskRunner:
                 else attempt_identity(
                     run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
                 ),
+                fingerprint=(self.run_id, chash, self.code_hash),
             )
             if several:
                 write_status = functools.partial(
@@ -5754,6 +5782,15 @@ class _TaskRunner:
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
                 remove_sidecar(cwd / PROVENANCE_FILE)
+            # A checkpoint another run left that the 'running' record below
+            # takes as foreign only because this run has no fingerprint to
+            # show it is of this config and task code (#391): said once the
+            # cell is known to train from scratch, below.
+            refused = (
+                checkpoint_refused(cwd, combo, self.run_id, chash, self.code_hash)
+                if first and rc.is_resume
+                else None
+            )
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -5800,7 +5837,14 @@ class _TaskRunner:
                 # pre_task may stage a checkpoint into the cell dir (the
                 # resilience guide's pattern), so the checkpoint is looked for
                 # after it, as it was when the hook ran first.
-                rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
+                rc = dataclasses.replace(
+                    rc, last_ckpt=discover_last_ckpt(cwd, mark=mark)
+                )
+                if refused is not None and rc.last_ckpt is None:
+                    # warn <- here (__call__) <- its caller
+                    warn_best_effort(
+                        _checkpoint_refused(combo, refused, resolved), stacklevel=2
+                    )
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -9499,9 +9543,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             not (so neither does a prompt a decorator reads from a
             docstring). The task function's own source is compared as text,
             as before, so any edit to it re-runs its cells, a comment
-            included, and so are the values it closes over (a task a factory
-            makes), compared as a ``partial``'s arguments are, a function
-            among either by its own code and closure. A task whose source no
+            included, and so are the values it closes over and the defaults
+            of its parameters that its source does not write as literals (a
+            task a factory makes: ``def task(x, factor=scale)``), compared as
+            a ``partial``'s arguments are, a function among any of them by its
+            own code, defaults and closure. A task whose source no
             file holds (piped to ``python``, ``python -c``, made by ``exec``)
             has no code fingerprint: a resume does not see an edit to it, and
             ``cache_dir`` is not used; a run with either says so. A task

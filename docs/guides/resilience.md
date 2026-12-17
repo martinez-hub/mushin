@@ -240,11 +240,14 @@ its cells run again (a value mushin cannot compare faithfully, such as an
 object of a class of yours, is not compared: it keeps the task out of
 `cache_dir=`, and a run that resumes or uses `cache_dir=` names it in a
 warning). So are the values a task closes over, as one a factory makes
-does (`make_task(1000)` and `make_task(1)` share their source): each is
-compared as a `partial`'s arguments are, as it is when the run starts, a
-module by its name. A function, wherever it is found (closed over, in a
-list or dict closed over, or bound by a `partial`), counts by its own code
-and the values it closes over in turn. A task whose source no file holds
+does (`make_task(1000)` and `make_task(1)` share their source), and the
+defaults of its parameters, but for one written as a literal (`lr=0.1`,
+`name="x"`), which its source already fixes: a factory's
+`def task(x, factor=scale)` counts by `scale`. Each is compared as a
+`partial`'s arguments are, as it is when the run starts, a module by its
+name. A function, wherever it is found (closed over, a default, in a list
+or dict closed over, or bound by a `partial`), counts by its own code, its
+defaults and the values it closes over in turn. A task whose source no file holds
 (a script piped to `python`, `python -c`, a function `exec` made) has no
 code fingerprint: a resume does not see an edit to it and reuses the cells
 a run of it computed, cells a run of a task with source recorded run again
@@ -260,9 +263,11 @@ are compared as a whole file.
 
 The config's fingerprint tells apart values that read alike as text: an
 int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from
-`"true"`, and a path, an enum member or bytes from a string. A config value
-mushin cannot compare faithfully (an object of a class of yours) leaves the
-config with no fingerprint, and its cells run again as below.
+`"true"`, a path, an enum member or bytes from a string, two paths from one
+whose name holds a comma, and a numpy scalar from a 0-d array. A
+config value mushin cannot compare faithfully (an object of a class of
+yours, a masked numpy array) leaves the config with no fingerprint, and its
+cells run again as below.
 If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
 is unset, say), no completed cell can be checked against it, so each runs
 again, with a warning saying so, rather than return a result its config cannot
@@ -279,9 +284,12 @@ without a word, and one under another runs it. A record mushin 0.22.1 or
 earlier wrote runs its cell again, once, where that mushin's fingerprint
 could not tell this cell's computation from another: a config with a key or
 value of a type JSON lacks (an int or enum key, a path, bytes; a warning
-says so), a task that closes over values (as an edit to the task), and, for
-a run on Python 3.12.0 to 3.12.4, a project file holding an f-string with a
-nested format spec (`f"{x:>{width}}"`, as an edit to that file).
+says so), a task that closes over values or has a default its source does
+not fix, a `partial` that binds a path holding a comma, a colon, a quote
+or a backslash (any Windows path), or a 0-d numpy array (each as an edit
+to the task), and, for a run on Python 3.12.0 to 3.12.4, a project file
+holding an f-string with a nested format spec (`f"{x:>{width}}"`, as an
+edit to that file).
 
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,
@@ -412,7 +420,11 @@ declare `mushin_resume` are unaffected.
 
 A checkpoint goes only to an attempt under the config and task code that wrote
 it. When either has changed since, `last_ckpt` is None and the cell trains from
-scratch, though `is_resume` is still True. To continue from the old checkpoint
+scratch, though `is_resume` is still True. So does a later run that cannot show
+they are the same: one whose config has no fingerprint (it holds a value mushin
+cannot compare, or cannot be resolved) or whose task has no source, with a
+warning saying why. A requeued attempt of the same run is still handed its
+checkpoint. To continue from the old checkpoint
 on purpose (a raised `max_epochs`, say), load it from `mushin_resume.dir`
 yourself before the task writes its own there.
 

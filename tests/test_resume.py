@@ -407,19 +407,32 @@ def test_a_cell_taking_a_dir_over_is_not_handed_its_checkpoints(tmp_path):
 
 
 def test_a_cells_own_checkpoint_is_preferred_to_a_foreign_last(tmp_path):
-    write_cell_status(tmp_path, status="completed", combo={"x": 1}, attempt=1)
+    # Each run's records name it, as the runner's do: a record that names
+    # no run and no fingerprint cannot show that the checkpoints beside it
+    # are its own (`_same_fingerprint`).
+    write_cell_status(
+        tmp_path, status="completed", combo={"x": 1}, attempt=1, run_id="one"
+    )
     _old_ckpt(tmp_path / "last.ckpt", "x=1")
-    write_cell_status(tmp_path, status="running", combo={"x": 2}, attempt=1)
+    write_cell_status(
+        tmp_path, status="running", combo={"x": 2}, attempt=1, run_id="two"
+    )
     (tmp_path / "epoch=1.ckpt").write_text("x=2")
-    write_cell_status(tmp_path, status="completed", combo={"x": 2}, attempt=1)
+    write_cell_status(
+        tmp_path, status="completed", combo={"x": 2}, attempt=1, run_id="two"
+    )
     rc = build_resume_context(tmp_path, {"x": 2})
     assert rc.last_ckpt.name == "epoch=1.ckpt"
 
 
 def test_a_cells_own_checkpoints_are_never_foreign(tmp_path):
-    write_cell_status(tmp_path, status="running", combo={"x": 1}, attempt=1)
+    write_cell_status(
+        tmp_path, status="running", combo={"x": 1}, attempt=1, run_id="one"
+    )
     _old_ckpt(tmp_path / "last.ckpt", "x=1")
-    write_cell_status(tmp_path, status="failed", combo={"x": 1}, attempt=1)
+    write_cell_status(
+        tmp_path, status="failed", combo={"x": 1}, attempt=1, run_id="one"
+    )
     assert "foreign_ckpts" not in read_cell_status(tmp_path)
     assert build_resume_context(tmp_path, {"x": 1}).last_ckpt.read_text() == "x=1"
 
@@ -912,6 +925,97 @@ def test_a_record_without_a_fingerprint_does_not_hand_on_the_old_checkpoint(tmp_
     _write(tmp_path, "failed", run_id="r2", config_hash=None)
     _write(tmp_path, "running", run_id="r3", config_hash="b")
     assert discover_last_ckpt(tmp_path) is None
+
+
+class _Optimizer:
+    """An object a resolver builds into a config: mushin has no faithful
+    text of it, so the config has no fingerprint."""
+
+    def __init__(self, lr):
+        self.lr = lr
+
+
+@pytest.fixture
+def optimizer():
+    """``${mushin_test_optimizer:<lr>}`` resolves to a config that holds an
+    `_Optimizer` (one that allows objects, as a task's resolution keeps
+    it); the resolver is cleared after the test."""
+    from omegaconf import OmegaConf
+
+    def build(lr):
+        held = {"optimizer": _Optimizer(lr)}
+        return OmegaConf.create(held, flags={"allow_objects": True})
+
+    OmegaConf.register_new_resolver("mushin_test_optimizer", build)
+    yield "${mushin_test_optimizer:%s}"
+    OmegaConf.clear_resolver("mushin_test_optimizer")
+
+
+def test_a_resume_of_a_config_with_no_fingerprint_starts_fresh(tmp_path, optimizer):
+    """A config a resolver fills with an object has no fingerprint, so the
+    checkpoint an earlier run of it left cannot be shown to be this run's
+    config: a resume is not handed it (here the object's settings changed),
+    and a warning says the cell trains from scratch.
+
+    Regression: a record with no config hash beside a new one with none
+    counted as the same config, so the resume under lr=0.2 resumed from the
+    checkpoint lr=0.1 left."""
+    import warnings
+
+    from mushin import multirun
+
+    seen = []
+    sweep = dict(x=multirun([1]), working_dir=str(tmp_path), on_error="nan")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ckpt_sweep(seen, fail=True)().run(lr=optimizer % 0.1, **sweep)
+        assert seen == [None]
+        _ckpt_sweep(seen)().run(lr=optimizer % 0.2, resume=True, **sweep)
+    assert seen == [None, None]
+    said = [str(w.message) for w in caught if "trains from scratch" in str(w.message)]
+    assert len(said) == 1, [str(w.message) for w in caught]
+    assert "its config could not be fingerprinted" in said[0]
+    assert "_Optimizer" in said[0] and "(last.ckpt)" in said[0]
+
+
+def test_a_requeued_attempt_with_no_fingerprint_keeps_its_checkpoints(tmp_path):
+    """Within one run an attempt's checkpoints stay its cell's, with no
+    fingerprint of its config or of its task's code (a requeue of the job);
+    an attempt of another run is not handed them, nor warned of more than
+    that it has no fingerprint."""
+    from mushin._resume import checkpoint_refused
+
+    for config_hash, code_hash in ((None, "c"), ("a", None)):
+        d = tmp_path / f"{config_hash}-{code_hash}"
+        d.mkdir()
+        hashes = dict(config_hash=config_hash, code_hash=code_hash)
+        _write(d, "running", run_id="r1", **hashes)
+        (d / "last.ckpt").write_text("own")
+        _write(d, "failed", run_id="r1", **hashes)
+        assert checkpoint_refused(d, {"x": 1}, "r1", **hashes) is None
+        _write(d, "running", run_id="r1", **hashes)  # the requeue
+        assert discover_last_ckpt(d).read_text() == "own"
+        lacks = "config" if config_hash is None else "task code"
+        assert checkpoint_refused(d, {"x": 1}, "r2", **hashes) == (
+            d / "last.ckpt",
+            [lacks],
+        )
+        _write(d, "running", run_id="r2", **hashes)  # another run's attempt
+        assert discover_last_ckpt(d) is None
+
+
+def test_a_skipped_record_passes_on_the_checkpoint_it_found(tmp_path):
+    """A cell left out of a run (``sample=``, the budget) records the
+    fingerprint it found, and the checkpoints beside it go on to the next
+    attempt as they would have from the record it replaced: here one under
+    a config of the same hash, the earlier task code having had none."""
+    _write(tmp_path, "running", run_id="r1", config_hash="a", code_hash=None)
+    (tmp_path / "last.ckpt").write_text("lr=0.1")
+    _write(tmp_path, "failed", run_id="r1", config_hash="a", code_hash=None)
+    _write(tmp_path, "skipped", run_id="r2", config_hash="a", code_hash=None)
+    assert "foreign_ckpts" not in read_cell_status(tmp_path)
+    _write(tmp_path, "running", run_id="r3", config_hash="a", code_hash="c")
+    assert discover_last_ckpt(tmp_path).read_text() == "lr=0.1"
 
 
 def test_a_cell_sample_left_out_keeps_its_checkpoint_for_its_config(tmp_path):
