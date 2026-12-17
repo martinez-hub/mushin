@@ -651,6 +651,13 @@ result = compare_llms(
 The cache stores **outputs only** (not metric scores) so you can freely change
 the metric and re-run without re-calling the systems.
 
+Each system's outputs go in a directory of their own, named by a slug of the
+system's name and 8 hex digits of its hash, which holds a `system.json` naming
+the system. Two names can share that directory name (about one pair in 4e9),
+so a system finding another's name there uses a directory named by its full
+hash instead, and never replays the other's outputs. A directory an older
+mushin wrote, which has no `system.json`, is read and written as before.
+
 A line of the cache that cannot be read (a write cut off by a crash, or an
 edit) is skipped, with one warning per file naming it and how many lines it
 skipped, and an input whose output was only on such a line is sent to the

@@ -669,3 +669,149 @@ def test_a_duplicate_input_keeps_the_first_occurrence_key():
     assert keys[:2] == [_key("a"), _key("b")]
     assert len(set(keys)) == 4
     assert input_keys(["a", "b", "a", "a"]) == keys
+
+
+# Two names that slug alike ("gpt____4o") and share 8 hex digits of their
+# SHA-256, found by a birthday search over 141,018 such names: before the
+# identity file, both systems wrote to and replayed from one directory.
+_COLLIDING = ("gpt %..4o", "gpt+ =]4o")
+
+
+def test_systems_whose_directory_names_collide_replay_only_their_own(tmp_path):
+    """Each system replays its own outputs, in a fresh OutputCache too (a
+    later run), and the second system's outputs live in a directory of its
+    own, named by its full hash."""
+    from mushin.llm._cache import _safe_dir
+
+    a, b = _COLLIDING
+    assert _safe_dir(a) == _safe_dir(b)
+    first = OutputCache(tmp_path)
+    first.put_many(a, 0, [("q", "from a"), ("r", "a's r")])
+    first.put_many(b, 0, [("q", "from b")])
+    first.put_many(a, 0, [("s", "a's s")])  # back to a's own directory
+    for cache in (first, OutputCache(tmp_path)):
+        assert cache.partition(a, 0, ["q", "r", "s"]) == (
+            {0: "from a", 1: "a's r", 2: "a's s"},
+            [],
+        )
+        assert cache.partition(b, 0, ["q", "r", "s"]) == (
+            {0: "from b"},
+            [(1, "r"), (2, "s")],
+        )
+    from mushin.llm._cache import _IDENTITY
+
+    dirs = sorted(d.name for d in tmp_path.iterdir())
+    assert dirs == sorted([_safe_dir(a), _safe_dir(b, 64)])
+    for name, digits in ((a, 8), (b, 64)):
+        identity = tmp_path / _safe_dir(name, digits) / _IDENTITY
+        assert json.loads(identity.read_text(encoding="utf-8")) == {"system": name}
+
+
+def test_compare_llms_replays_each_colliding_system_its_own_outputs(tmp_path):
+    """End to end: a replay of two systems whose directories collided gave
+    each the outputs written last, the other's."""
+    from mushin.llm import compare_llms
+
+    def system(answer):
+        return lambda inputs, seed: [f"{answer}-{x}" for x in inputs]
+
+    a, b = _COLLIDING
+    runs = []
+    for _ in range(2):  # the first run fills the cache; the second replays it
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = compare_llms(
+                {a: system("long answer"), b: system("short")},
+                ["p", "q"],
+                lambda out, ref: float(len(out)),
+                seeds=[0, 1],
+                cache=tmp_path,
+                item_bootstrap=0,
+            )
+        runs.append(res.data["score"].values.tolist())
+    assert runs[0] == runs[1] == [[13.0, 13.0], [7.0, 7.0]]
+
+
+def test_a_directory_an_older_mushin_wrote_still_replays(tmp_path):
+    """A system directory with no identity file, as every mushin before it
+    wrote, is read and appended to as before, and left without one."""
+    from mushin.llm._cache import _safe_dir
+
+    legacy = tmp_path / _safe_dir("sys")
+    legacy.mkdir()
+    (legacy / "seed0.jsonl").write_text(
+        json.dumps({"key": _key("q"), "output": "old"}) + "\n", encoding="utf-8"
+    )
+    cache = OutputCache(tmp_path)
+    assert cache.partition("sys", 0, ["q", "r"]) == ({0: "old"}, [(1, "r")])
+    cache.put_many("sys", 0, [("r", "new")])
+    assert OutputCache(tmp_path).partition("sys", 0, ["q", "r"]) == (
+        {0: "old", 1: "new"},
+        [],
+    )
+    assert sorted(p.name for p in legacy.iterdir()) == ["seed0.jsonl"]
+
+
+def test_the_first_process_to_make_a_directory_owns_it(tmp_path):
+    """Two processes making one directory at once (two systems whose names
+    share it): it appears whole, holding its identity file, and the second
+    rename fails onto it, so the loser reads the winner's file and leaves no
+    staging directory behind."""
+    from mushin.llm._cache import _claim
+
+    path = tmp_path / "gpt____4o-996b2e38"
+    assert _claim(path, "gpt %..4o") == "gpt %..4o"
+    assert _claim(path, "gpt+ =]4o") == "gpt %..4o"
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_an_identity_file_that_names_no_system_is_no_system_s(tmp_path):
+    """An edited identity file names no system, so none replays that
+    directory's outputs; the system writes its own beside it."""
+    from mushin.llm._cache import _IDENTITY, _safe_dir
+
+    cache = OutputCache(tmp_path)
+    cache.put_many("sys", 0, [("q", "kept")])
+    (tmp_path / _safe_dir("sys") / _IDENTITY).write_text("edited", encoding="utf-8")
+    assert cache.partition("sys", 0, ["q"]) == ({}, [(0, "q")])
+    cache.put_many("sys", 0, [("q", "again")])
+    assert cache.partition("sys", 0, ["q"]) == ({0: "again"}, [])
+    assert (tmp_path / _safe_dir("sys", 64)).is_dir()
+
+
+def test_systems_sharing_every_directory_name_are_refused(tmp_path, monkeypatch):
+    """Past the 64-digit directory (a SHA-256 collision, or edits), a system
+    is refused rather than given another's outputs."""
+    from mushin.llm import _cache
+
+    monkeypatch.setattr(_cache, "_dir_hash", lambda name: "0" * 64)
+    cache = OutputCache(tmp_path)
+    cache.put_many("x y", 0, [("q", "1")])
+    cache.put_many("x/y", 0, [("q", "2")])
+    with pytest.raises(RuntimeError, match=r"system 'x\.y' .* another system's"):
+        cache.put_many("x.y", 0, [("q", "3")])
+    assert cache.partition("x y", 0, ["q"])[0] == {0: "1"}
+    assert cache.partition("x/y", 0, ["q"])[0] == {0: "2"}
+
+
+def test_systems_named_by_anything_but_str_are_cached_by_their_text(tmp_path):
+    """compare_llms accepts systems named 0 and 1; with `cache=` their
+    directory names were made from the name itself, which raised TypeError
+    for an int."""
+    from mushin.llm import compare_llms
+
+    def system(inputs, seed):
+        return [f"{x}-{seed}" for x in inputs]
+
+    for _ in range(2):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = compare_llms(
+                {0: system, 1: system},
+                ["p", "q"],
+                lambda out, ref: float(len(out)),
+                seeds=[0, 1],
+                cache=tmp_path,
+                item_bootstrap=0,
+            )
+        assert res.data["score"].values.tolist() == [[3.0, 3.0], [3.0, 3.0]]
