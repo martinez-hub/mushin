@@ -982,11 +982,11 @@ def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
     ``scontrol`` is asked, as `cancel` asks it (`_ask`): of the default
     cluster, or of each of ``clusters`` (a comma list, as sbatch takes it,
     where ``all`` names each cluster `_all_clusters` reads) in turn, since
-    scontrol asks one cluster at a time. A job one of them shows is judged
-    by its state there (by each one's, where more than one shows it); one
-    every cluster asked no longer lists has ended. Anything else (scontrol
-    not found here, no answer, an answer it cannot read, clusters that
-    cannot be named) is not an end. Every other state has not ended
+    scontrol asks one cluster at a time. Every cluster asked must answer:
+    the job has ended where each that shows it shows it ended (PREEMPTED
+    or a state in `_ENDED`) and each other no longer lists it. Anything
+    else (scontrol not found here, no answer from any one cluster, an
+    answer it cannot read, clusters that cannot be named) is not an end. Every other state has not ended
     either: one SLURM resumes or runs the job again from (SUSPENDED,
     REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one this does not know,
     though submitit's own ``done()`` takes most of them for an end."""
@@ -1002,11 +1002,17 @@ def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
     if names is None:
         return False
     answers = [_ask(scontrol, job_id, cluster=name) for name in names]
-    shown = [lines for kind, lines in answers if kind == "shown"]
-    if shown:
-        ended = _ENDED | {"PREEMPTED"}
-        return all(_STATE.search(line)[1] in ended for lines in shown for line in lines)
-    return bool(answers) and all(kind == "gone" for kind, _ in answers)
+    # Each cluster's answer is needed: the job may run on the one that gave
+    # none (requeued there), whatever another shows of a job of its id.
+    if not answers or any(kind not in ("shown", "gone") for kind, _ in answers):
+        return False
+    ended = _ENDED | {"PREEMPTED"}
+    return all(
+        _STATE.search(line)[1] in ended
+        for kind, lines in answers
+        if kind == "shown"
+        for line in lines
+    )
 
 
 def _cluster_names(clusters: str) -> list[str] | None:

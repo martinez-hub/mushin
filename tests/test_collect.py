@@ -512,6 +512,14 @@ _ON_TWO_CLUSTERS = {
         (PURGED, subprocess.TimeoutExpired(["scontrol"], 10)),
         False,
     ),
+    "ended on a, no answer from b": (
+        ("PREEMPTED", subprocess.TimeoutExpired(["scontrol"], 10)),
+        False,
+    ),
+    "no answer from a, ended on b": (
+        (subprocess.TimeoutExpired(["scontrol"], 10), "PREEMPTED"),
+        False,
+    ),
 }
 
 
@@ -520,9 +528,11 @@ def test_a_preempted_job_on_other_clusters_is_asked_about_on_each(
     tmp_path, monkeypatch, case
 ):
     """scontrol asks one cluster at a time (``-M``), so a job sent to
-    several is asked about on each, in turn. One shown on any is judged by
-    its state there (on each that shows it); one every cluster calls an
-    invalid id has ended; anything else has not.
+    several is asked about on each, in turn. It has ended where each
+    cluster that shows it shows it ended and each other calls it an invalid
+    id; anything else has not, a cluster that gives no answer among them:
+    the job may run there, requeued, whatever another shows of a job of its
+    id.
 
     Regression: found in an audit of the launchers: such a job was not
     asked about, so it never ended, and a waiting driver waited on it
