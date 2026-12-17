@@ -85,19 +85,24 @@ def _latest_run(root: Path, stacklevel: int, within=None) -> _Latest:
 
     from ._console import warn_best_effort
     from ._hydra import YamlReadError
-    from ._hydra import load_yaml as load_from_yaml
     from ._hydra_yaml import hydra_run_stamp
+    from ._sweep_io import multirun_output_subdir, read_multirun
 
     path = multirun_path(root)
     if within is not None and not within(path):
         return _Latest()
     try:
         started = path.stat().st_mtime
-        cfg = load_from_yaml(path)
+        cfg = read_multirun(root)
+        # As a reload reads it (`multirun_output_subdir`), so the two look
+        # for the same snapshots, and neither reads a file that does not say.
+        output_subdir = multirun_output_subdir(cfg, root)
     except (FileNotFoundError, NotADirectoryError):
         return _Latest()
     # A file that is there and cannot be read (no permission, cut short
-    # while the sweeper wrote it, damaged): what it would scope is unknown.
+    # while the sweeper wrote it, damaged), or holds no `hydra` node, part
+    # of what Hydra writes, or an `output_subdir` that does not resolve:
+    # what it would scope is unknown. `show` raised for each of those.
     except (OSError, YamlReadError) as error:
         warn_best_effort(
             f"{str(path)!r} could not be read ({type(error).__name__}: {error}), "
@@ -107,19 +112,11 @@ def _latest_run(root: Path, stacklevel: int, within=None) -> _Latest:
             stacklevel=stacklevel,
         )
         return _Latest()
-    node = cfg.get("hydra") if OmegaConf.is_dict(cfg) else None
-    hydra = (
-        OmegaConf.to_container(node, resolve=False) if OmegaConf.is_dict(node) else None
-    )
-    output_subdir: Any = SNAPSHOT_DIR  # Hydra's default, for a file without it
-    if isinstance(hydra, dict) and "output_subdir" in hydra:
-        # As `load_from_dir` reads it, so the two look for the same snapshots.
-        output_subdir = cfg.hydra.output_subdir
     return _Latest(
         cfg=cfg,
         run_id=hydra_run_stamp(cfg),
-        hydra=hydra,
-        output_subdir=None if output_subdir is None else str(output_subdir),
+        hydra=OmegaConf.to_container(cfg.hydra, resolve=False),
+        output_subdir=output_subdir,
         started=started,
     )
 
@@ -235,7 +232,9 @@ def _scan(
         Manifest,
         Recordless,
         cell_dirs,
+        cell_name,
         combo_key,
+        failed_in_anothers_dir,
         job_override_texts,
         judge_record,
         latest_run_dirs,
@@ -243,6 +242,7 @@ def _scan(
         lost_records_text,
         read_recorded_metrics,
         read_without_record,
+        recorded_override_texts,
         run_failed_cell,
     )
     from .workflows import _grid_elements
@@ -404,6 +404,9 @@ def _scan(
                 "snapshot_mtime": snapshot_mtime,
                 **fields,
                 "job": s["submitit"] if isinstance(s.get("submitit"), dict) else None,
+                # The job's own overrides, which tell two cells of one combo
+                # apart (`_pairs`).
+                "overrides": recorded_override_texts(s),
                 "refused": why,
                 "another_run": judged.late,
                 "by_manifest": False,
@@ -453,11 +456,20 @@ def _scan(
     # An empty combo is a cell too: a run with no swept axis has one, which
     # its manifest keys "".
     listed = {combo_key(c["combo"]) for c in cells if isinstance(c.get("combo"), dict)}
-    gone = [
-        (key, where)
-        for key, where in lost_records(manifest, latest.run_id, within=within)
-        if key not in listed
-    ]
+    # A cell the run failed in a dir another of its cells holds, which has
+    # no dir of its own (`failed_in_anothers_dir`): a failed row of the run,
+    # in that dir, with the manifest's error, as the run and a reload list
+    # it. It had no row, while the progress line counted it failed.
+    held = {
+        cell_name(root, c["dir"]): combo_key(c["combo"])
+        for c in cells
+        if not c["another_run"] and isinstance(c.get("combo"), dict)
+    }
+    for key, entry in failed_in_anothers_dir(manifest, latest.run_id, held).items():
+        if key not in listed and (within is None or within(root / entry["dir"])):
+            cells.append(_failed_in_anothers_dir_row(root / entry["dir"], key, latest))
+            listed.add(key)
+    gone = lost_records(manifest, latest.run_id, within=within, known=listed)
     if lost is not None:
         lost.extend(key for key, _ in gone)
     if gone:
@@ -488,7 +500,8 @@ def _one_row_per_cell(cells: list[dict], latest: _Latest) -> list[dict]:
     tells from another: each stays (round 15, N2)."""
     from ._sweep_io import combo_key
 
-    task = ((latest.hydra or {}).get("overrides") or {}).get("task")
+    overrides = (latest.hydra or {}).get("overrides")
+    task = overrides.get("task") if isinstance(overrides, dict) else None
     if not (isinstance(task, list) and task):
         return cells
     swept = {name for c in cells if not c["another_run"] for name in c["combo"]}
@@ -688,6 +701,60 @@ def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, wit
         "by_manifest": True,
         "dated": reading.dated,
     }
+
+
+def _failed_in_anothers_dir_row(d: Path, key: str, latest: _Latest) -> dict:
+    """The row of the cell the manifest's ``key`` names, which the latest
+    run failed in dir ``d``, held by another of its cells
+    (`_sweep_io.failed_in_anothers_dir`): failed, with no metrics, the
+    manifest's word (``by_manifest``) on this run (``dated``). Its combo is
+    each swept value as the grid's element of that text, typed (`_typed`).
+    ``held_by_another`` says the dir's files are another cell's (its
+    traceback, its Hydra snapshot)."""
+    return {
+        "combo": _typed(key, latest),
+        "status": "failed",
+        "metrics": {},
+        "dir": d,
+        "status_mtime": 0.0,
+        "snapshot_mtime": 0.0,
+        "run_id": latest.run_id,
+        "job_num": None,
+        "job_id": None,
+        "job": None,
+        "overrides": None,
+        "refused": None,
+        "another_run": False,
+        "by_manifest": True,
+        "dated": True,
+        "held_by_another": True,
+    }
+
+
+def _typed(key: str, latest: _Latest) -> dict:
+    """The combo a manifest's ``key`` names, each value as the element of
+    the grid of the sweep's multirun.yaml (``latest``) that keys as it
+    does, parsed as Hydra parses its override, so it is typed as a record's
+    (an int, a float); else as its text (`_combo_of_key`). In the grid's
+    order."""
+    from ._sweep_io import combo_key
+    from .workflows import MultiRunMetricsWorkflow
+
+    text = _combo_of_key(key)
+    grid = _grid_texts(latest.cfg) or {}
+    combo: dict[str, Any] = {}
+    for name in [*(n for n in grid if n in text), *(n for n in text if n not in grid)]:
+        combo[name] = text[name]
+        for written in grid.get(name, ()):
+            try:
+                value = MultiRunMetricsWorkflow._parse_overrides([written]).get(name)
+                same = combo_key({name: value}) == combo_key({name: text[name]})
+            except Exception:  # noqa: BLE001 - an element that does not parse: its text
+                continue
+            if same:
+                combo[name] = value
+                break
+    return combo
 
 
 def _loose_key(combo: dict) -> str:
@@ -1886,12 +1953,124 @@ def _combo_order(combo: dict) -> tuple:
     return tuple(_sortable(v) for v in combo.values())
 
 
+def _cell_order(cell: dict) -> tuple:
+    """A cell's place in `diff`'s listing: by its combo (`_combo_order`, then
+    its key), then, for two cells of one combo, by job number."""
+    from ._sweep_io import combo_key
+
+    num = cell.get("job_num")
+    known = isinstance(num, int) and not isinstance(num, bool)
+    return (
+        _combo_order(cell["combo"]),
+        combo_key(cell["combo"]),
+        (not known, num if known else 0),
+    )
+
+
+def _element(cell: dict, latest: _Latest, grid: dict | None) -> tuple | None:
+    """Which element of each axis of its sweep's grid ``cell`` ran: each
+    swept name with the text its sweeper wrote for that element
+    (``grid``, `_grid_texts`), as its job's own overrides name it
+    (`workflows._grid_elements`, the rule a reload keys a dir by): its
+    record's, else, for a record from before it held them, its dir's Hydra
+    snapshot's (`job_override_texts`), where ``latest`` (its sweep's
+    `_latest_run`) says the jobs keep one. None where neither says, or
+    names no one element of each axis, or the sweep's multirun.yaml names
+    no grid."""
+    from ._sweep_io import job_override_texts
+    from .workflows import _grid_elements
+
+    if grid is None:
+        return None
+    own = cell.get("overrides")
+    if own is None and cell.get("dir") is not None and latest.output_subdir:
+        own, _ = job_override_texts(
+            snapshot_path(cell["dir"], output_subdir=latest.output_subdir)
+        )
+    if own is None:
+        return None
+    names = sorted(cell["combo"])
+    elements = _grid_elements(own, grid, names)
+    if elements is None:
+        return None
+    return tuple((n, grid[n][elements[n]].partition("=")[2]) for n in names)
+
+
+def _pairs(
+    cells_a: list[dict], side_a: tuple, cells_b: list[dict], side_b: tuple
+) -> tuple[list[tuple[dict, dict]], list[dict], list[dict], list[str]]:
+    """`diff`'s cells of sweep a paired with those of sweep b:
+    ``(pairs, only_a, only_b, unpaired)``, each list in `_cell_order`.
+
+    A cell pairs with the cell of the other sweep that holds its combo.
+    Two cells of one sweep can hold one combo (two elements of an
+    interpolated axis whose values resolve alike, ``${base}`` and 0.1,
+    which `show`, the export and the dataset keep apart, #386): such cells
+    pair by the element of the grid each ran (`_element`; ``side_a`` and
+    ``side_b`` are each sweep's ``(_latest_run, _grid_texts)``), as the two
+    datasets' coordinates
+    align them, and one that no cell of the other sweep ran the element of
+    is of its sweep only. Keyed by combo alone, the later cell took the
+    earlier's place, and its comparison was dropped with no word. Where
+    a cell of such a combo does not say its element, none of the combo's
+    cells is paired: each is of its sweep only, and the combo's key is in
+    ``unpaired``, for `diff` to say so."""
+    from ._sweep_io import combo_key
+
+    by_a: dict[str, list[dict]] = {}
+    by_b: dict[str, list[dict]] = {}
+    for cells, by in ((cells_a, by_a), (cells_b, by_b)):
+        for c in cells:
+            by.setdefault(combo_key(c["combo"]), []).append(c)
+    pairs: list[tuple[dict, dict]] = []
+    only_a: list[dict] = []
+    only_b: list[dict] = []
+    unpaired: list[str] = []
+    for key in sorted(by_a.keys() | by_b.keys()):
+        held_a, held_b = by_a.get(key, []), by_b.get(key, [])
+        if len(held_a) == 1 and len(held_b) == 1:
+            pairs.append((held_a[0], held_b[0]))
+            continue
+        if not held_a or not held_b:
+            only_a += held_a
+            only_b += held_b
+            continue
+        named_a = [_element(c, *side_a) for c in held_a]
+        named_b = [_element(c, *side_b) for c in held_b]
+        if None in named_a + named_b or (
+            len(set(named_a)) < len(named_a) or len(set(named_b)) < len(named_b)
+        ):
+            only_a += held_a
+            only_b += held_b
+            unpaired.append(key)
+            continue
+        in_b = dict(zip(named_b, held_b, strict=True))
+        for element, c in zip(named_a, held_a, strict=True):
+            if element in in_b:
+                pairs.append((c, in_b.pop(element)))
+            else:
+                only_a.append(c)
+        only_b += in_b.values()
+    pairs.sort(key=lambda pair: _cell_order(pair[0]))
+    only_a.sort(key=_cell_order)
+    only_b.sort(key=_cell_order)
+    return pairs, only_a, only_b, unpaired
+
+
 def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     """Compare two sweep directories ``a`` and ``b``.
 
     Each sweep's cells are its latest run's, as ``best`` reads them (not a
     row ``show`` lists as another run's). Cells are aligned by their
-    swept-param combination. For each shared cell the delta ``b - a`` is
+    swept-param combination; two cells of one sweep that hold one
+    combination (two values of an interpolated axis that resolve alike,
+    ``${base}`` and 0.1), by the value of the grid each ran, as the two
+    datasets align them. A cell no cell of the other sweep aligns with is
+    of its sweep only, and where two such cells do not say which value they
+    ran (a record from before mushin kept its job's overrides, beside no
+    Hydra snapshot), neither is aligned, with a warning naming the
+    combination. For each shared cell
+    the delta ``b - a`` is
     computed for every metric that is a finite scalar in both, and only
     when the cell is ``completed`` on BOTH sides (a failed/skipped cell may
     carry a stale sidecar from a prior attempt; its row appears with empty
@@ -1916,8 +2095,9 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     DiffResult
         ``.rows`` (one per shared cell: its swept params and a ``deltas`` dict
         of ``(a, b, b - a)`` per metric; a swept param named ``deltas`` is
-        ``"deltas (param)"``), ``.only_in_a`` / ``.only_in_b`` (combos),
-        ``.provenance`` (``{field: (a, b)}``), and ``.table``; the table prints.
+        ``"deltas (param)"``), ``.only_in_a`` / ``.only_in_b`` (the combos of
+        the cells of one sweep only, one per cell), ``.provenance``
+        (``{field: (a, b)}``), and ``.table``; the table prints.
 
     Raises
     ------
@@ -1926,9 +2106,17 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
     ValueError
         If ``metrics`` names a metric of neither sweep.
     """
-    from ._sweep_io import combo_key
-
-    read_a, read_b = _read_cells(a), _read_cells(b)
+    # Each sweep's cells as `_read_cells` gives them, and the text its
+    # sweeper wrote for each element of its grid, by which two cells of one
+    # combo pair (`_pairs`).
+    read: list[list[dict]] = []
+    sides = []
+    for root in (Path(a), Path(b)):
+        latest = _latest_run(root, stacklevel=3) if root.is_dir() else _Latest()
+        cells, _ = _scan(root, latest=latest, stacklevel=3)
+        read.append([c for c in cells if not c["another_run"]])
+        sides.append((latest, _grid_texts(latest.cfg)))
+    read_a, read_b = read
     # Checked as `show` checks it: a typo silently comparing nothing (every
     # row with no deltas) is worse than an error.
     want = None
@@ -1936,19 +2124,26 @@ def diff(a, b, *, metrics: list[str] | None = None) -> DiffResult:
         want = _apply_metric_filter(
             metrics, _ordered_union([c["metrics"] for c in (*read_a, *read_b)])
         )
-    cells_a = {combo_key(c["combo"]): c for c in read_a}
-    cells_b = {combo_key(c["combo"]): c for c in read_b}
+    pairs, alone_a, alone_b, unpaired = _pairs(read_a, sides[0], read_b, sides[1])
+    if unpaired:
+        from ._console import warn_best_effort
 
-    def ordered(cells: dict, keys) -> list[str]:
-        return sorted(keys, key=lambda k: (_combo_order(cells[k]["combo"]), k))
-
-    keys_a, keys_b = set(cells_a), set(cells_b)
-    only_in_a = [dict(cells_a[k]["combo"]) for k in ordered(cells_a, keys_a - keys_b)]
-    only_in_b = [dict(cells_b[k]["combo"]) for k in ordered(cells_b, keys_b - keys_a)]
+        warn_best_effort(
+            f"diff: {len(unpaired)} combination(s) are held by more than one cell "
+            "of a sweep (two values of an interpolated axis that resolve alike), "
+            "and a cell of each does not say which value of the grid it ran (its "
+            "record is from before mushin kept its job's overrides, and its Hydra "
+            "snapshot is lost): "
+            + "; ".join(repr(key) for key in unpaired[:5])
+            + (" ..." if len(unpaired) > 5 else "")
+            + ". Their cells are not aligned: each is listed as of its sweep only.",
+            stacklevel=2,
+        )
+    only_in_a = [dict(c["combo"]) for c in alone_a]
+    only_in_b = [dict(c["combo"]) for c in alone_b]
 
     rows = []
-    for k in ordered(cells_a, keys_a & keys_b):
-        ca, cb = cells_a[k], cells_b[k]
+    for ca, cb in pairs:
         deltas: dict[str, tuple] = {}
         # Deltas only between COMPLETED cells: a failed/skipped cell may still
         # carry a stale metrics sidecar from a prior attempt, and a Δ computed

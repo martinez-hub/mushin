@@ -275,8 +275,7 @@ def _multirun(root: Path):
     sets it) and its grid. Raises, writing nothing, when there is none, or
     it cannot be read: the run to collect is then unknown."""
     from ._hydra import YamlReadError
-    from ._hydra import load_yaml as load_from_yaml
-    from ._sweep_io import multirun_path
+    from ._sweep_io import multirun_path, read_multirun
 
     path = multirun_path(root)
     # A path there that is no file (a directory, a broken link) is a
@@ -287,7 +286,7 @@ def _multirun(root: Path):
             "working_dir, or none of its cells was launched."
         )
     try:
-        return load_from_yaml(path)
+        return read_multirun(root)
     except (OSError, YamlReadError) as error:
         raise RuntimeError(
             f"mushin.collect: {str(path)!r} cannot be read "

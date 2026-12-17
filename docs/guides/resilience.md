@@ -45,6 +45,12 @@ ds["accuracy"].sel({"method": "mlp", "seed": 3})  # nan
 ds.attrs["mushin_failures"]  # JSON list: ["method=mlp,seed=3"]
 ```
 
+`wf.failures`, `wf.skipped` and the attrs list the cells in the grid's
+order, as a reload of the sweep lists them, whatever order the jobs ran in
+(a `shuffle()` sweep's). Each failure's `working_dir` is the cell's
+directory as `wf.working_dir` names the sweep's, with every symlink on the
+way resolved, as a reload names it too.
+
 To debug a failed cell, look inside its `working_dir`: mushin writes the full
 stack trace to `mushin_error.txt` there (the one-line `exception` above is just
 the repr), alongside Hydra's own `.hydra/` config snapshot and job log for that
@@ -147,7 +153,8 @@ does not (a dict merged into its key's default) the reload refuses the
 sweep, naming the dir, rather than count a cell that ran as not run.
 
 A completed cell whose status record is lost after its run (removed by
-hand, or left out of a copy or a sync), or whose whole dir is, has no
+hand, or left out of a copy or a sync), cut short or emptied (a disk that
+filled, a sync stopped part way), or whose whole dir is, has no
 result: no reader takes a metrics file that no record vouches for. The
 reload counts the cell not run (in `skipped`), `mushin.show` lists no row
 of it and counts it not started in its progress line, and a resume runs it
@@ -156,6 +163,17 @@ reload, `show`, `best`, `diff`, the export and the resume) warns, naming
 the cell and its dir; where the dir remains, the MCP server lists its
 metrics file under `unreadable`, saying why. A sweep from before records,
 whose manifest names no run, is read by its manifest, as before.
+
+Every reader also reads the sweep's `multirun.yaml`, which Hydra writes at
+its root when the run starts: the run that launched the jobs, the grid, and
+the folder of each job's Hydra snapshot (`hydra.output_subdir`). A reload
+of a sweep whose `multirun.yaml` does not say them (no `hydra` node, no
+grid, overrides Hydra's parser does not take, or only part of what Hydra
+writes, as a reader sees it while Hydra writes it in place, a resume's
+over the finished run's) raises a `ValueError` that names the file and
+what it lacks; read it again once the run has started. `mushin.show`,
+`best`, `diff` and the export list the cells by their records instead,
+with no progress line, and warn of a file they cannot read.
 
 ## Resume: fill only the failed cells
 

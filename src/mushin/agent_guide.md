@@ -342,7 +342,10 @@ column, which names each row's run by the first 8 characters of its id; the
 line counts such rows as from earlier runs, and `best`, `diff`, the export
 and a reload leave a late record out. A cell whose record is missing (its
 job died before recording anything, or a late record took its dir) is still
-a `failed` row when the run's manifest says it failed.
+a `failed` row when the run's manifest says it failed; so is a cell that
+failed because another cell of the run held its directory (a subdir that
+gives two cells one directory, which `run()` could not check before the
+launch).
 A last line, when there is one, counts the completed results a resume set
 aside under `.mushin/` that no cell directory records: a later resume
 reuses them, so a cell listed `failed` may still have its result there. A

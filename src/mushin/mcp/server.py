@@ -1024,7 +1024,9 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
             "error": cell.get("refused") or (entry.get("error") if current else None),
         }
         tb = where / ERROR_FILE
-        if tb.exists() and not _within_root(tb, rootp):
+        if cell.get("held_by_another"):
+            pass  # a cell its run failed in another's dir: its files are that one's
+        elif tb.exists() and not _within_root(tb, rootp):
             failure["traceback_error"] = _OUTSIDE_ROOT
         elif tb.exists():
             try:

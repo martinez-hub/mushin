@@ -307,11 +307,21 @@ read that process is left to the jobs: one naming the scheduler's job id
 or a resolver of your own, which `run()` cannot resolve as the job will.
 There, and under another sweeper, the second cell of a run to reach a
 directory fails, naming the cell that holds it, and leaves that cell's
-records, result and snapshot as they are. A subdir that cannot be resolved
+records, result and snapshot as they are. Only the run's manifest records
+that failure, and every reader lists the cell failed from it, with its
+error, in the directory the other cell holds: a reload, `mushin.show`,
+`best`, `diff` and the export. A subdir that cannot be resolved
 (an unset environment variable) fails the launch, whatever `on_error`
 says, with OmegaConf's error, which names `hydra.sweep.subdir` and why:
 under Hydra's basic launcher before any job runs, under another in the
 job.
+
+Each job writes its Hydra snapshot in a folder of its directory,
+`hydra.output_subdir` (`.hydra` by default; `null` keeps none). Every
+reader of the sweep finds each job's snapshot by the one name the sweep's
+`multirun.yaml` gives it, so `run()` refuses an interpolation there
+(`.cfg_${hydra.job.num}`, `${now:%H%M%S}`), which each job resolves for
+itself, before any job runs: give the folder's name as it is.
 
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under
