@@ -596,6 +596,76 @@ def test_the_second_cell_of_a_run_in_a_claimed_dir_fails(
         assert _hydra_yaml(root / cell)["job"]["num"] == num
 
 
+def test_every_reader_lists_a_cell_failed_in_a_claimed_dir_as_the_run_did(
+    tmp_path, monkeypatch
+):
+    """The cells the run failed for finding their dir claimed hold no dir of
+    their own: only the run's manifest says they failed, in the dir another
+    cell holds. A reload lists each failed with the run's error and dir, as
+    the run did, and `show`, the export, `diff` and the MCP server's
+    `get_failures` list a failed row of it (no traceback: the dir's files
+    are the other cell's).
+
+    Regression: `show`, the export and `diff` listed no row of them (while
+    `show`'s progress line counted them failed), and a reload counted them
+    not run, in no dir."""
+    import mushin.workflows as workflows
+    from mushin import export
+    from mushin.mcp.server import _get_failures
+
+    monkeypatch.setattr(workflows, "_refuse_cells_sharing_a_dir", lambda dirs: None)
+    root = tmp_path / "s"
+    w = LrSeed()
+    with pytest.warns(UserWarning, match="2 run"):
+        w.run(
+            lr=multirun([0.1, 0.2]),
+            seed=multirun([0, 1]),
+            working_dir=str(root),
+            on_error="nan",
+            overrides=[
+                "hydra.sweep.subdir=${hydra.job.override_dirname}",
+                "hydra.job.config.override_dirname.exclude_keys=[seed]",
+            ],
+        )
+    ran = [(f["combo"], f["exception"], f["working_dir"]) for f in w.failures]
+    assert [c for c, _, _ in ran] == ["lr=0.1,seed=1", "lr=0.2,seed=1"]
+    back = LrSeed().load_from_dir(root, "mushin_metrics.json")
+    assert [
+        (f["combo"], f["exception"], f["working_dir"]) for f in back.failures
+    ] == ran
+    assert back.skipped == []
+    assert (
+        back.to_xarray().attrs["mushin_failures"]
+        == w.to_xarray().attrs["mushin_failures"]
+    )
+
+    shown = mushin.show(root)
+    assert [(r["lr"], r["seed"], r["status"]) for r in shown.rows] == [
+        (0.1, 0, "completed"),
+        (0.1, 1, "failed"),
+        (0.2, 0, "completed"),
+        (0.2, 1, "failed"),
+    ]
+    rows = [line.split(",")[:3] for line in export.table(root).splitlines()[1:]]
+    assert rows == [
+        ["0.1", "0", "completed"],
+        ["0.1", "1", "failed"],
+        ["0.2", "0", "completed"],
+        ["0.2", "1", "failed"],
+    ]
+    assert [(r["lr"], r["seed"]) for r in mushin.diff(root, root).rows] == [
+        (0.1, 0),
+        (0.1, 1),
+        (0.2, 0),
+        (0.2, 1),
+    ]
+    served = _get_failures(root)["failures"]
+    assert [(f["combo"], f["dir"], f["error"]) for f in served] == [
+        (c, Path(d).name, e) for c, e, d in ran
+    ]
+    assert not any("traceback" in f for f in served)
+
+
 def test_a_job_writes_its_snapshot_again_as_hydra_wrote_it(tmp_path, monkeypatch):
     """The job that claims its dir writes its snapshot again
     (`_write_snapshot`), made as Hydra's ``run_job`` made it: every byte of

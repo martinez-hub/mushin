@@ -1,0 +1,1 @@
+`mushin.export.table` unwraps a one-value list once, as the dataset does, so a metric `[[0.5]]` is written as the JSON text `[0.5]`, the dataset's one-value array, where it was written as the scalar `0.5`.

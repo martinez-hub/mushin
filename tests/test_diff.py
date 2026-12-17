@@ -5,6 +5,8 @@ which cells are unique to each, and what changed in the environment."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 import mushin
@@ -209,3 +211,72 @@ def test_diff_prints_no_delta_for_an_infinite_metric(tmp_path):
     d = mushin.diff(a, b)
     assert "acc" not in next(r for r in d.rows if r["seed"] == 1)["deltas"]
     assert "acc" in next(r for r in d.rows if r["seed"] == 0)["deltas"]
+
+
+def _alike(wd, values, bump):
+    """Sweep ``lr`` over ``values`` beside ``base=0.1``, scoring each cell by
+    its job's number (its dir's name) plus ``bump``, so two cells whose
+    values resolve alike still score apart."""
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr, base=0.1):
+            return dict(score=10.0 * int(Path.cwd().name) + bump)
+
+    W().run(lr=multirun(values), base=0.1, working_dir=str(wd))
+
+
+def test_diff_pairs_two_cells_of_one_combo_by_the_value_each_ran(tmp_path):
+    """``${base}`` and 0.1 resolve alike, so two cells of each sweep hold the
+    combo ``lr=0.1`` (each its own cell in ``show`` and the dataset, #386).
+    Each is compared with the cell of the other sweep that ran its value;
+    keyed by combo alone, one cell's comparison was dropped with no word."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    _alike(a, ["${base}", 0.1, 0.2], 0.0)
+    _alike(b, ["${base}", 0.1, 0.2], 1.0)
+    d = mushin.diff(a, b)
+    assert [(r["lr"], r["deltas"]["score"]) for r in d.rows] == [
+        (0.1, (0.0, 1.0, 1.0)),
+        (0.1, (10.0, 11.0, 1.0)),
+        (0.2, (20.0, 21.0, 1.0)),
+    ]
+    assert d.only_in_a == d.only_in_b == []
+
+
+def test_diff_lists_a_cell_whose_value_the_other_sweep_did_not_run(tmp_path):
+    """Sweep b ran 0.1 but not ``${base}``: a's 0.1 cell pairs with it, and
+    a's ``${base}`` cell, whose combo b's cell also holds, is a's only."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    _alike(a, ["${base}", 0.1, 0.2], 0.0)
+    _alike(b, [0.1, 0.2], 100.0)
+    d = mushin.diff(a, b)
+    assert [(r["lr"], r["deltas"]["score"]) for r in d.rows] == [
+        (0.1, (10.0, 100.0, 90.0)),
+        (0.2, (20.0, 110.0, 90.0)),
+    ]
+    assert d.only_in_a == [{"lr": 0.1}]
+    assert d.only_in_b == []
+
+
+def test_diff_names_the_combos_whose_cells_it_cannot_pair(tmp_path):
+    """Two cells of one combo whose records hold no overrides (a mushin
+    before 0.22) beside no Hydra snapshot cannot say which value each ran:
+    none of the combo's cells is paired, each is listed as of its sweep
+    only, and a warning names the combo."""
+    import json
+    import shutil
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    _alike(a, ["${base}", 0.1, 0.2], 0.0)
+    _alike(b, ["${base}", 0.1, 0.2], 1.0)
+    for record in sorted(a.glob("*/mushin_cell_status.json")):
+        payload = json.loads(record.read_text())
+        payload.pop("overrides")
+        record.write_text(json.dumps(payload))
+        shutil.rmtree(record.parent / ".hydra")
+    with pytest.warns(UserWarning, match=r"'lr=0\.1'.*not aligned"):
+        d = mushin.diff(a, b)
+    assert [(r["lr"], r["deltas"]["score"]) for r in d.rows] == [
+        (0.2, (20.0, 21.0, 1.0)),
+    ]
+    assert d.only_in_a == d.only_in_b == [{"lr": 0.1}, {"lr": 0.1}]

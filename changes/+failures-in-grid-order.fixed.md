@@ -1,0 +1,1 @@
+`wf.failures`, `wf.skipped` and the dataset's `mushin_failures` and `mushin_skipped` list a run's cells in the grid's order, as a reload lists them, where a `shuffle()` sweep listed them in the order its jobs ran.

@@ -19,7 +19,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -56,11 +56,144 @@ def multirun_path(root) -> Path:
 def read_multirun(root) -> Any:
     """``root``'s `MULTIRUN_FILE`, read by `mushin._hydra.load_yaml`, which
     raises what it raises (an OSError, FileNotFoundError included, or a
-    YamlReadError): for a caller that has no other use for a missing or
-    damaged file than the error."""
+    YamlReadError), and a YamlReadError too for one that reads as YAML but
+    is not the whole file Hydra wrote (`_refuse_part_written`). Every
+    reader of a sweep reads its record here, and takes a missing or
+    damaged one as it takes one that does not read at all."""
     from ._hydra import load_yaml
 
-    return load_yaml(multirun_path(root))
+    cfg = load_yaml(multirun_path(root))
+    _refuse_part_written(cfg, root)
+    return cfg
+
+
+#: The key run() names each launch's run by in its jobs' config, and in
+#: the sweep record, which it sets by an override of Hydra's own:
+#: ``++hydra.job.mushin_run_id='<id>'``.
+_RUN_KEY = "hydra.job.mushin_run_id"
+
+
+def _refuse_part_written(cfg: Any, root) -> None:
+    """Raise `mushin._hydra.YamlReadError` for a sweep record ``cfg``
+    (of sweep root ``root``) that names no run, or another, at
+    ``hydra.job.mushin_run_id`` while its ``hydra.overrides.hydra`` holds
+    the override run() set it by: only part of the file Hydra wrote.
+
+    Hydra's sweeper writes the record in place, before the first job of a
+    run (a resume's in a dir that holds the run before it), so a reader
+    may meet the start of it, which reads as YAML as often as not: the
+    ``hydra`` node's keys in the order Hydra writes them, ``overrides``
+    (run()'s override among them, then the task's) before ``job``, and
+    the run's name, ``job.mushin_run_id``, after both, the last
+    line of either cut short. Taken whole, such a start named no run, and
+    the views and a reload scoped the sweep as one from before runs were
+    named, a reload over the axes the start held (a swept ``seed`` cut to
+    ``+seed=ch`` read as a fixed text): a dataset of the wrong grid, with
+    no word. Read again once the run has started, the record is whole."""
+    from omegaconf import OmegaConf
+
+    from ._hydra_yaml import hydra_run_stamp
+
+    hydra = cfg.get("hydra") if OmegaConf.is_dict(cfg) else None
+    if not OmegaConf.is_dict(hydra):
+        return  # names no run: said by its readers (`multirun_output_subdir`)
+    overrides = OmegaConf.select(hydra, "overrides.hydra", default=None)
+    if not OmegaConf.is_list(overrides):
+        return
+    named = None
+    for text in OmegaConf.to_container(overrides, resolve=False):
+        key, _, value = str(text).partition("=")
+        if key.lstrip("+~") == _RUN_KEY:
+            named = value.strip().strip("'\"")
+    if named is not None and hydra_run_stamp(cfg) != named:
+        raise _not_a_sweep_record(
+            root,
+            f"names no run at {_RUN_KEY} while its hydra.overrides.hydra sets "
+            f"it to {named!r}, so it holds only part of what Hydra wrote",
+        )
+
+
+def _not_a_sweep_record(root, what: str) -> Exception:
+    """The `mushin._hydra.YamlReadError` a reader of the sweep record at
+    the sweep root ``root`` raises for one that reads as YAML but does not
+    say ``what`` it needs of it: not the file Hydra's sweeper writes, edited
+    since, or one read while Hydra wrote it (in place, before the first
+    job), whose cut-short text can read as a smaller config."""
+    from ._hydra import YamlReadError
+
+    return YamlReadError(
+        f"{str(multirun_path(root))!r} {what}, which every reader of the sweep "
+        "reads there: it is not the multirun.yaml Hydra writes for a sweep, was "
+        "edited since, or was read while Hydra wrote it (read it again once "
+        "the run has started)."
+    )
+
+
+def _hydra_node(cfg: Any, root) -> Any:
+    """The ``hydra`` node of the sweep record ``cfg`` (`read_multirun` of
+    sweep root ``root``), or `_not_a_sweep_record`'s error."""
+    from omegaconf import OmegaConf
+
+    hydra = cfg.get("hydra") if OmegaConf.is_dict(cfg) else None
+    if not OmegaConf.is_dict(hydra):
+        raise _not_a_sweep_record(root, "holds no `hydra` node")
+    return hydra
+
+
+def multirun_output_subdir(cfg: Any, root) -> str | None:
+    """The folder below each job's dir that holds its Hydra snapshot, as
+    the sweep record ``cfg`` (`read_multirun` of sweep root ``root``) names
+    it: its ``hydra.output_subdir``, Hydra's default `SNAPSHOT_DIR` where the
+    ``hydra`` node has none, None for ``null``. The one reading every reader
+    of a sweep's cells takes (a reload, `_show._latest_run`), so they look
+    for the same snapshots.
+
+    Raises `mushin._hydra.YamlReadError`, naming the file and why, for a
+    record that holds no ``hydra`` node, or whose ``output_subdir`` does not
+    resolve there: an interpolation of what only each job's config holds
+    (``.cfg_${hydra.job.num}``, which gave each job a folder of its own, and
+    which run() now refuses before any job runs:
+    `mushin._hydra.refuse_interpolated_output_subdir`). Before, the readers
+    raised OmegaConf's error, naming no file."""
+    hydra = _hydra_node(cfg, root)
+    if "output_subdir" not in hydra:
+        return SNAPSHOT_DIR
+    try:
+        value = hydra.output_subdir
+    # OmegaConf's error, or whatever a resolver raises: said, not swallowed.
+    except Exception as error:
+        raise _not_a_sweep_record(
+            root,
+            "names the folder of each job's Hydra snapshot by "
+            "hydra.output_subdir, which does not resolve there "
+            f"({type(error).__name__}: {str(error).splitlines()[0]})",
+        ) from error
+    return None if value is None else str(value)
+
+
+def multirun_task(cfg: Any, root) -> Any:
+    """The overrides the sweep record ``cfg`` (`read_multirun` of sweep root
+    ``root``) gives its sweeper, ``hydra.overrides.task``: what a reload
+    reads the grid from. Raises `mushin._hydra.YamlReadError`, naming the
+    file and why, for a record that holds no ``hydra`` node, or no list of
+    overrides there that Hydra's parser takes (one cut short while Hydra
+    wrote it ends in an override cut short too): before, the reload raised
+    OmegaConf's or Hydra's own error, naming no file."""
+    from hydra.errors import OverrideParseException
+    from omegaconf import OmegaConf
+
+    task = OmegaConf.select(_hydra_node(cfg, root), "overrides.task", default=None)
+    if not OmegaConf.is_list(task):
+        raise _not_a_sweep_record(root, "holds no list at hydra.overrides.task")
+    try:
+        _check_override_texts(OmegaConf.to_container(task, resolve=False))
+    except (ValueError, OverrideParseException) as error:
+        raise _not_a_sweep_record(
+            root,
+            "holds an override at hydra.overrides.task that Hydra's parser does "
+            f"not take ({type(error).__name__}: {str(error).splitlines()[0]})",
+        ) from error
+    return task
 
 
 def snapshot_job_dirs(root, output_subdir: Any = SNAPSHOT_DIR) -> list[Path]:
@@ -622,6 +755,25 @@ def _ignored(cell_dir) -> str:
     )
 
 
+def judged_metrics_text(cell_dir, record: Any) -> tuple[str | None, NotRecorded | None]:
+    """``(text, why)``: the text of ``cell_dir``'s metrics file, read once
+    (None where there is none, or it cannot be read), and
+    `metrics_not_recorded`'s judgement of that text against ``record``. A
+    reader parses this text, not the file read again, so what it judged is
+    what it parses: a file rewritten between two reads (a resume's next
+    attempt) was judged the record's and parsed as another
+    (`read_recorded_metrics`, `load_metrics`)."""
+    text, error = _read_text(cell_dir)
+    return text, _judge_file(cell_dir, record, text, error)
+
+
+def vouches_for_metrics(record: Any) -> bool:
+    """Whether ``record`` is a completed one that names the metrics file it
+    wrote by its digest, so a file `metrics_not_recorded` does not refuse
+    beside it is, byte for byte, the one it wrote."""
+    return _names_its_metrics(record)
+
+
 def read_recorded_metrics(
     cell_dir, record: Any
 ) -> tuple[dict | None, NotRecorded | None]:
@@ -630,9 +782,8 @@ def read_recorded_metrics(
     reads it (None when there is none, or it cannot be read or parsed), or
     ``(None, why)`` when it is not the record's result
     (`metrics_not_recorded`). The file is read once, so what is checked is
-    what is parsed."""
-    text, error = _read_text(cell_dir)
-    why = _judge_file(cell_dir, record, text, error)
+    what is parsed (`judged_metrics_text`)."""
+    text, why = judged_metrics_text(cell_dir, record)
     if why is not None or text is None:
         return None, why
     try:
@@ -1038,10 +1189,15 @@ class Manifest:
             if held.get(str(entry.get("dir")), key) != key:
                 del m.cells[key]
         # A completed cell of a run that names itself, whose dir holds no
-        # record: not a sweep from before records, whose manifest alone says
-        # where a cell completed. A record of the cell elsewhere (an earlier
-        # run's dir, an entry set aside) still names it below.
-        gone = lost_records(m, m.run_id)
+        # record of a cell that reads: not a sweep from before records, whose
+        # manifest alone says where a cell completed. A record of the cell
+        # elsewhere (an earlier run's dir, an entry set aside) still names it
+        # below. An entry whose dir holds a record of it that reads is not.
+        gone = lost_records(
+            m,
+            m.run_id,
+            known={k for k, e in m.cells.items() if str(e.get("dir")) in held},
+        )
         for key, _ in gone:
             del m.cells[key]
         store = _displaced_root(root)
@@ -1736,24 +1892,29 @@ def read_without_record(
 
 
 def lost_records(
-    manifest: Manifest, run_id: Any, *, within=None
+    manifest: Manifest, run_id: Any, *, within=None, known: Container[str] = ()
 ) -> list[tuple[str, str]]:
     """``(key, dir)`` of each cell the sweep ``manifest`` lists completed
-    whose dir holds no status record (or is gone), when the manifest is run
-    ``run_id``'s. A run that names itself records every cell it runs in the
-    cell's dir before it writes its manifest, so a completed cell with no
-    record there has lost it since: removed by hand, left out of a copy or a
-    sync, or a write that failed. No reader takes a metrics file no record
-    vouches for (`read_without_record`, `latest_run_dirs`): the cell counts
-    as not run, and a resume runs it again. Each reader says so, naming the
-    cells (`lost_records_text`), rather than drop a completed cell in
-    silence.
+    whose dir holds no status record of a cell that can be read (or is
+    gone), when the manifest is run ``run_id``'s. A run that names itself
+    records every cell it runs in the cell's dir before it writes its
+    manifest, so a completed cell with no such record there has lost it
+    since: removed by hand, left out of a copy or a sync, cut short or
+    emptied by one (an interrupted ``rsync``, a full disk), or a write that
+    failed. No reader takes a metrics file no record vouches for
+    (`read_without_record`, `latest_run_dirs`), nor a record that does not
+    read (`read_cell_status`), or reads as no cell's (no ``combo``): the
+    cell counts as not run, and a resume runs it again. Each reader says
+    so, naming the cells (`lost_records_text`), rather than drop a
+    completed cell in silence.
 
     Empty when the manifest names no run (a sweep from before runs were
     named, whose cells may have no record) or another than ``run_id``. A
     record ``within`` fails (the MCP server's ``--root``) is not looked
-    for."""
-    from ._resume import STATUS_FILE
+    for, nor is a cell in ``known``, the keys of the cells the caller has a
+    verdict of (read from a record elsewhere), whose records are not read
+    again."""
+    from ._resume import STATUS_FILE, read_cell_status
 
     if not isinstance(run_id, str) or manifest.run_id != run_id:
         return []
@@ -1761,7 +1922,8 @@ def lost_records(
     for key, entry in manifest.cells.items():
         where = entry.get("dir")
         if (
-            entry.get("status") != "completed"
+            key in known
+            or entry.get("status") != "completed"
             or not isinstance(where, str)
             or is_displaced(where)
         ):
@@ -1769,11 +1931,40 @@ def lost_records(
         record = Path(manifest.root) / where / STATUS_FILE
         if within is not None and not within(record):
             continue
-        # A record that is there but cannot be read is another case, which
-        # each reader names as it reads it; a dangling link is there too.
-        if not os.path.lexists(record):
+        # A record that is there but does not read as a cell's (a dangling
+        # link among them) is passed over by every reader as a missing one
+        # is: it was dropped in silence, and still counted completed.
+        if not os.path.lexists(record) or not isinstance(
+            (read_cell_status(record.parent) or {}).get("combo"), dict
+        ):
             lost.append((key, where))
     return lost
+
+
+def failed_in_anothers_dir(
+    manifest: Manifest, run_id: Any, held: Mapping[str, str]
+) -> dict[str, dict]:
+    """``{key: entry}`` of each cell that run ``run_id``'s ``manifest``
+    lists failed in a dir another cell holds: ``held`` maps each dir a
+    reader read a cell of the run in, by its `cell_name`, to that cell's
+    key. A job that finds its dir claimed by an earlier job of its run
+    (`workflows._claim_cell_dir`, for a layout run() could not check before
+    the launch) fails without running its cell and writes nothing there,
+    so as not to write over the holder's record and result: the manifest is
+    the only word of that failure, and every reader lists the cell failed,
+    with the manifest's error, as the run did. Before, `show` had no row
+    of it, and a reload counted it not run. Only the run's own manifest
+    says it: none of an earlier run, nor one that names no run."""
+    if not (isinstance(run_id, str) and manifest.run_id == run_id):
+        return {}
+    return {
+        key: entry
+        for key, entry in manifest.cells.items()
+        if isinstance(entry, dict)
+        and entry.get("status") == "failed"
+        and isinstance(entry.get("dir"), str)
+        and held.get(entry["dir"]) not in (None, key)
+    }
 
 
 def lost_records_text(root, lost: list[tuple[str, str]]) -> str:
@@ -1787,7 +1978,8 @@ def lost_records_text(root, lost: list[tuple[str, str]]) -> str:
     )
     return (
         f"{len(lost)} cell(s) the run in {str(root)!r} completed, by its "
-        f"manifest, have no status record ({STATUS_FILE}) in their dir: {named}"
+        f"manifest, have no status record ({STATUS_FILE}) in their dir, or one "
+        f"that cannot be read: {named}"
         + (" ..." if len(lost) > 5 else "")
         + ". No record vouches for a metrics file there"
     )
@@ -2041,11 +2233,11 @@ def _read_multirun(root: Path):
     with a warning naming it and why: the sweep is then scoped as one from
     before runs were named, which may not be what it is."""
     from ._console import warn_best_effort
-    from ._hydra import YamlReadError, load_yaml
+    from ._hydra import YamlReadError
 
     path = multirun_path(root)
     try:
-        return load_yaml(path)
+        return read_multirun(root)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except (OSError, YamlReadError) as error:

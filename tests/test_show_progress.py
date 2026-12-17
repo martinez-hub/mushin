@@ -271,7 +271,8 @@ def test_no_progress_without_a_named_run(tmp_path, capsys):
 @pytest.mark.parametrize(
     "edit",
     [
-        lambda text: text.replace("mushin_run_id:", "not_a_run_id:"),
+        # The run's name and the override that sets it, renamed alike.
+        lambda text: text.replace("mushin_run_id", "not_a_run_id"),
         lambda text: "{ not: [valid yaml",
     ],
     ids=["unnamed", "corrupt"],

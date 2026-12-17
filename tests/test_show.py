@@ -493,7 +493,8 @@ def test_a_dir_of_a_sweep_from_before_records_names_itself_when_its_file_is_lost
     _sweep(wd, [2, 5], 0)
     for path in [wd / "multirun.yaml", *wd.glob("*/.hydra/hydra.yaml")]:
         text = path.read_text()
-        path.write_text(re.sub(r"(?m)^\s*mushin_run_id: .*\n", "", text))
+        # The run's name and the override that sets it, which came with it.
+        path.write_text(re.sub(r"(?m)^.*mushin_run_id.*\n", "", text))
     for record in wd.glob(f"*/{STATUS_FILE}"):
         record.unlink()
     (wd / "1" / METRICS_FILE).unlink()

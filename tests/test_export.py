@@ -75,3 +75,31 @@ def test_export_table_columns_keep_sweep_and_metric_order(tmp_path):
 def test_export_table_missing_dir_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         mushin.export.table(tmp_path / "nope")
+
+
+def test_export_unwraps_a_one_value_list_once_as_the_dataset_does(tmp_path):
+    """A one-value list is the dataset's scalar, and a one-value list inside
+    it the dataset's one-value array: the export writes each as the dataset
+    holds it, the scalar bare and the array as its JSON text, which reads
+    back as the dataset's values.
+
+    Regression: the export unwrapped one-value lists at every depth, so
+    ``[[0.5]]``, a one-value array in the dataset, was written as the
+    scalar ``0.5``."""
+    import json
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(lr):
+            return dict(flat=[lr], nested=[[lr]], deeper=[[[lr]]])
+
+    wd = tmp_path / "s"
+    W().run(lr=multirun([0.5]), working_dir=str(wd))
+    ds = W().load_from_dir(wd, "mushin_metrics.json").to_xarray()
+    (row,) = _parse(mushin.export.table(wd))
+    assert float(row["flat"]) == ds["flat"].item() == 0.5
+    for name in ("nested", "deeper"):
+        held = ds[name].sel(lr=0.5).values.tolist()
+        assert json.loads(row[name]) == held
+    assert row["nested"] == "[0.5]"
+    assert row["deeper"] == "[[0.5]]"
