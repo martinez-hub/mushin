@@ -632,13 +632,24 @@ def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore
     )
 
 
-def _users_port() -> bool:
-    """Whether the port of a stage's process group is one the user chose: a
-    MASTER_PORT exported before mushin set one, or the STANDALONE_PORT that
-    Lightning's `find_free_network_port` returns in place of a free port."""
+def _users_port(port: int) -> str | None:
+    """The variable by which the user chose ``port``, a stage's process
+    group's port, or None where mushin or Lightning chose it: a MASTER_PORT
+    exported before mushin set one, or a STANDALONE_PORT that Lightning's
+    pick took. `find_free_network_port` returns STANDALONE_PORT in place of
+    a free port from Lightning 2.6; 2.4 and 2.5 ignore it and pick a free
+    port, which is Lightning's choice and one a stage may move off, so the
+    variable alone does not say the port is the user's."""
     if "MASTER_PORT" in _MUSHIN_SET_ENV:
-        return "MASTER_PORT" in _EARLIER_ENV
-    return "MASTER_PORT" in os.environ or "STANDALONE_PORT" in os.environ
+        if "MASTER_PORT" in _EARLIER_ENV:
+            return "MASTER_PORT"
+    elif "MASTER_PORT" in os.environ:
+        return "MASTER_PORT"
+    try:
+        standalone = int(os.environ["STANDALONE_PORT"])
+    except (KeyError, ValueError):  # unset, or no port Lightning could take
+        return None
+    return "STANDALONE_PORT" if standalone == port else None
 
 
 def _serve_store(port: int) -> "distributed.TCPStore":
@@ -695,8 +706,9 @@ def _hold_main_port(environment: Any) -> "distributed.TCPStore | None":
     try:
         return _serve_store(port)
     except distributed.DistNetworkError as exc:
-        if _users_port():
-            whose = "the MASTER_PORT (or STANDALONE_PORT) set before the run"
+        variable = _users_port(port)
+        if variable is not None:
+            whose = f"the {variable} set before the run"
         elif not isinstance(environment, LightningEnvironment):
             whose = f"the one its {type(environment).__name__} gives"
         else:

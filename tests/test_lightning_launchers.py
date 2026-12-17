@@ -208,6 +208,7 @@ def test_a_port_the_user_set_that_another_cell_holds_fails_before_any_rank(
     Regression: found in an audit of the launchers (E7): the stage started
     its ranks on that port, where they could join the other cell's group,
     and failed only once its own group could not bind it."""
+    import lightning_fabric.plugins.environments.lightning as lightning_env
     from lightning_fabric.plugins.environments import LightningEnvironment
 
     import mushin.lightning.launchers as L
@@ -215,6 +216,18 @@ def test_a_port_the_user_set_that_another_cell_holds_fails_before_any_rank(
     other = _another_cells_store()
     _clear_rendezvous_variables(monkeypatch)
     monkeypatch.setenv(name, str(other.port))
+    if (
+        name == "STANDALONE_PORT"
+        and lightning_env.find_free_network_port() != other.port
+    ):
+        # Lightning's pick returns STANDALONE_PORT from 2.6 on; 2.4 and 2.5
+        # ignore it (the test below). On those, stand in for 2.6's pick, so
+        # the case is the user's port on every release.
+        monkeypatch.setattr(
+            lightning_env,
+            "find_free_network_port",
+            lambda: int(os.environ["STANDALONE_PORT"]),
+        )
     started = []
     monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: started.append(a))
     monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
@@ -223,10 +236,49 @@ def test_a_port_the_user_set_that_another_cell_holds_fails_before_any_rank(
     )
     with pytest.raises(RuntimeError, match=rf"could not hold port {other.port}") as e:
         launcher.launch(lambda: "ran", trainer=None)
-    assert "set before the run" in str(e.value)
+    assert f"the {name} set before the run" in str(e.value)
     assert "No rank was started" in str(e.value)
     assert started == []
     L._teardown()
+
+
+def test_a_standalone_port_lightning_did_not_take_is_not_the_users(monkeypatch):
+    """Lightning 2.4 and 2.5 ignore STANDALONE_PORT and pick a free port for
+    a stage: that pick is Lightning's, so where it draws a port another
+    cell's rank 0 serves, the stage moves to a port it holds, as it does
+    with STANDALONE_PORT unset, whatever the variable says.
+
+    Regression: the stage took the variable's presence alone for the user's
+    choice and failed there, naming STANDALONE_PORT, where it could move;
+    under Lightning 2.4 (the floor) the other test's STANDALONE_PORT case
+    then started its ranks."""
+    import lightning_fabric.plugins.environments.lightning as lightning_env
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    other = _another_cells_store()
+    _clear_rendezvous_variables(monkeypatch)
+    # A port of the user's that is not the one Lightning gives the stage.
+    monkeypatch.setenv("STANDALONE_PORT", str(other.port + 1))
+    monkeypatch.setattr(lightning_env, "find_free_network_port", lambda: other.port)
+    seen = []
+
+    def child(*args, **kwargs):
+        seen.append(int(os.environ["MASTER_PORT"]))
+        return _ExitedRank()
+
+    monkeypatch.setattr(L, "_subprocess_call", child)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+    )
+    assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+    L._teardown()
+    [port] = seen
+    assert port != other.port
+    assert launcher.cluster_environment.main_port == port
 
 
 def test_a_stage_on_another_node_holds_no_port(monkeypatch):
