@@ -293,13 +293,19 @@ that gives two cells one directory (a swept key left out, as
 two values naming one path, as `data` and `data/`, `a` and `a/b/..`, or
 `A` and `a` on a file system that ignores case; a value whose `..` climbs
 out of each cell's own directory) or that puts a cell in `working_dir`
-itself or outside it. Where it cannot tell before the launch
-(another sweeper, or a subdir naming the scheduler's job id,
-`${hydra.job.id}`, which the cells of one job share under `cells_per_job`),
-the second cell of a run to reach a directory fails, naming the cell that
-holds it, and leaves that cell's records and result as they are. A subdir that cannot be resolved (an
-unset environment variable) fails the launch, whatever `on_error` says,
-with OmegaConf's error, which names `hydra.sweep.subdir` and why.
+itself or outside it. Under a launcher that runs each job in a process of
+its own (`submitit_slurm`, `submitit_local`, joblib), a subdir that may
+read that process is left to the jobs: one naming the scheduler's job id
+(`${hydra.job.id}`, which the cells of one job share under
+`cells_per_job`), an environment variable (`${oc.env:SLURM_ARRAY_TASK_ID}`)
+or a resolver of your own, which `run()` cannot resolve as the job will.
+There, and under another sweeper, the second cell of a run to reach a
+directory fails, naming the cell that holds it, and leaves that cell's
+records, result and snapshot as they are. A subdir that cannot be resolved
+(an unset environment variable) fails the launch, whatever `on_error`
+says, with OmegaConf's error, which names `hydra.sweep.subdir` and why:
+under Hydra's basic launcher before any job runs, under another in the
+job.
 
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under

@@ -4264,24 +4264,107 @@ def _read_claim(path: Path) -> dict | None:
     return None
 
 
+def _job_snapshot_files(cfg: Any) -> dict[str, str]:
+    """The snapshot Hydra's ``run_job`` wrote for the job this process runs,
+    whose task config is ``cfg`` (`mushin._hydra.job_snapshot`): each
+    file's path, from the job's dir, and its text; none outside a job or
+    where it wrote none. From the job's dir, so a job that writes another
+    job's snapshot back writes it into its own dir, where the two jobs
+    share it, however each spells its path (a scheduler's nodes may mount
+    the dir at different paths)."""
+    from ._hydra import job_snapshot
+
+    try:
+        made = job_snapshot(cfg)
+    except Exception:  # noqa: BLE001 - the user's config may not serialize; the snapshot then stays as Hydra wrote it
+        return {}
+    if made is None:
+        return {}
+    output_subdir, texts = made
+    return {
+        str(snapshot_path("", name, output_subdir)): texts[kind]
+        for name, kind in (
+            (SNAPSHOT_CONFIG, "config"),
+            (SNAPSHOT_HYDRA, "hydra"),
+            (SNAPSHOT_OVERRIDES, "overrides"),
+        )
+    }
+
+
+def _write_snapshot(cell_dir: Path, files: Any) -> None:
+    """Write each of ``files`` (a path from ``cell_dir`` and its text,
+    `_job_snapshot_files`) whole: into a file of its own beside it, made as
+    Hydra's ``_save_config`` makes the file (text mode, UTF-8, the umask's
+    mode), then moved over it (``os.replace``, atomic), so a reader, or a
+    job writing the same file, never meets half of one. Best effort: a file
+    that cannot be written is left as it is."""
+    if not isinstance(files, dict):
+        return
+    for name, text in files.items():
+        if not (isinstance(name, str) and isinstance(text, str)):
+            continue
+        path = cell_dir / name
+        temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(temp, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+
+def _remove_snapshot(cell_dir: Path, files: dict[str, str]) -> None:
+    """Remove each of ``files`` (`_job_snapshot_files`) from ``cell_dir``
+    that still holds its text, then its folder if that leaves it empty: the
+    snapshot a refused job's ``run_job`` wrote in the sweep's own dir, where
+    no cell's belongs. A file another job wrote since holds other text, and
+    stays. Best effort."""
+    paths = [cell_dir / name for name in files]
+    for path, text in zip(paths, files.values(), strict=True):
+        with contextlib.suppress(OSError, ValueError):
+            if path.read_text(encoding="utf-8") == text:
+                path.unlink()
+    for folder in {path.parent for path in paths}:
+        with contextlib.suppress(OSError):
+            folder.rmdir()
+
+
 def _claim_cell_dir(
-    cell_dir: Path, run_id: str, num: int, overrides: list[str] | None
+    cell_dir: Path,
+    run_id: str,
+    num: int,
+    overrides: list[str] | None,
+    snapshot: dict[str, str] | None = None,
 ) -> str | None:
     """Claim ``cell_dir`` for job ``num`` of run ``run_id``, whose overrides
-    are ``overrides``: None where the job may run its cell there, else why
-    it may not.
+    are ``overrides`` and whose snapshot Hydra wrote as ``snapshot``
+    (`_job_snapshot_files`): None where the job may run its cell there,
+    else why it may not.
 
     run() refuses a sweep that would give two cells one dir before it
     launches (`_refuse_cells_sharing_a_dir`), where it can tell where each
     job will run: under Hydra's basic sweeper, from a subdir that resolves
     alike there and in the job. This is for the rest (a sweeper that picks
-    its jobs as it runs, a subdir read from a clock or from the scheduler's
-    job id, which the cells of one job share under ``cells_per_job``, a
-    file system that takes two names for one beyond case), before anything
-    of the cell is written in the dir. Hydra has written the job's own
-    snapshot there by then; the records and results of the cell that
-    claimed the dir first stay whole, and the job that comes second is not
-    run, saying which cells share the dir.
+    its jobs as it runs; a subdir read from a clock; a launcher that runs
+    each job in a process of its own, where a subdir may read that process:
+    the scheduler's job id, which the cells of one job share under
+    ``cells_per_job``, or its environment; a file system that takes two
+    names for one beyond case), before anything of the cell is written in
+    the dir. The records and results of the cell that claimed the dir first
+    stay whole, and the job that comes second is not run, saying which
+    cells share the dir.
+
+    Hydra's ``run_job`` writes each job's snapshot (``.hydra/``) into its
+    dir before the job's task runs, so before any claim: the second job's
+    over the first's. So the claim holds its job's snapshot, the job that
+    holds it writes that snapshot again once it has claimed the dir, and a
+    job refused it writes the holder's snapshot back, from the claim,
+    before it returns. Each of these writes replaces a whole file
+    (`_write_snapshot`), and Hydra writes a job's snapshot before the job
+    claims, so in every order the jobs can run in, the last snapshot
+    written is the holder's.
 
     The claim is a file named after the run, made only where none is
     (``O_EXCL``, atomic on a local file system and on NFS from v3), holding
@@ -4294,10 +4377,11 @@ def _claim_cell_dir(
 
     The dir must not be the sweep's own either: a subdir that resolves to
     nothing, or to ``a/..``, put the cell there, where a multirun.yaml
-    naming the run is."""
+    naming the run is. The snapshot the job wrote there is removed."""
     from ._hydra import YamlReadError
     from ._hydra_yaml import hydra_run_stamp
 
+    snapshot = snapshot or {}
     record = multirun_path(cell_dir)
     if record.is_file():
         try:
@@ -4305,6 +4389,7 @@ def _claim_cell_dir(
         except (OSError, YamlReadError):
             stamp = None  # names no run it can be told by
         if stamp == run_id:
+            _remove_snapshot(cell_dir, snapshot)
             return (
                 f"job {num} ({' '.join(overrides or [])}) would run its cell in "
                 f"the sweep's own dir {str(cell_dir)!r}: hydra.sweep.subdir "
@@ -4317,6 +4402,8 @@ def _claim_cell_dir(
     except FileExistsError:
         claim = _read_claim(path)
         if claim is None or claim.get("num") != num:
+            if claim is not None:
+                _write_snapshot(cell_dir, claim.get("snapshot"))
             other = (
                 f"job {claim.get('num')} ({' '.join(claim.get('overrides') or [])})"
                 if claim is not None
@@ -4336,13 +4423,21 @@ def _claim_cell_dir(
     else:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"num": num, "overrides": overrides}) + "\n")
+                f.write(
+                    json.dumps(
+                        {"num": num, "overrides": overrides, "snapshot": snapshot}
+                    )
+                    + "\n"
+                )
         except OSError:
             # A claim left half written would refuse this job's own
             # requeue: none, rather.
             with contextlib.suppress(OSError):
                 path.unlink()
             return None
+    # This job holds the dir (its requeue, or another task of its job, as
+    # well): its snapshot over any other job's of the run, written since.
+    _write_snapshot(cell_dir, snapshot)
     try:
         with os.scandir(cell_dir) as entries:
             stale = [
@@ -5867,11 +5962,18 @@ class _TaskRunner:
         job_id = _current_job_id()
         # The cell's dir is this job's alone in its run, claimed before
         # anything of the cell is written there (`_claim_cell_dir`). A job
-        # refused it writes nothing there, not even its failure: the dir
-        # holds the other cell's records.
+        # refused it writes nothing of its own there, not even its failure,
+        # and puts back the snapshot Hydra wrote its own over: the dir holds
+        # the other cell's records. Its snapshot is made from `cfg` as
+        # `run_job` passed it: nothing above changes it (`resolved_config`
+        # only reads it).
         if job_num is not None and self.run_id is not None:
             taken = _claim_cell_dir(
-                Path.cwd(), self.run_id, job_num, _current_job_overrides()
+                Path.cwd(),
+                self.run_id,
+                job_num,
+                _current_job_overrides(),
+                _job_snapshot_files(cfg),
             )
             if taken is not None:
                 if self.on_error == "nan":

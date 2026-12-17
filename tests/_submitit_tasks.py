@@ -403,9 +403,9 @@ RAISE_BEFORE_START = (
 def _shared_die(num, job_id):
     """A `hydra.sweep.subdir` resolver naming the job's id, ``job_<id>``, as
     ``job_${hydra.job.id}`` does: the cells of one submitit job
-    (`cells_per_job`) share its dir, while run()'s check of the layout
-    before the launch, which numbers each job's id as Hydra's basic launcher
-    does, sees a dir per cell. Inside a job, for a cell whose number is in
+    (`cells_per_job`) share its dir, which run() cannot tell before the
+    launch (a resolver of the user's may read the job's process), so the
+    jobs' claims tell it. Inside a job, for a cell whose number is in
     `MUSHIN_TEST_SHARED_DIE`, it ends the process first, before the cell's
     runner starts."""
     doomed = os.environ.get("MUSHIN_TEST_SHARED_DIE", "").split(",")
@@ -418,6 +418,20 @@ OmegaConf.register_new_resolver("mushin_test_shared_die", _shared_die, replace=T
 SHARED_DIE = (
     "hydra.sweep.subdir='${mushin_test_shared_die:${hydra.job.num},${hydra.job.id}}'"
 )
+
+
+def _per_process(num):
+    """A `hydra.sweep.subdir` resolver reading the process it runs in, as
+    ``${oc.env:SLURM_ARRAY_TASK_ID,0}`` does: ``driver`` in the driver, so
+    every cell there, and ``cell_<num>`` inside a submitit job, a dir per
+    cell."""
+    if os.environ.get("SUBMITIT_EXECUTOR"):
+        return f"cell_{num}"
+    return "driver"
+
+
+OmegaConf.register_new_resolver("mushin_test_per_process", _per_process, replace=True)
+PER_PROCESS = "hydra.sweep.subdir='${mushin_test_per_process:${hydra.job.num}}'"
 
 
 @mushin.sweep
