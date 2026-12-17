@@ -1595,6 +1595,50 @@ def test_instantiate_takes_a_dataclass_config_holding_an_object():
     assert _hydra.instantiate(_HoldsConfig(value=held)).value is held
 
 
+def test_instantiate_takes_a_plain_container_holding_an_object():
+    """A plain list or dict holding a function, a target's argument among
+    them, is built on Hydra 1.4 as Hydra 1.3 built it: 1.4 refuses one
+    (``UnsupportedValueType``) unless it allows objects, so a task's default
+    of a list of functions failed there. A target given as an object is
+    still built."""
+    from omegaconf import OmegaConf
+
+    def held():
+        return None
+
+    assert OmegaConf.to_object(_hydra.instantiate([1, held])) == [1, held]
+    assert OmegaConf.to_object(_hydra.instantiate({"a": [held]})) == {"a": [held]}
+    target = f"{__name__}.Holds"
+    assert _hydra.instantiate({"_target_": target, "value": [held]}).value == [held]
+    assert _hydra.instantiate({"_target_": Holds, "value": held}).value is held
+    (built, same) = _hydra.instantiate([{"_target_": target, "value": 1}, held])
+    assert built.value == 1 and same is held
+
+
+@dataclasses.dataclass
+class _Model:
+    """A dataclass a config names as its target."""
+
+    width: int = 1
+
+    @dataclasses.dataclass
+    class Part:
+        depth: int = 0
+
+
+def test_instantiate_builds_a_dataclass_target_of_a_plain_container():
+    """A dataclass given as a plain container's ``_target_``, at the top or
+    nested in a list or dict, or one nested in a class, is built as Hydra
+    builds it, from its import path: written into the config as it was, it
+    became a structured node, which Hydra refused as no callable."""
+    from omegaconf import OmegaConf
+
+    assert _hydra.instantiate({"_target_": _Model, "width": 32}) == _Model(32)
+    assert _hydra.instantiate({"_target_": _Model.Part, "depth": 5}) == _Model.Part(5)
+    nested = _hydra.instantiate([{"m": {"_target_": _Model, "width": 3}}])
+    assert OmegaConf.to_object(nested) == [{"m": _Model(3)}]
+
+
 def test_instantiate_shows_no_warning_without_a_whitelist():
     """On Hydra 1.4, Hydra warns of each target instantiated under no
     whitelist; the config is the caller's code, as hydra-zen treats it, so

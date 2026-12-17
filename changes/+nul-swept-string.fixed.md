@@ -1,0 +1,1 @@
+`run()` refuses, before launch, a swept string that ends in a NUL character (`"a\x00"`), naming it: numpy, which xarray reads labels through, drops trailing NUL characters, so the cell was labelled `"a"`, a label another value may have, and `ds.sel` could not find it by its own value.

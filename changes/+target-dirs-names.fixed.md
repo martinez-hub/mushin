@@ -1,0 +1,1 @@
+`to_xarray` of a `target_job_dirs` sweep names a target cell's swept parameter `job_dir.<name>` when the dataset already has a metric, coordinate or dimension named `<name>` (a seed swept in both sweeps), rather than replacing it with the target cells' values.

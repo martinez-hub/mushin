@@ -1,0 +1,1 @@
+`to_xarray` builds the dataset of a `target_job_dirs` sweep whose target cells swept None beside other values (`max_depth=[None, 3]`), where it raised numpy's `TypeError` from comparing None with them, and a list the target cells all took alike is no longer a coordinate unless `non_multirun_params_as_singleton_dims=True`, as a fixed value of the sweep's own is not.

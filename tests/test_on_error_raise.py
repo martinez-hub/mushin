@@ -11,14 +11,22 @@ import pytest
 
 from mushin import MultiRunMetricsWorkflow, multirun
 
+# The cells the task ran and the ones it fails, set by `_workflow`. Module
+# state, not values the task closes over: a task's fingerprint covers those,
+# as they are when the run starts, so a resume after `fail` lost a cell would
+# take the task for another and run every cell again.
+_STATE: dict = {}
+
 
 def _workflow(ran, fail):
+    _STATE.update(ran=ran, fail=fail)
+
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(x):
-            ran.append(x)
-            if x in fail:
-                fail.discard(x)
+            _STATE["ran"].append(x)
+            if x in _STATE["fail"]:
+                _STATE["fail"].discard(x)
                 raise RuntimeError(f"cell {x} failed")
             return dict(v=float(x))
 

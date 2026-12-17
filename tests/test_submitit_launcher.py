@@ -1113,17 +1113,20 @@ def _strictly(runner, cwd, chash):
     [
         (dict(config_hash="c"), "c", None, None, True),
         (dict(config_hash="c"), None, None, None, False),  # cannot resolve it
-        (dict(), None, None, None, True),  # a sweep from before the fingerprint
+        (dict(), "c", None, None, True),  # a sweep from before the fingerprint
+        # One from before it is no more this config's than another, when this
+        # config has none (cannot be resolved, or holds what has no text).
+        (dict(), None, None, None, False),
         (dict(config_hash="c"), "d", None, None, False),  # changed
-        (dict(code_hash="x"), None, "x", None, True),
-        (dict(code_hash="x"), None, None, None, False),  # cannot take it
-        (dict(code_hash="x"), None, "y", None, False),  # changed
-        (dict(code_deps=_A), None, None, _AB, True),
-        (dict(code_deps=_AB), None, None, _AB, True),
-        (dict(code_deps=_AB), None, None, _A, False),  # a file only the job reaches
-        (dict(code_deps=_A), None, None, None, False),  # cannot compare
-        (dict(code_deps=_A), None, None, {"code": {"pkg/a.py": "9"}}, False),
-        (dict(code_deps="garbled"), None, None, _A, False),  # not comparable
+        (dict(code_hash="x"), "c", "x", None, True),
+        (dict(code_hash="x"), "c", None, None, False),  # cannot take it
+        (dict(code_hash="x"), "c", "y", None, False),  # changed
+        (dict(code_deps=_A), "c", None, _AB, True),
+        (dict(code_deps=_AB), "c", None, _AB, True),
+        (dict(code_deps=_AB), "c", None, _A, False),  # a file only the job reaches
+        (dict(code_deps=_A), "c", None, None, False),  # cannot compare
+        (dict(code_deps=_A), "c", None, {"code": {"pkg/a.py": "9"}}, False),
+        (dict(code_deps="garbled"), "c", None, _A, False),  # not comparable
     ],
 )
 def test_the_driver_reuses_only_what_it_can_judge_as_the_job_would(
@@ -1153,7 +1156,7 @@ def test_a_reused_cell_from_before_the_field_takes_the_drivers_record(
     """A prior record with no project-code record takes the driver's, as it
     takes the job's: a later resume then compares every file it names."""
     runner = _resuming_runner(tmp_path, monkeypatch, dict(), deps=_AB)
-    value, written = _strictly(runner, tmp_path / "1", None)
+    value, written = _strictly(runner, tmp_path / "1", "c")
     assert value == {"v": 1.0}
     assert written[-1]["status"] == "completed"
     assert written[-1]["code_deps"] == _AB

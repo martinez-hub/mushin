@@ -810,3 +810,35 @@ def test_a_later_record_of_a_cell_never_replaces_its_set_aside_entry(
         wf.run(x=multirun([1, 2]), lr=0.1, working_dir=str(wd), resume=True)
     assert _CALLS == []
     assert wf.to_xarray()["v"].values.tolist() == [0.1 + 1 / 100, 0.1 + 2 / 100]
+
+
+class _ByType(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        _CALLS.append(x)
+        return dict(v=100.0 if isinstance(x, str) else 1.0)
+
+
+def test_a_cell_of_another_type_with_the_same_key_does_not_claim_an_entry(
+    tmp_path,
+):
+    """A resume over ``x="1"``, ``"2"`` takes the dirs of the earlier cells
+    ``x=1``, ``2``, whose results it set aside. Those entries stay, though
+    the two cells share a key (``x=1``), and a later resume over the ints
+    reuses them rather than compute them again.
+
+    Regression: an entry counted as claimed by any cell recorded completed
+    under its key, so the strings' records let the ints' results go, the
+    only copies of them."""
+    wd = _fresh(tmp_path)
+    sweep = dict(working_dir=str(wd))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ByType().run(x=multirun([1, 2]), **sweep)
+        _ByType().run(x=multirun(["1", "2"]), resume=True, **sweep)
+        assert len(sum(_sweep_io.unclaimed_displaced(wd).values(), [])) == 2
+        _CALLS.clear()
+        wf = _ByType()
+        wf.run(x=multirun([1, 2]), resume=True, **sweep)
+    assert _CALLS == []
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 1.0]

@@ -489,7 +489,14 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
 
     A dataclass config (a type or an instance, as ``builds`` makes) becomes
     a structured config that may hold any object: Hydra 1.4 stopped allowing
-    objects in one by default (hydra-zen#911). On Hydra 1.4, which checks
+    objects in one by default (hydra-zen#911). So does a plain dict or list,
+    as Hydra 1.3 built one: Hydra 1.4 refuses one holding an object (a
+    function, an instance) the way it refuses such a dataclass, so a task
+    whose default is a list of functions ran on 1.3 and failed on 1.4. Each
+    ``_target_`` in it given as an object is first written as its import
+    path, as both Hydras write it before they build the config
+    (`_targets_as_paths`): built as it is, a dataclass target would become a
+    config itself, not a callable. On Hydra 1.4, which checks
     each target against an execution whitelist and warns of one
     instantiated under none (Hydra 1.5 refuses it), the whitelist active
     here (``hydra.utils.execution_whitelist``; in a job, the one the caller
@@ -513,7 +520,40 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
         from omegaconf import OmegaConf
 
         config = OmegaConf.structured(config, flags={"allow_objects": True})
+    elif isinstance(config, (dict, list)):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.create(
+            _targets_as_paths(config), flags={"allow_objects": True}
+        )
     return hydra.utils.instantiate(config, *args, **kwargs)
+
+
+def _targets_as_paths(value: Any) -> Any:
+    """``value``, a plain dict or list, with each ``_target_`` in a plain
+    dict, at any depth through plain dicts and lists, that is a callable
+    written as its import path (``module.qualname``), and every other value
+    as it is.
+
+    Hydra 1.3 and 1.4 rewrite a plain container's targets this way before
+    they build the container into a config (``_convert_target_to_string``),
+    and `instantiate` now builds the config itself, allowing objects, so it
+    rewrites them first: a dataclass target, built into a config as it is,
+    becomes a structured node, and Hydra refuses it as no callable. A
+    dataclass instance in the container is a config of its own, which
+    neither Hydra looks into here, so neither does this."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                f"{item.__module__}.{item.__qualname__}"
+                if key == "_target_" and callable(item)
+                else _targets_as_paths(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_targets_as_paths(item) for item in value]
+    return value
 
 
 def resolve_in_place(cfg: Any) -> None:
