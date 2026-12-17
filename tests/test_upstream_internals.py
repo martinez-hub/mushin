@@ -1894,6 +1894,27 @@ def test_a_hydra_call_in_the_record_reads_the_record_too(monkeypatch, inside_an_
     assert record["hydra"]["run"]["dir"] == "${hydra:runtime.cwd}/runs"
 
 
+def test_a_hydra_call_in_a_tuple_reads_the_record():
+    """A ``${hydra:...}`` in a tuple, nested in a dict or holding a list,
+    reads the job's record like any other: on OmegaConf 2.4 a tuple stays
+    a TupleConfig, which refuses item assignment, where 2.3 makes it a
+    list.
+
+    Regression (Codex review of #566): the renaming walked only dicts and
+    lists, so a call in a TupleConfig read the process's HydraConfig."""
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {"d": {"t": (1, "${hydra:job.num}")}, "u": ("x", ["${hydra:job.num}"])}
+    )
+    with _hydra.read_as_job(cfg, _A_JOBS_RECORD) as job:
+        assert list(job.d.t) == [1, 7]
+        assert list(job.u[1]) == [7]
+    written = OmegaConf.to_container(cfg, resolve=False)
+    assert list(written["d"]["t"]) == [1, "${hydra:job.num}"]
+    assert written["u"][1] == ["${hydra:job.num}"]
+
+
 @pytest.mark.parametrize("text", ["\\${hydra:job.num}", "${hydra.job}", "plain", 1])
 def test_a_config_that_calls_no_hydra_resolver_is_read_as_it_is(text):
     """An escaped ``\\${hydra:...}`` is text, and a ``${hydra.job}`` a key:

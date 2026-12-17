@@ -348,7 +348,8 @@ def _hydra_calls_renamed(cfg: Any) -> Any:
         path, node = stack.pop()
         items = node.items() if isinstance(node, dict) else enumerate(node)
         for key, value in items:
-            if isinstance(value, (dict, list)):
+            # A tuple too: OmegaConf 2.4's TupleConfig gives one back.
+            if isinstance(value, (dict, list, tuple)):
                 stack.append(([*path, key], value))
             elif isinstance(value, str):
                 renamed = _renamed_hydra_calls(value)
