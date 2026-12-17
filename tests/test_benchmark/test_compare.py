@@ -549,3 +549,82 @@ def test_compare_takes_data_whose_passes_give_the_same_items():
         metrics={"spy": spy},
     )
     assert len(spy.seen) == 4  # two batches for each model
+
+
+def _huge_sparse(value):
+    """A sparse batch of a trillion columns, whose dense form (8 TB) cannot
+    be allocated, with two entries, the second ``value``."""
+    return torch.sparse_coo_tensor(
+        torch.tensor([[0, 1], [5, 10**11]]),
+        torch.tensor([1.0, value]),
+        (2, 10**12),
+        check_invariants=True,
+    )
+
+
+def test_compare_checks_sparse_batches_by_their_entries():
+    """A sparse batch (a bag of words over a large vocabulary) reaches the
+    model as it is, and the check that every pass gives the same batches
+    reads its indices and values, never its dense form, so a batch whose
+    dense form would not fit in memory is checked as cheaply as its
+    entries. Two copies of one model score the same on sparse_coo and
+    sparse_csr batches, and a pass whose sparse batch differs is refused.
+
+    Regression: a review of the check found that it densified each sparse
+    batch (a float32 batch of 128 rows by a million columns took 512 MB to
+    fingerprint), which could run out of memory where `compare` had run."""
+    import numpy as np
+
+    from mushin.benchmark.compare import _SamePasses
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(48, 4, generator=g)
+    x[x < 0.5] = 0
+    y = torch.randint(0, 3, (48,), generator=g)
+    model = torch.nn.Linear(4, 3)
+    for sparse in (torch.Tensor.to_sparse, torch.Tensor.to_sparse_csr):
+        data = [(sparse(x[i : i + 16]), y[i : i + 16]) for i in range(0, 48, 16)]
+        result = compare(
+            {"a": [model, model], "b": [model, model]}, data, num_classes=3
+        )
+        scores = result.data["accuracy"]
+        assert np.array_equal(scores.sel({"method": "a"}), scores.sel({"method": "b"}))
+
+    passes = _SamePasses([_huge_sparse(2.0)])
+    assert len(list(passes.of("model 0"))) == 1
+    assert len(list(passes.of("model 1"))) == 1  # the same batch: taken
+    passes.data = [_huge_sparse(3.0)]
+    with pytest.raises(ValueError, match=r"its batch 0 differs"):
+        list(passes.of("model 2"))
+
+
+@pytest.mark.parametrize("layout", [torch.strided, torch.jagged])
+def test_compare_checks_nested_tensor_batches_by_their_parts(layout):
+    """A batch of sequences of other lengths given as a nested tensor has
+    no one shape or byte view; the check reads each of its sequences, so a
+    pass that gives the same batch is taken and one whose batch differs in
+    any sequence is refused.
+
+    Regression: the check read every tensor's shape, which a nested
+    tensor of the strided layout does not have, and densified any other
+    layout, which a jagged one does not support, so a nested batch raised
+    where `compare` had taken it."""
+    import warnings
+
+    from mushin.benchmark.compare import _SamePasses
+
+    def batch(last):
+        with warnings.catch_warnings():
+            # torch warns that its strided nested tensors are a prototype.
+            warnings.simplefilter("ignore", UserWarning)
+            return torch.nested.nested_tensor(
+                [torch.ones(2), torch.full((3,), last)], layout=layout
+            )
+
+    passes = _SamePasses([batch(0.0)])
+    assert len(list(passes.of("model 0"))) == 1
+    passes.data = [batch(0.0)]
+    assert len(list(passes.of("model 1"))) == 1  # the same batch: taken
+    passes.data = [batch(1.0)]
+    with pytest.raises(ValueError, match=r"its batch 0 differs"):
+        list(passes.of("model 2"))

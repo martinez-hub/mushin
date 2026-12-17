@@ -16,15 +16,46 @@ from ._result import BenchmarkResult
 from ._stats import _check_alpha, _check_correction, _check_test, compare_methods
 from ._tasks import Task, get_task
 
+# The parts of a compressed sparse tensor, by its layout: its compressed
+# and its plain indices (its values are fed after them).
+_COMPRESSED_INDICES = {
+    torch.sparse_csr: ("crow_indices", "col_indices"),
+    torch.sparse_bsr: ("crow_indices", "col_indices"),
+    torch.sparse_csc: ("ccol_indices", "row_indices"),
+    torch.sparse_bsc: ("ccol_indices", "row_indices"),
+}
+
 
 def _feed(digest, obj) -> None:
     """Add ``obj``, a batch or a part of one, to ``digest``: a tensor or
-    array by its dtype, shape and bytes, a mapping or sequence by its parts,
+    array by its dtype, shape and bytes, a sparse tensor by its indices and
+    values, a nested tensor by its parts, a mapping or sequence by its parts,
     a plain value by its ``repr``, and anything else by its type alone (its
     ``repr`` may name its address, which differs on every pass)."""
     if isinstance(obj, torch.Tensor):
         t = obj.detach()
-        if t.layout != torch.strided:
+        if t.is_nested:
+            # A nested tensor (sequences of other lengths) has no one shape
+            # or byte view to read; its parts each have theirs.
+            digest.update(f"N{t.layout}".encode())
+            _feed(digest, t.unbind())
+            return
+        if t.layout == torch.sparse_coo or t.layout in _COMPRESSED_INDICES:
+            # By its indices and values, never its dense form, which can be
+            # far larger than the batch (a bag of words over a vocabulary of
+            # a million columns): the model takes the sparse batch as it is.
+            # A sparse_coo tensor is coalesced first, so one tensor gives one
+            # fingerprint whatever order its entries were given in.
+            if t.layout == torch.sparse_coo:
+                t = t.coalesce()
+                parts = (t.indices(), t.values())
+            else:
+                compressed, plain = _COMPRESSED_INDICES[t.layout]
+                parts = (getattr(t, compressed)(), getattr(t, plain)(), t.values())
+            digest.update(f"S{t.layout}{t.dtype}{tuple(t.shape)}".encode())
+            _feed(digest, parts)
+            return
+        if t.layout != torch.strided:  # another layout (mkldnn): dense anyway
             t = t.to_dense()
         t = t.cpu().contiguous()
         digest.update(f"T{t.dtype}{tuple(t.shape)}".encode())
