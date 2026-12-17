@@ -1,0 +1,1 @@
+The `image_quality` battery builds its LPIPS metric under torch 2.16 again. torch 2.16 refuses to read the network weights torchmetrics ships (an older file format) under `torch.load`'s default `weights_only=True`, so building the battery raised `UnpicklingError`; mushin now reads those shipped weights itself.
