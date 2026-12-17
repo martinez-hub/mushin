@@ -469,3 +469,232 @@ def test_study_names_what_it_cannot_fingerprint():
     assert blind == ["builtin"] and identities["builtin"] == "?"
     assert list(uncovered) == ["object"]
     assert "functools.partial binds" in uncovered["object"][0]
+
+
+# --------------------------------------------------------------------------
+# The values a task closes over: a task a factory makes.
+
+_RAN: list = []
+
+
+def _make_task(scale):
+    def task(x):
+        _RAN.append(x)
+        return dict(v=float(x) * scale)
+
+    return task
+
+
+def _make_nested(scale):
+    """A task closing over a helper that closes over ``scale``."""
+
+    def helper(x):
+        return float(x) * scale
+
+    def task(x):
+        _RAN.append(x)
+        return dict(v=helper(x))
+
+    return task
+
+
+_hashable = st.recursive(
+    _scalars,
+    lambda c: st.lists(c, max_size=3).map(tuple) | st.frozensets(st.integers(-3, 3)),
+    max_leaves=4,
+)
+
+
+@_SETTINGS
+@given(one=_hashable, other=_hashable, nested=st.booleans())
+@example(one=1, other=1000, nested=False)  # the reported case
+@example(one=1, other=True, nested=True)
+def test_a_closures_fingerprint_tells_its_values_apart(one, other, nested):
+    """Two tasks a factory makes have one fingerprint exactly when the
+    values they close over (directly, or through a function they close
+    over) are the same, and none of them warns: each such value has a
+    faithful text.
+
+    Regression: a task's fingerprint was its source's alone, the same for
+    every value a factory closed it over, so `make_task(1000)` was taken for
+    `make_task(1)`, by a resume and through a shared ``cache_dir``."""
+    make = _make_nested if nested else _make_task
+    (first, said), (second, said_too) = (
+        _caught(code_fingerprint, make(one)),
+        _caught(code_fingerprint, make(other)),
+    )
+    assert said == said_too == []
+    assert first is not None and second is not None
+    assert (first == second) == _same(one, other)
+    assert first == code_fingerprint(make(one))  # the same in every call
+    assert _resume.partial_task_cacheable(make(one))
+
+
+def test_a_closure_over_a_module_a_class_or_itself_is_covered():
+    """A module, a class and a function that calls itself, closed over, are
+    covered by name and source, with no warning: the walk ends at the
+    function whose closure it is writing."""
+    import json as module
+
+    class Model:
+        pass
+
+    def outer():
+        def fact(n):
+            return 1 if n <= 1 else n * fact(n - 1)
+
+        def task(x):
+            return dict(v=float(fact(x)), m=module.dumps(Model.__name__))
+
+        return task
+
+    fp, said = _caught(code_fingerprint, outer())
+    assert fp is not None and said == []
+    assert fp == code_fingerprint(outer())
+    assert _resume.partial_task_cacheable(outer())
+
+    def through_a_partial(scale):
+        # A partial of the function the partial's function closes over.
+        again = None
+
+        def task(x):
+            return dict(v=float(again(x - 1)["v"] * scale if x else 1))
+
+        again = functools.partial(task)
+        return again
+
+    fp, said = _caught(code_fingerprint, through_a_partial(2))
+    assert fp is not None and said == []
+    assert fp == code_fingerprint(through_a_partial(2))
+    assert fp != code_fingerprint(through_a_partial(3))
+
+
+@pytest.mark.parametrize(
+    "one, other",
+    [([64, 128], [64, 256]), ({"lr": 0.1}, {"lr": 0.2}), ({1, 2}, {1, 3})],
+    ids=["list", "dict", "set"],
+)
+def test_a_closure_over_a_container_is_told_apart_by_its_items(one, other):
+    """A list, dict or set a task closes over is compared by its items, as
+    a partial's bound one is, as they are when the run starts."""
+    first, said = _caught(code_fingerprint, _make_task(one))
+    assert said == [] and first == code_fingerprint(_make_task(type(one)(one)))
+    assert first != code_fingerprint(_make_task(other))
+
+
+def test_a_closure_over_a_value_it_cannot_compare_is_warned_about():
+    """A value a task closes over that has no faithful text (an object of a
+    class of yours) is named in a warning, and the task does not use
+    ``cache_dir``, as a partial does not: another task closing over other
+    such data would share its entries."""
+    task = _make_task(object())
+    fp, said = _caught(code_fingerprint, task)
+    assert fp is not None
+    assert len(said) == 1 and "'scale'" in said[0], said
+    assert "cache_dir is not used" in said[0]
+    assert not _resume.partial_task_cacheable(task)
+
+
+class _Small(MultiRunMetricsWorkflow):
+    task = staticmethod(_make_task(1))
+
+
+class _Big(MultiRunMetricsWorkflow):
+    task = staticmethod(_make_task(1000))
+
+
+def test_a_task_a_factory_makes_is_not_taken_for_another(tmp_path):
+    """Two workflows whose tasks one factory made over other values share
+    no ``cache_dir`` entry, and a resume of one's sweep under the other runs
+    its cells, with a warning; under the same one it reuses them."""
+    cache = str(tmp_path / "cache")
+    _RAN.clear()
+    _caught(_Small().run, x=multirun([1, 2]), working_dir=str(tmp_path / "s"))
+    _caught(
+        _Small().run,
+        x=multirun([1, 2]),
+        working_dir=str(tmp_path / "c"),
+        cache_dir=cache,
+    )
+    big = _Big()
+    _caught(
+        big.run, x=multirun([1, 2]), working_dir=str(tmp_path / "b"), cache_dir=cache
+    )
+    assert _RAN == [1, 2, 1, 2, 1, 2]
+    assert big.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+
+    _RAN.clear()
+    resumed = _Big()
+    _, said = _caught(
+        resumed.run,
+        x=multirun([1, 2]),
+        working_dir=str(tmp_path / "s"),
+        resume=True,
+    )
+    assert _RAN == [1, 2]
+    assert any("different task code" in m for m in said), said
+    assert resumed.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+    _RAN.clear()
+    _, said = _caught(
+        _Big().run,
+        x=multirun([1, 2]),
+        working_dir=str(tmp_path / "s"),
+        resume=True,
+    )
+    assert _RAN == [] and said == []
+
+
+# --------------------------------------------------------------------------
+# A task with no source (a script piped to python, python -c, exec).
+
+
+def _sourceless(body: str):
+    """A task defined by ``exec``, as a script piped to ``python -`` defines
+    one: no file holds its source."""
+    namespace = {"__name__": __name__, "_RAN": _RAN}
+    # The point: code no file holds.
+    exec(
+        f"def task(x):\n    _RAN.append(x)\n    return dict(v=float({body}))\n",
+        namespace,
+    )
+    return namespace["task"]
+
+
+def _with_file_task(x):
+    _RAN.append(x)
+    return dict(v=float(x * 10))
+
+
+def test_a_task_with_no_source_is_warned_about():
+    """Regression: a task with no source had no fingerprint, and nothing
+    said so: a resume after editing it reused its cells in silence."""
+    fp, said = _caught(code_fingerprint, _sourceless("x * 10"))
+    assert fp is None
+    assert len(said) == 1 and "no source of the task" in said[0], said
+    assert "cache_dir is not used" in said[0]
+
+
+@pytest.mark.parametrize("first", ["file", "no source"])
+def test_a_resume_of_a_task_with_no_source(tmp_path, first):
+    """A resume whose task has no source cannot check a cell recorded under
+    a fingerprint of the task's code: it runs the cell, with a warning. A
+    cell recorded with none either is reused, as the run's warning says it
+    will be (an edit to such a task cannot be seen).
+
+    Regression: either was reused in silence, after the task was edited
+    (x * 10 to x * 1000), its old result returned as the new task's."""
+    wd = str(tmp_path / "s")
+    task = _with_file_task if first == "file" else _sourceless("x * 10")
+    _RAN.clear()
+    _caught(_workflow(task).run, x=multirun([1, 2]), working_dir=wd)
+    _RAN.clear()
+    wf = _workflow(_sourceless("x * 1000"))
+    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=wd, resume=True)
+    assert any("no source of the task" in m for m in said), said
+    if first == "file":
+        assert _RAN == [1, 2]
+        assert wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+        assert sum("runs instead of being reused" in m for m in said) == 2, said
+    else:
+        assert _RAN == []
+        assert wf.to_xarray()["v"].values.tolist() == [10.0, 20.0]

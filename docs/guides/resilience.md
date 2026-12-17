@@ -237,7 +237,16 @@ extending the grid and resuming reuses the completed cells. The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
 its cells run again (a value mushin cannot compare faithfully, such as an
-object of a class of yours, is named in a warning instead). If you edit a
+object of a class of yours, is named in a warning instead, and `cache_dir=`
+is not used). So are the values a task closes over, as one a factory makes
+does (`make_task(1000)` and `make_task(1)` share their source): each is
+compared as a `partial`'s arguments are, as it is when the run starts, a
+module by its name and a function by its own code. A task whose source no
+file holds (a script piped to `python`, `python -c`, a function `exec`
+made) has no code fingerprint: mushin warns when the run starts, a resume
+does not see an edit to it and reuses the cells a run of it computed, and
+`cache_dir=` is not used; cells a run of a task with source recorded run
+again instead. Define the task in a file to have its edits seen. If you edit a
 module and resume in the same Python process without reloading it, the old
 code still runs: reload it (or restart) first. The
 script rule follows names, so a statement that changes an object in place
@@ -246,6 +255,11 @@ definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
 
+The config's fingerprint tells apart values that read alike as text: an
+int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from
+`"true"`, and a path, an enum member or bytes from a string. A config value
+mushin cannot compare faithfully (an object of a class of yours) leaves the
+config with no fingerprint, and its cells run again as below.
 If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
 is unset, say), no completed cell can be checked against it, so each runs
 again, with a warning saying so, rather than return a result its config cannot
@@ -258,7 +272,13 @@ config's, the task code's or the project code's) has nothing to compare that
 one with, so a resume reuses its result unchecked against it, with a warning
 naming what the record lacked. The record then carries this run's
 fingerprints: a later resume under the same config and code reuses the cell
-without a word, and one under another runs it.
+without a word, and one under another runs it. A record mushin 0.22.1 or
+earlier wrote runs its cell again, once, where that mushin's fingerprint
+could not tell this cell's computation from another: a config with a key or
+value of a type JSON lacks (an int or enum key, a path, bytes; a warning
+says so), a task that closes over values (as an edit to the task), and, for
+a run on Python 3.12.0 to 3.12.4, a project file holding an f-string with a
+nested format spec (`f"{x:>{width}}"`, as an edit to that file).
 
 In a notebook, what counts is the definitions the task's code reaches by name
 in the kernel when the run starts: each function and class defined in a cell,
@@ -270,8 +290,8 @@ Python 3.13 and earlier, an annotation that is not a string holds the class
 its name meant when its cell ran, so after editing such a class, re-run the
 cell that annotates with it too (the task's, or the dataclass's). Re-run
 the edited cell, then resume, and the cells re-run with a warning naming it
-(`helper (notebook)`). No value is compared: not a number, a string or a dict
-config. A value is only safe to compare
+(`helper (notebook)`). No value the notebook holds is compared: not a
+number, a string or a dict config. A value is only safe to compare
 when every writer of it is known, and in a notebook a writer can sit anywhere
 a value can. So pass a value the results depend on (a model name, a scale) to
 the task as a swept parameter, or use a new `working_dir` after editing one. A

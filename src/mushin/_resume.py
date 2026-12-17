@@ -513,28 +513,105 @@ def config_fingerprint(cfg) -> str | None:
 
 def resolved_config_hash(data) -> str | None:
     """``config_fingerprint`` of a config ``resolved_config`` returned, or
-    None for an `Unresolved` one, or one that cannot be serialized
-    (`resolved_config_error`)."""
+    None for an `Unresolved` one, or one holding a value that cannot be
+    written faithfully (`resolved_config_error`)."""
     if isinstance(data, Unresolved):
         return None
     try:
-        payload = json.dumps(data, sort_keys=True, default=str)
+        payload = _config_payload(data)
     except Exception:  # noqa: BLE001 - no fingerprint; resolved_config_error says why
         return None
     return _short_hash(payload.encode())
 
 
 def resolved_config_error(data) -> BaseException | None:
-    """What serializing a resolved config for its fingerprint raises (keys
-    of mixed types that cannot be sorted, a structure nested too deep), or
-    None; asked only of one with no fingerprint, to name the reason."""
+    """What writing a resolved config for its fingerprint raises (a value
+    with no faithful text, a structure nested too deep), or None; asked only
+    of one with no fingerprint, to name the reason."""
     if isinstance(data, Unresolved):
         return data.error
     try:
-        json.dumps(data, sort_keys=True, default=str)
+        _config_payload(data)
+    except _Unrepresented as why:
+        return TypeError(f"it holds {why}, which mushin cannot compare")
     except Exception as error:  # noqa: BLE001 - the error is what is asked for
         return error
     return None
+
+
+def _config_payload(data) -> str:
+    """The text a resolved config's fingerprint hashes. A config of JSON's
+    own types (dicts keyed by strings, lists, strings, numbers, booleans,
+    None), which an ordinary config resolves to, is its JSON text with
+    sorted keys: the text mushin always hashed, so the sweeps it recorded
+    resume and its ``cache_dir`` entries still hit. JSON's literals keep
+    those types apart (``1``, ``1.0``, ``true`` and ``"1"`` differ).
+
+    Any other config is written with each container and each value of a
+    type JSON lacks named by its type (`_typed_config`). JSON writes a key
+    only as its text, and mushin 0.22.1 and earlier wrote any other value as
+    its ``str``, so ``{0: x}`` and ``{"0": x}``, or a path and its text,
+    shared a fingerprint, and a dict keyed by an enum, by bytes or by keys
+    of mixed types left the whole config with none, which a resume then
+    reused unchecked. The typed text opens with a line, and JSON written
+    without an indent holds no line break, so it never equals the first
+    kind's."""
+    if _json_plain(data):
+        return json.dumps(data, sort_keys=True)
+    return "typed\n" + json.dumps(_typed_config(data))
+
+
+def _json_plain(value: Any) -> bool:
+    """Whether ``value`` is of JSON's own types throughout: a dict keyed by
+    strings, a list, a string, a number, a boolean or None (exactly those
+    types: an ``IntEnum`` member or a ``str`` subclass is not)."""
+    kind = type(value)
+    if kind is dict:
+        return all(type(k) is str and _json_plain(v) for k, v in value.items())
+    if kind is list:
+        return all(_json_plain(v) for v in value)
+    return value is None or kind in (str, int, float, bool)
+
+
+def _typed_config(value: Any) -> Any:
+    """A resolved config as JSON in which each container names its kind and
+    each value of a type JSON lacks its type: a dict as ``["dict", [[key,
+    value], ...]]``, its items in the order of their keys' texts, a list or
+    a tuple as ``["list", [...]]`` or ``["tuple", [...]]``, and any other
+    value (bytes, a path, an enum member, a value a resolver returns) as
+    ``["value", text]`` with its `_value_text`, which raises
+    `_Unrepresented` for one it cannot write faithfully. Strings, numbers,
+    booleans and None stay JSON's own. Every array is one of these tagged
+    pairs, so the text reads back to one value only."""
+    kind = type(value)
+    if value is None or kind in (str, int, float, bool):
+        return value
+    if kind is dict:
+        items = [[_typed_config(k), _typed_config(v)] for k, v in value.items()]
+        items.sort(key=lambda item: json.dumps(item[0]))
+        return ["dict", items]
+    if kind in (list, tuple):
+        return [kind.__name__, [_typed_config(v) for v in value]]
+    return ["value", _value_text(value)]
+
+
+def config_hash_from_before_types(prior_hash: Any, data) -> bool:
+    """Whether ``prior_hash``, a record's ``config_hash`` (None when it has
+    none), is what mushin 0.22.1 and earlier recorded for the resolved config
+    ``data``, which its typed fingerprint (`_config_payload`) now tells from
+    others: that config's JSON text with its keys, and any value of a type
+    JSON lacks, written as their text, or no fingerprint where that raised
+    (an enum or bytes key, keys of mixed types). That record's fingerprint
+    does not tell this config from another written alike, so its result
+    cannot be checked against it. False for a config of JSON's own types,
+    whose fingerprint is the same as then."""
+    if isinstance(data, Unresolved) or _json_plain(data):
+        return False
+    try:
+        payload = json.dumps(data, sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 - that mushin's case of no fingerprint
+        return prior_hash is None
+    return prior_hash == _short_hash(payload.encode())
 
 
 def code_fingerprint(fn) -> str | None:
@@ -544,25 +621,42 @@ def code_fingerprint(fn) -> str | None:
     Complements ``config_fingerprint`` in the resume guard: a task whose
     *body* was edited between runs (same config, same combo key) would
     otherwise have its stale cached metrics silently returned. Only the task
-    function's own source, and the arguments a ``functools.partial`` binds
-    to it, are hashed; the project code it reaches (helpers, module-level
-    constants) is covered by ``project_fingerprints``, installed packages and
-    data files by neither, so a fresh ``working_dir`` is still the safe
-    choice after upgrading a dependency or changing the data. What the hash
-    could not cover (a bound value it cannot represent, a source file
-    changed since it was imported) is warned about here: a resume then does
-    not see an edit there.
+    function's own source, the values it closes over, and the arguments a
+    ``functools.partial`` binds to it, are hashed; the project code it
+    reaches (helpers, module-level constants) is covered by
+    ``project_fingerprints``, installed packages and data files by neither,
+    so a fresh ``working_dir`` is still the safe choice after upgrading a
+    dependency or changing the data. What the hash could not cover (a bound
+    value it cannot represent, a source file changed since it was imported)
+    is warned about here: a resume then does not see an edit there, and the
+    task does not use ``cache_dir`` (`partial_task_cacheable`). So is a task
+    with no source at all (defined in a script piped to ``python -``, by
+    ``python -c`` or ``exec``): a resume then compares no task code
+    (`_TaskRunner._reuse_prior`), and its hash is None, which keys no
+    ``cache_dir`` entry.
 
     A plain function's hash is its source's, as it always was, so a sweep
     recorded before partials were covered resumes without re-running; a
-    partial's covers its arguments too, so such a sweep re-runs once."""
+    partial's covers its arguments too, so such a sweep re-runs once, as
+    does one of a function that closes over values, recorded by mushin
+    0.22.1 or earlier."""
     identity, uncovered = code_identity(fn)
     if uncovered:
         warn_best_effort(
             "resume/cache_dir: the task's fingerprint does not cover "
             f"{'; '.join(uncovered)}, so a resume does not see a change there "
-            "and reuses the cells computed before it; use a fresh working_dir "
-            "after changing it.",
+            "and reuses the cells computed before it, and cache_dir is not "
+            "used; use a fresh working_dir after changing it.",
+            stacklevel=3,
+        )
+    elif identity is None:
+        name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
+        warn_best_effort(
+            f"resume/cache_dir: no source of the task {name} can be read (no "
+            "file holds it: a script piped to python, python -c, exec), so "
+            "its code has no fingerprint: a resume does not see an edit to it "
+            "and reuses the cells a run of it computed, and cache_dir is not "
+            "used. Define the task in a file to have its edits seen.",
             stacklevel=3,
         )
     if identity is None or _SOURCE_DIGEST.fullmatch(identity):
@@ -588,7 +682,11 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     resume guard (`code_fingerprint`) and Study's methods fingerprint, and
     what it could not cover, as phrases for a warning.
 
-    A function with source is its source's hash. Decorators
+    A function with source is its source's hash, and one that closes over
+    values (a function a factory makes) ``<its source's>:closure:<each
+    value>``, so two such functions over other values differ: a module by
+    its name, a function by its own identity, and any other value as a
+    bound value below, as it is when the identity is taken. Decorators
     (``functools.wraps``) and ``functools.partial`` are unwrapped in any
     order and depth: a partial is ``partial:<its function's>:<args>:
     <sorted keywords>``, so two partials of one function over other
@@ -605,6 +703,7 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     which is named in what is not covered."""
     import inspect
     import tokenize
+    import types
 
     uncovered: list[str] = []
 
@@ -616,6 +715,46 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
         except _Unrepresented as why:
             uncovered.append(f"{what} ({why})")
             return "?"
+
+    # The functions whose closures are being written: one that a function it
+    # closes over refers back to (a local function that calls itself, or a
+    # partial of itself) is written as a reference, not followed again.
+    active: set[int] = set()
+
+    def closed_over(fn: Any, depth: int) -> str:
+        if id(fn) in active:
+            return "<cycle>"
+        active.add(id(fn))
+        try:
+            return ",".join(
+                f"{name}={cell_text(cell, name, fn, depth)}"
+                for name, cell in zip(
+                    fn.__code__.co_freevars, fn.__closure__, strict=True
+                )
+            )
+        finally:
+            active.discard(id(fn))
+
+    def cell_text(cell: Any, name: str, fn: Any, depth: int) -> str:
+        what = f"the value {name!r} that {fn.__qualname__} closes over"
+        try:
+            value = cell.cell_contents
+        except ValueError:  # a name its enclosing function never bound
+            return "<unbound>"
+        if isinstance(value, types.ModuleType):
+            return f"module:{value.__name__}"  # code: the project record's
+        if inspect.isfunction(value) or isinstance(value, functools.partial):
+            # Its own identity, through this walk, so a cycle back to a
+            # function being written ends there.
+            said = len(uncovered)
+            inner = identity(value, depth + 1)
+            if inner is None and len(uncovered) == said:
+                uncovered.append(f"{what} (a function with no source)")
+            return "?" if inner is None else f"function:{inner}"
+        # As a partial's bound value: a list or dict by its items, as they
+        # are when the run starts (one the task appends to then differs at
+        # the next run in the same process, which runs its cells again).
+        return bound(value, what)
 
     def identity(target: Any, depth: int) -> str | None:
         if depth > _VALUE_DEPTH:
@@ -639,7 +778,7 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             if unwrapped is not target:
                 return identity(unwrapped, depth + 1)
         try:
-            return _short_hash(inspect.getsource(target).encode())
+            source = _short_hash(inspect.getsource(target).encode())
         except (OSError, TypeError):
             pass  # no source of its own: a callable object, or none at all
         except (tokenize.TokenError, SyntaxError) as error:
@@ -649,6 +788,13 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
                 "since it was imported, so its source cannot be read)"
             )
             return None
+        else:
+            # A function a factory makes (`make_task(scale)`) has one source
+            # for every value it closes over, and neither the config nor the
+            # project-code record holds that value.
+            if inspect.isfunction(target) and target.__closure__:
+                return f"{source}:closure:{closed_over(target, depth)}"
+            return source
         if inspect.isroutine(target) or isinstance(target, type):
             return None
         if not callable(target):
@@ -926,13 +1072,17 @@ def _is_foreign_module(name: str, file: str | None = None) -> bool:
 
 def partial_task_cacheable(task) -> bool:
     """Whether a task may use ``cache_dir``: any task but a partial, as on
-    main. The code fingerprint covers a partial's bound arguments only where
-    it can represent them (`code_identity`): over one it cannot (an object,
-    a closure), two partials over different data would share an entry, and
-    an entry is shared across working_dirs and runs, which the warning the
-    run that wrote it gave does not reach. Its bound functions' modules are
-    still recorded."""
-    return not isinstance(task, functools.partial)
+    main, and but one whose code fingerprint leaves something out
+    (`code_identity`: a value a function closes over, or an object's state,
+    that it cannot represent). The code fingerprint covers a partial's bound
+    arguments only where it can represent them: over one it cannot (an
+    object, a closure), two partials over different data would share an
+    entry, and an entry is shared across working_dirs and runs, which the
+    warning the run that wrote it gave does not reach. Its bound functions'
+    modules are still recorded."""
+    if isinstance(task, functools.partial):
+        return False
+    return not code_identity(task)[1]
 
 
 def _resolve_imports(imports, package: str | None) -> list[str]:

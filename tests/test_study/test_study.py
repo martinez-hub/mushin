@@ -498,6 +498,13 @@ def test_a_study_resumed_without_a_working_dir_is_refused_before_training(cleand
     assert study.working_dir is None
 
 
+# The seeds the flaky method below trained. Module state, not a list it
+# closes over: a method's fingerprint covers the values it closes over, as
+# they are when the run starts, so a list that grows between the runs would
+# make the resume take it for another method and train every cell again.
+_FLAKY_CALLS: list = []
+
+
 def test_a_study_whose_sweep_fails_still_names_its_directory(cleandir):
     """An incomplete training sweep raises; ``study.working_dir`` names the
     directory it ran in, which a Study given it and ``resume=True`` resumes."""
@@ -505,11 +512,12 @@ def test_a_study_whose_sweep_fails_still_names_its_directory(cleandir):
 
     from mushin.benchmark import IncompleteSweepError
 
-    calls = []
+    _FLAKY_CALLS.clear()
+    calls = _FLAKY_CALLS
 
     def flaky(seed):
-        calls.append(seed)
-        if seed == 9 and calls.count(9) == 1:
+        _FLAKY_CALLS.append(seed)
+        if seed == 9 and _FLAKY_CALLS.count(9) == 1:
             raise RuntimeError("boom")
         return _saving_train(cleandir, "m1")(seed)
 

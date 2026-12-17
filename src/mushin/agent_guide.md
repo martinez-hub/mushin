@@ -185,15 +185,17 @@ rules:
   in such a file re-runs the cells; a comment, a docstring or formatting
   does not (any edit to the task function's own source does, a comment
   included, and so does a change to the arguments a `functools.partial`
-  task binds). In the driver script, only what the task's definition can
+  task binds, or to the values a task closes over, as one a factory makes
+  does). In the driver script, only what the task's definition can
   reach by name counts, not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
   an edit. In a notebook, the functions and classes its cells define that
   the task reaches by name, or that an annotation of that code names (a
   string one too; not through a type alias such as `Opt = Optional[Helper]`),
   count, by their definitions, as the kernel holds
-  them when the run starts; no value does (a number, a model name, a dict
-  config), so pass values as swept parameters. On Python 3.13 and earlier,
+  them when the run starts; no value the notebook holds does (a number, a
+  model name, a dict config), so pass values as swept parameters.
+  On Python 3.13 and earlier,
   after editing a class an annotation that is not a string names, re-run the
   cell that annotates with it too. For such a task, every
   project module a cell imports counts too, so with `cache_dir=`, importing
@@ -225,7 +227,10 @@ rules:
   does not use: import such modules before `run()`. Resume does not see an installed
   package, data files, or code reached only through some other string. After
   such a
-  change, use a new `working_dir`. `cache_dir=` keys on the same fingerprints. Hydra still
+  change, use a new `working_dir`. A task whose source no file holds (piped
+  to `python`, `python -c`, made by `exec`) has no code fingerprint: mushin
+  warns, a resume does not see edits to it, and `cache_dir=` is not used, so
+  define the task in a file. `cache_dir=` keys on the same fingerprints. Hydra still
   lists every cell when a resume launches; the completed ones return their
   saved metrics without running, wherever the new grid puts them. A resume
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
