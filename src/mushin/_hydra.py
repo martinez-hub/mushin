@@ -323,7 +323,13 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
 
     A dataclass config (a type or an instance, as ``builds`` makes) becomes
     a structured config that may hold any object: Hydra 1.4 stopped allowing
-    objects in one by default (hydra-zen#911). On Hydra 1.4, which checks
+    objects in one by default (hydra-zen#911). So does a plain dict or list,
+    as Hydra 1.3 built one: Hydra 1.4 refuses one holding an object (a
+    function, an instance) the way it refuses such a dataclass, so a task
+    whose default is a list of functions ran on 1.3 and failed on 1.4. A
+    ``_target_`` given as an object, which Hydra turns into its import path
+    before it builds the config, is checked against a whitelist by the same
+    path either way. On Hydra 1.4, which checks
     each target against an execution whitelist and warns of one
     instantiated under none (Hydra 1.5 refuses it), the whitelist active
     here (``hydra.utils.execution_whitelist``; in a job, the one the caller
@@ -347,6 +353,10 @@ def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
         from omegaconf import OmegaConf
 
         config = OmegaConf.structured(config, flags={"allow_objects": True})
+    elif isinstance(config, (dict, list)):
+        from omegaconf import OmegaConf
+
+        config = OmegaConf.create(config, flags={"allow_objects": True})
     return hydra.utils.instantiate(config, *args, **kwargs)
 
 

@@ -1595,6 +1595,26 @@ def test_instantiate_takes_a_dataclass_config_holding_an_object():
     assert _hydra.instantiate(_HoldsConfig(value=held)).value is held
 
 
+def test_instantiate_takes_a_plain_container_holding_an_object():
+    """A plain list or dict holding a function, a target's argument among
+    them, is built on Hydra 1.4 as Hydra 1.3 built it: 1.4 refuses one
+    (``UnsupportedValueType``) unless it allows objects, so a task's default
+    of a list of functions failed there. A target given as an object is
+    still built."""
+    from omegaconf import OmegaConf
+
+    def held():
+        return None
+
+    assert OmegaConf.to_object(_hydra.instantiate([1, held])) == [1, held]
+    assert OmegaConf.to_object(_hydra.instantiate({"a": [held]})) == {"a": [held]}
+    target = f"{__name__}.Holds"
+    assert _hydra.instantiate({"_target_": target, "value": [held]}).value == [held]
+    assert _hydra.instantiate({"_target_": Holds, "value": held}).value is held
+    (built, same) = _hydra.instantiate([{"_target_": target, "value": 1}, held])
+    assert built.value == 1 and same is held
+
+
 def test_instantiate_shows_no_warning_without_a_whitelist():
     """On Hydra 1.4, Hydra warns of each target instantiated under no
     whitelist; the config is the caller's code, as hydra-zen treats it, so
