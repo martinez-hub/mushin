@@ -227,3 +227,14 @@ def test_resume_reruns_when_partial_method_changes(tmp_path):
             resume=True,
         )
     assert Path(ckpts["m"][0]).read_text() == "v2-0"
+
+
+def test_the_methods_fingerprint_of_plain_names_is_the_one_recorded_before():
+    """Names without ``,`` or ``:`` keep the text the fingerprint always
+    hashed, so a sweep recorded before resumes without re-training; a name
+    holding either is written as JSON, where it cannot read as two."""
+    from mushin.study._sweep import _fingerprint_text
+
+    ids = {"a": "ia", "b": "ib", "a:ia,b": "ib"}
+    assert _fingerprint_text(["a", "b"], ids) == "a:ia,b:ib"
+    assert _fingerprint_text(["a:ia,b"], ids) != "a:ia,b:ib"

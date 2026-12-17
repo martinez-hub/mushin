@@ -1,6 +1,8 @@
+import json
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from hypothesis import given, settings
@@ -1033,9 +1035,10 @@ def test_item_bootstrap_chunking_is_bit_identical_and_bounded():
     # make two wrong answers agree.
     rng = np.random.default_rng(1)
     draw = rng.integers(0, 500, size=(2000, 500))
-    means = (a - b)[draw].mean(axis=1)
-    low, high = np.percentile(means, [2.5, 97.5])
-    assert (one[1], one[2]) == (float(low), float(high))
+    ordered = np.sort((a - b)[draw].mean(axis=1))
+    # The 50th smallest and largest of the 2000: a smaller tail of 49
+    # resamples gives the p-value 2 * 50 / 2001 < 0.05, and one of 50 does not.
+    assert (one[1], one[2]) == (float(ordered[49]), float(ordered[1950]))
 
 
 def test_cluster_bootstrap_fixes_undercoverage_on_grouped_items():
@@ -1350,7 +1353,10 @@ def test_paired_item_bootstrap_golden_values():
     shows as a changed digit. The clusters have unequal sizes, so the ratio of
     sums (the estimator) and a mean of cluster means differ by value here (the
     interval bounds move by about 0.01), not only by round-off as they would
-    with equal sizes."""
+    with equal sizes. The interval bounds are order statistics of the
+    resampled means (the (R + 1) rule) since the interval was made to exclude 0
+    exactly when the p-value is below alpha; they were interpolated
+    percentiles before, -0.0732 to 0.1630 and -0.0122 to 0.1446."""
     a = np.array([0.774, 0.439, 0.859, 0.697, 0.094, 0.976, 0.761, 0.786, 0.128, 0.45,
                   0.371, 0.927, 0.644, 0.823, 0.443, 0.227, 0.555, 0.064, 0.828, 0.632,
                   0.758, 0.355, 0.971, 0.893, 0.778, 0.195, 0.467, 0.044, 0.154, 0.683,
@@ -1360,14 +1366,12 @@ def test_paired_item_bootstrap_golden_values():
                   0.668, 0.471, 0.565, 0.765, 0.635, 0.554, 0.559, 0.304, 0.031, 0.437,
                   0.215, 0.409, 0.853, 0.234, 0.058, 0.281, 0.294, 0.662, 0.557, 0.784])  # fmt: skip
     # Exact on the observed mean and the p-value (a ratio of counts); the
-    # interval bounds come from np.percentile, whose last digit may move
-    # across numpy builds, so they get a tolerance far below any estimator or
-    # rng change.
+    # interval bounds are resampled means, whose last digit may move across
+    # numpy builds (its summation order), so they get a tolerance far below
+    # any estimator or rng change.
     plain = paired_item_bootstrap(a, b, n_resamples=500, seed=7)
     assert (plain[0], plain[3]) == (0.054174999999999994, 0.40718562874251496)
-    np.testing.assert_allclose(
-        plain[1:3], (-0.07318374999999999, 0.16304499999999983), rtol=1e-12
-    )
+    np.testing.assert_allclose(plain[1:3], (-0.07395, 0.16945000000000002), rtol=1e-12)
     with pytest.warns(UserWarning, match="only 8 clusters"):
         clustered = paired_item_bootstrap(
             a,
@@ -1378,7 +1382,7 @@ def test_paired_item_bootstrap_golden_values():
         )
     assert (clustered[0], clustered[3]) == (0.054174999999999994, 0.13972055888223553)
     np.testing.assert_allclose(
-        clustered[1:3], (-0.012227811682650391, 0.14455245726495722), rtol=1e-12
+        clustered[1:3], (-0.01475862068965517, 0.14657142857142857), rtol=1e-12
     )
 
 
@@ -1449,3 +1453,235 @@ def test_rank_probe_takes_the_exact_path_scipy_takes_for_real_data():
         df = compare_methods(ds)
     assert len(df) == 300 and df["significant"].all()
     assert not [c for c in caught if "cannot reach" in str(c.message)]
+
+
+def _grid(scores, **attrs) -> xr.Dataset:
+    scores = np.asarray(scores, dtype=float)
+    return xr.Dataset(
+        {"score": (("method", "seed"), scores)},
+        coords={
+            "method": [f"m{i}" for i in range(scores.shape[0])],
+            "seed": np.arange(scores.shape[1]),
+        },
+        attrs=attrs,
+    )
+
+
+def test_compare_methods_refuses_a_dim_besides_method_and_seed():
+    """A sweep over lr as well gives (method, seed, lr) scores. Each method's
+    were read as one flat sample, so Wilcoxon over 3 seeds and 2 learning
+    rates counted 6 pairs and reported p = 0.03 (where each learning rate
+    alone gives 0.25, the floor at 3 seeds), and the t-tests raised a
+    TypeError. Refused, naming the dim and what to do with it, before any
+    test runs; a size-1 extra dim too, and summary() alike."""
+    scores = np.stack(
+        [np.arange(6.0).reshape(3, 2), np.arange(6.0).reshape(3, 2) + 10.0]
+    )
+    ds = xr.Dataset(
+        {"acc": (("method", "seed", "lr"), scores)},
+        coords={"method": ["a", "b"], "seed": [0, 1, 2], "lr": [0.1, 0.01]},
+    )
+    for test in ("wilcoxon", "welch", "ttest_rel"):
+        with pytest.raises(ValueError, match=r"'acc' \('method', 'seed', 'lr'\).*'lr'"):
+            compare_methods(ds, test=test)
+    with pytest.raises(ValueError, match=r"ds\.sel\(\{'lr': value\}\)"):
+        compare_methods(ds.isel(lr=[0]))
+    with pytest.raises(ValueError, match="'lr'"):
+        BenchmarkResult(ds, pd.DataFrame()).summary()
+    # Selected away, as the message says, it compares.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert len(compare_methods(ds.sel(lr=0.1), test="welch")) == 1
+    # A dataset without the method dim says which it lacks.
+    with pytest.raises(ValueError, match=r"no 'method'.*rename"):
+        compare_methods(ds.sel(lr=0.1).rename(method="hp"))
+
+
+def test_a_nan_score_in_a_complete_grid_leaves_out_its_seed_and_warns():
+    """A metric a seed's predictions leave undefined (a correlation over
+    constant predictions) is NaN in a grid that recorded no failure. It made
+    the pair's p-value NaN under every test, so the pair left the correction
+    and read as not significant, with no warning, however clearly the other
+    seeds separated the methods. Now the pair is compared on the seeds both
+    methods have a score on, as under allow_incomplete, with a warning naming
+    the metric, the method and the count."""
+    a = [0.90, 0.91, 0.92, 0.93, 0.94, 0.95, 0.96, np.nan]
+    b = [0.50, 0.51, 0.52, 0.53, 0.54, 0.55, 0.56, 0.57]
+    ds = _grid([a, b])
+    for test in ("wilcoxon", "welch", "mannwhitney", "ttest_ind"):
+        with pytest.warns(UserWarning, match=r"metric 'score': method 'm0' on 1 of 8"):
+            row = compare_methods(ds, test=test).iloc[0]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            shared = compare_methods(ds.isel(seed=slice(0, 7)), test=test).iloc[0]
+        assert row["p_value"] == shared["p_value"] < 0.05
+        assert row["significant"]
+        assert row["mean_diff"] == shared["mean_diff"]
+        assert row["effect_size"] == shared["effect_size"]
+
+
+def test_underpowered_warning_counts_the_seeds_a_pair_is_tested_on():
+    """Under allow_incomplete each pair is tested on the seeds both methods
+    completed, but the underpowered warning judged the grid's seed count: a
+    6-seed grid with 3 cells missing per method got no warning, though its
+    pair was tested on 3 seeds, where Wilcoxon cannot go below p = 0.25."""
+    acc = np.array(
+        [[0.70, 0.71, 0.72] + [np.nan] * 3, [0.80, 0.82, 0.81] + [np.nan] * 3]
+    )
+    failed = [f"method={m},seed={s}" for m in "AB" for s in (3, 4, 5)]
+    ds = _grid(acc, mushin_failures=json.dumps(failed))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, test="wilcoxon", allow_incomplete=True)
+    reached = [str(c.message) for c in caught if "cannot reach" in str(c.message)]
+    assert len(reached) == 1 and "with 3 seeds a pair" in reached[0]
+
+
+@pytest.mark.parametrize(
+    "alpha", [0, 0.0, 1, 1.0, -0.05, 5, 95, float("nan"), "0.05", None]
+)
+def test_alpha_outside_zero_to_one_is_refused(alpha):
+    """alpha was never checked: alpha=5 flagged every pair significant, NaN
+    none, and a confidence level (95) passed as alpha all of them, silently.
+    Each entry point that takes it refuses it before computing anything."""
+    ds = _grid([[0.1, 0.2, 0.3], [0.5, 0.6, 0.8]])
+    match = "alpha must be a significance level strictly between 0 and 1"
+    with pytest.raises(ValueError, match=match):
+        compare_methods(ds, alpha=alpha)
+    with pytest.raises(ValueError, match=match):
+        confidence_interval([0.1, 0.2, 0.3], alpha=alpha)
+    with pytest.raises(ValueError, match=match):
+        paired_item_bootstrap(np.arange(30.0), np.zeros(30), alpha=alpha)
+
+
+def test_alpha_above_one_half_warns_that_it_is_the_significance_level():
+    """0.95 is a valid alpha but almost surely a confidence level passed as
+    alpha, which flags nearly every pair: warned of, not refused."""
+    ds = _grid([[0.1, 0.2, 0.3, 0.4], [0.5, 0.6, 0.8, 0.9]])
+    with pytest.warns(UserWarning, match=r"alpha=0\.95 is the significance level"):
+        compare_methods(ds, test="welch", alpha=0.95)
+
+
+def test_too_few_resamples_to_resolve_alpha_are_refused():
+    """With R resamples the bootstrap p-value is at least 2 / (R + 1), so 30
+    resamples can never give p < 0.05: no item interval could exclude 0, and
+    the interval's own bounds would be the extreme resamples."""
+    a, b = np.arange(30.0), np.zeros(30)
+    with pytest.raises(ValueError, match=r"n_resamples=30 .*Use at least 40"):
+        paired_item_bootstrap(a, b, n_resamples=30)
+    assert paired_item_bootstrap(a, b, n_resamples=40)[3] < 0.05
+
+
+@settings(deadline=None, max_examples=60)
+@given(
+    n=st.integers(20, 60),
+    seed=st.integers(0, 2**32 - 1),
+    alpha=st.sampled_from([0.01, 0.05, 0.1]),
+    n_resamples=st.sampled_from([200, 1000, 2001]),
+)
+def test_item_interval_excludes_zero_exactly_when_item_p_is_below_alpha(
+    n, seed, alpha, n_resamples
+):
+    """The interval was interpolated percentiles and the p-value a count with
+    +1 smoothing in which a resample at exactly 0 sits in both tails: with
+    binary scores, where such resamples are common, a 95% interval excluded 0
+    beside p = 0.0502. The interval's bounds are now the order statistics the
+    p-value's own threshold allows, so the two always agree."""
+    rng = np.random.default_rng(seed)
+    a = (rng.random(n) < 0.7).astype(float)
+    b = (rng.random(n) < 0.5).astype(float)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _, lo, hi, p = paired_item_bootstrap(
+            a, b, alpha=alpha, n_resamples=n_resamples, seed=seed
+        )
+    if p == p:
+        assert (lo > 0 or hi < 0) == (p < alpha)
+
+
+def test_item_interval_agrees_with_item_p_on_binary_scores_at_the_boundary():
+    """The counterexample: a 95% interval of (0.0165, 0.356) beside p = 0.0502."""
+    # fmt: off
+    a = [0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0,
+         1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1]
+    b = [1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0,
+         0, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1]
+    # fmt: on
+    _, lo, hi, p = paired_item_bootstrap(np.array(a, float), np.array(b, float))
+    assert p == pytest.approx(0.0502, abs=1e-4)
+    assert lo <= 0 <= hi
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        (
+            [0.19723494729586855, 0.8081367518135681, 0.4888460361292599],
+            [0.16804036774134096, 0.7640511534507866, 0.5621262140465692],
+        ),
+        (
+            [0.5190957467905465, 0.9581999799237879, 0.11892989568066403],
+            [0.49177612847599206, 0.9376547961552855, 0.16679469776372088],
+        ),
+    ],
+)
+def test_paired_effect_size_has_the_sign_of_mean_diff(a, b):
+    """d_z divided mean(a - b) while mean_diff was mean(a) - mean(b): equal
+    but for the last bits, where a rounding-level difference read as
+    mean_diff 1.1e-16 beside effect_size -2.9e-16 in one row. A paired test's
+    mean_diff is now the mean d_z divides."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_methods(_grid([a, b]), test="ttest_rel").iloc[0]
+    assert row["effect_size"] == 0 or np.sign(row["effect_size"]) == np.sign(
+        row["mean_diff"]
+    )
+
+
+@settings(deadline=None)
+@given(
+    test=st.sampled_from(["wilcoxon", "ttest_rel", "welch", "mannwhitney"]),
+    scores=st.integers(3, 6).flatmap(
+        lambda n: st.lists(
+            st.lists(st.floats(-1e3, 1e3), min_size=n, max_size=n),
+            min_size=2,
+            max_size=3,
+        )
+    ),
+)
+def test_effect_size_and_mean_diff_share_a_sign(test, scores):
+    """Over any finite grid, every row's effect_size has mean_diff's sign, or
+    is 0 (a difference at rounding level), or is masked (NaN)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = compare_methods(_grid(scores), test=test)
+    for eff, diff in zip(df["effect_size"], df["mean_diff"]):
+        assert eff != eff or eff == 0 or np.sign(eff) == np.sign(diff)
+
+
+def test_cluster_labels_are_grouped_by_equality_not_by_numpy_coercion():
+    """Cluster labels went through np.asarray, so labels numpy coerces to one
+    value shared a cluster: 1 and "1" both read "1", and 2**53 and 2**53 + 1
+    beside a float label both read 9007199254740992.0. Tuple labels, a
+    composite (document, passage) id, were refused as "got (6, 2) labels for
+    (6,) items"."""
+    rng = np.random.default_rng(0)
+    a, b = rng.random(40), rng.random(40)
+    codes = np.repeat(np.arange(4), 10)
+
+    def clustered(labels):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return paired_item_bootstrap(a, b, clusters=labels, n_resamples=500)
+
+    # Four distinct labels are four clusters, as their codes are.
+    mixed = [[1, "1", 2, "2"][c] for c in codes]
+    with pytest.warns(UserWarning, match="only 4 clusters"):
+        paired_item_bootstrap(a, b, clusters=mixed, n_resamples=500)
+    big = [[2**53, 2**53 + 1, 0.5, 1.5][c] for c in codes]
+    assert clustered(big) == clustered(codes)
+    tuples = [[("d0", 0), ("d0", 1), ("d1", 0), ("d1", 1)][c] for c in codes]
+    assert clustered(tuples) == clustered(codes)
+    # Labels numpy reads plainly keep the numbering they always had, so a
+    # result is unchanged.
+    assert clustered([f"g{c}" for c in codes]) == clustered(codes)

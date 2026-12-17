@@ -267,7 +267,7 @@ class Study:
         `from_checkpoints`), then evaluate and compare the checkpoints.
 
         The comparison's settings (method names, task, test, correction,
-        ``num_classes``) are checked before any training.
+        ``alpha``, ``num_classes``) are checked before any training.
 
         Returns
         -------
@@ -307,6 +307,7 @@ class Study:
                 test=self._test,
                 correction=self._correction,
                 ignore_index=self._ignore_index,
+                alpha=self._alpha,
             )
             if self.working_dir is not None:
                 base = Path(self.working_dir).resolve()

@@ -10,7 +10,7 @@ import pandas as pd
 import xarray as xr
 
 from ._aggregate import check_dataset_labels
-from ._stats import confidence_interval
+from ._stats import _check_grid, confidence_interval
 
 
 @dataclass
@@ -34,7 +34,11 @@ class BenchmarkResult:
     def summary(self, reference: str | None = None) -> pd.DataFrame:
         """Publication-ready table: per method/metric ``mean`` and CI, with a
         ``"*"`` marker when the method differs significantly from ``reference``
-        (default: the first method in ``data``)."""
+        (default: the first method in ``data``). ``data`` must have the dims
+        ``compare_methods`` takes, exactly ``method`` and ``seed``: another
+        dim's values would be counted as more seeds, narrowing each
+        interval."""
+        _check_grid(self.data)
         check_dataset_labels(self.data)
         # Named by str(), as the comparisons are, and selected by position, so
         # a label of any type selects its own values.
