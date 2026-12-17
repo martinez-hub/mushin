@@ -18,6 +18,7 @@ from mushin import _jobs
 
 R0, R1, R2 = "a" * 32, "b" * 32, "c" * 32  # run ids
 SCONTROL, SCANCEL = "/opt/slurm/bin/scontrol", "/opt/slurm/bin/scancel"
+SACCTMGR = "/opt/slurm/bin/sacctmgr"
 TERMINAL = "COMPLETED"
 PURGED = (1, "", "slurm_load_jobs error: Invalid job id specified\n")
 
@@ -35,13 +36,18 @@ def fail_closed(monkeypatch) -> None:
 class Scheduler:
     """`_jobs._run` answering from tables. ``jobs[id]`` is scontrol's answer
     for ``id``, ``jobs[(cluster, id)]`` its answer asked of another
-    ``cluster`` (``-M``), and ``scancel_answer`` scancel's: ``(exit code,
-    stdout, stderr)``, or an exception to raise. An id not in ``jobs`` fails
-    the test. Every command is recorded in ``calls``."""
+    ``cluster`` (``-M``), ``scancel_answer`` scancel's and
+    ``sacctmgr_answer`` sacctmgr's (its list of clusters): ``(exit code,
+    stdout, stderr)``, or an exception to raise. An id not in ``jobs``, or
+    a question to sacctmgr no test set an answer for, fails the test. Every
+    command is recorded in ``calls``. ``tools`` holds where each command is
+    found; one taken out of it is not found."""
 
     def __init__(self):
         self.jobs: dict = {}
         self.scancel_answer = (0, "", "")
+        self.sacctmgr_answer = AssertionError("sacctmgr was asked")
+        self.tools = {"scontrol": SCONTROL, "scancel": SCANCEL, "sacctmgr": SACCTMGR}
         self.calls: list[list[str]] = []
         self.envs: list = []
 
@@ -59,6 +65,9 @@ class Scheduler:
             answer = self.jobs[job_id if cluster is None else (cluster, job_id)]
         elif argv[0] == SCANCEL:
             answer = self.scancel_answer
+        elif argv[0] == SACCTMGR:
+            assert argv[1:] == ["-n", "-P", "list", "clusters", "format=Cluster"]
+            answer = self.sacctmgr_answer
         else:
             raise AssertionError(f"unexpected command {argv!r}")
         if isinstance(answer, BaseException):
@@ -90,8 +99,7 @@ class Scheduler:
 def fake_slurm(monkeypatch) -> Scheduler:
     """Answer the scheduler's questions from a `Scheduler`'s tables."""
     sched = Scheduler()
-    tools = {"scontrol": SCONTROL, "scancel": SCANCEL}
-    monkeypatch.setattr(_jobs, "_which", tools.get)
+    monkeypatch.setattr(_jobs, "_which", lambda name: sched.tools.get(name))
     monkeypatch.setattr(_jobs, "_run", sched)
     return sched
 

@@ -866,7 +866,10 @@ if _plugin_launcher is not None:
         It asks sacct of the clusters the jobs were sent to (``clusters``):
         submitit's asks of the default cluster alone, which lists no job of
         another, so each read UNKNOWN for good, and the driver waited
-        forever on one that had ended."""
+        forever on one that had ended. Where sacct lists a job's id more
+        than once (on two of those clusters), the job reads as a row that
+        has not ended, where submitit kept the last, which could be another
+        job's that had ended while this one ran."""
         from submitit.slurm.slurm import SlurmInfoWatcher
 
         class _SlurmWatcher(SlurmInfoWatcher):
@@ -888,6 +891,36 @@ if _plugin_launcher is not None:
                 if command is None or self.clusters is None:
                     return command
                 return [*command, f"--clusters={self.clusters}"]
+
+            def read_info(self, string):
+                # Asked of several clusters, sacct lists a job once on each
+                # that holds a job of its id, and clusters that are not
+                # federated give out ids apart: submitit keeps the row it
+                # reads last, which may be a stranger's job that has ended
+                # while the sweep's runs. A job takes a row that has not
+                # ended instead (by `slurm_state_ended`, no question asked
+                # here; a PREEMPTED one then asks the controller of each
+                # cluster), so a stranger's job only delays the verdict;
+                # where every row has ended, the one submitit keeps. Each
+                # row is read by submitit, so a row is the job or task it
+                # names (`100_1`, each task `100_[1-3]` names), and a step
+                # (`100_1.batch`) is none.
+                from mushin._jobs import slurm_state_ended
+
+                if not isinstance(string, str):
+                    string = string.decode()
+                header, *rows = string.splitlines() or [""]
+                info: dict = {}
+                for row in rows:
+                    for job_id, stats in super().read_info(f"{header}\n{row}").items():
+                        kept = info.get(job_id)
+                        if (
+                            kept is None
+                            or slurm_state_ended(kept.get("State", ""))
+                            or not slurm_state_ended(stats.get("State", ""))
+                        ):
+                            info[job_id] = stats
+                return info
 
             def is_done(self, job_id, mode="standard"):
                 from mushin._jobs import slurm_ended

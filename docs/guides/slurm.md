@@ -128,8 +128,13 @@ sweep. Some details:
   requeues, which `scontrol` shows as requeued. Jobs sent to other clusters
   (`additional_parameters={"clusters": ...}`, or `SBATCH_CLUSTERS`) are
   asked about there: `sacct --clusters=...`, and `scontrol -M <cluster>` for
-  each of them. A job `sacct` does not report reads `UNKNOWN`, which also
-  refuses: `sacct` may be missing here, or may not list the job yet.
+  each of them (for `all`, each cluster `sacctmgr list clusters` names; where
+  it names none, a `PREEMPTED` job has not ended). Clusters that are not
+  federated give out the same job ids, so `sacct` may list a job's id on
+  more than one of them: the job then reads as a row that has not ended, so
+  another job of its id only delays the verdict. A job `sacct` does not
+  report reads `UNKNOWN`, which also refuses: `sacct` may be missing here,
+  or may not list the job yet.
 - `collect` loads the jobs' submission and result files under
   `<working_dir>/.submitit/` and imports your task's code, as the jobs did:
   keep that folder until you have collected, run `collect` where the code
