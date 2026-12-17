@@ -1345,3 +1345,107 @@ def test_a_dict_metric_whose_keys_read_alike_is_refused_not_overwritten(name):
     metric = AlikeKeys() if name is None else {name: AlikeKeys()}
     with pytest.raises(ValueError, match="1 and '1' read '1'"):
         compare_llms({"A": system}, data, metric=metric, seeds=range(2))
+
+
+@pytest.mark.parametrize("names", [[0, 1], [0.5, 1.5], ["a", 1]])
+def test_systems_named_by_anything_but_str_get_their_item_bootstrap(names):
+    """Every check accepts a system named by an int or a float (its rows are
+    named by str()), but the item bootstrap looked each row's str() name up
+    in a dict keyed by the names as given: KeyError '0', and compare_llms
+    raised it only after calling every system on every seed."""
+    from mushin.llm import compare_scores
+
+    rng = np.random.default_rng(0)
+    scores = {n: rng.random((3, 30)) + i * 0.1 for i, n in enumerate(names)}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_scores(scores).comparisons.iloc[0]
+        renamed = compare_scores(
+            {f"s{i}": v for i, v in enumerate(scores.values())}
+        ).comparisons.iloc[0]
+    assert [row["method_a"], row["method_b"]] == [str(n) for n in names]
+    for column in ("item_diff", "item_ci_low", "item_ci_high", "item_p"):
+        assert row[column] == renamed[column]
+
+    def system(inputs, seed):
+        return [f"{x}-{seed}" for x in inputs]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = compare_llms(
+            {n: system for n in names},
+            ["q1", "q2", "q3"],
+            lambda o, r: float(len(o)),
+            seeds=[0, 1, 2],
+            item_bootstrap=100,
+        )
+    assert result.comparisons["item_diff"].notna().all()
+
+
+def test_compare_scores_refuses_pandas_scores_whose_items_do_not_line_up():
+    """compare_scores pairs item i with item i, and dropped a pandas index:
+    per-item scores keyed by item id, in another order for one system, were
+    paired with the wrong items, so a real difference read as item_p 0.54
+    where the aligned items give 0.0002. Refused, saying how to align them."""
+    import pandas as pd
+
+    from mushin.llm import compare_scores
+
+    rng = np.random.default_rng(0)
+    items = [f"q{i}" for i in range(200)]
+    difficulty = rng.uniform(0, 1, 200)
+    a = pd.Series(difficulty + 0.02 + rng.normal(0, 0.01, 200), index=items)
+    b = pd.Series(difficulty + rng.normal(0, 0.01, 200), index=items)
+    shuffled = b.sample(frac=1, random_state=1)
+    with pytest.raises(ValueError, match=r"in another order.*reindex"):
+        compare_scores({"A": a, "B": shuffled})
+    with pytest.raises(ValueError, match="label other items"):
+        compare_scores({"A": a, "B": b.rename(lambda i: i + "x")})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        aligned = compare_scores({"A": a, "B": shuffled.reindex(a.index)})
+        plain = compare_scores({"A": a.to_numpy(), "B": b.to_numpy()})
+    row = aligned.comparisons.iloc[0]
+    assert row["item_p"] < 0.001
+    assert row["item_p"] == plain.comparisons.iloc[0]["item_p"]
+    # DataFrames (seeds by items) label their items by their columns.
+    frame = pd.DataFrame([a, a + 0.01])
+    with pytest.raises(ValueError, match="in another order"):
+        compare_scores({"A": frame, "B": frame[list(reversed(items))]})
+
+
+@pytest.mark.parametrize("alpha", [0, 1, 1.5, -0.1, float("nan")])
+def test_compare_scores_and_compare_llms_refuse_alpha_outside_zero_to_one(alpha):
+    """Never checked before: compare_llms called every system on every seed
+    and then compared at the nonsense level."""
+    from mushin.llm import compare_scores
+
+    match = "alpha must be a significance level strictly between 0 and 1"
+    with pytest.raises(ValueError, match=match):
+        compare_scores({"a": np.ones(30), "b": np.zeros(30)}, alpha=alpha)
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return list(inputs)
+
+    with pytest.raises(ValueError, match=match):
+        compare_llms({"s": system}, _data(), metric=exact, alpha=alpha)
+    assert calls == []
+
+
+def test_an_item_bootstrap_too_small_for_alpha_is_refused_before_any_call():
+    """30 resamples can never give item_p below 0.05 (its floor is 2/31)."""
+    from mushin.llm import compare_scores
+
+    with pytest.raises(ValueError, match=r"item_bootstrap=30 .*at least 40"):
+        compare_scores({"a": np.ones(30), "b": np.zeros(30)}, item_bootstrap=30)
+    calls = []
+
+    def system(inputs, seed):
+        calls.append(seed)
+        return list(inputs)
+
+    with pytest.raises(ValueError, match=r"item_bootstrap=30"):
+        compare_llms({"s": system}, _data(), metric=exact, item_bootstrap=30)
+    assert calls == []

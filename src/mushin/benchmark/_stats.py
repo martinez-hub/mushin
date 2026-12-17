@@ -7,6 +7,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import numbers
 import warnings
 from collections.abc import Hashable, Mapping, Sequence
 from fractions import Fraction
@@ -124,6 +125,7 @@ def available_tests() -> list[str]:
 
 def confidence_interval(values, alpha: float = 0.05) -> tuple[float, float, float]:
     """Return ``(mean, ci_low, ci_high)`` using scipy's Student-t interval."""
+    _check_alpha(alpha)
     values = np.asarray(values, dtype=float)
     n = len(values)
     mean = float(values.mean())
@@ -181,6 +183,11 @@ def cohens_dz(a, b) -> float:
         return float("nan")
     d = a - b
     sd = float(d.std(ddof=1))
+    # The mean of the per-seed differences, which compare_methods also
+    # reports as a paired test's `mean_diff`, so the two share a sign in every
+    # row (mean(a) - mean(b) differs in its last bits, and at rounding level
+    # took the opposite sign); unlike mean(a) - mean(b), it is also unmoved by
+    # an offset both methods share on a seed.
     mean = float(d.mean())
     if sd == 0.0:
         # identical differences every seed: zero effect only if the two agree
@@ -301,6 +308,83 @@ def _check_correction(correction: str) -> None:
         )
 
 
+def _check_alpha(alpha: float) -> None:
+    """Raise ValueError unless ``alpha`` is a significance level: a number
+    strictly between 0 and 1. Unchecked, a percent (5) marked every pair
+    significant, and an alpha above 1 turned the item interval inside out,
+    with no error. (A confidence level passed as alpha, 0.95, lies in the
+    range: `compare_methods` warns of it, `_warn_if_level`.)"""
+    if not (isinstance(alpha, numbers.Real) and 0 < alpha < 1):
+        raise ValueError(
+            "alpha must be a significance level strictly between 0 and 1, "
+            f"such as 0.05 (for 95% intervals), got {alpha!r}"
+        )
+
+
+def _warn_if_level(alpha: float) -> None:
+    """Warn when ``alpha`` is above 0.5: a significance level that high is
+    almost always a confidence level passed by mistake (0.95), which marks
+    significant every pair whose p-value is below it (0.75, say)."""
+    if alpha > 0.5:
+        warnings.warn(
+            f"alpha={alpha!r} is the significance level: a pair is significant "
+            f"when its p-value is below it, so p-values up to {alpha!r} count "
+            f"as significant here. For {alpha:.0%} confidence, pass "
+            f"alpha={1 - alpha:.4g}.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+#: The dims of the dataset `compare_methods` compares: one score per method
+#: and seed in each data variable.
+_GRID_DIMS = ("method", "seed")
+
+
+def _check_grid(ds: xr.Dataset) -> None:
+    """Raise ValueError unless every data variable of ``ds`` has exactly the
+    dims ``method`` and ``seed``.
+
+    The tests read ``ds[metric].isel(method=i)`` as one score per seed. A
+    third dim (a sweep's ``lr``, or a dataset axis) made that 2-D: the rank
+    tests flattened it and counted every (seed, lr) cell as another pair, so
+    Wilcoxon over 3 seeds and 2 learning rates reported p = 0.03, where each
+    learning rate alone gives 0.25, and the t-tests raised an unrelated
+    TypeError. A variable without both dims has nothing to compare."""
+    lacking = [d for d in _GRID_DIMS if d not in ds.sizes]
+    if lacking:
+        raise ValueError(
+            "compare_methods compares one score per method and seed: the "
+            f"dataset needs the dims {_GRID_DIMS}, and has {tuple(ds.sizes)} "
+            f"(no {' or '.join(map(repr, lacking))}). Name the dimension that "
+            "holds the methods `method`, e.g. `ds.rename(hp='method')`."
+        )
+    wrong = {
+        name: var.dims
+        for name, var in ds.data_vars.items()
+        if set(var.dims) != set(_GRID_DIMS)
+    }
+    if not wrong:
+        return
+    extra = sorted(
+        {str(d) for dims in wrong.values() for d in dims if d not in _GRID_DIMS}
+    )
+    detail = ", ".join(f"{str(name)!r} {tuple(dims)}" for name, dims in wrong.items())
+    hint = ""
+    if extra:
+        first = extra[0]
+        hint = (
+            f" The extra dims ({', '.join(map(repr, extra))}) would count each of "
+            "their values as another seed. Compare at one value of each, "
+            f"`ds.sel({{{first!r}: value}})` (a loop over the values for each "
+            f"in turn), or average over one first, `ds.mean({first!r})`."
+        )
+    raise ValueError(
+        f"compare_methods needs every data variable to have exactly the dims "
+        f"{_GRID_DIMS}, one score per method and seed; got {detail}.{hint}"
+    )
+
+
 #: The rank tests: their p-values are discrete, so at a given seed count they
 #: have a floor no separation gets under (a paired Wilcoxon over 3 seeds never
 #: goes below p=0.25). A parametric test's p-value falls without bound as the
@@ -354,28 +438,61 @@ def _underpowered(
     right for any correction added to ``_CORRECTIONS`` later."""
     # Validated before the probe, so a typo is caught whatever the test says.
     _check_correction(correction)
+    _check_alpha(alpha)
     if n_comparisons < 1:
         raise ValueError(f"n_comparisons must be at least 1, got {n_comparisons!r}")
-    p = _best_case_p(test, n_seeds)
-    if p is None:
+    return _family_underpowered(
+        test, [int(n_seeds)] * int(n_comparisons), alpha, correction, int(n_seeds)
+    )
+
+
+def _family_underpowered(
+    test: str,
+    pair_seeds: Sequence[int],
+    alpha: float,
+    correction: str,
+    grid_seeds: int,
+) -> tuple[str, str] | None:
+    """`_underpowered` for a family whose pairs are tested on the seed counts
+    ``pair_seeds``, which differ from the grid's ``grid_seeds`` where a pair
+    leaves out a seed one of its methods has no score on (NaN).
+
+    The best-case corrected p-value is the correction run on each pair's own
+    floor: the corrections only rise as a p-value does, so no pair does better
+    than its floor, and perfectly separated methods reach every floor at
+    once. Probed at the grid's seed count instead, a 6-seed grid with 3 seeds
+    left per pair (under ``allow_incomplete``) was not warned of, though no
+    Wilcoxon pair can go below 0.25 there."""
+    floors_by_n = {n: _best_case_p(test, n) for n in set(pair_seeds)}
+    floors = [floors_by_n[n] for n in pair_seeds]
+    if any(f is None for f in floors):
         return None
-    family = int(n_comparisons)
+    family = len(floors)
     correct = _CORRECTIONS[correction]
-    best = min(correct([p] * family)) if family > 1 else p
+    best = min(correct(floors)) if family > 1 else floors[0]
     if best < alpha:
         return None
+    p = min(floors)  # the best single pair: the one with the most seeds
+    low, high = min(pair_seeds), max(pair_seeds)
+    if low == high == grid_seeds:
+        seeds = f"{low} seeds"
+    else:
+        # Say which seeds: the grid has more than the pairs are tested on.
+        seeds = (
+            f"{low}" if low == high else f"{low}-{high}"
+        ) + " seeds a pair (those both its methods have a score on)"
     if p < alpha:
         # The test alone could reach alpha; the correction over the family is
         # what puts it out of reach, so say so, and offer the remedies that act
         # on the family too.
         return (
-            f"test={test!r} cannot reach alpha={alpha} with {n_seeds} seeds over "
+            f"test={test!r} cannot reach alpha={alpha} with {seeds} over "
             f"{family} method pairs under correction={correction!r}",
             f" (best-case p={p:.4g}, corrected {best:.4g}); use more seeds, "
             f"compare fewer methods, or a parametric test such as test='welch'.",
         )
     return (
-        f"test={test!r} cannot reach alpha={alpha} with {n_seeds} seeds",
+        f"test={test!r} cannot reach alpha={alpha} with {seeds}",
         f" (best-case p={p:.4g}); use more seeds or a parametric test "
         f"such as test='welch'.",
     )
@@ -525,6 +642,17 @@ def compare_methods(
 ) -> pd.DataFrame:
     """Pairwise comparison of methods for every metric in ``ds``.
 
+    Every data variable of ``ds`` must have exactly the dims ``method`` and
+    ``seed``: one score per method and seed. A sweep over another parameter
+    too (``lr``) gives a dataset with that dim as well; compare at one value
+    of it (``ds.sel(lr=0.01)``) or average over it (``ds.mean("lr")``) first.
+
+    Each row compares ``method_a`` with ``method_b``: ``mean_diff`` is
+    ``method_a`` minus ``method_b`` (for a paired test, the mean of their
+    per-seed differences), and ``effect_size`` is Cohen's ``d_z`` of those
+    differences for a paired test, the pooled-variance Cohen's ``d``
+    otherwise. The two share a sign.
+
     ``correction`` (one of ``available_corrections``: ``"holm"`` default,
     ``"bonferroni"``, ``"fdr_bh"`` for Benjamini-Hochberg FDR, ``"none"`` for
     raw p-values) is applied **per metric** across the method pairs; the
@@ -536,12 +664,19 @@ def compare_methods(
     pair of two constant methods is masked: ``p_value``, ``p_corrected`` and
     ``effect_size`` are NaN, ``significant`` is False, and the pair is left
     out of the correction family. A constant method is tested against a
-    varying one as usual. With ``allow_incomplete=True`` a pair is judged on
-    the seeds both its methods completed. Two methods that are not both
-    constant but agree to that rounding at every seed get ``p_value`` 1.0.
-    Emits a warning when ``test`` cannot reach ``alpha`` at the dataset's seed
-    count for the family of pairs that ``correction`` adjusts (under Holm, the
-    three pairs of three methods need a seventh Wilcoxon seed), and when a
+    varying one as usual. A pair is judged on the seeds both its methods have
+    a score (not NaN) on, its test, ``mean_diff`` and ``effect_size`` alike:
+    a NaN is a cell that failed or was skipped (compared under
+    ``allow_incomplete=True``), or a metric a seed's predictions leave
+    undefined (a correlation over constant predictions), which is warned of,
+    naming the metric and method, as it can bias the pairs it shortens. A pair
+    left with fewer than two such seeds is masked. Two methods that are not
+    both constant but agree to that rounding at every seed get ``p_value``
+    1.0. Emits a warning when ``test`` cannot reach ``alpha`` at the seeds
+    its pairs are tested on, for the family of pairs that ``correction``
+    adjusts (under Holm, the three pairs of three methods need a seventh
+    Wilcoxon seed), when ``alpha`` is above 0.5 (a confidence level passed
+    as ``alpha``?), and when a
     method is constant in *every* metric (over the seeds it has a score on: a
     NaN score, from a cell that failed or was skipped under
     ``allow_incomplete`` or a metric its predictions leave undefined, is left
@@ -570,8 +705,18 @@ def compare_methods(
         If two ``method`` labels, or two data variable names, read the same as
         text: the rows name both by ``str()``, so they could not be told apart.
         Labels of any type are compared otherwise (an integer method id from a
-        sweep names its rows ``"0"``, ``"1"``, ...).
+        sweep names its rows ``"0"``, ``"1"``, ...). Also if a data variable
+        has dims other than exactly ``method`` and ``seed``, if ``alpha`` is
+        not strictly between 0 and 1, or if ``test`` or ``correction`` is
+        unknown.
     """
+    # The arguments first, so a dataset of the wrong shape or a typo is
+    # refused before the completeness guard below raises or warns about it.
+    _check_test(test)
+    _check_correction(correction)
+    _check_alpha(alpha)
+    _check_grid(ds)
+    check_dataset_labels(ds)
     # Refuse an incomplete sweep — failed cells (on_error="nan") AND cells that
     # were never run (skipped by a `sample=` subset or an exhausted
     # `max_total_seconds` budget). Both leave NaN in the grid, so computing stats
@@ -605,9 +750,7 @@ def compare_methods(
             UserWarning,
             stacklevel=2,
         )
-    _check_test(test)
-    _check_correction(correction)
-    check_dataset_labels(ds)
+    _warn_if_level(alpha)
     correct = _CORRECTIONS[correction]
     n_seeds = int(ds.sizes["seed"])
     _, is_paired = _TESTS[test]
@@ -622,11 +765,16 @@ def compare_methods(
     # is constant in, for the warning's diagnosis: the same score over two or
     # more, or too few scores (fewer than two).
     constant_seed_counts: dict[str, list[int]] = {}
-    # The family each metric's correction adjusted: masked pairs (NaN p) are
-    # outside it, so a constant method shrinks it. The underpowered warning is
-    # judged on these after the loop, since with k methods the smallest p-value
-    # must clear alpha / m for the m pairs, not alpha.
-    families: dict[Hashable, int] = {}  # keyed by the data variable itself
+    # The family each metric's correction adjusted, as the seeds each of its
+    # pairs was tested on: masked pairs (NaN p) are outside it, so a constant
+    # method shrinks it. The underpowered warning is judged on these after the
+    # loop, since with k methods the smallest p-value must clear alpha / m for
+    # the m pairs, not alpha, and a pair tested on fewer seeds than the grid
+    # has (a NaN score left out) has a higher floor.
+    families: dict[Hashable, tuple[int, ...]] = {}  # keyed by the data variable
+    # metric -> method -> its NaN scores, in a grid that recorded no failed or
+    # skipped cell (whose own warning above covers the NaN it leaves).
+    undefined: dict[str, dict[str, int]] = {}
     for metric in ds.data_vars:
         vals = {m: ds[metric].isel({"method": i}).values for i, m in enumerate(methods)}
         # Constancy is judged over the seeds with a score (non-NaN), as NaN
@@ -649,37 +797,49 @@ def compare_methods(
         for m in constant:
             constant_metric_count[m] = constant_metric_count.get(m, 0) + 1
             constant_seed_counts.setdefault(m, []).append(int(completed[m].size))
-        recs, pvals = [], []
+        if not (failures or skipped) and len(methods) > 1:
+            # A method left with fewer than two scores is constant, and the
+            # constancy warning below names it; these are still tested.
+            short = {
+                m: n_seeds - int(completed[m].size)
+                for m in methods
+                if 2 <= completed[m].size < n_seeds
+            }
+            if short:
+                undefined[str(metric)] = short
+        recs, pvals, tested = [], [], []
         for a, b in itertools.combinations(methods, 2):
-            va, vb = vals[a], vals[b]
-            if allow_incomplete:
-                # Compute over the seeds completed for BOTH methods: drop pairs
-                # where either cell is missing (NaN). ±Inf is a real completed
-                # value (e.g. diverged loss) and stays. No-op for a complete
-                # grid (nothing is NaN), so the normal path is unchanged.
-                _fa = np.asarray(va, dtype=float)
-                _fb = np.asarray(vb, dtype=float)
-                _ok = ~np.isnan(_fa) & ~np.isnan(_fb)
-                va, vb = _fa[_ok], _fb[_ok]
-                if va.size < 2:
-                    # too few completed pairs to form a test
-                    recs.append(
-                        {
-                            "metric": str(metric),
-                            "method_a": a,
-                            "method_b": b,
-                            "mean_diff": float("nan"),
-                            "effect_size": float("nan"),
-                            "p_value": float("nan"),
-                        }
-                    )
-                    pvals.append(float("nan"))
-                    continue
+            # Over the seeds BOTH methods have a score on: the test, its
+            # effect size and mean_diff alike, as constancy is judged above.
+            # Testing every seed instead gave a pair with one NaN score a NaN
+            # p-value, which left it out of the correction and read as not
+            # significant, however clearly its other seeds separated the
+            # methods. ±Inf is a real value (a diverged loss) and stays. No-op
+            # for a grid with no NaN.
+            fa = np.asarray(vals[a], dtype=float)
+            fb = np.asarray(vals[b], dtype=float)
+            ok = ~np.isnan(fa) & ~np.isnan(fb)
+            va, vb = fa[ok], fb[ok]
+            if not ok.all() and va.size < 2:
+                # Too few shared seeds to form a test, or a mean difference.
+                recs.append(
+                    {
+                        "metric": str(metric),
+                        "method_a": a,
+                        "method_b": b,
+                        "mean_diff": float("nan"),
+                        "effect_size": float("nan"),
+                        "p_value": float("nan"),
+                    }
+                )
+                pvals.append(float("nan"))
+                tested.append(int(va.size))
+                continue
             # Match the effect size to the test: paired tests get d_z over the
             # per-seed differences; unpaired tests get the pooled-variance d.
             eff = cohens_dz(va, vb) if is_paired else cohens_d(va, vb)
-            # Judged on the seeds this pair compares: on the allow_incomplete
-            # path, those both methods completed.
+            # Judged on the seeds this pair compares: those both methods have
+            # a score on.
             a_constant = np.size(va) < 2 or _is_constant(va)
             b_constant = np.size(vb) < 2 or _is_constant(vb)
             if a_constant and b_constant:
@@ -707,17 +867,28 @@ def compare_methods(
                     "metric": str(metric),
                     "method_a": a,
                     "method_b": b,
-                    "mean_diff": float(np.mean(va) - np.mean(vb)),
+                    # A paired test's mean per-seed difference, the mean d_z
+                    # divides, so the two share a sign; the difference of the
+                    # means, which cohens_d takes, for an unpaired one. Equal
+                    # but for the last bits, where a rounding-level difference
+                    # read with opposite signs in one row.
+                    "mean_diff": float(np.mean(va - vb))
+                    if is_paired
+                    else float(np.mean(va) - np.mean(vb)),
                     "effect_size": eff,
                     "p_value": p,
                 }
             )
             pvals.append(p)
+            tested.append(int(va.size))
         corrected = correct(pvals) if len(pvals) > 1 else pvals
-        # The same count the corrections use for their family size; a family of
-        # 0 (every pair masked) is judged as the single pair, which is what the
-        # seed count alone can say.
-        families[metric] = max(_family_size(pvals), 1)
+        # The pairs the corrections count in their family (`_family_size`),
+        # each by the seeds it was tested on; a family of none (every pair
+        # masked) is judged as a single pair over the grid's seeds, which is
+        # what the seed count alone can say.
+        families[metric] = tuple(
+            sorted(n for n, p in zip(tested, pvals, strict=True) if not np.isnan(p))
+        ) or (n_seeds,)
         for rec, pc in zip(recs, corrected, strict=True):
             rec["p_corrected"] = float(pc)
             rec["significant"] = False if np.isnan(pc) else bool(pc < alpha)
@@ -728,8 +899,9 @@ def compare_methods(
     # distinct reason, naming its metrics unless it holds for all of them (or
     # there is no metric, when the single pair's floor is all there is to say).
     reasons: dict[tuple[str, str], list[str]] = {}
-    for family in sorted(set(families.values()) or {1}):  # one probe per family
-        reason = _underpowered(test, n_seeds, alpha, family, correction)
+    # One probe per distinct family.
+    for family in sorted(set(families.values()) or {(n_seeds,)}):
+        reason = _family_underpowered(test, family, alpha, correction, n_seeds)
         if reason is not None:
             named = [m for m, f in families.items() if f == family]
             reasons.setdefault(reason, []).extend(named)
@@ -739,6 +911,29 @@ def compare_methods(
             noun = "metric" if len(named) == 1 else "metrics"
             scope = f" for {noun} " + ", ".join(repr(str(m)) for m in named)
         warnings.warn(head + scope + tail, UserWarning, stacklevel=2)
+
+    if undefined:
+        # Left out above, as a failed cell's NaN is under allow_incomplete,
+        # but with no completeness record to have said so. Warned of, as the
+        # seed left out may be the one the method did worst on (a model that
+        # collapsed to constant predictions scores NaN, not low).
+        where = "; ".join(
+            f"metric {metric!r}: "
+            + ", ".join(
+                f"method {m!r} on {k} of {n_seeds} seeds" for m, k in by.items()
+            )
+            for metric, by in undefined.items()
+        )
+        warnings.warn(
+            f"NaN scores where the sweep recorded no failed or skipped cell (a "
+            f"metric a seed's predictions leave undefined, such as a "
+            f"correlation over constant predictions), {where}. Each pair is "
+            "compared on the seeds both its methods have a score on, so these "
+            "comparisons use fewer seeds (a pair left with fewer than two is "
+            "masked), and may be biased if the NaN marks a seed that went badly.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # With one seed in the grid every method is "constant", which says nothing
     # about any of them: one warning for the grid, when it has a pair to mask.
@@ -863,9 +1058,19 @@ def paired_item_bootstrap(
     latter is usually far larger, so a seed-significant difference whose item
     interval straddles 0 is not a result you should report.
 
-    ``p_value`` is the two-sided proportion of resamples whose mean difference
-    falls on the opposite side of 0 from the observed one (doubled, capped at 1),
-    with the standard +1 smoothing so it is never exactly 0.
+    ``p_value`` is twice the share of resamples in the smaller tail, at or
+    beyond 0 on one side (a resample at exactly 0 is in both), capped at 1,
+    with the standard +1 smoothing (``(t + 1) / (n_resamples + 1)``) so it is
+    never exactly 0. The interval runs between the order statistics of the
+    resampled means that leave out as many resamples in each tail as that
+    p-value allows below ``alpha`` (Davison and Hinkley's ``(R + 1)`` rule),
+    so it excludes 0 exactly when ``p_value < alpha``: the two can no longer
+    disagree, as an interpolated percentile interval and this count did near
+    ``alpha`` on scores with ties (binary accuracy). Every item's difference
+    rounding (`_FLOAT32_ULPS` of its scores) reads as no difference: the
+    observed difference as a zero-width interval, with ``p_value`` 1.
+    ``n_resamples`` must be enough for some p-value to fall below ``alpha``
+    (40 at 0.05), or this raises ValueError.
 
     ``clusters``: an optional per-item group label. Eval items are often **not
     independent**: several questions about one passage, or several prompts from
@@ -912,6 +1117,8 @@ def paired_item_bootstraps(
     ``_stacklevel`` points the warnings at the caller; the per-pair wrapper adds
     its own frame.
     """
+    _check_alpha(alpha)
+    check_resamples(n_resamples, alpha)
     results: list[tuple[float, float, float, float] | None] = []
     to_resample: list[
         tuple[int, float, np.ndarray]
@@ -966,6 +1173,15 @@ def paired_item_bootstraps(
     return results  # type: ignore[return-value]
 
 
+def _as_array(labels) -> np.ndarray | None:
+    """``np.asarray(labels)``, or None for labels numpy cannot hold as one
+    array (tuples of different lengths), which are grouped as given."""
+    try:
+        return np.asarray(labels)
+    except ValueError:  # numpy 2: "inhomogeneous shape"
+        return None
+
+
 def check_cluster_labels_present(clusters) -> None:
     """Raise ValueError if any of ``clusters`` is missing (NaN or None).
 
@@ -973,14 +1189,15 @@ def check_cluster_labels_present(clusters) -> None:
     before any system runs: in `_cluster_units` alone, a missing label was
     found only by the item bootstrap, after every system call, and never with
     ``item_bootstrap=0`` or a metric that scores no item."""
-    # The labels both as given and as `np.asarray` makes them (which
-    # `_cluster_units` groups). The array alone misses a list of strings with
-    # a NaN among them (what a pandas text column's `tolist()` gives): it
-    # holds strings, the NaN as "nan", one more group. The labels as given
-    # alone miss a list of datetime64 scalars with a NaT, which the array
-    # holds as None.
+    # The labels both as given and as `np.asarray` makes them (by which
+    # `_cluster_units` numbers them, where it groups alike). The array alone
+    # misses a list of strings with a NaN among them (what a pandas text
+    # column's `tolist()` gives): it holds strings, the NaN as "nan", one more
+    # group. The labels as given alone miss a list of datetime64 scalars with
+    # a NaT, which the array holds as None.
     given = clusters.tolist() if isinstance(clusters, np.ndarray) else list(clusters)
-    grouped = np.asarray(clusters).tolist()
+    held = _as_array(clusters)
+    grouped = [] if held is None else held.tolist()
     # Checked dtype-agnostically: `v != v` is True for float, complex and
     # OBJECT-dtype NaN alike (a float-only `dtype.kind == "f"` test misses
     # `df.to_numpy()[:, 0]`, which upcasts to object). NaT is excluded
@@ -999,26 +1216,45 @@ def check_cluster_labels_present(clusters) -> None:
 def _cluster_units(clusters, shape: tuple) -> tuple[np.ndarray, np.ndarray]:
     """``(codes, sizes)`` of the cluster labels: each item's group index and
     each group's item count. ``shape`` is the per-item scores', which the
-    labels must match."""
-    labels = np.asarray(clusters)
-    if labels.shape != shape:
+    labels must match.
+
+    Labels group by equality, as given. A sequence (not an array) is not
+    grouped as ``np.asarray`` holds it: numpy turns a mix of types into one,
+    so ``1`` and ``"1"`` (both ``"1"``), or ``2**53`` and ``2**53 + 1`` beside
+    a float label, shared a cluster, and it reads tuple labels (a composite
+    ``(doc, passage)`` id) as a second dimension, refused as the wrong
+    shape. Where numpy groups a sequence as equality does, its sorted codes
+    are kept, so those labels resample as they always have."""
+    is_array = isinstance(clusters, np.ndarray)
+    given = clusters.tolist() if is_array else list(clusters)
+    got = clusters.shape if is_array else (len(given),)
+    if got != shape:
         raise ValueError(
-            f"`clusters` must have one label per item, got {labels.shape} for {shape} items"
+            f"`clusters` must have one label per item, got {got} for {shape} items"
         )
     check_cluster_labels_present(clusters)
-    flat = labels.tolist()
-    if labels.dtype.kind == "O":
-        # np.unique sorts, and object arrays sort unreliably (mixed types
-        # raise; NaN is unorderable), which silently splits equal labels into
-        # separate codes. A dict factorization groups by equality directly.
-        mapping: dict = {}
-        codes = np.array(
-            [mapping.setdefault(v, len(mapping)) for v in flat], dtype=np.intp
-        )
-    else:
-        # return_inverse gives every item a code, so groups always partition
-        # the data (and it avoids an O(n_groups * n) rescan).
-        codes = np.unique(labels, return_inverse=True)[1].ravel()
+    if is_array and clusters.dtype.kind != "O":
+        # Numpy holds the labels themselves. return_inverse gives every item
+        # a code, so groups always partition the data (and it avoids an
+        # O(n_groups * n) rescan).
+        codes = np.unique(clusters, return_inverse=True)[1].ravel()
+        return codes, np.bincount(codes).astype(float)
+    # np.unique sorts, and mixed objects sort unreliably (mixed types raise;
+    # NaN is unorderable), which silently splits equal labels into separate
+    # codes. A dict factorization groups by equality directly.
+    mapping: dict = {}
+    codes = np.array(
+        [mapping.setdefault(v, len(mapping)) for v in given], dtype=np.intp
+    )
+    if not is_array:
+        coerced = _as_array(given)
+        if coerced is not None and coerced.dtype.kind != "O" and coerced.shape == shape:
+            numbered = np.unique(coerced, return_inverse=True)[1].ravel()
+            # The same partition when each (equality, numpy) code pair is
+            # one group of both.
+            pairs = len(set(zip(codes.tolist(), numbered.tolist(), strict=True)))
+            if pairs == len(mapping) == int(numbered.max()) + 1:
+                codes = numbered
     return codes, np.bincount(codes).astype(float)
 
 
@@ -1111,9 +1347,61 @@ def _bootstrap_means(values: list, sizes, n_resamples: int, seed: int):
     return means
 
 
+def _bootstrap_p(tail: int, n_resamples: int) -> float:
+    """The two-sided bootstrap p-value of a smaller tail of ``tail``
+    resamples (at or beyond 0), with the +1 smoothing."""
+    return min(1.0, 2.0 * (tail + 1) / (n_resamples + 1))
+
+
+def _tail_allowance(alpha: float, n_resamples: int) -> int:
+    """The most resamples the smaller tail may hold for the p-value to fall
+    below ``alpha``, or -1 when even an empty tail does not (too few
+    resamples). Found by the very float comparison significance takes, so an
+    interval bounded by the order statistics past it excludes 0 exactly when
+    the p-value is below ``alpha``."""
+    t = math.ceil(alpha * (n_resamples + 1) / 2) - 2  # the exact answer, +-1
+    while t >= 0 and not _bootstrap_p(t, n_resamples) < alpha:
+        t -= 1
+    while _bootstrap_p(t + 1, n_resamples) < alpha:
+        t += 1
+    return t
+
+
+def check_resamples(n_resamples: int, alpha: float, name: str = "n_resamples") -> None:
+    """Raise ValueError if ``n_resamples`` resamples cannot give a p-value
+    below ``alpha``: the smallest is ``2 / (n_resamples + 1)``, so no
+    interval at that level could exclude 0. ``name`` is the argument the
+    caller took the count as."""
+    if _tail_allowance(alpha, n_resamples) >= 0:
+        return
+    needed = max(1, math.floor(2 / alpha) - 1)
+    while _tail_allowance(alpha, needed) < 0:
+        needed += 1
+    raise ValueError(
+        f"{name}={n_resamples} resamples cannot resolve alpha={alpha}: the "
+        f"bootstrap p-value is at least 2 / ({n_resamples} + 1) = "
+        f"{_bootstrap_p(0, n_resamples):.3g}, so no item interval at that level "
+        f"could exclude 0. Use at least {needed} resamples (the default, "
+        "10,000, resolves it to about 0.0002)."
+    )
+
+
 def _bootstrap_summary(observed: float, means, alpha: float, n_resamples: int):
-    low, high = np.percentile(means, [100 * alpha / 2, 100 * (1 - alpha / 2)])
-    # Two-sided: how often does a resample land on the other side of 0?
-    opposite = (means <= 0).sum() if observed > 0 else (means >= 0).sum()
-    p = min(1.0, 2.0 * (opposite + 1) / (n_resamples + 1))
-    return observed, float(low), float(high), float(p)
+    # Two-sided: how many resamples are at or beyond 0 in the smaller tail?
+    # A resample at exactly 0 is in both: with discrete scores (binary
+    # accuracy) such ties are common.
+    tail = int(min((means <= 0).sum(), (means >= 0).sum()))
+    # The interval leaves out the resamples the p-value allows in each tail
+    # (`_tail_allowance`, the (R + 1) rule): its low end is above 0 exactly
+    # when at most that many are at or below 0, and its high end below 0
+    # likewise, so it excludes 0 exactly when the p-value is below alpha. An
+    # interpolated percentile interval did not: binary scores gave a 95%
+    # interval that excluded 0 beside p = 0.0502.
+    allowed = _tail_allowance(alpha, n_resamples)
+    ordered = np.sort(means)
+    return (
+        observed,
+        float(ordered[allowed]),
+        float(ordered[n_resamples - 1 - allowed]),
+        _bootstrap_p(tail, n_resamples),
+    )

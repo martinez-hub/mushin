@@ -194,7 +194,14 @@ Two caveats worth knowing:
   but the seed-based columns of their pair remain masked.
 
 Pass `item_bootstrap=0` to skip it, or a different resample count (default
-`10_000`).
+`10_000`). The interval's bounds are resampled differences: the order
+statistics past the resamples that `item_p` allows in each tail, so the
+interval excludes 0 exactly when `item_p` is below `alpha`. (Per-item
+differences that are all float32 rounding read as no difference: `item_p` 1,
+with a zero-width interval at the observed difference.) The smallest
+`item_p` that `item_bootstrap` resamples can give is
+`2 / (item_bootstrap + 1)`, so a count that cannot go below `alpha` (fewer
+than 40 at `alpha=0.05`) raises a `ValueError` before anything runs.
 
 ### Grouped items need `clusters=`
 
@@ -243,7 +250,12 @@ Each system maps to either a 1-D sequence of per-item scores (a single run: the
 item-level columns are populated and the seed-based ones are masked, because one
 run says nothing about decoding noise) or a 2-D `(n_seeds, n_items)` array, which
 gives both dimensions. Systems must cover the same items in the same order; call
-once per metric.
+once per metric. Items are paired by position, except that scores given as a
+pandas `Series` (or a `DataFrame`, runs by items) carry their items' labels:
+two systems whose labels differ, or list the same items in another order,
+raise a `ValueError`, so reindex one by the other's labels first
+(`scores["b"].reindex(scores["a"].index)`). A system may be named by any
+value, such as an integer id; the rows name it by `str()`.
 
 Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
 holds it (`"0.8"`), read with `float()`. Anything else, such as `None`, a

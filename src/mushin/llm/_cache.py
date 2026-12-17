@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import pickle
@@ -103,13 +104,44 @@ def _content(value: Any) -> tuple:
         key = ("tensor", str(t.dtype), tuple(t.shape), _sha256(data))
         state = vars(value)  # empty for a plain tensor or a Parameter
         return (*key, _canonical(dict(state))) if state else key
+    oc = sys.modules.get("omegaconf")
+    if oc is not None and isinstance(value, (oc.DictConfig, oc.ListConfig)):
+        # A node of a Hydra config by what it holds, resolved: its pickle
+        # holds its parent chain, the whole config, so adding an example, or
+        # changing a value the input never reads, gave every input a new key
+        # and called the system again on all of them.
+        try:
+            plain = oc.OmegaConf.to_container(value, resolve=True)
+        except Exception as err:  # resolution fails with several types: one answer
+            raise TypeError(f"cannot resolve it ({type(err).__name__}: {err})") from err
+        return ("omegaconf", _canonical(plain))
     try:
         # Protocol 4 rather than the interpreter's default, which a newer
         # Python raises: the key must not change with the Python version.
-        blob = pickle.dumps(value, protocol=4)
+        buffer = io.BytesIO()
+        _SortedSetPickler(buffer, protocol=4).dump(value)
+        blob = buffer.getvalue()
     except Exception as err:  # pickling fails with several types: one answer
         raise TypeError(f"cannot pickle it ({type(err).__name__}: {err})") from err
     return ("pickle", _sha256(blob))
+
+
+class _SortedSetPickler(pickle.Pickler):
+    """A pickler that writes each set and frozenset as its items' keys,
+    sorted, so a pickled input holding one keys alike in every process.
+
+    pickle writes a set's items in iteration order, which the hash seed
+    decides for strings, and `_canonical`'s sort reaches only a set it sees
+    itself, not one inside a pickled object (a dataclass of tags): every run
+    missed, called the system again, and a stochastic system answered other
+    than the run it should have replayed. Anything without a set pickles as
+    `pickle.dumps` writes it, so its key is the one it always had. The bytes
+    are only hashed, never loaded."""
+
+    def persistent_id(self, obj: Any) -> Any:
+        if type(obj) in (set, frozenset):
+            return (type(obj).__name__, sorted(_key(v) for v in obj))
+        return None
 
 
 def _key(value: Any) -> str:
@@ -117,11 +149,19 @@ def _key(value: Any) -> str:
 
 
 def input_keys(inputs: Sequence[Any]) -> list[str]:
-    """Each input's cache key, raising TypeError for one that has none."""
+    """Each input's cache key, raising TypeError for one that has none.
+
+    An input that occurs again (a duplicate prompt) is keyed by its content
+    and its occurrence: the first keeps the content's key, the k-th takes
+    one made from it and k. Keyed by content alone, both occurrences were
+    called, both outputs written under one key, and a replay gave both the
+    last one's output, so a stochastic system's replayed scores differed
+    from the run they replayed."""
     keys = []
+    seen: dict[str, int] = {}
     for i, inp in enumerate(inputs):
         try:
-            keys.append(_key(inp))
+            key = _key(inp)
         except TypeError as err:
             raise TypeError(
                 f"`cache=` cannot key input {i}, a {type(inp).__qualname__}: "
@@ -129,6 +169,9 @@ def input_keys(inputs: Sequence[Any]) -> list[str]:
                 "numpy arrays, torch tensors, and objects that can be pickled. "
                 "Pass inputs of those kinds, or call without `cache=`."
             ) from err
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        keys.append(key if occurrence == 0 else _sha256(f"{key}#{occurrence}".encode()))
     return keys
 
 

@@ -21,6 +21,27 @@ seed-matched values (seed 0 of method A vs seed 0 of method B). Use them when
 the same seeds are used for both methods (the common case in mushin). Independent
 tests (`welch`, `ttest_ind`, `mannwhitney`) treat the two groups as unrelated.
 
+## The data it compares
+
+`compare_methods` compares one score per method and seed: every data variable
+of the dataset must have exactly the dims `method` and `seed`. A sweep over
+another parameter as well (`lr`) gives a dataset with that dim too, which it
+refuses with a `ValueError` naming the dim, even at size 1: read as more
+seeds, each value of it would count as another sample and give a p-value
+the seeds cannot support. Compare at one value of it (`ds.sel(lr=0.01)`, or a
+loop over its values) or average over it (`ds.mean("lr")`) first.
+`BenchmarkResult.summary()` refuses such a dataset too.
+
+Each pair is compared on the seeds both its methods have a score on (not
+NaN): its test, `mean_diff` and `effect_size` alike. A NaN score is a cell
+that failed or was skipped, which `compare_methods` refuses unless you pass
+`allow_incomplete=True`, or a metric that a seed's predictions leave
+undefined, such as a correlation over constant predictions. The sweep keeps
+no record of the second kind, so `compare_methods` warns of it, naming the
+metric, the method and how many seeds it lacks: the pair is tested on fewer
+seeds, and the NaN may mark the seed a method did worst on. A pair left with
+fewer than two shared seeds is masked (NaN p-value, not significant).
+
 ### Ties in the rank tests
 
 Scores tie often: accuracy on a small evaluation set, or a method that scores
@@ -49,6 +70,10 @@ each test in proportion to how many tests remain. The corrected p-values are
 stored in `result.comparisons["p_corrected"]`.
 
 The family-wise error rate is controlled at your chosen `alpha` (default 0.05).
+`alpha` is a significance level, strictly between 0 and 1: any other value
+raises a `ValueError` before anything is computed (in `compare` and `Study`,
+before any model runs or trains), and a value above 0.5, which reads like a
+confidence level (0.95 for 95%), warns.
 
 Pass `correction=` to `compare`/`compare_methods`/`compare_scores` to choose the
 scheme: `"holm"` (default, family-wise error control), `"bonferroni"` (more
@@ -68,7 +93,9 @@ In addition to the p-value, mushin reports **Cohen's d** as
 (`wilcoxon`, `ttest_rel`) report the paired *d<sub>z</sub>*: mean of the
 per-seed differences over their standard deviation, while unpaired tests
 report the classic pooled-variance d. Both measure the magnitude of the
-difference in units of standard deviations:
+difference in units of standard deviations. `mean_diff` is `method_a` minus
+`method_b`; under a paired test it is the mean of the per-seed differences,
+the numerator of d<sub>z</sub>, so the two always share a sign:
 
 | |d| | Interpretation |
 |---|---|
@@ -126,6 +153,12 @@ seeds, compare fewer methods, or a parametric test such as test='welch'.
 
 `correction="fdr_bh"` and `correction="none"` leave the bar at `alpha`, so the
 single-pair floor applies however many methods there are.
+
+A pair is tested on the seeds both its methods have a score on, so where a
+NaN score is left out (under `allow_incomplete=True`, say), the warning judges
+each pair by its own seeds, not the grid's: a 6-seed grid with 3 cells
+failed per method warns that Wilcoxon `cannot reach alpha=0.05 with 3 seeds a
+pair (those both its methods have a score on)`.
 
 ## Methods constant across seeds
 

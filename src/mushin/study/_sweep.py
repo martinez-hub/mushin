@@ -6,6 +6,7 @@ checkpoint paths deterministically."""
 from __future__ import annotations
 
 import errno
+import json
 import os
 import shutil
 import uuid
@@ -194,6 +195,25 @@ def place_checkpoint(
             )
 
 
+def _fingerprint_text(names: Sequence[str], identities: dict[str, str]) -> str:
+    """The text Study's methods fingerprint hashes: each name with its
+    code's identity, in order.
+
+    Joined as ``name:identity`` pairs by ``,``, as recorded sweeps were, while
+    no name holds ``,`` or ``:``, so such a sweep resumes without
+    re-training. A name holding either could embed another method's identity,
+    so that two mappings read alike (``{"a": fa, "b": fb}`` and
+    ``{"a:<fa's identity>,b": fb}``) and a resume of one reused the other's
+    checkpoints: such names are written as JSON, where a name is one string
+    whatever it holds."""
+    texts = [str(n) for n in names]
+    if any("," in t or ":" in t for t in texts):
+        return json.dumps(
+            [[t, identities[n]] for t, n in zip(texts, names, strict=True)]
+        )
+    return ",".join(f"{t}:{identities[n]}" for t, n in zip(texts, names, strict=True))
+
+
 def run_training_sweep(
     methods: dict[str, TrainFn],
     seeds: Sequence[int],
@@ -275,7 +295,7 @@ def run_training_sweep(
             UserWarning,
             stacklevel=2,
         )
-    _fp_src = ",".join(f"{n}:{_identities[n]}" for n in names)
+    _fp_src = _fingerprint_text(names, _identities)
     methods_fp = hashlib.sha256(_fp_src.encode()).hexdigest()[:16]
 
     def task(method_index, seed, methods_fingerprint=""):

@@ -114,11 +114,19 @@ What it does:
 - `experiment.workflow` is the `MultiRunMetricsWorkflow` of the latest `run()`
   call, a dry run included: read its `failures`, `skipped`, `working_dir` and
   `to_dataframe()` right after the run you care about.
-- `compare_methods` runs a paired test (Wilcoxon by default) for each pair of
-  methods across seeds, and corrects the p-values for the number of pairs
-  (Holm). Its table has `mean_diff` and `effect_size`, the raw and corrected
-  p-values, and `significant`. `mean_diff` is `method_a - method_b`, so a
-  negative value means `method_b` scored higher.
+- `compare_methods` takes one score per method and seed: every data variable
+  must have exactly the dims `method` and `seed`. Any other swept dimension,
+  `lr` here, must be selected away first (`ds.sel(lr=0.01)`, or a loop over
+  its values) or averaged over (`ds.mean("lr")`); a dataset with another
+  dim, even one of size 1, raises a `ValueError` that names it. It runs a
+  paired test (Wilcoxon by default) for each pair of methods across seeds,
+  and corrects the p-values for the number of pairs (Holm). Its table has
+  `mean_diff` and `effect_size`, the raw and corrected p-values, and
+  `significant`. `mean_diff` is `method_a - method_b`, so a negative value
+  means `method_b` scored higher. A NaN score the sweep did not record as a
+  failure (a metric that a seed's predictions leave undefined, such as a
+  correlation over constant predictions) leaves that seed out of the pairs
+  it belongs to, with a warning; failed cells are refused (see Failures).
 
 ## Rules that prevent wrong results and wasted compute
 

@@ -532,3 +532,140 @@ def test_each_input_is_keyed_once_per_call(tmp_path, monkeypatch):
             cache=tmp_path,
         )
     assert keyed == ["p", "q", "r"]
+
+
+def test_a_set_inside_a_pickled_input_keys_alike_whatever_the_hash_seed():
+    """An input keyed by its pickle (a dataclass, not JSON data) holding a
+    set: pickle writes a set in iteration order, which the hash seed decides
+    for strings, so its key changed from one process to the next and the
+    cache never hit. An object without a set keeps the key it had."""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import dataclasses\n"
+        "from mushin.llm._cache import input_keys\n"
+        "@dataclasses.dataclass\n"
+        "class Prompt:\n"
+        "    text: str\n"
+        "    tags: frozenset\n"
+        "words = [f'w{i}' for i in range(50)]\n"
+        "print(input_keys([Prompt('q', frozenset(words)), ('q', {*words})]))\n"
+    )
+    keys = {
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(keys) == 1, keys
+
+
+def test_a_pickled_input_without_a_set_keeps_its_key():
+    """The pickler writes anything but a set as pickle.dumps does, so a
+    cache filled before keeps hitting."""
+    import io
+    import pickle
+    from fractions import Fraction
+
+    from mushin.llm._cache import _SortedSetPickler
+
+    for value in (Fraction(3, 7), range(3), [Fraction(1, 2), {"a": (1, 2)}]):
+        buffer = io.BytesIO()
+        _SortedSetPickler(buffer, protocol=4).dump(value)
+        assert buffer.getvalue() == pickle.dumps(value, protocol=4)
+    # The key range(3) had before the pickler.
+    assert _key(range(3)) == (
+        "0f547ea7bdcc60edf581e5ddbce6e95494219a75b57839a2ee7dea9b36d555b3"
+    )
+
+
+def test_a_config_node_is_keyed_by_what_it_holds_not_its_whole_config(tmp_path):
+    """An example from a Hydra config reaches the system as a DictConfig
+    node, whose pickle holds its parents: the whole config. Adding an example,
+    or changing a value the input never reads (the model's name), gave every
+    input a new key and called the system again on all of them."""
+    from omegaconf import OmegaConf
+
+    from mushin.llm import compare_llms
+
+    calls = []
+
+    def system(inputs, seed):
+        calls.extend(inputs)
+        return [f"answer to {i['q']}" for i in inputs]
+
+    def called_on(cfg):
+        before = len(calls)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compare_llms(
+                {"s": system},
+                cfg.data,
+                lambda o, r: float(len(o)),
+                seeds=[0, 1],
+                cache=tmp_path,
+                item_bootstrap=0,
+            )
+        return len(calls) - before
+
+    xy = [{"input": {"q": "x"}}, {"input": {"q": "y"}}]
+    assert called_on(OmegaConf.create({"model": "m1", "data": xy})) == 4
+    assert called_on(OmegaConf.create({"model": "m1", "data": xy})) == 0
+    xyz = [*xy, {"input": {"q": "z"}}]
+    assert called_on(OmegaConf.create({"model": "m1", "data": xyz})) == 2
+    assert called_on(OmegaConf.create({"model": "m2", "data": xy})) == 0
+    # Interpolations are resolved: a node keys by the value it reads.
+    cfg = OmegaConf.create({"v": "x", "data": [{"input": {"q": "${v}"}}]})
+    assert called_on(cfg) == 0
+
+
+def test_a_replay_gives_each_duplicate_input_its_own_output(tmp_path):
+    """Two examples with one input shared a key: a stochastic system answered
+    them differently in the run that filled the cache, and the replay gave
+    both the answer written last, so its scores were not the run's."""
+    import itertools
+
+    from mushin.llm import compare_llms
+
+    counter = itertools.count()
+
+    def sampler(inputs, seed):  # samples anew on every call
+        return [f"{x}:{next(counter)}" for x in inputs]
+
+    data = [
+        {"input": "same prompt", "reference": None},
+        {"input": "same prompt", "reference": None},
+        {"input": "other", "reference": None},
+    ]
+    runs = []
+    for _ in range(2):  # the first run fills the cache; the second replays it
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            res = compare_llms(
+                {"s": sampler},
+                data,
+                lambda out, ref: float(out.split(":")[1]),
+                seeds=[0, 1],
+                cache=tmp_path,
+                item_bootstrap=0,
+            )
+        runs.append(res.data["score"].values.tolist())
+    assert runs[0] == runs[1]
+    assert next(counter) == 6  # the replay called nothing
+
+
+def test_a_duplicate_input_keeps_the_first_occurrence_key():
+    """The first occurrence of an input keeps the key it always had, so a
+    cache filled before still hits for every input that occurs once."""
+    from mushin.llm._cache import input_keys
+
+    keys = input_keys(["a", "b", "a", "a"])
+    assert keys[:2] == [_key("a"), _key("b")]
+    assert len(set(keys)) == 4
+    assert input_keys(["a", "b", "a", "a"]) == keys

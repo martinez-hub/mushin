@@ -500,8 +500,17 @@ def parse_score(reply: str) -> float:
     score is 0.9.``, while ``Score: 0.8`` then ``the score is 0.8.`` reads
     0.8. A whole JSON reply (rule 1) is not checked.
 
-    Any refusal raises ValueError, and its message gives these formats.
+    Any refusal raises ValueError, and its message gives these formats. A
+    reply that is not text (``None``, which a judge API can give for a
+    refused or empty completion; ``bytes``) is refused so too.
     """
+    if not isinstance(reply, str):
+        # Refused as any reply this cannot read, not with the AttributeError
+        # or TypeError its string methods raised, which a caller retrying on
+        # ValueError did not catch.
+        raise _unparsed(
+            reply, f" (a reply is text, and this is a {type(reply).__name__})"
+        )
     text = "\n".join(reply.strip().splitlines())
     found = _json_object(text)
     if found is not None:  # 1. JSON
