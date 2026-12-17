@@ -156,7 +156,9 @@ rules:
   Optuna, Nevergrad and Ax sweepers before any job runs: they pick each trial
   from the last one's result, and their trials form no grid. Run such a
   search as its own step, then sweep the points it finds (the workflows
-  guide's "Hyperparameter search").
+  guide's "Hyperparameter search"). Give every axis to `run()`, as a keyword
+  or in `overrides=`: it also refuses a sweep written into the config's own
+  `hydra.sweeper.params`, whose axes its dataset cannot see.
 - **Each cell runs in its own directory**, so a relative path in the task
   resolves there, not in the project. Build input paths from
   `mushin.original_cwd()`, for example
