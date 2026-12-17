@@ -91,6 +91,21 @@ def test_instantiate_hands_hydra_a_structured_config_allowing_objects(
     assert config.value is held
 
 
+@pytest.mark.parametrize("container", ["list", "dict"])
+def test_instantiate_hands_hydra_a_plain_container_allowing_objects(
+    hydra_instantiate, container
+):
+    """A plain list or dict is built into a config allowing objects, as Hydra
+    1.3 built one and Hydra 1.4 does not: a task's default holding a function
+    reached the task on 1.3 and failed on 1.4 (`Zen` instantiates each
+    field a task takes, its defaults included)."""
+    held = object()
+    _hydra.instantiate([1, held] if container == "list" else {"a": [held]})
+    ((config, _),) = hydra_instantiate
+    assert OmegaConf.is_config(config)
+    assert (config[1] if container == "list" else config.a[0]) is held
+
+
 #: What stands in for Hydra 1.4's ``hydra.utils.UNSAFE_DISABLE_EXECUTION_CHECKS``.
 _UNCHECKED = object()
 

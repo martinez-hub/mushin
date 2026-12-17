@@ -1,0 +1,1 @@
+A resume over an axis whose values changed type but not text (`x=[1, 2]`, then `x=["1", "2"]`) no longer deletes the earlier cells' results it set aside under `.mushin/`: the two share a key, and the later cells' records counted the earlier entries as theirs. A later resume over the earlier values reuses them, as it does for any other cell a resume left out.

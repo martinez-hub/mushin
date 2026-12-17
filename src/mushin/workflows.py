@@ -4809,6 +4809,27 @@ def _config_failure(resolved: Any) -> str:
     return "fingerprinted" if error is None else f"fingerprinted ({_error_line(error)})"
 
 
+def _checkpoint_refused(combo, refused, resolved) -> str:
+    """The warning for a resumed cell that trains from scratch because this
+    run has no fingerprint to show that the checkpoint an earlier run left
+    in its dir is of this config and task code (``refused``, from
+    `checkpoint_refused`)."""
+    from ._sweep_io import combo_key
+
+    checkpoint, lacks = refused
+    why = []
+    if "config" in lacks:
+        why.append(f"its config could not be {_config_failure(resolved)}")
+    if "task code" in lacks:
+        why.append("no source of the task can be read")
+    return (
+        f"resume: cell {combo_key(combo)!r}: {' and '.join(why)}, so the "
+        f"checkpoint an earlier run left in its dir ({checkpoint.name}) cannot "
+        "be shown to be of this config and task code; it is not resumed "
+        "from, and the cell trains from scratch."
+    )
+
+
 def _error_line(error: BaseException) -> str:
     """``Type: first line of the message``: OmegaConf's errors go on to
     list the key and the object's type on lines of their own."""
@@ -5209,9 +5230,9 @@ class _TaskRunner:
         A resume reuses a completed cell from one of the records its prior
         sweep holds of it (`_reuse_prior`): the newest of its own records
         (`_prior_record`) whose fingerprints match, else the newest with none
-        to compare; never when the cell's config has no fingerprint while
-        the record has one (the job runs it, with a warning: a result cannot
-        be checked against a config that cannot be resolved).
+        to compare; never when the cell's config has no fingerprint (the job
+        runs it, with a warning: a result cannot be checked against a config
+        that cannot be resolved).
 
         ``strict`` is the driver's. A resume does not reuse a cell whose
         prior record has a fingerprint this process cannot take (a config it
@@ -5356,13 +5377,20 @@ class _TaskRunner:
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
         record lacks (a pre-fingerprint sweep) cannot be checked, so it is
-        no reason to re-run: legacy sweeps still resume. One this run lacks
-        while the record has it cannot be shown to match: a config that
-        cannot be resolved runs the cell, with a warning (the job defines
-        the config); the driver (``strict``) leaves it to the job."""
+        no reason to re-run: legacy sweeps still resume. A config this run
+        has no fingerprint of (one that cannot be resolved) cannot be shown
+        to match any record, and a task with no source cannot be shown to
+        match a record that has its code's: the cell runs, with a warning
+        (the job defines the config); the driver (``strict``) leaves it to
+        the job. A task with no source under a record with none is reused,
+        as a run of it warns (`code_fingerprint`). A record whose config
+        fingerprint is the one mushin 0.22.1 and earlier took
+        (`config_hash_from_before_types`), which does not tell this config
+        from another, is not reused either: the cell runs once, with a
+        warning saying why."""
         import warnings
 
-        from ._resume import changed_project_code
+        from ._resume import changed_project_code, config_hash_from_before_types
 
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
@@ -5395,15 +5423,27 @@ class _TaskRunner:
             deps_changed = bool(changed_deps)
             if strict and prior_deps is not None and not _covers(deps, prior_deps):
                 return _COMPUTE
-            # A prior result computed under a config fingerprint cannot be
-            # shown to be this config's when this one has none (it cannot be
-            # resolved, or serialized): the cell runs, as the job defines
-            # it, rather than return a result its config cannot be checked
-            # against.
-            unchecked = prior_config is not None and chash is None
+            # No prior result can be shown to be this config's when this one
+            # has no fingerprint (it cannot be resolved, or holds a value
+            # with no faithful text), whether or not the record has one: the
+            # cell runs, as the job defines it, rather than return a result
+            # its config cannot be checked against.
+            unchecked = chash is None
+            # Nor one computed under a fingerprint of the task's code when
+            # this run has none (its source cannot be read).
+            code_unchecked = prior_code is not None and self.code_hash is None
+            # A fingerprint taken as mushin 0.22.1 and earlier took it, which
+            # wrote this config's keys and values that JSON lacks as text, or
+            # took none: it does not tell this config from another.
+            earlier = (
+                not unchecked
+                and prior_config != chash
+                and config_hash_from_before_types(prior_config, resolved)
+            )
             if strict and (
                 unchecked
-                or (prior_code is not None and self.code_hash is None)
+                or code_unchecked
+                or earlier
                 or (prior_deps is not None and changed_deps is None)
                 or config_changed
                 or code_changed
@@ -5415,6 +5455,23 @@ class _TaskRunner:
                     f"resume: cell {key!r}: its config could not be "
                     f"{_config_failure(resolved)}; its prior result cannot be "
                     "checked against it, so it runs instead of being reused."
+                )
+                continue
+            if code_unchecked:
+                refusal = refusal or (
+                    f"resume: cell {key!r}: no source of the task can be read "
+                    "in this run, so its prior result, recorded under a "
+                    "fingerprint of the task's code, cannot be checked against "
+                    "it; it runs instead of being reused."
+                )
+                continue
+            if earlier:
+                refusal = refusal or (
+                    f"resume: cell {key!r} was recorded by mushin 0.22.1 or "
+                    "earlier, whose config fingerprint did not tell this config "
+                    "from others (it wrote a key or value of a type JSON lacks, "
+                    "an int or enum key, a path, as text, or took none); it "
+                    "runs again, once, instead of being reused."
                 )
                 continue
             if config_changed or code_changed or deps_changed:
@@ -5484,12 +5541,10 @@ class _TaskRunner:
         )
 
         # A record's fingerprints are those its result was accepted under:
-        # computed there, or taken on at a reuse. A reused cell keeps the
-        # prior record's where this run has none (a task whose source cannot
-        # be read), or a later resume under other code would have nothing to
-        # compare and would reuse it (#396). A config without one is never
-        # reused over a prior with one (`_reuse_prior`), so `chash` is the
-        # prior's. Where the prior has none (a record from before
+        # computed there, or taken on at a reuse. A config without one is
+        # never reused, nor a task without one over a prior with one
+        # (`_reuse_prior`), so each is the prior's where the prior has it
+        # (#396). Where the prior has none (a record from before
         # fingerprints, reused unchecked), the cell takes this run's, so a
         # later resume under another config or code runs it rather than
         # reusing it unchecked again; `taken_on` names them for the warning
@@ -6137,13 +6192,14 @@ class _TaskRunner:
             _CURRENT_CONFIG,
             _CURRENT_RESUME,
             attempt_identity,
-            build_resume_context,
+            checkpoint_refused,
             discover_last_ckpt,
             read_cell_status,
             recorded_checkpoint,
             resolved_config,
             resolved_config_hash,
             restart_count,
+            resume_context_and_mark,
         )
         from ._sweep_io import (
             METRICS_FILE,
@@ -6291,8 +6347,13 @@ class _TaskRunner:
             # below replaces it. In a job of several tasks, the first decides
             # the attempt's context and records it with 'running'; the others
             # take it from that record, or compute the same from the prior
-            # one it replaces, when they read first.
-            rc = build_resume_context(
+            # one it replaces, when they read first. Either way the
+            # checkpoint is the one the first task's record allows (its
+            # mark, kept for the look after pre_task below): a task that
+            # looked as the prior record allowed was handed one of another
+            # config, or of a run this one cannot show is of its config and
+            # code, that the first task's record marks foreign (#391).
+            rc, mark = resume_context_and_mark(
                 cwd,
                 combo,
                 adopt=None
@@ -6300,6 +6361,7 @@ class _TaskRunner:
                 else attempt_identity(
                     run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
                 ),
+                fingerprint=(self.run_id, chash, self.code_hash),
             )
             if several:
                 write_status = functools.partial(
@@ -6320,6 +6382,15 @@ class _TaskRunner:
             if first and earlier.get("run_id") != self.run_id:
                 remove_sidecar(cwd / METRICS_FILE)
                 remove_sidecar(cwd / PROVENANCE_FILE)
+            # A checkpoint another run left that the 'running' record below
+            # takes as foreign only because this run has no fingerprint to
+            # show it is of this config and task code (#391): said once the
+            # cell is known to train from scratch, below.
+            refused = (
+                checkpoint_refused(cwd, combo, self.run_id, chash, self.code_hash)
+                if first and rc.is_resume
+                else None
+            )
             # 'running' is written before the hooks that take time (pre_task,
             # provenance capture), so a job killed in them leaves its own record
             # in the dir, not a prior sweep's: a reload would take that one's
@@ -6366,7 +6437,14 @@ class _TaskRunner:
                 # pre_task may stage a checkpoint into the cell dir (the
                 # resilience guide's pattern), so the checkpoint is looked for
                 # after it, as it was when the hook ran first.
-                rc = dataclasses.replace(rc, last_ckpt=discover_last_ckpt(cwd))
+                rc = dataclasses.replace(
+                    rc, last_ckpt=discover_last_ckpt(cwd, mark=mark)
+                )
+                if refused is not None and rc.last_ckpt is None:
+                    # warn <- here (__call__) <- its caller
+                    warn_best_effort(
+                        _checkpoint_refused(combo, refused, resolved), stacklevel=2
+                    )
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
@@ -9464,8 +9542,12 @@ class BaseWorkflow:
             prior_manifest=_prior_manifest,
             # The task's source, through decorators and partials, and the
             # arguments a partial binds (`code_identity`): a resume after
-            # changing them re-runs its cells.
-            code_hash=code_fingerprint(self.task),
+            # changing them re-runs its cells. What it cannot cover is
+            # warned about only where it matters: on a resume, or with
+            # cache_dir.
+            code_hash=code_fingerprint(
+                self.task, resume=resume, caching=bool(cache_dir)
+            ),
             max_total_seconds=max_total_seconds,
             sampled_indices=sampled_indices,
             cache_dir=cache_dir,
@@ -10373,7 +10455,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             not (so neither does a prompt a decorator reads from a
             docstring). The task function's own source is compared as text,
             as before, so any edit to it re-runs its cells, a comment
-            included. A task defined in the driver script is compared by what
+            included, and so are the values it closes over and the defaults
+            of its parameters that its source does not write as literals (a
+            task a factory makes: ``def task(x, factor=scale)``), compared as
+            a ``partial``'s arguments are, a function among any of them by its
+            own code, defaults and closure. A task whose source no
+            file holds (piped to ``python``, ``python -c``, made by ``exec``)
+            has no code fingerprint: a resume does not see an edit to it, and
+            ``cache_dir`` is not used; a run with either says so. A task
+            defined in the driver script is compared by what
             its definition can reach by name in the script (a helper, a
             constant, a star import, a definition a project decorator
             registers, in the main block too), not by the run call, other
@@ -10398,8 +10488,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             a copy such as ``dataclass(slots=True)(C)``) is not read, but
             re-runs them whenever that cell runs again and after a restart. A
             resume on another Python version can also re-run the cells of a
-            class stated more than once in its cell. No value is compared (a
-            number, a string, a dict config): pass one as a swept parameter,
+            class stated more than once in its cell. No value the notebook
+            holds is compared (a number, a string, a dict config): pass one as
+            a swept parameter,
             or use a new ``working_dir`` after editing it. A re-run
             warns, naming the file (``helpers (file)``) or the notebook name
             (``helper (notebook)``). Files are compared as
@@ -10549,6 +10640,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             the project code cannot be fingerprinted (a warning says so), the
             cache is not used for that cell, and a partial task never uses the
             cache, as on main: the key cannot see into the data it binds.
+            Nor does a task with no readable source, or one closing over a
+            value mushin cannot compare (a run with ``cache_dir`` says so).
         notes : str | None (default: None)
             A free-form note recorded for the sweep, in the manifest, on
             ``wf.notes``, and as the dataset attr ``mushin_notes``. Lineage for

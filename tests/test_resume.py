@@ -1,10 +1,14 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
+import enum
 import json
 import os
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from mushin._resume import (
     STATUS_FILE,
@@ -15,6 +19,12 @@ from mushin._resume import (
     sidecar_job_fields,
     write_cell_status,
 )
+
+#: What a task notes across a run and its resume: module state, not a value
+#: the task closes over, which its code fingerprint covers (a list it
+#: appends to would be another value, and the task another's code, at the
+#: resume).
+_SEEN: list = []
 
 
 def test_write_then_read_cell_status(tmp_path):
@@ -330,13 +340,13 @@ def test_a_swept_non_finite_cell_resumes_its_own_checkpoint(tmp_path, x):
     from mushin import multirun
     from mushin.workflows import MultiRunMetricsWorkflow
 
-    seen = {}
+    _SEEN.clear()
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(x, mushin_resume=None):
             last = mushin_resume.last_ckpt
-            seen[mushin_resume.attempt] = None if last is None else last.read_text()
+            _SEEN.append(None if last is None else last.read_text())
             if mushin_resume.attempt == 1:
                 (Path.cwd() / "last.ckpt").write_text(f"x={x}")
                 raise RuntimeError("first attempt fails")
@@ -347,7 +357,7 @@ def test_a_swept_non_finite_cell_resumes_its_own_checkpoint(tmp_path, x):
         warnings.simplefilter("ignore")
         W().run(on_error="nan", **sweep)
     W().run(resume=True, **sweep)
-    assert seen == {1: None, 2: f"x={x}"}
+    assert _SEEN == [None, f"x={x}"]
 
 
 @pytest.mark.parametrize("x", [float("inf"), float("nan")], ids=["inf", "nan"])
@@ -397,19 +407,32 @@ def test_a_cell_taking_a_dir_over_is_not_handed_its_checkpoints(tmp_path):
 
 
 def test_a_cells_own_checkpoint_is_preferred_to_a_foreign_last(tmp_path):
-    write_cell_status(tmp_path, status="completed", combo={"x": 1}, attempt=1)
+    # Each run's records name it, as the runner's do: a record that names
+    # no run and no fingerprint cannot show that the checkpoints beside it
+    # are its own (`_same_fingerprint`).
+    write_cell_status(
+        tmp_path, status="completed", combo={"x": 1}, attempt=1, run_id="one"
+    )
     _old_ckpt(tmp_path / "last.ckpt", "x=1")
-    write_cell_status(tmp_path, status="running", combo={"x": 2}, attempt=1)
+    write_cell_status(
+        tmp_path, status="running", combo={"x": 2}, attempt=1, run_id="two"
+    )
     (tmp_path / "epoch=1.ckpt").write_text("x=2")
-    write_cell_status(tmp_path, status="completed", combo={"x": 2}, attempt=1)
+    write_cell_status(
+        tmp_path, status="completed", combo={"x": 2}, attempt=1, run_id="two"
+    )
     rc = build_resume_context(tmp_path, {"x": 2})
     assert rc.last_ckpt.name == "epoch=1.ckpt"
 
 
 def test_a_cells_own_checkpoints_are_never_foreign(tmp_path):
-    write_cell_status(tmp_path, status="running", combo={"x": 1}, attempt=1)
+    write_cell_status(
+        tmp_path, status="running", combo={"x": 1}, attempt=1, run_id="one"
+    )
     _old_ckpt(tmp_path / "last.ckpt", "x=1")
-    write_cell_status(tmp_path, status="failed", combo={"x": 1}, attempt=1)
+    write_cell_status(
+        tmp_path, status="failed", combo={"x": 1}, attempt=1, run_id="one"
+    )
     assert "foreign_ckpts" not in read_cell_status(tmp_path)
     assert build_resume_context(tmp_path, {"x": 1}).last_ckpt.read_text() == "x=1"
 
@@ -533,13 +556,14 @@ def test_the_guides_lightning_recipe_resumes_from_its_checkpoint(tmp_path):
     from mushin.testing.lightning import SimpleLightningModule
     from mushin.workflows import MultiRunMetricsWorkflow
 
-    seen = []
+    _SEEN.clear()
+    seen = _SEEN
 
     class Train(MultiRunMetricsWorkflow):
         @staticmethod
         def task(seed, mushin_resume=None):
             ckpt = mushin_resume.last_ckpt
-            seen.append(ckpt)
+            _SEEN.append(ckpt)
             trainer = pl.Trainer(
                 default_root_dir=mushin_resume.dir,
                 callbacks=[ModelCheckpoint(dirpath=mushin_resume.dir, save_last=True)],
@@ -745,18 +769,28 @@ def test_a_job_entry_is_written_as_given(tmp_path):
 # attempt under another (#391).
 
 
+#: What the tasks `_ckpt_sweep` and `_table_sweep` make read: the list each
+#: notes what it ran or was handed in, and whether it fails. Not values they
+#: close over, which a task's code fingerprint covers: a task made to fail
+#: would be another task's code, never handed the checkpoint the one before
+#: it wrote, and a list it appends to another value at the resume.
+_TASK_STATE: dict = {}
+
+
 def _ckpt_sweep(seen, fail=False):
     """A workflow class whose task notes the checkpoint it was handed, writes
     its own naming its lr, and fails when ``fail``."""
     from mushin.workflows import MultiRunMetricsWorkflow
 
+    _TASK_STATE.update(seen=seen, fail=fail)
+
     class W(MultiRunMetricsWorkflow):
         @staticmethod
         def task(x, lr, mushin_resume=None):
             last = mushin_resume.last_ckpt
-            seen.append(None if last is None else last.read_text())
+            _TASK_STATE["seen"].append(None if last is None else last.read_text())
             (Path.cwd() / "last.ckpt").write_text(f"lr={lr}")
-            if fail:
+            if _TASK_STATE["fail"]:
                 raise RuntimeError("fails after its checkpoint")
             return dict(v=1.0)
 
@@ -893,6 +927,121 @@ def test_a_record_without_a_fingerprint_does_not_hand_on_the_old_checkpoint(tmp_
     assert discover_last_ckpt(tmp_path) is None
 
 
+class _Optimizer:
+    """An object a resolver builds into a config: mushin has no faithful
+    text of it, so the config has no fingerprint."""
+
+    def __init__(self, lr):
+        self.lr = lr
+
+
+@pytest.fixture
+def optimizer():
+    """``${mushin_test_optimizer:<lr>}`` resolves to a config that holds an
+    `_Optimizer` (one that allows objects, as a task's resolution keeps
+    it); the resolver is cleared after the test."""
+    from omegaconf import OmegaConf
+
+    def build(lr):
+        held = {"optimizer": _Optimizer(lr)}
+        return OmegaConf.create(held, flags={"allow_objects": True})
+
+    OmegaConf.register_new_resolver("mushin_test_optimizer", build)
+    yield "${mushin_test_optimizer:%s}"
+    OmegaConf.clear_resolver("mushin_test_optimizer")
+
+
+def test_a_resume_of_a_config_with_no_fingerprint_starts_fresh(tmp_path, optimizer):
+    """A config a resolver fills with an object has no fingerprint, so the
+    checkpoint an earlier run of it left cannot be shown to be this run's
+    config: a resume is not handed it (here the object's settings changed),
+    and a warning says the cell trains from scratch.
+
+    Regression: a record with no config hash beside a new one with none
+    counted as the same config, so the resume under lr=0.2 resumed from the
+    checkpoint lr=0.1 left."""
+    import warnings
+
+    from mushin import multirun
+
+    seen = []
+    sweep = dict(x=multirun([1]), working_dir=str(tmp_path), on_error="nan")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ckpt_sweep(seen, fail=True)().run(lr=optimizer % 0.1, **sweep)
+        assert seen == [None]
+        _ckpt_sweep(seen)().run(lr=optimizer % 0.2, resume=True, **sweep)
+    assert seen == [None, None]
+    said = [str(w.message) for w in caught if "trains from scratch" in str(w.message)]
+    assert len(said) == 1, [str(w.message) for w in caught]
+    assert "its config could not be fingerprinted" in said[0]
+    assert "_Optimizer" in said[0] and "(last.ckpt)" in said[0]
+
+
+@pytest.mark.parametrize(
+    "earlier, now, refused",
+    [
+        pytest.param(
+            dict(config_hash=None, code_hash="c"),
+            dict(config_hash=None, code_hash="c"),
+            ["config"],
+            id="no config fingerprint",
+        ),
+        pytest.param(
+            dict(config_hash="a", code_hash="c"),
+            dict(config_hash="a", code_hash=None),
+            ["task code"],
+            id="task source lost since",
+        ),
+        # Neither run's task has source: its completed cells are reused
+        # (a resume does not see an edit to such a task, which run() warns
+        # of), so its checkpoints are handed on alike.
+        pytest.param(
+            dict(config_hash="a", code_hash=None),
+            dict(config_hash="a", code_hash=None),
+            None,
+            id="no task source in either run",
+        ),
+    ],
+)
+def test_a_requeued_attempt_with_no_fingerprint_keeps_its_checkpoints(
+    tmp_path, earlier, now, refused
+):
+    """Within one run an attempt's checkpoints stay its cell's, with no
+    fingerprint of its config or of its task's code (a requeue of the job);
+    an attempt of another run is not handed them where it cannot show it
+    is of the config and task code that left them, and is warned of no more
+    than the fingerprint it lacks."""
+    from mushin._resume import checkpoint_refused
+
+    _write(tmp_path, "running", run_id="r1", **earlier)
+    (tmp_path / "last.ckpt").write_text("own")
+    _write(tmp_path, "failed", run_id="r1", **earlier)
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r1", **earlier) is None
+    _write(tmp_path, "running", run_id="r1", **earlier)  # the requeue
+    assert discover_last_ckpt(tmp_path).read_text() == "own"
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r2", **now) == (
+        None if refused is None else (tmp_path / "last.ckpt", refused)
+    )
+    _write(tmp_path, "running", run_id="r2", **now)  # another run's attempt
+    found = discover_last_ckpt(tmp_path)
+    assert (found is None) == (refused is not None)
+
+
+def test_a_skipped_record_passes_on_the_checkpoint_it_found(tmp_path):
+    """A cell left out of a run (``sample=``, the budget) records the
+    fingerprint it found, and the checkpoints beside it go on to the next
+    attempt as they would have from the record it replaced: here one under
+    a config of the same hash, the earlier task code having had none."""
+    _write(tmp_path, "running", run_id="r1", config_hash="a", code_hash=None)
+    (tmp_path / "last.ckpt").write_text("lr=0.1")
+    _write(tmp_path, "failed", run_id="r1", config_hash="a", code_hash=None)
+    _write(tmp_path, "skipped", run_id="r2", config_hash="a", code_hash=None)
+    assert "foreign_ckpts" not in read_cell_status(tmp_path)
+    _write(tmp_path, "running", run_id="r3", config_hash="a", code_hash="c")
+    assert discover_last_ckpt(tmp_path).read_text() == "lr=0.1"
+
+
 def test_a_cell_sample_left_out_keeps_its_checkpoint_for_its_config(tmp_path):
     """A cell `sample=` leaves out records no attempt: its record keeps the
     fingerprint of the attempt that left the checkpoint, so a later run under
@@ -932,3 +1081,301 @@ def test_a_cell_the_budget_skips_keeps_its_checkpoint_for_its_config(tmp_path):
         seen.clear()
         _ckpt_sweep(seen)().run(lr=0.1, resume=True, **sweep)
     assert seen == [None, "lr=0.1"]
+
+
+# --------------------------------------------------------------------------
+# The config fingerprint: every config has one, and it tells configs apart by
+# type. A record it cannot check against this run's config is never reused.
+
+
+class _Split(enum.Enum):
+    TRAIN = 1
+    TEST = 2
+
+
+@dataclass
+class _EnumKeyed:
+    """A structured config with an enum-keyed dict its task never reads."""
+
+    labels: dict[_Split, str] = field(default_factory=lambda: {_Split.TRAIN: "t"})
+    table: dict[str, int] = field(default_factory=lambda: {"k": 1})
+
+
+def _config_of(kind: str, variant: int):
+    """The workflow config of a sweep (``kind``), as run first (``variant``
+    0) and then under a change the old fingerprint did not see (1)."""
+    from hydra_zen import make_config
+
+    if kind == "mixed keys":
+        return make_config(table={0: "bg", "k": (1, 100)[variant]})
+    if kind == "enum keys":
+        return make_dataclass_config(variant)
+    if kind == "int or str key":
+        return make_config(table=({0: "bg"}, {"0": "bg"})[variant])
+    return make_config(table={"zero": "bg", "k": (1, 100)[variant]})
+
+
+def make_dataclass_config(variant: int):
+    """`_EnumKeyed` whose table holds ``k`` 1, or 100."""
+
+    @dataclass
+    class Changed(_EnumKeyed):
+        table: dict[str, int] = field(default_factory=lambda: {"k": (1, 100)[variant]})
+
+    return Changed
+
+
+def _table_sweep(calls: list):
+    """A workflow whose task notes each ``x`` it runs in ``calls`` (module
+    state, not a value it closes over: its code fingerprint covers those)."""
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    _TASK_STATE.update(calls=calls)
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, table):
+            _TASK_STATE["calls"].append(x)
+            add = table.get("k", 1 if 0 in table else 100)
+            return dict(v=float(10 * x + add))
+
+    return W
+
+
+_CONFIG_KINDS = ["plain", "mixed keys", "enum keys", "int or str key"]
+
+
+@pytest.mark.parametrize("kind", _CONFIG_KINDS)
+def test_a_resume_under_a_changed_config_of_any_keys_runs_the_cells(tmp_path, kind):
+    """A resume under a changed config re-runs its cells, with a warning,
+    whatever the config's keys; under the same config it reuses them in
+    silence.
+
+    Regression: a dict keyed by keys of mixed types, or by an enum (here one
+    the task never reads), left the whole config with no fingerprint, and a
+    resume under another config reused every cell in silence; and ``{0:
+    ...}`` and ``{"0": ...}`` shared one fingerprint, so a resume after
+    changing one to the other reused the old results too."""
+    import warnings
+
+    from mushin import multirun
+
+    calls = []
+    W = _table_sweep(calls)
+    sweep = dict(x=multirun([1, 2]), working_dir=str(tmp_path))
+    W(_config_of(kind, 0)).run(**sweep)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        same = W(_config_of(kind, 0))
+        same.run(resume=True, **sweep)
+    assert calls == [1, 2] and not caught, [str(w.message) for w in caught]
+    assert same.to_xarray()["v"].values.tolist() == [11.0, 21.0]
+    changed = W(_config_of(kind, 1))
+    with pytest.warns(UserWarning, match="completed under a different config"):
+        changed.run(resume=True, **sweep)
+    assert calls == [1, 2, 1, 2]
+    assert changed.to_xarray()["v"].values.tolist() == [110.0, 120.0]
+
+
+def _earlier_mushins_payload(data) -> str:
+    """The text mushin 0.22.1 and earlier hashed for a resolved config,
+    written out here so it cannot move with the code: what it raised, the
+    config had no fingerprint."""
+    return json.dumps(data, sort_keys=True, default=str)
+
+
+@pytest.mark.parametrize("kind", _CONFIG_KINDS)
+def test_a_record_of_an_earlier_mushins_config_fingerprint(tmp_path, monkeypatch, kind):
+    """A sweep recorded by mushin 0.22.1 or earlier resumes under the same
+    config: a config of JSON's own types has the fingerprint it had, so its
+    cells are reused; any other has a new one, which the old one cannot be
+    checked against (it did not tell this config from others), so its cells
+    run once, with a warning saying why, not that the config changed."""
+    import warnings
+
+    from mushin import _resume, multirun
+
+    calls = []
+    W = _table_sweep(calls)
+    sweep = dict(x=multirun([1, 2]), working_dir=str(tmp_path))
+    with monkeypatch.context() as earlier:
+        earlier.setattr(_resume, "_config_payload", _earlier_mushins_payload)
+        W(_config_of(kind, 0)).run(**sweep)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wf = W(_config_of(kind, 0))
+        wf.run(resume=True, **sweep)
+    said = [str(w.message) for w in caught]
+    assert wf.to_xarray()["v"].values.tolist() == [11.0, 21.0]
+    if kind == "plain":
+        assert calls == [1, 2] and not said, said
+        return
+    assert calls == [1, 2, 1, 2]
+    assert len(said) == 2 and all(
+        "recorded by mushin 0.22.1 or earlier" in m and "runs again, once" in m
+        for m in said
+    ), said
+    calls.clear()  # its records now hold this run's fingerprint
+    W(_config_of(kind, 0)).run(resume=True, **sweep)
+    assert calls == []
+
+
+def test_a_record_with_no_config_fingerprint_is_not_reused_under_none(
+    tmp_path, monkeypatch
+):
+    """A resume whose config has no fingerprint runs the cell whatever its
+    record holds: one with no config fingerprint of its own either is not
+    reused unchecked.
+
+    Regression: a record and a run that both lacked one reused the cell in
+    silence, the result of a config the run could not compare."""
+    from mushin import multirun
+    from mushin.workflows import MultiRunMetricsWorkflow
+
+    monkeypatch.delenv("MUSHIN_TEST_UNSET_VAR", raising=False)
+    calls = []
+
+    class T(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(x, lr):
+            calls.append(lr)
+            return dict(v=float(lr))
+
+    sweep = dict(x=multirun([1]), working_dir=str(tmp_path), on_error="nan")
+    T().run(lr=0.1, **sweep)
+    record = tmp_path / "0" / STATUS_FILE
+    data = json.loads(record.read_text())
+    del data["config_hash"]
+    record.write_text(json.dumps(data))
+    unresolved = T()
+    with pytest.warns(UserWarning) as caught:
+        unresolved.run(lr="${oc.env:MUSHIN_TEST_UNSET_VAR}", resume=True, **sweep)
+    said = " ".join(str(w.message) for w in caught)
+    assert "its config could not be resolved" in said, said
+    assert calls == [0.1] and not unresolved.is_complete
+
+
+def _typed_same(a, b) -> bool:
+    """Whether two resolved configs are the same values of the same types
+    at every depth (``1``, ``1.0``, ``True`` and ``"1"`` differ, as do
+    ``0.0`` and ``-0.0``; a dict's order does not matter; NaN is NaN)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        ka = {(type(k), repr(k)): v for k, v in a.items()}
+        kb = {(type(k), repr(k)): v for k, v in b.items()}
+        return ka.keys() == kb.keys() and all(_typed_same(ka[k], kb[k]) for k in ka)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_typed_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return repr(a) == repr(b)
+    return a == b
+
+
+_KEYS = st.one_of(
+    st.text(max_size=2),
+    st.integers(-2, 2),
+    st.booleans(),
+    st.floats(allow_nan=False, allow_infinity=False, width=16),
+    st.sampled_from(list(_Split)),
+    st.binary(max_size=2),
+)
+_LEAVES = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-2, 2),
+    st.floats(width=16),
+    st.text(max_size=2),
+    st.binary(max_size=2),
+    st.sampled_from(list(_Split)),
+    st.text(max_size=2).map(lambda t: PurePosixPath("data", t or "x")),
+)
+_CONFIGS = st.recursive(
+    _LEAVES,
+    lambda c: (
+        st.lists(c, max_size=3)
+        | st.lists(c, max_size=2).map(tuple)
+        | st.dictionaries(_KEYS, c, max_size=3)
+    ),
+    max_leaves=6,
+).map(lambda v: {"cfg": v})
+
+
+@settings(deadline=None)
+@given(data=st.data(), one=_CONFIGS)
+@example(data=None, one={"cfg": {0: "a"}})
+@example(data=None, one={"cfg": {True: "a"}})
+@example(data=None, one={"cfg": PurePosixPath("data/x")})
+@example(data=None, one={"cfg": _Split.TRAIN})
+@example(data=None, one={"cfg": b"ab"})
+def test_every_config_has_a_fingerprint_that_tells_it_apart(data, one):
+    """Every config OmegaConf resolves to (keys and values of any type it
+    holds) has a fingerprint, and two have one fingerprint exactly when they
+    are the same values of the same types.
+
+    Regression: keys of mixed types or of an enum or bytes left a config
+    with none, and ``{0: x}`` and ``{"0": x}``, ``{True: x}`` and ``{"true":
+    x}``, a path and its text, an enum member and its text, bytes and their
+    ``str``, shared one."""
+    from mushin._resume import resolved_config_hash
+
+    if data is None:  # an example: against its look-alike in text
+        cfg = one["cfg"]
+        look_alike = {
+            dict: lambda d: {str(k).lower(): v for k, v in d.items()},
+            PurePosixPath: str,
+            _Split: str,
+            bytes: str,
+        }[type(cfg)]
+        other = {"cfg": look_alike(cfg)}
+    else:
+        other = data.draw(st.one_of(st.just(one), _CONFIGS))
+    first, second = resolved_config_hash(one), resolved_config_hash(other)
+    assert first is not None and second is not None
+    assert (first == second) == _typed_same(one, other)
+
+
+@settings(deadline=None)
+@given(
+    cfg=st.recursive(
+        st.one_of(
+            st.none(), st.booleans(), st.integers(), st.floats(), st.text(max_size=3)
+        ),
+        lambda c: st.lists(c, max_size=3) | st.dictionaries(st.text(max_size=2), c),
+        max_leaves=8,
+    )
+)
+def test_a_json_configs_fingerprint_is_the_one_earlier_mushins_recorded(cfg):
+    """A config of JSON's own types, what an ordinary config resolves to, has
+    the fingerprint mushin always took of it (written out here so it cannot
+    move with the code): its recorded sweeps resume, and its ``cache_dir``
+    entries hit."""
+    import hashlib
+
+    from mushin._resume import resolved_config_hash
+
+    data = {"cfg": cfg}
+    payload = json.dumps(data, sort_keys=True, default=str)
+    assert (
+        resolved_config_hash(data) == hashlib.sha256(payload.encode()).hexdigest()[:16]
+    )
+
+
+def test_a_config_value_with_no_faithful_text_has_no_fingerprint_and_says_why():
+    """A value a resolver returns that mushin cannot write faithfully (an
+    object of an arbitrary class) leaves the config with no fingerprint, and
+    the resume's warning names it; its ``str`` (a memory address, or a text
+    another value shares) is not taken for it."""
+    from mushin._resume import resolved_config_error, resolved_config_hash
+    from mushin.workflows import _config_failure
+
+    class Opaque:
+        pass
+
+    cfg = {"model": {"head": Opaque()}}
+    assert resolved_config_hash(cfg) is None
+    assert isinstance(resolved_config_error(cfg), TypeError)
+    assert "Opaque" in _config_failure(cfg)
+    # A set and a tuple a resolver returns have a faithful text.
+    assert resolved_config_hash({"s": {1, 2}}) == resolved_config_hash({"s": {2, 1}})
+    assert resolved_config_hash({"t": (1, 2)}) != resolved_config_hash({"t": [1, 2]})

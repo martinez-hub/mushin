@@ -652,6 +652,33 @@ def test_mushins_markers_warn_of_nothing(tmp_path):
         )
 
 
+def _double(v):
+    return 2 * v
+
+
+def _apply_steps(x, steps):
+    for step in steps["all"] if isinstance(steps, dict) else steps:
+        x = step(x)
+    return dict(v=float(x))
+
+
+@pytest.mark.parametrize("steps", [[_double, _double], {"all": [_double, _double]}])
+def test_a_default_holding_a_function_reaches_the_task(tmp_path, steps):
+    """A task whose default is a list (or dict) of functions, here bound by a
+    partial, gets them as given, on Hydra 1.3 and 1.4 alike, in a call and
+    in a sweep: Hydra 1.4 refused to build a plain container holding a
+    function, so the task failed there."""
+    task = functools.partial(_apply_steps, steps=steps)
+    assert zen(task)({"x": 3}) == {"v": 12.0}
+
+    class _Steps(MultiRunMetricsWorkflow):
+        task = staticmethod(functools.partial(_apply_steps, steps=steps))
+
+    sweep = _Steps()
+    sweep.run(x=mushin.multirun([1, 2]), working_dir=str(tmp_path / "s"))
+    assert sweep.to_xarray()["v"].values.tolist() == [4.0, 8.0]
+
+
 def test_zen_is_the_default_wrapper():
     import inspect
 
