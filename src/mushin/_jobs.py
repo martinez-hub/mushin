@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import sys
 import warnings
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -385,7 +386,10 @@ def _launch(path: Path, data: Any, mtime_ns: int, restore) -> Launch | None:
         type(tasks) is int
         and tasks >= 1
         and run_id == _NAME.fullmatch(path.name)["run_id"]
-        and data.get("executor") in _EXECUTORS
+        # Only as written (a str): a hand-edited value may not even hash,
+        # and a membership test would raise instead of refusing the file.
+        and isinstance(data.get("executor"), str)
+        and data["executor"] in _EXECUTORS
         and isinstance(folder, str)
         and _absolute(folder)
         and (clusters is None or (isinstance(clusters, str) and clusters))
@@ -443,7 +447,8 @@ def _launch(path: Path, data: Any, mtime_ns: int, restore) -> Launch | None:
             and num >= 0
             and num not in nums
             and isinstance(overrides, tuple)
-            and cell.get("value") in SETTLED_VALUES
+            and isinstance(cell.get("value"), str)
+            and cell["value"] in SETTLED_VALUES
         ):
             return None
         nums.add(num)
@@ -1151,13 +1156,21 @@ def refuse_live_launches(working_dir) -> list[Path]:
         detached = detached or launch.detached
         # A cell's recorded end is its job's only for a job of one task:
         # each task of a job of several writes the cell's record, so one
-        # task's end leaves the others to the scheduler (#410).
+        # task's end leaves the others to the scheduler (#410). Nor is it
+        # its job's for a job of several cells (`cells_per_job`), whose
+        # cells share one job id: the first cell's end leaves the job
+        # running the rest, so such a cell's own record (by its number) is
+        # what ends it, as `show`'s rule 1 has it.
+        counts = Counter(cell.job_id for cell in launch.cells)
         cells = [
             cell
             for cell in launch.cells
             if launch.tasks > 1
             or (
-                (launch.run_id, cell.job_id) not in recorded
+                (
+                    counts[cell.job_id] > 1
+                    or (launch.run_id, cell.job_id) not in recorded
+                )
                 and (launch.run_id, cell.num) not in recorded
             )
         ]
