@@ -417,7 +417,15 @@ def test_multirun_over_jobdir(load_from_working_dir):
         "list_vals": [[0, 1]] * 6,
     }
     xr1 = wf.to_xarray()
-    xr2 = snd_wf.to_xarray()
+    # An override that differs between the target dirs labels `job_dir`; one
+    # that each dir has alike (`list_vals`, a list) does only under
+    # `non_multirun_params_as_singleton_dims`, as a scalar does. Regression:
+    # `np.unique` flattened the lists, and counted their elements as values
+    # that differ between the dirs.
+    plain = snd_wf.to_xarray()
+    assert {"epsilon", "acc"} <= set(plain.coords)
+    assert "list_vals" not in plain.coords
+    xr2 = snd_wf.to_xarray(non_multirun_params_as_singleton_dims=True)
 
     # `list_vals` is a length-1 multirun, so it is a swept (length-1) dimension
     assert xr1.sizes == {
@@ -840,6 +848,155 @@ def test_regression_68():
     xr1_coords = wf1.to_xarray().list_vals.data
     xr2_coords = wf2.to_xarray().list_vals.data
     assert np.all(xr1_coords == xr2_coords)
+
+
+class _Checkpoint(MultiRunMetricsWorkflow):
+    """Each cell's dir is a checkpoint that records the values it ran with."""
+
+    @staticmethod
+    def task(lr=0.1, seed=0, depth=None, tag=None):
+        ran = dict(lr=lr, seed=seed, depth=depth, tag=tag)
+        Path("ckpt.json").write_text(json.dumps(ran))
+        return dict(loss=float(lr))
+
+
+class _Evaluation(MultiRunMetricsWorkflow):
+    """Evaluates a checkpoint's dir, under a seed of its own; its own dir is
+    a checkpoint too, of the values its checkpoint ran with."""
+
+    @staticmethod
+    def task(job_dir, seed=0):
+        ran = json.loads(Path(job_dir, "ckpt.json").read_text())
+        Path("ckpt.json").write_text(json.dumps(ran))
+        return dict(lr=1000 * ran["lr"] + seed, evaluated=str(job_dir))
+
+
+def _run_and_reload(wf, root, **run_kwargs):
+    """The dataset of a run of ``wf`` in ``root``, and of a reload of it."""
+    wf.run(working_dir=str(root), **run_kwargs)
+    reloaded = MultiRunMetricsWorkflow().load_from_dir(root, "mushin_metrics.json")
+    return wf.to_xarray(), reloaded.to_xarray()
+
+
+def test_a_target_dirs_override_the_dataset_has_a_name_for_is_job_dir_dot_it(
+    tmp_path,
+):
+    """An evaluation of checkpoints that sweeps `seed` again and returns a
+    metric `lr`, of a sweep of `lr` and `seed`, keeps its own `seed` labels
+    and its `lr` metric, and labels `job_dir` with the checkpoints' as
+    `job_dir.seed` and `job_dir.lr`; an evaluation of its dirs in turn
+    keeps its own `job_dir` labels, and has the dirs those evaluated as
+    `job_dir.job_dir`. A run and its reload alike.
+
+    Regression: each override of the target dirs was assigned under its
+    own name, over the dataset's: the metric `lr` was replaced by the
+    checkpoints' `lr`, the evaluation's `seed` dimension lost its labels to
+    the checkpoints' seeds (`ds.sel(seed=1)` failed), and the second
+    evaluation's `job_dir` was labelled with the first's targets."""
+    train = _Checkpoint()
+    train.run(
+        lr=multirun([0.1, 0.2]),
+        seed=multirun([7, 8]),
+        working_dir=str(tmp_path / "train"),
+    )
+    targets = train.multirun_working_dirs
+    ran = [json.loads(Path(d, "ckpt.json").read_text()) for d in targets]
+
+    first = _run_and_reload(
+        _Evaluation(),
+        tmp_path / "first",
+        target_job_dirs=targets,
+        seed=multirun([0, 1, 2]),
+    )
+    for ds in first:
+        assert ds["seed"].dims == ("seed",)
+        assert ds["seed"].values.tolist() == [0, 1, 2]
+        assert ds["job_dir.seed"].values.tolist() == [r["seed"] for r in ran]
+        assert ds["job_dir.lr"].values.tolist() == [r["lr"] for r in ran]
+        assert "lr" in ds.data_vars
+        expected = [[1000 * r["lr"] + s for r in ran] for s in (0, 1, 2)]
+        assert ds["lr"].transpose("seed", "job_dir").values.tolist() == expected
+        assert ds["evaluated"].sel(seed=1).values.tolist() == [str(d) for d in targets]
+    assert_identical(*first)
+
+    evaluated = Path(tmp_path / "first")
+    second = _run_and_reload(
+        _Evaluation(),
+        tmp_path / "second",
+        target_job_dirs=sorted(d for d in evaluated.iterdir() if d.is_dir()),
+    )
+    for ds in second:
+        dirs = ds["job_dir"].values.tolist()
+        assert ds["evaluated"].values.tolist() == dirs  # its own targets
+        checkpoints = [
+            json.loads(Path(d, "ckpt.json").read_text())
+            for d in ds["job_dir.job_dir"].values.tolist()
+        ]
+        assert [1000 * c["lr"] for c in checkpoints] == ds["lr"].values.tolist()
+        assert set(ds["job_dir.job_dir"].values.tolist()) == {str(d) for d in targets}
+        assert "seed" in ds.coords  # the first evaluation's, no name of its own
+    assert_identical(*second)
+
+
+def test_target_dirs_of_a_sweep_holding_none_label_job_dir_with_it(tmp_path):
+    """The dirs of a sweep of `None` beside a number, and beside a string,
+    label `job_dir` with the value each dir ran with, None as itself, in a
+    run and its reload alike.
+
+    Regression: `np.unique`, which tested whether an override differs
+    between the dirs, sorted its values and raised TypeError on None beside
+    an int: the evaluation's dataset could not be built. And under pandas 3,
+    xarray labelled a None beside strings NaN."""
+    train = _Checkpoint()
+    train.run(
+        depth=multirun([None, 3]),
+        tag=multirun([None, "auto"]),
+        working_dir=str(tmp_path / "train"),
+    )
+    targets = train.multirun_working_dirs
+    ran = [json.loads(Path(d, "ckpt.json").read_text()) for d in targets]
+    for ds in _run_and_reload(
+        _Evaluation(), tmp_path / "eval", target_job_dirs=targets
+    ):
+        for name in ("depth", "tag"):
+            labels = ds[name].values.tolist()
+            assert [(type(v), v) for v in labels] == [
+                (type(r[name]), r[name]) for r in ran
+            ]
+        assert "lr" not in ds.coords  # each dir has it alike
+
+
+class _Curve(RobustnessCurve):
+    @staticmethod
+    def task(epsilon, job_dir=None, width=1, depth=0):
+        return dict(acc=np.array([1.0 - epsilon, 2.0]))
+
+
+@pytest.mark.parametrize("targets", [False, True])
+def test_robustness_curve_puts_epsilon_after_its_other_parameters(tmp_path, targets):
+    """As `RobustnessCurve.run` says: `epsilon` is the trailing dim of the
+    sweep's parameters, swept by keyword or by a raw override, and the
+    `job_dir` dim `target_job_dirs` adds comes after it, as it does in the
+    `MultiRunMetricsWorkflow` sweep that replaces the class; a metric's
+    own dims come last.
+
+    Regression: found in an audit of the dataset's dims. The comment said
+    epsilon is the trailing dim, which `job_dir` is with `target_job_dirs`."""
+    kwargs = {}
+    if targets:
+        train = _Checkpoint()
+        train.run(lr=multirun([0.1, 0.2]), working_dir=str(tmp_path / "train"))
+        kwargs["target_job_dirs"] = train.multirun_working_dirs
+    curve = _Curve()
+    curve.run(
+        epsilon=[0.2, 0.0],
+        width=multirun([1, 2]),
+        overrides=["+depth=3,4"],
+        working_dir=str(tmp_path / "curve"),
+        **kwargs,
+    )
+    dims = ("depth", "width", "epsilon", *(["job_dir"] if targets else []))
+    assert curve.to_xarray()["acc"].dims == (*dims, "acc_dim0")
 
 
 def test_to_override_element_handles_numpy_scalars():
