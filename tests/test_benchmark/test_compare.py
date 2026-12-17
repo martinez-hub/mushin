@@ -628,3 +628,37 @@ def test_compare_checks_nested_tensor_batches_by_their_parts(layout):
     passes.data = [batch(1.0)]
     with pytest.raises(ValueError, match=r"its batch 0 differs"):
         list(passes.of("model 2"))
+
+
+def test_compare_tells_apart_batches_whose_values_run_together():
+    """The check frames every value it reads with its kind and length, so
+    batches whose values would run together read apart: ``[1, 23]`` against
+    ``[12, 3]``, and a NumPy scalar by its value. A pass that gives the same
+    batch is taken; one that gives the other is refused.
+
+    Regression: a review of the check found that it wrote each plain value's
+    ``repr`` with nothing between them, so a pass of ``([12, 3], [0, 0])``
+    after one of ``([1, 23], [0, 0])`` was taken for the same batch (both
+    read ``123``), and that a NumPy scalar other than np.float64 stood for
+    its type alone, so a pass that gave any other value of it was taken."""
+    import numpy as np
+
+    from mushin.benchmark.compare import _SamePasses
+
+    for first, later in (
+        (([1, 23], [0, 0]), ([12, 3], [0, 0])),
+        ((["ab", "c"],), (["a", "bc"],)),
+        (({"a": 1, "b": 23},), ({"a": 1, "b": 2, "": 3},)),
+        ((np.int64(1),), (np.int64(2),)),
+        ((np.bool_(True),), (np.bool_(False),)),
+        (
+            (torch.tensor([1]), torch.tensor([2, 3])),
+            (torch.tensor([1, 2]), torch.tensor([3])),
+        ),
+    ):
+        passes = _SamePasses([first])
+        assert len(list(passes.of("model 0"))) == 1
+        assert len(list(passes.of("model 1"))) == 1  # the same batch: taken
+        passes.data = [later]
+        with pytest.raises(ValueError, match=r"its batch 0 differs"):
+            list(passes.of("model 2"))

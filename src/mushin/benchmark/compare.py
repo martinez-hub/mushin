@@ -26,6 +26,17 @@ _COMPRESSED_INDICES = {
 }
 
 
+def _put(digest, tag: str, data=b"") -> None:
+    """Write ``data`` (bytes, or a byte array) to ``digest`` behind a
+    one-character ``tag`` and its length in bytes. Every write `_feed` makes
+    goes through here, so the stream reads back one way only and two values
+    written apart never read as one: ``[1, 23]`` and ``[12, 3]`` give two
+    streams, where their bare ``repr``s gave one (``123``)."""
+    view = memoryview(data)
+    digest.update(f"{tag}{view.nbytes}:".encode())
+    digest.update(view)
+
+
 def _feed(digest, obj) -> None:
     """Add ``obj``, a batch or a part of one, to ``digest``: a tensor or
     array by its dtype, shape and bytes, a sparse tensor by its indices and
@@ -37,7 +48,7 @@ def _feed(digest, obj) -> None:
         if t.is_nested:
             # A nested tensor (sequences of other lengths) has no one shape
             # or byte view to read; its parts each have theirs.
-            digest.update(f"N{t.layout}".encode())
+            _put(digest, "N", str(t.layout).encode())
             _feed(digest, t.unbind())
             return
         if t.layout == torch.sparse_coo or t.layout in _COMPRESSED_INDICES:
@@ -52,38 +63,44 @@ def _feed(digest, obj) -> None:
             else:
                 compressed, plain = _COMPRESSED_INDICES[t.layout]
                 parts = (getattr(t, compressed)(), getattr(t, plain)(), t.values())
-            digest.update(f"S{t.layout}{t.dtype}{tuple(t.shape)}".encode())
+            _put(digest, "S", f"{t.layout}{t.dtype}{tuple(t.shape)}".encode())
             _feed(digest, parts)
             return
         if t.layout != torch.strided:  # another layout (mkldnn): dense anyway
             t = t.to_dense()
         t = t.cpu().contiguous()
-        digest.update(f"T{t.dtype}{tuple(t.shape)}".encode())
+        _put(digest, "T", f"{t.dtype}{tuple(t.shape)}".encode())
         try:
-            digest.update(t.reshape(-1).view(torch.uint8).numpy())
+            _put(digest, "B", t.reshape(-1).view(torch.uint8).numpy())
         except (RuntimeError, TypeError):  # a dtype with no byte view
-            digest.update(repr(t).encode())
+            _put(digest, "R", repr(t).encode())
+    elif isinstance(obj, np.generic):
+        # A NumPy scalar (an np.int64 a dataset's __getitem__ gave) by its
+        # dtype and bytes, as the 0-d array it is: only np.float64 and
+        # np.complex128 are plain values below, and the rest would stand
+        # for their type alone, whatever their value.
+        _feed(digest, np.asarray(obj))
     elif isinstance(obj, np.ndarray):
-        digest.update(f"A{obj.dtype}{obj.shape}".encode())
+        _put(digest, "A", f"{obj.dtype}{obj.shape}".encode())
         if obj.dtype.hasobject:
             _feed(digest, obj.tolist())
         else:
-            digest.update(np.ascontiguousarray(obj).reshape(-1).view(np.uint8))
+            _put(digest, "B", np.ascontiguousarray(obj).reshape(-1).view(np.uint8))
     elif isinstance(obj, Mapping):
-        digest.update(b"{")
+        _put(digest, "{")
         for key, value in obj.items():
             _feed(digest, key)
             _feed(digest, value)
-        digest.update(b"}")
+        _put(digest, "}")
     elif isinstance(obj, (list, tuple)):
-        digest.update(b"[")
+        _put(digest, "[")
         for value in obj:
             _feed(digest, value)
-        digest.update(b"]")
+        _put(digest, "]")
     elif obj is None or isinstance(obj, (str, bytes, bool, int, float, complex)):
-        digest.update(repr(obj).encode())
+        _put(digest, "V", repr(obj).encode())
     else:
-        digest.update(type(obj).__qualname__.encode())
+        _put(digest, "O", type(obj).__qualname__.encode())
 
 
 class _SamePasses:
