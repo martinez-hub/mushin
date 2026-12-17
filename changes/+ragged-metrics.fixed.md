@@ -1,0 +1,1 @@
+A metric whose length differs between cells (a per-epoch series under early stopping) is padded with NaN to its longest cell's in the dataset, rather than making `run()` raise numpy's inhomogeneous-shape error once every cell had run; one whose number of dimensions differs between cells is refused with an error naming it and the cells.

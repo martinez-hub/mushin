@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from _global_state import logging_kept
 
@@ -623,8 +624,8 @@ def test_a_job_of_several_tasks_fails_its_cell_when_one_dies(tmp_path, monkeypat
 @pytest.mark.parametrize("on_error", ["raise", "nan"])
 def test_a_result_submitit_could_not_save_fails_its_cell(tmp_path, on_error):
     """The job's runner recorded the cell completed, then submitit could not
-    pickle the result (nor the error, so it left no result file). The
-    metrics file holds that value only as its text, so the record does not
+    write the result (nor the error, so it left no result file). The
+    metrics file holds a value only as its text, so the record does not
     say it holds the result, and the cell fails rather than take it; its
     record and metrics file say so too (#406)."""
     from submitit.core.utils import UncompletedJobError
@@ -634,11 +635,11 @@ def test_a_result_submitit_could_not_save_fails_its_cell(tmp_path, on_error):
     if on_error == "raise":
         # No result file: submitit cannot tell this from a job that died.
         with pytest.raises(UncompletedJobError):
-            tasks.unpicklable_result.run(**sweep, **LOCAL)
+            tasks.unsaved_result.run(**sweep, **LOCAL)
         assert not (wd / "0" / "mushin_error.txt").exists()
     else:
         with pytest.warns(UserWarning, match=r"failed: \['seed=0'\]"):
-            ds = tasks.unpicklable_result.run(**sweep, **LOCAL)
+            ds = tasks.unsaved_result.run(**sweep, **LOCAL)
         v = ds["v"].values
         assert np.isnan(v[0]) and v[1] == 1.0
         error = split_error_file((wd / "0" / "mushin_error.txt").read_text())[1]
@@ -650,6 +651,31 @@ def test_a_result_submitit_could_not_save_fails_its_cell(tmp_path, on_error):
     record = json.loads((wd / "0" / "mushin_cell_status.json").read_text())
     assert record["status"] == "failed" and "metrics" not in record
     assert not (wd / "0" / "mushin_metrics.json").exists()
+
+
+@pytest.mark.parametrize("cells_per_job", [1, 2])
+def test_a_metric_pickle_cannot_hold_is_its_text_as_in_a_reload(
+    tmp_path, cells_per_job
+):
+    """A job returns its cell's metrics as the cell's metrics file holds
+    them, so a value pickle cannot hold (a lock) is its text there, as the
+    basic launcher and a reload of the sweep give it, and the cell
+    completes.
+
+    Regression: the job returned the task's own value, which submitit could
+    not pickle (a job of one cell: no result, so the cell failed), nor the
+    job's cell loop (a job of several: the cell failed), where the basic
+    launcher took the value as it was returned, and a reload its text."""
+    wd = tmp_path / "s"
+    ds = tasks.unpicklable_result.run(
+        seed=multirun([0, 1]), working_dir=str(wd), **_grouped(cells_per_job)
+    )
+    assert not tasks.unpicklable_result.workflow.failures
+    text, missing = ds["lock"].values.tolist()
+    assert text.startswith("<unlocked _thread.lock object")
+    assert missing != missing  # NaN: seed 1 logged no lock
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+    xr.testing.assert_identical(ds, _reloaded(wd).to_xarray())
 
 
 def test_a_dead_job_replaces_another_cells_record_in_a_reused_dir(
@@ -749,10 +775,10 @@ def _dead_job_case(case: str, wd: Path, monkeypatch):
         )
         return ds, tasks.second_task_dies.workflow, ["seed=1"]
     if case == "unsaved-result":
-        ds = tasks.unpicklable_result.run(
+        ds = tasks.unsaved_result.run(
             seed=multirun([0, 1]), working_dir=str(wd), on_error="nan", **LOCAL
         )
-        return ds, tasks.unpicklable_result.workflow, ["seed=0"]
+        return ds, tasks.unsaved_result.workflow, ["seed=0"]
     if case == "guard-kept-result":
         raised = _result_too_late_for(monkeypatch, seed=1)
         ds = tasks.record_pid.run(
@@ -2438,7 +2464,7 @@ def _steps(case: str) -> list:
             (tasks.fates, {**sweep, "resume": True}, {}),
         ]
     assert case == "unsaved-result"
-    return [(tasks.unpicklable_result, dict(seed=multirun([0, 1])), {})]
+    return [(tasks.unsaved_result, dict(seed=multirun([0, 1])), {})]
 
 
 def test_collect_takes_no_metrics_file_a_settled_cells_record_did_not_write(
@@ -2937,12 +2963,12 @@ def _ended(wd: Path):
 
 @pytest.fixture
 def jobs_only(tmp_path, monkeypatch):
-    """A folder holding `_mushin_jobs_only` (`tasks.returns_a_jobs_only_type`),
+    """A folder holding `_mushin_jobs_only` (`tasks.raises_a_jobs_only_type`),
     on the jobs' PYTHONPATH and not on this process's sys.path."""
     folder = tmp_path / "jobs_only"
     folder.mkdir()
     (folder / "_mushin_jobs_only.py").write_text(
-        "class Metrics(dict):\n    pass\n", encoding="utf-8"
+        "class Diverged(Exception):\n    pass\n", encoding="utf-8"
     )
     path = [str(folder), os.environ.get("PYTHONPATH", "")]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(p for p in path if p))
@@ -2962,15 +2988,15 @@ _TWO_TASKS = dict(
 def test_collect_where_a_result_cannot_be_loaded_writes_nothing(
     tmp_path, jobs_only, left
 ):
-    """A result this process cannot unpickle (its type comes from a module
-    only the jobs import) stops collect before it records a cell. Read as a
-    job that gave no result, it rewrote the completed cells of a job of
-    several tasks as failed, deleted their metrics files and cache entries,
-    and removed the launch files, so the run could not be collected again
-    (review of #414)."""
+    """A result this process cannot unpickle (the error it holds has a type
+    from a module only the jobs import) stops collect before it records a
+    cell. Read as a job that gave no result, it rewrote the completed cells
+    of a job of several tasks as failed, deleted their metrics files and
+    cache entries, and removed the launch files, so the run could not be
+    collected again (review of #414)."""
     wd = tmp_path / "s"
     sweep = dict(seed=multirun([0, 1]), on_error="nan", cache_dir=str(tmp_path / "c"))
-    _detach(tasks.returns_a_jobs_only_type, wd, left, **sweep, **_TWO_TASKS)
+    _detach(tasks.raises_a_jobs_only_type, wd, left, **sweep, **_TWO_TASKS)
     launch = _ended(wd)
     assert [_status(wd / n) for n in "01"] == ["completed", "completed"]
     before = _tree(tmp_path)
@@ -2992,16 +3018,23 @@ def test_a_result_collect_could_not_load_is_collected_where_it_loads(
     a waited run gets: the failed collect before it changed nothing."""
     wd, waited = tmp_path / "s", tmp_path / "waited"
     sweep = dict(seed=multirun([0, 1]), on_error="nan", **_TWO_TASKS)
-    _detach(tasks.returns_a_jobs_only_type, wd, left, **sweep)
+    _detach(tasks.raises_a_jobs_only_type, wd, left, **sweep)
     _ended(wd)
     first = _attempt(lambda: mushin.collect(wd))
     monkeypatch.syspath_prepend(str(jobs_only))
-    wf = MultiRunMetricsWorkflow().collect(wd)
+    with pytest.warns(UserWarning, match=r"failed: \['seed=0'\]"):
+        wf = MultiRunMetricsWorkflow().collect(wd)
     collected = _comparable(wd, wf, wf.to_xarray())
-    ds = tasks.returns_a_jobs_only_type.run(working_dir=str(waited), **sweep)
-    wf = tasks.returns_a_jobs_only_type.workflow
+    with pytest.warns(UserWarning, match=r"failed: \['seed=0'\]"):
+        ds = tasks.raises_a_jobs_only_type.run(working_dir=str(waited), **sweep)
+    wf = tasks.raises_a_jobs_only_type.workflow
     assert collected == _comparable(waited, wf, ds)
-    assert ds["v"].values.tolist() == [0.0, 1.0]
+    # Seed 0 failed with the second task's own error, not as a job that
+    # gave no result; seed 1 kept its value.
+    v = ds["v"].values
+    assert np.isnan(v[0]) and v[1] == 1.0
+    (failure,) = wf.failures
+    assert "Diverged" in failure["exception"], failure
     assert isinstance(first, RuntimeError), first
 
 
@@ -3334,8 +3367,8 @@ def _scenario(name, wd, launch, monkeypatch, cache):
             task, sweep, failed = tasks.fail_on_one, dict(seed=seeds), ["seed=1"]
         elif name == "none":
             task, sweep, failed = tasks.none_on_one, dict(seed=seeds), []
-        elif name == "unpicklable":
-            task, sweep, failed = tasks.unpicklable_result, dict(seed=seeds), ["seed=0"]
+        elif name == "unsaved-result":
+            task, sweep, failed = tasks.unsaved_result, dict(seed=seeds), ["seed=0"]
         elif name == "unloadable":
             task, sweep, failed = (
                 tasks.two_arg_error_on_one,
@@ -3374,7 +3407,7 @@ def _scenario(name, wd, launch, monkeypatch, cache):
         "raised",
         "raised-under-raise",
         "none",
-        "unpicklable",
+        "unsaved-result",
         "unloadable",
         "outside-the-task",
         "sample",

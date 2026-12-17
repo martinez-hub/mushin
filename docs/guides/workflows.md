@@ -210,7 +210,13 @@ from mushin import multirun, hydra_list
       the returned dict as metrics. Any other result (a bare number, a list)
       fails its cell with a `TypeError`; return one number as
       `{"score": value}`. A task that returns `None` records no metric, and a
-      sweep of such cells has a dataset with no data variables.
+      sweep of such cells has a dataset with no data variables. The dataset
+      holds each value as the cell's `mushin_metrics.json` does (an array or
+      tensor as a list of floats), in the run as in a reload. A list whose
+      length differs between cells (a per-epoch series under early stopping)
+      is padded with NaN to the longest; a cell without a value holds NaN,
+      in an object variable for text, bools and ints past 2**53, so the other
+      cells keep theirs.
     - **Fixed vs swept args:** Only `multirun(...)`-wrapped args become dataset
       dimensions; fixed args are recorded in the Hydra config but not in the
       xarray dims.
