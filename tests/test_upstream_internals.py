@@ -1615,6 +1615,30 @@ def test_instantiate_takes_a_plain_container_holding_an_object():
     assert built.value == 1 and same is held
 
 
+@dataclasses.dataclass
+class _Model:
+    """A dataclass a config names as its target."""
+
+    width: int = 1
+
+    @dataclasses.dataclass
+    class Part:
+        depth: int = 0
+
+
+def test_instantiate_builds_a_dataclass_target_of_a_plain_container():
+    """A dataclass given as a plain container's ``_target_``, at the top or
+    nested in a list or dict, or one nested in a class, is built as Hydra
+    builds it, from its import path: written into the config as it was, it
+    became a structured node, which Hydra refused as no callable."""
+    from omegaconf import OmegaConf
+
+    assert _hydra.instantiate({"_target_": _Model, "width": 32}) == _Model(32)
+    assert _hydra.instantiate({"_target_": _Model.Part, "depth": 5}) == _Model.Part(5)
+    nested = _hydra.instantiate([{"m": {"_target_": _Model, "width": 3}}])
+    assert OmegaConf.to_object(nested) == [{"m": _Model(3)}]
+
+
 def test_instantiate_shows_no_warning_without_a_whitelist():
     """On Hydra 1.4, Hydra warns of each target instantiated under no
     whitelist; the config is the caller's code, as hydra-zen treats it, so
