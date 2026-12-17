@@ -786,6 +786,174 @@ def test_a_marker_that_cannot_be_locked_is_not_left(tmp_path, monkeypatch):
         assert not marker.exists()
 
 
+def _posix_locks(monkeypatch) -> None:
+    """`flock` as Linux's NFS and CIFS clients emulate it: a POSIX lock on
+    the whole file (`fcntl.lockf`), which belongs to the process, not to the
+    open descriptor, and goes when the process closes any descriptor of the
+    file."""
+    import fcntl
+    import types
+
+    monkeypatch.setattr(
+        _jobs,
+        "fcntl",
+        types.SimpleNamespace(
+            flock=fcntl.lockf,
+            LOCK_EX=fcntl.LOCK_EX,
+            LOCK_SH=fcntl.LOCK_SH,
+            LOCK_NB=fcntl.LOCK_NB,
+        ),
+    )
+
+
+# Exits 3 when another process holds a POSIX lock on the file it is given.
+_POSIX_PROBE = """\
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(3)
+"""
+
+
+def _held_for_another_process(marker: Path) -> bool:
+    probe = subprocess.run([sys.executable, "-c", _POSIX_PROBE, str(marker)])
+    assert probe.returncode in (0, 3), probe
+    return probe.returncode == 3
+
+
+@posix
+def test_a_drivers_own_check_finds_its_marker_held_where_locks_are_posix(
+    tmp_path, monkeypatch
+):
+    """Where `flock` is emulated with POSIX locks (`_posix_locks`), a check
+    from the driver's own process, or a thread of it (a `show` in the
+    notebook whose sweep runs in a thread), finds the driver's marker held,
+    and leaves it held for every other process.
+
+    Regression: found in an audit of the launchers: the check asked the
+    lock, which a POSIX lock grants to the process holding it, so it read
+    the marker free (and `show` the launch ended); and its closing of the
+    marker released the driver's lock, so every other process then read it
+    free too."""
+    import threading
+
+    _posix_locks(monkeypatch)
+    wd = tmp_path / "s"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        marker = _jobs.waiting_path(path)
+        with _jobs.waiting_on(path):
+            assert _held_for_another_process(marker)
+            assert not _jobs.ended_locally(read)
+            seen = []
+            thread = threading.Thread(
+                target=lambda: seen.append(_jobs.ended_locally(read))
+            )
+            thread.start()
+            thread.join()
+            assert seen == [False]
+            assert _held_for_another_process(marker)
+        assert not marker.exists() and _jobs.ended_locally(read)
+
+
+_HOLD_MARKER_POSIX = """\
+import fcntl, pathlib, sys, time, types
+from mushin import _jobs
+_jobs.fcntl = types.SimpleNamespace(
+    flock=fcntl.lockf, LOCK_EX=fcntl.LOCK_EX, LOCK_SH=fcntl.LOCK_SH,
+    LOCK_NB=fcntl.LOCK_NB,
+)
+with _jobs.waiting_on(sys.argv[1]):
+    pathlib.Path(sys.argv[2]).touch()
+    time.sleep(60)
+"""
+
+
+@posix
+def test_another_process_finds_a_waiting_drivers_marker_held_where_locks_are_posix(
+    tmp_path, monkeypatch
+):
+    """Where `flock` is emulated with POSIX locks, a check from another
+    process than the driver's asks the lock, which tells: held while the
+    driver waits, free once it is killed."""
+    _posix_locks(monkeypatch)
+    wd = tmp_path / "s"
+    ready = tmp_path / "ready"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        driver = subprocess.Popen(
+            [sys.executable, "-c", _HOLD_MARKER_POSIX, str(path), str(ready)]
+        )
+        try:
+            assert _until(ready.exists)
+            assert not _jobs.ended_locally(read)
+            assert not _jobs.ended_locally(read)  # the check let go of nothing
+        finally:
+            driver.kill()
+            driver.wait()
+        assert _jobs.waiting_path(path).exists() and _jobs.ended_locally(read)
+
+
+def _returns_within(function, seconds: float):
+    """What ``function`` returns, run in a thread; fails the test when it
+    has not returned within ``seconds``."""
+    import threading
+
+    out = []
+    thread = threading.Thread(target=lambda: out.append(function()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert out, f"still running after {seconds} s"
+    return out[0]
+
+
+@posix
+def test_a_lock_server_that_does_not_answer_holds_nothing_up(tmp_path, monkeypatch):
+    """On a network filesystem a lock is a request to its lock server, which
+    may never answer (a lock daemon that died), whatever ``LOCK_NB`` says.
+    A check then says the driver may still wait, and a driver waits on its
+    jobs without a marker, each within `_LOCK_TIMEOUT_S`.
+
+    Regression: found in an audit of the launchers: both waited on the
+    lock with no bound, the driver before it waited on any job."""
+    import threading
+    import types
+
+    answers = threading.Event()
+
+    def unanswered(fd, operation):
+        answers.wait(60)
+
+    monkeypatch.setattr(_jobs, "_LOCK_TIMEOUT_S", 0.5)
+    wd = tmp_path / "s"
+    with _exited(tmp_path) as proc:
+        path = _local(wd, proc.pid)
+        (read,), _ = _jobs.read_launches(wd)
+        marker = _jobs.waiting_path(path)
+        marker.touch()  # a driver's, locked before the server went
+        monkeypatch.setattr(
+            _jobs,
+            "fcntl",
+            types.SimpleNamespace(flock=unanswered, LOCK_EX=2, LOCK_SH=1, LOCK_NB=4),
+        )
+        try:
+            assert _returns_within(lambda: _jobs.ended_locally(read), 10) is False
+            marker.unlink()
+
+            def wait_on_jobs():
+                with _jobs.waiting_on(path):
+                    return marker.exists()
+
+            assert _returns_within(wait_on_jobs, 10) is False
+            assert not marker.exists()
+        finally:
+            answers.set()
+
+
 @posix
 def test_a_process_table_that_cannot_be_read_counts_as_running(tmp_path, monkeypatch):
     """A pid that exists, but whose process cannot be read, is not known to
