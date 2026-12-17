@@ -5568,6 +5568,7 @@ class _TaskRunner:
         from ._sweep_io import (
             METRICS_FILE,
             PROVENANCE_FILE,
+            as_recorded,
             publish_cache_entry,
             read_provenance_text,
             remove_sidecar,
@@ -5810,11 +5811,21 @@ class _TaskRunner:
                 # from before the task.
                 record_accelerator(cwd, written)
             written = None
-            if first and isinstance(result, Mapping):
-                # Any Mapping the run takes as metrics, written as a dict
-                # (#369): a UserDict or DictConfig wrote no file, and a reload
-                # raised for it.
-                metrics = _as_metrics(result)
+            # Any Mapping the run takes as metrics, written as a dict (#369):
+            # a UserDict or DictConfig wrote no file, and a reload raised for
+            # it.
+            metrics = _as_metrics(result) if isinstance(result, Mapping) else None
+            # The cell's result as run() holds it is what its metrics file
+            # holds (`as_recorded`), as a reused or cached cell's and a
+            # reload's are, taken now: the task's own object may be one it
+            # goes on changing after the cell ends. A workflow that reads
+            # its results itself gets them as returned.
+            returned = (
+                as_recorded(metrics)
+                if self.returns_metrics and metrics is not None
+                else result
+            )
+            if first and metrics is not None:
                 written = write_metrics_sidecar(cwd, metrics)
                 # Store the freshly-computed cell in the content-addressed cache
                 # so a future sweep with the same config+code reuses it. Keyed on
@@ -5851,7 +5862,7 @@ class _TaskRunner:
                 # reads that, not a lost file (#364).
                 no_metrics=result is None,
             )
-            return result
+            return returned
         except Exception as exc:  # fail-soft sentinel or re-raise
             if not failed_recorded:
                 # A SETUP-phase failure (combo extraction, the 'running' status
@@ -5944,23 +5955,36 @@ class _SignedTask:
     annotations name what is not defined when the run starts (3.14+, #330).
     It carries the task's names and docstring for a custom wrapper and for
     zen's messages, copied one by one: ``functools.update_wrapper`` would copy
-    3.14's ``__annotate__`` too, and set ``__wrapped__``. Picklable: it holds
-    the module-level task and a ``Signature`` whose annotations are text."""
+    3.14's ``__annotate__`` too, and set ``__wrapped__``. It pickles whenever
+    its task does: it pickles the task and not the ``Signature``, which is
+    read from the task again where it is asked for."""
 
     def __init__(self, task, sig):
         import types
 
         self._task = task
-        self._sig = sig
+        self._sig = self._shown(sig)
         # A function's own; another callable's would be its class's (a
         # partial's module is `functools`), so `__repr__` names it instead.
         if type(task) is types.FunctionType:
             for name in ("__name__", "__qualname__", "__module__", "__doc__"):
                 setattr(self, name, getattr(task, name))
 
+    def _shown(self, sig):
+        """The signature a wrapper sees of a task whose own is ``sig``."""
+        return sig
+
     @property
     def __signature__(self):  # inspect.signature / zen read this
+        if self._sig is None:  # unpickled
+            self._sig = self._shown(_task_signature(self._task)[0])
         return self._sig
+
+    def __getstate__(self):
+        # A Signature pickles each default by value: one that does not pickle
+        # (a lock, a lambda) kept a task that pickles by reference (a
+        # module's function) from reaching a parallel launcher's workers.
+        return {**self.__dict__, "_sig": None}
 
     def __repr__(self) -> str:  # zen's messages name the task
         return repr(self._task)
@@ -5974,14 +5998,11 @@ class _ResumeInjector(_SignedTask):
     task's `mushin_resume` parameter from its wrapper, `zen` (via a stripped
     __signature__, so zen never tries to resolve it from config) and injects the
     current cell's ResumeContext from a contextvar at call time. Unlike a closure,
-    an instance holding a module-level task + a Signature is stdlib-picklable."""
+    an instance holding a module-level task is stdlib-picklable."""
 
-    def __init__(self, task, sig):
-        super().__init__(task, sig)
-        self._sig = self._sig.replace(
-            parameters=[
-                p for n, p in self._sig.parameters.items() if n != "mushin_resume"
-            ]
+    def _shown(self, sig):
+        return sig.replace(
+            parameters=[p for n, p in sig.parameters.items() if n != "mushin_resume"]
         )
 
     def __call__(self, /, *args, **kwargs):
@@ -6191,7 +6212,10 @@ class BaseWorkflow:
         stands: its cell is read from that record.
 
     metrics : Dict[str, List[Any]]
-        Dictionary of metrics for across all jobs.
+        Dictionary of metrics for across all jobs. In a
+        `MultiRunMetricsWorkflow`, each metric's list holds one value per
+        job, in job order (``jobs``, ``cfgs``): NaN for a job whose cell has
+        no result (failed, skipped) or that did not log the metric.
 
     workflow_overrides : Dict[str, Any]
         Present for backward compatibility; not populated. The swept parameters
@@ -9000,12 +9024,7 @@ def _refuse_name_clashes(
     ``working_subdir`` was replaced by the data variable of that name."""
     # The cells ran and their records are kept: `show` reads them, labelling
     # such a metric's column as the metric's.
-    kept = (
-        ""
-        if working_dir is None
-        else f" The cells' results are kept: `mushin.show({str(working_dir)!r})` "
-        "lists them."
-    )
+    kept = _results_kept(working_dir)
     clashes = [k for k in metric_keys if k in params]
     if clashes:
         kinds = [
@@ -9032,10 +9051,121 @@ def _refuse_name_clashes(
         )
 
 
+def _results_kept(working_dir: Any) -> str:
+    """The sentence of a `to_xarray` refusal that says the cells' results
+    are kept on disk, where `show` lists them; empty without a dir."""
+    if working_dir is None:
+        return ""
+    return (
+        f" The cells' results are kept: `mushin.show({str(working_dir)!r})` lists them."
+    )
+
+
 def _coerce_list_of_arraylikes(v: list[Any]):
     if v and hasattr(v[0], "__array__"):
         return [np.asarray(i) for i in v]
     return v
+
+
+#: Every integer of at most this magnitude is a float64 exactly, so a
+#: column of them with a cell missing can be a float one (`_missing_value`).
+_EXACT_IN_FLOAT = 2**53
+
+
+def _missing_value(dtype: np.dtype, arrays: Iterable[np.ndarray]) -> tuple[Any, Any]:
+    """``(dtype, missing value)`` of a metric column of ``dtype`` (the one
+    numpy gives the cells' values, ``arrays``) that holds a missing value:
+    xarray's, NaN in a float column (an int one too, when a float holds each
+    of its values exactly) and NaT in a datetime one, and otherwise NaN in an
+    object column, which keeps every other value as it was. A float column
+    rounded an int past 2**53 in every cell, made a bool 1.0, and a string
+    column held the string 'nan', which ``isnull()`` does not see."""
+    if dtype.kind in "fc":
+        return np.promote_types(dtype, np.float64), np.nan
+    if dtype.kind in "iu" and all(
+        a.size == 0
+        or (int(a.min()) >= -_EXACT_IN_FLOAT and int(a.max()) <= _EXACT_IN_FLOAT)
+        for a in arrays
+    ):
+        return np.dtype(np.float64), np.nan
+    if dtype.kind in "mM":
+        return dtype, dtype.type("NaT")
+    return np.dtype(object), np.nan
+
+
+def _metric_column(
+    name: str,
+    values: dict[int, Any],
+    unwrapped: dict[int, list],
+    combos: list[dict],
+    working_dir: Any,
+) -> np.ndarray:
+    """Metric ``name`` over the grid as one array, ``(len(combos), *cell
+    shape)``: ``values`` maps the index of each grid cell (``combos``, in
+    grid order) that has a value to its value, a length-1 list unwrapped to
+    its element (``unwrapped`` holds those lists), as `_process_metrics`
+    does.
+
+    A cell without a value holds a missing value (`_missing_value`). So
+    does each position past a cell's own length in a metric whose length
+    differs between cells (a per-epoch series under early stopping, a
+    length-1 one among them a list again): the metric's dimensions are as
+    long as its longest cell's, as when xarray aligns them. A metric whose
+    number of dimensions differs between cells, or that a cell logs as lists
+    of unequal lengths inside one list, is no one array: a ValueError names
+    it and the cells."""
+    n = len(combos)
+    if not values:
+        return np.full(n, np.nan)
+    arrays = {}
+    for i, value in values.items():
+        try:
+            arrays[i] = np.asarray(value)
+        except ValueError as error:  # numpy's own names no metric
+            raise ValueError(
+                f"to_xarray: cell {combos[i]} logged metric {name!r} as lists "
+                f"of unequal lengths inside one list ({error}), which no array "
+                "holds. Log lists of one length at each depth (padded with "
+                "NaN), or a metric per list." + _results_kept(working_dir)
+            ) from error
+    if len({a.ndim for a in arrays.values()}) > 1 and unwrapped:
+        # A list of length 1 in a metric other cells log as longer lists is
+        # one of them, not a number.
+        for i, value in unwrapped.items():
+            values[i] = value
+            arrays[i] = np.asarray(value)
+    shapes = {a.shape for a in arrays.values()}
+    if len({len(shape) for shape in shapes}) > 1:
+        (first, a), *rest = arrays.items()
+        other, b = next((i, b) for i, b in rest if b.ndim != a.ndim)
+        raise ValueError(
+            f"to_xarray: the cells log metric {name!r} with different numbers "
+            f"of dimensions, so no one array holds it: cell {combos[first]} "
+            f"logged a value of shape {a.shape}, and cell {combos[other]} one "
+            f"of shape {b.shape}. Log it with the same nesting in every cell."
+            + _results_kept(working_dir)
+        )
+    if len(shapes) == 1:
+        present = np.asarray(_coerce_list_of_arraylikes(list(values.values())))
+        if len(values) == n:
+            return present
+        dtype = present.dtype
+    else:
+        try:
+            dtype = np.result_type(*(a.dtype for a in arrays.values()))
+        except TypeError:  # no one type holds them (numbers and text)
+            dtype = np.dtype(object)
+    dtype, missing = _missing_value(dtype, arrays.values())
+    cell_shape = tuple(max(lengths) for lengths in zip(*shapes, strict=True))
+    column = np.full((n, *cell_shape), missing, dtype=dtype)
+    for i, a in arrays.items():
+        if dtype.kind == "O" and a.ndim == 0:
+            # Its value, not a 0-d array of it, as numpy gives an object
+            # column each element of a longer array.
+            column[i] = a.item()
+        else:
+            column[(i, *(slice(0, length) for length in a.shape))] = a
+    return column
 
 
 def _metric_coordinate(name: str, cells: list[tuple[dict, Any]]) -> Any:
@@ -9088,8 +9218,13 @@ def _same_values(a: Any, b: Any) -> bool:
         return False
     try:
         return bool(np.array_equal(a, b, equal_nan=True))
-    except TypeError:  # values that are not numbers: no NaN to equate
-        return bool(np.array_equal(a, b))
+    except TypeError:  # values that are not all numbers: one by one
+        # An object array may still hold a NaN (beside a None or a text),
+        # which `array_equal` called unequal to itself.
+        return all(
+            x == y or (_is_nan(x) and _is_nan(y))
+            for x, y in zip(a.ravel().tolist(), b.ravel().tolist(), strict=True)
+        )
 
 
 def _unwrap_scalar(item: Any) -> Any:
@@ -10344,12 +10479,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return None
 
     @staticmethod
-    def _process_metrics(job_metrics: list[dict[str, Any]]) -> dict[str, Any]:
+    def _process_metrics(job_metrics: list[dict[str, Any] | None]) -> dict[str, Any]:
+        """`metrics`: each metric's values, one per job of ``job_metrics``
+        (a job's metrics, None for one whose cell has no result), in job
+        order. NaN stands for the value of a job whose cell has none or that
+        did not log the metric, as in the dataset: a column that left them
+        out paired a job's value of one metric with another job's of the
+        next."""
+        names = dict.fromkeys(k for m in job_metrics if m is not None for k in m)
         metrics = defaultdict(list)
         for task_metrics in job_metrics:
-            if task_metrics is None:
-                continue
-            for k, v in task_metrics.items():
+            for k in names:
+                if task_metrics is None or k not in task_metrics:
+                    metrics[k].append(np.nan)
+                    continue
+                v = task_metrics[k]
                 # get item if it's a single element array
                 if isinstance(v, list) and len(v) == 1:
                     v = v[0]
@@ -10891,11 +11035,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         metrics_filename : str | Sequence[str]
             The filename(s) or glob-pattern(s) used to load the metrics.
             Required (unlike ``to_xarray``/``load_from_dir``, this method does
-            not accept ``None``).
+            not accept ``None``). A pattern does not match the records
+            mushin keeps in each cell dir (``mushin_cell_status.json``,
+            ``mushin_provenance.json``), which hold no metrics; a name
+            given whole loads its file.
 
         Returns
         -------
         metrics : Dict[str, List[Any]]
+            Each metric's values, one per job dir in job order: NaN for a
+            cell that has no result or did not log the metric.
 
         Raises
         ------
@@ -10943,8 +11092,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         if isinstance(metrics_filename, str):
             metrics_filename = [metrics_filename]
 
-        from ._resume import wrote_no_metrics
-        from ._sweep_io import METRICS_FILE, metrics_not_recorded
+        from ._resume import STATUS_FILE, wrote_no_metrics
+        from ._sweep_io import METRICS_FILE, PROVENANCE_FILE, metrics_not_recorded
 
         # Each record judged once (`_judged`), for loading its metrics here
         # and for keying the cell they belong to; and the manifest read once,
@@ -11014,6 +11163,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 files = sorted(dir_.glob(name))
                 if i in ignored:
                     files = [f for f in files if f != dir_ / METRICS_FILE]
+                # A pattern (``*.json``) takes no record mushin keeps of a
+                # cell for metrics: loaded, their fields (``status``,
+                # ``config``, ``git``, ...) were metrics, and replaced a
+                # metric of the task's of the same name. Named, one loads.
+                files = [
+                    f
+                    for f in files
+                    if f.name not in (STATUS_FILE, PROVENANCE_FILE)
+                    or f.relative_to(dir_) == Path(name)
+                ]
                 if (
                     not files
                     and Path(name) == Path(METRICS_FILE)
@@ -11054,11 +11213,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # absent — the column-aligned `self.metrics` cannot express holes.
         self._job_metrics_by_index = job_metrics
         self.metrics = self._process_metrics(job_metrics)
+        # Drop the metrics held before (an earlier load's, or what the run's
+        # tasks returned) so `to_xarray` rebuilds them from these, and the
+        # dataset holds the files loaded, as `metrics` does.
+        self._metrics_by_combo = {}
         if not self.jobs:
-            # A loaded workflow: rebuild the record of cells without a result,
-            # and drop data cached from an earlier load so `to_xarray` rebuilds
-            # it from these metrics and the two agree.
-            self._metrics_by_combo = {}
+            # A loaded workflow: rebuild the record of cells without a result.
             self._record_cells_without_result(
                 job_metrics, judged, refused, manifest, own_keys
             )
@@ -11251,7 +11411,16 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         results : xarray.Dataset
             A dataset whose dimensions and coordinate-values are determined by the
             quantities over which the multi-run was performed. The data variables
-            correspond to the named results returned by the jobs.
+            correspond to the named results returned by the jobs, each value
+            as the cell's metrics file holds it (a reload of the sweep reads
+            the same). A cell without a value of a metric (failed, skipped,
+            or one that did not log it) holds NaN: in a float variable, an
+            int one too when a float holds each of its values exactly; NaT
+            in a datetime one; else in an object variable, which keeps the
+            other cells' strings, bools and ints as they are. A metric whose
+            length differs between cells (a per-epoch series under early
+            stopping) is as long as its longest cell's, each shorter one
+            padded with NaN in the same way.
 
         Raises
         ------
@@ -11263,7 +11432,10 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             ``<metric>_dim<n>``, the name of another metric's own dimension.
             The message names it; the cells' records are kept. Also when
             `coord_from_metrics` is not a metric, or differs between completed
-            cells.
+            cells, and when a metric has a different number of dimensions in
+            different cells, or a cell logs it as lists of unequal lengths
+            inside one list: no one array holds it, and the message names it
+            and the cells.
         RuntimeError
             When the run was submitted with ``wait=False`` and has not been
             collected."""
@@ -11331,9 +11503,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # job-aligned `_job_metrics_by_index` from `load_metrics` (it expresses
         # holes: None marks a failed/skipped cell, which simply NaN-fills).
         # Otherwise fall back to inverting the column-aligned `self.metrics`,
-        # which is only sound when every column aligns 1:1 with `self.cfgs` —
-        # `_process_metrics` drops None jobs / absent keys, so a ragged column
-        # would mis-map; guard and only reconstruct full-length columns.
+        # which is only sound when every column aligns 1:1 with `self.cfgs`
+        # (`_process_metrics` makes them so; one an earlier release built, or
+        # one set by hand, may skip jobs): only full-length columns are read.
         if not self._metrics_by_combo and self.cfgs:
             n_jobs = len(self.cfgs)
             aligned = getattr(self, "_job_metrics_by_index", None)
@@ -11395,31 +11567,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                     _seen.add(k)
                     metric_keys.append(k)
 
-        def _grid_column(key: str) -> list[Any]:
-            col: list[Any] = []
-            missing: list[int] = []
+        def _grid_column(key: str) -> np.ndarray:
+            """Metric ``key`` over the grid (`_metric_column`): each grid
+            cell's value, a cell without one holding a missing value."""
+            values: dict[int, Any] = {}
+            unwrapped: dict[int, list] = {}
             for i, combo in enumerate(grid_combos):
                 m = self._metrics_by_combo.get(_lookup_key(combo))
                 if m is not None and key in m:
                     val = m[key]
                     # match `_process_metrics`: unwrap length-1 lists to a scalar
                     if isinstance(val, list) and len(val) == 1:
+                        unwrapped[i] = val
                         val = val[0]
-                    col.append(val)
-                else:
-                    col.append(None)
-                    missing.append(i)
-            # NaN-fill missing cells, broadcasting to the metric's per-cell shape
-            missing_set = set(missing)
-            per_cell_shape: tuple[int, ...] = ()
-            for i, c in enumerate(col):
-                if i not in missing_set:
-                    per_cell_shape = np.asarray(c).shape
-                    break
-            fill = np.nan if per_cell_shape == () else np.full(per_cell_shape, np.nan)
-            for i in missing:
-                col[i] = fill
-            return col
+                    values[i] = val
+            return _metric_column(key, values, unwrapped, grid_combos, self.working_dir)
 
         _refuse_name_clashes(
             metric_keys,
@@ -11428,7 +11590,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             working_subdir=include_working_subdirs_as_data_var,
             working_dir=self.working_dir,
         )
-        metrics_to_add = {k: _grid_column(k) for k in metric_keys}
+        metrics_to_add: dict[str, Any] = {k: _grid_column(k) for k in metric_keys}
         if (
             include_working_subdirs_as_data_var
             and self.multirun_working_dirs is not None
@@ -11467,9 +11629,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if coord_from_metrics and k == coord_from_metrics:
                 continue
 
-            v = _coerce_list_of_arraylikes(v)
-
-            datum = np.asarray(v).reshape(shape + np.asarray(v[0]).shape)
+            column = np.asarray(v)  # a metric's column, or `working_subdir`'s texts
+            datum = column.reshape(shape + column.shape[1:])
 
             k_coords = list(orig_coords)
             for n in range(datum.ndim - len(orig_coords)):
