@@ -204,7 +204,9 @@ but accepts a pre-built `checkpoints` dict instead of `methods` and `seeds`.
     - **train_fn must return a path:** If it returns `None`, `Study` raises
       a `ValueError`. Always return the saved checkpoint path.
     - **Re-iterable data:** `data` must be a `DataLoader`, not a one-shot
-      iterator; it is evaluated once per model.
+      iterator, that gives the same batches on every pass (`shuffle=False`,
+      no random transforms): it is evaluated once per model, and a pass
+      that gives other batches raises a `ValueError`.
     - **Relative paths in train_fn:** each `train_fn` runs in its run's own
       directory, so a relative path to your data resolves there. Use an
       absolute path for anything outside the run.

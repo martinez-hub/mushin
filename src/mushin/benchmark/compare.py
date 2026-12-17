@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence, Sized
+import hashlib
+from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 
+import numpy as np
 import torch
 
 from ._aggregate import check_method_names, check_metric_names, to_dataset
@@ -13,6 +15,94 @@ from ._inference import PredictFn, evaluate
 from ._result import BenchmarkResult
 from ._stats import _check_alpha, _check_correction, _check_test, compare_methods
 from ._tasks import Task, get_task
+
+
+def _feed(digest, obj) -> None:
+    """Add ``obj``, a batch or a part of one, to ``digest``: a tensor or
+    array by its dtype, shape and bytes, a mapping or sequence by its parts,
+    a plain value by its ``repr``, and anything else by its type alone (its
+    ``repr`` may name its address, which differs on every pass)."""
+    if isinstance(obj, torch.Tensor):
+        t = obj.detach()
+        if t.layout != torch.strided:
+            t = t.to_dense()
+        t = t.cpu().contiguous()
+        digest.update(f"T{t.dtype}{tuple(t.shape)}".encode())
+        try:
+            digest.update(t.reshape(-1).view(torch.uint8).numpy())
+        except (RuntimeError, TypeError):  # a dtype with no byte view
+            digest.update(repr(t).encode())
+    elif isinstance(obj, np.ndarray):
+        digest.update(f"A{obj.dtype}{obj.shape}".encode())
+        if obj.dtype.hasobject:
+            _feed(digest, obj.tolist())
+        else:
+            digest.update(np.ascontiguousarray(obj).reshape(-1).view(np.uint8))
+    elif isinstance(obj, Mapping):
+        digest.update(b"{")
+        for key, value in obj.items():
+            _feed(digest, key)
+            _feed(digest, value)
+        digest.update(b"}")
+    elif isinstance(obj, (list, tuple)):
+        digest.update(b"[")
+        for value in obj:
+            _feed(digest, value)
+        digest.update(b"]")
+    elif obj is None or isinstance(obj, (str, bytes, bool, int, float, complex)):
+        digest.update(repr(obj).encode())
+    else:
+        digest.update(type(obj).__qualname__.encode())
+
+
+class _SamePasses:
+    """``data``, which `compare` streams once per model, checked to give
+    every pass the batches its first pass gave, in the same order: the
+    paired statistics compare the models as scored on one set of items.
+
+    A DataLoader with ``shuffle=True`` (or another sampler that shuffles)
+    gives each pass its items in another order, with ``drop_last=True``
+    leaves out other items each pass, and a random transform at evaluation
+    gives each pass other inputs; each model was then scored on items of
+    its own, and the comparison said nothing of the test set. Each batch is
+    fingerprinted (`_feed`), and a pass that differs from the first raises
+    at its first differing batch."""
+
+    def __init__(self, data: Iterable) -> None:
+        self.data = data
+        self.first: list[bytes] | None = None
+        self.first_of: str = ""
+
+    def of(self, model: str) -> Iterator:
+        """One pass over ``data`` for ``model`` (a name for the message)."""
+        seen: list[bytes] = []
+        for batch in self.data:
+            digest = hashlib.blake2b(digest_size=16)
+            _feed(digest, batch)
+            seen.append(digest.digest())
+            n = len(seen)
+            if self.first is not None and (
+                n > len(self.first) or seen[-1] != self.first[n - 1]
+            ):
+                self._refuse(model, f"its batch {n - 1} differs")
+            yield batch
+        if self.first is None:
+            self.first, self.first_of = seen, model
+        elif len(seen) != len(self.first):
+            self._refuse(
+                model, f"it gave {len(seen)} batches, the first {len(self.first)}"
+            )
+
+    def _refuse(self, model: str, how: str) -> None:
+        raise ValueError(
+            f"`data` gave {model} other batches than it gave {self.first_of} "
+            f"({how}): every model is scored on the same items, so `data` must "
+            "give the same batches, in the same order, on every pass. A "
+            "DataLoader with shuffle=True (or a sampler that shuffles) "
+            "reorders them, drop_last=True with shuffling leaves out other "
+            "items each pass, and a random transform at evaluation changes "
+            "them: use shuffle=False and deterministic evaluation transforms."
+        )
 
 
 def _prepare(
@@ -111,7 +201,10 @@ def compare(
         model is evaluated.
     data : Iterable
         A re-iterable batch source (e.g. a ``DataLoader``); it is streamed once
-        per model.
+        per model, and must give the same batches, in the same order, on
+        every pass, so that every model is scored on the same items: a pass
+        that differs from the first (a loader with ``shuffle=True``, or a
+        random transform at evaluation) raises ``ValueError``.
     task : str or Task
         A registered task name (``"classification"``, ``"segmentation"``,
         ``"detection"``, ``"regression"``, ``"retrieval"``, ``"image_quality"``,
@@ -185,12 +278,21 @@ def compare(
                 )
 
     results: dict[str, list[dict[str, float]]] = {}
+    passes = _SamePasses(data)
     for name, models in methods.items():
         # spec.update_fn is forwarded even when metrics= overrides the battery, so
         # a task's update_fn must stay compatible with the substituted battery.
         results[name] = [
-            evaluate(model, data, battery, fn, pm, device, update_fn=spec.update_fn)
-            for model in models
+            evaluate(
+                model,
+                passes.of(f"model {i} of method {name!r}"),
+                battery,
+                fn,
+                pm,
+                device,
+                update_fn=spec.update_fn,
+            )
+            for i, model in enumerate(models)
         ]
 
     ds = to_dataset(results)

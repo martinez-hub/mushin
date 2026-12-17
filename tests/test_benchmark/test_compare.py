@@ -449,3 +449,103 @@ def test_a_method_given_as_a_one_shot_iterable_is_still_evaluated():
         warnings.simplefilter("ignore")  # both methods are constant across seeds
         result = compare(models, loader, num_classes=3, test="welch")
     assert result.data.sizes == {"method": 2, "seed": 2}
+
+
+class _Noisy(torch.utils.data.Dataset):
+    """An evaluation set whose items get a random transform (noise added on
+    each read), as a training augmentation left on at evaluation does."""
+
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+
+    def __len__(self):
+        return len(self.y)
+
+    def __getitem__(self, i):
+        return self.x[i] + 0.5 * torch.randn_like(self.x[i]), self.y[i]
+
+
+def _passes_differ(kind):
+    """A loader whose passes give other items, by ``kind``."""
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(60, 4, generator=g)
+    y = torch.randint(0, 3, (60,), generator=g)
+    if kind == "shuffle":
+        return DataLoader(TensorDataset(x, y), batch_size=16, shuffle=True)
+    if kind == "shuffle-drop-last":
+        return DataLoader(
+            TensorDataset(x, y), batch_size=16, shuffle=True, drop_last=True
+        )
+    assert kind == "random-transform"
+    return DataLoader(_Noisy(x, y), batch_size=16)
+
+
+@pytest.mark.parametrize("kind", ["shuffle", "shuffle-drop-last", "random-transform"])
+def test_compare_refuses_data_whose_passes_give_other_items(kind):
+    """The same model given as two methods must score the same: they are
+    one model on one test set. A loader whose passes differ is refused,
+    naming the cause and the fix, at the second model's first differing
+    batch: a shuffled loader that drops its last batch, or a random
+    transform at evaluation, scores each model on items of its own, and a
+    shuffle alone batches the items apart on each pass, which a metric
+    accumulated over the whole set does not see but one averaged per batch
+    does, and `compare` cannot tell which a battery holds.
+
+    Regression: found in an audit of the evaluation layer (U1): `compare`
+    took each pass as it came, and under `shuffle-drop-last` and
+    `random-transform` two copies of one model scored apart (accuracy
+    0.458 and 0.333 for one, 0.417 and 0.417 for the other), so a paired
+    test could find a difference between a model and itself."""
+    torch.manual_seed(0)
+    model = torch.nn.Linear(4, 3)
+    data = _passes_differ(kind)
+    with pytest.raises(ValueError, match=r"shuffle=False") as refused:
+        compare(
+            {"a": [model, model], "b": [model, model]},
+            data,
+            num_classes=3,
+            test="ttest_rel",
+        )
+    message = str(refused.value)
+    assert "`data` gave model 1 of method 'a' other batches" in message
+    assert "than it gave model 0 of method 'a'" in message
+
+
+def test_compare_takes_data_whose_passes_give_the_same_items():
+    """A loader that gives the same batches on every pass (no shuffle, a
+    fixed transform; `drop_last` with no shuffle drops the same items each
+    time), a list of batches, and batches of nested dicts and lists, as a
+    detection task's targets are, are all taken; the same model given as
+    two methods then scores the same."""
+    import numpy as np
+
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(60, 4, generator=g)
+    y = torch.randint(0, 3, (60,), generator=g)
+    model = torch.nn.Linear(4, 3)
+    for data in (
+        DataLoader(TensorDataset(x, y), batch_size=16),
+        DataLoader(TensorDataset(x, y), batch_size=16, drop_last=True),
+        [(x[:30], y[:30]), (x[30:], y[30:])],
+    ):
+        result = compare(
+            {"a": [model, model], "b": [model, model]}, data, num_classes=3
+        )
+        scores = result.data["accuracy"]
+        assert np.array_equal(scores.sel({"method": "a"}), scores.sel({"method": "b"}))
+
+    # Targets as a detection task gives them: a list of dicts per batch,
+    # here with a value of no type the fingerprint knows (an object: it
+    # stands for its type, the same on every pass).
+    nested = [
+        (x[:2], [{"boxes": torch.zeros(1, 4), "id": 7, "note": object()}]),
+        (x[2:4], [{"boxes": torch.ones(2, 4), "id": 8, "note": object()}]),
+    ]
+    spy = _DTypeSpy()
+    compare(
+        {"a": [model, model]},
+        nested,
+        predict_fn=lambda m, x: (m(x), None),
+        metrics={"spy": spy},
+    )
+    assert len(spy.seen) == 4  # two batches for each model
