@@ -432,10 +432,10 @@ list of values, and every combination is one cell.
   `None`), and a quoted `'1'` reaches a `float` field as `1.0`, a quoted
   `' 1'` an `int` field as `1`. An Enum field takes a member's name as the
   member. Every reader names such a cell by the value its job received, as
-  its record holds it, whatever its type: `to_xarray`'s coordinate (a `None`
-  one is NaN there, as xarray holds it), its reload, `show`, the export,
-  `diff` and the MCP server. A value whose cell has not run keeps its written text as
-  its coordinate until it runs. Two values that would reach the task as one
+  its record holds it, whatever its type (an Enum's member as its text,
+  `"Color.RED"`): `to_xarray`'s coordinate, in the run and on its reload,
+  `show`, the export, `diff` and the MCP server. A value whose cell has not
+  run keeps its written text as its coordinate until it runs. Two values that would reach the task as one
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
@@ -463,10 +463,13 @@ list of values, and every combination is one cell.
   (`ds.sel(batch_size="32")`). `show`, the export and the cells' records keep
   each value's own type, and the text coordinate saves to netCDF. An axis that
   holds `None` as well is an object coordinate instead, keeping each value as
-  itself (`[3, "b", None]`), and `to_netcdf` cannot write a coordinate of mixed
-  types. Values that reach the task equal in Python though written differently
-  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch, as
-  a repeated value is: each would run as a cell of its own, but a numeric or
+  itself (`[3, "b", None]`, `[None, float("nan"), "auto"]`), and `to_netcdf`
+  cannot write a coordinate of mixed types. A swept string that ends in a NUL
+  character (`"a\x00"`) is refused before launch: numpy, which xarray reads
+  labels through, drops trailing NUL characters, so no label can hold it.
+  Values that reach the task equal in Python though written differently
+  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch,
+  as a repeated value is: each would run as a cell of its own, but a numeric or
   object coordinate holds them as one label. They are judged as the task
   receives them, so a `str` field, which takes `1` and `1.0` as `'1'` and
   `'1.0'`, sweeps both, and so does an axis with a string among them
