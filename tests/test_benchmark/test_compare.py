@@ -662,3 +662,85 @@ def test_compare_tells_apart_batches_whose_values_run_together():
         passes.data = [later]
         with pytest.raises(ValueError, match=r"its batch 0 differs"):
             list(passes.of("model 2"))
+
+
+def _views_of(values):
+    """``values`` (2,000 complex numbers) as three batches that read them
+    through what torch keeps apart from their bytes: a conjugate view, the
+    negative view of the first one's imaginary part (one element, so
+    contiguous with its bit left set and its stride of 2), and the real
+    part of every other one sliced to one element."""
+    plain = torch.tensor(values)
+    return (plain.conj(), plain[:1].conj().imag, plain.real[::2][:1])
+
+
+def _quantized(values, scale):
+    import warnings
+
+    with warnings.catch_warnings():
+        # torch 2.15 deprecates its quantized dtypes, which it still makes.
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.quantize_per_tensor(values, scale, 0, torch.qint32)
+
+
+def test_compare_reads_a_view_by_its_values_not_its_repr():
+    """A conjugate view, a negative one, one element sliced over a stride
+    and a quantized tensor are read by their values, as any other tensor
+    is: a pass whose batch differs from the first's in one element is
+    refused, wherever that element is and however little it differs, and
+    one whose quantized batch holds the same integers at another scale
+    (other values) is refused too.
+
+    Regression: found by Codex's review of #569, and the rest with it.
+    torch gives none of the first three a byte view, and the check fell
+    back to their ``repr``, which rounds to four digits and elides all but
+    the edges of a tensor of more than 1,000 elements: a pass that changed
+    an element in the middle, or past the fourth digit, was taken for the
+    same batch. A quantized tensor was read by its integers alone."""
+    from mushin.benchmark.compare import _SamePasses
+
+    first = [complex(1.5 + i / 1e5, 1.5 + i / 1e5) for i in range(2000)]
+    later = list(first)
+    later[0] += complex(1e-5, 1e-5)  # past the fourth digit
+    later[1000] += 1.0  # in the middle
+    cases = list(zip(_views_of(first), _views_of(later)))
+    whole = torch.arange(2000.0)
+    cases.append((_quantized(whole, 1.0), _quantized(2 * whole, 2.0)))
+    for before, after in cases:
+        passes = _SamePasses([before])
+        assert len(list(passes.of("model 0"))) == 1
+        passes.data = [before.clone()]
+        assert len(list(passes.of("model 1"))) == 1  # the same batch: taken
+        passes.data = [after]
+        with pytest.raises(ValueError, match=r"its batch 0 differs"):
+            list(passes.of("model 2"))
+
+
+def test_compare_reads_a_structured_array_by_its_fields():
+    """An aligned structured array holds padding between its fields, which
+    no value sets: the check reads its fields, so a pass whose batch has the
+    same fields over other padding is taken, and one whose field differs is
+    refused.
+
+    Regression: found with the review above. The check read every array's
+    bytes, padding included, so two passes over one dataset that built its
+    records with ``np.empty`` could be refused as giving other batches."""
+    import numpy as np
+
+    from mushin.benchmark.compare import _SamePasses
+
+    record = np.dtype([("label", "i1"), ("score", "f8")], align=True)
+    first = np.zeros(3, record)
+    first["score"] = [0.5, 0.25, 0.125]
+    padded = first.copy()
+    padded.view(np.uint8)[1:8] = 7  # the padding after the first label
+    assert (padded == first).all()
+    changed = first.copy()
+    changed["label"][2] = 1
+    passes = _SamePasses([first])
+    assert len(list(passes.of("model 0"))) == 1
+    passes.data = [padded]
+    assert len(list(passes.of("model 1"))) == 1  # the same records: taken
+    passes.data = [changed]
+    with pytest.raises(ValueError, match=r"its batch 0 differs"):
+        list(passes.of("model 2"))

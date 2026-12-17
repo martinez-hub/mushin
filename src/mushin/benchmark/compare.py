@@ -40,7 +40,9 @@ def _put(digest, tag: str, data=b"") -> None:
 def _feed(digest, obj) -> None:
     """Add ``obj``, a batch or a part of one, to ``digest``: a tensor or
     array by its dtype, shape and bytes, a sparse tensor by its indices and
-    values, a nested tensor by its parts, a mapping or sequence by its parts,
+    values, a nested tensor by its parts, a quantized one by its integers and
+    their scheme, a structured array by its fields, a mapping or sequence by
+    its parts,
     a plain value by its ``repr``, and anything else by its type alone (its
     ``repr`` may name its address, which differs on every pass)."""
     if isinstance(obj, torch.Tensor):
@@ -66,14 +68,35 @@ def _feed(digest, obj) -> None:
             _put(digest, "S", f"{t.layout}{t.dtype}{tuple(t.shape)}".encode())
             _feed(digest, parts)
             return
+        if t.is_quantized:
+            # By its integers and the scheme that maps them to values: it
+            # has no byte view or `tolist`, and its `repr` rounds them.
+            if t.qscheme() in (torch.per_tensor_affine, torch.per_tensor_symmetric):
+                scheme = (t.q_scale(), t.q_zero_point())
+            else:
+                scheme = (
+                    t.q_per_channel_scales(),
+                    t.q_per_channel_zero_points(),
+                    t.q_per_channel_axis(),
+                )
+            _put(digest, "Q", f"{t.dtype}{t.qscheme()}".encode())
+            _feed(digest, (t.int_repr(), scheme))
+            return
         if t.layout != torch.strided:  # another layout (mkldnn): dense anyway
             t = t.to_dense()
-        t = t.cpu().contiguous()
+        # A conjugate or negative view (``.conj()``, its ``.imag``) holds its
+        # values unconjugated or unnegated, under a bit torch applies when it
+        # reads them; resolved here, so its bytes are its values (and torch
+        # gives no byte view of one with the bit set).
+        t = t.resolve_conj().resolve_neg().cpu().contiguous()
         _put(digest, "T", f"{t.dtype}{tuple(t.shape)}".encode())
-        try:
-            _put(digest, "B", t.reshape(-1).view(torch.uint8).numpy())
-        except (RuntimeError, TypeError):  # a dtype with no byte view
-            _put(digest, "R", repr(t).encode())
+        flat = t.reshape(-1)
+        if flat.stride(0) != 1:
+            # torch counts one element (or none) as contiguous over any
+            # stride, a slice's (``x[::2][:1]``), and views as bytes only a
+            # stride of 1: a copy of the element has one.
+            flat = flat.clone(memory_format=torch.contiguous_format)
+        _put(digest, "B", flat.view(torch.uint8).numpy())
     elif isinstance(obj, np.generic):
         # A NumPy scalar (an np.int64 a dataset's __getitem__ gave) by its
         # dtype and bytes, as the 0-d array it is: only np.float64 and
@@ -82,7 +105,11 @@ def _feed(digest, obj) -> None:
         _feed(digest, np.asarray(obj))
     elif isinstance(obj, np.ndarray):
         _put(digest, "A", f"{obj.dtype}{obj.shape}".encode())
-        if obj.dtype.hasobject:
+        if obj.dtype.names is not None:
+            # A structured array by its fields: an aligned one's bytes hold
+            # padding between them, which no value sets.
+            _feed(digest, [obj[name] for name in obj.dtype.names])
+        elif obj.dtype.hasobject:
             _feed(digest, obj.tolist())
         else:
             _put(digest, "B", np.ascontiguousarray(obj).reshape(-1).view(np.uint8))
