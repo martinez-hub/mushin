@@ -3524,9 +3524,10 @@ def test_a_dead_jobs_unreached_cell_replaces_an_earlier_runs_record(
 def test_cells_sharing_a_dir_in_one_job_never_take_each_others_result(
     tmp_path, monkeypatch
 ):
-    """Two cells of one job in one dir (a constant `hydra.sweep.subdir`); the
-    second dies before its runner starts. Its job id is the first's, so only
-    the job number tells the first's completed record from its own.
+    """Two cells of one job in one dir (a `hydra.sweep.subdir` naming the
+    job's id, which run()'s check before the launch sees as a dir per cell);
+    the second dies before its runner starts. Its job id is the first's, so
+    only the job number tells the first's completed record from its own.
 
     Mutant caught: `record_dead_cell` matching by job id alone (the commit
     before this one), which reports 0.1 for both."""
@@ -3542,6 +3543,169 @@ def test_cells_sharing_a_dir_in_one_job_never_take_each_others_result(
         )
     v = ds["v"].values
     assert v[0] == 0.1 and np.isnan(v[1])
+
+
+#: The fields of a job's hydra.yaml that say where, and in which run and
+#: place of its sweep, the job ran, not which cell it ran: they differ
+#: between a sweep and one that ran the cell alone.
+_WHERE_FIELDS = (
+    ("sweep", "dir"),
+    ("sweep", "subdir"),
+    ("runtime", "output_dir"),
+    ("job", "id"),
+    ("job", "num"),
+    ("job", "mushin_run_id"),
+    ("overrides", "hydra"),
+    ("launcher", "cells_per_job"),
+)
+
+
+def _hydra_yaml(cell: Path) -> dict:
+    import yaml
+
+    text = (cell / ".hydra" / "hydra.yaml").read_text(encoding="utf-8")
+    return yaml.safe_load(text)["hydra"]
+
+
+def _snapshot(cell: Path) -> tuple[bytes, bytes, dict]:
+    """The snapshot in ``cell``: its config.yaml and overrides.yaml as
+    written, and its hydra.yaml as read, without `_WHERE_FIELDS`."""
+    hydra = _hydra_yaml(cell)
+    for *parents, key in _WHERE_FIELDS:
+        node = hydra
+        for parent in parents:
+            node = node[parent]
+        node.pop(key, None)
+    folder = cell / ".hydra"
+    return (
+        (folder / "config.yaml").read_bytes(),
+        (folder / "overrides.yaml").read_bytes(),
+        hydra,
+    )
+
+
+def test_the_cells_of_one_job_in_its_job_id_s_dir_are_not_run_over(tmp_path):
+    """A subdir naming the job's id (`${hydra.job.id}`) gives one dir to
+    the cells of each job under `cells_per_job`, which share the
+    scheduler's job id, and run() cannot tell before the launch (the id is
+    the job's process's). The first cell of each job runs there; the
+    second fails, naming both cells, and records nothing there, so the
+    first's record and result stay its own, and a reload reads its value.
+    The dir's snapshot is the first cell's too, as a sweep of that cell
+    alone writes it, though Hydra wrote the second's over it.
+
+    Regression: the second ran in the first's dir and wrote over its
+    records and results, so a reload read the second cell of each job
+    alone; then, with the second refused, the dir kept the second's
+    snapshot, naming a cell whose records were not there."""
+    from mushin._resume import read_cell_status
+
+    wd = tmp_path / "s"
+    with pytest.warns(UserWarning, match="2 run"):
+        ds = tasks.lr_value.run(
+            lr=multirun([0.1, 0.2, 0.3, 0.4]),
+            seed=0,
+            working_dir=str(wd),
+            on_error="nan",
+            overrides=["hydra.sweep.subdir=job_${hydra.job.id}"],
+            launcher="submitit_local",
+            launcher_config={"timeout_min": 1, "cells_per_job": 2},
+        )
+    v = ds["v"].values.ravel()
+    assert v[0] == 0.1 and v[2] == 0.3
+    assert np.isnan(v[1]) and np.isnan(v[3])
+    dirs = sorted(wd.glob("job_*"))
+    assert len(dirs) == 2
+    combos = sorted(read_cell_status(d)["combo"]["lr"] for d in dirs)
+    assert combos == [0.1, 0.3]
+    failures = tasks.lr_value.workflow.failures
+    assert _combos(failures) == ["lr=0.2", "lr=0.4"]
+    (error,) = [f["exception"] for f in failures if f["combo"] == "lr=0.2"]
+    assert "job 1 (+lr=0.2 +seed=0)" in error and "job 0 (+lr=0.1 +seed=0)" in error
+    # Each cell a reload finds holds its own value, never another's.
+    reloaded = _reloaded(wd).to_xarray()["v"]
+    found = {float(lr): float(reloaded.sel(lr=lr).item()) for lr in reloaded["lr"]}
+    assert {lr: v for lr, v in found.items() if v == v} == {0.1: 0.1, 0.3: 0.3}
+    for cell in dirs:
+        lr = read_cell_status(cell)["combo"]["lr"]
+        alone = tmp_path / f"alone_{lr}"
+        tasks.lr_value.run(
+            lr=multirun([lr]),
+            seed=0,
+            working_dir=str(alone),
+            launcher="submitit_local",
+            launcher_config={"timeout_min": 1},
+        )
+        assert _snapshot(cell) == _snapshot(alone / "0")
+        assert _hydra_yaml(cell)["job"]["num"] == {0.1: 0, 0.3: 2}[lr]
+        assert _hydra_yaml(cell)["job"]["id"] == cell.name.removeprefix("job_")
+
+
+@pytest.mark.parametrize(
+    "subdir",
+    [
+        pytest.param(tasks.PER_PROCESS, id="resolver"),
+        pytest.param(
+            "hydra.sweep.subdir=cell_${oc.env:SUBMITIT_LOCAL_JOB_ID,0}",
+            id="environment",
+        ),
+    ],
+)
+def test_a_subdir_reading_the_job_s_process_is_left_to_the_job(
+    tmp_path, monkeypatch, subdir
+):
+    """A submitit job resolves its dir in a process of its own. A subdir
+    reading that process (a resolver of the user's; an environment variable
+    the scheduler sets per job, as ``${oc.env:SLURM_ARRAY_TASK_ID,0}`` does
+    in a SLURM array) may answer otherwise in the driver, where it gives
+    every cell here one dir. run() leaves such a layout to the jobs, whose
+    claims stand behind it, and the sweep runs, a dir per cell.
+
+    Regression: run() resolved each job's dir in the driver, as if the job
+    ran there, and refused the sweep: its cells shared 'driver' (or
+    'cell_0')."""
+    from mushin._resume import read_cell_status
+
+    monkeypatch.delenv("SUBMITIT_LOCAL_JOB_ID", raising=False)
+    wd = tmp_path / "s"
+    ds = tasks.lr_value.run(
+        lr=multirun([0.1, 0.2, 0.3]),
+        seed=0,
+        working_dir=str(wd),
+        overrides=[subdir],
+        launcher="submitit_local",
+        launcher_config={"timeout_min": 1},
+    )
+    assert ds["v"].values.ravel().tolist() == [0.1, 0.2, 0.3]
+    dirs = [d for d in wd.glob("cell_*") if d.is_dir()]
+    assert sorted(read_cell_status(d)["combo"]["lr"] for d in dirs) == [0.1, 0.2, 0.3]
+    assert not (wd / "driver").exists()
+
+
+def test_a_subdir_only_the_job_s_process_resolves_is_the_job_s(tmp_path, monkeypatch):
+    """``${oc.env:SLURM_JOB_ID}`` with no default does not resolve on a
+    login node, where the scheduler sets no such variable: the subdir is
+    each job's to resolve, in its own process, as before run() read where
+    the jobs run. Here `SUBMITIT_LOCAL_JOB_ID`, which submitit sets in each
+    local job alone."""
+    from mushin._resume import read_cell_status
+
+    monkeypatch.delenv("SUBMITIT_LOCAL_JOB_ID", raising=False)
+    wd = tmp_path / "s"
+    ds = tasks.lr_value.run(
+        lr=multirun([0.1, 0.2]),
+        seed=0,
+        working_dir=str(wd),
+        overrides=[
+            "hydra.sweep.subdir=job_${hydra.job.num}_${oc.env:SUBMITIT_LOCAL_JOB_ID}"
+        ],
+        launcher="submitit_local",
+        launcher_config={"timeout_min": 1},
+    )
+    assert ds["v"].values.ravel().tolist() == [0.1, 0.2]
+    dirs = sorted(d for d in wd.glob("job_*") if d.is_dir())
+    assert [d.name.split("_")[1] for d in dirs] == ["0", "1"]
+    assert [read_cell_status(d)["combo"]["lr"] for d in dirs] == [0.1, 0.2]
 
 
 def _runs(path: Path) -> list[int]:
