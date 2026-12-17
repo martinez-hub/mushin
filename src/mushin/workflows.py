@@ -166,12 +166,10 @@ def _to_override_element(item: Any) -> str:
     if array_like(item) and getattr(item, "ndim", 0) >= 1:
         # A NumPy array (or a tensor): its elements, not its text (#321).
         return _to_override_element(item.tolist())
-    if _is_list_config(item):
-        # Its elements as written, an interpolation (`${a}`) unresolved, for
-        # the job to resolve: iterating would resolve it against the list.
-        from omegaconf import OmegaConf
-
-        item = OmegaConf.to_container(item, resolve=False)
+    # An OmegaConf ListConfig or DictConfig as it is written, an
+    # interpolation (`${a}`) unresolved, for the job to resolve: iterating
+    # would resolve it against the node itself, before launch.
+    item = _as_written(item)
     if isinstance(item, _LIST_TYPES):
         # A list, a tuple, a range, and what main wrote as a list through its
         # repr: a nested `hydra_list`/`multirun` (UserList) or an OmegaConf
@@ -217,10 +215,7 @@ def _text_leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
         return
     if array_like(value) and getattr(value, "ndim", 0) >= 1:
         value = value.tolist()
-    if _is_list_config(value):
-        from omegaconf import OmegaConf
-
-        value = OmegaConf.to_container(value, resolve=False)
+    value = _as_written(value)
     if isinstance(value, _LIST_TYPES):
         for i, item in enumerate(value):
             yield from _text_leaves(item, (*path, i))
@@ -229,6 +224,173 @@ def _text_leaves(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, Any]]:
             yield from _text_leaves(item, (*path, key))
     else:
         yield path, value
+
+
+def _missing_marks(value: Any, path: tuple = ()) -> Iterator[tuple]:
+    """The path to each string ``'???'`` among the values ``value`` holds,
+    itself included, at any depth of a list or a dict (its keys aside), with
+    the indices and keys that lead to it, as `_text_leaves` walks it: an
+    OmegaConf node as written (`_as_written`), so a missing value in one
+    too. OmegaConf reads that string as its marker of a missing value
+    wherever a config holds it, however it is quoted."""
+    if array_scalar(value):
+        value = value.item()
+    if isinstance(value, str):
+        if value == "???":
+            yield path
+        return
+    if array_like(value) and getattr(value, "ndim", 0) >= 1:
+        value = value.tolist()
+    value = _as_written(value)
+    if isinstance(value, _LIST_TYPES):
+        for i, item in enumerate(value):
+            yield from _missing_marks(item, (*path, i))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from _missing_marks(item, (*path, key))
+
+
+def _refuse_missing_marks(name: str, value: Any) -> None:
+    """Refuse ``value``, given to run()'s keyword ``name``, if it holds the
+    string ``'???'`` anywhere (`_missing_marks`): in a sweep's element, or in
+    a fixed value. OmegaConf reads it as a missing value wherever a config
+    holds it, so a cell given it runs with that entry unset, and fails where
+    it is read: a swept ``'???'`` once raised a KeyError naming the key only
+    after every cell was launched, and one in a list fails each cell with
+    "Missing value at index 1", naming neither the keyword nor the value."""
+    swept = isinstance(value, multirun)
+    for item in value if swept else [value]:
+        path = next(_missing_marks(item), None)
+        if path is None:
+            continue
+        unset = "that entry" if path else f"`{name}`"
+        if swept:
+            at = f" (at {list(path)!r} of the element {item!r})" if path else ""
+            raise ValueError(
+                f"`{name}` sweeps the string '???'{at}, which OmegaConf reads "
+                "as a missing value wherever a config holds it, so its cell "
+                f"would run with {unset} unset. Sweep another string in its "
+                "place, and map it to '???' in the task if that is the value "
+                "meant."
+            )
+        at = f" (at {list(path)!r} of {value!r})" if path else ""
+        raise ValueError(
+            f"`{name}` is given the string '???'{at}, which OmegaConf reads as "
+            "a missing value wherever a config holds it, so every cell would "
+            f"run with {unset} unset. Pass another string in its place, and "
+            "map it to '???' in the task if that is the value meant."
+        )
+
+
+def _held_strings(value: Any, path: tuple = ()) -> Iterator[tuple[tuple, str, bool]]:
+    """``(path, string, as_key)`` for each string ``value`` holds, itself
+    included, at any depth of a list or a dict, a dict's keys too
+    (``as_key``), as `_missing_marks` walks it. A str subclass (an Enum
+    mixing in str) as the plain string it is written as (`_quoted`)."""
+    if array_scalar(value):
+        value = value.item()
+    if isinstance(value, str):
+        yield path, str.__str__(value), False
+        return
+    if array_like(value) and getattr(value, "ndim", 0) >= 1:
+        value = value.tolist()
+    value = _as_written(value)
+    if isinstance(value, _LIST_TYPES):
+        for i, item in enumerate(value):
+            yield from _held_strings(item, (*path, i))
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            if isinstance(key, str):
+                yield (*path, key), str.__str__(key), True
+            yield from _held_strings(item, (*path, key))
+
+
+def _refuse_unkept_text(values: Mapping[str, Any], overrides: Sequence[str]) -> None:
+    """Refuse a string that the sweep's YAML files would not give back as
+    itself (`mushin._hydra.yaml_unkept`): one held anywhere in a value given
+    to run()'s keyword (``values``), swept or fixed, as a value or a dict's
+    key, or in one of the task's ``overrides`` (run()'s own, from those
+    keywords, and the caller's raw ones), which multirun.yaml holds as text.
+
+    Hydra hands each job its value in memory, so its task got the string;
+    but Hydra writes it into each job's config.yaml and the sweep's
+    multirun.yaml, which every later reader reads back: `run()`'s dataset
+    (from multirun.yaml), a reload's configs, ``load_experiment`` and
+    `mushin.show`. OmegaConf 2.3 writes U+0085 (NEXT LINE) in a quoted
+    string as a line break, which reads back as a space, so a sweep of
+    ``["a\\x85b", "a b"]`` ran two cells and its dataset held one, ``'a
+    b'``, the other cell's result lost without a word. No reader can tell
+    such text from what it reads back as, so it is refused before launch,
+    where the installed OmegaConf would lose it."""
+    import omegaconf
+
+    from ._hydra import yaml_unkept
+
+    found = [
+        (name, value, item, path, string, as_key)
+        for name, value in values.items()
+        for item in (value if isinstance(value, multirun) else [value])
+        for path, string, as_key in _held_strings(item)
+    ]
+    task_overrides = [
+        o
+        for o in overrides
+        if not (
+            (key := o.partition("=")[0].lstrip("+~")) == "hydra"
+            or key.startswith(("hydra.", "hydra/"))
+        )
+    ]
+    as_values, as_keys = yaml_unkept(
+        [s for *_, s, as_key in found if not as_key] + task_overrides,
+        [s for *_, s, as_key in found if as_key],
+    )
+    if not as_values and not as_keys:
+        return
+    written = (
+        f"which OmegaConf {omegaconf.__version__} writes into the sweep's YAML "
+        "files (each job's config.yaml, the sweep's multirun.yaml) as text it "
+        "reads back as"
+    )
+    for name, value, item, path, string, as_key in found:
+        back = (as_keys if as_key else as_values).get(string, _NOT_TAKEN)
+        if back is _NOT_TAKEN:
+            continue
+        what = f"the dict key {string!r}" if as_key else f"the string {string!r}"
+        if isinstance(value, multirun):
+            at = f" (at {list(path)!r} of the element {item!r})" if path else ""
+            subject = f"`{name}` sweeps {what}{at}"
+            ran = "its cell would run with it, but the run's dataset,"
+        else:
+            at = f" (at {list(path)!r} of {value!r})" if path else ""
+            subject = f"`{name}` is given {what}{at}"
+            ran = "every cell would run with it, but"
+        raise ValueError(
+            f"{subject}, {written} {back!r}: {ran} a reload's configs and "
+            f"`mushin.show` would hold {back!r}. {_unkept_advice(string)}"
+        )
+    for override in task_overrides:
+        if override in as_values:
+            raise ValueError(
+                f"The override {override!r} holds text that OmegaConf "
+                f"{omegaconf.__version__} writes into the sweep's multirun.yaml "
+                f"as text it reads back as {as_values[override]!r}, so the "
+                "run's dataset, a reload and `mushin.show` would read that "
+                f"override, not the one the cells ran. "
+                f"{_unkept_advice(override)}"
+            )
+
+
+def _unkept_advice(text: str) -> str:
+    """How to pass ``text``, refused by `_refuse_unkept_text`, so that it
+    is kept."""
+    if "\x85" in text:
+        return (
+            "OmegaConf before 2.4.1 writes U+0085 (NEXT LINE) as a line break, "
+            "which reads back as a space; pass the text without it (a newline "
+            "'\\n' is kept), or run on OmegaConf 2.4.1 (with Hydra 1.4), which "
+            "keeps it."
+        )
+    return "Pass a string that reads back as itself."
 
 
 def _judged_by_its_text(value: Any) -> bool:
@@ -397,10 +559,20 @@ def _writes_choice(written: list[str]) -> bool:
     return len(written) < 2 or any("${" in text for text in written)
 
 
-def _is_list_config(item: Any) -> bool:
-    from omegaconf import ListConfig
+def _as_written(item: Any) -> Any:
+    """``item``, but an OmegaConf ``ListConfig`` or ``DictConfig`` as the
+    list or dict it holds as written: an interpolation in it (``${a}``)
+    unresolved, which its job resolves against its own config, as it does
+    one in a plain list or dict, and a missing value as ``'???'``. Iterating
+    the node would resolve the interpolation against the node itself, in
+    the driver: one naming a key of the task's config failed run() with
+    OmegaConf's own error, and one naming a sibling resolved against the
+    node, not the job's config."""
+    from omegaconf import OmegaConf
 
-    return isinstance(item, ListConfig)
+    if OmegaConf.is_config(item):
+        return OmegaConf.to_container(item, resolve=False)
+    return item
 
 
 @functools.lru_cache(maxsize=1)
@@ -415,40 +587,55 @@ def _is_nan(x: Any) -> bool:
         return False
 
 
-@functools.lru_cache(maxsize=4096, typed=True)
 def _dict_key_written(key: Any) -> tuple[str | None, str]:
     """``(refusal, text)`` for a dict key written for Hydra's override
     grammar: ``refusal`` is None when the key reads back as itself through
     both readers, else what it would become. Hydra has no quoted key, so a
     key is read back as its text parses (``'1'`` as ``1``; a leading or
     trailing space is stripped, an inner one stays), and one holding ``=`` or
-    ``:`` does not parse; OmegaConf's merge takes no ``None`` key. The probe
-    must keep its shape (one dict of one key): a key holding ``:0,`` would
-    otherwise rewrite it. A str key is written as its value, as ``_quoted``
-    writes a str subclass (an Enum mixing in str). Typed, so equal keys of
-    different types (``0.5`` and ``Fraction(1, 2)``) are judged apart."""
-    from hydra.errors import OverrideParseException
-    from omegaconf import OmegaConf
-    from omegaconf.errors import OmegaConfBaseException
+    ``:`` does not parse; OmegaConf's merge takes no ``None`` key. A str key
+    is written as its value, as ``_quoted`` writes a str subclass (an Enum
+    mixing in str). Equal keys of different types (``0.5`` and ``Fraction(1,
+    2)``) are written as different text, so judged apart.
 
+    The key's text is written here, each time, and only its reading is
+    cached (`_dict_key_read`): a cache keyed by the key itself took ``0.0``
+    and ``-0.0`` for one key (they are equal, and of one type), so whichever
+    a process wrote first gave the other its text."""
     text = str.__str__(key) if isinstance(key, str) else _to_override_element(key)
-    try:
-        value = _override_parser().parse_overrides([f"k={{{text}:0}}"])[0].value()
-    except OverrideParseException:
-        return "an override Hydra cannot parse", text
-    if not isinstance(value, dict) or len(value) != 1:
-        return "a different override", text
-    (read,) = value
-    try:
-        OmegaConf.create({read: 0})
-    except OmegaConfBaseException:
-        return f"{read!r}, a key OmegaConf does not take", text
+    refusal, read = _dict_key_read(text)
+    if refusal is not None:
+        return refusal, text
     # Equal is enough: a str never equals what reads back as a number, a bool
     # or null, and a NumPy integer key reads back as the int it equals; two
     # NaNs are the same key, though never equal.
     if read == key or (_is_nan(read) and _is_nan(key)):
         return None, text
     return repr(read), text
+
+
+@functools.lru_cache(maxsize=4096)
+def _dict_key_read(text: str) -> tuple[str | None, Any]:
+    """``(refusal, read)`` for a dict key written as ``text``: what Hydra's
+    override grammar reads it back as, with ``refusal`` None, or why it
+    cannot be read back as a key. The probe must keep its shape (one dict of
+    one key): a key holding ``:0,`` would otherwise rewrite it."""
+    from hydra.errors import OverrideParseException
+    from omegaconf import OmegaConf
+    from omegaconf.errors import OmegaConfBaseException
+
+    try:
+        value = _override_parser().parse_overrides([f"k={{{text}:0}}"])[0].value()
+    except OverrideParseException:
+        return "an override Hydra cannot parse", None
+    if not isinstance(value, dict) or len(value) != 1:
+        return "a different override", None
+    (read,) = value
+    try:
+        OmegaConf.create({read: 0})
+    except OmegaConfBaseException:
+        return f"{read!r}, a key OmegaConf does not take", None
+    return None, read
 
 
 def _dict_key(key: Any) -> str:
@@ -1638,8 +1825,10 @@ def _scalar_repr(item: Any) -> Any:
     """
     if array_scalar(item):
         item = item.item()
-    # repr keeps the key hashable (list-valued elements) and type-aware.
-    return (type(item).__name__, repr(_in_key_order(item)))
+    # repr keeps the key hashable (list-valued elements) and type-aware; a
+    # ListConfig or DictConfig keyed by what it holds as written, as its job
+    # is handed it (`_as_written`).
+    return (type(item).__name__, repr(_in_key_order(_as_written(item))))
 
 
 def _labels_are_text(values: Sequence[Any]) -> bool:
@@ -2482,7 +2671,7 @@ def _own_keyword_override(name: str, value: Any) -> tuple[str | None, str | None
 
     swept = isinstance(value, multirun)
     intended = [_plain_value(v) for v in value] if swept else [_plain_value(value)]
-    if any(isinstance(v, str) and v == "???" for v in intended):
+    if any(next(_missing_marks(v), None) is not None for v in intended):
         return None, "OmegaConf reads the string '???' as a missing value"
     if swept and len({combo_key({name: v}) for v in intended}) < len(intended):
         return None, "it repeats a value, which would collapse two cells into one"
@@ -2549,15 +2738,13 @@ def _written_as_literal(value: Any) -> bool:
 def _plain_value(item: Any) -> Any:
     """``item`` as a job reads it back when run() writes it
     (`_to_override_element`): a NumPy scalar as its Python scalar, an array,
-    tuple, range or ListConfig as a list, a mapping as a dict."""
+    tuple, range or ListConfig as a list, a mapping (a DictConfig too) as a
+    dict, each OmegaConf node as written (`_as_written`)."""
     if array_scalar(item):
         return item.item()
     if array_like(item) and getattr(item, "ndim", 0) >= 1:
         return _plain_value(item.tolist())
-    if _is_list_config(item):
-        from omegaconf import OmegaConf
-
-        return OmegaConf.to_container(item, resolve=False)
+    item = _as_written(item)
     if isinstance(item, _LIST_TYPES):
         return [_plain_value(x) for x in item]
     if isinstance(item, Mapping):
@@ -7309,7 +7496,19 @@ class BaseWorkflow:
             field typed as it (``p: Path`` in a dataclass config) does, and
             the task receives the value; an untyped key (every
             ``mushin.sweep`` config's) would hand it the text, and run()
-            refuses the value then.
+            refuses the value then. A NumPy or torch scalar
+            (``np.int64(3)``, a 0-d tensor), fixed or swept, is the Python
+            number it holds; an OmegaConf ``ListConfig`` or ``DictConfig``
+            is the list or dict it holds as written, each interpolation in
+            it (``${lr}``) resolved by each job, as a plain one's is.
+
+            run() refuses before launch the string ``'???'``, anywhere in a
+            value, swept or fixed: OmegaConf reads it as a missing value
+            wherever a config holds it. It refuses a string the sweep's
+            YAML files would not give back as itself on the installed
+            OmegaConf (2.3 writes U+0085, NEXT LINE, as a line break, which
+            reads back as a space): the run's dataset, a reload and
+            `mushin.show` would hold the string it reads back as.
 
             These values will be appended to the `overrides` for the Hydra job.
             A task parameter named like one of run()'s own keywords cannot be
@@ -7387,9 +7586,14 @@ class BaseWorkflow:
         }
         # hydra-zen's `multirun` and `hydra_list`, which mushin's were until
         # mushin had its own, are taken as mushin's, with a warning; every
-        # check below reads mushin's.
+        # check below reads mushin's. A NumPy or torch 0-d scalar given as a
+        # fixed value is the Python scalar it holds, as one swept is
+        # (`_to_override_element`): that is what its job receives, so the
+        # type check below takes `np.int64(3)` as it takes the same value in
+        # a sweep, where it refused it.
         workflow_overrides = {
-            k: as_mushin_marker(k, v) for k, v in workflow_overrides.items()
+            k: _unwrap_scalar(as_mushin_marker(k, v))
+            for k, v in workflow_overrides.items()
         }
         # `hydra=` (not a dotted `hydra.job.chdir=`, which sets Hydra's own
         # config) names Hydra's node, never a task parameter: the grid below
@@ -8364,20 +8568,19 @@ class BaseWorkflow:
                             "`os.environ`)."
                         )
         # OmegaConf reads the string '???' as its marker for a missing value
-        # wherever a config holds it, however it is quoted: a cell swept to it
-        # ran with the key missing, and the run raised a KeyError naming the
-        # swept key once the cells were launched. Refused here, before the
-        # dry-run preview or any write, under every sweeper. A fixed '???'
-        # fails in each job, naming the key, as OmegaConf raises it.
-        for name, _key, items, _written, _targets in swept:
-            if any(isinstance(item, str) and item == "???" for item in items):
-                raise ValueError(
-                    f"`{name}` sweeps the string '???', which OmegaConf reads "
-                    "as a missing value wherever a config holds it, so its "
-                    f"cell would run with `{name}` unset. Sweep another "
-                    "string in its place, and map it to '???' in the task if "
-                    "that is the value meant."
-                )
+        # wherever a config holds it, however it is quoted and however deep in
+        # a list or a dict: a cell swept to it ran with the key missing, and
+        # the run raised a KeyError naming the swept key once the cells were
+        # launched; one in a list failed each cell with OmegaConf's "Missing
+        # value at index 1", naming neither the keyword nor the value, and a
+        # dry run previewed both. Refused here, before the dry-run preview or
+        # any write, under every sweeper, swept or fixed.
+        for name, value in workflow_overrides.items():
+            _refuse_missing_marks(name, value)
+        # And a string the sweep's YAML files would not give back as itself,
+        # which every reader of the sweep would read changed, the run's own
+        # dataset included (`_refuse_unkept_text`).
+        _refuse_unkept_text(workflow_overrides, launch_overrides)
         if as_text:
             _refuse_values_as_text(
                 self.eval_task_cfg,

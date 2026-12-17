@@ -130,13 +130,14 @@ def test_a_value_only_omegaconfs_loader_reads_as_a_float_reads_as_it_does(
 ):
     """OmegaConf writes the string ``1._5e3`` unquoted (Python cannot parse
     it as a float) and its loader, whose float pattern is wider than
-    PyYAML's, reads it back as 1500.0. A fast read that resolved scalars
-    with PyYAML's patterns would read the string and write it back
-    unchanged, so take it; it must give what OmegaConf.load gives."""
+    PyYAML's, reads it back as 1500.0; `load_yaml` reads it back as the
+    string it was (`mushin._hydra._omegaconf_loader`). The fast read, which
+    parses with OmegaConf's loader, must give what `load_yaml` gives, not
+    the float its parse holds."""
     path = _write(tmp_path, _hydra_text({"hydra": {"job": {"num": 3}}, "x": "1._5e3"}))
     assert "x: 1._5e3\n" in path.read_text(encoding="utf-8")
-    assert _hydra.load_yaml(path).x == 1500.0
-    assert load_hydra_record(path)["x"] == 1500.0
+    assert _hydra.load_yaml(path).x == "1._5e3"
+    assert load_hydra_record(path)["x"] == "1._5e3"
 
 
 class _Color(enum.Enum):
