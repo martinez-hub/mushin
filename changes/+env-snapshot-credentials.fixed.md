@@ -1,0 +1,1 @@
+`capture_env=True`'s `mushin_env.txt` no longer holds the token of a package installed editable from a clone made with one, which `pip freeze` lists by its remote's URL (`-e git+https://user:token@github.com/...`): the user and password of every URL in the snapshot are removed.
