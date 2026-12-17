@@ -1276,10 +1276,13 @@ if _plugin_launcher is not None:
         deleted, though the job completed. A result holds what the task
         returned, so one whose type comes from a module only the jobs import
         loads there and not here: refused before anything is written, the
-        run can still be collected where it loads. So is each cell's return
-        in a job of several cells (`_CellGroup`), a pickle of its own.
-        `_wait` loads each again, through submitit's `job.results()`, which
-        takes none loaded before."""
+        run can still be collected where it loads. `_wait` loads each again,
+        through submitit's `job.results()`, which takes none loaded
+        before.
+
+        Each cell's return in a job of several cells (`_CellGroup`) is a
+        pickle of its own, loaded and refused here as a one-cell job's
+        result is."""
         import pickle
 
         from submitit.core.utils import pickle_load

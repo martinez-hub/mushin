@@ -3414,49 +3414,62 @@ def test_a_job_of_several_cells_records_what_one_cell_jobs_would(
         assert left[3][part] == left[1][part], part
 
 
-def test_a_cell_whose_return_cannot_be_saved_fails_alone_in_a_job_of_two(tmp_path):
-    """Two cells in one job (``cells_per_job=2``): seed 0 returns a value
-    pickle cannot hold (a lock), seed 1 a plain dict. Seed 1 comes back with
-    its result, and seed 0 fails, its error naming the pickling problem, as
-    each would in a job of its own."""
-    wd = tmp_path / "s"
-    with pytest.warns(UserWarning, match=r"failed: \['seed=0'\]"):
-        ds = tasks.unpicklable_result.run(
-            seed=multirun([0, 1]), working_dir=str(wd), on_error="nan", **_grouped(2)
+def _base_outcome(wf, wd: Path) -> list:
+    """Each cell's status, and what its job returned where it completed."""
+    return [
+        (status, job.return_value) if status == "completed" else status
+        for status, job in (
+            (_record(wd / str(n))["status"], job) for n, job in enumerate(wf.jobs)
         )
-    assert len(_job_dirs(wd)) == 1  # one job ran both cells
-    v = ds["v"].values
-    assert np.isnan(v[0]) and v[1] == 1.0
-    (failure,) = tasks.unpicklable_result.workflow.failures
-    assert failure["combo"] == "seed=0"
-    error = (wd / "0" / "mushin_error.txt").read_text()
-    assert "cannot pickle '_thread.lock' object" in error
-    assert _record(wd / "0")["status"] == "failed"
-    assert _record(wd / "1")["status"] == "completed"
+    ]
 
 
-def test_a_cell_the_driver_cannot_load_costs_its_job_no_other_cell(tmp_path, jobs_only):
-    """Seed 0's return loads in its job but not in the driver (its type comes
-    from a module only the jobs import), though its record holds its metrics
-    whole; seed 1's result only its return holds whole (`Tasks.Tag`). In jobs
-    of their own, seed 0 is taken from its record and seed 1 from its
-    return. In one job of both, the same.
-
-    Regression: the job's returns were one pickle, which the driver could
-    not load whole, so seed 1 went down the dead-job path with seed 0, and
-    failed, its record unable to stand for its result."""
-    left = {}
+def test_a_cell_whose_return_cannot_be_saved_fails_alone_in_a_job_of_two(tmp_path):
+    """Two cells in one job (``cells_per_job=2``) of a workflow whose jobs
+    return what its task returns (`tasks.UnpicklableValue`): seed 0 returns a
+    value pickle cannot hold (a lock), seed 1 a plain dict. Seed 1 comes back
+    with its result, and seed 0 fails, its error naming the pickling
+    problem, as each does in a job of its own. (A metrics workflow's job
+    returns a cell's metrics as plain JSON types, so its lock is its text.)"""
+    outcome = {}
     for k in (1, 2):
         wd = tmp_path / f"k{k}"
-        ds = tasks.jobs_only_type_on_zero.run(
+        wf = tasks.UnpicklableValue()
+        wf.run(
             seed=multirun([0, 1]), working_dir=str(wd), on_error="nan", **_grouped(k)
         )
         assert len(_job_dirs(wd)) == 3 - k
-        left[k] = _left(wd, tasks.jobs_only_type_on_zero.workflow, ds)
-        assert ds["v"].values.tolist() == [0.0, 1.0], k
-        assert ds["tag"].values.tolist()[1] == tasks.Tag("1"), k
-        assert tasks.jobs_only_type_on_zero.workflow.failures == [], k
-    assert left[2] == left[1]
+        error = (wd / "0" / "mushin_error.txt").read_text()
+        assert "cannot pickle '_thread.lock' object" in error, k
+        outcome[k] = _base_outcome(wf, wd)
+    assert outcome[2] == ["failed", ("completed", {"v": 1.0})]
+    assert outcome[1] == outcome[2]
+
+
+def test_a_cell_the_driver_cannot_load_costs_its_job_no_other_cell(tmp_path, jobs_only):
+    """A workflow whose jobs return what its task returns
+    (`tasks.JobsOnlyValue`): seed 0's return loads in its job but not in the
+    driver. In jobs of their own, seed 0 fails and seed 1 comes back with
+    its return; in one job of both (``cells_per_job=2``), the same.
+
+    Regression: found in an audit of the launchers (C1): the job's returns
+    were one pickle, which the driver could not load whole, so seed 1 failed
+    with seed 0."""
+    (jobs_only / "_mushin_jobs_only_value.py").write_text(
+        "class Value:\n    def __init__(self, n):\n        self.n = n\n",
+        encoding="utf-8",
+    )
+    outcome = {}
+    for k in (1, 2):
+        wd = tmp_path / f"k{k}"
+        wf = tasks.JobsOnlyValue()
+        wf.run(
+            seed=multirun([0, 1]), working_dir=str(wd), on_error="nan", **_grouped(k)
+        )
+        assert len(_job_dirs(wd)) == 3 - k
+        outcome[k] = _base_outcome(wf, wd)
+    assert outcome[1] == ["failed", ("completed", 10.0)]
+    assert outcome[2] == outcome[1]
 
 
 @pytest.mark.parametrize("on_error", ["nan", "raise"])
