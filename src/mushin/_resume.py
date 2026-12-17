@@ -954,6 +954,21 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             # value.
             if not inspect.isfunction(target):
                 return source
+            # Lambdas that share a line share its source too
+            # (`first, second = lambda x: x + 1, lambda x: x + 1000`): each
+            # counts by its own text there as well.
+            told, text = _lambda_text(target)
+            if not told:
+                uncovered.append(
+                    f"the code of {_code_name(target)} (one of several lambdas "
+                    f"on line {target.__code__.co_firstlineno} of its file "
+                    "that its code does not tell apart: Python records no "
+                    "columns, under -X no_debug_ranges, or its file changed "
+                    "since it was imported)"
+                )
+                return None
+            if text is not None:
+                source += f":lambda[{_short_hash(text.encode())}]"
             defaults = defaulted(target, depth)
             if defaults:
                 source += f":defaults[{defaults}]"
@@ -988,8 +1003,8 @@ def _unfixed_defaults(fn) -> list[tuple[str, Any]]:
     ``name="x"``, ``(1, 2)``, ``-1``, ``None``) that the default still is
     (of its type and ``repr``: a list one the function appends to is not).
     Every default where its definition cannot be found in its source, or
-    not that one alone (two lambdas on one line): which is which is then
-    unknown (`_literal_defaults`)."""
+    not that one alone (two lambdas on one line that its code does not tell
+    apart): which is which is then unknown (`_literal_defaults`)."""
     code = fn.__code__
     positional = code.co_varnames[: code.co_argcount]
     kwonly = code.co_varnames[
@@ -1028,23 +1043,15 @@ def _literal_defaults(fn) -> dict[str, Any] | None:
     when its definition cannot be found in its source file (as
     `inspect.getsource` reads it), or not alone: by its name, the line it
     starts on (its first decorator's, or its ``lambda``'s) and its
-    parameters' names, as the code object holds them. Two lambdas on one
-    line with one parameter list are not told apart."""
+    parameters' names, as the code object holds them, and for lambdas
+    that share all three, by the columns of its code (`_the_definition`)."""
     import ast
-    import inspect
 
-    code = fn.__code__
-    try:
-        lines, _ = inspect.findsource(fn)
-    except (OSError, TypeError, IndexError):
+    found = _definitions(fn)
+    node = None if found is None else _the_definition(fn, found[0])
+    if node is None:
         return None
-    tree = _parsed_source("".join(lines))
-    if tree is None:
-        return None
-    found = [node for node in ast.walk(tree) if _defines(node, code)]
-    if len(found) != 1:
-        return None
-    args = found[0].args
+    args = node.args
     positional = args.posonlyargs + args.args
     written = list(
         zip(
@@ -1065,6 +1072,85 @@ def _literal_defaults(fn) -> dict[str, Any] | None:
         except (ValueError, TypeError, RecursionError, MemoryError):
             continue  # a name, a call, an attribute: not fixed by the source
     return literals
+
+
+def _definitions(fn) -> tuple[list[Any], str] | None:
+    """The AST nodes of function ``fn``'s source file that could be the
+    definition that compiled to its code (`_defines`), with the file's text;
+    None where its source file cannot be read (as `inspect.getsource` reads
+    it) or does not parse."""
+    import ast
+    import inspect
+
+    try:
+        lines, _ = inspect.findsource(fn)
+    except (OSError, TypeError, IndexError):
+        return None
+    text = "".join(lines)
+    tree = _parsed_source(text)
+    if tree is None:
+        return None
+    return [node for node in ast.walk(tree) if _defines(node, fn.__code__)], text
+
+
+def _the_definition(fn, found: list[Any]) -> Any:
+    """The one of ``found`` (`_definitions`) that compiled to function
+    ``fn``'s code, or None where that is not known.
+
+    Lambdas that share a line and a parameter list (`_defines` cannot tell
+    them apart) are told apart by the columns Python records for each
+    instruction of their code (`co_positions`): each lies in the body of the
+    lambda it was compiled from, and in no other's but the bodies around
+    it, so the innermost body that holds all of them is its own. A lambda
+    around it cannot be taken for it: its own code makes the inner one, at
+    columns before the inner one's body. Without columns (``-X
+    no_debug_ranges``) they are not told apart."""
+    import ast
+
+    if len(found) == 1:
+        return found[0]
+    spans = [
+        (line, column, end_line, end_column)
+        for line, end_line, column, end_column in fn.__code__.co_positions()
+        if None not in (line, end_line, column, end_column)
+        # An empty span (the `RESUME` each code opens with) is no column.
+        and (line, column) != (end_line, end_column)
+    ]
+    holding = [
+        node
+        for node in found
+        if isinstance(node, ast.Lambda)
+        and spans
+        and all(
+            (node.body.lineno, node.body.col_offset) <= (line, column)
+            and (end_line, end_column)
+            <= (node.body.end_lineno, node.body.end_col_offset)
+            for line, column, end_line, end_column in spans
+        )
+    ]
+    if not holding:
+        return None
+    return max(holding, key=lambda node: (node.body.lineno, node.body.col_offset))
+
+
+def _lambda_text(fn) -> tuple[bool, str | None]:
+    """``(told, text)`` for function ``fn``, whose source `inspect.getsource`
+    reads: ``(True, None)`` where its source alone tells it from every
+    other definition (any but a lambda that shares its line with another of
+    its parameters' names); for such a lambda, ``(True, <its own text>)``
+    where its code tells which it is (`_the_definition`), ``(False, None)``
+    where it does not."""
+    import ast
+
+    if fn.__code__.co_name != "<lambda>":
+        return True, None
+    found = _definitions(fn)
+    if found is None or len(found[0]) < 2:
+        return True, None
+    node = _the_definition(fn, found[0])
+    if node is None:
+        return False, None
+    return True, ast.get_source_segment(found[1], node)
 
 
 def _defines(node: Any, code: Any) -> bool:

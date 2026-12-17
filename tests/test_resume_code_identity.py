@@ -934,6 +934,85 @@ def test_lambdas_a_comprehension_makes_are_told_apart_by_their_defaults():
     assert code_fingerprint(_SCALERS[1]) == code_fingerprint(_SCALERS[1])
 
 
+# Lambdas that share a line and a parameter list (a resolver choosing one,
+# say), and so the line's source: each counts by its own text there too.
+_plus_one, _plus_thousand = lambda x: x + 1, lambda x: x + 1000
+_twice, _twice_too = lambda x: x * 2, lambda x: x * 2
+_by_one, _by_two = lambda x, k=1: x * k, lambda x, k=2: x * k
+(_outer,) = (lambda x: lambda x: x * 3,)
+(_alone,) = (lambda x: x - 1,)
+
+
+def test_lambdas_on_one_line_are_told_apart():
+    """Two lambdas on one line of one parameter list have that line as
+    their source alike: each is known by its own text there too, which the
+    columns of its code pick out, so a config or a task holding one has
+    another fingerprint than one holding the other, and two of one text
+    have one.
+
+    Regression (Codex review of #563): both had the line's hash alone, so a
+    resume or a shared ``cache_dir`` returned the results of ``x + 1`` for
+    ``x + 1000``."""
+    from mushin._resume import resolved_config_hash
+
+    one, other = code_identity(_plus_one), code_identity(_plus_thousand)
+    assert one[1] == [] and other[1] == []
+    assert one[0] != other[0]
+    assert code_fingerprint(_plus_one) != code_fingerprint(_plus_thousand)
+    assert resolved_config_hash({"fn": _plus_one}) != resolved_config_hash(
+        {"fn": _plus_thousand}
+    )
+    assert code_identity(_twice) == code_identity(_twice_too)
+    assert code_identity(_twice)[0] != one[0]
+    # Literal defaults of lambdas on one line are told apart the same way,
+    # so the source covers them.
+    assert code_identity(_by_one)[1] == [] and code_identity(_by_two)[1] == []
+    assert code_identity(_by_one)[0] != code_identity(_by_two)[0]
+    assert ":defaults[" not in code_identity(_by_one)[0]
+
+
+def test_a_lambda_is_not_taken_for_the_one_around_it():
+    """A lambda inside another on one line, of the same parameter names,
+    is known by its own text, and the one around it by its whole text."""
+    inner = _outer(1)
+    assert _resume._lambda_text(inner) == (True, "lambda x: x * 3")
+    assert _resume._lambda_text(_outer) == (True, "lambda x: lambda x: x * 3")
+    assert code_identity(inner)[0] != code_identity(_outer)[0]
+
+
+def test_a_lambda_alone_on_its_line_keeps_its_identity():
+    """A lambda alone on its line is told apart by its source alone: its
+    identity is that source's hash, as mushin always took it, so the sweeps
+    it recorded resume as before."""
+    source = _resume._short_hash(inspect.getsource(_alone).encode())
+    assert _resume._lambda_text(_alone) == (True, None)
+    assert code_identity(_alone) == (source, [])
+
+
+def test_lambdas_their_code_does_not_tell_apart_are_named(monkeypatch):
+    """Without the columns of its code (Python under ``-X
+    no_debug_ranges``), a lambda that shares its line is not told from the
+    other: it has no identity, and what the fingerprint leaves out names it,
+    so a resume runs its cells and ``cache_dir`` is not used."""
+    import types
+
+    found, _ = _resume._definitions(_plus_one)
+    assert len(found) == 2
+    no_columns = types.SimpleNamespace(
+        __code__=types.SimpleNamespace(
+            co_positions=lambda: iter(
+                (line, end, None, None)
+                for line, end, _, _ in _plus_one.__code__.co_positions()
+            )
+        )
+    )
+    assert _resume._the_definition(no_columns, found) is None
+    monkeypatch.setattr(_resume, "_the_definition", lambda fn, found: None)
+    identity, uncovered = code_identity(_plus_one)
+    assert identity is None
+    assert "one of several lambdas on line" in uncovered[0], uncovered
+
+
 def test_a_default_it_cannot_compare_is_named():
     """A default with no faithful text (an object of a class of the
     test's) is named in what the fingerprint leaves out, as a value closed
