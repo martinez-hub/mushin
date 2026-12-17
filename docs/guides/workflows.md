@@ -547,8 +547,10 @@ list of values, and every combination is one cell.
   which do not hold such an axis, so it refuses one before any job runs,
   naming the key. Sweep it as a keyword (`a=multirun([3, 4])`) or in
   `overrides=` instead; a key set there to one value is a fixed value, and
-  runs. (As with the sweepers above, a `dry_run=True` preview composes no
-  sweeper, so it previews the sweep without that axis; its run is refused.)
+  runs, as does a key that a keyword or `overrides=` sets too: Hydra's
+  basic sweeper launches their values in its place. (As with the sweepers
+  above, a `dry_run=True` preview composes no sweeper, so it previews the
+  sweep without that axis; its run is refused.)
 
 ## Using mushin alongside your experiment tracker
 

@@ -1959,6 +1959,49 @@ def test_a_hydra_call_in_a_tuple_reads_the_record():
     assert written["u"][1] == ["${hydra:job.num}"]
 
 
+def test_a_container_written_out_as_text_reads_as_its_job_wrote_it(monkeypatch):
+    """A string that writes out a container holding a ``${hydra:...}``
+    (``label: '<${m.paths}>'``) holds the call as the container holds it,
+    unresolved: each reader of a job's config outside the job (a swept
+    dict the driver or a reload reads, `show`'s, a dir that is not a cell
+    of the run) reads it as the job did, with the job's record and without.
+
+    Regression (Codex review of #566): `read_as_job`'s copy names the call
+    `_JOB_HYDRA_RESOLVER`, and each such reader read that name, which no
+    job's config holds."""
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.utils import setup_globals
+    from omegaconf import OmegaConf
+
+    from mushin._show import _dict_as_received
+    from mushin.workflows import MultiRunMetricsWorkflow, _node_as_read
+
+    cfg = OmegaConf.create(
+        {
+            "m": {
+                "paths": {"out": "${hydra:job.num}"},
+                "seq": ["${ hydra : job.num }", 2],
+                "label": "<${m.paths}>",
+                "items": ["at ${m.seq}"],
+            }
+        }
+    )
+    # The job's own read: Hydra's `hydra` resolver, against its HydraConfig.
+    setup_globals()
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", OmegaConf.create(_A_JOBS_RECORD))
+    received = OmegaConf.to_container(cfg.m, resolve=True)
+    assert "${hydra:job.num}" in received["label"]
+    assert "${ hydra : job.num }" in received["items"][0]
+    monkeypatch.setattr(HydraConfig.instance(), "cfg", None)
+
+    assert _node_as_read(cfg, "m", _A_JOBS_RECORD) == (received, False)
+    assert _dict_as_received(cfg, "m", None, _A_JOBS_RECORD) == received
+    workflow = MultiRunMetricsWorkflow()
+    for name in ("label", "items"):
+        read = workflow._unkeyed_value(cfg, f"m.{name}", None, lambda name: None)
+        assert read == workflow._sanitize_coordinate_for_xarray(received[name])
+
+
 @pytest.mark.parametrize("text", ["\\${hydra:job.num}", "${hydra.job}", "plain", 1])
 def test_a_config_that_calls_no_hydra_resolver_is_read_as_it_is(text):
     """An escaped ``\\${hydra:...}`` is text, and a ``${hydra.job}`` a key:

@@ -50,6 +50,7 @@ from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
     JobDirs,
     UnresolvedSweepDir,
+    as_job_wrote,
     hydra_at_least_14,
     initialized,
     interpolation_error,
@@ -3393,17 +3394,17 @@ def _node_as_read(cfg, name: str, job_hydra: Any = None) -> tuple[Any, bool]:
     ``hydra.yaml`` as its snapshot records it
     (`_hydra_yaml.load_hydra_record`), against the job's own, so the node
     reads as the job received it: for a reload of a job whose record of
-    the value is lost, which only its snapshot can then say (#465). As
-    written, it is read from ``cfg`` itself, whose text names Hydra's
-    resolver."""
+    the value is lost, which only its snapshot can then say (#465); a
+    string of it that writes a container out as its text, as the job wrote
+    it (`_hydra.as_job_wrote`). As written, it is read from ``cfg`` itself,
+    whose text names Hydra's resolver."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
     with read_as_job(cfg, job_hydra) as job:
         try:
-            return OmegaConf.to_container(
-                _read_swept_value(job, name), resolve=True
-            ), False
+            value = OmegaConf.to_container(_read_swept_value(job, name), resolve=True)
+            return as_job_wrote(value), False
         except InterpolationResolutionError:
             pass
     return OmegaConf.to_container(_read_swept_value(cfg, name), resolve=False), True
@@ -11122,7 +11123,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         (`_hydra.read_as_job`): a ``${hydra:...}`` there is the job's, which
         the reader cannot resolve, and the one the process holds (a
         ``@hydra.main`` app's own) gave the dir the app's value, which
-        could key it as a cell (#450)."""
+        could key it as a cell (#450); a string that writes a container out
+        as its text reads as the job wrote it (`_hydra.as_job_wrote`)."""
         from ._resume import read_cell_status
 
         if i is not None:
@@ -11132,7 +11134,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         try:
             with read_as_job(cfg) as job:
                 return _swept_combo(
-                    job, [name], choice_of, self._sanitize_coordinate_for_xarray
+                    job,
+                    [name],
+                    choice_of,
+                    lambda value: self._sanitize_coordinate_for_xarray(
+                        as_job_wrote(value)
+                    ),
                 )[name]
         except Exception:  # noqa: BLE001 - e.g. ${hydra:...} offline
             return _UNKEYED

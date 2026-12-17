@@ -270,7 +270,10 @@ def read_as_job(cfg: Any, record: Any = None) -> Iterator[Any]:
     ``${hydra:...}`` there reads the record, as the job's HydraConfig read
     itself, and any other (``${now:...}`` in ``hydra.run.dir``) resolves as
     it would anywhere, as does any interpolation of the job's config the
-    reader resolves (``${oc.env:...}``)."""
+    reader resolves (``${oc.env:...}``). A string that writes a container
+    out as its text holds the copy's name for a call in it: a value read
+    from the copy goes through `as_job_wrote`, which names it ``hydra``
+    again, as the job wrote it."""
     renamed = _hydra_calls_renamed(cfg)
     if renamed is None:
         yield cfg
@@ -434,6 +437,37 @@ def _renamed_hydra_calls(text: str) -> str | None:
     for start, stop in sorted(spans, reverse=True):
         text = text[:start] + _JOB_HYDRA_RESOLVER + text[stop + 1 :]
     return text
+
+
+#: A call `_renamed_hydra_calls` renamed, as text: the name between the
+#: ``${`` and the ``:`` that OmegaConf's grammar lets spaces surround.
+_RENAMED_CALL = r"(\$\{\s*)" + _JOB_HYDRA_RESOLVER.replace(".", r"\.") + r"(\s*:)"
+
+
+def as_job_wrote(value: Any) -> Any:
+    """``value``, read from `read_as_job`'s copy of a job's config and
+    resolved, as its job resolved it: each call of `_JOB_HYDRA_RESOLVER` a
+    string of it holds named ``hydra`` again, in a dict, list or tuple too.
+    A string holds one where it wrote a container out as its text, which
+    OmegaConf writes as the container holds it, its calls unresolved
+    (``label: '<${paths}>'`` with ``paths: {out: ${hydra:job.num}}`` is
+    ``<{'out': '${hydra:job.num}'}>`` in its job), so a reader of the copy
+    read the name the copy gives the call. No config holds that name
+    (`_JOB_HYDRA_RESOLVER`), so a call of it in such a string is one the
+    copy renamed."""
+    if isinstance(value, str):
+        if _JOB_HYDRA_RESOLVER not in value:
+            return value
+        import re
+
+        return re.sub(_RENAMED_CALL, r"\1hydra\2", value)
+    if isinstance(value, dict):
+        return {key: as_job_wrote(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [as_job_wrote(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(as_job_wrote(item) for item in value)
+    return value
 
 
 def subdir_depth(hydra: Any) -> int:
@@ -2169,7 +2203,13 @@ def refuse_sweeper_params(cfg: Any) -> None:
     Read off the composed config, before any job runs, as
     `refuse_adaptive_sweeper` reads it; a key it sets to one value is a
     fixed override, which every reader takes from the job's own config, and
-    is left to run."""
+    is left to run. So is a key the sweep's overrides set too (``a: 3,4``
+    beside ``a=multirun([5, 6])``, or ``a=5``): the basic sweeper reads its
+    ``params`` first and then the overrides, each in place of the one
+    before it of the same key (`BasicSweeper.split_arguments`), so the
+    override's values are the ones it launches, and the ones mushin reads.
+    Of the same key as Hydra keys them (``get_key_element``): ``+a`` is
+    not ``a``, and both are launched."""
     from hydra.core.override_parser.overrides_parser import OverridesParser
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
@@ -2178,6 +2218,19 @@ def refuse_sweeper_params(cfg: Any) -> None:
     if not OmegaConf.is_dict(params) or not params:
         return
     parser = OverridesParser.create()
+    # The keys the sweep's overrides set, as `Hydra.multirun` hands them to
+    # its sweeper (``hydra.overrides.task``, unresolved); one Hydra cannot
+    # parse fails there, with Hydra's error.
+    task = OmegaConf.select(cfg, "hydra.overrides.task", default=None)
+    overridden = set()
+    for text in (
+        OmegaConf.to_container(task, resolve=False) if OmegaConf.is_list(task) else ()
+    ):
+        try:
+            parsed = parser.parse_overrides([str(text)])
+        except OverrideParseException:
+            continue
+        overridden.update(override.get_key_element() for override in parsed)
     swept = []
     # Written as the basic sweeper writes them for its parser
     # (``BasicSweeper._parse_config``), read unresolved: a value Hydra
@@ -2188,7 +2241,9 @@ def refuse_sweeper_params(cfg: Any) -> None:
             (override,) = parser.parse_overrides([text])
         except OverrideParseException:
             continue
-        if override.is_sweep_override():
+        if override.is_sweep_override() and (
+            override.get_key_element() not in overridden
+        ):
             swept.append(text)
     if not swept:
         return
