@@ -1,0 +1,1 @@
+A task with a default argument that cannot be pickled (a lock) runs under the joblib and submitit launchers when the task itself pickles (a module's function): `run()`'s wrappers pickled its defaults, or its signature when it takes `mushin_resume`, and the launch failed.

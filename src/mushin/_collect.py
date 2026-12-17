@@ -85,8 +85,9 @@ def collect(working_dir, metrics_filename="mushin_metrics.json"):
 
     Collect unpickles the jobs' submission and result files under the
     sweep's ``.submitit/`` folder, which hold the task and what it
-    returned, so collect a ``working_dir`` you trust, with the task's code
-    and the types it returns importable as in the jobs, and keep
+    returned or raised, so collect a ``working_dir`` you trust, with the
+    task's code and the types it returns or raises importable as in the
+    jobs, and keep
     ``.submitit/`` until the run is collected. While it
     waits on the jobs, collect sets Hydra's process-wide state to the
     driver's, and restores it after.

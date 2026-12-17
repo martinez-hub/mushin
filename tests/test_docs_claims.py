@@ -1116,3 +1116,41 @@ def test_the_resilience_guides_training_recipe_runs_on_the_example(
     assert train.workflow.is_complete
     saved = sorted(p.name for p in checkpoints.iterdir())
     assert saved == [f"{m}_seed{s}.pt" for m in ("linear", "mlp") for s in (0, 1, 2)]
+
+
+def test_the_llm_guide_quotes_the_fewest_item_resamples_alpha_allows():
+    """The LLM guide says how few item resamples are refused at alpha=0.05;
+    `check_resamples` decides it."""
+    from mushin.benchmark._stats import check_resamples
+
+    text = " ".join(LLM_GUIDE.read_text(encoding="utf-8").split())
+    assert "fewer than 40 at `alpha=0.05`" in text
+    check_resamples(40, 0.05)
+    with pytest.raises(ValueError, match="at least 40"):
+        check_resamples(39, 0.05)
+
+
+def test_the_statistics_guide_quotes_the_per_pair_underpowered_warning():
+    """The statistics guide quotes the warning for a grid with failed cells,
+    which judges each pair by the seeds it is tested on."""
+    import numpy as np
+
+    text = " ".join(STATISTICS_GUIDE.read_text(encoding="utf-8").split())
+    quoted = (
+        "cannot reach alpha=0.05 with 3 seeds a pair (those both its methods "
+        "have a score on)"
+    )
+    assert quoted in text
+    scores = np.array(
+        [[0.70, 0.71, 0.72] + [np.nan] * 3, [0.8, 0.82, 0.81] + [np.nan] * 3]
+    )
+    failed = [f"method={m},seed={s}" for m in "AB" for s in (3, 4, 5)]
+    ds = xr.Dataset(
+        {"acc": (("method", "seed"), scores)},
+        coords={"method": ["A", "B"], "seed": range(6)},
+        attrs={"mushin_failures": json.dumps(failed)},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        compare_methods(ds, allow_incomplete=True)
+    assert any(quoted in str(c.message) for c in caught)

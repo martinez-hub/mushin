@@ -1151,8 +1151,10 @@ if _plugin_launcher is not None:
         cannot load as a job that gave none, and a cell of a job of several
         tasks is then recorded failed, its metrics file and cache entry
         deleted, though the job completed. A result holds what the task
-        returned, so one whose type comes from a module only the jobs import
-        loads there and not here: refused before anything is written, the
+        returned or raised (an error, or a workflow's own result: a metrics
+        workflow's job returns a cell's metrics as plain JSON types), so one
+        whose type comes from a module only the jobs import loads there and
+        not here: refused before anything is written, the
         run can still be collected where it loads. `_wait` loads each again,
         through submitit's `job.results()`, which takes none loaded
         before."""
@@ -1173,8 +1175,9 @@ if _plugin_launcher is not None:
             raise RuntimeError(
                 f"mushin.collect could not load these results of the run's jobs: "
                 f"{'; '.join(errors[:3])}{more}. A result holds what the task "
-                "returned, so collect where the task's code and the types it "
-                "returns import as in the jobs; nothing was written."
+                "returned or raised, so collect where the task's code and the "
+                "types it returns or raises import as in the jobs; nothing was "
+                "written."
             )
 
     @contextlib.contextmanager

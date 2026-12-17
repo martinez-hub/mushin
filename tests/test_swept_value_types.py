@@ -265,6 +265,71 @@ def test_an_axis_mixing_text_and_numbers_has_a_text_coordinate(tmp_path):
     assert {(type(r["x"]), r["x"]) for r in rows} == {(int, 32), (str, "auto")}
 
 
+def _reloaded(root):
+    return (
+        MultiRunMetricsWorkflow().load_from_dir(root, "mushin_metrics.json").to_xarray()
+    )
+
+
+def _labels(ds, name="x"):
+    """A coordinate's labels with their types: a NaN label equals none."""
+    return [(type(v), repr(v)) for v in ds[name].values.tolist()]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[None, float("nan"), "auto"], [None, "auto"], [None, "nan", "None "]],
+    ids=["None-NaN-str", "None-str", "None-strs"],
+)
+def test_none_beside_strings_is_labelled_none_in_the_run_and_on_reload(
+    tmp_path, values
+):
+    """Each value is labelled as itself, the labels are distinct, and
+    `ds.sel` by one finds its cell, in the run's dataset and a reload's
+    alike.
+
+    Regression: under pandas 3, xarray read an object array of strings and
+    None as text, each None NaN, so `None` and NaN, which every guard of
+    run() keys apart and whose cells each received its own, were two cells
+    labelled NaN, and a None beside strings was labelled NaN, which
+    `ds.sel(x=None)` did not find."""
+    wf = _Received()
+    wf.run(x=multirun(values), working_dir=tmp_path)
+    assert sorted(repr(x) for x, _ in CALLS) == sorted(repr(v) for v in values)
+    expected = [(type(v), repr(v)) for v in values]
+    for ds in (wf.to_xarray(), _reloaded(tmp_path)):
+        assert _labels(ds) == expected
+        assert ds.indexes["x"].is_unique
+        for value in values:
+            assert ds["got"].sel(x=value).item() == repr(value)
+
+
+@pytest.mark.parametrize(
+    "values", [["a", "a\x00"], ["a\x00\x00", "b"], [None, 1, "a\x00"]], ids=repr
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_a_swept_string_ending_in_nul_is_refused(tmp_path, values, dry_run):
+    """No coordinate label holds a string's trailing NUL characters: numpy,
+    which xarray reads labels through (`ds.sel`'s too), drops them.
+
+    Regression: every guard of run() keyed `"a"` and `"a\\x00"` apart and
+    each cell received its own, but the dataset labelled both `'a'`, and
+    `ds.sel(x="a")` gave both cells; on an object axis, `ds.sel` by the
+    value found another cell, or none."""
+    with pytest.raises(
+        ValueError, match=r"^`x` sweeps 'a(\\x00)+', a string that ends"
+    ):
+        _Received().run(x=multirun(values), working_dir=tmp_path / "s", dry_run=dry_run)
+    assert CALLS == []
+    assert not (tmp_path / "s").exists()
+
+
+def test_a_raw_sweep_of_a_string_ending_in_nul_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="ends in a NUL character"):
+        _Received().run(overrides=["+x='a','a\x00'"], working_dir=tmp_path / "s")
+    assert CALLS == []
+
+
 class _Kwargs(MultiRunMetricsWorkflow):
     @staticmethod
     def task(lr, **kw):
@@ -983,6 +1048,49 @@ def test_a_typed_field_reads_a_value_written_as_its_text_back(
     wf.run(x=values[1], working_dir=tmp_path / "fixed")
     assert CALLS == [(values[1], 0)]
     assert type(CALLS[0][0]) is type(values[1])
+
+
+class _Level(enum.IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+@dataclasses.dataclass
+class _LevelField:
+    x: _Level = _Level.LOW
+
+
+@pytest.mark.parametrize(
+    "cfg, swept, labels",
+    [
+        (_ColorField, ["RED", "BLUE"], ["_Color.RED", "_Color.BLUE"]),
+        (_ColorField, [_Color.RED, "BLUE"], ["_Color.RED", "_Color.BLUE"]),
+        (_ColorField, [_Color.RED, _Color.BLUE], ["_Color.RED", "_Color.BLUE"]),
+        (_LevelField, ["LOW", "HIGH"], [1, 2]),
+    ],
+    ids=["names", "member-and-name", "members", "IntEnum-names"],
+)
+def test_an_enum_field_is_labelled_as_its_record_holds_it_in_the_run_and_on_reload(
+    tmp_path, cfg, swept, labels
+):
+    """An Enum field receives a member however it is swept, and its cell is
+    labelled as the cell's record holds the member (an Enum's as its text,
+    an IntEnum's as its int, as JSON writes it), which is all a reload has
+    of it: the run's dataset and a reload's select alike.
+
+    Regression: in the run, an element swept by its name was labelled by
+    the member its job received, and one swept as a member by its text,
+    while a reload labelled each by its record's text: `ds.sel` by the one
+    raised KeyError on the other, and one axis mixed members and text."""
+    members = list(type(cfg.x))
+    wf = _Received(cfg)
+    wf.run(x=multirun(swept), working_dir=tmp_path)
+    assert {x for x, _ in CALLS} == set(members)
+    expected = [(type(v), repr(v)) for v in labels]
+    for ds in (wf.to_xarray(), _reloaded(tmp_path)):
+        assert _labels(ds) == expected
+        for member, label in zip(members, labels, strict=True):
+            assert ds["got"].sel(x=label).item() == repr(member)
 
 
 @pytest.mark.parametrize(

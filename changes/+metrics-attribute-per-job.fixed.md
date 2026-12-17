@@ -1,0 +1,1 @@
+`wf.metrics` holds one value per job, NaN for a cell without a result or that did not log the metric, so its lists line up with the jobs and with each other; it left those cells out, pairing one job's value of a metric with another's of the next.

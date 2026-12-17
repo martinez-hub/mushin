@@ -375,6 +375,8 @@ def test_a_misconfigured_comparison_is_refused_before_any_training(tmp_path):
         ({"num_classes": None}, ValueError, "num_classes"),
         ({"prob_metrics": frozenset({"nope"})}, ValueError, "prob_metrics"),
         ({"data": iter(_loader())}, TypeError, "re-iterable"),
+        # A confidence level passed as alpha, never checked before.
+        ({"alpha": 95}, ValueError, "alpha must be a significance level"),
     ]
     for override, error, message in cases:
         kwargs = {"num_classes": 3, "data": _loader()} | override

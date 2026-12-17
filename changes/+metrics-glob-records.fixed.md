@@ -1,0 +1,1 @@
+A metrics pattern such as `"*.json"` no longer loads mushin's own per-cell records (`mushin_cell_status.json`, `mushin_provenance.json`) as metrics, which added their fields as data variables and replaced a metric of the task's named like one of them.

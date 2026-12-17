@@ -401,6 +401,16 @@ def test_metric_names_that_read_alike_are_refused_before_any_model_runs():
     assert _Spy.calls == 0
 
 
+@pytest.mark.parametrize("alpha", [0, 1, 95, float("nan")])
+def test_an_alpha_outside_zero_to_one_is_refused_before_any_model_runs(alpha):
+    """alpha was never checked: compare evaluated every model on every seed,
+    then flagged every pair significant (alpha above 1) or none (NaN)."""
+    _Spy.calls = 0
+    with pytest.raises(ValueError, match="alpha must be a significance level"):
+        compare({"a": [_Spy(), _Spy()]}, _loader(0), num_classes=3, alpha=alpha)
+    assert _Spy.calls == 0
+
+
 def test_a_dict_metric_key_reading_as_another_metric_name_collides():
     from mushin.benchmark._inference import accumulate_metric
 

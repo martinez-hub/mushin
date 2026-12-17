@@ -207,7 +207,8 @@ def second_task_dies(seed):
 @mushin.sweep
 def unpicklable_result(seed):
     """On seed 0, returns a value a JSON sidecar holds only as text and pickle
-    cannot hold at all, so submitit cannot save the job's result."""
+    cannot hold at all. The job returns the cell's metrics as that file
+    holds them, so submitit saves its result all the same."""
     import threading
 
     if seed == 0:
@@ -216,14 +217,39 @@ def unpicklable_result(seed):
 
 
 @mushin.sweep
-def returns_a_jobs_only_type(seed):
-    """In a job of two tasks, the second returns its metrics as a dict
-    subclass from `_mushin_jobs_only`, a module a test puts on the jobs'
+def unsaved_result(seed):
+    """On seed 0, returns a value a JSON sidecar holds only as text, and
+    leaves submitit unable to write the job's result file or its error in
+    its place, as a full disk would: the job ends with no result, after its
+    runner recorded the cell completed. Only submitit's pickling of the
+    job's result fails: the runner writes its record and metrics file as
+    JSON, by other means."""
+    import errno
+    import threading
+
+    if seed == 0:
+        from submitit.core import utils
+
+        def disk_full(obj, filename):
+            # No path in it: a test compares this error across sweep dirs.
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        utils.cloudpickle_dump = disk_full
+        return dict(v=float(seed), lock=threading.Lock())
+    return dict(v=float(seed))
+
+
+@mushin.sweep
+def raises_a_jobs_only_type(seed):
+    """In a job of two tasks, the second raises, on seed 0, an error whose
+    type comes from `_mushin_jobs_only`, a module a test puts on the jobs'
     PYTHONPATH only: a process without it cannot unpickle that task's
-    result. The first returns a dict, whose result loads anywhere, once the
-    second has started: under `cache_dir=`, a first task done before the
-    second looks in the cache leaves it the cell's entry to reuse, and the
-    second then returns that dict without running."""
+    result, which holds the error. (A value the task returns cannot do
+    that: the job returns a cell's metrics as its metrics file holds them,
+    as plain JSON types.) The first returns its metrics once the second
+    has started: under `cache_dir=`, a first task done before the second
+    looks in the cache leaves it the cell's entry to reuse, and the second
+    then returns that entry without running."""
     import time
 
     import submitit
@@ -231,9 +257,11 @@ def returns_a_jobs_only_type(seed):
     started = "rank1_started"
     if submitit.JobEnvironment().global_rank == 1:
         open(started, "w").close()
-        import _mushin_jobs_only
+        if seed == 0:
+            import _mushin_jobs_only
 
-        return _mushin_jobs_only.Metrics(v=float(seed))
+            raise _mushin_jobs_only.Diverged("loss went to inf")
+        return dict(v=float(seed))
     deadline = time.monotonic() + 50
     while not os.path.exists(started) and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -400,19 +428,38 @@ RAISE_BEFORE_START = (
 )
 
 
-def _shared_die(num):
-    """A `hydra.sweep.subdir` resolver that puts every cell in one dir,
-    `shared`. Inside a job, for a cell whose number is in
+def _shared_die(num, job_id):
+    """A `hydra.sweep.subdir` resolver naming the job's id, ``job_<id>``, as
+    ``job_${hydra.job.id}`` does: the cells of one submitit job
+    (`cells_per_job`) share its dir, which run() cannot tell before the
+    launch (a resolver of the user's may read the job's process), so the
+    jobs' claims tell it. Inside a job, for a cell whose number is in
     `MUSHIN_TEST_SHARED_DIE`, it ends the process first, before the cell's
     runner starts."""
     doomed = os.environ.get("MUSHIN_TEST_SHARED_DIE", "").split(",")
     if os.environ.get("SUBMITIT_EXECUTOR") and str(num) in doomed:
         os._exit(9)
-    return "shared"
+    return f"job_{job_id}"
 
 
 OmegaConf.register_new_resolver("mushin_test_shared_die", _shared_die, replace=True)
-SHARED_DIE = "hydra.sweep.subdir='${mushin_test_shared_die:${hydra.job.num}}'"
+SHARED_DIE = (
+    "hydra.sweep.subdir='${mushin_test_shared_die:${hydra.job.num},${hydra.job.id}}'"
+)
+
+
+def _per_process(num):
+    """A `hydra.sweep.subdir` resolver reading the process it runs in, as
+    ``${oc.env:SLURM_ARRAY_TASK_ID,0}`` does: ``driver`` in the driver, so
+    every cell there, and ``cell_<num>`` inside a submitit job, a dir per
+    cell."""
+    if os.environ.get("SUBMITIT_EXECUTOR"):
+        return f"cell_{num}"
+    return "driver"
+
+
+OmegaConf.register_new_resolver("mushin_test_per_process", _per_process, replace=True)
+PER_PROCESS = "hydra.sweep.subdir='${mushin_test_per_process:${hydra.job.num}}'"
 
 
 @mushin.sweep
@@ -480,7 +527,8 @@ class Tag:
 @mushin.sweep
 def two_arg_error_on_one(seed):
     """Seed 1 raises an error the driver cannot unpickle; the others return
-    a value only their job's result holds whole (`Tag`)."""
+    a value their metrics file holds only as its text (`Tag`), so their
+    records name no digest and only their job's result gives them."""
     if seed == 1:
         raise TwoArgError(seed, 3.0)
     return dict(v=float(seed), tag=Tag(str(seed)))

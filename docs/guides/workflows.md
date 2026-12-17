@@ -215,7 +215,13 @@ from mushin import multirun, hydra_list
       the returned dict as metrics. Any other result (a bare number, a list)
       fails its cell with a `TypeError`; return one number as
       `{"score": value}`. A task that returns `None` records no metric, and a
-      sweep of such cells has a dataset with no data variables.
+      sweep of such cells has a dataset with no data variables. The dataset
+      holds each value as the cell's `mushin_metrics.json` does (an array or
+      tensor as a list of floats), in the run as in a reload. A list whose
+      length differs between cells (a per-epoch series under early stopping)
+      is padded with NaN to the longest; a cell without a value holds NaN,
+      in an object variable for text, bools and ints past 2**53, so the other
+      cells keep theirs.
     - **Fixed vs swept args:** Only `multirun(...)`-wrapped args become dataset
       dimensions; fixed args are recorded in the Hydra config but not in the
       xarray dims.
@@ -288,10 +294,29 @@ or to a resolver of your own, or a swept group's choice that Hydra's
 the directory it names) is called once.
 
 To name each cell's directory after its own values, set `hydra.sweep.subdir` (`overrides=["hydra.sweep.subdir=${hydra:job.override_dirname}"]`):
-it is resolved in each job's config, as Hydra resolves it, so `run()` does
-not check it before the launch. One that cannot be resolved (an unset
-environment variable) fails the launch, whatever `on_error` says, with
-OmegaConf's error, which names `hydra.sweep.subdir` and why.
+it is resolved in each job's config, as Hydra resolves it. Each cell needs
+a directory of its own, strictly below `working_dir`: its job writes
+Hydra's snapshot, its records and its result there, and every reader of
+the sweep finds the cell there. So, under Hydra's basic sweeper, `run()`
+resolves the subdir for every job before any job runs, and refuses one
+that gives two cells one directory (a swept key left out, as
+`hydra.job.config.override_dirname.exclude_keys=[seed]` leaves `seed` out;
+two values naming one path, as `data` and `data/`, `a` and `a/b/..`, or
+`A` and `a` on a file system that ignores case; a value whose `..` climbs
+out of each cell's own directory) or that puts a cell in `working_dir`
+itself or outside it. Under a launcher that runs each job in a process of
+its own (`submitit_slurm`, `submitit_local`, joblib), a subdir that may
+read that process is left to the jobs: one naming the scheduler's job id
+(`${hydra.job.id}`, which the cells of one job share under
+`cells_per_job`), an environment variable (`${oc.env:SLURM_ARRAY_TASK_ID}`)
+or a resolver of your own, which `run()` cannot resolve as the job will.
+There, and under another sweeper, the second cell of a run to reach a
+directory fails, naming the cell that holds it, and leaves that cell's
+records, result and snapshot as they are. A subdir that cannot be resolved
+(an unset environment variable) fails the launch, whatever `on_error`
+says, with OmegaConf's error, which names `hydra.sweep.subdir` and why:
+under Hydra's basic launcher before any job runs, under another in the
+job.
 
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under
@@ -436,10 +461,10 @@ list of values, and every combination is one cell.
   `None`), and a quoted `'1'` reaches a `float` field as `1.0`, a quoted
   `' 1'` an `int` field as `1`. An Enum field takes a member's name as the
   member. Every reader names such a cell by the value its job received, as
-  its record holds it, whatever its type: `to_xarray`'s coordinate (a `None`
-  one is NaN there, as xarray holds it), its reload, `show`, the export,
-  `diff` and the MCP server. A value whose cell has not run keeps its written text as
-  its coordinate until it runs. Two values that would reach the task as one
+  its record holds it, whatever its type (an Enum's member as its text,
+  `"Color.RED"`): `to_xarray`'s coordinate, in the run and on its reload,
+  `show`, the export, `diff` and the MCP server. A value whose cell has not
+  run keeps its written text as its coordinate until it runs. Two values that would reach the task as one
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
@@ -467,10 +492,13 @@ list of values, and every combination is one cell.
   (`ds.sel(batch_size="32")`). `show`, the export and the cells' records keep
   each value's own type, and the text coordinate saves to netCDF. An axis that
   holds `None` as well is an object coordinate instead, keeping each value as
-  itself (`[3, "b", None]`), and `to_netcdf` cannot write a coordinate of mixed
-  types. Values that reach the task equal in Python though written differently
-  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch, as
-  a repeated value is: each would run as a cell of its own, but a numeric or
+  itself (`[3, "b", None]`, `[None, float("nan"), "auto"]`), and `to_netcdf`
+  cannot write a coordinate of mixed types. A swept string that ends in a NUL
+  character (`"a\x00"`) is refused before launch: numpy, which xarray reads
+  labels through, drops trailing NUL characters, so no label can hold it.
+  Values that reach the task equal in Python though written differently
+  (`True` and `1`, `1` and `1.0`, `0` and `-0.0`) are refused before launch,
+  as a repeated value is: each would run as a cell of its own, but a numeric or
   object coordinate holds them as one label. They are judged as the task
   receives them, so a `str` field, which takes `1` and `1.0` as `'1'` and
   `'1.0'`, sweeps both, and so does an axis with a string among them
