@@ -1,0 +1,1 @@
+A NaN score in a sweep that recorded no failure (a metric a seed leaves undefined) no longer voids its pair: `compare_methods` compares each pair on the seeds both its methods have a score on, as under `allow_incomplete=True`, and warns, naming the metric and the method.

@@ -263,3 +263,14 @@ def test_what_the_methods_fingerprint_leaves_out_is_said_only_on_a_resume(tmp_pa
         run_training_sweep(
             methods, seeds=[0], ckpt_dir=tmp_path / "ck", working_dir=wd, resume=True
         )
+
+
+def test_the_methods_fingerprint_of_plain_names_is_the_one_recorded_before():
+    """Names without ``,`` or ``:`` keep the text the fingerprint always
+    hashed, so a sweep recorded before resumes without re-training; a name
+    holding either is written as JSON, where it cannot read as two."""
+    from mushin.study._sweep import _fingerprint_text
+
+    ids = {"a": "ia", "b": "ib", "a:ia,b": "ib"}
+    assert _fingerprint_text(["a", "b"], ids) == "a:ia,b:ib"
+    assert _fingerprint_text(["a:ia,b"], ids) != "a:ia,b:ib"

@@ -1,0 +1,1 @@
+The item-level interval of `compare_scores`, `compare_llms` and `paired_item_bootstrap` excludes 0 exactly when `item_p` is below `alpha`: its bounds are now order statistics of the resampled differences rather than interpolated percentiles (they can move in their last digits), and an `item_bootstrap` too small to give an `item_p` below `alpha` raises a `ValueError`.

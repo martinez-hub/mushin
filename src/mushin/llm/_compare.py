@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import torch
 from torchmetrics import Metric as TorchMetric
 
@@ -26,9 +27,11 @@ from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _CORRECTIONS,
     _ONE_SEED_WARNING,
+    _check_alpha,
     _check_correction,
     _check_test,
     check_cluster_labels_present,
+    check_resamples,
     compare_methods,
     paired_item_bootstraps,
 )
@@ -224,7 +227,7 @@ def _score_one(
     return {base: sum(scores) / len(scores)}, {base: scores}
 
 
-def _check_item_bootstrap(item_bootstrap) -> None:
+def _check_item_bootstrap(item_bootstrap, alpha: float) -> None:
     if isinstance(item_bootstrap, bool) or not isinstance(item_bootstrap, int):
         raise TypeError(
             f"`item_bootstrap` must be an int (0 disables), got "
@@ -232,6 +235,10 @@ def _check_item_bootstrap(item_bootstrap) -> None:
         )
     if item_bootstrap < 0:
         raise ValueError(f"`item_bootstrap` must be >= 0, got {item_bootstrap}")
+    if item_bootstrap:
+        # Before any work: too few resamples cannot give a p-value below
+        # alpha, so no item interval could exclude 0.
+        check_resamples(item_bootstrap, alpha, name="item_bootstrap")
 
 
 def _score(
@@ -375,7 +382,9 @@ def compare_llms(
     item_bootstrap : int
         The item-level bootstrap's resamples; 0 skips it. Only per-example
         scorers give per-item scores: a torchmetrics metric's item columns
-        are NaN.
+        are NaN. Its interval excludes 0 exactly when ``item_p`` is below
+        ``alpha`` (per-item differences that are all rounding read as none:
+        ``item_p`` 1).
     clusters : Sequence or None
         One group label per example. The bootstrap then resamples whole
         groups, as it must when examples are not independent (several
@@ -396,8 +405,10 @@ def compare_llms(
     ValueError
         Before any system is called: no systems, no examples, no seeds or a
         repeated one, an empty metric dict, an unknown ``test`` or
-        ``correction``, a negative ``item_bootstrap``, ``clusters`` of
-        another length than ``data``, or names that read alike. Later: a
+        ``correction``, an ``alpha`` not strictly between 0 and 1, a negative
+        ``item_bootstrap`` or one too small for any p-value to fall below
+        ``alpha`` (under 40 at 0.05), ``clusters`` of another length than
+        ``data``, or names that read alike. Later: a
         system that returns another number of outputs than it was given
         inputs.
     TypeError
@@ -416,12 +427,13 @@ def compare_llms(
     # before any (possibly token-spending) system calls or cache writes.
     _check_test(test)
     _check_correction(correction)
+    _check_alpha(alpha)
     check_method_names(systems)
     if isinstance(metric, dict) and not metric:
         raise ValueError("`metric` battery is empty; provide at least one metric")
     if isinstance(metric, dict):
         check_metric_names(metric)
-    _check_item_bootstrap(item_bootstrap)
+    _check_item_bootstrap(item_bootstrap, alpha)
     inputs, refs = _normalize_examples(data)
     if not inputs:
         raise ValueError("`data` is empty")
@@ -496,6 +508,7 @@ def compare_llms(
             comparisons,
             per_items,
             list(sysmap),
+            _row_names(ds),
             n=item_bootstrap,
             alpha=alpha,
             clusters=clusters,
@@ -504,10 +517,17 @@ def compare_llms(
     return BenchmarkResult(data=ds, comparisons=comparisons, alpha=alpha)
 
 
+def _row_names(ds) -> list[str]:
+    """The names the comparison table gives the methods of ``ds``, in order:
+    ``str()`` of each ``method`` label, as `compare_methods` writes them."""
+    return [str(m) for m in ds["method"].values]
+
+
 def _attach_item_bootstrap(
     comparisons,
     per_items,
     methods,
+    names,
     *,
     n: int,
     alpha: float,
@@ -532,6 +552,11 @@ def _attach_item_bootstrap(
     are NOT simultaneous.
 
     Columns are NaN for metrics with no per-item scores (torchmetrics aggregates).
+
+    ``names`` are ``methods`` as the table names them (`_row_names`), which
+    its rows look the per-item scores up by: keyed by the systems' own names,
+    any but a str (``{0: ..., 1: ...}``) raised KeyError ``'0'``, and in
+    ``compare_llms`` only after every system had been called.
     """
     # A metric is eligible only if every method produced per-item scores for it.
     eligible = [
@@ -546,8 +571,8 @@ def _attach_item_bootstrap(
         if len(lengths) != 1:  # ragged: cannot pair items across systems
             continue
         reduced[m] = {
-            meth: np.asarray(per_items[meth][m], dtype=float).mean(axis=0)
-            for meth in methods
+            name: np.asarray(per_items[meth][m], dtype=float).mean(axis=0)
+            for meth, name in zip(methods, names, strict=True)
         }
     # One bootstrap pass per metric: its pairs share one eval set, so they
     # resample the same indices, drawn once (paired_item_bootstraps).
@@ -682,6 +707,49 @@ def _spells_infinity(text: str | bytes) -> bool:
     return text.strip().lstrip("+-").lower() in ("inf", "infinity")
 
 
+def _item_labels(raw) -> pd.Index | None:
+    """The labels of the items pandas scores carry: a Series' index, or a
+    DataFrame's columns (one row per run, as an array's); None for scores of
+    any other kind, which carry no labels."""
+    if isinstance(raw, pd.Series):
+        return raw.index
+    if isinstance(raw, pd.DataFrame):
+        return raw.columns
+    return None
+
+
+def _check_item_labels(scores: Mapping[Any, Any]) -> None:
+    """Raise ValueError if two systems' pandas scores label their items
+    differently: items are paired by position, so scores keyed by item id in
+    another order were paired with the wrong items, and the item interval,
+    ``item_p`` and the clusters silently described the mispairing (a real
+    difference read as ``item_p`` 0.54 where the aligned items gave 0.0002).
+    Scores of other kinds carry no labels to check."""
+    labelled = [
+        (name, labels)
+        for name, raw in scores.items()
+        if (labels := _item_labels(raw)) is not None
+    ]
+    for name, labels in labelled[1:]:
+        first, ref = labelled[0]
+        if labels.equals(ref):
+            continue
+        if len(labels) == len(ref) and set(labels) == set(ref):
+            why = f"list the same items as those for {first!r}, in another order"
+            fix = (
+                f"put them in one order first, e.g. "
+                f"`scores[{name!r}].reindex(scores[{first!r}].index)` for a Series "
+                "(`.reindex(columns=...)` for a DataFrame)"
+            )
+        else:
+            why = f"label other items than those for {first!r}"
+            fix = "keep the items every system scored, in one order, in each"
+        raise ValueError(
+            f"scores for {name!r} {why} (by their pandas index): compare_scores "
+            f"pairs item i of one system with item i of another, so {fix}."
+        )
+
+
 def compare_scores(
     scores: dict[str, Any],
     *,
@@ -712,7 +780,11 @@ def compare_scores(
       seed-based test and the item-level bootstrap.
 
     Every system must cover the *same* items in the *same order*: item ``i`` of
-    one system is paired with item ``i`` of another. Call once per metric.
+    one system is paired with item ``i`` of another. Scores given as pandas
+    objects (a ``Series`` indexed by item id, or a ``DataFrame`` with one
+    column per item) must carry the same labels in the same order, or this
+    raises ``ValueError``. Call once per metric. A system may be named by
+    any value (``{0: ..., 1: ...}``); the table names it by ``str()``.
 
     Each score is a number (a bool counts as 0 or 1), or numeric text as a CSV
     holds it (``"0.8"``, ``b"0.8"``), which is read with ``float()``. Anything
@@ -732,16 +804,23 @@ def compare_scores(
     whole groups, so items of one group are resampled together. Supply it when
     items are grouped (several questions per passage), or the interval will be
     too narrow.
+
+    ``alpha`` must be strictly between 0 and 1, and ``item_bootstrap`` (0
+    skips the item-level bootstrap) large enough for ``item_p`` to fall below
+    it (40 at 0.05), or this raises ``ValueError``. The item interval
+    excludes 0 exactly when ``item_p`` is below ``alpha`` (per-item
+    differences that are all rounding read as none: ``item_p`` 1).
     """
     if not scores:
         raise ValueError("`scores` is empty")
     _check_test(test)
     _check_correction(correction)
+    _check_alpha(alpha)
 
     # Validate everything BEFORE building the dataset, and mirror the checks
     # compare_llms performs — a caller reaching compare_scores has already spent
     # the tokens elsewhere, but a silently misread array is worse than an error.
-    _check_item_bootstrap(item_bootstrap)
+    _check_item_bootstrap(item_bootstrap, alpha)
     metric_name = str(metric_name)  # comparisons stringifies; keep the keys aligned
 
     arrays: dict[str, np.ndarray] = {}
@@ -781,6 +860,7 @@ def compare_scores(
         raise ValueError(
             f"every system must have the same number of runs, got {sorted(depths)}"
         )
+    _check_item_labels(scores)
     if clusters is not None and len(clusters) != next(iter(widths)):
         raise ValueError(
             f"`clusters` must have one label per item, got {len(clusters)} "
@@ -812,6 +892,7 @@ def compare_scores(
             comparisons,
             per_items,
             list(arrays),
+            _row_names(ds),
             n=item_bootstrap,
             alpha=alpha,
             clusters=clusters,

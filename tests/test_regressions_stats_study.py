@@ -30,7 +30,7 @@ from mushin import Study
 from mushin.benchmark import Task
 from mushin.benchmark._stats import available_corrections, available_tests
 from mushin.study._load import evaluate_checkpoints
-from mushin.study._sweep import run_training_sweep
+from mushin.study._sweep import _method_identities, run_training_sweep
 
 # Each example launches one or two real sweeps, each in a fresh directory made
 # under tmp_path, a function-scoped fixture the examples share on purpose. The
@@ -258,6 +258,12 @@ def _methods(labels: dict[str, str]):
     return {n: _IMPLEMENTATIONS[label] for n, label in labels.items()}
 
 
+# A name that embeds the first method's "name:identity" and the separator
+# before the next: {"a": v1, "b": v2} and {"a:<v1's identity>,b": v2} were
+# fingerprinted from one text, so a resume reused v1's checkpoints for v2.
+_EMBEDDING = f"a:{_method_identities({'a': _train_v1})[0]['a']},b"
+
+
 @pytest.mark.usefixtures("cleandir")
 @settings(_SWEEP_SETTINGS, max_examples=8)  # two sweeps an example
 @given(
@@ -268,6 +274,7 @@ def _methods(labels: dict[str, str]):
 @example(case=({"m": "v1"}, {"m": "v2"}), seeds=[0])
 @example(case=({"m": "tagged-a"}, {"m": "tagged-b"}), seeds=[0])
 @example(case=({"m": "obj-a"}, {"m": "obj-b"}), seeds=[0])
+@example(case=({"a": "v1", "b": "v2"}, {_EMBEDDING: "v2"}), seeds=[0])
 def test_resuming_with_other_methods_returns_what_a_fresh_sweep_would(
     tmp_path, case, seeds
 ):
@@ -279,7 +286,9 @@ def test_resuming_with_other_methods_returns_what_a_fresh_sweep_would(
 
     Regression: 0.10.1 (b0ae7e0, #145): cells were keyed by method index and
     seed only, so a resume silently reused checkpoints trained by other code
-    or under another method's name."""
+    or under another method's name. And the fingerprint joined
+    ``name:identity`` pairs by ``,``, which a name may hold, so a name that
+    embeds another method's pair read as that mapping (``_EMBEDDING``)."""
     first, second = case
     base = _fresh(tmp_path)
     run = functools.partial(

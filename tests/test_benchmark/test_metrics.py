@@ -228,3 +228,53 @@ def test_retrieval_battery_end_to_end():
     assert val("mrr") == pytest.approx(0.75, abs=1e-4)
     for name in ["retrieval_map", "ndcg", "mrr", "precision", "recall"]:
         assert 0.0 <= val(name) <= 1.0
+
+
+def test_classification_auroc_leaves_out_a_class_absent_from_the_targets():
+    """torchmetrics scores a class with no positive sample 0 and averages it
+    in, so a perfect classifier on an eval set missing one of three classes
+    scored AUROC 0.67 (with a warning), beside 1.0 from the battery's macro
+    f1, precision and recall, which leave such a class out. AUROC now
+    averages over the classes the targets hold alongside another, which is
+    scikit-learn's macro AUROC over those classes; NaN when the targets hold
+    a single class, as AUROC is undefined there."""
+    import warnings
+
+    from sklearn.metrics import roc_auc_score
+
+    target = torch.tensor([0, 1, 0, 1, 0, 1])  # no sample of class 2
+    probs = torch.nn.functional.one_hot(target, 3).float() * 0.9 + 0.1 / 3
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = _one_shot(classification_battery(3), probs, target)
+    assert out["auroc"] == 1.0
+    assert out["f1"] == out["precision"] == out["recall"] == 1.0
+
+    g = torch.Generator().manual_seed(0)
+    for _ in range(50):
+        n_classes = int(torch.randint(2, 6, (1,), generator=g))
+        n = int(torch.randint(4, 40, (1,), generator=g))
+        target = torch.randint(0, n_classes, (n,), generator=g)
+        probs = torch.softmax(torch.randn(n, n_classes, generator=g), dim=-1)
+        metric = classification_battery(n_classes)["auroc"]
+        # In two batches, as an eval loop feeds it.
+        metric.update(probs[: n // 2], target[: n // 2])
+        metric.update(probs[n // 2 :], target[n // 2 :])
+        got = float(metric.compute())
+        present = sorted(set(target.tolist()))
+        if len(present) < 2:
+            assert got != got
+            continue
+        expected = sum(
+            roc_auc_score((target == c).numpy(), probs[:, c].numpy()) for c in present
+        ) / len(present)
+        assert got == pytest.approx(expected, abs=1e-5)
+
+
+def test_classification_auroc_counts_classes_after_ignore_index():
+    """A class whose only samples are ignored is absent too."""
+    target = torch.tensor([0, 1, 0, 1, 2, 2])
+    probs = torch.nn.functional.one_hot(target, 3).float() * 0.9 + 0.1 / 3
+    target[4:] = -100
+    out = _one_shot(classification_battery(3, ignore_index=-100), probs, target)
+    assert out["auroc"] == 1.0
