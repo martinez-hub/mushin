@@ -50,17 +50,18 @@ from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
     JobDirs,
     UnresolvedSweepDir,
+    as_job_wrote,
     hydra_at_least_14,
     initialized,
     interpolation_error,
     job_context,
-    job_hydra_config,
     job_return_value,
     launch,
     names_group,
-    no_hydra_config,
+    read_as_job,
     reads_config,
     reads_key,
+    refuse_adaptive_sweeper,
     search_path_plugins,
     subdir_depth,
     sweep_dir,
@@ -1362,12 +1363,16 @@ _NOT_TAKEN_HOW = "would fail in its job, quoted or not: its field does not take 
 
 def _swept_strings_refusal(
     misread: list[tuple[str, str, list[str], bool, list[tuple[Any, str, bool]]]],
+    sweeper: str | None = None,
 ) -> str:
     """The refusal for swept strings that would not reach the task as
     written (#319): on an axis run() can only write as Hydra's ``choice()``
     (`_writes_choice`), one of a single value or one holding ``${``, and on
     any other, a string that does not parse bare, which its field does not
-    take as written either (`_NOT_TAKEN_HOW`).
+    take as written either (`_NOT_TAKEN_HOW`); under ``sweeper``, the
+    ``_target_`` of a sweeper other than Hydra's basic one, any string its
+    job would read otherwise than as written, as that sweeper may write it
+    bare.
     ``misread`` holds, per axis, its name, its override key, every value as
     written, whether ``target_job_dirs=`` built it, and each misread value
     with how it would arrive and whether it would arrive as a number, a bool
@@ -1377,8 +1382,9 @@ def _swept_strings_refusal(
     type a value reads as, when the task would get one; for a one-value
     axis, a fixed value, which keeps its quotes, or a second value, which
     makes the axis a comma sweep; for an axis holding ``${``, the other
-    strings swept apart from it. A target job directory is told to move or
-    be renamed, or to be targeted beside another."""
+    strings swept apart from it; under another sweeper, the basic one, or
+    values that reach the task as written. A target job directory is told
+    to move or be renamed, or to be targeted beside another."""
     shown = 5
 
     def listed(entries: list[str]) -> str:
@@ -1395,17 +1401,29 @@ def _swept_strings_refusal(
         parts.append(
             f"these swept strings would not reach the task as written. {named}"
         )
-        if any(_writes_choice(written) for _, _, written, _, _ in axes):
+        if sweeper is not None:
+            parts.append(
+                f"The sweep runs under a sweeper other than Hydra's basic one "
+                f"({sweeper}), which writes each job's value its own way: "
+                "Hydra's own sweeper plugins write it without its quotes, and "
+                "run() keeps a string's quotes only in the jobs the basic "
+                "sweeper writes. Sweep such strings under the basic sweeper "
+                "(`sweeper=None`), or sweep values that reach the task as "
+                "written and map them to the strings in the task."
+            )
+        elif any(_writes_choice(written) for _, _, written, _, _ in axes):
             parts.append(
                 "multirun() sweeps a single value, and an axis holding `${`, "
                 "through Hydra's choice(), which writes each job's value "
                 "without its quotes; it sweeps any other axis so that each job "
                 "gets its string as written."
             )
+        # The other ways out are the basic sweeper's: under another, its
+        # jobs get a comma sweep's strings, or a second value's, bare too.
         rejecting = [
             f"`{name}`"
             for name, _, written, _, _ in axes
-            if not _writes_choice(written)
+            if sweeper is None and not _writes_choice(written)
         ]
         if rejecting:
             parts.append(
@@ -1417,7 +1435,11 @@ def _swept_strings_refusal(
             parts.append(
                 "A value meant as a number, a bool or null can be passed as that type."
             )
-        single = [f"`{name}`" for name, _, written, _, _ in axes if len(written) == 1]
+        single = [
+            f"`{name}`"
+            for name, _, written, _, _ in axes
+            if sweeper is None and len(written) == 1
+        ]
         if single:
             parts.append(
                 f"A one-value sweep ({', '.join(single)}) can pass its value "
@@ -1427,7 +1449,7 @@ def _swept_strings_refusal(
         mixed = [
             f"`{name}`"
             for name, _, written, _, _ in axes
-            if len(written) > 1 and _writes_choice(written)
+            if sweeper is None and len(written) > 1 and _writes_choice(written)
         ]
         if mixed:
             parts.append(
@@ -3326,8 +3348,7 @@ def _swept_combo(
     ``as_written``, a set, a reader outside the job (the driver, a reload)
     reads a node it cannot resolve as written instead, and adds its name to
     the set (`_node_as_read`), against the job's own HydraConfig as its
-    snapshot records it (``job_hydra``, `_hydra.job_hydra_config`), else
-    against none."""
+    snapshot records it (``job_hydra``), else against none."""
     from omegaconf import OmegaConf
 
     combo = {}
@@ -3343,17 +3364,18 @@ def _swept_combo(
             if as_written is None:
                 val = OmegaConf.to_container(val, resolve=True)
             else:
-                val, unresolved = _node_as_read(val, job_hydra)
+                val, unresolved = _node_as_read(cfg, n, job_hydra)
                 if unresolved:
                     as_written.add(n)
         combo[n] = sanitize(_unwrap_scalar(val))
     return combo
 
 
-def _node_as_read(node, job_hydra: Any = None) -> tuple[Any, bool]:
-    """``node``, a node of a job's config, as a container, its
-    interpolations resolved, and False; but as written, unresolved, and True,
-    where resolving it raises OmegaConf's InterpolationResolutionError. The
+def _node_as_read(cfg, name: str, job_hydra: Any = None) -> tuple[Any, bool]:
+    """Node ``name`` of the job config ``cfg`` (`_read_swept_value`), as a
+    container, its interpolations resolved, and False; but as written,
+    unresolved, and True, where resolving it raises OmegaConf's
+    InterpolationResolutionError. The
     driver cannot resolve what reads Hydra's ``hydra`` resolver (``root_dir:
     ${hydra:runtime.output_dir}`` in the default a swept dict merges into,
     directly or through ``${oc.select:paths.out,/tmp}``), which reads the
@@ -3366,22 +3388,28 @@ def _node_as_read(node, job_hydra: Any = None) -> tuple[Any, bool]:
     reader then takes from the job's record. Tried rather than predicted:
     a prediction missed a route through a resolver's argument and read a
     relative ``${.x}`` as written, which the driver resolves (round 18, R2,
-    R6). Tried with no HydraConfig installed (`no_hydra_config`): one the
-    process holds is not the job's (a ``@hydra.main`` app's own, inside
-    its body), and resolving against it named such a cell by the app's
-    output dir (#450). Given ``job_hydra``, the job's ``hydra.yaml`` as its
-    snapshot records it (`_hydra_yaml.load_hydra_record`), against the
-    job's own HydraConfig instead (`_hydra.job_hydra_config`), so the node
+    R6). Tried as the job reads it (`_hydra.read_as_job`), never against
+    the HydraConfig the process holds, which is not the job's (a
+    ``@hydra.main`` app's own, inside its body), and resolving against it
+    named such a cell by the app's output dir (#450): against none, so a
+    ``${hydra:...}`` fails to resolve; given ``job_hydra``, the job's
+    ``hydra.yaml`` as its snapshot records it
+    (`_hydra_yaml.load_hydra_record`), against the job's own, so the node
     reads as the job received it: for a reload of a job whose record of
-    the value is lost, which only its snapshot can then say (#465)."""
+    the value is lost, which only its snapshot can then say (#465); a
+    string of it that writes a container out as its text, as the job wrote
+    it (`_hydra.as_job_wrote`). As written, it is read from ``cfg`` itself,
+    whose text names Hydra's resolver."""
     from omegaconf import OmegaConf
     from omegaconf.errors import InterpolationResolutionError
 
-    try:
-        with job_hydra_config(job_hydra):
-            return OmegaConf.to_container(node, resolve=True), False
-    except InterpolationResolutionError:
-        return OmegaConf.to_container(node, resolve=False), True
+    with read_as_job(cfg, job_hydra) as job:
+        try:
+            value = OmegaConf.to_container(_read_swept_value(job, name), resolve=True)
+            return as_job_wrote(value), False
+        except InterpolationResolutionError:
+            pass
+    return OmegaConf.to_container(_read_swept_value(cfg, name), resolve=False), True
 
 
 def _current_job_fields() -> tuple[int | None, dict | None]:
@@ -3623,17 +3651,6 @@ def _without_launcher(overrides: list[str]) -> list[str]:
             continue
         kept.append(o)
     return kept
-
-
-def _names_another_sweeper(overrides: list[str]) -> bool:
-    """Whether ``overrides`` choose a sweeper other than Hydra's basic one
-    (``sweeper=`` or a raw ``hydra/sweeper=``; a deletion included), which
-    writes its jobs its own way. A sweeper a config's defaults list chooses
-    is seen only in the composed config."""
-    return any(
-        key == "hydra/sweeper" and value != "basic"
-        for key, value in map(_override_choice, overrides)
-    )
 
 
 def _record_dead_cell(
@@ -8946,6 +8963,7 @@ class BaseWorkflow:
             if values:
                 odd.append((name, key, written, targets, values))
         misread = []
+        other_sweeper = None
         if odd:
             try:
                 # Routed to mushin's launchers, as `launch` is: their config
@@ -8968,7 +8986,17 @@ class BaseWorkflow:
                     raise amended from e
                 raise
             if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
-                odd = []
+                # Another sweeper writes each job's override its own way,
+                # which run() cannot vouch for: Hydra's Optuna sweeper
+                # writes the parsed value bare (``f"{key}={value}"``),
+                # quotes dropped, from a comma sweep as from `choice()`,
+                # so 'true' reached the task as True there, and a sweeper
+                # built on the basic one writes `choice()`'s bare text. A
+                # string such a writer would hand over as another value is
+                # refused rather than rewritten, but first a sweeper run()
+                # cannot take at all, whose refusal says more.
+                refuse_adaptive_sweeper(master)
+                other_sweeper = str(master.hydra.sweeper._target_)
         for name, key, written, targets, values in odd:
             # A copy per axis: a key's value written here must not reach
             # another axis's key below it (`model` and `model.width`).
@@ -8985,7 +9013,8 @@ class BaseWorkflow:
                     # under a swept group, which each job's option types
                     # rather than the config composed here.
                     if (
-                        not _writes_choice(written)
+                        other_sweeper is None
+                        and not _writes_choice(written)
                         and name not in groups
                         and not any(
                             name.startswith(f"{group}.") for group in swept_groups
@@ -9026,7 +9055,7 @@ class BaseWorkflow:
                             not isinstance(as_swept, str),
                         )
                     )
-            if _writes_choice(written):
+            if other_sweeper is not None or _writes_choice(written):
                 if found:
                     misread.append(
                         (name, key, written, targets, [f[1:] for f in found])
@@ -9041,7 +9070,7 @@ class BaseWorkflow:
                     f"{key}={_comma_sweep(written, {f[0] for f in found})}"
                 )
         if misread:
-            raise ValueError(_swept_strings_refusal(misread))
+            raise ValueError(_swept_strings_refusal(misread, other_sweeper))
 
         # run() reads the sweep dir before the launch: to resume from its
         # cells, to refuse a second driver on a sweep whose submitit jobs
@@ -9099,9 +9128,14 @@ class BaseWorkflow:
         # reaches the task as 'null', a cell of its own); and never comparing
         # a '???', OmegaConf's marker of a
         # missing value, which a config reads as no value (None), not a value
-        # two cells could share. Under a sweeper other than the basic one,
-        # chosen by `sweeper=`, nothing is compared, and nothing composed
-        # (its plugin need not be installed where a dry run previews).
+        # two cells could share. Under any sweeper: another one writes its
+        # jobs its own way, but every string it could hand over as another
+        # value is refused above, so what is left reaches its job as the
+        # basic sweeper writes it, bare from `choice()` as Hydra's Optuna
+        # sweeper writes it too. Skipped there, it ran '1' and '1.0' on a
+        # `float` field as two jobs and kept one cell. One whose plugin is
+        # not installed here composes nothing, so nothing is compared, and a
+        # dry run previews.
         reached = {
             k: [
                 (item, read)
@@ -9122,8 +9156,6 @@ class BaseWorkflow:
             )
             and len(pairs) > 1
         }
-        if _names_another_sweeper(launch_overrides):
-            suspects = {}
         if suspects:
             # Without the launcher, which types no task field: a launcher
             # whose plugin is not installed here fails in `launch`, with
@@ -9175,9 +9207,6 @@ class BaseWorkflow:
                 suspects = {}
             else:
                 master, groups, swept_groups = composed
-                # A sweeper the config's defaults list chooses.
-                if master.hydra.sweeper._target_ != _BASIC_SWEEPER:
-                    suspects = {}
         for k, pairs in suspects.items():
             elements = [item for item, _ in pairs]
             reads = [r for _, r in pairs]
@@ -11116,11 +11145,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         (an earlier sweep's, left in a reused working_dir, or one whose
         snapshot cannot say which cell it ran): its record's value, else
         its config read as before, else a value no coordinate has, so it
-        falls outside the grid instead of raising. The config is read with
-        no HydraConfig installed (`no_hydra_config`): a ``${hydra:...}``
-        there is the job's, which the reader cannot resolve, and one the
-        process holds (a ``@hydra.main`` app's own) gave the dir the app's
-        value, which could key it as a cell (#450)."""
+        falls outside the grid instead of raising. The config is read as
+        its job reads it, with no record of the job's HydraConfig
+        (`_hydra.read_as_job`): a ``${hydra:...}`` there is the job's, which
+        the reader cannot resolve, and the one the process holds (a
+        ``@hydra.main`` app's own) gave the dir the app's value, which
+        could key it as a cell (#450); a string that writes a container out
+        as its text reads as the job wrote it (`_hydra.as_job_wrote`)."""
         from ._resume import read_cell_status
 
         if i is not None:
@@ -11128,9 +11159,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             if name in combo:
                 return combo[name]
         try:
-            with no_hydra_config():
+            with read_as_job(cfg) as job:
                 return _swept_combo(
-                    cfg, [name], choice_of, self._sanitize_coordinate_for_xarray
+                    job,
+                    [name],
+                    choice_of,
+                    lambda value: self._sanitize_coordinate_for_xarray(
+                        as_job_wrote(value)
+                    ),
                 )[name]
         except Exception:  # noqa: BLE001 - e.g. ${hydra:...} offline
             return _UNKEYED

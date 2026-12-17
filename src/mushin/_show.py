@@ -654,10 +654,10 @@ def _dict_as_received(cfg: Any, name: str, written: dict, job_hydra: Any) -> Any
     snapshot's ``hydra.yaml`` (``job_hydra``) records it (#465), the value
     its job received; or, where they do not resolve offline, as written,
     which is ``written``."""
-    from .workflows import _node_as_read, _read_swept_value
+    from .workflows import _node_as_read
 
     try:
-        return _node_as_read(_read_swept_value(cfg, name), job_hydra)[0]
+        return _node_as_read(cfg, name, job_hydra)[0]
     except Exception:  # noqa: BLE001 - a node that cannot be read: as written
         return written
 
