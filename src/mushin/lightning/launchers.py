@@ -39,6 +39,7 @@ from .._hydra import (
 from .._hydra import load_yaml as load_from_yaml
 from .._sweep_io import SNAPSHOT_CONFIG
 from ..workflows import _hydra_quoted
+from ._cluster import SEED_PER_RANK_ENV
 
 R = TypeVar("R")
 
@@ -46,6 +47,11 @@ R = TypeVar("R")
 # launcher (SLURM/torchrun) these are scheduler-owned and mushin sets none, so
 # teardown leaves them alone.
 _MUSHIN_SET_ENV: set[str] = set()
+# The value each of those held before mushin first set it, for the teardown
+# to put back: a MASTER_PORT the user exported (a port a firewall opens) is
+# the one Lightning's environment reads, and would hold for a sweep's first
+# cell alone if the teardown dropped it.
+_EARLIER_ENV: dict[str, str] = {}
 
 # How long the rank that started the others waits, once its stage has
 # returned (every rank past the stage's closing step, its end hooks run),
@@ -87,6 +93,8 @@ _CONNECT_TIMEOUT = timedelta(seconds=2)
 
 
 def _set_env(name: str, value: str) -> None:
+    if name not in _MUSHIN_SET_ENV and name in os.environ:
+        _EARLIER_ENV[name] = os.environ[name]
     os.environ[name] = value
     _MUSHIN_SET_ENV.add(name)
 
@@ -252,12 +260,20 @@ def _validate_external_world_size(
 
 def _teardown() -> None:
     # Remove only the env vars mushin set itself, so consecutive multirun jobs
-    # start fresh without stomping scheduler-owned vars under SLURM/torchrun.
+    # start fresh without stomping scheduler-owned vars under SLURM/torchrun;
+    # one that held a value before mushin set it gets that value back.
     for name in list(_MUSHIN_SET_ENV):
-        os.environ.pop(name, None)
+        if name in _EARLIER_ENV:
+            os.environ[name] = _EARLIER_ENV[name]
+        else:
+            os.environ.pop(name, None)
     _MUSHIN_SET_ENV.clear()
+    _EARLIER_ENV.clear()
     # PL_GLOBAL_SEED is Lightning's, not scheduler-owned; safe to reset each job.
+    # With it goes the `seed_everything_per_rank` call that set it, which
+    # the ranks a later stage starts would otherwise repeat.
     os.environ.pop("PL_GLOBAL_SEED", None)
+    os.environ.pop(SEED_PER_RANK_ENV, None)
 
 
 def _global_rank(node_rank: int, num_processes: int, local_rank: int) -> int:
@@ -301,8 +317,8 @@ _SYS_PATH_ENV_LIMIT = 32_000
 # mushin installed without sources (.pyc only) or imported from a zip has
 # none, and a spawn worker of the rank (a DataLoader's) re-ran the file,
 # where by name it re-imports the module, keeping the rank's live sys.path
-# (`_pl_main` itself leaves sys.path alone). `-P` keeps the child's cwd, the
-# job's output dir, off sys.path while the prelude imports the stdlib. One
+# (`_pl_main` itself leaves sys.path alone). `-P` keeps the child's cwd, rank
+# 0's, off sys.path while the prelude imports the stdlib. One
 # line, with no `"` or backslash: on Windows, subprocess quotes it whole and
 # the child reads it back as it is.
 _CHILD_PRELUDE = (
@@ -717,14 +733,13 @@ def _local_absolute(path: Any) -> Any:
     """``path`` made absolute where it is relative and names a file or dir
     that exists from this rank's working directory; anything else as given.
 
-    The child ranks run in the job's output dir (`_subprocess_call`), which
-    is not this rank's working directory where Hydra does not change into
-    it (version_base 1.2 and later, ``hydra.job.chdir=False``): a relative
-    path, given or resolved (a Trainer's ``default_root_dir="runs"`` makes
-    its "best" one), named another file there, which the child could not
-    find. A path that does not exist here (a URL, a model registry's name,
-    a file that is not there) goes as given: Lightning on this rank reports
-    it."""
+    The child ranks start in this rank's working directory
+    (`_subprocess_call`), so a relative path, given or resolved (a
+    Trainer's ``default_root_dir="runs"`` makes its "best" one), names the
+    same file there; handed on absolute, it names that file whatever
+    directory a child is in when its stage restores it. A path that does
+    not exist here (a URL, a model registry's name, a file that is not
+    there) goes as given: Lightning on this rank reports it."""
     if path is None:
         return None
     try:
@@ -741,7 +756,8 @@ def _sys_path_env(launch_dir: str, beside: str) -> str:
     whole and in its order, as JSON, which the child's prelude
     (`_CHILD_PRELUDE`) sets as its own before anything else is imported.
 
-    The child runs in the job's output dir, so its own sys.path held
+    The child is an interpreter of its own (with no working dir on its
+    path, `_CHILD_PRELUDE`), so its own sys.path held
     neither rank 0's script dir nor what rank 0's task or kernel added: a
     module in a file next to the user's script or notebook, which rank 0
     imports, could not be imported there, and the child failed before it
@@ -757,10 +773,10 @@ def _sys_path_env(launch_dir: str, beside: str) -> str:
     kernel give it) and a relative entry are resolved against
     ``launch_dir``, the dir the job was launched from (Hydra's
     ``runtime.cwd``), from which rank 0 imported through them, not the
-    job's output dir the child runs in. A relative entry that names nothing
-    there goes as it is: it may be a path hook's mark rather than a dir,
-    which the hook knows only by its text (setuptools' editable installs
-    put one on sys.path for their namespace packages,
+    job's output dir rank 0 is in under `run()`. A relative entry that
+    names nothing there goes as it is: it may be a path hook's mark rather
+    than a dir, which the hook knows only by its text (setuptools' editable
+    installs put one on sys.path for their namespace packages,
     ``__editable__.<name>.finder.__path_hook__``). An entry that is not a
     string, which imports skip, is left out. PYTHONPATH is left as it is:
     another Python a rank starts (a tool, an evaluation venv) gets the
@@ -794,6 +810,20 @@ def _sys_path_env(launch_dir: str, beside: str) -> str:
     return json.dumps(file)
 
 
+def _seed_per_rank_call() -> str | None:
+    """The `seed_everything_per_rank` call this process made
+    (`SEED_PER_RANK_ENV`), while the seed it set is still Lightning's
+    (``PL_GLOBAL_SEED``), else None."""
+    raw = os.environ.get(SEED_PER_RANK_ENV)
+    if raw is None:
+        return None
+    try:
+        seed = json.loads(raw)["seed"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return raw if os.environ.get("PL_GLOBAL_SEED") == str(seed) else None
+
+
 def _subprocess_call(
     local_rank: int,
     global_rank: int,
@@ -817,6 +847,16 @@ def _subprocess_call(
         env_copy[WEIGHTS_ONLY_ENV] = "true" if weights_only else "false"
     env_copy[CHILD_RANK_ENV] = str(global_rank)
     env_copy[RANK_0_PID_ENV] = str(os.getpid())
+    # A `seed_everything_per_rank` call this rank made (in the task, which
+    # the child does not run), for the child to make too, with its own rank
+    # (`_pl_main.main`); without it, the child would take this rank's seed
+    # from the PL_GLOBAL_SEED it inherits. Only while that call's seed still
+    # holds: a later `seed_everything` of the user's gives every rank its
+    # seed, as Lightning does.
+    env_copy.pop(SEED_PER_RANK_ENV, None)
+    per_rank = _seed_per_rank_call()
+    if per_rank is not None:
+        env_copy[SEED_PER_RANK_ENV] = per_rank
     env_copy.pop(STAGE_ENV, None)
     if stage is not None:
         env_copy[STAGE_ENV] = stage
@@ -836,7 +876,8 @@ def _subprocess_call(
     # The job's output directory (== its working directory when chdir is on).
     # Read from the job rather than os.getcwd(): under version_base >= 1.2
     # Hydra no longer chdirs into the job dir, so the CWD may still be
-    # wherever the app was launched from.
+    # wherever the app was launched from. The child's Hydra writes there
+    # (`hydra.run.dir`), and reads the job's saved config from there.
     cwd = job.output_dir
     os_cwd = _hydra_run_dir_override(cwd)
 
@@ -905,7 +946,13 @@ def _subprocess_call(
         # A job name from `run(job_name=...)` may hold `=`, `,` or a quote.
         f"hydra.job.name={_hydra_quoted(str(job.name))}",
     ]
-    return subprocess.Popen(command, env=env_copy, cwd=cwd)
+    # Started in this rank's working directory, not the job's output dir:
+    # a relative path in the config (a dataset's root) then names the same
+    # place on every rank. They differ where Hydra does not change into the
+    # job's dir (a plain app under version_base 1.2 or later; `run()` has
+    # it do so), and there the other ranks read, or downloaded, another
+    # dir's data.
+    return subprocess.Popen(command, env=env_copy, cwd=os.getcwd())
 
 
 # A private Lightning helper mirrored from the base launcher's lifecycle:
@@ -1198,9 +1245,9 @@ class HydraDDP(_HydraReattachMixin, DDPStrategy):
     the module's state dict does not hold (an attribute the task set on rank
     0's module) is not shared: the other ranks build theirs from the config.
     A stage's `ckpt_path` (`"best"`, `"last"`, a path) is resolved on rank 0
-    and restored on every rank, so `fit(ckpt_path=...)` resumes them all (a
-    relative path that names a file on rank 0 is handed on absolute: the
-    other ranks run in the job's output dir).
+    and restored on every rank, so `fit(ckpt_path=...)` resumes them all.
+    The other ranks start in rank 0's working directory, so a relative path
+    in the config (a dataset's root) names the same place on every rank.
     It requires that Hydra saves a `config.yaml` in the job's
     output directory (``hydra.runtime.output_dir``, under ``hydra.output_subdir``)
     with the following keys/properties set::
@@ -1441,6 +1488,15 @@ class _RankObserver(threading.Thread):
                 launcher._record_failure(proc, code)
                 return True
         return False
+
+
+def _starts_ranks_from_config(trainer: Any) -> bool:
+    """Whether ``trainer``'s stages start its other ranks from the job's
+    saved config (HydraDDP or HydraFSDP on one node, over more than one
+    device): those ranks build a Trainer and module of their own and do not
+    run the task, so what the task sets on its objects stays on rank 0."""
+    launcher = getattr(getattr(trainer, "strategy", None), "launcher", None)
+    return isinstance(launcher, _HydraReattachLauncher) and launcher.num_processes > 1
 
 
 class _HydraReattachLauncher(_SubprocessScriptLauncher):

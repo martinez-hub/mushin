@@ -2691,9 +2691,9 @@ def test_a_relative_checkpoint_goes_absolute_only_where_it_exists(
 ):
     """A relative checkpoint path rank 0's stage restores, given or resolved
     ("best" under a relative `default_root_dir`), is handed to the other
-    ranks, which run in the job's output dir, made absolute where it names
-    a file that exists from rank 0's working directory, and as given where
-    it does not (a URL, a missing file: rank 0's Lightning reports it).
+    ranks made absolute where it names a file that exists from rank 0's
+    working directory, and as given where it does not (a URL, a missing
+    file: rank 0's Lightning reports it).
 
     Regression: unreleased (found in review): it went as written, so a
     child rank looked for it in the job's output dir and failed."""

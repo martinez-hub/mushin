@@ -89,8 +89,13 @@ delete it or pass `retune=True`, before any search runs.
 - **Opt-in and explicit.** Both run real training steps and mutate then reset
   trainer/model state: call them deliberately, not on by default.
 - **Tune on a single device.** The pinned device batch and recomputed
-  accumulation then apply at scale; running the finder itself under DDP is not
-  orchestrated for you.
+  accumulation then apply at scale where every rank runs the task (a SLURM
+  job of one task per GPU, torchrun); running the finder itself under DDP is
+  not orchestrated for you. On one node, `HydraDDP` and `HydraFSDP` start
+  the other ranks from the job's config, and those ranks do not run the
+  task, so both tuners refuse a Trainer of theirs over more than one device
+  with a `ValueError`: set the values the single-device run found (its
+  `BatchPin` or `LRPin`) in the multi-device run's config.
 - **Give each job of a sweep its own pin.** Without a `pin_path`, the pin goes
   under the trainer's `default_root_dir` (else its `log_dir`, else the working
   directory). In a job of a sweep that is the job's own directory, unless the

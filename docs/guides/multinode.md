@@ -84,6 +84,12 @@ from mushin import seed_everything_per_rank
 seed_everything_per_rank(1234)  # each rank: 1234 + global_rank
 ```
 
+Call it in the task, or where every rank runs (a callback's `setup`). On a
+single node, `HydraDDP` and `HydraFSDP` start the other ranks from the job's
+config, and those ranks do not run the task: each makes the task's call
+itself, with its own rank, unless a later `seed_everything` replaced the
+seed the call set (every rank then takes that one seed).
+
 Each rank draws from a seed of its own, so a run on another number of GPUs (a
 64-GPU run against a 1-GPU one) draws differently and does not reproduce it.
 
@@ -151,9 +157,12 @@ Two multi-rank cautions:
   when the task raises on any rank, or a rank dies, under either `on_error`.
 - Every rank's `mushin_resume` holds the same `attempt`, `is_resume` and
   `last_ckpt`: the ones rank 0 decided and recorded in the cell's 'running'
-  record, which the other ranks take. A rank that cannot find the checkpoint
-  rank 0 resumes from raises rather than start from another point. A SLURM
-  requeue, which keeps the job's id, is a new attempt (`SLURM_RESTART_COUNT`).
+  record, which the other ranks take. A rank that reaches the cell before
+  rank 0 has recorded them waits for that record, for up to ten minutes,
+  then raises rather than decide on its own. A rank that cannot find the
+  checkpoint rank 0 resumes from raises rather than start from another
+  point. A SLURM requeue, which keeps the job's id, is a new attempt
+  (`SLURM_RESTART_COUNT`).
 
 ## Runbook (manual check)
 

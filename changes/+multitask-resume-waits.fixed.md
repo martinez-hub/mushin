@@ -1,0 +1,1 @@
+In a job of several tasks, a task that reaches its cell before the first task has recorded the resume context waits for that record and takes it, where it could resume from a checkpoint another config left in the cell while the first task started afresh.

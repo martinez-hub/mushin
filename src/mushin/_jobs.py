@@ -932,7 +932,8 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
 # The states of a job that has ended (SLURM's JOB STATE CODES). Any other,
 # a state this list does not know included, counts as not ended. PREEMPTED is
 # not here: SLURM may requeue such a job, and cancelling one that did end is
-# harmless (scancel's "already completed" is tolerated).
+# harmless (scancel's "already completed" is tolerated). A waiting driver and
+# `collect` ask the controller about one (`slurm_ended`).
 _ENDED = frozenset(
     {
         "BOOT_FAIL",
@@ -952,6 +953,39 @@ _ENDED = frozenset(
 # `ArrayJobId=` is not `JobId=`.
 _JOB_LINE = re.compile(r"(?:^|\s)JobId=\S")
 _STATE = re.compile(r"(?:^|\s)JobState=(\S+)")
+
+
+def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
+    """Whether SLURM job ``job_id``, which accounting (``sacct``) reports in
+    ``state``, has ended for good: what mushin's submitit launcher waits
+    for before it records a cell whose job gave no result, and `collect`
+    before it collects a run.
+
+    A state in `_ENDED` has (``CANCELLED by <uid>`` reads as CANCELLED). So
+    has PREEMPTED, once the controller says so too, or no longer lists the
+    job: accounting reports PREEMPTED for a job ended by preemption, and,
+    until the requeued run's record is written, for one SLURM requeues,
+    which the controller shows as COMPLETING, REQUEUED or PENDING instead.
+    ``scontrol`` is asked, as `cancel` asks it (`_ask`); where it cannot be
+    (not found here, no answer, or a job sent to other clusters, which plain
+    scontrol does not see), the job has not ended. Every other state has not
+    either: one SLURM resumes or runs the job again from (SUSPENDED,
+    REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one this does not know,
+    though submitit's own ``done()`` takes most of them for an end."""
+    words = state.split()
+    word = words[0].upper() if words else "UNKNOWN"
+    if word in _ENDED:
+        return True
+    if word != "PREEMPTED" or clusters is not None:
+        return False
+    scontrol = _which("scontrol")
+    if scontrol is None:
+        return False
+    kind, lines = _ask(scontrol, job_id)
+    if kind == "gone":
+        return True
+    ended = _ENDED | {"PREEMPTED"}
+    return kind == "shown" and all(_STATE.search(line)[1] in ended for line in lines)
 
 
 def _ask(scontrol: str, array: str) -> tuple[str, Any]:

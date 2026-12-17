@@ -512,9 +512,9 @@ def task_restores_checkpoints(cfg: Any):
         # A Trainer of its own that resumes the fit from its first epoch.
         "resume-fit": [("fit", "fresh", dict(ckpt_path=first), first)],
         # With `default_root_dir="runs"`, relative to this rank's working
-        # directory, which is not the job's output dir the other ranks run
-        # in (these jobs do not chdir): "best" resolves to a relative path,
-        # and a relative one is given.
+        # directory, which is not the job's output dir (these jobs do not
+        # chdir): "best" resolves to a relative path, and a relative one is
+        # given.
         "relative-best": [
             ("test", "fitted", dict(ckpt_path="best"), saved.best_model_path)
         ],
@@ -570,7 +570,7 @@ def test_every_rank_restores_the_checkpoint_its_stage_names(pattern):
     A relative path (given, or "best" under a relative `default_root_dir`)
     names the file it names on rank 0, in a job that does not change into
     its output dir: rank 0 makes it absolute. Regression: unreleased (found
-    in review): the other ranks, which run in the output dir, could not
+    in review): the other ranks, which then ran in the output dir, could not
     find it, and rank 0 failed on a closed peer."""
     from pytorch_lightning.callbacks import ModelCheckpoint
 
@@ -729,8 +729,8 @@ def test_a_child_slow_to_its_closing_wait_still_ends_the_stage(delay):
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_a_child_rank_imports_a_module_found_on_rank_0s_path(tmp_path, monkeypatch):
     """A module rank 0 imports from its own sys.path (a file next to the
-    user's script, not installed) is imported by the child ranks too, which
-    run in the job's output dir: they get rank 0's sys.path.
+    user's script, not installed) is imported by the child ranks too, each
+    a Python of its own: they get rank 0's sys.path.
 
     Regression: unreleased (found in review): the child could not import
     it, failed before it joined the process group, and rank 0 waited in
@@ -965,6 +965,83 @@ def test_a_stages_end_hooks_run_on_every_rank_in_its_group(hook):
             assert (out / f"teardown_rank{rank}.done").read_text(
                 encoding="utf-8"
             ) == "fit"
+
+
+def task_seeds_then_fits(cfg: Any):
+    """`seed_everything_per_rank(cfg.base)` in the task (on rank 0 alone,
+    under HydraDDP on one node) where ``cfg.base`` is set, then a fit."""
+    from mushin.lightning import seed_everything_per_rank
+
+    if cfg.base is not None:
+        seed_everything_per_rank(cfg.base)
+    return task_fits(cfg)
+
+
+@pytest.mark.usefixtures("cleandir")
+@pytest.mark.filterwarnings("ignore::UserWarning")
+@pytest.mark.parametrize(
+    "where",
+    [
+        "task",
+        # In a callback's `setup`, which every rank runs, in an interactive
+        # SLURM shell (`srun --pty bash`): Lightning does not take it for a
+        # SLURM job, so HydraDDP starts the other rank, which inherits
+        # SLURM_PROCID=0.
+        "setup-in-a-slurm-shell",
+    ],
+)
+def test_seed_everything_per_rank_seeds_each_rank_by_its_own_rank(monkeypatch, where):
+    """``seed_everything_per_rank(base)`` seeds each rank with ``base`` plus
+    its global rank, called in the task (which the rank HydraDDP starts
+    does not run) or in a callback's `setup`; each rank records its seed in
+    the working directory, which is the same on both.
+
+    Regression: found in an audit of the launchers: called in the task, it
+    seeded rank 0 alone, and rank 1 took rank 0's seed from the
+    ``PL_GLOBAL_SEED`` it inherits; in the SLURM shell, rank 1 read its
+    rank from the ``SLURM_PROCID=0`` it inherits. Both ranks drew one
+    random stream (dropout, augmentation)."""
+    import json
+
+    from _ddp_tasks import RecordsItsSeed
+
+    in_task = where == "task"
+    if not in_task:
+        monkeypatch.setenv("SLURM_PROCID", "0")
+    # Lightning's seed_everything exports these, and mushin the call; set
+    # through monkeypatch first, they are put back after the test.
+    for name in ("PL_GLOBAL_SEED", "PL_SEED_WORKERS", "MUSHIN_SEED_PER_RANK"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    Config = make_config(
+        trainer=_rank_trainer(
+            [builds(RecordsItsSeed, base=None if in_task else 1234)],
+            timeout=FORMS_WITHIN,
+            max_epochs=1,
+            fast_dev_run=True,
+        ),
+        module=builds(SimpleLightningModule),
+        base=1234 if in_task else None,
+    )
+    job = launch(
+        Config, task_seeds_then_fits, **version_base_kwargs(VERSION_BASE_DEFAULT)
+    )
+    assert job.return_value == [0]
+    out = _output_dir(job)
+    seen = {
+        rank: json.loads((out / f"seed_rank{rank}.json").read_text(encoding="utf-8"))
+        for rank in (0, 1)
+    }
+    assert [seen[rank]["seed"] for rank in (0, 1)] == [1234, 1235]
+    assert Path(seen[1]["cwd"]).resolve() == Path(seen[0]["cwd"]).resolve()
+    recorded = {
+        path.name: json.loads(path.read_text(encoding="utf-8"))
+        for path in Path(seen[0]["cwd"]).glob("mushin_seed*.json")
+    }
+    assert recorded == {
+        "mushin_seed.json": {"seed": 1234, "rank": 0},
+        "mushin_seed_rank1.json": {"seed": 1235, "rank": 1},
+    }
 
 
 @pytest.mark.usefixtures("cleandir")

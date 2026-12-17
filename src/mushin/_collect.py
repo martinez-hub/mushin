@@ -457,15 +457,16 @@ def _refuse_missing(root: Path, launches, multirun_cfg) -> None:
 def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
     """Raise unless every job of ``launches`` has ended, writing nothing:
     `_wait` would record a cell whose job still runs as dead. A SLURM job
-    has ended once each of its tasks wrote its result or SLURM's accounting
-    gives an end state (`_jobs._ENDED`; submitit's own test also takes, for
-    one, SUSPENDED and other states a job resumes from); a local job, once
-    its process is no longer running, which only its host can tell. Counted
-    per job (``rebuilt``, one per job): a job of several cells
-    (``cells_per_job``, #348) is one job however many cells name it."""
+    has ended once each of its tasks wrote its result or SLURM says it has
+    (`_jobs.slurm_ended`: an end state in its accounting, or PREEMPTED with
+    no requeue; submitit's own test also takes, for one, SUSPENDED and
+    other states a job resumes from), the rule a waiting driver waits by;
+    a local job, once its process is no longer running, which only its host
+    can tell. Counted per job (``rebuilt``, one per job): a job of several
+    cells (``cells_per_job``, #348) is one job however many cells name it."""
     from collections import Counter
 
-    from ._jobs import _ENDED, _local_state
+    from ._jobs import _local_state
 
     states: Counter = Counter()
     hosts = set()
@@ -483,9 +484,8 @@ def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
                 states["RUNNING"] += len(jobs)
             continue
         for state in plugin.slurm_states(jobs):
-            word = state.split()[0] if state.split() else "UNKNOWN"
-            if state != "ENDED" and word not in _ENDED:
-                states[word] += 1
+            if state != "ENDED":
+                states[state.split()[0] if state.split() else "UNKNOWN"] += 1
     if hosts:
         raise RuntimeError(
             f"mushin.collect: this run's submitit_local jobs ran on {sorted(hosts)}, "

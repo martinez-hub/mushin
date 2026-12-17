@@ -119,6 +119,30 @@ class WriteOnPredictEnd(Callback):
         )
 
 
+class RecordsItsSeed(Callback):
+    """Calls ``seed_everything_per_rank(base)`` in its ``setup``, which every
+    rank runs, where ``base`` is given; then records, as training starts,
+    the seed this rank's torch draws from and the rank's working directory
+    (``seed_rank{rank}.json`` in the job's dir)."""
+
+    def __init__(self, base: int | None = None):
+        self.base = base
+
+    def setup(self, trainer, pl_module, stage):
+        if self.base is not None:
+            from mushin.lightning import seed_everything_per_rank
+
+            seed_everything_per_rank(self.base)
+
+    def on_train_start(self, trainer, pl_module):
+        import json
+        import os
+
+        path = _job_dir() / f"seed_rank{trainer.global_rank}.json"
+        record = dict(seed=torch.initial_seed(), cwd=os.getcwd())
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+
 class GatherOnFitEnd(Callback):
     """A global value gathered across ranks once the fit ends, as plain DDP
     allows (``gathered_rank{rank}.txt``)."""
@@ -275,8 +299,7 @@ class SlowClosingWaitInChild(SimpleLightningModule):
 
 class FailsToBuildInChild(SimpleLightningModule):
     """Raises as a child rank builds it, before that rank joins the process
-    group (a relative path the child, which runs in the job's output dir,
-    cannot find, say)."""
+    group (a file the child cannot find, say)."""
 
     def __init__(self):
         super().__init__()

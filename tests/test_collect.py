@@ -28,7 +28,7 @@ import pytest
 from hydra_zen import make_config
 
 import mushin
-from _scheduler import fail_closed
+from _scheduler import PURGED, fail_closed, fake_slurm, job, shown
 from mushin import _jobs, multirun
 from mushin.workflows import (
     MultiRunMetricsWorkflow,
@@ -48,7 +48,9 @@ needs_launchers = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _no_scheduler(monkeypatch):
-    # Collect asks SLURM through submitit's sacct reader, never `_jobs._run`.
+    # Collect asks SLURM through submitit's sacct reader, and `_jobs._run`
+    # only about a job sacct says is PREEMPTED (`_jobs.slurm_ended`), which
+    # the tests of that state set up (`fake_slurm`).
     fail_closed(monkeypatch)
 
 
@@ -363,12 +365,12 @@ def sacct(monkeypatch):
 
 @needs_launchers
 @pytest.mark.parametrize(
-    "state", ["PENDING", "RUNNING", "PREEMPTED", "REQUEUED", "SUSPENDED"]
+    "state", ["PENDING", "RUNNING", "REQUEUED", "SUSPENDED", "REQUEUE_HOLD"]
 )
 def test_collect_refuses_while_a_slurm_job_has_not_ended(tmp_path, sacct, state):
     """SUSPENDED is not an end, though submitit's own `done()` takes it
     for one: collect counts only SLURM's end states, so it never records
-    a live job's cell."""
+    a live job's cell. (PREEMPTED: the tests below.)"""
     wd = tmp_path / "s"
     path = _detached(wd, [(0, "100_0"), (1, "100_1")])
     sacct.update({"100_0": "COMPLETED", "100_1": state})
@@ -424,6 +426,187 @@ def test_collect_counts_a_job_of_several_cells_once(tmp_path, sacct):
     (launch,), _ = _jobs.read_launches(wd)
     jobs = _plugin().rebuild_jobs(launch)
     assert [str(job.job_id) for job in jobs] == ["100_0", "100_1"]
+
+
+# A job sacct says is PREEMPTED was ended by preemption, or is being requeued
+# (sacct shows the preempted run until the requeued one's record is written):
+# the controller, asked, tells them apart. What `scontrol` answers, and
+# whether the job has ended by it.
+_PREEMPTED_ANSWERS = {
+    "ended by preemption": ("PREEMPTED", True),
+    "requeued": ("PENDING", False),
+    "being requeued": ("REQUEUED", False),
+    "completing its requeue": ("COMPLETING", False),
+    "forgotten by the controller": (PURGED, True),
+    "no answer from scontrol": (subprocess.TimeoutExpired(["scontrol"], 10), False),
+}
+
+
+def _answer(answer, folder: str):
+    """``answer`` from `_PREEMPTED_ANSWERS` as `_scheduler.Scheduler` holds
+    it for job 100_1: scontrol's line for the job in that state, or the
+    exit or error given as it is."""
+    if isinstance(answer, str):
+        return shown(job(answer, folder, job="100", task=1))
+    return answer
+
+
+@pytest.mark.parametrize("case", list(_PREEMPTED_ANSWERS))
+def test_a_preempted_slurm_job_has_ended_once_the_controller_says_so(
+    tmp_path, monkeypatch, case
+):
+    """A PREEMPTED job has ended only once the controller says so too
+    (PREEMPTED there, or no longer listed): one it shows as requeued, or
+    one it gives no answer about, has not. Every other state is SLURM's
+    end state or not by `_jobs._ENDED` alone, with no question asked.
+
+    Regression: found in an audit of the launchers: PREEMPTED was
+    never taken as an end, so a waiting driver waited on a job ended by
+    preemption forever, and collect refused its run for good."""
+    answer, ended = _PREEMPTED_ANSWERS[case]
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_1"] = _answer(answer, str(tmp_path / ".submitit"))
+    assert _jobs.slurm_ended("PREEMPTED", "100_1") is ended
+    assert slurm.asked == ["100_1"]
+    # A job sent to other clusters, which plain scontrol does not see, is
+    # not asked about.
+    assert _jobs.slurm_ended("PREEMPTED", "100_1", "other") is False
+    for state, end in [("COMPLETED", True), ("CANCELLED by 1000", True)] + [
+        (s, False) for s in ("SUSPENDED", "REQUEUED", "RUNNING", "", "UNKNOWN")
+    ]:
+        assert _jobs.slurm_ended(state, "100_1") is end, state
+    assert slurm.asked == ["100_1"]
+
+
+def test_a_preempted_slurm_job_has_not_ended_where_scontrol_is_not_found(
+    monkeypatch,
+):
+    monkeypatch.setattr(_jobs, "_which", lambda name: None)
+    assert _jobs.slurm_ended("PREEMPTED", "100_1") is False
+
+
+@needs_launchers
+@pytest.mark.parametrize("case", ["ended by preemption", "requeued"])
+def test_collect_takes_a_preempted_job_as_the_controller_does(
+    tmp_path, sacct, monkeypatch, case
+):
+    """A job sacct says is PREEMPTED and the controller shows as such has
+    ended: collect goes on to its submission file (not written here). One
+    the controller shows as requeued has not, and collect refuses."""
+    answer, ended = _PREEMPTED_ANSWERS[case]
+    wd = tmp_path / "s"
+    path = _detached(wd, [(0, "100_0"), (1, "100_1")])
+    sacct.update({"100_0": "COMPLETED", "100_1": "PREEMPTED"})
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_1"] = _answer(answer, str(wd / ".submitit"))
+    with pytest.raises(RuntimeError) as caught:
+        mushin.collect(wd)
+    if ended:
+        assert "_submitted.pkl" in str(caught.value)
+    else:
+        assert "1 of 2 jobs (PREEMPTED: 1)" in str(caught.value)
+    assert slurm.asked == ["100_1"]
+    assert path.exists() and _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
+
+
+class _Waits:
+    """What `_wait` reads of mushin's runner."""
+
+    _mushin_collects_dead_jobs = True
+
+
+def _submitted_slurm_job(tmp_path, monkeypatch):
+    """A SLURM job of one cell, as the waiting driver's `_submit` returns it
+    (submitit's executor stood in for, its job submitit's own), with the
+    launcher, whose `_dead_return` notes each cell it is called for."""
+    import submitit
+    from omegaconf import OmegaConf
+    from submitit.slurm.slurm import SlurmJob
+
+    from hydra_plugins.mushin_submitit.launcher import MushinSlurmLauncher
+
+    folder = tmp_path / ".submitit" / "%j"
+
+    class Executor:
+        def __init__(self, cluster, **kwargs):
+            self.cluster = cluster
+
+        def update_parameters(self, **kwargs):
+            pass
+
+        def map_array(self, fn, *args):
+            job = SlurmJob(folder=folder, job_id="100_0")
+            job.paths.folder.mkdir(parents=True)  # as submitit makes it
+            return [job]
+
+    monkeypatch.setattr(submitit, "AutoExecutor", Executor)
+    launcher = MushinSlurmLauncher(submitit_folder=str(folder), timeout_min=1)
+    launcher.config = OmegaConf.create({"hydra": {"sweep": {"dir": str(tmp_path)}}})
+    launcher.task_function = _Waits()
+    dead: list = []
+    launcher._dead_return = lambda job, overrides, num, exc: (
+        dead.append((num, type(exc).__name__)) or "dead"
+    )
+    jobs, params = launcher._submit([["lr=0.1"]], 0)
+    return launcher, jobs, params, dead
+
+
+def _waited(launcher, jobs, params):
+    """`launcher._wait` on ``jobs``, in a thread: its returns, once it has
+    returned, in the list returned with the thread."""
+    import threading
+
+    out: list = []
+    thread = threading.Thread(
+        target=lambda: out.append(launcher._wait(jobs, params)), daemon=True
+    )
+    thread.start()
+    return thread, out
+
+
+@needs_launchers
+@pytest.mark.parametrize("state", ["SUSPENDED", "RESIZING"])
+def test_a_waiting_driver_waits_on_a_job_slurm_has_paused(
+    tmp_path, sacct, monkeypatch, state
+):
+    """A job SLURM suspends (gang scheduling, suspend preemption), or
+    resizes, has not ended, though submitit's own `done()` takes it for an
+    end: the driver waits on it, as collect does, and its sacct reader keeps
+    asking about it, so it sees the job end once it does.
+
+    Regression: found in an audit of the launchers: the driver
+    recorded such a job's cell failed (and forgot its launch) while the job
+    was paused, and the job then resumed and wrote the cell."""
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    sacct["100_0"] = state
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(3)
+    assert thread.is_alive() and dead == []
+    # It resumes, and ends with no result (killed, say).
+    sacct["100_0"] = "OUT_OF_MEMORY"
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
+
+
+@needs_launchers
+def test_a_waiting_driver_records_a_job_ended_by_preemption(
+    tmp_path, sacct, monkeypatch
+):
+    """A job ended by preemption, which SLURM did not requeue, has ended:
+    the driver records its cell as a job that gave no result.
+
+    Regression: found in an audit of the launchers: the driver waited
+    on it forever."""
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    sacct["100_0"] = "PREEMPTED"
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_0"] = _answer("PREEMPTED", str(tmp_path / ".submitit"))
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
+    assert slurm.asked == ["100_0"]  # once per sacct answer, not per poll
 
 
 # A stand-in for submitit's local controller, as in tests/test_guard.py: its

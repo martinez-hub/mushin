@@ -572,6 +572,77 @@ def _patch_lr_find(monkeypatch, suggestion, counter=None):
     monkeypatch.setattr(Tuner, "lr_find", fake)
 
 
+def _ranks_trainer(strategy: str, devices: int):
+    import pytorch_lightning as pl
+
+    from mushin.lightning import HydraDDP, HydraFSDP
+
+    return pl.Trainer(
+        accelerator="cpu",
+        devices=devices,
+        strategy={"HydraDDP": HydraDDP, "HydraFSDP": HydraFSDP}[strategy](),
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+    )
+
+
+class _Tunable:
+    """What both tuners set: a learning rate and a batch size."""
+
+    def __init__(self):
+        self.lr = 0.1
+        self.batch_size = 2
+
+
+@pytest.mark.parametrize("strategy", ["HydraDDP", "HydraFSDP"])
+@pytest.mark.parametrize("tuner", ["batch", "lr"])
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_tuner_refuses_a_trainer_whose_other_ranks_are_built_from_config(
+    monkeypatch, tmp_path, strategy, tuner, pinned
+):
+    """On one node, HydraDDP and HydraFSDP start the other ranks from the
+    job's config, and those ranks do not run the task: a tuner given such a
+    Trainer over two devices refuses it, saying what to do, before it
+    searches, reads or writes a pin, or sets anything; whether a pin exists
+    or not. Over one device it tunes as on any Trainer.
+
+    Regression: found in an audit of the launchers: the tuned values were
+    set on rank 0's objects alone, the other rank trained with its config's,
+    and the fit hung in a collective until the strategy's ``timeout``."""
+    from mushin._tuning import tune_batch_size, tune_learning_rate
+
+    monkeypatch.delenv("LOCAL_RANK", raising=False)  # no external launcher
+    _patch_scale(monkeypatch, 128)
+    _patch_lr_find(monkeypatch, 0.05)
+    pin_path = tmp_path / "pin.yaml"
+    if pinned:
+        record = (
+            "found_max_device_batch: 128" if tuner == "batch" else "learning_rate: 0.5"
+        )
+        pin_path.write_text(record + "\n", encoding="utf-8")
+    before = pin_path.read_bytes() if pinned else None
+
+    def tune(trainer, owner):
+        if tuner == "batch":
+            return tune_batch_size(
+                trainer, owner, None, effective_batch_size=256, pin_path=pin_path
+            )
+        return tune_learning_rate(trainer, owner, None, pin_path=pin_path)
+
+    trainer, owner = _ranks_trainer(strategy, devices=2), _Tunable()
+    accumulate = trainer.accumulate_grad_batches
+    with pytest.raises(ValueError, match=r"devices=1.*config of the multi-device"):
+        tune(trainer, owner)
+    assert (owner.lr, owner.batch_size) == (0.1, 2)
+    assert trainer.accumulate_grad_batches == accumulate
+    assert (pin_path.read_bytes() if pin_path.exists() else None) == before
+
+    single = _Tunable()
+    tune(_ranks_trainer(strategy, devices=1), single)
+    assert (single.lr, single.batch_size) != (0.1, 2)
+
+
 def test_lr_sets_attr_and_writes_pin(monkeypatch, tmp_path):
     from mushin._tuning import tune_learning_rate
 

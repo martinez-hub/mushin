@@ -5598,10 +5598,9 @@ class _TaskRunner:
         several = self._multi_rank_world()
         first = not several or _task_rank() == 0
         restart = restart_count()
+        job_record = _submitit_job_record(job_id)
         write_status = (
-            self._status_writer(
-                chash, job_num, choices, job_id, _submitit_job_record(job_id), restart
-            )
+            self._status_writer(chash, job_num, choices, job_id, job_record, restart)
             if first
             else _no_record
         )
@@ -5690,13 +5689,15 @@ class _TaskRunner:
             # The prior sidecar (attempt, is_resume) is read before the write
             # below replaces it. In a job of several tasks, the first decides
             # the attempt's context and records it with 'running'; the others
-            # take it from that record, or compute the same from the prior
-            # one it replaces, when they read first.
+            # wait for that record and take the context from it. Only the
+            # tasks of a submitit job share this runner, so its run id: a
+            # sweep driver that torchrun or srun starts once per rank has a
+            # run id of its own in each, and no record of its attempt comes.
             rc = build_resume_context(
                 cwd,
                 combo,
                 adopt=None
-                if first
+                if first or job_record is None
                 else attempt_identity(
                     run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
                 ),

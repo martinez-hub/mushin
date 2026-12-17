@@ -329,6 +329,15 @@ def test_the_workflows_guide_quotes_the_yaml_limits():
     assert f"more than {YAML_MAX_NESTING:,} levels deep" in guide
 
 
+def test_the_multinode_guide_quotes_how_long_a_rank_waits_for_rank_0s_record():
+    from mushin._resume import ADOPT_WAIT_SECONDS
+
+    text = (ROOT / "docs" / "guides" / "multinode.md").read_text(encoding="utf-8")
+    guide = " ".join(text.split())
+    assert ADOPT_WAIT_SECONDS == 10 * 60
+    assert "waits for that record, for up to ten minutes," in guide
+
+
 def test_the_workflows_guide_quotes_how_many_group_combinations_run_composes():
     from mushin.workflows import _HELD_COMPOSES
 

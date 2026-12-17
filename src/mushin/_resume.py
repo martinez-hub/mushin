@@ -14,6 +14,7 @@ import itertools
 import json
 import re
 import sys
+import time
 import weakref as _weakref
 from dataclasses import dataclass
 from pathlib import Path
@@ -6037,6 +6038,43 @@ def _of_attempt(record: dict, identity: dict) -> bool:
     )
 
 
+#: How long a task of a job of several, other than its first, waits for the
+#: first task's record of their attempt (`build_resume_context`), in
+#: seconds. The tasks start together, and the first writes the record before
+#: its ``pre_task``, so this bounds only a first task slow to reach the cell
+#: (a node slow to start it, a shared filesystem slow to show its write) or
+#: one that failed before it.
+ADOPT_WAIT_SECONDS = 600.0
+
+
+def _pause(seconds: float) -> None:
+    """Sleep between two reads of a cell's record (`_record_of_attempt`)."""
+    time.sleep(seconds)
+
+
+def _record_of_attempt(cell_dir: Path, identity: dict[str, Any]) -> dict:
+    """The record of the attempt ``identity`` names in ``cell_dir``, once the
+    attempt's first task has written it, read again until it is there for
+    `ADOPT_WAIT_SECONDS`. Raises TimeoutError, naming the record, when it is
+    not there by then: this task cannot take the context the first decided."""
+    deadline = time.monotonic() + ADOPT_WAIT_SECONDS
+    pause = 0.05
+    while True:
+        record = read_cell_status(cell_dir)
+        if record is not None and _of_attempt(record, identity):
+            return record
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"{cell_dir / STATUS_FILE}: the first task of this job (global "
+                "rank 0) has not recorded the resume context it decided for "
+                f"this attempt within {ADOPT_WAIT_SECONDS:g} s, so this task "
+                "cannot take the same one; the first task's log says whether "
+                "it failed before it reached the cell."
+            )
+        _pause(pause)
+        pause = min(pause * 2, 1.0)
+
+
 def build_resume_context(
     cell_dir, combo: dict[str, Any], *, adopt: dict[str, Any] | None = None
 ) -> ResumeContext:
@@ -6051,20 +6089,24 @@ def build_resume_context(
     combo cannot distinguish cells.)
 
     ``adopt`` is, for a task of a job of several other than its first, the
-    attempt's identity (`attempt_identity`). A record of that attempt is the
-    first task's, which decided the attempt's context and recorded it: its
-    ``attempt``, ``is_resume`` and ``last_ckpt`` are taken as they are (a
-    'completed' one too: it is still this attempt's, never a prior one), so
-    every task of the job gets one context. Any other record is the prior
-    attempt's, the one the first task decided from (it replaces that single
-    record with its own), and the context is computed from it as the first
-    task computes it. Raises when a record of the attempt lacks the context
-    or names a checkpoint that is not there: the tasks would then resume
-    from different points."""
+    attempt's identity (`attempt_identity`). The first task decides the
+    attempt's context and records it, with 'running', before its
+    ``pre_task``; such a task waits for that record (`_record_of_attempt`)
+    and takes its ``attempt``, ``is_resume`` and ``last_ckpt`` as they are
+    (a 'completed' one too: it is still this attempt's, never a prior one),
+    so every task of the job gets one context. It does not decide from the
+    prior record itself: the first task's record marks the checkpoints of
+    another config or task code there as foreign (`_foreign_mark`), and the
+    tasks look for the checkpoint again after ``pre_task``, so a task that
+    decided before that record was written resumed from a checkpoint the
+    first task did not. Raises TimeoutError when the record does not come,
+    and ValueError or FileNotFoundError when it lacks the context or names
+    a checkpoint that is not there: the tasks would then resume from
+    different points."""
     cell_dir = Path(cell_dir)
+    if adopt is not None:
+        return _adopted_context(cell_dir, _record_of_attempt(cell_dir, adopt))
     prior = read_cell_status(cell_dir)
-    if adopt is not None and prior is not None and _of_attempt(prior, adopt):
-        return _adopted_context(cell_dir, prior)
     matches = prior is not None and same_cell(prior.get("combo"), combo)
     last = discover_last_ckpt(cell_dir) if matches else None
     attempt = attempt_of(prior.get("attempt")) + 1 if matches else 1
