@@ -934,6 +934,21 @@ def test_echo_survives_a_stream_whose_encoding_is_wider_than_its_sink():
     assert raw.getvalue() == b"\\u03b1_score\n"
 
 
+@pytest.mark.parametrize("encoding", ["iso2022_jp", "iso2022_kr"])
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_echo_survives_a_stateful_encoding(encoding, errors):
+    """An ISO-2022 codec reads ESC as the start of a shift sequence: an
+    escape followed by an ESC (an ANSI colour code in a metric name) did not
+    decode back, and `echo` raised UnicodeDecodeError. Regression: found in
+    an invariant audit."""
+    raw, stream = _stream(encoding, errors=errors)
+    text = "\u00e9\x1b"
+    assert for_console(text, stream) == "\\xe9\x1b"
+    echo(text, file=stream)
+    stream.flush()
+    assert raw.getvalue() == b"\\xe9\x1b\n"
+
+
 def test_echo_without_stdout_is_a_no_op(monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(sys, "stdout", None)  # pythonw.exe has no console

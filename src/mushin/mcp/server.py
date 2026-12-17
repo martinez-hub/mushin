@@ -699,7 +699,13 @@ def _one_per_cell(hydra_dirs: list[Path], rootp: Path | None, sweep_of) -> list[
             )
     left_out = set()
     for (sweep_dir, _), run_dirs in groups.items():
-        kept = one_dir_per_cell(sweep_dir, run_dirs, records=records)
+        # The manifest names the dir read for a cell two dirs hold; one a
+        # symlink leads out of --root is not read, as no other file is,
+        # and the dir is then chosen as for a sweep without one.
+        unread = {}
+        if not _within_root(sweep_dir / MANIFEST_FILE, rootp):
+            unread["manifest"] = Manifest(sweep_dir, [])
+        kept = one_dir_per_cell(sweep_dir, run_dirs, records=records, **unread)
         left_out.update(set(run_dirs) - set(kept))
     served = [h for h in hydra_dirs if h.parent not in left_out]
     return sorted(served, key=lambda h: _job_sort_key(h, rootp))
@@ -970,6 +976,11 @@ def _get_failures(path: str | Path, root: str | Path | None = None) -> dict:
         unreadable[cell_name(p, d)] = (
             f"{_reached_outside_root(names)}: whether its cell failed is not known"
         )
+    # The scan read neither the sweep's multirun.yaml nor its manifest
+    # through a symlink out of --root: it scoped the sweep without them.
+    record = multirun_path(p)
+    if not _within_root(record, rootp) and record.exists():
+        unreadable[record.relative_to(p).as_posix()] = _OUTSIDE_ROOT
     manifest = Manifest(p, [])
     mf = p / MANIFEST_FILE
     if not _within_root(mf, rootp):

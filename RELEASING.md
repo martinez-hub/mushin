@@ -30,7 +30,9 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
    - sets `version:` and `date-released:` in `CITATION.cff` and the `version`
      and `year` of the README BibTeX block, which are what researchers cite;
    - points the `[Unreleased]` link at the bottom of `CHANGELOG.md` at the new
-     version and adds the new version's link.
+     version and adds the new version's link;
+   - sets `__version__` in `src/mushin/__init__.py`, which each run's
+     provenance records as the version of the code that ran.
 
    `tests/test_release_metadata.py` fails until all of these name the new
    version.

@@ -23,6 +23,13 @@ AI coding agents: run ``python -m mushin guide`` for a usage guide matching this
 version.
 """
 
+# The version of this code, which `scripts/release.py` sets with
+# pyproject.toml's (tests/test_release_metadata.py). Provenance records it,
+# not the installed distribution's metadata, which describes the install and
+# not the code imported: an editable install made before a version bump, or a
+# checkout on PYTHONPATH over an older install, reads as the older version.
+__version__ = "0.22.1"
+
 import importlib
 from typing import TYPE_CHECKING
 

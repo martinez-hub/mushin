@@ -72,13 +72,15 @@ class _Latest:
     started: float | None = None
 
 
-def _latest_run(root: Path, stacklevel: int) -> _Latest:
+def _latest_run(root: Path, stacklevel: int, within=None) -> _Latest:
     """``root/multirun.yaml``'s `_Latest`. No file names no run (a dir of
     hand-written cells, or a run killed before its sweeper wrote the file).
     One that cannot be read names none either, with a warning, placed
     ``stacklevel`` frames up from here (at the view's caller): the views
     then scope the dir as a sweep from before runs were named, and ``show``
-    prints no progress line."""
+    prints no progress line. One that ``within`` fails (`_scan`'s, the MCP
+    server's ``--root``, which a symlink must not lead out of) is not read,
+    and names none, with no warning: the server says so itself."""
     from omegaconf import OmegaConf
 
     from ._console import warn_best_effort
@@ -87,6 +89,8 @@ def _latest_run(root: Path, stacklevel: int) -> _Latest:
     from ._hydra_yaml import hydra_run_stamp
 
     path = multirun_path(root)
+    if within is not None and not within(path):
+        return _Latest()
     try:
         started = path.stat().st_mtime
         cfg = load_from_yaml(path)
@@ -214,7 +218,9 @@ def _scan(
     ``within``, when given, is a test of a path (the MCP server's
     ``--root``, which a symlink must not lead out of): a dir it fails, or
     whose record, metrics file or Hydra snapshot it fails, is not read, and
-    is left out as a dir that holds no cell. ``outside``, when given,
+    is left out as a dir that holds no cell; a multirun.yaml or manifest it
+    fails is not read either, and the sweep is scoped as one without it
+    (the server names such a file itself). ``outside``, when given,
     collects each such dir with the files ``within`` failed (the dir itself
     among them, when it did), so the server can say which cells it did not
     judge, and why.
@@ -245,9 +251,10 @@ def _scan(
     if not root.is_dir():
         raise FileNotFoundError(f"sweep directory not found: {root}")
     if latest is None:
-        latest = _latest_run(root, stacklevel + 1)
-    # Read once, for its time and for the cells only it calls failed; not
-    # through a symlink out of ``within``, as no other file is.
+        latest = _latest_run(root, stacklevel + 1, within)
+    # Read once, for its time, for the cells only it calls failed and for
+    # the dirs it lists (`latest_run_dirs`, which is handed it); not through
+    # a symlink out of ``within``, as no other file is.
     if within is None or within(root / MANIFEST_FILE):
         manifest = Manifest.load_or_new(root, [])
     else:
@@ -279,6 +286,7 @@ def _scan(
             output_subdir=latest.output_subdir,
             run_id=latest.run_id,
             multirun_cfg=latest.cfg,  # read once: not again, nor warned twice
+            manifest=manifest,
         )
     )
     cells: list[dict] = []

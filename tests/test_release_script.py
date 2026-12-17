@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT
 """The release script's edits, run against the repository's real files.
 
-`scripts/release.py` rewrites CITATION.cff, the README's BibTeX block and the
-CHANGELOG.md footer for the Prepare release workflow, and cuts the GitHub
-Release notes out of CHANGELOG.md for the Tag and release workflow. Each edit
-is a regex over a file someone may reformat by hand, so these tests run them
-on the files as they are now: a change that would make a release edit the
-wrong line, or nothing, fails here instead of in the release.
+`scripts/release.py` rewrites CITATION.cff, the README's BibTeX block, the
+CHANGELOG.md footer and `mushin.__version__` for the Prepare release workflow,
+and cuts the GitHub Release notes out of CHANGELOG.md for the Tag and release
+workflow. Each edit is a regex over a file someone may reformat by hand, so
+these tests run them on the files as they are now: a change that would make a
+release edit the wrong line, or nothing, fails here instead of in the release.
 """
 
 from __future__ import annotations
@@ -147,6 +147,18 @@ def test_update_readme_sets_only_the_bibtex_version_and_year():
     assert any(re.fullmatch(r"\s*version\s*=\s*\{9\.8\.7\},?", c) for c in changed)
     assert all(re.match(r"\s*(version|year)\s*=", c) for c in changed), changed
     assert len(after.splitlines()) == len(before.splitlines())
+
+
+def test_update_package_version_sets_only_the_version_line():
+    before = _read(release.PACKAGE_INIT)
+    after = release.update_package_version(before, "9.8.7")
+    assert _changed_lines(before, after) == ['__version__ = "9.8.7"']
+    assert len(after.splitlines()) == len(before.splitlines())
+
+
+def test_update_package_version_refuses_a_file_without_one_version_line():
+    with pytest.raises(SystemExit, match="__version__"):
+        release.update_package_version('"""No version here."""\n', "9.8.7")
 
 
 def test_update_changelog_footer_links_the_new_version():

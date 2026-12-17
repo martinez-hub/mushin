@@ -18,54 +18,119 @@ from typing import Any
 
 from ._sweep_io import PROVENANCE_FILE, _atomic_write_text
 
-_PKGS = ("mushin-py", "torch", "numpy", "pytorch-lightning", "hydra-core", "hydra-zen")
+# The packages whose versions decide what a run does. omegaconf decides how a
+# config resolves and how the YAML Hydra writes reads back (`_hydra.py`
+# behaves differently on 2.3 and 2.4).
+_PKGS = (
+    "mushin-py",
+    "torch",
+    "numpy",
+    "pytorch-lightning",
+    "hydra-core",
+    "hydra-zen",
+    "omegaconf",
+)
 
 _REDACTED = "***REDACTED***"
-# The words of a config key that name a secret, whose value is redacted
-# whatever it holds (`_secret_key`). Whole words of the key, not text inside
-# one: as text, `token` and `auth` redacted `max_tokens`, `tokenizer`,
-# `pad_token_id` and `author`, so a swept `max_tokens` left the records
-# unable to tell its cells apart.
+# The redaction rule, which the provenance docs state (resilience.md):
+#
+# - A value is redacted by its key when a whole word of the key names a
+#   credential (`_secret_key`). Whole words, not text inside one: as text,
+#   `token` and `auth` redacted `max_tokens`, `tokenizer`, `pad_token_id`
+#   and `author`, so a swept `max_tokens` left the records unable to tell
+#   its cells apart.
+# - The words that name only a credential redact whatever the value is.
+# - `token`, `secret` and `auth` name a credential and also what a
+#   hyperparameter is named after (`token_budget`, `num_token`,
+#   `token_dropout`, `auth_level`, `use_auth_token: true`), and redacted
+#   those too, so cells swept over one could not be told apart: under them
+#   a number or a boolean is kept, since a credential is text.
+# - A value holding a credential by its shape is redacted under any key
+#   (`_REDACT_VALUE_RE`), and the user and password of a URL in it
+#   (`postgresql://admin:pw@db/x`) are redacted from the URL, which is
+#   kept (`redact_url_credentials`).
+
+# Words that name only a credential, singular or plural.
 _SECRET_WORDS = frozenset(
-    {
-        "secret",
-        "secrets",
-        "password",
-        "passwords",
-        "passwd",
-        "credential",
-        "credentials",
-        "auth",
-        "oauth",
-        "authorization",
-        "authentication",
-        "apikey",
-        "apikeys",
-    }
+    word + plural
+    for word in ("password", "passwd", "pwd", "passphrase", "credential", "apikey")
+    for plural in ("", "s")
 )
-# Two words that name a secret together (`api_key`, `apiKey`, `private_key`).
-_SECRET_PAIRS = frozenset({("api", "key"), ("api", "keys"), ("private", "key")})
-# The word `token` names a credential wherever it stands in a key
-# (`hf_token`, `AUTH_TOKEN`, `access_token_value`), but a tokenizer's special
-# tokens are named so too, after the token they stand for (`pad_token: "<pad>"`,
-# `eos_token_id`).
+# Words that name a credential, but also what a hyperparameter is named
+# after: a number or a boolean under them is kept. No plural of `token`:
+# `stop_tokens: ["</s>"]` names tokens of text.
+_TEXT_SECRET_WORDS = frozenset(
+    {"token", "secret", "secrets", "auth", "oauth", "authorization", "authentication"}
+)
+# Two words that name only a credential together, singular or plural
+# (`api_key`, `apiKeys`, `private_key`, `aws_secret_access_key`).
+_SECRET_PAIRS = frozenset(
+    (first, "key" + plural)
+    for first in ("api", "access", "secret", "private")
+    for plural in ("", "s")
+)
+# A tokenizer's special tokens are named after the token they stand for
+# (`pad_token: "<pad>"`, `eos_token_id`): `token` there is no credential.
 _SPECIAL_TOKENS = frozenset(
     {"pad", "eos", "bos", "unk", "sep", "cls", "mask", "stop", "start", "end"}
 )
-# Secret-shaped values that may hide under an innocent key (provider tokens),
-# at the start of a word: inside one (`mask-rcnn_R_50`, `task-classification`,
-# `dataset_hf_mirror`) the prefix is the word's text, not a token's.
+# Credential-shaped values, which may hide under an innocent key: provider
+# tokens (OpenAI's, Hugging Face's, GitHub's five kinds and its fine-grained
+# PAT, GitLab's PAT, Slack's, Stripe's live and test keys, AWS's long-term
+# and temporary access key ids, Google's API keys), at the start of a word:
+# inside one (`mask-rcnn_R_50`, `task-classification`, `dataset_hf_mirror`)
+# the prefix is the word's text, not a token's. AWS's temporary key id by
+# its whole shape (`ASIA` and 16 upper-case letters or digits), since
+# `ASIA` starts words (`ASIA_pacific_2020`). And a private key's PEM block.
 _REDACT_VALUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:sk-|hf_|ghp_|gho_|xox[baprs]-|AKIA)[A-Za-z0-9_-]{8,}"
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:sk-|hf_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|(?:sk|rk)_(?:live|test)_"
+    r"|AKIA|AIza)[A-Za-z0-9_-]{8,}"
+    r"|ASIA[A-Z0-9]{16}(?![A-Za-z0-9])"
+    r"|-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"
+    r")"
+)
+# A URL's userinfo (`scheme://user:password@`, or a token alone as the user:
+# `https://ghp_x@github.com`): up to the last `@` before the host, since a
+# password is often written with an `@` in it, unescaped.
+_URL_USERINFO_RE = re.compile(
+    r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/?#\s]*)@"
 )
 
 
-def _git(where: str | None = None) -> dict:
+def redact_url_credentials(text: str, replacement: str = f"{_REDACTED}@") -> str:
+    """``text`` with the userinfo of every URL in it (``user:password@``)
+    replaced by ``replacement``: the provenance record's config, and
+    `capture_env`'s package snapshot (``pip freeze`` writes an editable
+    install from a clone as its remote's URL, ``-e
+    git+https://user:token@github.com/...``), where it is removed
+    (``replacement=""``) so the line still installs. A user name alone in
+    an ssh URL (``git+ssh://git@github.com/...``) is kept: ssh
+    authenticates by key, and the name says which account to log in as."""
+
+    def scrub(url: re.Match) -> str:
+        scheme, userinfo = url["scheme"], url["userinfo"]
+        if ":" not in userinfo and scheme.lower().endswith("ssh"):
+            return url[0]
+        return f"{scheme}://{replacement}"
+
+    return _URL_USERINFO_RE.sub(scrub, text)
+
+
+def _git(where: str | None = None, sources=()) -> dict:
     """The git state of the work tree that holds directory ``where`` (the
     directory of the sweep's own source, `_source_dir`), else of the one
     that holds this process's working directory: its ``root``, the commit
     (``sha``), the ``branch``, and whether the tree is ``dirty``. Each is
-    None when git cannot say."""
+    None when git cannot say.
+
+    ``dirty`` says whether the commit holds the code that ran: True when
+    ``git status`` lists a change, a file it does not look at (marked
+    ``--assume-unchanged`` or ``--skip-worktree``) differs from the index, or
+    a file of ``sources`` (the sweep's own code, `_source_files`) is not
+    committed (untracked, or ignored); None when one of ``sources`` is not
+    in the tree at all, so its commit cannot hold it, or a check could not
+    answer."""
     # git writes ref names and paths in UTF-8 whatever the locale: decoding
     # them in the locale's encoding recorded a non-ASCII branch as mojibake on
     # Windows, or as None where the decode raised. "replace" keeps a stray
@@ -123,6 +188,13 @@ def _git(where: str | None = None) -> dict:
     # bug, and propagates.
     except (OSError, subprocess.SubprocessError):
         dirty = None
+    # `git status` vouches only for what it looks at. A task under an ignored
+    # folder (`scratch/`), a task outside the tree it was launched from, and
+    # a file marked to be skipped (`git update-index --assume-unchanged`, a
+    # common way to keep local edits out of `git status`) were all recorded
+    # clean at a commit that does not hold the code that ran.
+    if dirty is not True:
+        dirty = _worst(dirty, _sources_committed(root, sources), _skipped_changes(root))
     return {
         "root": root,
         "sha": sha,
@@ -131,17 +203,136 @@ def _git(where: str | None = None) -> dict:
     }
 
 
-def _source_dir(roots) -> str | None:
-    """The directory of the file that defines the sweep's own code: the first
-    of ``roots`` (the task, then the code a Study trains, then the workflow
-    class), or a function it wraps (a partial's, a decorator's
+def _worst(*states: bool | None) -> bool | None:
+    """Several answers to "is the tree dirty" as one: dirty if any says so,
+    else unknown if any could not say, else clean."""
+    if True in states:
+        return True
+    return None if None in states else False
+
+
+def _git_output(*args, cwd, stdin: bytes | None = None) -> bytes | None:
+    """The raw output of a git call (paths as git wrote them, ``-z``
+    separated), or None when it failed or could not run, as for `_git`."""
+    try:
+        done = subprocess.run(
+            ("git", *args), capture_output=True, timeout=5, cwd=cwd, input=stdin
+        )
+    # The failures `_git` reads as no answer.
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _sources_committed(root: str, sources) -> bool | None:
+    """Whether every file of ``sources`` is committed in the work tree at
+    ``root``: False when each is in its index, True when one is not (untracked,
+    or ignored, which `git status` does not list), None when one is outside
+    the tree (a task in a scratch directory launched from a repository) or
+    git could not answer. An edit to a committed one is `git status`'s to
+    report."""
+    if not sources:
+        return False
+    try:
+        top = Path(os.path.realpath(root))
+        relative = []
+        outside = False
+        for source in sources:
+            try:
+                path = Path(os.path.realpath(source)).relative_to(top)
+            except ValueError:
+                outside = True
+                continue
+            relative.append(path.as_posix())
+    except OSError:
+        return None
+    if not relative:
+        return None
+    # Literal pathspecs: a file named `[ab].py` is that file, not a pattern.
+    out = _git_output(
+        "--literal-pathspecs", "ls-files", "-z", "--", *relative, cwd=root
+    )
+    if out is None:
+        return None
+    # A tracked file is listed once (more often while it has merge conflicts,
+    # which `git status` reports anyway), in the index's spelling of its
+    # name, which a case-insensitive file system lets differ from ours.
+    if len(set(out.split(b"\0")) - {b""}) < len(set(relative)):
+        return True
+    return None if outside else False
+
+
+#: The most files `_skipped_changes` hashes: `core.ignoreStat` marks every
+#: file `--assume-unchanged`, and hashing a whole large tree would cost the
+#: sweep more than its git state is worth. Past it the state is unknown.
+_SKIPPED_HASH_MAX = 1_000
+
+
+def _skipped_changes(root: str) -> bool | None:
+    """Whether a file `git status` does not look at differs from the index:
+    one marked ``--assume-unchanged`` (lower-case tag in ``git ls-files
+    -v``) or ``--skip-worktree`` (``S``), compared by content
+    (``git hash-object``, with the file's filters, as ``git add`` would
+    store it). A skip-worktree file absent from the tree is outside a sparse
+    checkout, not a change. None when git could not answer, or a file
+    cannot be compared (a symlink, a submodule, past `_SKIPPED_HASH_MAX`)."""
+    listing = _git_output("ls-files", "-z", "-v", "-s", cwd=root)
+    if listing is None:
+        return None
+    paths, expected, unknown = [], [], False
+    for entry in listing.split(b"\0"):
+        # `<tag> <mode> <object> <stage>\t<path>`
+        head, _, path = entry.partition(b"\t")
+        fields = head.split(b" ")
+        if len(fields) != 4:
+            continue
+        tag, mode, sha, _stage = fields
+        assumed, skipped = tag.islower(), tag.upper() == b"S"
+        if not (assumed or skipped):
+            continue
+        file = os.path.join(root, os.fsdecode(path))
+        if not os.path.lexists(file):
+            if skipped:
+                continue
+            return True  # deleted, which the mark hid
+        # Only a regular file's content can be hashed as git stores it; a
+        # newline in its name cannot be passed one name per line.
+        if (
+            mode not in (b"100644", b"100755")
+            or os.path.islink(file)
+            or not os.path.isfile(file)
+            or b"\n" in path
+        ):
+            unknown = True
+            continue
+        paths.append(path)
+        expected.append(sha.decode("ascii", "replace"))
+    if len(paths) > _SKIPPED_HASH_MAX:
+        return None
+    if paths:
+        hashed = _git_output(
+            "hash-object", "--stdin-paths", cwd=root, stdin=b"\n".join(paths) + b"\n"
+        )
+        hashes = None if hashed is None else hashed.decode("ascii", "replace").split()
+        if hashes is None or len(hashes) != len(expected):
+            return None
+        if hashes != expected:
+            return True
+    return None if unknown else False
+
+
+def _source_files(roots) -> list[str]:
+    """The files that define the sweep's own code, in order and each once:
+    those of ``roots`` (the task, then the code a Study trains, then the
+    workflow class), or of a function one wraps (a partial's, a decorator's
     ``__wrapped__``), whose module is the project's rather than mushin's,
-    the standard library's or a non-editable install's. None when none has a
-    file: a function defined in a notebook, or at an interactive prompt."""
+    the standard library's or a non-editable install's. A function defined
+    in a notebook, or at an interactive prompt, has none."""
     import types
 
     from ._resume import _is_foreign_module, _root_layers
 
+    files: list[str] = []
     for root in roots:
         for layer in _root_layers(root):
             if isinstance(layer, types.MethodType):
@@ -158,13 +349,32 @@ def _source_dir(roots) -> str | None:
             if not isinstance(name, str) or not isinstance(file, str) or not file:
                 continue
             if not _is_foreign_module(name, file):
-                return os.path.dirname(os.path.abspath(file))
-    return None
+                file = os.path.abspath(file)
+                if file not in files:
+                    files.append(file)
+    return files
+
+
+def _source_dir(roots) -> str | None:
+    """The directory of the first of `_source_files`: the work tree that
+    holds it is the one provenance records. None when the sweep's own code
+    has no file."""
+    files = _source_files(roots)
+    return os.path.dirname(files[0]) if files else None
 
 
 def _versions() -> dict:
+    # mushin's own version is the imported code's, not the installed
+    # distribution's: the metadata describes the install, which an editable
+    # install made before a version bump, or a checkout on PYTHONPATH over an
+    # older install, leaves behind the code that ran.
+    from . import __version__
+
     out = {}
     for p in _PKGS:
+        if p == "mushin-py":
+            out[p] = __version__
+            continue
         try:
             out[p] = version(p)
         except PackageNotFoundError:
@@ -403,21 +613,23 @@ def representative_record(paths) -> dict | None:
 def capture_base(roots=()) -> dict:
     """The sweep-constant part of a provenance record: the git state and
     package versions, which are identical for every cell in a sweep but
-    expensive to compute (``_git()`` spawns four git subprocesses), so a
-    sweep captures it ONCE and reuses it for all cells rather than paying it
-    per cell (4N git subprocesses for an N-cell sweep). The git state is
-    that of the work tree holding the source of ``roots`` (`_source_dir`),
-    else of the working directory: ``cd data && python ~/code/train.py``
-    recorded the data directory's tree, or none, and could call it clean
-    while the task's own code was not. It holds the
+    expensive to compute (``_git()`` spawns up to eight git subprocesses),
+    so a sweep captures it ONCE and reuses it for all cells rather than
+    paying it per cell (8N git subprocesses for an N-cell sweep). The git
+    state is that of the work tree holding the source of ``roots``
+    (`_source_dir`), else of the working directory: ``cd data && python
+    ~/code/train.py`` recorded the data directory's tree, or none, and could
+    call it clean while the task's own code was not; whether it is dirty
+    covers every file of that source (`_source_files`). It holds the
     python and platform of the process that called ``run()`` too, which
     ``capture`` replaces with the cell's own, as it does the accelerator: a
     cell runs elsewhere under submitit (a compute node, perhaps under another
     interpreter), and its record named the login node's."""
+    sources = _source_files(roots)
     return {
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "git": _git(_source_dir(roots)),
+        "git": _git(os.path.dirname(sources[0]) if sources else None, sources),
         "packages": _versions(),
     }
 
@@ -474,29 +686,43 @@ def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> A
 def _redact_config(obj: Any) -> Any:
     """Redact secret-shaped config values before they are written to disk.
 
-    A value under a secret-named key (``api_key``, ``hf_token``, ...;
-    `_secret_key`) is redacted wholesale; a provider-token-shaped string
-    (``sk-...``, ``hf_...``) is redacted even under an innocent key.
+    A value under a key that names a credential (``api_key``,
+    ``db_password``, ...; `_secret_key`) is redacted wholesale, and so is
+    one under ``token``, ``secret`` or ``auth`` (``hf_token``) unless it is
+    a number or a boolean (``token_budget: 4096``); a credential-shaped
+    string (``sk-...``, ``github_pat_...``) is redacted even under an
+    innocent key, and a URL's ``user:password@`` is redacted from the URL.
     Structure and non-secret values are preserved so the record stays
     useful. A value json cannot write (a Path) is taken as its text, and
     redacted as a string is (#398).
     """
     if isinstance(obj, dict):
-        return {
-            k: (_REDACTED if _secret_key(k) else _redact_config(v))
-            for k, v in obj.items()
-        }
+        return {k: _redact_under(_secret_key(k), v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_redact_config(v) for v in obj]
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     text = obj if isinstance(obj, str) else str(obj)
-    return _REDACTED if _REDACT_VALUE_RE.search(text) else text
+    if _REDACT_VALUE_RE.search(text):
+        return _REDACTED
+    return redact_url_credentials(text)
+
+
+def _redact_under(named: str | None, value: Any) -> Any:
+    """``value`` as recorded under a key `_secret_key` reads as ``named``."""
+    if named == "credential":
+        return _REDACTED
+    # bool is an int: `use_auth_token: true` is a switch, not a credential.
+    if named == "text" and not isinstance(value, (bool, int, float)):
+        return _REDACTED
+    return _redact_config(value)
 
 
 # The words `_secret_key` reads, which a part of a key spelled in a case of
 # its own (`toKeN`, `aPi`) still is, rather than humps.
-_KEY_WORDS = _SECRET_WORDS | {w for pair in _SECRET_PAIRS for w in pair} | {"token"}
+_KEY_WORDS = (
+    _SECRET_WORDS | _TEXT_SECRET_WORDS | {w for pair in _SECRET_PAIRS for w in pair}
+)
 
 
 def _key_words(key: str) -> list[str]:
@@ -517,23 +743,30 @@ def _key_words(key: str) -> list[str]:
     return words
 
 
-def _secret_key(key: Any) -> bool:
-    """Whether config key ``key`` names a secret: one of its words is a
-    secret word, two of them name one together, or one is ``token``
-    (``hf_token``, ``access_token_value``), but for a tokenizer's special
-    token (``eos_token``, ``pad_token_id``)."""
+def _secret_key(key: Any) -> str | None:
+    """Whether config key ``key`` names a secret, and how: ``"credential"``
+    when one of its words names only a credential (``db_password``), or
+    two of them name one together (``api_key``, ``access_key``);
+    ``"text"`` when one names a credential that is text (``hf_token``,
+    ``client_secret``, ``Authorization``), but also what a hyperparameter
+    is named after (``token_budget``, ``auth_level``), so that a number
+    under it is kept; else None. ``token`` after a tokenizer's special
+    token (``eos_token``, ``pad_token_id``) names none."""
     words = _key_words(str(key))
     if any(w in _SECRET_WORDS for w in words):
-        return True
+        return "credential"
     if any(pair in _SECRET_PAIRS for pair in pairwise(words)):
-        return True
+        return "credential"
     # Anywhere in the key, not only at its end: `access_token_value` holds a
     # credential as surely as `access_token` does, and was redacted while
     # `token` was matched as text.
-    return any(
-        word == "token" and (i == 0 or words[i - 1] not in _SPECIAL_TOKENS)
+    if any(
+        word in _TEXT_SECRET_WORDS
+        and not (word == "token" and i > 0 and words[i - 1] in _SPECIAL_TOKENS)
         for i, word in enumerate(words)
-    )
+    ):
+        return "text"
+    return None
 
 
 class UnreadableConfig:
