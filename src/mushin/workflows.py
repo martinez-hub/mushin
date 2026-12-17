@@ -3080,6 +3080,19 @@ def _record_combo(record: Any) -> dict | None:
     return {k: _restore_tags(v) for k, v in combo.items()}
 
 
+def _as_recorded_value(value: Any) -> Any:
+    """A swept value a job received as its status record gives it back
+    (`_record_combo` of what `write_cell_status` writes): a value JSON holds
+    as itself unchanged, any other as its JSON form (an Enum's member as
+    its text, ``'Color.RED'``, an ``IntEnum``'s as its int), which is all a
+    reload has of it. ``_NOT_TAKEN`` as it is."""
+    from ._sweep_io import exact_json, restore_exact
+
+    if value is _NOT_TAKEN:
+        return value
+    return restore_exact(json.loads(json.dumps(exact_json(value))))
+
+
 def _tag_nan(value: Any) -> Any:
     """A coordinate or fixed value as the manifest keeps it: each NaN in it
     tagged, inside a list or dict too, as a null would read back as None
@@ -7311,7 +7324,11 @@ class BaseWorkflow:
                 # reload, every cell NaN (round 18, R2).
                 return self._recorded_value(i, name)
             if in_run:
-                return value
+                # As the job's record holds it, which a reload reads: the
+                # member an Enum field received labelled the run's cell,
+                # and its text the reload's, so `ds.sel` by one raised
+                # KeyError on the other.
+                return _as_recorded_value(value)
             if recorded[i] is None or name not in recorded[i]:  # type: ignore[operator]
                 # A job with no record (it died before its first, or the
                 # record was lost): its config's value, as its snapshot
@@ -8603,6 +8620,11 @@ class BaseWorkflow:
         }
         axes = {k: list(v) for k, v in _grid.items() if isinstance(v, multirun)}
         fixed = {k: v for k, v in _grid.items() if not isinstance(v, multirun)}
+        # Its dataset keeps a fixed value in its attrs, under its name, and
+        # labels each swept value in a coordinate.
+        _refuse_own_attr_names(fixed, getattr(self, "_DATASET_ATTRS", {}))
+        for k, vals in axes.items():
+            _refuse_trailing_nul(k, vals)
         num_cells = 1
         for v in axes.values():
             num_cells *= len(v)
@@ -9456,6 +9478,64 @@ def _refuse_name_clashes(
         )
 
 
+#: The attrs `MultiRunMetricsWorkflow.to_xarray` writes of its own, each
+#: with what it records. Beside them, the dataset keeps each fixed
+#: parameter's value in its attrs under the parameter's name.
+_OWN_DATASET_ATTRS: Mapping[str, str] = {
+    "mushin_failures": "the sweep's failed cells",
+    "mushin_skipped": "the cells `max_total_seconds` skipped",
+    "mushin_notes": "the sweep's `notes`",
+    "mushin_tags": "the sweep's `tags`",
+    "provenance": "the sweep's provenance",
+}
+
+
+def _refuse_own_attr_names(fixed: Iterable[str], own: Mapping[str, str]) -> None:
+    """Refuse a fixed parameter (``fixed``, its names) named like an attr
+    the dataset holds of its own (``own``, `_OWN_DATASET_ATTRS`). Each name
+    means something a reader relies on (``ds.attrs["provenance"]`` is the
+    sweep's provenance, a fixed ``lr`` is ``ds.attrs["lr"]``), so neither
+    can move: the workflow's own was written over the parameter's, which
+    the dataset then lost. Refused before launch, as no dataset of the
+    sweep could keep both."""
+    clashes = [k for k in fixed if k in own]
+    if not clashes:
+        return
+    names = ", ".join(f"`{k}`" for k in clashes)
+    held = "; ".join(f"`{k}` holds {own[k]}" for k in clashes)
+    raise ValueError(
+        f"{names} {'is' if len(clashes) == 1 else 'are'} given a fixed value, "
+        f"but the sweep's dataset has an attr of its own of that name ({held}), "
+        "and `to_xarray` keeps a fixed parameter's value in the dataset's attrs "
+        "under its name: one would replace the other. Rename the parameter, or "
+        f"sweep it (`{clashes[0]}=multirun([...])`, one value or more): a swept "
+        "parameter is a coordinate, not an attr."
+    )
+
+
+def _refuse_trailing_nul(key: str, values: Sequence[Any]) -> None:
+    """Refuse a swept string (one of axis ``key``'s ``values``) that ends in
+    a NUL character, which no label of a coordinate holds: numpy, which
+    xarray reads a coordinate and the label ``ds.sel`` is given through,
+    drops a string's trailing NULs. So ``"a"`` and ``"a\\x00"``, two cells
+    every guard keys apart, were labelled ``'a'`` both, and on an axis of
+    objects (one holding None too) ``ds.sel`` by ``"a\\x00"`` found another
+    cell or none: there is no label to give such a value."""
+    for value in values:
+        if isinstance(value, str) and value.endswith("\x00"):
+            stripped = value.rstrip("\x00")
+            raise ValueError(
+                f"`{key}` sweeps {value!r}, a string that ends in a NUL "
+                "character, which no label of the dataset's coordinate can "
+                "hold: numpy, which xarray reads labels through (`ds.sel`'s "
+                "too), drops a string's trailing NUL characters, so it would "
+                f"be labelled {stripped!r}, a label another value may have, or "
+                "one `ds.sel` cannot find. Sweep text that does not end in a "
+                "NUL (an escaped form, such as `value.encode().hex()`) and make "
+                "the value in the task."
+            )
+
+
 def _results_kept(working_dir: Any) -> str:
     """The sentence of a `to_xarray` refusal that says the cells' results
     are kept on disk, where `show` lists them; empty without a dir."""
@@ -9662,6 +9742,34 @@ def _metric_coordinate(name: str, cells: list[tuple[dict, Any]]) -> Any:
     return first
 
 
+def _axis_labels(values: Sequence[Any]) -> Any:
+    """The coordinate of ``values`` (a swept axis's, or an override's of the
+    dirs `target_job_dirs` names) as `to_xarray` hands it to xarray:
+    ``values`` as they are, for xarray to make one array of, unless that
+    array would lose a None among them; then an object index of the array's
+    labels, each None put back, which xarray keeps as given. Under pandas 3,
+    xarray reads an object array of strings and None as text, each None
+    NaN (pandas 2 kept the None): ``[None, nan, "auto"]`` was labelled
+    ``[nan, nan, 'auto']``, two cells every guard of run() keys apart under
+    one label, and ``[None, "auto"]`` ``[nan, 'auto']``, where ``ds.sel``
+    by the value the task received raised KeyError. A run and a reload of
+    it build the same."""
+    import pandas as pd
+    import xarray as xr
+
+    values = list(values)
+    if not any(v is None for v in values):
+        return values
+    try:
+        labels = xr.Variable(("_",), values).values.tolist()
+    except (TypeError, ValueError):  # no one array: the Dataset says why
+        return values
+    pairs = list(zip(values, labels, strict=True))
+    if all(label is None for v, label in pairs if v is None):
+        return values
+    return pd.Index([None if v is None else label for v, label in pairs], dtype=object)
+
+
 def _as_coordinate(value: Any) -> Any:
     """One cell's logged coordinate as an array (a tensor's values, a
     length-1 list's element as `to_xarray` unwraps it), at least 1-d."""
@@ -9835,6 +9943,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         return representative_record(Path(d) / PROVENANCE_FILE for d in dirs)
 
     _JOBDIR_NAME: str = "job_dir"
+    # The attrs `to_xarray` writes of its own, which run() keeps a fixed
+    # parameter from being named like (`_refuse_own_attr_names`).
+    _DATASET_ATTRS: Mapping[str, str] = _OWN_DATASET_ATTRS
     # Each task's result is its cell's metrics (`BaseWorkflow`).
     _task_returns_metrics = True
     _target_dir_multirun_overrides: defaultdict[str, list[Any]] | None = None
@@ -10012,7 +10123,14 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             one cell of a ``job_dir`` sweep dimension, and the task receives
             that cell's directory as its ``job_dir`` argument. Use this to
             post-process completed runs (e.g. evaluate saved checkpoints)
-            instead of sweeping parameter values.
+            instead of sweeping parameter values. ``to_xarray`` labels the
+            ``job_dir`` dimension with each override of the directories'
+            own jobs that differs between them (each one with
+            ``non_multirun_params_as_singleton_dims``), under its name, or
+            as ``job_dir.<name>`` where the dataset has that name already:
+            a parameter of this sweep (``seed``, swept again to evaluate
+            each checkpoint), a metric, or ``job_dir`` itself, in an
+            evaluation of an evaluation's directories.
         on_error : str (default: "raise")
             ``"raise"`` propagates the first failing cell's exception once
             its batch has run: Hydra's launchers run each job of a batch to
@@ -10268,7 +10386,13 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             error gives the override's form and the exact override for that
             default. A task parameter named
             ``hydra``, Hydra's own config node, can be given no value at all:
-            run() refuses it before launch (rename the parameter).
+            run() refuses it before launch (rename the parameter). Nor can a
+            fixed value go to a parameter named like an attr the dataset has
+            of its own (``provenance``, ``mushin_failures``,
+            ``mushin_skipped``, ``mushin_notes``, ``mushin_tags``): the
+            dataset keeps a fixed value in its attrs under its name, so
+            run() refuses it before launch. Rename the parameter, or sweep
+            it (``multirun([value])``), which makes it a coordinate.
         """
         with self._checking_own(notes=notes):
             if notes is not None and not isinstance(notes, str):
@@ -11903,7 +12027,15 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             and the cells.
         RuntimeError
             When the run was submitted with ``wait=False`` and has not been
-            collected."""
+            collected.
+
+        Warns
+        -----
+        UserWarning
+            For a sweep an earlier mushin ran with a fixed parameter named
+            like an attr the dataset has of its own (``provenance``, say),
+            which run() now refuses: the attr holds the dataset's own value,
+            and the warning names where the parameter's is."""
         import xarray as xr
 
         if getattr(self, "_awaiting_collect", False):
@@ -11944,7 +12076,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         attrs = {k: v for k, v in cast_overrides.items() if not _non_str_sequence(v)}
 
         # we will add additional coordinates as-needed for multi-dim metrics
-        coords: dict[str, Any] = orig_coords.copy()
+        # Each axis labelled as `_axis_labels` keeps its values apart; the
+        # grid keys its cells by `orig_coords`' values themselves.
+        coords: dict[str, Any] = {k: _axis_labels(v) for k, v in orig_coords.items()}
         shape = tuple(len(v) for v in coords.values())
 
         # Assemble the metric data in *grid order*, keyed by each cell's config
@@ -12130,40 +12264,70 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         # Stored as a JSON string: a raw list of strings is not a portable
         # netCDF attr (the scipy engine rejects it, and netCDF4 collapses a
         # 1-element list to a bare str on reload).
+        own: dict[str, Any] = {}  # the attrs of `_OWN_DATASET_ATTRS`
         if self.failures:
-            attrs["mushin_failures"] = json.dumps([f["combo"] for f in self.failures])
+            own["mushin_failures"] = json.dumps([f["combo"] for f in self.failures])
         # Budget-skipped cells (NaN-filled, not errors) carry their own signal so
         # a reloaded dataset knows the sweep is incomplete-by-budget, distinct
         # from failures.
         if getattr(self, "skipped", None):
-            attrs["mushin_skipped"] = json.dumps([s["combo"] for s in self.skipped])
+            own["mushin_skipped"] = json.dumps([s["combo"] for s in self.skipped])
         # Lineage annotations travel with the dataset (tags as a JSON string:
         # netCDF attrs cannot portably hold a list of strings).
         if self.notes is not None:
-            attrs["mushin_notes"] = self.notes
+            own["mushin_notes"] = self.notes
         if self.tags:
-            attrs["mushin_tags"] = json.dumps(self.tags)
+            own["mushin_tags"] = json.dumps(self.tags)
         # Attach best-effort per-run provenance (git/versions/config) from one
         # job's sidecar, so a saved/re-loaded dataset carries its lineage. Stored
         # as a JSON string (nested dicts are not valid netCDF-serializable attrs).
         prov = self.provenance
         if prov is not None:
-            attrs["provenance"] = json.dumps(prov)
+            own["provenance"] = json.dumps(prov)
+        # A fixed parameter named like one of these, which run() refuses
+        # before launch (`_refuse_own_attr_names`), in a sweep an earlier
+        # mushin ran: the attr is mushin's, as a reader takes it, and the
+        # warning says where the parameter's value is.
+        for name in sorted(set(own) & set(attrs)):
+            _warn_from_caller(
+                f"to_xarray: the sweep gives its fixed parameter `{name}` the "
+                f"value {attrs[name]!r}, but the dataset's attr `{name}` holds "
+                f"{_OWN_DATASET_ATTRS[name]}, as it does in every sweep (run() "
+                "refuses such a parameter before launch). The parameter's value "
+                f"is `multirun_task_overrides[{name!r}]`.",
+                UserWarning,
+            )
+        attrs.update(own)
         out = xr.Dataset(coords=coords, data_vars=data, attrs=attrs)
 
         if self._JOBDIR_NAME in set(out.coords):
             exp_dir = out.coords[self._JOBDIR_NAME]
             coords = {}
+            # An override named like a name the dataset holds already (a
+            # parameter of this sweep, a metric, or `job_dir` itself, which
+            # an evaluation's dirs hold when they are evaluated in turn) is
+            # `job_dir.<name>`: under its own name it replaced that one, so
+            # a metric, the sweep's own labels or the dim's were lost.
+            taken = set(out.variables) | set(out.dims)
             for k, v in self.target_dir_multirun_overrides.items():
-                if len(v) == len(exp_dir):
-                    if (
-                        len(set(np.unique(v))) > 1
-                        or non_multirun_params_as_singleton_dims
-                    ):
-                        coords[k] = (
-                            [self._JOBDIR_NAME],
-                            [self._sanitize_coordinate_for_xarray(item) for item in v],
-                        )
+                if len(v) != len(exp_dir):
+                    continue
+                # Told apart by type and text: `np.unique` sorted them,
+                # which raised TypeError on None beside a number, and
+                # flattened lists, so a list each dir had alike varied.
+                varies = len({_scalar_repr(item) for item in v}) > 1
+                if not (varies or non_multirun_params_as_singleton_dims):
+                    continue
+                name = k
+                while name in taken:
+                    name = f"{self._JOBDIR_NAME}.{name}"
+                taken.add(name)
+                coords[name] = (
+                    [self._JOBDIR_NAME],
+                    _axis_labels(
+                        [self._sanitize_coordinate_for_xarray(item) for item in v]
+                    ),
+                )
             out = out.assign_coords(coords)
         return out
 
@@ -12342,8 +12506,10 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             resume=resume,
             capture_env=capture_env,
             **workflow_overrides,
-            # for multiple multi-run params, epsilon should fastest-varying param;
-            # i.e. epsilon should be the trailing dim in the multi-dim array of results
+            # epsilon after the other parameters, so it varies fastest of them
+            # and is the trailing dim of each metric among them. The `job_dir`
+            # dim of `target_job_dirs` comes after it: `MultiRunMetricsWorkflow`
+            # puts it last, as it does in the sweep that replaces this class.
             target_job_dirs=target_job_dirs,
             epsilon=epsilon,
         )

@@ -1,0 +1,1 @@
+A swept Enum field is labelled in `run()`'s dataset as its cell's record holds it (`"Color.RED"`), as `load_from_dir` labels it; the run labelled it with the member, so `ds.sel` by one label raised `KeyError` on the other dataset.
