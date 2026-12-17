@@ -162,6 +162,14 @@ ALLOWED: dict[str, dict[str, str]] = {
         "public way to reset it "
         "(tests/test_regressions_launchers_lightning.py pins the leak, and "
         "fails once torch gives the count back itself).",
+        "._main_port": "The port Lightning's `LightningEnvironment` picked "
+        "for a stage's process group, which it keeps for the environment's "
+        "life with no setter: where another process already holds it, the "
+        "stage holds a free one and points the environment there, so its "
+        "ranks reach no other process's group. The launcher checks the "
+        "environment then gives that port and refuses the stage before any "
+        "rank starts where it does not "
+        "(tests/test_lightning_launchers.py fails on it too).",
         **dict.fromkeys(
             ("._checkpoint_connector", "._select_ckpt_path"),
             "Lightning's resolution of a stage's `ckpt_path` (\"best\", "

@@ -19,6 +19,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, TextIO, TypeVar
 
+from lightning_fabric.plugins.environments import LightningEnvironment
 from omegaconf.errors import ConfigAttributeError
 from pytorch_lightning import Callback, Trainer
 from pytorch_lightning.strategies.ddp import DDPStrategy
@@ -90,6 +91,11 @@ _UNBOUNDED = timedelta(days=3650)
 # longer one kept the child alive for it: up to twice the strategy's
 # `timeout` with nothing to wait for, or past the bound of rank 0's reap.
 _CONNECT_TIMEOUT = timedelta(seconds=2)
+# How long rank 0's hold on its stage's port (`_serve_store`) gives its own
+# client to reach the server it just started on the loopback address: that
+# takes milliseconds, so the bound only keeps a host whose loopback is
+# broken from waiting torch's default five minutes, twice.
+_HOLD_TIMEOUT = timedelta(seconds=30)
 
 
 def _set_env(name: str, value: str) -> None:
@@ -614,9 +620,9 @@ def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore
     speaks to it, the same way. torch's Windows builds have no libuv, so
     the default (``True``) raised there ("use_libuv was requested but
     PyTorch was built without libuv support") and every stage failed. The
-    server is the one torch's rendezvous started for the process group,
-    with or without libuv as it chose (by the platform, the torch release
-    and ``USE_LIBUV``); this client works with either."""
+    server is the one rank 0 holds for the stage (`_hold_main_port`), from
+    which torch's rendezvous serves the process group, with or without
+    libuv as chosen there; this client works with either."""
     return distributed.TCPStore(
         host_name=environment.main_address,
         port=environment.main_port,
@@ -624,6 +630,100 @@ def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore
         timeout=timeout,
         use_libuv=False,
     )
+
+
+def _users_port() -> bool:
+    """Whether the port of a stage's process group is one the user chose: a
+    MASTER_PORT exported before mushin set one, or the STANDALONE_PORT that
+    Lightning's `find_free_network_port` returns in place of a free port."""
+    if "MASTER_PORT" in _MUSHIN_SET_ENV:
+        return "MASTER_PORT" in _EARLIER_ENV
+    return "MASTER_PORT" in os.environ or "STANDALONE_PORT" in os.environ
+
+
+def _serve_store(port: int) -> "distributed.TCPStore":
+    """A c10d store server at ``port`` (0: a port the system picks), started
+    as torch's env:// rendezvous starts rank 0's, multi-tenant: that
+    rendezvous, run later in this process for the same port, then serves
+    the process group from this server instead of binding the port again.
+    It counts as no rank (no world size, ``wait_for_workers=False``). With
+    libuv or without, as that rendezvous chooses by default (``USE_LIBUV``,
+    off on Windows, whose torch builds have no libuv).
+
+    The server listens on every interface whatever the address; the
+    address names where the server's own client connects, here the
+    loopback one (Lightning's default address), so a MASTER_ADDR this
+    host is known by elsewhere costs no wait on a route to it."""
+    default = "0" if sys.platform == "win32" else "1"
+    return distributed.TCPStore(
+        host_name="127.0.0.1",
+        port=port,
+        is_master=True,
+        wait_for_workers=False,
+        timeout=_HOLD_TIMEOUT,
+        multi_tenant=True,
+        use_libuv=os.environ.get("USE_LIBUV", default) == "1",
+    )
+
+
+def _hold_main_port(environment: Any) -> "distributed.TCPStore | None":
+    """Serve the c10d store of a stage's process group at the cluster
+    environment's main port, on the node that serves it (node 0), before
+    rank 0 starts any other rank
+    (`_HydraReattachLauncher._call_children_scripts`); the store is held
+    until the ranks it started are reaped. Another node holds nothing: its
+    ranks reach node 0's store.
+
+    Lightning picks that port by binding port 0 and closing it
+    (`find_free_network_port`), and the store used to be bound only as rank
+    0's group formed, after the other ranks had started: two stages that
+    started at once on one host (a sweep's cells under joblib or
+    submitit_local) could draw one port, and a rank of one, connecting to
+    whichever store served it first, joined the other's group and trained
+    in it. Held from here, the port is no other process's to draw or bind,
+    and the ranks this one starts can reach no store but their stage's.
+
+    A port another process already holds is not taken. Where mushin chose
+    it (Lightning's pick, or the one an earlier stage on the Trainer held),
+    the stage holds one the system picks instead, and the environment is
+    pointed at it. Where the user chose it (`_users_port`), or the cluster
+    environment is not Lightning's own, which mushin cannot point elsewhere,
+    the stage fails, before any other rank starts."""
+    if environment.node_rank() != 0:
+        return None
+    port = environment.main_port
+    try:
+        return _serve_store(port)
+    except distributed.DistNetworkError as exc:
+        if _users_port():
+            whose = "the MASTER_PORT (or STANDALONE_PORT) set before the run"
+        elif not isinstance(environment, LightningEnvironment):
+            whose = f"the one its {type(environment).__name__} gives"
+        else:
+            whose = None
+        if whose is not None:
+            raise RuntimeError(
+                f"HydraDDP/HydraFSDP: this stage's process group could not hold "
+                f"port {port}, {whose}: another process holds it ({exc}), as "
+                "a second run's stage does when two run at once on one host "
+                "with the same port. No rank was started. Leave the port "
+                "unset, so that each stage holds a free one, or run such "
+                "stages one at a time on a host."
+            ) from exc
+    store = _serve_store(0)
+    # Lightning keeps the port it picked for the environment's life and has
+    # no setter for it (tests/test_upstream_internals.py lists the attribute).
+    environment._main_port = store.port
+    if environment.main_port != store.port:
+        # A Lightning that no longer reads it: the ranks would be given the
+        # held port, where they could join the other process's group.
+        raise RuntimeError(
+            f"HydraDDP/HydraFSDP: another process holds port {port}, which "
+            "Lightning picked for this stage's process group, and this "
+            "Lightning release cannot be pointed at another. No rank was "
+            "started. Set MASTER_PORT to a free port for the run."
+        )
+    return store
 
 
 def _key_lands(store: Any, key: str) -> bool:
@@ -1523,6 +1623,9 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
     # The strategy's `timeout`, which bounds rank 0's wait in its process
     # group's rendezvous (`_record_failure` names it).
     _timeout: timedelta
+    # The store server holding the stage's port (`_hold_main_port`), from
+    # before the other ranks start until they are reaped.
+    _port_held: "distributed.TCPStore | None"
 
     def __init__(
         self,
@@ -1543,6 +1646,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         self._failure = None
         self._failure_raised = False
         self._failed = threading.Event()
+        self._port_held = None
 
     @property
     def is_interactive_compatible(self) -> bool:
@@ -1799,6 +1903,10 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
             if code != 0 and not failed:
                 unclean.append(f"{who} exited with code {code}")
         destroy.join(_DESTROY_TIMEOUT)
+        # The ranks it started are gone, so none can reach the port once it
+        # is free: let go of the stage's store, which stops once the group's
+        # own (its destroy may still be running) lets go of it too.
+        self._port_held = None
         if destroy.is_alive():
             stuck = (
                 "rank 0's process group was still being destroyed "
@@ -1846,6 +1954,11 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         self._failure = None
         self._failure_raised = False
         self._failed = threading.Event()
+
+        # The stage's port, held before any other rank starts, so they can
+        # reach no store but this stage's (an earlier stage's goes first).
+        self._port_held = None
+        self._port_held = _hold_main_port(self.cluster_environment)
 
         # DDP Environment variables (tracked so _teardown clears only these)
         _set_env("MASTER_ADDR", self.cluster_environment.main_address)

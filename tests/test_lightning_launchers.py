@@ -88,11 +88,18 @@ def test_a_variable_set_before_the_sweep_holds_for_every_cell(monkeypatch, name)
     Regression: found in an audit of the launchers: the teardown
     dropped it after the first cell, so later cells drew a random port (or
     the default address)."""
+    import socket
+
     from lightning_fabric.plugins.environments import LightningEnvironment
 
     import mushin.lightning.launchers as L
 
-    preset = {"MASTER_PORT": "29517", "MASTER_ADDR": "10.0.0.7", "NODE_RANK": "0"}
+    # A free port, not a fixed one: each launch holds it (`_hold_main_port`),
+    # and fails on one another process holds.
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    preset = {"MASTER_PORT": port, "MASTER_ADDR": "10.0.0.7", "NODE_RANK": "0"}
     for var in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv(name, preset[name])
@@ -117,6 +124,174 @@ def test_a_variable_set_before_the_sweep_holds_for_every_cell(monkeypatch, name)
     _set_env(name, "1")
     _teardown()
     assert os.environ.get(name) == preset[name]
+
+
+def _another_cells_store():
+    """A c10d store server on a port the system picks, standing in for
+    another cell's rank 0 serving its group there: started without
+    multi-tenancy, so a stage's hold on the port cannot share it, as it
+    cannot share another process's."""
+    from torch import distributed
+
+    return distributed.TCPStore(
+        "127.0.0.1", 0, is_master=True, wait_for_workers=False, use_libuv=False
+    )
+
+
+def _clear_rendezvous_variables(monkeypatch):
+    for var in (
+        "LOCAL_RANK",
+        "NODE_RANK",
+        "WORLD_SIZE",
+        "RANK",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "STANDALONE_PORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_a_stages_ranks_reach_a_port_no_other_cell_holds(monkeypatch):
+    """Lightning picks a stage's port by binding port 0 and closing it, so
+    two stages that start at once on one host (a sweep's cells under
+    submitit_local or joblib) can draw one port. Here the pick draws a port
+    another cell's rank 0 serves its group at: the ranks this stage starts
+    are given a port the stage holds, from before the first of them starts,
+    and can reach no store but their own stage's.
+
+    Regression: found in an audit of the launchers (E7): the stage's ranks
+    were given the drawn port, and the stage bound it only as rank 0's
+    group formed. Two cells run at once by submitit_local and given one
+    port: a rank of the later one, connecting to the store it found there,
+    joined the earlier one's group and trained in it, and both cells
+    failed."""
+    import lightning_fabric.plugins.environments.lightning as lightning_env
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    other = _another_cells_store()
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.setattr(lightning_env, "find_free_network_port", lambda: other.port)
+    seen = []
+
+    def child(*args, **kwargs):
+        port = int(os.environ["MASTER_PORT"])
+        held = getattr(launcher, "_port_held", None)
+        seen.append((port, held is not None and held.port == port))
+        return _ExitedRank()
+
+    monkeypatch.setattr(L, "_subprocess_call", child)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+    )
+    assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+    L._teardown()
+    [(port, held)] = seen
+    assert port != other.port
+    assert held  # the stage's own store, held while its ranks start
+    assert launcher.cluster_environment.main_port == port
+    assert launcher._port_held is None  # let go once its ranks are reaped
+
+
+@pytest.mark.parametrize("name", ["MASTER_PORT", "STANDALONE_PORT"])
+def test_a_port_the_user_set_that_another_cell_holds_fails_before_any_rank(
+    monkeypatch, name
+):
+    """A port the user set (MASTER_PORT, or the STANDALONE_PORT Lightning's
+    pick returns) that another cell's rank 0 already serves is not one the
+    stage can take or move from: it fails, saying so and what to do, before
+    it starts any rank.
+
+    Regression: found in an audit of the launchers (E7): the stage started
+    its ranks on that port, where they could join the other cell's group,
+    and failed only once its own group could not bind it."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    other = _another_cells_store()
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.setenv(name, str(other.port))
+    started = []
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+    )
+    with pytest.raises(RuntimeError, match=rf"could not hold port {other.port}") as e:
+        launcher.launch(lambda: "ran", trainer=None)
+    assert "set before the run" in str(e.value)
+    assert "No rank was started" in str(e.value)
+    assert started == []
+    L._teardown()
+
+
+def test_a_stage_on_another_node_holds_no_port(monkeypatch):
+    """Node 0 serves a stage's store; a launch on another node starts its
+    ranks to reach it there and holds nothing, so a port node 0 holds (here
+    on the same host, as in a two-node run tried on one machine) is no
+    reason to fail."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    node_0 = _another_cells_store()
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(node_0.port))
+    monkeypatch.setenv("NODE_RANK", "1")
+    seen = []
+
+    def child(*args, **kwargs):
+        seen.append(os.environ["MASTER_PORT"])
+        return _ExitedRank()
+
+    monkeypatch.setattr(L, "_subprocess_call", child)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=2
+    )
+    assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+    L._teardown()
+    assert seen == [str(node_0.port)]
+
+
+@pytest.mark.parametrize("libuv", ["0", "1"])
+def test_rank_0s_rendezvous_serves_its_group_from_the_store_held_for_it(
+    monkeypatch, libuv
+):
+    """Contract: torch's env:// rendezvous on rank 0 serves the process
+    group from the multi-tenant store server this process already runs at
+    the port, rather than binding the port again, which another process
+    holding it would refuse. Holding a stage's port (`_hold_main_port`)
+    relies on it: a torch release that bound the port anyway would fail
+    every stage with "address already in use"."""
+    from datetime import timedelta
+
+    from torch import distributed
+
+    import mushin.lightning.launchers as L
+
+    if libuv == "1" and sys.platform == "win32":
+        pytest.skip("torch's Windows builds have no libuv")
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.setenv("USE_LIBUV", libuv)
+    held = L._serve_store(0)
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(held.port))
+    distributed.init_process_group(
+        "gloo", rank=0, world_size=1, timeout=timedelta(seconds=30)
+    )
+    try:
+        distributed.barrier()
+        # The group's keys are in the held server: one store, not two.
+        assert held.num_keys() > 0
+    finally:
+        distributed.destroy_process_group()
 
 
 def test_setup_environment_noop_when_distributed_uninitialized():
