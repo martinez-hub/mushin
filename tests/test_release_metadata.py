@@ -12,6 +12,7 @@ section, so every one of these must name it.
 
 from __future__ import annotations
 
+import ast
 import re
 import tomllib
 from functools import cache
@@ -69,6 +70,22 @@ def test_readme_bibtex_names_the_package_version():
     match = re.search(r"^\s*version\s*=\s*\{([^}]*)\}", block.group(1), re.MULTILINE)
     assert match, "the README's BibTeX block has no `version = {...}` field"
     assert match.group(1) == _version()
+
+
+def test_mushin_version_is_the_package_version():
+    """Provenance records `mushin.__version__` as the version of the code
+    that ran, so it must be the version this code is released as. Read from
+    the source, as the release script edits it, not from an import, which
+    could find another install."""
+    tree = ast.parse((ROOT / "src/mushin/__init__.py").read_text(encoding="utf-8"))
+    versions = [
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and [getattr(t, "id", None) for t in node.targets] == ["__version__"]
+        and isinstance(node.value, ast.Constant)
+    ]
+    assert versions == [_version()]
 
 
 def test_changelog_footer_links_the_package_version():

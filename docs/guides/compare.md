@@ -40,7 +40,7 @@ For `task="classification"`, the default battery includes:
 | `f1` | Macro-averaged F1 score |
 | `precision` | Macro-averaged precision |
 | `recall` | Macro-averaged recall |
-| `auroc` | Multiclass AUROC |
+| `auroc` | Multiclass one-vs-rest AUROC, macro-averaged over the classes the eval targets hold alongside another (a class absent from them has nothing to rank, as macro F1, precision and recall leave it out); NaN when the targets hold one class |
 | `ece` | Expected calibration error |
 
 For `task="segmentation"`, the battery swaps to: mean IoU (`miou`), Dice

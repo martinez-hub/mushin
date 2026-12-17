@@ -221,9 +221,10 @@ therefore does not cover these, and you should not claim it does.
   the supported, CI-required versions.
 - **The citable version is the package version.** `CITATION.cff`'s `version`
   and `date-released`, the README's BibTeX `version`, the newest
-  `CHANGELOG.md` section and its footer links must all name the version in
-  `pyproject.toml` (`tests/test_release_metadata.py`), so a release bumps them
-  together.
+  `CHANGELOG.md` section and its footer links, and `__version__` in
+  `src/mushin/__init__.py` (which provenance records) must all name the
+  version in `pyproject.toml` (`tests/test_release_metadata.py`), so a release
+  bumps them together (`scripts/release.py` does).
 - **Documented numbers can be pinned by tests.** `tests/test_docs_claims.py`
   checks that thresholds quoted in `docs/guides/statistics.md` match the code.
   If you change one side, change the other; do not just edit the test.

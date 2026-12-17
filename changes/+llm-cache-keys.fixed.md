@@ -1,0 +1,1 @@
+The deprecated `compare_llms` cache keys an input holding a set alike in every process, keys a Hydra config node by its resolved content rather than its whole config, and gives each repeat of a duplicate input its own entry, so a replay hits and returns what the run it replays returned.
