@@ -265,10 +265,11 @@ def test_a_subdir_that_cannot_be_resolved_fails_the_launch_naming_it(
     tmp_path, monkeypatch, launcher, on_error
 ):
     """``hydra.sweep.subdir`` is resolved in each job's config, as Hydra
-    resolves it, not checked before the launch (as a ``working_dir`` is):
-    one reading an unset environment variable fails the launch under either
-    `on_error`, with OmegaConf's error naming the subdir and why, before any
-    cell's task runs. The workflows guide said it was refused, a sentence
+    resolves it; run()'s check of where the jobs run, before the launch,
+    leaves one that does not resolve to the launch: one reading an unset
+    environment variable fails the launch under either `on_error`, with
+    OmegaConf's error naming the subdir and why, before any cell's task
+    runs. The workflows guide said it was refused, a sentence
     about the ``working_dir`` that had come to follow the subdir's."""
     from omegaconf.errors import InterpolationResolutionError
 

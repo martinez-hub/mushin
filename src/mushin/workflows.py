@@ -48,6 +48,7 @@ from ._console import echo, warn_best_effort
 from ._hydra import BASIC_SWEEPER as _BASIC_SWEEPER
 from ._hydra import VERSION_BASE_DEFAULT as _VERSION_BASE_DEFAULT
 from ._hydra import (
+    JobDirs,
     UnresolvedSweepDir,
     hydra_at_least_14,
     initialized,
@@ -4031,8 +4032,13 @@ def _remember_deadline(budget_id: str, deadline: float) -> None:
 
 def _job_dir(job) -> Path:
     """A launched job's dir: the `working_dir` Hydra reports for it, resolved
-    against the original cwd."""
-    return Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir
+    against the original cwd, each ``..`` folded away as the file system
+    folds it. Hydra joins the subdir as it resolves it, so a swept value
+    holding ``..`` under ``${hydra:job.override_dirname}`` left one in the
+    path, and the manifest named the cell by a dir no reader finds."""
+    return Path(
+        os.path.normpath(Path(job.hydra_cfg.hydra.runtime.cwd) / job.working_dir)
+    )
 
 
 def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
@@ -4041,14 +4047,18 @@ def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
     naming its run (``hydra.job.mushin_run_id``; any multirun.yaml, for a
     job that names none), and the jobs must agree on it.
 
-    Each job climbs from as many levels up as its ``hydra.sweep.subdir``'s
-    text has parts (`subdir_depth`, the rule `_cell_sweep_root` resolves in
-    the job), since a launched job's config cannot resolve it: a swept value
-    holding ``/`` under ``${hydra:job.override_dirname}`` puts the job deeper
-    than counted, never shallower, and the climb finds its root all the
-    same. A nested subdir (``a_${a}/b_${b}``) puts the root more than one
-    level up: it was taken as the first job dir's parent, which held no
-    multirun.yaml, and run() raised once every cell had run.
+    A job that names its run climbs from its dir's parent: only its sweep
+    root holds a multirun.yaml naming the run. One that names none (a
+    runner pickled by an earlier mushin) climbs from as many levels up as
+    its ``hydra.sweep.subdir``'s text has parts (`subdir_depth`), since a
+    launched job's config cannot resolve it, so a multirun.yaml between
+    them (of an earlier sweep into a cell's parent) is not taken for its
+    root: a swept value holding ``/`` under ``${hydra:job.override_dirname}``
+    puts the job deeper than counted, and one holding ``..`` shallower
+    (``a_${a}/${b}`` with b=``../c`` is one level down), where that climb
+    passed the root by. A nested subdir (``a_${a}/b_${b}``) puts the root
+    more than one level up: it was taken as the first job dir's parent,
+    which held no multirun.yaml, and run() raised once every cell had run.
 
     Raises FileNotFoundError, naming ``hydra.sweep.subdir``, where a job
     finds no such dir or the jobs find different ones."""
@@ -4074,7 +4084,11 @@ def _sweep_root(jobs: Sequence[Any], dirs: Sequence[Path]) -> Path:
     for job, d in zip(jobs, dirs, strict=True):
         run = hydra_run_stamp(job.hydra_cfg)
         parents = d.parents
-        start = max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        start = (
+            0
+            if run is not None
+            else max(min(subdir_depth(job.hydra_cfg.hydra), len(parents)) - 1, 0)
+        )
         root = next((p for p in parents[start:] if names(p, run)), None)
         found.setdefault(root, []).append(d)
     if len(found) == 1 and None not in found:
@@ -4115,6 +4129,271 @@ def _cells_inside_cells(dirs: Sequence[Path]) -> list[tuple[Path, Path]]:
     it. No reader of the sweep looks inside a cell's dir (`cell_dirs`)."""
     own = set(dirs)
     return [(d, p) for d in dirs for p in d.parents if p in own]
+
+
+def _folds_case(where: str) -> bool:
+    """Whether the file system that holds, or will hold, the dir ``where``
+    takes two names that differ only in case for one name (macOS's and
+    Windows' do by default; Linux's mostly do not): told by a file of its
+    own, made in the nearest dir of ``where`` that exists and removed at
+    once. False where that cannot be told (no such dir can be written in),
+    so names are then compared as written."""
+    d = Path(where)
+    while not d.is_dir():
+        if d.parent == d:
+            return False
+        d = d.parent
+    probe = d / f".mushin-case-probe-{uuid.uuid4().hex}-A"
+    try:
+        os.close(os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError:
+        return False
+    try:
+        return (d / probe.name.lower()).exists()
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
+def _refuse_cells_sharing_a_dir(dirs: JobDirs) -> None:
+    """Refuse a sweep whose ``hydra.sweep.subdir`` gives two of its cells
+    one dir, or a cell a dir that is not below the sweep's own, before any
+    of its jobs runs: ``dirs`` is where each will run (`mushin._hydra.
+    job_dirs`), which `launch` reads once it has composed the sweep's
+    config.
+
+    Each cell's job writes Hydra's snapshot, its records and its results
+    in its dir, and every reader of the sweep (a reload, a resume, `show`)
+    finds a cell by its dir below the sweep's. In a dir several cells
+    shared, the last to write left its files: the run returned every
+    result, said nothing, and its sweep held one cell for them on disk (a
+    subdir leaving a swept key out, as Hydra's
+    ``hydra.job.config.override_dirname.exclude_keys`` does, or two values
+    naming one path, ``data`` and ``data/``). A cell in the sweep's own
+    dir, or outside it, no reader found. Dirs are compared as
+    the file system resolves them: each ``..`` and doubled ``/`` folded
+    away (`job_dirs`), and case too where the file system ignores it
+    (`_folds_case`, asked only when two dirs differ only in case)."""
+    root = dirs.root
+    # Each dir below the root, by its path from it as compared: as written,
+    # and the jobs that run there.
+    below: dict[str, tuple[str, list[list[str]]]] = {}
+    astray: list[tuple[list[str], str]] = []
+    for overrides, where in dirs.jobs:
+        try:
+            path = os.path.relpath(where, root)
+        except ValueError:  # on another drive (Windows)
+            path = os.pardir
+        if path in (os.curdir, os.pardir) or path.startswith(os.pardir + os.sep):
+            astray.append((overrides, where))
+        else:
+            below.setdefault(path, (path, []))[1].append(overrides)
+    if len({path.lower() for path in below}) < len(below) and _folds_case(root):
+        folded: dict[str, tuple[str, list[list[str]]]] = {}
+        for path, jobs in below.values():
+            folded.setdefault(path.lower(), (path, []))[1].extend(jobs)
+        below = folded
+    shared = [(path, jobs) for path, jobs in below.values() if len(jobs) > 1]
+    if not shared and not astray:
+        return
+
+    def cells(jobs: list[list[str]]) -> str:
+        named = [repr(" ".join(job)) for job in jobs[:3]]
+        if len(jobs) > 3:
+            named.append(f"{len(jobs) - 3} more")
+        return " and ".join([", ".join(named[:-1]), named[-1]] if named[1:] else named)
+
+    why = [f"the cells {cells(jobs)} share the dir {path!r}" for path, jobs in shared]
+    why += [
+        f"the cell {cells([job])} runs in "
+        + ("the sweep's own dir" if where == root else f"{where!r}, outside it")
+        for job, where in astray
+    ]
+    raise ValueError(
+        f"hydra.sweep.subdir={dirs.subdir!r} lays out the cells of this "
+        f"sweep, in {root!r}, so that {'; '.join(why[:3])}"
+        + (f"; and {len(why) - 3} more so" if len(why) > 3 else "")
+        + ". Paths are compared as the file system resolves them: each '..' "
+        "and doubled '/' folded away, and case where it ignores case. Each "
+        "cell's job writes Hydra's snapshot, its records and its results in "
+        "its own dir, where every reader of the sweep (a reload, a resume, "
+        "show) finds the cell: cells sharing a dir would write over one "
+        "another's, and a cell outside the sweep's dir is found by none. "
+        "Give each cell a dir of its own below it: a subdir that names every "
+        "swept parameter (one that hydra.job.config.override_dirname."
+        "exclude_keys leaves out names no dir) by values that are not "
+        "paths, or Hydra's default, ${hydra.job.num}."
+    )
+
+
+#: The prefix of the file by which a job claims its cell's dir for its run
+#: (`_claim_cell_dir`); the run's id completes the name.
+_CLAIM_PREFIX = ".mushin_claim."
+
+# How many times a job reads a claim whose creator is between its create
+# and its write, before it takes the claim for one it cannot read: 2 ms
+# apart at first, then longer, about a second in all. The tasks of one job
+# (a multi-node DDP job) claim their cell's dir together, and on a network
+# file system one may see another's claim made but not yet written: read
+# too soon, a task would refuse the cell its job's other tasks run.
+_CLAIM_READS = 30
+
+
+def _read_claim(path: Path) -> dict | None:
+    """The claim at ``path`` (`_claim_cell_dir`), or None where it cannot be
+    read whole: its creator writes it, newline last, in one write right
+    after creating it, so an incomplete one is read again
+    (`_CLAIM_READS`)."""
+    import time
+
+    for attempt in range(_CLAIM_READS):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            text = ""
+        if text.endswith("\n"):
+            try:
+                claim = json.loads(text)
+            except ValueError:
+                return None
+            return claim if isinstance(claim, dict) else None
+        if attempt < _CLAIM_READS - 1:
+            time.sleep(min(0.002 * (attempt + 1), 0.05))
+    return None
+
+
+def _claim_cell_dir(
+    cell_dir: Path, run_id: str, num: int, overrides: list[str] | None
+) -> str | None:
+    """Claim ``cell_dir`` for job ``num`` of run ``run_id``, whose overrides
+    are ``overrides``: None where the job may run its cell there, else why
+    it may not.
+
+    run() refuses a sweep that would give two cells one dir before it
+    launches (`_refuse_cells_sharing_a_dir`), where it can tell where each
+    job will run: under Hydra's basic sweeper, from a subdir that resolves
+    alike there and in the job. This is for the rest (a sweeper that picks
+    its jobs as it runs, a subdir read from a clock or from the scheduler's
+    job id, which the cells of one job share under ``cells_per_job``, a
+    file system that takes two names for one beyond case), before anything
+    of the cell is written in the dir. Hydra has written the job's own
+    snapshot there by then; the records and results of the cell that
+    claimed the dir first stay whole, and the job that comes second is not
+    run, saying which cells share the dir.
+
+    The claim is a file named after the run, made only where none is
+    (``O_EXCL``, atomic on a local file system and on NFS from v3), holding
+    the job's number: a requeued job, or another task of a job of several,
+    finds its own number in it and runs, while a later run (a resume) has
+    another id, and removes the earlier runs' claims once it holds its own.
+    A claim that cannot be read whole is taken for another job's. One that
+    cannot be made (a dir that takes no new file) is not: the job runs, as
+    before claims were made.
+
+    The dir must not be the sweep's own either: a subdir that resolves to
+    nothing, or to ``a/..``, put the cell there, where a multirun.yaml
+    naming the run is."""
+    from ._hydra import YamlReadError
+    from ._hydra_yaml import hydra_run_stamp
+
+    record = multirun_path(cell_dir)
+    if record.is_file():
+        try:
+            stamp = hydra_run_stamp(load_from_yaml(record))
+        except (OSError, YamlReadError):
+            stamp = None  # names no run it can be told by
+        if stamp == run_id:
+            return (
+                f"job {num} ({' '.join(overrides or [])}) would run its cell in "
+                f"the sweep's own dir {str(cell_dir)!r}: hydra.sweep.subdir "
+                "resolves to no dir below it for this job. Its cell was not run. "
+                "Give each cell a dir of its own below the sweep's."
+            )
+    path = cell_dir / f"{_CLAIM_PREFIX}{run_id}"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        claim = _read_claim(path)
+        if claim is None or claim.get("num") != num:
+            other = (
+                f"job {claim.get('num')} ({' '.join(claim.get('overrides') or [])})"
+                if claim is not None
+                else f"another job, whose claim {str(path)!r} cannot be read"
+            )
+            return (
+                f"job {num} ({' '.join(overrides or [])}) would run its cell in "
+                f"{str(cell_dir)!r}, which {other} of the same run claimed "
+                "first: hydra.sweep.subdir gives the two cells one dir, and "
+                "this one would write over the other's records and results. "
+                "Its cell was not run. Give each cell a dir of its own (run() "
+                "refuses such a sweep before it launches where it can tell "
+                "where each job runs, and could not tell for this one)."
+            )
+    except OSError:
+        return None
+    else:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"num": num, "overrides": overrides}) + "\n")
+        except OSError:
+            # A claim left half written would refuse this job's own
+            # requeue: none, rather.
+            with contextlib.suppress(OSError):
+                path.unlink()
+            return None
+    try:
+        with os.scandir(cell_dir) as entries:
+            stale = [
+                Path(entry.path)
+                for entry in entries
+                if entry.name.startswith(_CLAIM_PREFIX) and entry.name != path.name
+            ]
+    except OSError:
+        stale = []
+    for earlier in stale:  # earlier runs' claims
+        with contextlib.suppress(OSError):
+            earlier.unlink()
+    return None
+
+
+def _warn_jobs_received_one_cell(
+    jobs: Sequence[Any], keyed: dict[str, tuple[dict, list[int]]]
+) -> None:
+    """Warn that jobs of a run received the same swept values, so ran one
+    cell, which the run's results and every reader hold once: ``keyed``
+    maps each cell's key to its swept values and the indices in ``jobs`` of
+    the jobs that ran it.
+
+    run() refuses two values that reach the task as one before it launches
+    (its duplicate-value guard), but for two lists or dicts that each job
+    merges into its key's default (``{"lr": 0.1}`` and ``{"mom": 0.9}``
+    onto ``{"lr": 0.1, "mom": 0.9}``): only each job's compose makes that
+    merge. The cell's result is right, its jobs having run one config, but
+    the axis holds fewer values than the sweep gave it, and a job's work
+    was spent again; nothing said so."""
+    shared = [(combo, nums) for combo, nums in keyed.values() if len(nums) > 1]
+    if not shared:
+        return
+    import warnings
+
+    combo, nums = shared[0]
+    named = " and ".join(
+        repr(" ".join(getattr(jobs[i], "overrides", None) or [])) for i in nums[:3]
+    )
+    values = ", ".join(f"{name}={value!r}" for name, value in combo.items())
+    more = f", and {len(shared) - 1} more cell(s) so" if len(shared) > 1 else ""
+    warnings.warn(
+        f"{sum(len(n) for _, n in shared)} jobs of this sweep ran "
+        f"{len(shared)} cell(s), each held once in the results: {named} each "
+        f"received {values}{more}. Two swept lists or dicts that each job "
+        "merges into its key's default can reach the task as one value, which "
+        "run() cannot tell before the launch. Sweep values that differ once "
+        "merged (each written in full).",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _cell_sweep_root() -> Path:
@@ -5586,6 +5865,18 @@ class _TaskRunner:
         # project's file cap it is most of a sidecar's size.
         job_num, choices = _current_job_fields()
         job_id = _current_job_id()
+        # The cell's dir is this job's alone in its run, claimed before
+        # anything of the cell is written there (`_claim_cell_dir`). A job
+        # refused it writes nothing there, not even its failure: the dir
+        # holds the other cell's records.
+        if job_num is not None and self.run_id is not None:
+            taken = _claim_cell_dir(
+                Path.cwd(), self.run_id, job_num, _current_job_overrides()
+            )
+            if taken is not None:
+                if self.on_error == "nan":
+                    return _FailedRun(RuntimeError(taken))
+                raise RuntimeError(taken)
         # In a job of several tasks (a multi-node DDP job, `tasks_per_node >
         # 1`) every task runs this cell, but only the first (global rank 0)
         # writes its records, its result and its cache entry: a task that
@@ -8860,6 +9151,9 @@ class BaseWorkflow:
                 config_name=config_name,
                 job_name=job_name,
                 with_log_configuration=with_log_configuration,
+                # Two cells in one dir, or one outside the sweep's: refused
+                # once the sweep's config is composed, before any job runs.
+                check_dirs=_refuse_cells_sharing_a_dir,
             )
         except Exception as e:
             amended = _with_launcher_hint(e, launcher)
@@ -9920,6 +10214,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         self.failures = []
         self.skipped = []
         job_metrics: list[Any] = []
+        # Each cell's key, with its swept values and the jobs that ran it.
+        keyed: dict[str, tuple[dict, list[int]]] = {}
         for i, (job, cfg, wdir) in enumerate(
             zip(self.jobs, self.cfgs, self.multirun_working_dirs, strict=True)
         ):
@@ -9931,10 +10227,12 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             swept_combo = self._combo_of_cfg(cfg, choices=choices, i=i)
             job_combo = self._job_combo(swept_combo, i)
             key = combo_key(swept_combo)
+            keyed.setdefault(key, (swept_combo, []))[1].append(i)
             # A key an earlier job took: two swept values its jobs received
-            # as one (a sweep run() refuses, `_received_coordinates`). One
-            # cell, the last of its jobs, as the manifest marks it and every
-            # reader takes it (`_one_row_per_cell`).
+            # as one (a sweep run() refuses, `_received_coordinates`, but for
+            # two lists or dicts its jobs merge into one value, said below).
+            # One cell, the last of its jobs, as the manifest marks it and
+            # every reader takes it (`_one_row_per_cell`).
             if key in self._metrics_by_combo or any(
                 f["combo"] == key for f in (*self.failures, *self.skipped)
             ):
@@ -10009,6 +10307,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
         from ._sweep_io import clear_displaced
 
         clear_displaced(self.working_dir)
+
+        _warn_jobs_received_one_cell(self.jobs, keyed)
 
         if self.failures:
             import warnings

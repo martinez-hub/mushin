@@ -591,6 +591,14 @@ def test_resolving_the_sweep_dir_leaves_every_logger_as_it_found_it(fresh_logger
             2,
             id="resolved-value-holding-a-slash",
         ),
+        pytest.param(
+            {
+                "job": {"override_dirname": "opt=a/b/.."},
+                "sweep": {"subdir": "${hydra.job.override_dirname}"},
+            },
+            1,
+            id="resolved-value-holding-dotdot",
+        ),
         pytest.param({"sweep": {"subdir": "a_${a}/b_${b}"}}, 2, id="unresolved-nested"),
         pytest.param({"sweep": {"subdir": "job_${a}"}}, 1, id="unresolved-flat"),
         pytest.param({"sweep": {"dir": "s"}}, 1, id="no-subdir"),
@@ -603,9 +611,10 @@ def test_the_subdir_depth_counts_the_resolved_subdir_else_its_text_else_one(
     """How many levels below the sweep root a job's dir sits: counted on
     ``hydra.sweep.subdir`` resolved where the config resolves it (a running
     job's: an override_dirname whose swept value holds ``/`` is two levels,
-    though its text is one), on its text where it does not (a launched
-    job's record, which cannot resolve the job's own keys), and Hydra's
-    default, 1, where there is no subdir at all."""
+    though its text is one, and one whose value is ``a/b/..`` one level, as
+    the file system folds the ``..``), on its text where it does not (a
+    launched job's record, which cannot resolve the job's own keys), and
+    Hydra's default, 1, where there is no subdir at all."""
     cfg = OmegaConf.create({"hydra": hydra})
     assert subdir_depth(cfg.hydra) == depth
 

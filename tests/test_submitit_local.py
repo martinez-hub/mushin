@@ -3491,9 +3491,10 @@ def test_a_dead_jobs_unreached_cell_replaces_an_earlier_runs_record(
 def test_cells_sharing_a_dir_in_one_job_never_take_each_others_result(
     tmp_path, monkeypatch
 ):
-    """Two cells of one job in one dir (a constant `hydra.sweep.subdir`); the
-    second dies before its runner starts. Its job id is the first's, so only
-    the job number tells the first's completed record from its own.
+    """Two cells of one job in one dir (a `hydra.sweep.subdir` naming the
+    job's id, which run()'s check before the launch sees as a dir per cell);
+    the second dies before its runner starts. Its job id is the first's, so
+    only the job number tells the first's completed record from its own.
 
     Mutant caught: `record_dead_cell` matching by job id alone (the commit
     before this one), which reports 0.1 for both."""
@@ -3509,6 +3510,47 @@ def test_cells_sharing_a_dir_in_one_job_never_take_each_others_result(
         )
     v = ds["v"].values
     assert v[0] == 0.1 and np.isnan(v[1])
+
+
+def test_the_cells_of_one_job_in_its_job_id_s_dir_are_not_run_over(tmp_path):
+    """A subdir naming the job's id (`${hydra.job.id}`) gives each cell its
+    own dir in the driver, where run() checks the layout before the launch,
+    but one dir to the cells of each job under `cells_per_job`, which share
+    the scheduler's job id. The first cell of each job runs there; the
+    second fails, naming both cells, and records nothing there, so the
+    first's record and result stay its own, and a reload reads its value.
+
+    Regression: the second ran in the first's dir and wrote over its
+    records and results, so a reload read the second cell of each job
+    alone."""
+    from mushin._resume import read_cell_status
+
+    wd = tmp_path / "s"
+    with pytest.warns(UserWarning, match="2 run"):
+        ds = tasks.lr_value.run(
+            lr=multirun([0.1, 0.2, 0.3, 0.4]),
+            seed=0,
+            working_dir=str(wd),
+            on_error="nan",
+            overrides=["hydra.sweep.subdir=job_${hydra.job.id}"],
+            launcher="submitit_local",
+            launcher_config={"timeout_min": 1, "cells_per_job": 2},
+        )
+    v = ds["v"].values.ravel()
+    assert v[0] == 0.1 and v[2] == 0.3
+    assert np.isnan(v[1]) and np.isnan(v[3])
+    dirs = sorted(wd.glob("job_*"))
+    assert len(dirs) == 2
+    combos = sorted(read_cell_status(d)["combo"]["lr"] for d in dirs)
+    assert combos == [0.1, 0.3]
+    failures = tasks.lr_value.workflow.failures
+    assert _combos(failures) == ["lr=0.2", "lr=0.4"]
+    (error,) = [f["exception"] for f in failures if f["combo"] == "lr=0.2"]
+    assert "job 1 (+lr=0.2 +seed=0)" in error and "job 0 (+lr=0.1 +seed=0)" in error
+    # Each cell a reload finds holds its own value, never another's.
+    reloaded = _reloaded(wd).to_xarray()["v"]
+    found = {float(lr): float(reloaded.sel(lr=lr).item()) for lr in reloaded["lr"]}
+    assert {lr: v for lr, v in found.items() if v == v} == {0.1: 0.1, 0.3: 0.3}
 
 
 def _runs(path: Path) -> list[int]:

@@ -31,7 +31,7 @@ import contextlib
 import functools
 import os
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -285,11 +285,16 @@ def subdir_depth(hydra: Any) -> int:
     job's live config does, while a launched job's detached config cannot
     resolve the job's own keys (``${a}``), so there the unresolved text is
     counted instead. Climbing from a job dir needs no read of
-    ``hydra.sweep.dir``, whose default holds a ``${now:...}``."""
+    ``hydra.sweep.dir``, whose default holds a ``${now:...}``.
+
+    The resolved subdir is counted as the file system resolves it, each
+    ``..`` taking back the part before it: a swept value ``a/b/..`` under
+    ``${hydra:job.override_dirname}`` puts its job one level down, not three,
+    and counted as written, a job climbed past its sweep root."""
     from pathlib import Path
 
     try:
-        return max(len(Path(str(hydra.sweep.subdir)).parts), 1)
+        return max(len(Path(os.path.normpath(str(hydra.sweep.subdir))).parts), 1)
     except Exception:  # noqa: BLE001 - not resolvable here: count the text
         pass
     try:
@@ -1174,6 +1179,7 @@ def launch(
     config_name: str,
     job_name: str,
     with_log_configuration: bool,
+    check_dirs: Callable[[JobDirs], None] | None = None,
 ) -> Any:
     """Run ``task_function`` over the sweep ``overrides`` describe, on
     ``config``, as ``python app.py --multirun <overrides>`` would: Hydra's own
@@ -1191,7 +1197,11 @@ def launch(
     what it gives), and it calls the
     callbacks' ``on_multirun_end`` even when a job raises. ``Hydra.multirun``
     is internal, but takes the same arguments in every Hydra mushin supports
-    (1.3.7 to 1.4)."""
+    (1.3.7 to 1.4).
+
+    ``check_dirs``, given, is handed where the jobs will run (`job_dirs`)
+    once the sweep's config is composed, before any job runs, and may
+    raise to refuse the launch (`_reading_the_sweep_config`)."""
     import dataclasses
 
     # A dataclass config can come back from a sweep emptied: cloudpickle
@@ -1221,7 +1231,7 @@ def launch(
     ) as global_hydra:
         hydra = global_hydra.hydra
         assert hydra is not None  # set by `initialize`
-        with _reading_the_sweep_config(hydra, launch_logging):
+        with _reading_the_sweep_config(hydra, launch_logging, check_dirs):
             jobs = hydra.multirun(
                 config_name=config_name,
                 task_function=task_function,
@@ -1944,13 +1954,108 @@ def refuse_adaptive_sweeper(cfg: Any) -> None:
     )
 
 
+#: Hydra's own ``hydra.sweep.subdir``: each job's number names its dir, so
+#: no two jobs of a sweep share one, and each is one level below its root.
+DEFAULT_SUBDIR = "${hydra.job.num}"
+
+
+class JobDirs(NamedTuple):
+    """Where the jobs of a sweep run, as `job_dirs` finds it."""
+
+    #: ``hydra.sweep.subdir``, as written.
+    subdir: str
+    #: The sweep's dir, ``hydra.sweep.dir``, absolute.
+    root: str
+    #: Each job's overrides, as its sweeper writes them, and its dir, as
+    #: ``run_job`` makes ``hydra.runtime.output_dir`` of it: absolute, each
+    #: ``..`` and doubled separator folded away.
+    jobs: list[tuple[list[str], str]]
+
+
+def job_dirs(hydra: Any, cfg: Any) -> JobDirs | None:
+    """Each job's dir in the sweep whose config ``Hydra.multirun`` has
+    composed as ``cfg``, with ``hydra`` the Hydra that composed it, before
+    it builds the sweeper: its jobs listed as Hydra's basic sweeper lists
+    them (``split_arguments``, over ``hydra.sweeper.params`` and the task's
+    overrides), each job's config composed and numbered as the basic
+    launcher composes and numbers it (``load_sweep_config``), and its dir
+    resolved as ``run_job`` resolves it, with that config installed as the
+    HydraConfig: ``hydra.sweep.dir`` joined with ``hydra.sweep.subdir``,
+    made absolute. The sweep's own dir is resolved first, so a
+    ``${now:...}`` there holds one time in every job, as the jobs take it
+    from the sweep config's cache. ``cfg`` is left as it was.
+
+    None where the subdir is Hydra's own (`DEFAULT_SUBDIR`), which no two
+    jobs share: a compose per job costs what the sweeper's own check of
+    each job's config costs, again. None under another sweeper too, whose
+    jobs are not known before it runs them. What composing a job or
+    resolving its dir raises is raised; the HydraConfig the process held is
+    put back after, on an error too."""
+    import copy
+
+    from hydra._internal.core_plugins.basic_sweeper import BasicSweeper
+    from hydra.core.hydra_config import HydraConfig
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from omegaconf import OmegaConf, open_dict
+
+    if OmegaConf.select(cfg, "hydra.sweeper._target_") != BASIC_SWEEPER:
+        return None
+    subdir = OmegaConf.to_container(cfg.hydra.sweep, resolve=False).get("subdir")
+    if subdir == DEFAULT_SUBDIR:
+        return None
+    loader = hydra.config_loader
+    params = OmegaConf.select(cfg, "hydra.sweeper.params")
+    arguments = [
+        f"{key}={value}"
+        for key, value in (
+            {} if params is None else OmegaConf.to_container(params, resolve=True)
+        ).items()
+    ]
+    arguments += OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
+    parsed = OverridesParser.create(config_loader=loader).parse_overrides(arguments)
+    (listed,) = BasicSweeper.split_arguments(parsed, None)
+    # The sweep's config is installed as Hydra 1.4's multirun installs it
+    # for its sweeper and launcher, but a copy: Hydra's `set_config` makes
+    # the ``hydra`` node it is given read-only, and 1.4's multirun writes
+    # ``hydra.mode`` into the config it composed once this has read it. The
+    # copy holds the config's resolver cache, which each job's config takes
+    # (`load_sweep_config`), as the jobs of the launch take the config's.
+    sweep = copy.deepcopy(cfg)
+    hydra_config = HydraConfig.instance()
+    callers_cfg = hydra_config.cfg
+    try:
+        hydra_config.set_config(sweep)
+        root = os.path.abspath(str(OmegaConf.select(sweep, "hydra.sweep.dir")))
+        jobs = []
+        for num, overrides in enumerate(listed):
+            job = loader.load_sweep_config(sweep, list(overrides))
+            with open_dict(job):
+                job.hydra.job.id = str(num)
+                job.hydra.job.num = num
+            hydra_config.set_config(job)
+            where = os.path.join(
+                str(OmegaConf.select(job, "hydra.sweep.dir")),
+                str(OmegaConf.select(job, "hydra.sweep.subdir")),
+            )
+            jobs.append((list(overrides), os.path.abspath(where)))
+    finally:
+        hydra_config.cfg = callers_cfg
+    return JobDirs(str(subdir), root, jobs)
+
+
 @contextlib.contextmanager
-def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None]:
+def _reading_the_sweep_config(
+    hydra: Any,
+    noted: LaunchLogging,
+    check_dirs: Callable[[JobDirs], None] | None = None,
+) -> Iterator[None]:
     """``hydra`` (the Hydra `initialized` made) reading the sweep's config
     as ``Hydra.multirun`` composes it, before it builds the sweeper: noting
     in ``noted`` what that config's logging configures (`LaunchLogging.note`),
     for `_callers_logging` to leave as new loggers once the launch is over,
-    and refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`).
+    refusing a sweeper run() cannot take (`refuse_adaptive_sweeper`), and
+    handing ``check_dirs`` where its jobs will run (`job_dirs`), to refuse a
+    layout before any job runs.
 
     Read off the config ``multirun`` composes, through its own
     ``compose_config``, rather than composed a second time, which would
@@ -1959,14 +2064,29 @@ def _reading_the_sweep_config(hydra: Any, noted: LaunchLogging) -> Iterator[None
     sends Hydra's state to its jobs (joblib's) then sends this Hydra as it
     was made. A Hydra whose multirun composed some other way would note
     nothing, and leave such a logger as the launch set it;
-    tests/test_regressions_launchers_misc.py fails on it."""
+    tests/test_regressions_launchers_misc.py fails on it.
+
+    A job whose config does not compose, or whose dir does not resolve
+    (an unset environment variable), is left to the launch, which fails on
+    it with Hydra's or OmegaConf's own error, as it did before its dirs
+    were read: nothing is checked then."""
     compose = hydra.compose_config
 
     def compose_reading(*args: Any, **kwargs: Any) -> Any:
+        from hydra.errors import HydraException
+        from omegaconf.errors import OmegaConfBaseException
+
         vars(hydra).pop("compose_config", None)
         cfg = compose(*args, **kwargs)
         noted.note(cfg)
         refuse_adaptive_sweeper(cfg)
+        if check_dirs is not None:
+            try:
+                dirs = job_dirs(hydra, cfg)
+            except (HydraException, OmegaConfBaseException):
+                dirs = None
+            if dirs is not None:
+                check_dirs(dirs)
         return cfg
 
     hydra.compose_config = compose_reading
