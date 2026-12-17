@@ -441,17 +441,21 @@ list of values, and every combination is one cell.
   A raw `overrides=[...]` sweep is your own Hydra syntax: a raw comma sweep
   keeps its quotes, and a raw `choice(...)` drops them. Under a sweeper
   other than Hydra's basic one, chosen with `sweeper=` or in the config's
-  defaults list, no swept string is refused or rewritten: that sweeper
-  writes its jobs its own way from the `choice()` it is handed (a comma
-  sweep for an axis holding `None`). The string `"???"` is refused under
-  any sweeper, swept or fixed, and anywhere in a list or dict value:
-  OmegaConf reads it as a missing value wherever a config holds it, so its
-  cell would run with that entry unset. So is a string the sweep's YAML
-  files would not give back as itself on the installed OmegaConf: 2.3
-  writes U+0085 (NEXT LINE) as a line break, which reads back as a space,
-  so the run's dataset, a reload and `mushin.show` would hold another
-  string than the one its cell ran with (2.4.1 keeps it). `None` inside a
-  swept list or dict runs.
+  defaults list, no axis is rewritten: that sweeper writes its jobs its own
+  way from the `choice()` it is handed (a comma sweep for an axis holding
+  `None`), and Hydra's own sweeper plugins write each value without its
+  quotes, from either. So there a string that would not reach the task as
+  written without its quotes is refused before launch, on an axis of any
+  size, and the error names the sweeper: sweep it under the basic sweeper,
+  or sweep values that reach the task as written and map them in the task.
+  The string `"???"` is refused under any sweeper, swept or fixed, and
+  anywhere in a list or dict value: OmegaConf reads it as a missing value
+  wherever a config holds it, so its cell would run with that entry unset.
+  So is a string the sweep's YAML files would not give back as itself on
+  the installed OmegaConf: 2.3 writes U+0085 (NEXT LINE) as a line break,
+  which reads back as a space, so the run's dataset, a reload and
+  `mushin.show` would hold another string than the one its cell ran with
+  (2.4.1 keeps it). `None` inside a swept list or dict runs.
 - **A cell is named by the value its job received.** A typed field converts
   what it is given (a `float` field takes `multirun([1, 2])` as `1.0` and
   `2.0`), and a raw `overrides=[...]` sweep, your own Hydra syntax, can reach
@@ -468,7 +472,8 @@ list of values, and every combination is one cell.
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
   and `None` and `'None'`, which every reader keys as one cell), are refused
-  before launch, as a repeated value is, unless one is written with `${...}`:
+  before launch, under any sweeper, as a repeated value is, unless one is
+  written with `${...}`:
   each job resolves an interpolation for itself, so
   `lr=multirun(["${base_lr}", 0.1])` runs. Lists and dicts are compared as
   written, a dict's keys in any order (a dict written twice, in two key
@@ -539,10 +544,22 @@ list of values, and every combination is one cell.
   runs, whether `sweeper=`, a `hydra/sweeper=` override or the config's
   defaults list chooses one: each reads one number back from each job, where
   a task returns a dict of metrics. (A `dry_run=True` preview composes no
-  sweeper, so it previews such a sweep; its run is refused.) To use a
+  sweeper, so it previews such a sweep, and its run is refused; a preview
+  that sweeps a string such a sweeper would not hand over as written is
+  refused too.) To use a
   searcher, run it as a separate step and feed the winners to a mushin grid;
   see [Hyperparameter search](#hyperparameter-search). A `glob(...)` sweep of
   config-group options is not supported either; list the options instead.
+  Nor is a sweep written into the sweeper's own `params`, Hydra's
+  `hydra: sweeper: params:` block (in the config `run()` is given, or in a
+  `hydra/sweeper` option): `run()` reads a sweep's grid from its overrides,
+  which do not hold such an axis, so it refuses one before any job runs,
+  naming the key. Sweep it as a keyword (`a=multirun([3, 4])`) or in
+  `overrides=` instead; a key set there to one value is a fixed value, and
+  runs, as does a key that a keyword or `overrides=` sets too: Hydra's
+  basic sweeper launches their values in its place. (As with the sweepers
+  above, a `dry_run=True` preview composes no sweeper, so it previews the
+  sweep without that axis; its run is refused.)
 
 ## Using mushin alongside your experiment tracker
 
@@ -873,11 +890,13 @@ included) and the logging it configured. The app's log handlers are kept
 open through the sweep rather than closed by it, so its own log keeps
 getting its lines, a file opened in mode `"w"` and a buffering handler
 included. Each sweep logs to its jobs' logs as it would outside an app.
-The app's `HydraConfig` is set aside too where `run()`, or a reload in the
-app, reads a cell's config back: a swept dict merged into a default that
+Where `run()`, or a reload in the app, reads a cell's config back, the
+app's `HydraConfig` is not read: a swept dict merged into a default that
 reads Hydra's own resolver (`root_dir: ${hydra:runtime.output_dir}`) names
 its cell by the value its job received, as outside an app, never by the
-app's output directory.
+app's output directory. Nor is it set aside for that read, so a job running
+in another thread meanwhile (a sweep in one thread, `show` or a reload
+polling it from another) still reads its own.
 
 ## Hydra 1.4
 

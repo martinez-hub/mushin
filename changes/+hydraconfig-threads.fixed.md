@@ -1,0 +1,1 @@
+Reading a cell's config back (`run()`'s driver, a reload, `show`) no longer swaps the process's `HydraConfig`, so a job running in another thread meanwhile reads its own job context and `${hydra:...}` values; a string that writes out a container holding a `${hydra:...}` reads back as its job wrote it.

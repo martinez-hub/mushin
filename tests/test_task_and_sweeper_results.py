@@ -220,6 +220,143 @@ def test_an_adaptive_sweeper_is_refused_before_any_job_runs(
     assert not working_dir.exists()
 
 
+_PARAMS_OPTION = "mushin_with_params"
+
+
+@pytest.mark.config_group(f"hydra/sweeper/{_PARAMS_OPTION}")
+@pytest.mark.parametrize("how", ["primary-config", "sweeper-option"])
+def test_a_sweep_in_the_sweepers_params_is_refused_before_any_job_runs(
+    tmp_path, restore_config_group, how
+):
+    """Hydra's own way to write a sweep into a config, its sweeper's
+    ``params`` (in the primary config, as Hydra's multirun tutorial writes
+    it, or in a ``hydra/sweeper`` option), is refused before any job runs,
+    naming the key and the way out.
+
+    Regression: the basic sweeper launched each of its values beside the
+    overrides' axes, but run() reads a sweep's grid from its overrides: with
+    ``a: 3,4`` there beside ``b=multirun([1, 2])``, four jobs ran, the
+    dataset held two cells, a=4's results (a=3's were lost), and `show`
+    counted 2 of 2 cells done."""
+    from hydra.core.config_store import ConfigStore
+
+    cfg = None
+    kwargs = {}
+    if how == "primary-config":
+        cfg = make_config(x=0, hydra=dict(sweeper=dict(params=dict(a="3,4"))))
+    else:
+        ConfigStore.instance().store(
+            group="hydra/sweeper",
+            name=_PARAMS_OPTION,
+            node={
+                "_target_": BASIC_SWEEPER,
+                "max_batch_size": None,
+                "params": {"a": "3,4"},
+            },
+        )
+        kwargs["sweeper"] = _PARAMS_OPTION
+    _CALLS.clear()
+    working_dir = tmp_path / "s"
+    with pytest.raises(ValueError) as err:
+        _returning({"v": 1.0})(cfg).run(
+            x=multirun([1, 2]), working_dir=working_dir, **kwargs
+        )
+    message = str(err.value)
+    assert message.startswith(
+        "run() cannot sweep `a` through `hydra.sweeper.params` ('a=3,4')"
+    )
+    assert "Sweep it as a keyword of run()" in message
+    assert _CALLS == []
+    assert not working_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [None, {}, {"a": 3}, {"a": "x"}, {"a": "${b}"}, {"a": "choice("}],
+    ids=["none", "empty", "fixed-number", "fixed-string", "interpolation", "unparsed"],
+)
+def test_a_fixed_value_in_the_sweepers_params_is_not_refused(params):
+    """A key the sweeper's ``params`` sets to one value is a fixed
+    override, which every reader takes from its job's own config; one Hydra
+    cannot parse fails in Hydra, with its error."""
+    from mushin._hydra import refuse_sweeper_params
+
+    sweeper = {"_target_": BASIC_SWEEPER, "params": params}
+    refuse_sweeper_params(OmegaConf.create({"hydra": {"sweeper": sweeper}}))
+
+
+@pytest.mark.parametrize(
+    "params, named",
+    [
+        ({"a": "3,4"}, "`a`"),
+        ({"a": "range(3)", "b": 1}, "`a`"),
+        ({"+c": "choice(x,y)", "d": "e,f"}, "`+c`, `d`"),
+    ],
+)
+def test_each_key_the_sweepers_params_sweep_is_named(params, named):
+    from mushin._hydra import refuse_sweeper_params
+
+    cfg = OmegaConf.create({"hydra": {"sweeper": {"params": params}}})
+    with pytest.raises(ValueError) as err:
+        refuse_sweeper_params(cfg)
+    assert str(err.value).startswith(f"run() cannot sweep {named} through")
+
+
+@pytest.mark.parametrize(
+    "task, refused",
+    [
+        (["a=5,6"], None),
+        (["a=5"], None),
+        (["x=1,2", "a=choice(5,6)"], None),
+        (["+a=5"], "`a`"),
+        (["b=1,2"], "`a`"),
+        (["a=("], "`a`"),
+    ],
+    ids=["swept", "fixed", "choice", "added", "another-key", "unparsed"],
+)
+def test_a_key_the_overrides_set_too_is_not_refused(task, refused):
+    """A key of the sweeper's ``params`` that the sweep's overrides set too
+    is launched with the overrides' values alone, as Hydra keys them:
+    ``+a`` is another key than ``a``, and both are launched.
+
+    Regression (Codex review of #566): such a key was refused, though the
+    basic sweeper takes the override in place of its params entry, so no
+    axis of the sweep was missing from its overrides."""
+    from mushin._hydra import refuse_sweeper_params
+
+    cfg = OmegaConf.create(
+        {"hydra": {"sweeper": {"params": {"a": "3,4"}}, "overrides": {"task": task}}}
+    )
+    if refused is None:
+        refuse_sweeper_params(cfg)
+    else:
+        with pytest.raises(ValueError) as err:
+            refuse_sweeper_params(cfg)
+        assert str(err.value).startswith(f"run() cannot sweep {refused} through")
+
+
+def test_a_sweep_of_a_key_the_sweepers_params_sweep_too_runs_the_sweeps_values(
+    tmp_path,
+):
+    """``a: 3,4`` in the sweeper's ``params`` beside ``a=multirun([5, 6])``
+    runs a=5 and a=6, the cells the dataset holds."""
+    calls = []
+
+    class W(MultiRunMetricsWorkflow):
+        @staticmethod
+        def task(a, x):
+            calls.append((a, x))
+            return {"v": float(a * 10 + x)}
+
+    cfg = make_config(a=0, x=0, hydra=dict(sweeper=dict(params=dict(a="3,4"))))
+    wf = W(cfg)
+    wf.run(a=multirun([5, 6]), x=multirun([1, 2]), working_dir=tmp_path / "s")
+    assert sorted(calls) == [(5, 1), (5, 2), (6, 1), (6, 2)]
+    ds = wf.to_xarray()
+    assert list(ds["a"].values) == [5, 6]
+    assert ds["v"].sel(a=6, x=1).item() == 61.0
+
+
 def test_a_sweeper_that_returns_no_job_results_is_named_as_the_cause(tmp_path):
     """`local_test` (tests/plugins) returns a dict, not its jobs' results.
 
