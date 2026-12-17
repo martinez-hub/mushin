@@ -8,7 +8,7 @@ import argparse
 import codecs
 import os
 import sys
-from importlib import metadata, resources
+from importlib import resources
 from pathlib import Path
 
 # Absolute, not relative: `python path/to/mushin/__main__.py` runs this file
@@ -19,10 +19,11 @@ GUIDE = "agent_guide.md"
 
 
 def _version() -> str:
-    try:
-        return metadata.version("mushin-py")
-    except metadata.PackageNotFoundError:  # importable but not installed
-        return "unknown"
+    # The version of the guide's own code, not the installed distribution's,
+    # which a checkout on PYTHONPATH over an older install would misname.
+    from mushin import __version__
+
+    return __version__
 
 
 def _guide_path():
@@ -33,7 +34,7 @@ def guide_text() -> str:
     """The guide as ``python -m mushin guide`` prints it: a version comment
     (valid Markdown, invisible when rendered), then the shipped file. The
     MCP server's ``guide`` prompt and ``mushin://guide`` resource return the
-    same string, so every route to the guide shows the installed version."""
+    same string, so every route to the guide shows the version of its code."""
     return f"<!-- mushin {_version()} -->\n" + _guide_path().read_text(encoding="utf-8")
 
 

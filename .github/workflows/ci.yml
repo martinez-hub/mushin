@@ -534,10 +534,10 @@ jobs:
       # every public name must have a reference-page directive, llms-full.txt
       # must hold every page with its includes resolved, AGENTS.md must name
       # only real paths, targets and docs tests (this list among them), the
-      # README's BibTeX, CITATION.cff and CHANGELOG.md must name the package
-      # version, and scripts/release.py must still read the changelog and
-      # every fragment in changes/ (which, like CHANGELOG.md, no filter counts
-      # as code).
+      # README's BibTeX, CITATION.cff, CHANGELOG.md and `mushin.__version__`
+      # must name the package version, and scripts/release.py must still read
+      # the changelog and every fragment in changes/ (which, like
+      # CHANGELOG.md, no filter counts as code).
       # The `test` job skips docs-only PRs, which are the ones most likely to
       # break these, so they run here on every PR as well, after the strict
       # build so a failure here does not hide a build error. --extra eval:

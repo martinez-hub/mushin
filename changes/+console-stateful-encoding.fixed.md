@@ -1,0 +1,1 @@
+Text mushin prints (`show`'s table, a dry run's summary, `mushin.cancel`'s report, `python -m mushin guide`) no longer raises `UnicodeDecodeError` on a stream in a stateful encoding such as ISO-2022-JP when it holds a character that encoding lacks before an ESC (an ANSI colour code in a metric name, say): such text is written with ASCII escapes instead.

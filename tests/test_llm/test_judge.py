@@ -120,3 +120,14 @@ def test_parse_rejects_incidental_leading_integer():
     # decimal / fraction scores with a rationale keep working
     assert parse_score("0.4 because ...") == 0.4
     assert parse_score("8/10, well reasoned") == 0.8
+
+
+@pytest.mark.parametrize("reply", [None, b"yes", 0.5, ["yes"]])
+def test_a_reply_that_is_not_text_is_refused_as_unparsed(reply):
+    """A judge API can return None for a refused or empty completion: its
+    AttributeError (`.strip`) escaped a caller that retries on the
+    ValueError parse_score documents."""
+    from mushin.llm._judge import parse_score
+
+    with pytest.raises(ValueError, match=r"could not parse .*a reply is text"):
+        parse_score(reply)

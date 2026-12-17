@@ -11,7 +11,7 @@ import torch
 from ._aggregate import check_method_names, check_metric_names, to_dataset
 from ._inference import PredictFn, evaluate
 from ._result import BenchmarkResult
-from ._stats import _check_correction, _check_test, compare_methods
+from ._stats import _check_alpha, _check_correction, _check_test, compare_methods
 from ._tasks import Task, get_task
 
 
@@ -26,14 +26,17 @@ def _prepare(
     test: str,
     correction: str,
     ignore_index: int | None,
+    alpha: float = 0.05,
 ) -> tuple[Task, dict, PredictFn, frozenset[str]]:
     """Check ``compare``'s arguments other than the models, and return the task,
     the battery, the predict function and the probability metrics they give.
     ``Study.run`` calls it before training, so a typo'd test, correction or
-    task, a missing ``num_classes`` or a one-shot ``data`` fails before any
-    method trains, as ``compare`` fails before any model is evaluated."""
+    task, an ``alpha`` outside (0, 1), a missing ``num_classes`` or a one-shot
+    ``data`` fails before any method trains, as ``compare`` fails before any
+    model is evaluated."""
     _check_test(test)
     _check_correction(correction)
+    _check_alpha(alpha)
 
     spec = task if isinstance(task, Task) else get_task(task)
 
@@ -137,7 +140,8 @@ def compare(
         (paired Wilcoxon, the default), ``"ttest_rel"``, ``"welch"``,
         ``"ttest_ind"`` or ``"mannwhitney"``.
     alpha : float
-        Significance level for the (multiple-comparison-corrected) comparisons.
+        Significance level for the (multiple-comparison-corrected) comparisons,
+        strictly between 0 and 1 (checked before any model is evaluated).
     correction : str
         Multiple-comparison correction applied per metric across method pairs:
         ``"holm"`` (default), ``"bonferroni"``, ``"fdr_bh"``
@@ -161,6 +165,7 @@ def compare(
         test=test,
         correction=correction,
         ignore_index=ignore_index,
+        alpha=alpha,
     )
 
     # to_dataset refuses an empty or ragged set of models too, but only after

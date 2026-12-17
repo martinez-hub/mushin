@@ -1,0 +1,1 @@
+Under a paired test, `compare_methods` reports as `mean_diff` the mean of the per-seed differences, which `effect_size` divides, so the two always share a sign (they could disagree at rounding level).
