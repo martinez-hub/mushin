@@ -260,7 +260,9 @@ def run_training_sweep(
     import warnings
 
     _identities, _blind, _uncovered = _method_identities(methods)
-    if _blind:
+    # Said only on a resume: the fingerprint matters to nothing else, and a
+    # plain run records it in silence.
+    if _blind and resume:
         warnings.warn(
             f"resume cannot detect code changes for method(s) "
             f"{', '.join(map(repr, sorted(_blind)))}: their source is unreadable "
@@ -269,7 +271,7 @@ def run_training_sweep(
             UserWarning,
             stacklevel=2,
         )
-    if _uncovered:
+    if _uncovered and resume:
         parts = "; ".join(
             f"{n!r}: {', '.join(what)}" for n, what in sorted(_uncovered.items())
         )

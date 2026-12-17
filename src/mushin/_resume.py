@@ -614,7 +614,7 @@ def config_hash_from_before_types(prior_hash: Any, data) -> bool:
     return prior_hash == _short_hash(payload.encode())
 
 
-def code_fingerprint(fn) -> str | None:
+def code_fingerprint(fn, *, resume: bool = False, caching: bool = False) -> str | None:
     """Stable short hash of a task's code (`code_identity`), or None if no
     source of it can be read.
 
@@ -628,12 +628,15 @@ def code_fingerprint(fn) -> str | None:
     so a fresh ``working_dir`` is still the safe choice after upgrading a
     dependency or changing the data. What the hash could not cover (a bound
     value it cannot represent, a source file changed since it was imported)
-    is warned about here: a resume then does not see an edit there, and the
-    task does not use ``cache_dir`` (`partial_task_cacheable`). So is a task
-    with no source at all (defined in a script piped to ``python -``, by
-    ``python -c`` or ``exec``): a resume then compares no task code
-    (`_TaskRunner._reuse_prior`), and its hash is None, which keys no
-    ``cache_dir`` entry.
+    leaves the task out of ``cache_dir`` (`partial_task_cacheable`), and a
+    resume does not see a change there. A task with no source at all
+    (defined in a script piped to ``python -``, by ``python -c`` or
+    ``exec``) has no hash: a resume compares no task code
+    (`_TaskRunner._reuse_prior`), and it keys no ``cache_dir`` entry. Either
+    is warned about here on a run that resumes (``resume``) or uses
+    ``cache_dir`` (``caching``), saying what that run does about it
+    (`_unfingerprinted`): the fingerprint matters to nothing else, so a
+    plain run records it and says nothing.
 
     A plain function's hash is its source's, as it always was, so a sweep
     recorded before partials were covered resumes without re-running; a
@@ -641,27 +644,54 @@ def code_fingerprint(fn) -> str | None:
     does one of a function that closes over values, recorded by mushin
     0.22.1 or earlier."""
     identity, uncovered = code_identity(fn)
-    if uncovered:
+    if (resume or caching) and (uncovered or identity is None):
         warn_best_effort(
-            "resume/cache_dir: the task's fingerprint does not cover "
-            f"{'; '.join(uncovered)}, so a resume does not see a change there "
-            "and reuses the cells computed before it, and cache_dir is not "
-            "used; use a fresh working_dir after changing it.",
-            stacklevel=3,
-        )
-    elif identity is None:
-        name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
-        warn_best_effort(
-            f"resume/cache_dir: no source of the task {name} can be read (no "
-            "file holds it: a script piped to python, python -c, exec), so "
-            "its code has no fingerprint: a resume does not see an edit to it "
-            "and reuses the cells a run of it computed, and cache_dir is not "
-            "used. Define the task in a file to have its edits seen.",
+            _unfingerprinted(fn, identity, uncovered, resume=resume, caching=caching),
             stacklevel=3,
         )
     if identity is None or _SOURCE_DIGEST.fullmatch(identity):
         return identity
     return _short_hash(identity.encode())
+
+
+def _unfingerprinted(
+    fn, identity: str | None, uncovered: list[str], *, resume: bool, caching: bool
+) -> str:
+    """The warning `code_fingerprint` gives for a task whose fingerprint
+    leaves something out (``uncovered``) or that has none (``identity``
+    None), saying what a resume and ``cache_dir`` each do about it."""
+    if identity is not None:
+        # Written `?` in the identity: the fingerprint is the same whatever
+        # it holds, so a record matches it whatever it held then.
+        lacks = f"the task's fingerprint does not cover {'; '.join(uncovered)}"
+        resumed = (
+            "A resume does not compare it: it reuses each cell completed "
+            "before, whatever it was when the cell ran; use a fresh "
+            "working_dir after changing it."
+        )
+    else:
+        name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
+        why = "; ".join(uncovered) or (
+            f"no source of the task {name} can be read (no file holds it: a "
+            "script piped to python, python -c, exec)"
+        )
+        lacks = f"the task's code has no fingerprint: {why}"
+        resumed = (
+            "A resume does not see an edit to it: it reuses each cell recorded "
+            "with no fingerprint of the task's code, and runs again each one "
+            "recorded with one."
+        )
+    said = [f"resume/cache_dir: {lacks}."]
+    if resume:
+        said.append(resumed)
+    if caching:
+        said.append(
+            "The task is kept out of cache_dir: its cells are neither looked "
+            "up there nor stored there."
+        )
+    if identity is None and not uncovered:
+        said.append("Define the task in a file to have its edits seen.")
+    return " ".join(said)
 
 
 #: A function's identity when it is its source's hash alone (`code_identity`).
@@ -685,8 +715,8 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     A function with source is its source's hash, and one that closes over
     values (a function a factory makes) ``<its source's>:closure:<each
     value>``, so two such functions over other values differ: a module by
-    its name, a function by its own identity, and any other value as a
-    bound value below, as it is when the identity is taken. Decorators
+    its name, and any other value as a bound value below, as it is when the
+    identity is taken. Decorators
     (``functools.wraps``) and ``functools.partial`` are unwrapped in any
     order and depth: a partial is ``partial:<its function's>:<args>:
     <sorted keywords>``, so two partials of one function over other
@@ -696,7 +726,12 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     and containers of them, as Study's fingerprint always wrote them, so its
     recorded sweeps resume without re-training), else as `_value_text`; one
     neither can represent (an object of an arbitrary class) is written
-    ``?`` and named in what is not covered. None when no source of the code
+    ``?`` and named in what is not covered. A function or partial found in
+    a bound value, at any depth (one closed over, held in a list closed
+    over, bound by a partial), is written by its own identity, through this
+    walk, its closure's values included; one that refers back to a
+    function or partial being written is written ``<cycle>``, and one with
+    no source ``?``, named in what is not covered. None when no source of the code
     can be read: there is none (a builtin, a function defined at the
     prompt), or what is read is not the code that runs (its file changed
     since it was imported, and tokenizing the lines found there failed),
@@ -707,33 +742,32 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
 
     uncovered: list[str] = []
 
-    def bound(value: Any, what: str) -> str:
+    def bound(value: Any, what: str, depth: int) -> str:
         if _plain(value):
             return repr(value)
         try:
-            return _value_text(value)
+            return _value_text(value, code=lambda code: code_text(code, what, depth))
         except _Unrepresented as why:
             uncovered.append(f"{what} ({why})")
             return "?"
 
-    # The functions whose closures are being written: one that a function it
-    # closes over refers back to (a local function that calls itself, or a
-    # partial of itself) is written as a reference, not followed again.
-    active: set[int] = set()
+    def code_text(code: Any, what: str, depth: int) -> str:
+        # A function or partial in a bound value: its own identity, through
+        # this walk, so one that refers back to what is being written ends
+        # there, and what its closure holds is named as the task's is.
+        said = len(uncovered)
+        inner = identity(code, depth + 1)
+        if inner is None:
+            if len(uncovered) == said:
+                uncovered.append(f"{what} ({_code_name(code)}, code with no source)")
+            return "?"
+        return _code_text(code, inner)
 
     def closed_over(fn: Any, depth: int) -> str:
-        if id(fn) in active:
-            return "<cycle>"
-        active.add(id(fn))
-        try:
-            return ",".join(
-                f"{name}={cell_text(cell, name, fn, depth)}"
-                for name, cell in zip(
-                    fn.__code__.co_freevars, fn.__closure__, strict=True
-                )
-            )
-        finally:
-            active.discard(id(fn))
+        return ",".join(
+            f"{name}={cell_text(cell, name, fn, depth)}"
+            for name, cell in zip(fn.__code__.co_freevars, fn.__closure__, strict=True)
+        )
 
     def cell_text(cell: Any, name: str, fn: Any, depth: int) -> str:
         what = f"the value {name!r} that {fn.__qualname__} closes over"
@@ -743,32 +777,37 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
             return "<unbound>"
         if isinstance(value, types.ModuleType):
             return f"module:{value.__name__}"  # code: the project record's
-        if inspect.isfunction(value) or isinstance(value, functools.partial):
-            # Its own identity, through this walk, so a cycle back to a
-            # function being written ends there.
-            said = len(uncovered)
-            inner = identity(value, depth + 1)
-            if inner is None and len(uncovered) == said:
-                uncovered.append(f"{what} (a function with no source)")
-            return "?" if inner is None else f"function:{inner}"
         # As a partial's bound value: a list or dict by its items, as they
         # are when the run starts (one the task appends to then differs at
         # the next run in the same process, which runs its cells again).
-        return bound(value, what)
+        return bound(value, what, depth)
+
+    # The functions and partials being written: one that a value they hold
+    # refers back to (a local function that calls itself, a list closed
+    # over that holds the task, a partial bound to a list holding it) is
+    # written as a reference, not followed again.
+    active: set[int] = set()
 
     def identity(target: Any, depth: int) -> str | None:
         if depth > _VALUE_DEPTH:
             uncovered.append("its wrappers, nested too deep")
             return None
+        if id(target) in active:
+            return "<cycle>"
+        active.add(id(target))
+        try:
+            return written(target, depth)
+        finally:
+            active.discard(id(target))
+
+    def written(target: Any, depth: int) -> str | None:
         if isinstance(target, functools.partial):
             inner = identity(target.func, depth + 1)
             if inner is None:
                 return None
-            args = bound(target.args, "the arguments a functools.partial binds")
-            kw = bound(
-                sorted((target.keywords or {}).items()),
-                "the arguments a functools.partial binds",
-            )
+            what = "the arguments a functools.partial binds"
+            args = bound(target.args, what, depth)
+            kw = bound(sorted((target.keywords or {}).items()), what, depth)
             return f"partial:{inner}:{args}:{kw}"
         if callable(target):
             try:
@@ -810,7 +849,8 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
                 "a __dict__)"
             )
             return f"obj:{cls}:?"
-        return f"obj:{cls}:{bound(state, f'the state of {type(target).__qualname__}')}"
+        what = f"the state of {type(target).__qualname__}"
+        return f"obj:{cls}:{bound(state, what, depth)}"
 
     return identity(fn, 0), uncovered
 
@@ -832,13 +872,17 @@ def _plain(value: Any, depth: int = 0) -> bool:
     return False
 
 
-def _value_text(value: Any, depth: int = 0) -> str:
+def _value_text(value: Any, depth: int = 0, code: Any = None) -> str:
     """A faithful text of a bound value, the same in every process that
     holds an equal value: the type and value of a scalar, string, bytes or
     path, a container's items in order (a dict's and a set's sorted by their
     texts), a numpy array's dtype, shape and a hash of its bytes, an enum
-    member by its class and name, and a function or class by its qualified
-    name and source. Raises `_Unrepresented` for anything else (an
+    member by its class and name, a class or builtin by its qualified name
+    and source, and a function or partial by its qualified name and full
+    identity (`code_identity`, its closure's values included), which
+    ``code`` writes when the value is part of a walk of code (`code_identity`
+    passes its own, which ends a cycle back to what it is writing). Raises
+    `_Unrepresented` for anything else (an
     instance of an arbitrary class, an array of objects): its ``repr`` is
     not faithful (it is truncated for a large array, and holds a memory
     address for an object), so two other values could read alike, or one
@@ -854,16 +898,16 @@ def _value_text(value: Any, depth: int = 0) -> str:
     if value is None or kind in (bool, int, float, complex, str, bytes):
         return f"{kind.__name__}:{value!r}"
     if kind in (list, tuple):
-        items = ",".join(_value_text(v, depth + 1) for v in value)
+        items = ",".join(_value_text(v, depth + 1, code) for v in value)
         return f"{kind.__name__}[{items}]"
     if kind is dict:
         pairs = sorted(
-            f"{_value_text(k, depth + 1)}:{_value_text(v, depth + 1)}"
+            f"{_value_text(k, depth + 1, code)}:{_value_text(v, depth + 1, code)}"
             for k, v in value.items()
         )
         return "dict{" + ",".join(pairs) + "}"
     if kind in (set, frozenset):
-        items = ",".join(sorted(_value_text(v, depth + 1) for v in value))
+        items = ",".join(sorted(_value_text(v, depth + 1, code) for v in value))
         return f"{kind.__name__}{{{items}}}"
     if isinstance(value, enum.Enum):
         return f"enum:{kind.__module__}.{kind.__qualname__}.{value.name}"
@@ -877,20 +921,25 @@ def _value_text(value: Any, depth: int = 0) -> str:
         data = numpy.ascontiguousarray(array).tobytes()
         # `descr`, not `str`: a structured dtype's fields are named there.
         return f"numpy:{array.dtype.descr!r}:{array.shape}:{_short_hash(data)}"
-    if isinstance(value, functools.partial):
+    if inspect.isfunction(value) or isinstance(value, functools.partial):
+        if code is not None:
+            return code(value)
+        # Outside a walk of code (a config's value): a walk of its own.
         identity, uncovered = code_identity(value)
         if identity is None or uncovered:
             raise _Unrepresented(
-                uncovered[0] if uncovered else "a partial of code with no source"
+                uncovered[0]
+                if uncovered
+                else f"{_code_name(value)}, code with no source"
             )
-        return identity
-    if inspect.isfunction(value) or inspect.isclass(value) or inspect.isbuiltin(value):
+        return _code_text(value, identity)
+    if inspect.isclass(value) or inspect.isbuiltin(value):
         name = f"{getattr(value, '__module__', None)}.{value.__qualname__}"
         try:
             return f"code:{name}:{_short_hash(inspect.getsource(value).encode())}"
         except (OSError, TypeError):
-            # A builtin, or a class or function defined where no file
-            # holds it: its name, which is what a worker looks it up by.
+            # A builtin, or a class defined where no file holds it: its
+            # name, which is what a worker looks it up by.
             return f"code:{name}"
         except (tokenize.TokenError, SyntaxError) as error:
             # Its file changed since it was imported (see code_identity).
@@ -898,6 +947,26 @@ def _value_text(value: Any, depth: int = 0) -> str:
                 f"the source of {name} ({_error_kind(error)})"
             ) from error
     raise _Unrepresented(f"a value of type {kind.__qualname__}")
+
+
+def _code_name(code: Any) -> str:
+    """A function's or a partial's function's qualified name, for a text."""
+    while isinstance(code, functools.partial):
+        code = code.func
+    name = getattr(code, "__qualname__", None) or type(code).__qualname__
+    return f"{getattr(code, '__module__', None)}.{name}"
+
+
+def _code_text(code: Any, identity: str) -> str:
+    """A function or partial written as a bound value, from its identity
+    (`code_identity`): a partial as its identity, which names its function,
+    and a function as ``code:<module.qualname>:<identity>``, which is
+    ``code:<name>:<its source's hash>`` for one that closes over nothing, as
+    mushin always wrote a function bound to a partial, so the sweeps it
+    recorded resume as before."""
+    if isinstance(code, functools.partial):
+        return identity
+    return f"code:{_code_name(code)}:{identity}"
 
 
 def _short_hash(data: bytes) -> str:
@@ -1074,12 +1143,12 @@ def partial_task_cacheable(task) -> bool:
     """Whether a task may use ``cache_dir``: any task but a partial, as on
     main, and but one whose code fingerprint leaves something out
     (`code_identity`: a value a function closes over, or an object's state,
-    that it cannot represent). The code fingerprint covers a partial's bound
-    arguments only where it can represent them: over one it cannot (an
-    object, a closure), two partials over different data would share an
-    entry, and an entry is shared across working_dirs and runs, which the
-    warning the run that wrote it gave does not reach. Its bound functions'
-    modules are still recorded."""
+    that it cannot represent, or a function with no source). The code
+    fingerprint covers a partial's bound arguments only where it can
+    represent them: over one it cannot (an object), two partials over
+    different data would share an entry, and an entry is shared across
+    working_dirs and runs, which the warning the run that wrote it gave does
+    not reach. Its bound functions' modules are still recorded."""
     if isinstance(task, functools.partial):
         return False
     return not code_identity(task)[1]

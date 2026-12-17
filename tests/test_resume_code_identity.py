@@ -200,12 +200,12 @@ def test_a_plain_functions_fingerprint_is_its_sources_hash():
     ids=["object", "object-array", "nested"],
 )
 def test_a_bound_value_with_no_faithful_text_is_warned_about(value):
-    """A bound value the fingerprint cannot represent is named in a warning,
-    and the fingerprint still covers the function: an edit to its body
-    still re-runs."""
-    fp, said = _caught(code_fingerprint, functools.partial(_f, a=value))
+    """A bound value the fingerprint cannot represent is named in a warning
+    on a resume, and the fingerprint still covers the function: an edit to
+    its body still re-runs."""
+    fp, said = _caught(code_fingerprint, functools.partial(_f, a=value), resume=True)
     assert fp is not None
-    assert fp != _caught(code_fingerprint, functools.partial(_g, a=value))[0]
+    assert fp != code_fingerprint(functools.partial(_g, a=value))
     assert len(said) == 1 and "functools.partial binds" in said[0], said
 
 
@@ -214,7 +214,8 @@ def test_the_warning_is_logged_under_an_error_filter(caplog):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with caplog.at_level(logging.WARNING, logger="mushin"):
-            assert code_fingerprint(functools.partial(_f, a=object())) is not None
+            task = functools.partial(_f, a=object())
+            assert code_fingerprint(task, resume=True) is not None
     assert "functools.partial binds" in caplog.text
 
 
@@ -295,15 +296,19 @@ def test_a_task_whose_file_changed_since_import_runs_and_says_so(tmp_path, edite
     tokenize.TokenError, which nothing caught, and run() raised before
     launching."""
     module = _module_then_edited(tmp_path, edited)
-    fp, said = _caught(code_fingerprint, module.task)
+    fp, said = _caught(code_fingerprint, module.task, resume=True)
     assert fp is None
     assert len(said) == 1 and "TokenError" in said[0] and "changed" in said[0]
     identity, uncovered = code_identity(module.task)
     assert identity is None and len(uncovered) == 1
 
+    # Said on a resume, where it matters; a plain run says nothing.
     wf = _workflow(module.task)
-    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=str(tmp_path / "s"))
+    wd = str(tmp_path / "s")
+    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=wd)
     assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+    assert not any("TokenError" in s for s in said), said
+    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=wd, resume=True)
     assert any("TokenError" in s for s in said), said
 
 
@@ -584,15 +589,105 @@ def test_a_closure_over_a_container_is_told_apart_by_its_items(one, other):
 
 def test_a_closure_over_a_value_it_cannot_compare_is_warned_about():
     """A value a task closes over that has no faithful text (an object of a
-    class of yours) is named in a warning, and the task does not use
-    ``cache_dir``, as a partial does not: another task closing over other
-    such data would share its entries."""
+    class of yours) keeps the task out of ``cache_dir``, as a partial over
+    one is: another task closing over other such data would share its
+    entries. A run that resumes or uses ``cache_dir`` names it, saying what
+    each does about it; a plain run records the fingerprint in silence."""
     task = _make_task(object())
     fp, said = _caught(code_fingerprint, task)
-    assert fp is not None
-    assert len(said) == 1 and "'scale'" in said[0], said
-    assert "cache_dir is not used" in said[0]
+    assert fp is not None and said == []
     assert not _resume.partial_task_cacheable(task)
+    _, said = _caught(code_fingerprint, task, resume=True)
+    assert len(said) == 1 and "'scale'" in said[0], said
+    assert "A resume does not compare it: it reuses each cell" in said[0]
+    assert "kept out of cache_dir" not in said[0]
+    _, said = _caught(code_fingerprint, task, caching=True)
+    assert len(said) == 1 and "'scale'" in said[0], said
+    assert "kept out of cache_dir" in said[0] and "A resume" not in said[0]
+
+
+def _step(scale):
+    def step(x):
+        return float(x) * scale
+
+    return step
+
+
+def _pipeline(steps):
+    """A task closing over a list of functions a factory made."""
+
+    def task(x):
+        _RAN.append(x)
+        for step in steps:
+            x = step(x)
+        return dict(v=float(x))
+
+    return task
+
+
+def _apply(x, steps):
+    _RAN.append(x)
+    for step in steps.values() if isinstance(steps, dict) else steps:
+        x = step(x)
+    return dict(v=float(x))
+
+
+_HOLDERS = {
+    "closure over a list": lambda scale: _pipeline([_step(scale)]),
+    "partial over a list": lambda scale: functools.partial(
+        _apply, steps=[_step(scale)]
+    ),
+    "partial over a dict": lambda scale: functools.partial(
+        _apply, steps={"s": _step(scale)}
+    ),
+}
+
+
+@pytest.mark.parametrize("holder", list(_HOLDERS))
+def test_a_function_found_in_a_value_is_known_by_its_closure_too(holder):
+    """A function held in a list a task closes over, or bound by a partial,
+    is written by its full identity, the values it closes over included, as
+    one closed over directly is: two such tasks over functions a factory
+    made over other values differ, with no warning.
+
+    Regression: such a function was written by its name and source alone,
+    so `_pipeline([_step(1)])` and `_pipeline([_step(1000)])` were one
+    task to a resume and to ``cache_dir``."""
+    make = _HOLDERS[holder]
+    one = code_fingerprint(make(1))
+    assert one is not None and one == code_fingerprint(make(1))
+    assert one != code_fingerprint(make(1000))
+    _, said = _caught(code_fingerprint, make(1), resume=True, caching=True)
+    assert said == []
+
+
+def test_a_value_that_refers_back_to_the_task_ends_the_walk():
+    """A list closed over that holds the task itself, and a partial bound
+    to a list holding it, are written with each reference back cut: a
+    fingerprint, no warning, and still one per value around the loop."""
+
+    def registry(scale):
+        tasks = []
+
+        def task(x):
+            return dict(v=float(x) * scale if x else tasks[0](1)["v"])
+
+        tasks.append(task)
+        return task
+
+    def looped(scale):
+        held: list = []
+        partial = functools.partial(_apply, steps=held)
+        held.extend([_step(scale), partial])
+        return partial
+
+    for make in (registry, looped):
+        one = code_fingerprint(make(1))
+        assert one is not None and one == code_fingerprint(make(1))
+        assert one != code_fingerprint(make(2))
+    for make in (registry, looped):
+        _, said = _caught(code_fingerprint, make(1), resume=True)
+        assert said == [], said
 
 
 class _Small(MultiRunMetricsWorkflow):
@@ -644,6 +739,44 @@ def test_a_task_a_factory_makes_is_not_taken_for_another(tmp_path):
     assert _RAN == [] and said == []
 
 
+@pytest.mark.parametrize("holder", ["closure over a list", "partial over a list"])
+def test_a_task_over_a_list_of_other_functions_is_not_reused_or_cached(
+    tmp_path, holder
+):
+    """A task closing over (or a partial binding) a list that holds a
+    function a factory made: when that function's own value changes
+    between two runs, a resume runs the cells again and ``cache_dir`` does
+    not hand back the other's results.
+
+    Regression: the function in the list was known by its source alone, so
+    the second run took the first one's results."""
+    make = _HOLDERS[holder]
+    cache = str(tmp_path / "cache")
+    wd = str(tmp_path / "s")
+    _RAN.clear()
+    _caught(_workflow(make(1)).run, x=multirun([1, 2]), working_dir=wd, cache_dir=cache)
+    assert _RAN == [1, 2]
+
+    _RAN.clear()
+    wf = _workflow(make(1000))
+    _, said = _caught(
+        wf.run, x=multirun([1, 2]), working_dir=wd, resume=True, cache_dir=cache
+    )
+    assert _RAN == [1, 2]
+    assert wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+    assert any("different task code" in m for m in said), said
+
+    _RAN.clear()
+    wf = _workflow(make(1000))
+    _caught(
+        wf.run, x=multirun([1, 2]), working_dir=str(tmp_path / "t"), cache_dir=cache
+    )
+    assert wf.to_xarray()["v"].values.tolist() == [1000.0, 2000.0]
+    # A closure task's cells come back from the cache under their own task;
+    # a partial never uses it.
+    assert _RAN == ([] if holder.startswith("closure") else [1, 2])
+
+
 # --------------------------------------------------------------------------
 # A task with no source (a script piped to python, python -c, exec).
 
@@ -666,12 +799,94 @@ def _with_file_task(x):
 
 
 def test_a_task_with_no_source_is_warned_about():
-    """Regression: a task with no source had no fingerprint, and nothing
-    said so: a resume after editing it reused its cells in silence."""
-    fp, said = _caught(code_fingerprint, _sourceless("x * 10"))
-    assert fp is None
+    """A task with no source has no fingerprint: a run that resumes or uses
+    ``cache_dir`` says so, and what each does about it; a plain run says
+    nothing.
+
+    Regression: nothing said so, and a resume after editing it reused its
+    cells in silence."""
+    task = _sourceless("x * 10")
+    fp, said = _caught(code_fingerprint, task)
+    assert fp is None and said == []
+    _, said = _caught(code_fingerprint, task, resume=True)
     assert len(said) == 1 and "no source of the task" in said[0], said
-    assert "cache_dir is not used" in said[0]
+    assert "A resume does not see an edit to it" in said[0]
+    assert "kept out of cache_dir" not in said[0]
+    _, said = _caught(code_fingerprint, task, caching=True)
+    assert len(said) == 1 and "no source of the task" in said[0], said
+    assert "kept out of cache_dir" in said[0] and "A resume" not in said[0]
+
+
+class _Opaque:
+    """A value with no faithful text: an object of a class of the test's."""
+
+    scale = 3.0
+
+
+def _over(thing):
+    def task(x):
+        _RAN.append(x)
+        return dict(v=float(x) * thing.scale)
+
+    return task
+
+
+def _scaled_by(x, thing):
+    _RAN.append(x)
+    return dict(v=float(x) * thing.scale)
+
+
+_UNFINGERPRINTED = {
+    "closure": lambda: _over(_Opaque()),
+    "partial": lambda: functools.partial(_scaled_by, thing=_Opaque()),
+    "no source": lambda: _sourceless("x * 3"),
+}
+
+
+@pytest.mark.parametrize("kind", list(_UNFINGERPRINTED))
+def test_what_a_fingerprint_leaves_out_is_said_only_where_it_matters(tmp_path, kind):
+    """A task whose fingerprint leaves something out (a value closed over or
+    bound with no faithful text) or that has none (no source): a plain run
+    of it gives no warning at all; a resume says that it reuses the cells
+    and does so; a run with ``cache_dir`` says the task is kept out of the
+    cache, and neither looks up nor stores its cells there.
+
+    Regression: every run warned, a plain one too, though only a resume and
+    ``cache_dir`` read the fingerprint."""
+    make = _UNFINGERPRINTED[kind]
+    wd = str(tmp_path / "s")
+    _RAN.clear()
+    wf = _workflow(make())
+    _, said = _caught(wf.run, x=multirun([1, 2]), working_dir=wd)
+    assert said == [] and _RAN == [1, 2]
+    assert wf.to_xarray()["v"].values.tolist() == [3.0, 6.0]
+
+    _RAN.clear()
+    _, said = _caught(
+        _workflow(make()).run, x=multirun([1, 2]), working_dir=wd, resume=True
+    )
+    assert _RAN == []  # reused, as the warning says
+    [warned] = [m for m in said if m.startswith("resume/cache_dir:")]
+    resumed = (
+        "it reuses each cell recorded with no fingerprint of the task's code"
+        if kind == "no source"
+        else "it reuses each cell completed before"
+    )
+    assert resumed in warned and "kept out of cache_dir" not in warned, said
+
+    cache = tmp_path / "cache"
+    for where in ("c1", "c2"):
+        _RAN.clear()
+        _, said = _caught(
+            _workflow(make()).run,
+            x=multirun([1, 2]),
+            working_dir=str(tmp_path / where),
+            cache_dir=str(cache),
+        )
+        assert _RAN == [1, 2]  # not looked up there
+        [warned] = [m for m in said if m.startswith("resume/cache_dir:")]
+        assert "kept out of cache_dir" in warned and "A resume" not in warned
+    assert not cache.exists() or not any(cache.iterdir())  # nor stored
 
 
 @pytest.mark.parametrize("first", ["file", "no source"])

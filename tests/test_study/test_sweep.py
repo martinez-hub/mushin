@@ -227,3 +227,39 @@ def test_resume_reruns_when_partial_method_changes(tmp_path):
             resume=True,
         )
     assert Path(ckpts["m"][0]).read_text() == "v2-0"
+
+
+class _Settings:
+    """A value with no faithful text: an object of a class of the test's."""
+
+    tag = "s"
+
+
+def _train_over(settings):
+    def train(seed):
+        p = Path(f"_tmp_{settings.tag}_{seed}.bin")
+        p.write_text(f"{settings.tag}-{seed}")
+        return str(p.resolve())
+
+    return train
+
+
+@pytest.mark.usefixtures("cleandir")
+def test_what_the_methods_fingerprint_leaves_out_is_said_only_on_a_resume(tmp_path):
+    """A method closing over a value with no faithful text: a plain run
+    records the methods fingerprint in silence; a resume, the one run that
+    reads it, says what it leaves out.
+
+    Regression: every run warned, a plain one too."""
+    import warnings
+
+    wd = str(tmp_path / "wd")
+    methods = {"m": _train_over(_Settings())}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run_training_sweep(methods, seeds=[0], ckpt_dir=tmp_path / "ck", working_dir=wd)
+    assert [str(w.message) for w in caught] == []
+    with pytest.warns(UserWarning, match="resume cannot detect every change"):
+        run_training_sweep(
+            methods, seeds=[0], ckpt_dir=tmp_path / "ck", working_dir=wd, resume=True
+        )

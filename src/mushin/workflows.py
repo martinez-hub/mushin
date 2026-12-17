@@ -8841,8 +8841,12 @@ class BaseWorkflow:
             prior_manifest=_prior_manifest,
             # The task's source, through decorators and partials, and the
             # arguments a partial binds (`code_identity`): a resume after
-            # changing them re-runs its cells.
-            code_hash=code_fingerprint(self.task),
+            # changing them re-runs its cells. What it cannot cover is
+            # warned about only where it matters: on a resume, or with
+            # cache_dir.
+            code_hash=code_fingerprint(
+                self.task, resume=resume, caching=bool(cache_dir)
+            ),
             max_total_seconds=max_total_seconds,
             sampled_indices=sampled_indices,
             cache_dir=cache_dir,
@@ -9487,10 +9491,11 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             docstring). The task function's own source is compared as text,
             as before, so any edit to it re-runs its cells, a comment
             included, and so are the values it closes over (a task a factory
-            makes), compared as a ``partial``'s arguments are. A task whose
-            source no file holds (piped to ``python``, ``python -c``, made by
-            ``exec``) has no code fingerprint: mushin warns, a resume does
-            not see an edit to it, and ``cache_dir`` is not used. A task
+            makes), compared as a ``partial``'s arguments are, a function
+            among either by its own code and closure. A task whose source no
+            file holds (piped to ``python``, ``python -c``, made by ``exec``)
+            has no code fingerprint: a resume does not see an edit to it, and
+            ``cache_dir`` is not used; a run with either says so. A task
             defined in the driver script is compared by what
             its definition can reach by name in the script (a helper, a
             constant, a star import, a definition a project decorator
@@ -9669,7 +9674,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             cache is not used for that cell, and a partial task never uses the
             cache, as on main: the key cannot see into the data it binds.
             Nor does a task with no readable source, or one closing over a
-            value mushin cannot compare (a warning says each).
+            value mushin cannot compare (a run with ``cache_dir`` says so).
         notes : str | None (default: None)
             A free-form note recorded for the sweep, in the manifest, on
             ``wf.notes``, and as the dataset attr ``mushin_notes``. Lineage for

@@ -186,7 +186,8 @@ rules:
   does not (any edit to the task function's own source does, a comment
   included, and so does a change to the arguments a `functools.partial`
   task binds, or to the values a task closes over, as one a factory makes
-  does). In the driver script, only what the task's definition can
+  does, a function among them by its own code and closure). In the driver
+  script, only what the task's definition can
   reach by name counts, not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
   an edit. In a notebook, the functions and classes its cells define that
@@ -228,9 +229,9 @@ rules:
   package, data files, or code reached only through some other string. After
   such a
   change, use a new `working_dir`. A task whose source no file holds (piped
-  to `python`, `python -c`, made by `exec`) has no code fingerprint: mushin
-  warns, a resume does not see edits to it, and `cache_dir=` is not used, so
-  define the task in a file. `cache_dir=` keys on the same fingerprints. Hydra still
+  to `python`, `python -c`, made by `exec`) has no code fingerprint: a
+  resume does not see edits to it and `cache_dir=` is not used (a run with
+  either says so), so define the task in a file. `cache_dir=` keys on the same fingerprints. Hydra still
   lists every cell when a resume launches; the completed ones return their
   saved metrics without running, wherever the new grid puts them. A resume
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell

@@ -237,16 +237,19 @@ extending the grid and resuming reuses the completed cells. The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
 its cells run again (a value mushin cannot compare faithfully, such as an
-object of a class of yours, is named in a warning instead, and `cache_dir=`
-is not used). So are the values a task closes over, as one a factory makes
+object of a class of yours, is not compared: it keeps the task out of
+`cache_dir=`, and a run that resumes or uses `cache_dir=` names it in a
+warning). So are the values a task closes over, as one a factory makes
 does (`make_task(1000)` and `make_task(1)` share their source): each is
 compared as a `partial`'s arguments are, as it is when the run starts, a
-module by its name and a function by its own code. A task whose source no
-file holds (a script piped to `python`, `python -c`, a function `exec`
-made) has no code fingerprint: mushin warns when the run starts, a resume
-does not see an edit to it and reuses the cells a run of it computed, and
-`cache_dir=` is not used; cells a run of a task with source recorded run
-again instead. Define the task in a file to have its edits seen. If you edit a
+module by its name. A function, wherever it is found (closed over, in a
+list or dict closed over, or bound by a `partial`), counts by its own code
+and the values it closes over in turn. A task whose source no file holds
+(a script piped to `python`, `python -c`, a function `exec` made) has no
+code fingerprint: a resume does not see an edit to it and reuses the cells
+a run of it computed, cells a run of a task with source recorded run again
+instead, and `cache_dir=` is not used; a run that resumes or uses
+`cache_dir=` says so. Define the task in a file to have its edits seen. If you edit a
 module and resume in the same Python process without reloading it, the old
 code still runs: reload it (or restart) first. The
 script rule follows names, so a statement that changes an object in place
