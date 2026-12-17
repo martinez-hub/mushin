@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -96,6 +97,11 @@ _CONNECT_TIMEOUT = timedelta(seconds=2)
 # takes milliseconds, so the bound only keeps a host whose loopback is
 # broken from waiting torch's default five minutes, twice.
 _HOLD_TIMEOUT = timedelta(seconds=30)
+# How many free ports a stage picks before it gives up holding one
+# (`_serve_free_store`): a pick is lost only to a process that binds that
+# very port in the moment between the pick and the serve, so a second loss
+# in a row is already rare, and eight mean something else binds every port.
+_FREE_PORT_TRIES = 8
 
 
 def _set_env(name: str, value: str) -> None:
@@ -653,18 +659,29 @@ def _users_port(port: int) -> str | None:
 
 
 def _serve_store(port: int) -> "distributed.TCPStore":
-    """A c10d store server at ``port`` (0: a port the system picks), started
-    as torch's env:// rendezvous starts rank 0's, multi-tenant: that
-    rendezvous, run later in this process for the same port, then serves
-    the process group from this server instead of binding the port again.
-    It counts as no rank (no world size, ``wait_for_workers=False``). With
-    libuv or without, as that rendezvous chooses by default (``USE_LIBUV``,
-    off on Windows, whose torch builds have no libuv).
+    """A c10d store server at ``port``, started as torch's env:// rendezvous
+    starts rank 0's, multi-tenant: that rendezvous, run later in this
+    process for the same port, then serves the process group from this
+    server instead of binding the port again. It counts as no rank (no
+    world size, ``wait_for_workers=False``). With libuv or without, as that
+    rendezvous chooses by default (``USE_LIBUV``, off on Windows, whose
+    torch builds have no libuv).
+
+    The port is named, never 0 (`_serve_free_store` picks one). torch finds
+    a multi-tenant server by its port in a table of the servers this
+    process started, and enters a server there only when no entry holds
+    its port: one a since-closed server left is replaced only by a server
+    started at that port by name. A server started at port 0, given the
+    port of a server this process closed earlier, kept that entry, and the
+    rendezvous, finding it closed, bound the port again: "address already
+    in use", and the stage failed.
 
     The server listens on every interface whatever the address; the
     address names where the server's own client connects, here the
     loopback one (Lightning's default address), so a MASTER_ADDR this
     host is known by elsewhere costs no wait on a route to it."""
+    if port <= 0:
+        raise ValueError(f"a store is served at a named port, not {port}")
     default = "0" if sys.platform == "win32" else "1"
     return distributed.TCPStore(
         host_name="127.0.0.1",
@@ -675,6 +692,37 @@ def _serve_store(port: int) -> "distributed.TCPStore":
         multi_tenant=True,
         use_libuv=os.environ.get("USE_LIBUV", default) == "1",
     )
+
+
+def _free_port() -> int:
+    """A port no socket on this host holds now, picked as Lightning's
+    `find_free_network_port` picks one (bind port 0, close), without the
+    STANDALONE_PORT that it returns in place of a pick from Lightning 2.6."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("", 0))
+        return probe.getsockname()[1]
+
+
+def _serve_free_store() -> "distributed.TCPStore":
+    """A store server (`_serve_store`) at a port the system picks.
+
+    The port is picked and then served by name, which `_serve_store`
+    needs; another process can bind it in between, which only fails the
+    serve, so a fresh port is picked then, up to `_FREE_PORT_TRIES` in all."""
+    for _ in range(_FREE_PORT_TRIES - 1):
+        try:
+            return _serve_store(_free_port())
+        except distributed.DistNetworkError:
+            continue  # bound by another process since the pick
+    try:
+        return _serve_store(_free_port())
+    except distributed.DistNetworkError as exc:
+        raise RuntimeError(
+            "HydraDDP/HydraFSDP: this stage's process group could not hold a "
+            f"free port: another process bound each of the {_FREE_PORT_TRIES} "
+            f"the system offered before the stage could ({exc}). No rank was "
+            "started."
+        ) from exc
 
 
 def _hold_main_port(environment: Any) -> "distributed.TCPStore | None":
@@ -722,7 +770,7 @@ def _hold_main_port(environment: Any) -> "distributed.TCPStore | None":
                 "unset, so that each stage holds a free one, or run such "
                 "stages one at a time on a host."
             ) from exc
-    store = _serve_store(0)
+    store = _serve_free_store()
     # Lightning keeps the port it picked for the environment's life and has
     # no setter for it (tests/test_upstream_internals.py lists the attribute).
     environment._main_port = store.port

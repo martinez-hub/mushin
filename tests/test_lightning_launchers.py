@@ -332,7 +332,7 @@ def test_rank_0s_rendezvous_serves_its_group_from_the_store_held_for_it(
         pytest.skip("torch's Windows builds have no libuv")
     _clear_rendezvous_variables(monkeypatch)
     monkeypatch.setenv("USE_LIBUV", libuv)
-    held = L._serve_store(0)
+    held = L._serve_free_store()
     monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
     monkeypatch.setenv("MASTER_PORT", str(held.port))
     distributed.init_process_group(
@@ -344,6 +344,71 @@ def test_rank_0s_rendezvous_serves_its_group_from_the_store_held_for_it(
         assert held.num_keys() > 0
     finally:
         distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("libuv", ["0", "1"])
+def test_a_stage_holds_a_port_a_closed_store_of_its_process_served(monkeypatch, libuv):
+    """A stage that moves off a held port holds one the system gives; here
+    the port of a store this process served and has closed. torch's
+    rendezvous still finds the stage's server there, so the group forms.
+
+    Regression: found by CI's hydra-prerelease job on #569 (E7). The
+    stage's server was started at port 0, and torch enters a multi-tenant
+    server in its table of them only where no entry holds the port: the
+    closed store's entry stayed, the rendezvous found it closed and bound
+    the port again, and the stage failed with "address already in use".
+    Here the system's pick is fixed to that port, which the bug needed the
+    system to hand back by chance."""
+    from datetime import timedelta
+
+    from torch import distributed
+
+    import mushin.lightning.launchers as L
+
+    if libuv == "1" and sys.platform == "win32":
+        pytest.skip("torch's Windows builds have no libuv")
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.setenv("USE_LIBUV", libuv)
+    with pytest.raises(ValueError, match="named port"):
+        L._serve_store(0)
+    earlier = L._serve_store(L._free_port())
+    port = earlier.port
+    del earlier  # closed; torch's table keeps its entry for the port
+    monkeypatch.setattr(L, "_free_port", lambda: port)
+    held = L._serve_free_store()
+    assert held.port == port
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(port))
+    distributed.init_process_group(
+        "gloo", rank=0, world_size=1, timeout=timedelta(seconds=30)
+    )
+    try:
+        distributed.barrier()
+        assert held.num_keys() > 0  # the group's keys, in the stage's server
+    finally:
+        distributed.destroy_process_group()
+
+
+def test_a_stage_picks_again_when_its_free_port_is_bound_first(monkeypatch):
+    """Between a stage's pick of a free port and its serve there, another
+    process can bind the port: the stage picks again, and gives up, before
+    any rank starts, only when every pick is lost."""
+    import mushin.lightning.launchers as L
+
+    other = _another_cells_store()
+    free = L._free_port()
+    picks = iter([other.port, other.port, free])
+    monkeypatch.setattr(L, "_free_port", lambda: next(picks))
+    held = L._serve_free_store()
+    assert held.port == free
+    del held
+
+    tries = []
+    monkeypatch.setattr(L, "_free_port", lambda: tries.append(1) or other.port)
+    with pytest.raises(RuntimeError, match="could not hold a free port") as raised:
+        L._serve_free_store()
+    assert len(tries) == L._FREE_PORT_TRIES
+    assert "No rank was started" in str(raised.value)
 
 
 def test_setup_environment_noop_when_distributed_uninitialized():
