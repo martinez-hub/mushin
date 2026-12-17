@@ -11,6 +11,7 @@ multiprocessing has given the worker the rank's live sys.path, which holds
 what the rank added since it started.
 """
 
+import json
 import logging
 import os
 
@@ -24,6 +25,7 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._zen import zen
+from mushin.lightning._cluster import SEED_PER_RANK_ENV, seed_everything_per_rank
 from mushin.lightning.launchers import (
     CKPT_PATH_ENV,
     WEIGHTS_ONLY_ENV,
@@ -93,6 +95,14 @@ def main(cfg):
     # it cannot overwrite another rank's. Before the config is instantiated,
     # which may log too.
     _append_atomically()
+    # Rank 0's task, which this rank does not run, called
+    # `seed_everything_per_rank` (`launchers._subprocess_call`): make the same
+    # call, with this rank's own rank, before the config is instantiated
+    # (what a task builds after it seeds draws from the seed).
+    call = os.environ.get(SEED_PER_RANK_ENV)
+    if call is not None:
+        call = json.loads(call)
+        seed_everything_per_rank(call["base"], workers=call["workers"])
     zen(task)(cfg)
 
 

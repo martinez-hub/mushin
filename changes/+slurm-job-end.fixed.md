@@ -1,0 +1,1 @@
+A SLURM job that is suspended, resizing or held after a requeue is waited on, where its cell was recorded failed as if the job had ended; and one ended by preemption, and not requeued, fails its cell (and counts as ended for `collect`) once `scontrol` says so, where the driver waited on it, and `collect` refused, for good.

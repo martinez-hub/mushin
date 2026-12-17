@@ -937,7 +937,8 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
 # The states of a job that has ended (SLURM's JOB STATE CODES). Any other,
 # a state this list does not know included, counts as not ended. PREEMPTED is
 # not here: SLURM may requeue such a job, and cancelling one that did end is
-# harmless (scancel's "already completed" is tolerated).
+# harmless (scancel's "already completed" is tolerated). A waiting driver and
+# `collect` ask the controller about one (`slurm_ended`).
 _ENDED = frozenset(
     {
         "BOOT_FAIL",
@@ -959,15 +960,116 @@ _JOB_LINE = re.compile(r"(?:^|\s)JobId=\S")
 _STATE = re.compile(r"(?:^|\s)JobState=(\S+)")
 
 
-def _ask(scontrol: str, array: str) -> tuple[str, Any]:
-    """scontrol's account of job ``array``: ``("shown", lines)``, a line per
-    job (or per run of pending array tasks); ``("gone", None)`` once SLURM
-    has forgotten it; ``("unknown", why)`` for an answer that tells
-    neither."""
+def slurm_state_ended(state: str) -> bool:
+    """Whether accounting's (``sacct``'s) ``state`` is one SLURM ends a job
+    in, by itself: a state in `_ENDED` (``CANCELLED by <uid>`` reads as
+    CANCELLED). What `slurm_ended` takes for an end with no question asked;
+    PREEMPTED is not, since it asks the controller about that one."""
+    words = state.split()
+    return bool(words) and words[0].upper() in _ENDED
+
+
+def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
+    """Whether SLURM job ``job_id``, which accounting (``sacct``) reports in
+    ``state``, has ended for good: what mushin's submitit launcher waits
+    for before it records a cell whose job gave no result, and `collect`
+    before it collects a run.
+
+    A state in `_ENDED` has (`slurm_state_ended`). So has PREEMPTED, once the controller says so too, or no longer lists the
+    job: accounting reports PREEMPTED for a job ended by preemption, and,
+    until the requeued run's record is written, for one SLURM requeues,
+    which the controller shows as COMPLETING, REQUEUED or PENDING instead.
+    ``scontrol`` is asked, as `cancel` asks it (`_ask`): of the default
+    cluster, or of each of ``clusters`` (a comma list, as sbatch takes it,
+    where ``all`` names each cluster `_all_clusters` reads) in turn, since
+    scontrol asks one cluster at a time. Every cluster asked must answer:
+    the job has ended where each that shows it shows it ended (PREEMPTED
+    or a state in `_ENDED`) and each other no longer lists it. Anything
+    else (scontrol not found here, no answer from any one cluster, an
+    answer it cannot read, clusters that cannot be named) is not an end. Every other state has not ended
+    either: one SLURM resumes or runs the job again from (SUSPENDED,
+    REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one this does not know,
+    though submitit's own ``done()`` takes most of them for an end."""
+    if slurm_state_ended(state):
+        return True
+    words = state.split()
+    if not words or words[0].upper() != "PREEMPTED":
+        return False
+    scontrol = _which("scontrol")
+    if scontrol is None:
+        return False
+    names = [None] if clusters is None else _cluster_names(clusters)
+    if names is None:
+        return False
+    answers = [_ask(scontrol, job_id, cluster=name) for name in names]
+    # Each cluster's answer is needed: the job may run on the one that gave
+    # none (requeued there), whatever another shows of a job of its id.
+    if not answers or any(kind not in ("shown", "gone") for kind, _ in answers):
+        return False
+    ended = _ENDED | {"PREEMPTED"}
+    return all(
+        _STATE.search(line)[1] in ended
+        for kind, lines in answers
+        if kind == "shown"
+        for line in lines
+    )
+
+
+def _cluster_names(clusters: str) -> list[str] | None:
+    """The clusters a comma list ``clusters`` names, as scontrol's ``-M``
+    takes them, one each: ``all`` (any case), which sbatch and sacct take
+    but scontrol does not, is each cluster `_all_clusters` reads. None
+    where those cannot be read."""
+    names: list[str] = []
+    for name in (part.strip() for part in clusters.split(",")):
+        if name.lower() == "all":
+            known = _all_clusters()
+            if known is None:
+                return None
+            names.extend(known)
+        elif name:
+            names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def _all_clusters() -> list[str] | None:
+    """The clusters SLURM's database knows, as ``sacctmgr`` lists them: what
+    ``clusters=all`` names. None where it cannot tell (not found here, no
+    answer in time, a failure, or no name), so a job sent to them is not
+    taken for ended."""
+    sacctmgr = _which("sacctmgr")
+    if sacctmgr is None:
+        return None
+    try:
+        out = _run(
+            [sacctmgr, "-n", "-P", "list", "clusters", "format=Cluster"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SCONTROL_TIMEOUT_S,
+            check=False,
+            env=_scheduler_env(),
+        )
+    except (OSError, subprocess.SubprocessError):  # TimeoutExpired among them
+        return None
+    if out.returncode != 0:
+        return None
+    names = [line.strip() for line in (out.stdout or "").splitlines()]
+    return [name for name in names if name] or None
+
+
+def _ask(scontrol: str, array: str, *, cluster: str | None = None) -> tuple[str, Any]:
+    """scontrol's account of job ``array``, on ``cluster`` (``-M``, one
+    cluster: scontrol takes no more) or the default one: ``("shown",
+    lines)``, a line per job (or per run of pending array tasks); ``("gone",
+    None)`` once SLURM has forgotten it; ``("unknown", why)`` for an answer
+    that tells neither."""
+    where = [] if cluster is None else ["-M", cluster]
     try:
         # `--all`, as `_slurm` asks: a job in a hidden partition is listed too.
         out = _run(
-            [scontrol, "--all", "--oneliner", "show", "job", array],
+            [scontrol, *where, "--all", "--oneliner", "show", "job", array],
             capture_output=True,
             text=True,
             encoding="utf-8",

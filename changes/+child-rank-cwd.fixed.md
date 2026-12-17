@@ -1,0 +1,1 @@
+The ranks `HydraDDP` and `HydraFSDP` start on one node start in rank 0's working directory, so a relative path in the config (a dataset's root) names the same place on every rank of an app that does not change into the job's directory.

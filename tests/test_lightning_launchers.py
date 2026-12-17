@@ -66,12 +66,57 @@ def test_teardown_clears_only_mushin_set_vars(monkeypatch):
     assert os.environ["WORLD_SIZE"] == "8"
     assert launchers._MUSHIN_SET_ENV == set()  # tracking reset
 
-    # With nothing mushin-set, PL_GLOBAL_SEED is still cleared...
+    # With nothing mushin-set, PL_GLOBAL_SEED is still cleared, with the
+    # `seed_everything_per_rank` call that set it...
     monkeypatch.setenv("PL_GLOBAL_SEED", "123")
+    monkeypatch.setenv("MUSHIN_SEED_PER_RANK", '{"base": 123, "seed": 123}')
     _teardown()
     assert "PL_GLOBAL_SEED" not in os.environ  # PL's, safe to reset between jobs
+    assert "MUSHIN_SEED_PER_RANK" not in os.environ
     # ...and a call with nothing set at all must not raise.
     _teardown()
+
+
+@pytest.mark.parametrize("name", ["MASTER_PORT", "MASTER_ADDR", "NODE_RANK"])
+def test_a_variable_set_before_the_sweep_holds_for_every_cell(monkeypatch, name):
+    """A rendezvous variable the user exported before the sweep (a
+    MASTER_PORT a firewall opens) is the one each cell's launch uses: the
+    teardown puts it back, as it found it, rather than dropping it with the
+    variables mushin set. Each cell is a launch of its own, as a sweep's
+    cells in one process are.
+
+    Regression: found in an audit of the launchers: the teardown
+    dropped it after the first cell, so later cells drew a random port (or
+    the default address)."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    preset = {"MASTER_PORT": "29517", "MASTER_ADDR": "10.0.0.7", "NODE_RANK": "0"}
+    for var in ("LOCAL_RANK", "NODE_RANK", "WORLD_SIZE", "RANK", "MASTER_PORT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(name, preset[name])
+    seen = []
+
+    def child(*args, **kwargs):
+        seen.append(os.environ.get(name))
+        return _ExitedRank()
+
+    monkeypatch.setattr(L, "_subprocess_call", child)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    for _ in range(2):
+        launcher = L._HydraReattachLauncher(
+            cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+        )
+        assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+        L._teardown()
+        assert os.environ.get(name) == preset[name]
+    assert seen == [preset[name]] * 2
+    # A value mushin chose over it is mushin's for the stage alone.
+    _set_env(name, "1")
+    _teardown()
+    assert os.environ.get(name) == preset[name]
 
 
 def test_setup_environment_noop_when_distributed_uninitialized():
@@ -380,14 +425,21 @@ def test_a_saved_config_that_cannot_be_read_back_starts_no_rank(
 
 
 def test_subprocess_call_locates_job_dir_without_chdir(monkeypatch, tmp_path):
-    # Under version_base >= 1.2 semantics Hydra does NOT chdir into the job
-    # dir. The rank re-launcher must locate the job's saved config.yaml and
-    # spawn children via HydraConfig's runtime output dir, not os.getcwd().
+    """Under version_base >= 1.2 semantics Hydra does NOT chdir into the job
+    dir. The rank re-launcher must locate the job's saved config.yaml, and
+    give the child the job's dir for its Hydra outputs, via HydraConfig's
+    runtime output dir, not os.getcwd(); the child itself starts where rank
+    0 is, so a relative path in the config names the same place on both.
+
+    Regression: found in an audit of the launchers: the child started
+    in the job's dir, so in a plain Hydra app a relative dataset root named
+    another dir on every rank but rank 0."""
     captured = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])
 
     job_dir = Path(captured["output_dir"]).resolve()
     assert Path(captured["task_cwd"]).resolve() != job_dir  # no chdir happened
-    assert Path(captured["cwd"]).resolve() == job_dir  # child spawns in job dir
+    # The child starts where rank 0 is.
+    assert Path(captured["cwd"]).resolve() == Path(captured["task_cwd"]).resolve()
     # the child is pointed at the job's saved config, which really exists
     cp = captured["command"][captured["command"].index("-cp") + 1]
     assert Path(cp).resolve() == (job_dir / ".hydra").resolve()
@@ -692,6 +744,96 @@ def test_a_child_rank_gets_the_stage_checkpoint_as_written(
     assert env.get(WEIGHTS_ONLY_ENV) == (
         None if weights_only is None else str(weights_only).lower()
     )
+
+
+@pytest.mark.parametrize("then", [None, "seed_everything", "teardown", "inherited"])
+def test_a_child_rank_gets_the_seed_everything_per_rank_call_that_holds(
+    monkeypatch, tmp_path, then
+):
+    """A `seed_everything_per_rank` call this rank made (in the task, which
+    a child rank does not run) reaches the child, for it to make with its
+    own rank (`_pl_main.main`), while the seed it set is Lightning's; not
+    after a `seed_everything` of the user's, whose one seed every rank
+    takes as Lightning hands it on, nor after a stage's teardown, nor where
+    this process only inherited the call.
+
+    Regression: found in an audit of the launchers: the child got none, and
+    took this rank's seed from the ``PL_GLOBAL_SEED`` it inherits."""
+    import json
+
+    from pytorch_lightning import seed_everything
+
+    from mushin.lightning import seed_everything_per_rank
+    from mushin.lightning._cluster import SEED_PER_RANK_ENV
+
+    for name in ("MUSHIN_PL_CHILD_RANK", "RANK", "SLURM_PROCID", "LOCAL_RANK"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("SUBMITIT_LOCAL_GLOBALID", raising=False)
+    # Lightning's seed_everything exports these, and mushin the call; set
+    # through monkeypatch first, they are put back after the test.
+    for name in ("PL_GLOBAL_SEED", "PL_SEED_WORKERS", SEED_PER_RANK_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)  # where the call records its seed
+    if then == "inherited":
+        call = {"base": 1234, "seed": 1235, "workers": True}
+        monkeypatch.setenv(SEED_PER_RANK_ENV, json.dumps(call))
+    else:
+        assert seed_everything_per_rank(1234, workers=False) == 1234
+    if then == "seed_everything":
+        seed_everything(99)
+    elif then == "teardown":
+        launchers._teardown()
+    env = _run_subprocess_call_in_hydra_job(monkeypatch, tmp_path, [])["env"]
+    if then is None:
+        call = json.loads(env[SEED_PER_RANK_ENV])
+        assert call == {"base": 1234, "seed": 1234, "workers": False}
+    else:
+        assert SEED_PER_RANK_ENV not in env
+
+
+@pytest.mark.parametrize("strategy", ["HydraDDP", "HydraFSDP"])
+@pytest.mark.parametrize("rank", [0, 3])
+@pytest.mark.parametrize("then", [None, "seed_everything", "none"])
+def test_the_distributed_sampler_takes_the_base_of_a_per_rank_seed(
+    monkeypatch, tmp_path, strategy, rank, then
+):
+    """Lightning seeds the DistributedSampler it injects with
+    ``PL_GLOBAL_SEED``, which `seed_everything_per_rank` sets to ``base +
+    rank``; HydraDDP and HydraFSDP give the sampler the call's ``base``
+    instead, the same on every rank, while the call's seed holds. After a
+    `seed_everything` of the user's, or with no call, they leave the seed
+    to Lightning, which then holds one seed on every rank.
+
+    Regression: found by review of the launchers audit's fixes: each rank
+    shuffled the dataset by its own seed and took its share of that
+    permutation, so an epoch gave some examples to two ranks and others to
+    none."""
+    from pytorch_lightning import seed_everything
+
+    from mushin.lightning import HydraDDP, HydraFSDP, seed_everything_per_rank
+    from mushin.lightning._cluster import SEED_PER_RANK_ENV
+
+    for name in ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MUSHIN_PL_CHILD_RANK", str(rank))
+    # Lightning's seed_everything exports these, and mushin the call; set
+    # through monkeypatch first, they are put back after the test.
+    for name in ("PL_GLOBAL_SEED", "PL_SEED_WORKERS", SEED_PER_RANK_ENV):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    monkeypatch.chdir(tmp_path)  # where the call records its seed
+    if then != "none":
+        assert seed_everything_per_rank(1234) == 1234 + rank
+    if then == "seed_everything":
+        seed_everything(99)
+    kwargs = {"HydraDDP": HydraDDP, "HydraFSDP": HydraFSDP}[
+        strategy
+    ]().distributed_sampler_kwargs
+    if then is None:
+        assert kwargs["seed"] == 1234
+    else:
+        assert "seed" not in kwargs
 
 
 @pytest.mark.parametrize("entry", ["fit", "validate", "test", "predict"])

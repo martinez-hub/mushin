@@ -84,6 +84,15 @@ def test_submitit_slurm_config_rejects_bad_inputs():
             101,
             id="submitit-local-task",
         ),
+        # A rank HydraDDP starts inherits rank 0's variables, the 0 of an
+        # interactive SLURM shell (`srun --pty bash`) among them: the rank
+        # HydraDDP gives it comes first.
+        pytest.param(
+            {"MUSHIN_PL_CHILD_RANK": "1", "SLURM_PROCID": "0", "LOCAL_RANK": "1"},
+            100,
+            101,
+            id="hydra-ddp-child-in-a-slurm-shell",
+        ),
         # A process a local task starts (a HydraDDP child) inherits the task's
         # id, which is not its rank: its LOCAL_RANK still comes first.
         pytest.param(
@@ -105,6 +114,7 @@ def test_seed_everything_per_rank_offsets_by_global_rank(
 
     monkeypatch.chdir(tmp_path)  # the helper records the seed into the cwd
     for var in (
+        "MUSHIN_PL_CHILD_RANK",
         "RANK",
         "SLURM_PROCID",
         "LOCAL_RANK",
@@ -114,10 +124,12 @@ def test_seed_everything_per_rank_offsets_by_global_rank(
         monkeypatch.delenv(var, raising=False)
     for var, value in env.items():
         monkeypatch.setenv(var, value)
-    # Lightning's seed_everything writes these into os.environ; setting them
-    # through monkeypatch first restores them after the test.
+    # Lightning's seed_everything writes these into os.environ, and mushin
+    # the call; setting them through monkeypatch first restores them after
+    # the test.
     monkeypatch.setenv("PL_GLOBAL_SEED", "0")
     monkeypatch.setenv("PL_SEED_WORKERS", "0")
+    monkeypatch.setenv("MUSHIN_SEED_PER_RANK", "{}")
     assert seed_everything_per_rank(base) == expected  # base + global rank
 
 
@@ -128,10 +140,12 @@ def test_seed_everything_per_rank_persists_seed(monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("RANK", "3")
-    # Lightning's seed_everything writes these into os.environ; setting them
-    # through monkeypatch first restores them after the test.
+    # Lightning's seed_everything writes these into os.environ, and mushin
+    # the call; setting them through monkeypatch first restores them after
+    # the test.
     monkeypatch.setenv("PL_GLOBAL_SEED", "0")
     monkeypatch.setenv("PL_SEED_WORKERS", "0")
+    monkeypatch.setenv("MUSHIN_SEED_PER_RANK", "{}")
     from mushin.lightning import seed_everything_per_rank
 
     seed = seed_everything_per_rank(1000)
@@ -181,6 +195,7 @@ def test_seed_everything_per_rank_warns_when_the_seed_cannot_be_recorded(
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("PL_GLOBAL_SEED", "0")
     monkeypatch.setenv("PL_SEED_WORKERS", "0")
+    monkeypatch.setenv("MUSHIN_SEED_PER_RANK", "{}")
 
     def read_only(self, *args, **kwargs):
         raise PermissionError(13, "Permission denied", str(self))

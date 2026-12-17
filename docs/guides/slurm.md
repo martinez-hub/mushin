@@ -117,12 +117,24 @@ sweep. Some details:
   otherwise, before it writes anything. The workflow that ran it raises from
   `to_xarray()` until it is collected, and its `collect()` does what
   `mushin.collect` does.
-- While any job of the run is queued, running, or preempted (SLURM may
-  requeue it), `collect` raises a `RuntimeError` with the count of each state
-  and writes nothing: collect again later. It reads each job's state from
-  `sacct`. A job `sacct` does not report reads `UNKNOWN`, which also refuses:
-  `sacct` may be missing here, may not list the job yet, or may not see the
-  job's cluster.
+- While any job of the run has not ended, `collect` raises a `RuntimeError`
+  with the count of each state and writes nothing: collect again later. It
+  reads each job's state from `sacct`, and takes a job for ended once its
+  state is one SLURM ends a job in (`COMPLETED`, `FAILED`, `CANCELLED`,
+  `TIMEOUT`, `OUT_OF_MEMORY` and the like). A job SLURM has paused
+  (`SUSPENDED`) or will run again (`REQUEUED`) has not ended. Nor has a
+  `PREEMPTED` one, until `scontrol` says it is `PREEMPTED` too, or no longer
+  lists it: `sacct` also says `PREEMPTED` for a while of a job SLURM
+  requeues, which `scontrol` shows as requeued. Jobs sent to other clusters
+  (`additional_parameters={"clusters": ...}`, or `SBATCH_CLUSTERS`) are
+  asked about there: `sacct --clusters=...`, and `scontrol -M <cluster>` for
+  each of them (for `all`, each cluster `sacctmgr list clusters` names; where
+  it names none, a `PREEMPTED` job has not ended). Clusters that are not
+  federated give out the same job ids, so `sacct` may list a job's id on
+  more than one of them: the job then reads as a row that has not ended, so
+  another job of its id only delays the verdict. A job `sacct` does not
+  report reads `UNKNOWN`, which also refuses: `sacct` may be missing here,
+  or may not list the job yet.
 - `collect` loads the jobs' submission and result files under
   `<working_dir>/.submitit/` and imports your task's code, as the jobs did:
   keep that folder until you have collected, run `collect` where the code
@@ -284,7 +296,10 @@ for a job that ended without returning, what ended it and where its log is. A re
 A job that ended without returning leaves no result file. A waiting driver
 gives each such job up to 15 seconds from when it saw the job end for its
 file to show (a shared filesystem can show one late), so the waits for
-several dead jobs run together rather than one after another.
+several dead jobs run together rather than one after another. It takes a
+job for ended as `collect` does (above): a job SLURM has suspended is waited
+on until it resumes and ends, and one ended by preemption that SLURM does
+not requeue fails its cell once `scontrol` says so.
 
 A job of several cells (`cells_per_job`, below) goes on to its next cell
 after one raises. When the job itself ends without returning, the cells it

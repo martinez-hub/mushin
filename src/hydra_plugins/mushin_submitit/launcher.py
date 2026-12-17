@@ -351,6 +351,8 @@ if _plugin_launcher is not None:
             if self._cells_per_job > 1:
                 return self._submit_groups(executor, job_params), job_params
             jobs = executor.map_array(self, *zip(*job_params))  # noqa: B905
+            # mushin's: a SLURM job has ended when SLURM says so.
+            _watch(jobs, _clusters(self.params))
             return jobs, job_params
 
         def _submit_groups(self, executor, job_params):
@@ -362,6 +364,7 @@ if _plugin_launcher is not None:
             size = self._cells_per_job
             groups = [job_params[i : i + size] for i in range(0, len(job_params), size)]
             jobs = executor.map_array(_CellGroup(self), groups)
+            _watch(jobs, _clusters(self.params))
             return [job for job, group in zip(jobs, groups, strict=True) for _ in group]
 
         def _record_launch(
@@ -845,6 +848,109 @@ if _plugin_launcher is not None:
         if mine is not None:
             executor._executor.__class__ = mine
 
+    @functools.cache
+    def _slurm_watcher():
+        """submitit's sacct reader, `SlurmInfoWatcher`, but a job is done
+        only once it has ended by mushin's rule (`mushin._jobs.slurm_ended`),
+        as `collect` judges it, not submitit's: that takes every state but a
+        few for an end, SUSPENDED (gang scheduling, suspend preemption),
+        RESIZING and REQUEUE_HOLD among them, so a waiting driver recorded
+        the cell of a job that then resumed as failed, and forgot the
+        launch, while the job went on to write the cell. And it never takes
+        PREEMPTED for one, which a job ended by preemption keeps for good,
+        so the driver waited on such a job forever. submitit's own
+        `done()`, `wait()` and `results()` read the watcher, so all of them
+        wait by this rule, and submitit asks sacct about a job until it
+        has ended by it: it stops asking about one it takes as done.
+
+        It asks sacct of the clusters the jobs were sent to (``clusters``):
+        submitit's asks of the default cluster alone, which lists no job of
+        another, so each read UNKNOWN for good, and the driver waited
+        forever on one that had ended. Where sacct lists a job's id more
+        than once (on two of those clusters), the job reads as a row that
+        has not ended, where submitit kept the last, which could be another
+        job's that had ended while this one ran."""
+        from submitit.slurm.slurm import SlurmInfoWatcher
+
+        class _SlurmWatcher(SlurmInfoWatcher):
+            def __init__(self, clusters=None):
+                # submitit's own `SlurmJob.watcher` asks sacct as often.
+                super().__init__(delay_s=600)
+                self.clusters = clusters
+                # Each job's verdict, with the sacct answer it was reached
+                # on: a PREEMPTED one asks scontrol once per answer, not on
+                # each of submitit's polls.
+                self.verdicts: dict = {}
+
+            def _make_command(self):
+                # submitit's sacct command (None when no job is left to ask
+                # about), told the jobs' clusters, which sacct takes as a
+                # comma list; at its end, where sacct reads an option as
+                # anywhere. submitit has no public seam for the command.
+                command = SlurmInfoWatcher._make_command(self)
+                if command is None or self.clusters is None:
+                    return command
+                return [*command, f"--clusters={self.clusters}"]
+
+            def read_info(self, string):
+                # Asked of several clusters, sacct lists a job once on each
+                # that holds a job of its id, and clusters that are not
+                # federated give out ids apart: submitit keeps the row it
+                # reads last, which may be a stranger's job that has ended
+                # while the sweep's runs. A job takes a row that has not
+                # ended instead (by `slurm_state_ended`, no question asked
+                # here; a PREEMPTED one then asks the controller of each
+                # cluster), so a stranger's job only delays the verdict;
+                # where every row has ended, the one submitit keeps. Each
+                # row is read by submitit, so a row is the job or task it
+                # names (`100_1`, each task `100_[1-3]` names), and a step
+                # (`100_1.batch`) is none.
+                from mushin._jobs import slurm_state_ended
+
+                if not isinstance(string, str):
+                    string = string.decode()
+                header, *rows = string.splitlines() or [""]
+                info: dict = {}
+                for row in rows:
+                    for job_id, stats in super().read_info(f"{header}\n{row}").items():
+                        kept = info.get(job_id)
+                        if (
+                            kept is None
+                            or slurm_state_ended(kept.get("State", ""))
+                            or not slurm_state_ended(stats.get("State", ""))
+                        ):
+                            info[job_id] = stats
+                return info
+
+            def is_done(self, job_id, mode="standard"):
+                from mushin._jobs import slurm_ended
+
+                info = self.get_info(job_id, mode=mode)
+                seen = self.verdicts.get(job_id)
+                if seen is None or seen[0] is not info:
+                    state = info.get("State") or "UNKNOWN"
+                    seen = (info, slurm_ended(state, job_id, self.clusters))
+                    self.verdicts[job_id] = seen
+                return seen[1]
+
+        return _SlurmWatcher
+
+    def _watch(jobs, clusters) -> None:
+        """Have the SLURM jobs among ``jobs`` (and each of their tasks) read
+        their state through one `_slurm_watcher` for them all; ``clusters``
+        is where they were sent (`_clusters`), None for the default
+        cluster. Any other job is left as it is."""
+        from submitit.slurm.slurm import SlurmJob
+
+        slurm = {id(job): job for job in jobs if isinstance(job, SlurmJob)}
+        if not slurm:
+            return
+        watcher = _slurm_watcher()(clusters)
+        for job in slurm.values():
+            for task in (job, *job._sub_jobs):
+                task.watcher = watcher
+            watcher.register_job(str(job.job_id))
+
     def _outcome(job, collects):
         """A job's ``(results, error, ended)``: its results, or the error
         reading them raised and whether submitit knows the job has ended.
@@ -855,7 +961,8 @@ if _plugin_launcher is not None:
         try:
             return job.results(), None, True
         except (UncompletedJobError, FailedJobError) as exc:
-            # submitit raises these once the job has ended.
+            # submitit raises these once the job has ended (a SLURM job's
+            # end read by `_slurm_watcher`).
             if not collects:
                 raise
             return None, exc, True
@@ -964,34 +1071,37 @@ if _plugin_launcher is not None:
         several (``cells_per_job``, #348) all name its one id, and it is
         rebuilt once: collect counts, asks the scheduler about and reads
         each job once, and `collect_launch` hands its one object to each of
-        its cells, as `_wait` takes them. A SLURM job is registered with
-        submitit's shared sacct reader. A rebuilt local job has no process
-        to poll, so whether it has ended is told by its pid
-        (`mushin._jobs`)."""
+        its cells, as `_wait` takes them. A SLURM job reads its state
+        through the launch's own sacct reader (`_watch`), as the driver's
+        jobs did. A rebuilt local job has no process to poll, so whether it
+        has ended is told by its pid (`mushin._jobs`)."""
         if launch.executor == "slurm":
             from submitit.slurm.slurm import SlurmJob as job_class
         else:
             from submitit.local.local import LocalJob as job_class
         tasks = range(launch.tasks)
-        return [
+        jobs = [
             job_class(folder=launch.submitit_folder, job_id=job_id, tasks=tasks)
             for job_id in dict.fromkeys(cell.job_id for cell in launch.cells)
         ]
+        _watch(jobs, launch.clusters)
+        return jobs
 
     def slurm_states(jobs) -> list:
-        """Each SLURM job's state from one sacct call for them all (through
-        submitit's reader, whose answer `_wait` then waits by), or
-        ``"ENDED"`` for a job each of whose tasks wrote its result. A state
-        sacct does not give (it failed, or does not list the job) is
-        ``"UNKNOWN"``."""
-        from submitit.slurm.slurm import SlurmJob
-
-        if jobs:
-            SlurmJob.watcher.update()
+        """Each SLURM job's state (of ``jobs``, from `rebuild_jobs`) from
+        one sacct call for them all, through the reader `_wait` then waits
+        by (`_slurm_watcher`): ``"ENDED"`` for a job each of whose tasks
+        wrote its result, or that has ended by `mushin._jobs.slurm_ended`,
+        else sacct's state for it. A state sacct does not give (it failed,
+        or does not list the job) is ``"UNKNOWN"``."""
+        for watcher in {id(job.watcher): job.watcher for job in jobs}.values():
+            watcher.update()
         states = []
         for job in jobs:
             tasks = list(job._sub_jobs) or [job]
-            if all(task.paths.result_pickle.exists() for task in tasks):
+            if all(task.paths.result_pickle.exists() for task in tasks) or (
+                job.watcher.is_done(job.job_id, mode="cache")
+            ):
                 states.append("ENDED")
             else:
                 states.append(job.watcher.get_state(job.job_id, mode="cache"))

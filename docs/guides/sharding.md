@@ -68,8 +68,10 @@ shares rank 0's module states on any device.
 ## How the other ranks start
 
 On a single node, rank 0 (the process the job runs in) starts each other
-rank as a Python process of its own, with the same interpreter, in the
-job's output dir. Before that rank imports anything else, it takes rank 0's
+rank as a Python process of its own, with the same interpreter, in rank 0's
+working directory (the job's output dir under `run()`, which changes into
+it), so a relative path in the config, a dataset's root say, names the same
+place on every rank. Before that rank imports anything else, it takes rank 0's
 `sys.path` as its own, whole and in rank 0's order, so it imports what rank
 0 imports, from where rank 0 does: a module in a file next to your script,
 notebook or `python -c` included (a `""` entry, as `python -c`, IPython and
@@ -229,9 +231,7 @@ it on rank 0, as Lightning does for the stage (`"best"` and `"last"` from the
 Trainer's checkpoint callback, a path as given), and the ranks they start
 restore that same file, with the stage's `weights_only`. A relative path,
 given or resolved (under a relative `default_root_dir`), that names a file
-from rank 0's working directory is handed on absolute: the other ranks run
-in the job's output dir, which is not rank 0's working directory where Hydra
-does not change into it. So
+from rank 0's working directory is handed on absolute. So
 `trainer.fit(module, ckpt_path="last")` resumes every rank from the same
 point, `trainer.test(ckpt_path="best")` after a fit tests the best weights on
 every rank, and FSDP, which restores a checkpoint after it wraps the module,

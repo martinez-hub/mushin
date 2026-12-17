@@ -1,0 +1,1 @@
+`seed_everything_per_rank` seeds each rank `HydraDDP` or `HydraFSDP` starts on one node by its own rank: called in the task, which those ranks do not run, it is called in them too, where they took rank 0's seed; and in an interactive SLURM shell they no longer read rank 0's `SLURM_PROCID`.

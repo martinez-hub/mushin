@@ -14,6 +14,7 @@ import itertools
 import json
 import re
 import sys
+import time
 import weakref as _weakref
 from dataclasses import dataclass
 from pathlib import (
@@ -6675,6 +6676,43 @@ def _of_attempt(record: dict, identity: dict) -> bool:
     )
 
 
+#: How long a task of a job of several, other than its first, waits for the
+#: first task's record of their attempt (`build_resume_context`), in
+#: seconds. The tasks start together, and the first writes the record before
+#: its ``pre_task``, so this bounds only a first task slow to reach the cell
+#: (a node slow to start it, a shared filesystem slow to show its write) or
+#: one that failed before it.
+ADOPT_WAIT_SECONDS = 600.0
+
+
+def _pause(seconds: float) -> None:
+    """Sleep between two reads of a cell's record (`_record_of_attempt`)."""
+    time.sleep(seconds)
+
+
+def _record_of_attempt(cell_dir: Path, identity: dict[str, Any]) -> dict:
+    """The record of the attempt ``identity`` names in ``cell_dir``, once the
+    attempt's first task has written it, read again until it is there for
+    `ADOPT_WAIT_SECONDS`. Raises TimeoutError, naming the record, when it is
+    not there by then: this task cannot take the context the first decided."""
+    deadline = time.monotonic() + ADOPT_WAIT_SECONDS
+    pause = 0.05
+    while True:
+        record = read_cell_status(cell_dir)
+        if record is not None and _of_attempt(record, identity):
+            return record
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"{cell_dir / STATUS_FILE}: the first task of this job (global "
+                "rank 0) has not recorded the resume context it decided for "
+                f"this attempt within {ADOPT_WAIT_SECONDS:g} s, so this task "
+                "cannot take the same one; the first task's log says whether "
+                "it failed before it reached the cell."
+            )
+        _pause(pause)
+        pause = min(pause * 2, 1.0)
+
+
 def build_resume_context(
     cell_dir,
     combo: dict[str, Any],
@@ -6693,30 +6731,30 @@ def build_resume_context(
     combo cannot distinguish cells.)
 
     ``adopt`` is, for a task of a job of several other than its first, the
-    attempt's identity (`attempt_identity`). A record of that attempt is the
-    first task's, which decided the attempt's context and recorded it: its
-    ``attempt``, ``is_resume`` and ``last_ckpt`` are taken as they are (a
-    'completed' one too: it is still this attempt's, never a prior one), so
-    every task of the job gets one context. Any other record is the prior
-    attempt's, the one the first task decided from (it replaces that single
-    record with its own), and the context is computed from it as the first
-    task computes it. Raises when a record of the attempt lacks the context
-    or names a checkpoint that is not there: the tasks would then resume
-    from different points.
+    attempt's identity (`attempt_identity`). The first task decides the
+    attempt's context and records it, with 'running', before its
+    ``pre_task``; such a task waits for that record (`_record_of_attempt`)
+    and takes its ``attempt``, ``is_resume`` and ``last_ckpt`` as they are
+    (a 'completed' one too: it is still this attempt's, never a prior one),
+    so every task of the job gets one context. It does not decide from the
+    prior record itself: a task that decided before the first task's record
+    was written decided over the record that one replaces, and could be
+    handed a checkpoint the first task's record marks foreign (#391), or
+    take an attempt or ``is_resume`` the first task did not. Raises
+    TimeoutError when the record does not come, and ValueError or
+    FileNotFoundError when it lacks the context or names a checkpoint that
+    is not there: the tasks would then resume from different points.
 
     ``fingerprint`` is the ``(run_id, config_hash, code_hash)`` of the
-    record the attempt writes (the first task's). Given, a checkpoint is
-    looked for as that record will mark the dir's (`_foreign_mark`), not as
-    the record it replaces marked them: the first task takes its context
-    before it writes its record, and another task of the job may read the
-    dir before it does, so both must be handed what that record allows. Over
+    record the attempt writes. Given, a checkpoint is looked for as that
+    record will mark the dir's (`_foreign_mark`), not as the record it
+    replaces marked them: the task takes its context before it writes its
+    record, and looks for the checkpoint again after ``pre_task``, once its
+    record is there, so both looks must allow what that record allows. Over
     a record of another config, or one this run cannot show is of its config
-    and task code (`_same_fingerprint`), a task that looked as the old
-    record marked the dir was handed a checkpoint the first task's record
-    marks foreign, and the tasks resumed from different points (#391). A
-    task whose config has another fingerprint than the first task's (a
-    resolver that reads the task's rank) can still decide otherwise over
-    another run's record, when it reads before the first task writes."""
+    and task code (`_same_fingerprint`), a look as the old record marked the
+    dir found a checkpoint the new record marks foreign (#391). A task that
+    adopts its first task's context does not use it."""
     return resume_context_and_mark(
         cell_dir, combo, adopt=adopt, fingerprint=fingerprint
     )[0]
@@ -6732,13 +6770,13 @@ def resume_context_and_mark(
     """`build_resume_context`, and the foreign mark its ``last_ckpt`` was
     found under, for `discover_last_ckpt` to look again as it looked then
     (the runner looks again after ``pre_task``, which may stage a
-    checkpoint), whichever record is in the dir by that time: the one this
-    task read, or, for a task that read before its job's first task wrote,
-    that task's."""
+    checkpoint): the mark of the record this task decided from, or, for a
+    task that adopts its first task's context, of that task's record."""
     cell_dir = Path(cell_dir)
+    if adopt is not None:
+        record = _record_of_attempt(cell_dir, adopt)
+        return _adopted_context(cell_dir, record), record.get("foreign_ckpts")
     prior = read_cell_status(cell_dir)
-    if adopt is not None and prior is not None and _of_attempt(prior, adopt):
-        return _adopted_context(cell_dir, prior), prior.get("foreign_ckpts")
     if fingerprint is None:
         mark = (prior or {}).get("foreign_ckpts")
     else:

@@ -321,7 +321,7 @@ def _environment(env):
     """Exactly ``env`` among the rank variables, the rest of the environment
     as it is; all restored after."""
     with mock.patch.dict(os.environ):
-        for name in _RANK_VARS:
+        for name in {*_RANK_VARS, *_SEED_RANK_VARS}:
             os.environ.pop(name, None)
         os.environ.update(env)
         yield
@@ -387,14 +387,22 @@ def test_a_cell_run_as_one_of_several_ranks_is_never_cut_by_the_budget(
 _WELL_FORMED = st.integers(min_value=0, max_value=64).map(str)
 _MALFORMED = st.sampled_from(["", "x", "1.5", " ", "-1"])
 # The variables `seed_everything_per_rank` reads, in its order.
-_SEED_RANK_VARS = ("RANK", "SLURM_PROCID", "LOCAL_RANK", "SUBMITIT_LOCAL_GLOBALID")
+_SEED_RANK_VARS = (
+    "MUSHIN_PL_CHILD_RANK",
+    "RANK",
+    "SLURM_PROCID",
+    "LOCAL_RANK",
+    "SUBMITIT_LOCAL_GLOBALID",
+)
 # Lightning reads RANK, LOCAL_RANK and SLURM_PROCID itself (at import, and in
 # `seed_everything`'s log line) and raises on a malformed one, so a process
 # with one cannot import Lightning: only submitit's id, which Lightning does
-# not read, may be malformed beside a variable that decides.
+# not read, may be malformed beside a variable that decides. mushin writes
+# MUSHIN_PL_CHILD_RANK from an int.
 _SEED_ENVS = st.fixed_dictionaries(
     {},
     optional={
+        "MUSHIN_PL_CHILD_RANK": _WELL_FORMED,
         "RANK": _WELL_FORMED,
         "SLURM_PROCID": _WELL_FORMED,
         "LOCAL_RANK": _WELL_FORMED,
@@ -451,19 +459,30 @@ def test_each_task_of_a_local_job_of_several_gets_its_own_seed(tmp_path, tasks, 
 # A HydraDDP child of a local task: it inherits the task's id, and its rank
 # is its LOCAL_RANK.
 @example(env={"LOCAL_RANK": "1", "SUBMITIT_LOCAL_GLOBALID": "0"}, base=7)
+# A rank HydraDDP starts in an interactive SLURM shell (`srun --pty bash`),
+# which Lightning does not take for a SLURM job: the rank inherits
+# SLURM_PROCID=0, and HydraDDP gives it its own rank.
+@example(
+    env={"MUSHIN_PL_CHILD_RANK": "1", "SLURM_PROCID": "0", "LOCAL_RANK": "1"},
+    base=7,
+)
 # A malformed id after the variable that decides is not read; alone, it
 # decides, and is refused.
 @example(env={"RANK": "2", "SUBMITIT_LOCAL_GLOBALID": "x"}, base=7)
 @example(env={"SUBMITIT_LOCAL_GLOBALID": "x"}, base=7)
 def test_the_seed_rank_is_the_first_launcher_variable_set(tmp_path, env, base):
-    """The rank a process seeds by is the first of ``RANK``,
-    ``SLURM_PROCID``, ``LOCAL_RANK`` and ``SUBMITIT_LOCAL_GLOBALID`` that is
-    set, else 0: an id a child process inherits from its task comes last,
-    after the child's own ``LOCAL_RANK``. The variables after it are not
-    read.
+    """The rank a process seeds by is the first of ``MUSHIN_PL_CHILD_RANK``,
+    ``RANK``, ``SLURM_PROCID``, ``LOCAL_RANK`` and ``SUBMITIT_LOCAL_GLOBALID``
+    that is set, else 0: the rank HydraDDP gives a rank it starts comes
+    first, as that rank inherits the others from rank 0, and an id a child
+    process inherits from its task comes last, after the child's own
+    ``LOCAL_RANK``. The variables after it are not read.
 
     Regression: 0.20.0 (#376, its review): read before ``LOCAL_RANK``, the
-    inherited task id gave every child rank of a task the task's own id."""
+    inherited task id gave every child rank of a task the task's own id.
+    Regression: found in an audit of the launchers: a rank HydraDDP started
+    in an interactive SLURM shell read the ``SLURM_PROCID=0`` it inherits,
+    so took rank 0's seed."""
     deciding = next((name for name in _SEED_RANK_VARS if name in env), None)
     if deciding is not None and not env[deciding].strip().isdigit():
         # The one malformed value this strategy draws for the variable that
@@ -519,9 +538,19 @@ def test_a_malformed_rank_variable_is_refused_before_seeding(
 # --- the attempt each task of a job of several takes --------------------------
 
 # The test's hook into the task each "rank" runs: the context it was handed,
-# and the ranks whose whole run happens while rank 0's task runs (after its
-# 'running' record, before its 'completed' one).
+# the ranks whose whole run happens while rank 0's task runs (after its
+# 'running' record, before its 'completed' one), and the runs still to start
+# while a task that started before rank 0 waits for its record.
 _TASKS: dict = {}
+
+
+def _waiting(seconds):
+    """A task waits for its first task's record (`_resume._pause`): the next
+    run that starts meanwhile starts now, else time passes."""
+    if _TASKS["waiting"]:
+        _TASKS["waiting"].pop(0)()
+    else:
+        time.sleep(seconds)
 
 
 def _rank_task(seed):
@@ -560,9 +589,13 @@ def _rank_task(seed):
     before="and its checkpoint",
     code=True,
 )
-# The task that read before the first task wrote was handed a checkpoint the
-# first task's record marks foreign (#391): one of another config, and one
-# of a run this one cannot show is of its task code.
+# A task that started before the first, over a record of another config with
+# that config's checkpoint, which the first task's record marks foreign
+# (#391); and one over a checkpoint of a run this one cannot show is of its
+# task code.
+@example(
+    when=["before"], requeued=False, before="and another config's checkpoint", code=True
+)
 @example(
     when=["after", "before", "during"],
     requeued=True,
@@ -575,26 +608,28 @@ def _rank_task(seed):
 def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided(
     tmp_path, outside_hydra, monkeypatch, when, requeued, before, code
 ):
-    """In a job of 2 to 4 tasks, whether each other task reads the cell's
-    record before the first task (global rank 0) writes 'running', while its
-    task runs, or after its 'completed', every task gets the same attempt,
-    ``is_resume`` and ``last_ckpt``; the attempt rises by exactly one per
-    attempt of the job (a SLURM requeue, which keeps the job's id, is
-    another); and only the first task writes the cell's records and result,
-    so the final record and metrics are its own. The checkpoint an earlier
-    run left is every task's when that run's record shows nothing else
-    (``code``: the run has its task's fingerprint, as `run()` gives one for a
-    task with source), and no task's when it is of another config, or this
-    run has no task fingerprint to show it is of this code, which the first
-    task warns of (the earlier run had its task's fingerprint).
+    """In a job of 2 to 4 tasks, whether each other task reaches the cell
+    before the first task (global rank 0) writes 'running' (it waits for
+    that record), while its task runs, or after its 'completed', every task
+    gets the same attempt, ``is_resume`` and ``last_ckpt``; the attempt
+    rises by exactly one per attempt of the job (a SLURM requeue, which
+    keeps the job's id, is another); and only the first task writes the
+    cell's records and result, so the final record and metrics are its own.
+    The checkpoint an earlier run left is every task's when that run's
+    record shows nothing else (``code``: the run has its task's fingerprint,
+    as `run()` gives one for a task with source), and no task's when it is
+    of another config, or this run has no task fingerprint to show it is of
+    this code, which the first task warns of (the earlier run had its task's
+    fingerprint).
 
     Regression: none released; found by CI's comparison of a waited and a
     collected run: each task counted its attempt, and decided whether it
     resumed, over whatever record it found, its sibling's 'running' one
-    included. Then a task that read before the first task wrote looked for
-    the checkpoint as the earlier run's record allowed, not as the first
-    task's does, and was handed one the first task's record marks foreign
-    (#391)."""
+    included. Then a task that read the cell's record before the first task
+    wrote decided from the record that one replaces, and was handed a
+    checkpoint the first task's record marks foreign (#391), or took an
+    attempt the first task did not; such a task now waits for the first
+    task's record (found in an audit of resume)."""
     from omegaconf import OmegaConf
 
     import mushin._resume as resume
@@ -636,6 +671,11 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     # Inside a submitit job: its id, and this cell's job number and choices.
     monkeypatch.setattr(workflows, "_current_job_id", lambda: "7")
     monkeypatch.setattr(workflows, "_current_job_fields", lambda: (0, {}))
+    monkeypatch.setattr(
+        workflows,
+        "_submitit_job_record",
+        lambda job_id: {"job_id": job_id, "logs": str(tmp_path / "logs")},
+    )
     writers = []
     real_write = resume.write_cell_status
 
@@ -645,6 +685,11 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
 
     # Per example (a monkeypatch would wrap the last example's wrapper).
     recording = mock.patch.object(resume, "write_cell_status", write)
+    # A task that waits for a record that never comes fails the example,
+    # in seconds.
+    waiting = mock.patch.multiple(
+        resume, _pause=_waiting, ADOPT_WAIT_SECONDS=30.0, create=True
+    )
 
     def run(rank, restart):
         env = {
@@ -659,9 +704,11 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
 
     attempts = []
     recording.start()
+    waiting.start()
     try:
         _attempts(run, ntasks, when, requeued, before, code, cell, writers, attempts)
     finally:
+        waiting.stop()
         recording.stop()
     assert attempts == list(range(prior_attempt + 1, prior_attempt + 1 + len(attempts)))
     assert (cell / STATUS_FILE).exists()
@@ -676,18 +723,22 @@ def _attempts(run, ntasks, when, requeued, before, code, cell, writers, attempts
 
     for restart in [0, 1] if requeued else [0]:
         others = range(1, ntasks)
+        # The tasks that start before the first, then the first: each one
+        # starts while the one before it waits for the first task's record.
+        starts = [r for r, w in zip(others, when) if w == "before"] + [0]
         _TASKS.update(
             seen=[],
             during=[r for r, w in zip(others, when) if w == "during"],
             run=lambda r, restart=restart: run(r, restart),
+            waiting=[lambda r=r, restart=restart: run(r, restart) for r in starts],
         )
-        for r, w in zip(others, when):
-            if w == "before":
-                run(r, restart)
         writers.clear()
+        # What no wait started (none waits for a record of its attempt that
+        # is there) starts in turn.
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            run(0, restart)
+            while _TASKS["waiting"]:
+                _TASKS["waiting"].pop(0)()
         for r, w in zip(others, when):
             if w == "after":
                 run(r, restart)
@@ -715,6 +766,30 @@ def _attempts(run, ntasks, when, requeued, before, code, cell, writers, attempts
         # Once, by the attempt that replaced the earlier run's record.
         refused = before == "and its checkpoint" and not code and restart == 0
         assert len(refusals) == int(refused)
+
+
+@pytest.mark.parametrize("prior", [None, "an earlier attempt's"])
+def test_a_task_whose_first_task_records_nothing_raises_in_time(
+    tmp_path, monkeypatch, prior
+):
+    """A task of a job of several, other than its first, waits for the
+    first task's record of their attempt; when none comes (the first task
+    failed before it reached the cell) it raises TimeoutError once
+    `ADOPT_WAIT_SECONDS` have passed, naming the record, rather than decide
+    a context the first task may not."""
+    import mushin._resume as resume
+    from mushin._resume import STATUS_FILE, build_resume_context, write_cell_status
+
+    if prior is not None:
+        write_cell_status(
+            tmp_path, status="failed", combo={"seed": 0}, attempt=1, run_id="old"
+        )
+    monkeypatch.setattr(resume, "ADOPT_WAIT_SECONDS", 0.3)
+    identity = {"run_id": "r", "job_id": "7", "job_num": None, "restart": 0}
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match=rf"{STATUS_FILE}.*first task.*0\.3 s"):
+        build_resume_context(tmp_path, {"seed": 0}, adopt=identity)
+    assert 0.3 <= time.monotonic() - started < 10
 
 
 def test_a_task_that_adopts_a_checkpoint_it_cannot_find_raises(tmp_path):

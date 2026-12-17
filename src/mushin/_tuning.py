@@ -277,6 +277,27 @@ def _largest_divisor_leq(target: int, cap: int) -> int:
     return d
 
 
+def _refuse_ranks_from_config(trainer, tuner: str, sets: str) -> None:
+    """Raise where ``trainer``'s stages start their other ranks from the
+    job's config (`launchers._starts_ranks_from_config`): a tuner sets its
+    values on the objects it is given, which only rank 0 trains, and before
+    anything is searched, read or pinned. The other ranks would train with
+    their config's values: a batch of another size or a different number
+    of steps leaves the ranks' collectives unmatched (a hang until the
+    strategy's ``timeout``), and a learning rate of their own trains apart
+    with no error."""
+    from .lightning.launchers import _starts_ranks_from_config
+
+    if _starts_ranks_from_config(trainer):
+        raise ValueError(
+            f"{tuner} sets {sets} on the objects it is given, which only rank 0 "
+            "trains here: on one node, HydraDDP and HydraFSDP start the other "
+            "ranks from the job's config, and those ranks do not run the task. "
+            "Tune with a Trainer on a single device (devices=1), then set the "
+            "values it finds in the config of the multi-device run."
+        )
+
+
 def tune_batch_size(
     trainer,
     module,
@@ -339,7 +360,11 @@ def tune_batch_size(
     Raises
     ------
     ValueError
-        When ``effective_batch_size`` or ``num_devices`` is below 1, or
+        When the trainer's strategy is ``HydraDDP`` or ``HydraFSDP`` over
+        more than one device on one node, whose other ranks are built from
+        the job's config and do not run the task (tune on a single device
+        and set what it finds in the config); when
+        ``effective_batch_size`` or ``num_devices`` is below 1, or
         ``num_devices`` does not divide ``effective_batch_size``; when the
         trainer has a ``GradientAccumulationScheduler`` or
         ``BatchSizeFinder`` callback, which would overwrite what this sets;
@@ -378,6 +403,9 @@ def tune_batch_size(
     )
     from pytorch_lightning.tuner.tuning import Tuner
 
+    _refuse_ranks_from_config(
+        trainer, "tune_batch_size", "the device batch and accumulate_grad_batches"
+    )
     if effective_batch_size < 1:
         raise ValueError(
             f"effective_batch_size must be >= 1; got {effective_batch_size}"
@@ -527,7 +555,9 @@ def tune_learning_rate(
     Raises
     ------
     ValueError
-        When the trainer has a ``LearningRateFinder`` callback, which would
+        When the trainer's strategy is ``HydraDDP`` or ``HydraFSDP`` over
+        more than one device on one node, as for `tune_batch_size`; when
+        the trainer has a ``LearningRateFinder`` callback, which would
         re-run its range test at fit; when the module does not expose
         ``lr_attr``; and when the file at ``pin_path`` is not a pin a tuner
         wrote (unreadable, not YAML, or not a mapping whose
@@ -559,6 +589,7 @@ def tune_learning_rate(
     from pytorch_lightning.callbacks import LearningRateFinder
     from pytorch_lightning.tuner.tuning import Tuner
 
+    _refuse_ranks_from_config(trainer, "tune_learning_rate", "the learning rate")
     # A LearningRateFinder callback re-runs its stochastic range test at fit and moves
     # the model off the tuned/pinned LR, silently breaking reproducibility. Reject it.
     if any(
