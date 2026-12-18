@@ -893,7 +893,13 @@ def test_job_sort_key_survives_a_symlink_loop_under_root(tmp_path):
 
 
 def test_legacy_nonzip_metrics_not_misread(tmp_path):
-    """A legacy non-zip torch.save file must be skipped, never read as garbage."""
+    """A legacy non-zip torch.save file is read where torch's weights_only
+    loader reads it safely, and is otherwise reported unreadable: never read
+    as garbage.
+
+    Regression: torch 2.16 refuses that format under weights_only, where 2.6
+    to 2.15 read it; the test took every torch from 2.6 to read it."""
+    import pickle
     import zipfile
 
     from mushin.mcp import server
@@ -906,14 +912,24 @@ def test_legacy_nonzip_metrics_not_misread(tmp_path):
     torch.save({"accuracy": 0.9}, legacy, _use_new_zipfile_serialization=False)
     assert not zipfile.is_zipfile(legacy)  # sanity: it really is non-zip
 
+    try:
+        torch.load(legacy, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:  # torch 2.16 on: not in that format
+        weights_only_reads_it = False
+    else:
+        weights_only_reads_it = True
+
     out = server._get_metrics(tmp_path / "exp")  # must not raise
     assert out["per_run"][0]["metrics"]["accuracy"] == 0.8  # zip metric loads
-    if server._torch_weights_only_safe():
-        # torch >= 2.6 reads the legacy file safely via weights_only
+    if server._torch_weights_only_safe() and weights_only_reads_it:
+        # torch 2.6 to 2.15 read the legacy file safely via weights_only
         assert out["per_run"][0]["legacy_metrics"]["accuracy"] == 0.9
     else:
-        # older torch: data-only loader fails closed — skipped, not header garbage
+        # torch before 2.6, whose weights_only loader the server never uses,
+        # or one that refuses the format there: the data-only loader fails
+        # closed, and the run reports the file, never its header as data
         assert "legacy_metrics" not in out["per_run"][0]
+        assert "legacy_metrics.pt" in out["unreadable"]["0"]
 
 
 def test_tool_relative_path_resolved_under_root(tmp_path, monkeypatch):

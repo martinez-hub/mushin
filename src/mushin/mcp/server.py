@@ -110,9 +110,10 @@ def _data_only_load(path: Path):
     Only the modern zip serialization is supported. A legacy (non-zip) file
     starts with torch's magic/protocol headers, so unpickling it at byte 0 would
     return that header garbage instead of the saved object, so we fail closed
-    for non-zip files and let the caller skip them. On torch >= 2.6 such files
-    are already read safely by ``torch.load(weights_only=True)`` before this
-    fallback runs.
+    for non-zip files and let the caller skip them. Torch 2.6 to 2.15 read
+    such files safely with ``torch.load(weights_only=True)`` before this
+    fallback runs; torch 2.16 refuses the format there, so on it, as before
+    2.6, such a file is reported unreadable.
     """
     if not zipfile.is_zipfile(path):
         raise pickle.UnpicklingError(f"{path} is not a zip-format torch.save file")
@@ -158,10 +159,11 @@ def _torch_weights_only_safe() -> bool:
 def _safe_load_pt(path: Path):
     """Best-effort safe load of a torch ``*.pt`` file.
 
-    On torch >= 2.6, tries ``weights_only`` first (safe there) for tensor files;
-    on older torch that loader is unsafe (CVE-2025-32434), so we skip it and use
-    only the data-only unpickler. Never executes pickled code on any version;
-    raises if no safe path can read the file.
+    On torch >= 2.6, tries ``weights_only`` first (safe there) for tensor files
+    and, up to torch 2.15, legacy non-zip ones; on older torch that loader is
+    unsafe (CVE-2025-32434), so we skip it and use only the data-only
+    unpickler, which reads zip files alone. Never executes pickled code on any
+    version; raises if no safe path can read the file.
     """
     torch = _torch()
     if _torch_weights_only_safe():
