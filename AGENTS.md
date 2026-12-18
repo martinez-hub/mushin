@@ -79,7 +79,7 @@ draw each night), on Linux with Python 3.11 and the newest, and on Windows; it
 keeps Hypothesis's example database between nights, so a failing example is
 tried first until it is fixed, and its issue lists every
 `@reproduce_failure(...)` line. Run that
-profile with `--hypothesis-profile nightly -n auto` (pytest-xdist).
+profile with `--hypothesis-profile nightly -n logical` (pytest-xdist).
 
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):

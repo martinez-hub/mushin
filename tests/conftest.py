@@ -39,17 +39,22 @@ settings.register_profile("debug", max_examples=10, verbosity=Verbosity.verbose)
 # is suppressed as the "ci" profile suppresses it, and for the reason the
 # deadline is off: it times the runner as much as the test.
 # max_examples is sized so the slowest leg fits its step's 225 minutes with
-# an hour to spare, for shrinking a failure. Measured on GitHub's 4-core
-# runners on the first night, at 1000: Python 3.15 took 197 minutes and
-# Windows 181, of which the suite at 10 examples is about 15 (a PR's leg
-# then ran it serially in 58), and Python 3.11 ran 1.7 to 1.9 times slower
-# than 3.15 throughout and hit the limit half done. At 400, the examples' share
-# scales to at most 72 minutes, so about 87 on 3.15 and 165 on a 3.11
-# runner as slow. Check the nightly run's durations before raising it.
+# an hour to spare, for shrinking a failure. At 400, on 2 workers (`-n
+# auto` counts physical cores: 2 of GitHub's 4-vCPU runners'), the nights
+# of 9 to 18 December 2026 took 72 to 105 minutes on Python 3.15, 152 to
+# 192 on Windows, and 103 to 208 on Python 3.11, which on the 18th ran out
+# its 225 minutes 92% done (about 245 at that pace). Python 3.11 runs the
+# sweeps these properties make (OmegaConf, YAML, config copies) 1.7 times
+# slower than 3.15 on one machine, and 1.1 to 3.2 times slower on GitHub's
+# runners on the same night. The legs now run 4 workers (`-n logical`, as
+# a PR's fixed-order legs do) and 300 examples: that slowest night's time,
+# scaled by 300/400 and by a cautious 1/1.2 for the two more workers (a
+# PR's leg ran 2 to 3 times faster on 4 than serially), comes to about 160.
+# Check the nightly run's durations before raising it.
 settings.register_profile(
     "nightly",
     parent=settings.get_profile("default"),
-    max_examples=400,
+    max_examples=300,
     deadline=None,
     derandomize=False,
     print_blob=True,

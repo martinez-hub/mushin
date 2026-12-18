@@ -122,11 +122,15 @@ jobs:
           restore-keys: |
             hypothesis-${{ github.job }}-${{ runner.os }}-py${{ matrix.python-version }}-
 
-      # The usual order, on every core. No run-wide --hypothesis-seed: with
-      # one, Hypothesis neither reads nor writes its database (hypothesis
-      # core.py gives such a run no database key), and replaying a failing
-      # example until it is fixed is what the database is kept for. Each
-      # failure prints its own @reproduce_failure line instead (print_blob).
+      # The usual order, one worker per logical CPU, as a PR's fixed-order
+      # legs run: `-n auto` counts physical cores, and started 2 workers on
+      # these 4-vCPU runners, which left the Python 3.11 leg past its
+      # timeout (tests/conftest.py, the `nightly` profile's sizing). No
+      # run-wide --hypothesis-seed: with one, Hypothesis neither reads nor
+      # writes its database (hypothesis core.py gives such a run no database
+      # key), and replaying a failing example until it is fixed is what the
+      # database is kept for. Each failure prints its own @reproduce_failure
+      # line instead (print_blob).
       # --durations=25: xdist spreads tests, not examples, so the slowest
       # single property bounds the run; one that alone takes over about 30
       # minutes gets a `max_examples` of its own.
@@ -138,7 +142,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p .hypothesis/examples
-          uv run --no-sync pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n auto --durations=25 2>&1 | tee pytest.log
+          uv run --no-sync pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n logical --durations=25 2>&1 | tee pytest.log
 
       - name: Save the Hypothesis example database
         if: ${{ !cancelled() }}
@@ -162,7 +166,7 @@ jobs:
           KIND: properties
           LEG: properties (${{ matrix.os }}, Python ${{ matrix.python-version }})
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          REPRODUCE: uv run --extra eval --extra lightning --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n auto --durations=25
+          REPRODUCE: uv run --extra eval --extra lightning --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile nightly -p no:cacheprovider -n logical --durations=25
           DATABASE: hypothesis-db-${{ runner.os }}-py${{ matrix.python-version }}
         run: uv run --no-project python scripts/nightly_report.py
 

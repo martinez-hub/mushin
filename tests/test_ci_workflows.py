@@ -558,9 +558,11 @@ def test_the_nightly_shuffled_run_draws_a_fresh_seed_and_prints_it():
 
 
 def test_the_nightly_property_run():
-    """The fixed order, on every core, under the `nightly` profile, on the
-    oldest and newest Python and on Windows, within four hours; the suite
-    step's own timeout ends it in time for the report and the database."""
+    """The fixed order, one worker per logical CPU (`-n auto` counts
+    physical cores, half of a GitHub runner's), under the `nightly` profile,
+    on the oldest and newest Python and on Windows, within four hours; the
+    suite step's own timeout ends it in time for the report and the
+    database."""
     job = _nightly()["jobs"]["properties"]
     assert job["timeout-minutes"] == 240
     legs = {
@@ -575,7 +577,7 @@ def test_the_nightly_property_run():
     }
     tests = _step(job["steps"], id="tests")
     [suite] = _suite_runs(tests["run"])
-    assert "--hypothesis-profile nightly" in suite and " -n auto" in suite
+    assert "--hypothesis-profile nightly" in suite and " -n logical " in suite
     # The slowest single property bounds the run: its time is printed.
     assert "--durations=25" in suite
     assert "random-order" not in suite
@@ -597,9 +599,10 @@ def test_the_nightly_profile():
     from hypothesis.database import DirectoryBasedExampleDatabase
 
     nightly = settings.get_profile("nightly")
-    # Sized to the measured run (tests/conftest.py): 1000 took 197 minutes
-    # on 3.15 and ran past the 225-minute step limit on 3.11.
-    assert nightly.max_examples == 400
+    # Sized to the measured runs (tests/conftest.py): 1000 took 197 minutes
+    # on 3.15 and ran past the 225-minute step limit on 3.11, and so did 400
+    # on 3.11 once the suite had grown, on two workers.
+    assert nightly.max_examples == 300
     assert nightly.deadline is None
     assert nightly.derandomize is False
     assert nightly.print_blob is True
