@@ -1,1 +1,0 @@
-A sweep whose `working_dir` is reached through a symlink (a cluster's `/scratch` link, macOS's `/tmp`) names each cell's directory in `working_subdir` and in `failures` by the resolved path, as `wf.working_dir` and a reload name them, where the run spelled them through the link.

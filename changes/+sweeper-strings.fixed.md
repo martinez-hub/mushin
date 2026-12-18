@@ -1,1 +1,0 @@
-Under a sweeper other than Hydra's basic one, `run()` refuses before launch a swept string that would not reach the task as written (`'true'`, `'1'`, `"it's"`), naming the sweeper and the way out, and refuses two values its jobs would take as one, as it does under the basic sweeper.

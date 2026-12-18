@@ -1,1 +1,0 @@
-An OmegaConf `DictConfig` passed to `run()` is written into its override as the dict it holds, interpolations left for the job to resolve, as a `ListConfig` is; before, it was resolved in the driver, so one naming a key of the task's config failed `run()` and one naming a sibling was written resolved.

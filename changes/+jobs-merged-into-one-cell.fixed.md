@@ -1,1 +1,0 @@
-`run()` now warns when two jobs of a sweep received one value and so ran one cell, which the results hold once, as two swept dicts or lists that each job merges into its key's default can (`{"lr": 0.1}` and `{"mom": 0.9}` onto `{"lr": 0.1, "mom": 0.9}`), naming the jobs and the value they received; before, the axis silently held fewer values than the sweep gave it.

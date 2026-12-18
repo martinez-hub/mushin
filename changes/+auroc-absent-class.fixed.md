@@ -1,1 +1,0 @@
-The classification battery's `auroc` averages over the classes the targets hold alongside another, as macro `f1`, `precision` and `recall` do, where a class absent from the eval targets scored 0 (with a warning) and pulled the average down.

@@ -1,1 +1,0 @@
-`compare_methods` and `BenchmarkResult.summary()` refuse a dataset whose data variables have dims other than exactly `method` and `seed` (a swept `lr` left in, even at size 1), naming the extra dim, where the rank tests counted each of its values as another seed and the t-tests raised a `TypeError`.

@@ -1,1 +1,0 @@
-A swept None beside text (`[None, float("nan"), "auto"]`) is labelled None in `to_xarray`'s coordinate, in the run and on its reload, so `ds.sel(x=None)` finds its cell: under pandas 3 xarray turned it into NaN, the label a swept NaN has too, and gave one axis two equal labels.

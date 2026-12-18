@@ -1,1 +1,0 @@
-A cell of a job of several cells (`cells_per_job` above 1) whose return the driver cannot load (a type only the job imports, returned by a `BaseWorkflow` subclass's task, whose jobs return what the task returns) fails alone, as in a job of its own, where every other cell of its job failed with it.

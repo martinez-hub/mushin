@@ -1,1 +1,0 @@
-A second `run()` in a `working_dir` whose earlier run packed several cells into each job (`cells_per_job` above 1) is refused while those jobs may still be running. Before, the run went ahead once one cell of each job had recorded its end, and the jobs still running the rest then overwrote the new run's cells.
