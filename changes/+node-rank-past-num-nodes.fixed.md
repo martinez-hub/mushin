@@ -1,0 +1,1 @@
+A `HydraDDP` or `HydraFSDP` stage whose node rank is not one of the Trainer's `num_nodes` (Lightning's environment reads it from `NODE_RANK`, else `GROUP_RANK`) is refused before any rank starts, naming the rank; its ranks used to wait out the strategy's `timeout` (30 minutes by default), as on a one-node run with a `NODE_RANK` of 1 left exported from another run.

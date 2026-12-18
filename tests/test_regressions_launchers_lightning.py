@@ -133,7 +133,13 @@ def _launched_children(delay=None, child=None):
         try:
             yield seen
         finally:
+            # The launch's record of what it exported, and of what each
+            # variable held before: os.environ is put back above. A NODE_RANK
+            # left in the record was put back by a later test's teardown
+            # between two stages, the second started as node 1 of a one-node
+            # run, and it hung (the leak guard now checks the record).
             L._MUSHIN_SET_ENV.clear()
+            L._EARLIER_ENV.clear()
 
 
 def _impl(entry):
@@ -666,6 +672,7 @@ def test_a_rank_rank_0_started_meets_it_at_the_stages_end(
                 # awaited (rank 0 polls for it): wait for it to land.
                 store.wait([L._stage_end_key("the-stage", 1)], timedelta(seconds=30))
         L._MUSHIN_SET_ENV.clear()
+        L._EARLIER_ENV.clear()
     assert met == ([None] if meets else [])
 
     # The marks, in the environment of a rank `_subprocess_call` starts.

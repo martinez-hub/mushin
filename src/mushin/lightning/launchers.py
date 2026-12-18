@@ -105,8 +105,17 @@ _FREE_PORT_TRIES = 8
 
 
 def _set_env(name: str, value: str) -> None:
-    if name not in _MUSHIN_SET_ENV and name in os.environ:
-        _EARLIER_ENV[name] = os.environ[name]
+    if name not in _MUSHIN_SET_ENV:
+        # What the variable holds as mushin first sets it, and nothing more:
+        # an earlier record of a variable mushin has not set is not this
+        # launch's. One a test left (it cleared the set alone) was put back
+        # by the next teardown: a NODE_RANK of 1, between a Trainer's two
+        # stages, and the second started its ranks as node 1 of a one-node
+        # run (`_check_node_rank` now refuses such a stage).
+        if name in os.environ:
+            _EARLIER_ENV[name] = os.environ[name]
+        else:
+            _EARLIER_ENV.pop(name, None)
     os.environ[name] = value
     _MUSHIN_SET_ENV.add(name)
 
@@ -728,6 +737,36 @@ def _serve_free_store() -> "distributed.TCPStore":
             f"the system offered before the stage could ({exc}). No rank was "
             "started."
         ) from exc
+
+
+def _check_node_rank(environment: Any, num_nodes: int) -> None:
+    """Refuse a stage whose node rank is not one of the Trainer's nodes
+    (``0 <= node_rank < num_nodes``), before any rank starts.
+
+    The ranks of such a node have global ranks past the world size, and
+    node 0, which serves the group's store, is not this host: no group can
+    form, and each rank waited out the strategy's ``timeout`` (30 minutes
+    by default) before it failed. Lightning's environment reads the node
+    rank from NODE_RANK, else GROUP_RANK, as a multi-node launch sets one
+    on each node, so a value left exported from another run hung a run on
+    one node."""
+    node_rank = environment.node_rank()
+    if 0 <= node_rank < num_nodes:
+        return
+    if isinstance(environment, LightningEnvironment):
+        source = (
+            "Lightning's environment reads it from NODE_RANK, else GROUP_RANK: "
+            "unset the one left from another run"
+        )
+    else:
+        source = f"It is the one its {type(environment).__name__} gives"
+    raise RuntimeError(
+        f"HydraDDP/HydraFSDP: this node's rank is {node_rank}, but the Trainer "
+        f"runs on num_nodes={num_nodes}, whose ranks are 0 to {num_nodes - 1}: "
+        "its ranks could not form a process group, and would wait out the "
+        f"strategy's timeout. No rank was started. {source}, or set the "
+        "Trainer's num_nodes to the number of nodes."
+    )
 
 
 def _hold_main_port(environment: Any) -> "distributed.TCPStore | None":
@@ -2025,6 +2064,7 @@ class _HydraReattachLauncher(_SubprocessScriptLauncher):
         ckpt_path: Any = None,
         weights_only: bool | None = None,
     ):
+        _check_node_rank(self.cluster_environment, self.num_nodes)
         # A child rank runs one stage and exits (`_pl_main`), so each stage
         # on this Trainer starts its own: those of an earlier one were reaped
         # as it ended, and their handles go (Lightning's launcher, whose
