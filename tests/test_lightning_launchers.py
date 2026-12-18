@@ -29,6 +29,7 @@ def _environment_restored():
     with mock.patch.dict(os.environ):
         yield
     launchers._MUSHIN_SET_ENV.clear()
+    launchers._EARLIER_ENV.clear()
 
 
 class _ExitedRank:
@@ -310,6 +311,102 @@ def test_a_stage_on_another_node_holds_no_port(monkeypatch):
     assert launcher.launch(lambda: "ran", trainer=None) == "ran"
     L._teardown()
     assert seen == [str(node_0.port)]
+
+
+def test_a_later_stage_starts_its_ranks_on_the_node_the_first_did(monkeypatch):
+    """Each stage on a Trainer starts its ranks as the same node, with the
+    node rank its launch found (here none, so node 0); a record of a value
+    from before mushin set the variable is the one this launch found, or
+    none.
+
+    Regression: the nightly's shuffled run of 2026-12-18 hung for an hour: a
+    test cleared the record of the variables a launch exported, but not that
+    of what they held before (a NODE_RANK of 1). The teardown after a
+    Trainer's fit, in a later test, put that 1 back, and the test stage
+    started its rank as node 1 of a one-node run (rank 3 of 2), which no
+    group could take: it waited out the strategy's 30-minute timeout."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.delenv("GROUP_RANK", raising=False)
+    monkeypatch.setattr(L, "_MUSHIN_SET_ENV", set())
+    monkeypatch.setattr(L, "_EARLIER_ENV", {"NODE_RANK": "1"})  # a stale record
+    started = []
+
+    def child(local_rank, global_rank, *args, **kwargs):
+        started.append((os.environ["NODE_RANK"], global_rank))
+        return _ExitedRank()
+
+    monkeypatch.setattr(L, "_subprocess_call", child)
+    monkeypatch.setattr(L, "sleep", lambda *_: None)
+    monkeypatch.setattr(L._RankObserver, "start", lambda self: None)
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=1
+    )
+    for _ in range(2):  # a fit, then a test, as one Trainer runs them
+        assert launcher.launch(lambda: "ran", trainer=None) == "ran"
+        L._teardown()
+        assert "NODE_RANK" not in os.environ
+    assert started == [("0", 1), ("0", 1)]
+
+
+@pytest.mark.parametrize(
+    "variable, node_rank, nodes",
+    [
+        pytest.param("NODE_RANK", "1", 1, id="node-1-of-one"),
+        pytest.param("GROUP_RANK", "2", 2, id="group-2-of-two"),
+        pytest.param("NODE_RANK", "-1", 2, id="negative"),
+    ],
+)
+def test_a_stage_on_no_node_of_the_trainers_starts_no_rank(
+    monkeypatch, variable, node_rank, nodes
+):
+    """A stage whose node rank is not one of the Trainer's nodes (0 to
+    ``num_nodes - 1``) is refused before it holds a port or starts a rank,
+    naming the rank, the nodes and where Lightning's environment reads it.
+
+    Regression: found with the hang above: its ranks had global ranks past
+    the world size and node 0's store was not on this host, so no group
+    could form, and the stage waited out the strategy's timeout (30
+    minutes by default) where a value left exported from another run named
+    a node the run did not have."""
+    from lightning_fabric.plugins.environments import LightningEnvironment
+
+    import mushin.lightning.launchers as L
+
+    _clear_rendezvous_variables(monkeypatch)
+    monkeypatch.delenv("GROUP_RANK", raising=False)
+    monkeypatch.setenv(variable, node_rank)
+    held, started = [], []
+    monkeypatch.setattr(L, "_hold_main_port", held.append)
+    monkeypatch.setattr(L, "_subprocess_call", lambda *a, **k: started.append(a))
+    launcher = L._HydraReattachLauncher(
+        cluster_environment=LightningEnvironment(), num_processes=2, num_nodes=nodes
+    )
+    with pytest.raises(RuntimeError) as refused:
+        launcher.launch(lambda: "ran", trainer=None)
+    said = str(refused.value)
+    assert f"this node's rank is {node_rank}" in said
+    assert f"num_nodes={nodes}, whose ranks are 0 to {nodes - 1}" in said
+    assert "NODE_RANK, else GROUP_RANK" in said and "No rank was started" in said
+    assert held == [] and started == []
+    L._teardown()
+
+
+def test_a_stage_on_no_node_names_the_environment_that_gave_its_rank():
+    """Where the environment is not Lightning's own, the refusal names it
+    (it gives the node rank), not Lightning's variables."""
+    import mushin.lightning.launchers as L
+
+    class OwnEnvironment:
+        def node_rank(self) -> int:
+            return 3
+
+    with pytest.raises(RuntimeError, match="the one its OwnEnvironment gives") as e:
+        L._check_node_rank(OwnEnvironment(), 2)
+    assert "NODE_RANK" not in str(e.value)
 
 
 @pytest.mark.parametrize("libuv", ["0", "1"])

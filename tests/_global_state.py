@@ -5,7 +5,8 @@
 A test that changes the working directory, an environment variable, Hydra's
 global state, OmegaConf's resolvers, PyYAML's tables, a logger (its level,
 handlers, filters, ``propagate`` or ``disabled``, or ``logging.disable``'s
-level) or torch's default process group and does not put it back changes
+level), torch's default process group, or mushin's record of the variables
+a HydraDDP/HydraFSDP launch exported, and does not put it back, changes
 what every later test in that process runs against. The suite then passes only in
 the order it happens to run in, and a shuffled run (pytest-random-order, in
 one CI leg and the nightly workflow) fails a test far from the cause. The
@@ -319,6 +320,39 @@ def _process_group_initialized() -> bool:
     return bool(dist is not None and dist.is_available() and dist.is_initialized())
 
 
+#: The facet of `_exported_variables`.
+EXPORTED = "mushin.lightning.launchers"
+
+
+def _exported_variables() -> dict[str, tuple]:
+    """mushin's record of the variables a HydraDDP/HydraFSDP launch exported
+    (``exported``, `launchers._MUSHIN_SET_ENV`) and of what each held before
+    (``earlier``, `launchers._EARLIER_ENV`), which a launch's teardown
+    (`launchers._teardown`) puts back; empty, as an import leaves it, where
+    the module was not imported. A launch acts on a record a test left: a
+    NODE_RANK of 1 left in ``earlier``, put back between a Trainer's two
+    stages in the next test, made the second stage start its ranks as node
+    1 of a one-node run, which waited out the strategy's 30-minute timeout
+    (the nightly's shuffled run of 2026-12-18)."""
+    launchers = sys.modules.get("mushin.lightning.launchers")
+    if launchers is None:
+        return {"exported": (), "earlier": ()}
+    return {
+        "exported": tuple(sorted(launchers._MUSHIN_SET_ENV)),
+        "earlier": tuple(sorted(launchers._EARLIER_ENV.items())),
+    }
+
+
+def _restore_exported_variables(key: str, was: tuple) -> None:
+    launchers = sys.modules["mushin.lightning.launchers"]
+    if key == "exported":
+        launchers._MUSHIN_SET_ENV.clear()
+        launchers._MUSHIN_SET_ENV.update(was)
+    else:
+        launchers._EARLIER_ENV.clear()
+        launchers._EARLIER_ENV.update(was)
+
+
 #: A logger as `logging.getLogger` first makes it: level, ``propagate``,
 #: ``disabled``, handlers, filters. A logger a test made and left so is no
 #: leak, as one a library makes on import is not either: getting it again
@@ -392,6 +426,7 @@ def snapshot() -> dict[str, dict[Any, Any]]:
         "PyYAML tables": _yaml_tables(),
         "torch.distributed": {"initialized": _process_group_initialized()},
         "logging": _logging(),
+        EXPORTED: _exported_variables(),
     }
 
 
@@ -404,6 +439,7 @@ _BY_VALUE = {
     "PyYAML tables",
     "torch.distributed",
     "logging",
+    EXPORTED,
 }
 _MISSING = object()
 
@@ -477,7 +513,7 @@ def _describe(facet: str, key: Any, was: Any, now: Any) -> str:
     def show(value: Any) -> str:
         if value is _MISSING:
             return "absent"
-        plain = value is None or isinstance(value, str | bool)
+        plain = value is None or isinstance(value, str | bool) or facet == EXPORTED
         text = repr(value) if plain else type(value).__name__
         # An environment variable can be long (PATH); a directory is shown
         # whole, as it is the clue to which test changed it.
@@ -604,6 +640,7 @@ def _restore(found: list[tuple[str, Any, Any, Any]]) -> None:
         "GlobalHydra": lambda _, was: None if was else GlobalHydra.instance().clear(),
         "ConfigStore": _restore_config,
         "logging": _restore_logger,
+        EXPORTED: _restore_exported_variables,
         "OmegaConf resolvers": lambda name, resolver: (
             BaseContainer._resolvers.pop(name, None)
             if resolver is _MISSING

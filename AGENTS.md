@@ -337,8 +337,10 @@ therefore does not cover these, and you should not claim it does.
   the working directory, `os.environ`, `HydraConfig`'s config, whether
   `GlobalHydra` is initialized, the ConfigStore, OmegaConf's resolvers,
   PyYAML's loader and dumper tables, each logger (its level, handlers,
-  filters, `propagate` and `disabled`, and `logging.disable`'s level) and
-  torch's default process group after each test, once the test's own
+  filters, `propagate` and `disabled`, and `logging.disable`'s level),
+  torch's default process group and mushin's record of the variables a
+  `HydraDDP`/`HydraFSDP` launch exported (which its teardown puts back)
+  after each test, once the test's own
   fixtures (`monkeypatch` included) are torn down, with what they were
   before, and fails the test that changed one, naming each change. Put back
   what a test changes (`monkeypatch`, a fixture's teardown,

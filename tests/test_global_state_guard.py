@@ -168,6 +168,30 @@ def test_logging_disable_leak_was_put_back():
     assert logging.root.manager.disable == logging.NOTSET
 
 
+def test_exported_variables_leak():
+    # A record of a variable a HydraDDP/HydraFSDP launch exported, and of
+    # what it held before, left for a later launch's teardown to put back;
+    # in a stand-in for mushin.lightning.launchers, as the real one imports
+    # torch.distributed, which a stand-in above has replaced.
+    import sys
+    import types
+
+    launchers = types.ModuleType("mushin.lightning.launchers")
+    launchers._MUSHIN_SET_ENV = set()
+    launchers._EARLIER_ENV = {}
+    sys.modules["mushin.lightning.launchers"] = launchers
+    launchers._MUSHIN_SET_ENV.add("MUSHIN_GUARD_PROBE")
+    launchers._EARLIER_ENV["NODE_RANK"] = "1"
+
+
+def test_exported_variables_leak_was_put_back():
+    import sys
+
+    launchers = sys.modules["mushin.lightning.launchers"]
+    assert launchers._MUSHIN_SET_ENV == set()
+    assert launchers._EARLIER_ENV == {}
+
+
 def test_a_logger_made_and_left_as_made_passes():
     import logging
 
@@ -214,13 +238,13 @@ def leaky_run(pytester):
 
 
 def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
-    """Ten leaks, one per kind of state (two of logging's), each an error at
-    its teardown.
+    """Eleven leaks, one per kind of state (two of logging's), each an error
+    at its teardown.
     The tests whose change a fixture puts back (``monkeypatch``, a
     conftest's autouse fixture, a module's) pass, so the guard judges after
     every fixture's teardown; and the checks after each leak pass, so the
     guard put each leak back."""
-    leaky_run.assert_outcomes(passed=23, errors=10)
+    leaky_run.assert_outcomes(passed=25, errors=11)
     errors = {
         line.split("::")[1].split(" ")[0]
         for line in leaky_run.outlines
@@ -237,6 +261,7 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
         "test_process_group_leak",
         "test_logging_leak",
         "test_logging_disable_leak",
+        "test_exported_variables_leak",
     }
     leaky_run.stdout.fnmatch_lines_random(
         [
@@ -249,6 +274,8 @@ def test_the_guard_fails_each_test_that_leaks_and_only_those(leaky_run):
             "*torch.distributed: initialized: False -> True",
             "*logging: mushin_guard.probe: absent -> level=NOTSET propagate=False *",
             "*logging: logging.disable(): 0 -> 50",
+            "*mushin.lightning.launchers: exported: () -> ('MUSHIN_GUARD_PROBE',)",
+            "*mushin.lightning.launchers: earlier: () -> (('NODE_RANK', '1'),)",
         ]
     )
     # pytest's own handlers are on the root logger too, as the test found it;
@@ -297,6 +324,7 @@ def _snapshot(**facets):
         "PyYAML tables": {},
         "torch.distributed": {"initialized": False},
         "logging": {},
+        _global_state.EXPORTED: {"exported": (), "earlier": ()},
     }
     return {**empty, **facets}
 
@@ -476,6 +504,19 @@ def test_the_snapshot_reads_the_live_state():
     )
     assert state["logging"][_global_state.LOGGING_DISABLE] == root.manager.disable
     assert set(state) == set(_snapshot())
+
+
+def test_the_snapshot_reads_the_launchers_record(monkeypatch):
+    """The record of the variables a launch exported, as the module holds
+    it, in an order of its own (a set's is not)."""
+    from mushin.lightning import launchers
+
+    monkeypatch.setattr(launchers, "_MUSHIN_SET_ENV", {"NODE_RANK", "MASTER_PORT"})
+    monkeypatch.setattr(launchers, "_EARLIER_ENV", {"NODE_RANK": "1"})
+    assert _global_state.snapshot()[_global_state.EXPORTED] == {
+        "exported": ("MASTER_PORT", "NODE_RANK"),
+        "earlier": (("NODE_RANK", "1"),),
+    }
 
 
 def test_only_the_listed_yaml_entries_may_be_added():
