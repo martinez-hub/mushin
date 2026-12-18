@@ -1,1 +1,0 @@
-The MCP server no longer reads a sweep's `multirun.yaml` or manifest through a symlink that leads out of `--root` (in `get_failures`, and where two dirs hold one cell in `get_metrics`, `describe_experiment` and `get_config`), so what such a file holds no longer decides which cells are served; `get_failures` names it under `unreadable`.

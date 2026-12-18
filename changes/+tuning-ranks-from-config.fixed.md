@@ -1,1 +1,0 @@
-`tune_batch_size` and `tune_learning_rate` refuse a Trainer whose `HydraDDP` or `HydraFSDP` runs over several devices on one node, whose other ranks do not run the task, where they tuned rank 0 alone and the fit hung.

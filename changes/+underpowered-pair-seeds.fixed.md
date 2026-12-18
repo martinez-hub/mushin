@@ -1,1 +1,0 @@
-The underpowered-test warning of `compare_methods` judges each pair by the seeds it is tested on, so a grid with failed cells compared under `allow_incomplete=True` is warned when its pairs have too few seeds to reach `alpha`.

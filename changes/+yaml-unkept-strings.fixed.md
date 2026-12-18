@@ -1,1 +1,0 @@
-`run()` refuses, before launch and naming the keyword, a string that the sweep's YAML files would not give back as itself on the installed OmegaConf: on OmegaConf 2.3, one holding U+0085 (NEXT LINE), written as a line break that reads back as a space, so a sweep of `["a\x85b", "a b"]` ran two cells and its dataset held one.

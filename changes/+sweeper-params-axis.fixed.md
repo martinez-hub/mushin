@@ -1,1 +1,0 @@
-`run()` refuses before launch a sweep written into the config's own `hydra.sweeper.params`, whose values shared one cell of the dataset and `show`, so every result but one value's was lost; give the axis to `run()` as a keyword or in `overrides=`. A key the sweep's overrides set too is not refused: Hydra's basic sweeper launches the override's values in its place.

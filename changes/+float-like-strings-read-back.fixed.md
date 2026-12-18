@@ -1,1 +1,0 @@
-A string such as `'1.0_e5'` or `'2.5_e3'`, which OmegaConf writes unquoted and its YAML reader took for a float, reads back from a sweep's files as that string: a reload's configs, `load_experiment` and `mushin.show` held 100000.0 where the task was given `'1.0_e5'`.

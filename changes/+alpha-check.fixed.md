@@ -1,1 +1,0 @@
-`compare`, `compare_methods`, `compare_scores`, `compare_llms`, `Study`, `paired_item_bootstrap` and `confidence_interval` refuse an `alpha` not strictly between 0 and 1, before any model runs or trains, and `compare_methods` warns that an `alpha` above 0.5 is the significance level.
