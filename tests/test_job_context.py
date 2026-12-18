@@ -96,9 +96,11 @@ def test_a_job_without_a_job_node_has_no_number_and_no_id():
 
 # Text OmegaConf holds as it is. One with `${` in it is an interpolation,
 # which OmegaConf resolves when it is read, or refuses to hold when it does
-# not parse (the nightly drew `\x00\x82${`, #553). Hydra writes
-# `hydra.job.id` into a config like any other value, so no job has such an id.
-_IDS = st.text(min_size=1).filter(lambda text: "${" not in text)
+# not parse (the nightly drew `\x00\x82${`, #553). `???` is OmegaConf's
+# missing value, which reads as no id (`test_a_job_without_a_text_id_has_none`;
+# the nightly drew it too). Hydra writes `hydra.job.id` into a config like
+# any other value, so no job has either as its id.
+_IDS = st.text(min_size=1).filter(lambda text: "${" not in text and text != "???")
 
 
 @given(value=_IDS)
