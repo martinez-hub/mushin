@@ -131,14 +131,15 @@ sweep. Some details:
   state is one SLURM ends a job in (`COMPLETED`, `FAILED`, `CANCELLED`,
   `TIMEOUT`, `OUT_OF_MEMORY` and the like). A job SLURM has paused
   (`SUSPENDED`) or will run again (`REQUEUED`) has not ended. Nor has a
-  `PREEMPTED` one, until `scontrol` says it is `PREEMPTED` too, or no longer
-  lists it: `sacct` also says `PREEMPTED` for a while of a job SLURM
-  requeues, which `scontrol` shows as requeued. Jobs sent to other clusters
+  `PREEMPTED` or `NODE_FAIL` one, until `scontrol` says so too, or no longer
+  lists it: `sacct` also says `PREEMPTED` (or `NODE_FAIL`) for a while of a
+  job SLURM requeues after a preemption (or a node failure), which
+  `scontrol` shows as requeued. Jobs sent to other clusters
   (`additional_parameters={"clusters": ...}`, or `SBATCH_CLUSTERS`) are
   asked about there: `sacct --clusters=...`, and `scontrol -M <cluster>` for
   each of them (for `all`, each cluster `sacctmgr list clusters` names; where
-  it names none, a `PREEMPTED` job has not ended). Clusters that are not
-  federated give out the same job ids, so `sacct` may list a job's id on
+  it names none, a `PREEMPTED` or `NODE_FAIL` job has not ended). Clusters
+  that are not federated give out the same job ids, so `sacct` may list a job's id on
   more than one of them: the job then reads as a row that has not ended, so
   another job of its id only delays the verdict. A job `sacct` does not
   report reads `UNKNOWN` (`sacct` may be missing here, or may not list the
@@ -324,10 +325,13 @@ cells reports the job's error, not one of its own. At the time limit, a job
 that is not requeued (the plugin's default for SLURM, `max_num_timeout=0`)
 fails the cell it was running and goes on to the next ones until SLURM ends
 it; a job that is requeued skips the cells it finished and runs the
-interrupted one again. That holds however SLURM requeues the job: each cell's
-result is saved in the job's log folder as the cell ends, so a job requeued
+interrupted one again. That holds however SLURM requeues the job: each cell
+that completes is saved in the job's log folder as it ends, so a job requeued
 without the signal submitit checkpoints at (after a preemption, which SLURM
-does not signal so by default, or a node failure) skips them too.
+does not signal so by default, or a node failure) skips them too. A cell that
+failed is not saved, and runs again: such a requeue sends every process of
+the job `SIGTERM`, which submitit's own ignores but a task's worker processes
+(a `DataLoader`'s) die of, so the cell may have failed of the requeue itself.
 
 With `max_num_timeout` above 0, submitit requeues a job at its time limit,
 and mushin submits each job with `--requeue`: a cluster whose `JobRequeue` is

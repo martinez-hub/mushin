@@ -486,10 +486,10 @@ def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
     """Raise unless every job of ``launches`` has ended, writing nothing:
     `_wait` would record a cell whose job still runs as dead. A SLURM job
     has ended once each of its tasks wrote its result or SLURM says it has
-    (`_jobs.slurm_ended`: an end state in its accounting, or PREEMPTED with
-    no requeue, or, for a job its accounting does not list, an end state
-    the controller shows or no listing there; submitit's own test also
-    takes, for one, SUSPENDED and other states a job resumes from), the
+    (`_jobs.slurm_ended`: an end state in its accounting, or PREEMPTED or
+    NODE_FAIL with no requeue, or, for a job its accounting does not list, an
+    end state the controller shows or no listing there; submitit's own test
+    also takes, for one, SUSPENDED and other states a job resumes from), the
     rule a waiting driver waits by;
     a local job, once its process is no longer running, which only its host
     can tell. Counted per job (``rebuilt``, one per job): a job of several

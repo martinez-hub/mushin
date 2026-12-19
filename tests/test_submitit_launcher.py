@@ -1865,10 +1865,39 @@ class _Cells:
 
     def __call__(self, overrides, job_dir_key, num, job_id, singleton_state):
         self.calls.append(num)
-        outcome = self.outcomes.get(num, f"ret{num}")
+        outcome = self.outcomes.get(num, self.default(num))
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome() if callable(outcome) else outcome
+
+    @staticmethod
+    def default(num):
+        return f"ret{num}"
+
+
+def _returned(value, status="COMPLETED"):
+    """A cell's Hydra job return, as the launcher's `__call__` gives it:
+    ``status`` (a `JobStatus` name) holding ``value``."""
+    from hydra.core.utils import JobReturn, JobStatus
+
+    ret = JobReturn()
+    ret.status = JobStatus[status]
+    ret._return_value = value
+    return ret
+
+
+class _Completed(_Cells):
+    """`_Cells` whose cells complete, as Hydra returns a task that did:
+    only such a cell is saved for a job run again."""
+
+    @staticmethod
+    def default(num):
+        return _returned(f"ret{num}")
+
+
+def _value(data):
+    """The value of a cell's pickled return."""
+    return pickle.loads(data).return_value
 
 
 def _cells(*nums):
@@ -2011,17 +2040,17 @@ def _in_a_job(monkeypatch, folder, executor):
 
 
 @pytest.mark.parametrize("executor", ["slurm", "local"])
-def test_a_job_run_again_from_its_submission_skips_the_cells_it_finished(
+def test_a_job_run_again_from_its_submission_skips_the_cells_it_completed(
     tmp_path, monkeypatch, executor
 ):
     """SLURM runs a requeued job again from the submission it last saved,
     which is the one it was sent with when nothing checkpointed the job: a
     preemption without a signal first (SLURM's default) or a node failure.
-    Each cell the job finishes is saved as it ends, in the job's log folder,
-    so the job run again skips those and runs again only the cell it was
+    Each cell the job completes is saved as it ends, in the job's log
+    folder, so the job run again skips those and runs again the cell it was
     in, as that cell's one-cell job would, where it ran every cell again
-    (seen on SLURM, #419). A cell that raised stays raised, as a checkpoint
-    keeps it. Mutants caught: nothing saved; saved but not read back."""
+    (seen on SLURM, #419). A cell that failed is not saved: it runs again
+    too. Mutants caught: nothing saved; saved but not read back."""
     import cloudpickle
     import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
@@ -2029,7 +2058,7 @@ def test_a_job_run_again_from_its_submission_skips_the_cells_it_finished(
 
     _in_a_job(monkeypatch, tmp_path, executor)
     cells = _cells(1, 2, 3, 4)
-    fake = _Cells({2: RuntimeError("its own"), 3: KeyboardInterrupt()})
+    fake = _Completed({2: RuntimeError("its own"), 3: KeyboardInterrupt()})
     submitted = cloudpickle.dumps(_CellGroup(fake))
     first = cloudpickle.loads(submitted)
     with pytest.raises(KeyboardInterrupt):  # the job, killed in cell 3
@@ -2038,15 +2067,92 @@ def test_a_job_run_again_from_its_submission_skips_the_cells_it_finished(
     again = cloudpickle.loads(submitted)
     del again.launcher.outcomes[3]
     out = again(cells)
-    assert again.launcher.calls == [3, 4]
-    returned = {n: pickle.loads(out[n]) for n in (1, 3, 4)}
+    assert again.launcher.calls == [2, 3, 4]
+    returned = {n: _value(out[n]) for n in (1, 3, 4)}
     assert returned == {1: "ret1", 3: "ret3", 4: "ret4"}
     assert isinstance(out[2], _Unreturned) and out[2].why == "raised"
     assert "RuntimeError: its own" in out[2].text
-    # And once more, as a job requeued after it had finished every cell.
+    # And once more, as a job requeued after it had run every cell.
     last = cloudpickle.loads(submitted)
-    assert {n: pickle.loads(last(cells)[n]) for n in (1, 3, 4)} == returned
-    assert last.launcher.calls == []
+    assert {n: _value(last(cells)[n]) for n in (1, 3, 4)} == returned
+    assert last.launcher.calls == [2]
+
+
+def _failed(how):
+    """A cell that failed, each way a job sees one fail: its Hydra job
+    raised outside the task (``raised``), Hydra's FAILED return of a task
+    that raised (``failed``), or the runner's failure under
+    ``on_error="nan"`` (``nan``), which Hydra returns as COMPLETED."""
+    from mushin.workflows import _FailedRun
+
+    error = RuntimeError("killed with the job")
+    return {
+        "raised": error,
+        "failed": lambda: _returned(error, "FAILED"),
+        "nan": lambda: _returned(_FailedRun(error)),
+    }[how]
+
+
+@pytest.mark.parametrize("how", ["raised", "failed", "nan"])
+def test_a_cell_that_failed_runs_again_when_the_job_does(tmp_path, monkeypatch, how):
+    """SLURM requeues a job without submitit's signal by sending each of its
+    processes SIGTERM: submitit's own ignores it, but the task's own (a
+    DataLoader's workers) die of it, so the cell the job was in may fail of
+    the requeue itself. Saved, it would stay failed in the job run again;
+    it is not, so it runs again, and completes.
+
+    Regression: found in a review of #419's saved cells: every cell was
+    saved as it ended, failed or not, so a cell the requeue's SIGTERM
+    failed stayed failed, where it had run again before."""
+    import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    folder = _in_a_job(monkeypatch, tmp_path, "slurm")
+    cells = _cells(1, 2, 3)
+    fake = _Completed({2: _failed(how), 3: KeyboardInterrupt()})
+    submitted = cloudpickle.dumps(_CellGroup(fake))
+    first = cloudpickle.loads(submitted)
+    with pytest.raises(KeyboardInterrupt):
+        first(cells)
+    assert [p.name for p in folder.rglob("*") if p.is_file()] == ["1.pkl"]
+    again = cloudpickle.loads(submitted)
+    again.launcher.outcomes.clear()
+    out = again(cells)
+    assert again.launcher.calls == [2, 3]
+    assert {n: _value(out[n]) for n in (1, 2, 3)} == {
+        1: "ret1",
+        2: "ret2",
+        3: "ret3",
+    }
+
+
+def test_a_checkpoint_still_carries_the_cells_that_failed(tmp_path, monkeypatch):
+    """A checkpoint is taken at submitit's signal, so every cell that failed
+    before it failed of its own: the job requeued from it skips that cell,
+    saved or not, as its one-cell job, which had ended, would not run."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup, _Unreturned
+
+    _in_a_job(monkeypatch, tmp_path, "slurm")
+    cells, held = _cells(1, 2, 3), {}
+    fake = _Completed({1: RuntimeError("its own")})
+    group = _CellGroup(fake)
+
+    def requeued():
+        held["delayed"] = group.checkpoint(cells)
+        raise SystemExit(0)
+
+    fake.outcomes[2] = requeued
+    with pytest.raises(SystemExit):
+        group(cells)
+    fake.outcomes.clear()
+    fake.calls.clear()
+    out = held["delayed"].result()
+    assert fake.calls == [2, 3]
+    assert isinstance(out[1], _Unreturned) and "its own" in out[1].text
 
 
 def test_cells_another_launch_saved_are_run(tmp_path, monkeypatch):
@@ -2059,37 +2165,49 @@ def test_cells_another_launch_saved_are_run(tmp_path, monkeypatch):
     from hydra_plugins.mushin_submitit.launcher import _CellGroup
 
     _in_a_job(monkeypatch, tmp_path, "local")
-    _CellGroup(_Cells({2: "old"}))(_cells(1, 2))
-    fake = _Cells()
+    _CellGroup(_Completed({2: lambda: _returned("old")}))(_cells(1, 2))
+    assert len(list(tmp_path.rglob("*.pkl"))) == 2
+    fake = _Completed()
     out = _CellGroup(fake)(_cells(1, 2))
     assert fake.calls == [1, 2]
-    assert pickle.loads(out[2]) == "ret2"
+    assert _value(out[2]) == "ret2"
 
 
-def test_a_saved_cell_that_does_not_load_runs_again(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved", ["not a pickle", "cut short", "failed", "empty"])
+def test_a_saved_cell_that_does_not_load_runs_again(tmp_path, monkeypatch, saved):
     """What a job saved is read back by the same job, but a file that does
-    not load (cut short by a full disk, say) is no reason to fail the job:
-    its cell runs again."""
+    not load whole (cut short by a full disk, say), or loads as anything but
+    a cell's completed return, is no reason to fail the job, nor to skip
+    its cell: the cell runs again."""
     import cloudpickle
     import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
 
     from hydra_plugins.mushin_submitit.launcher import _CellGroup
 
     folder = _in_a_job(monkeypatch, tmp_path, "slurm")
-    submitted = cloudpickle.dumps(_CellGroup(_Cells()))
+    submitted = cloudpickle.dumps(_CellGroup(_Completed()))
     cloudpickle.loads(submitted)(_cells(1, 2))
-    saved = [path for path in folder.rglob("*") if path.is_file()]
-    assert len(saved) == 2
-    for path in saved:
-        path.write_bytes(b"not a pickle")
+    files = [path for path in folder.rglob("*") if path.is_file()]
+    assert sorted(path.name for path in files) == ["1.pkl", "2.pkl"]
+    for path in files:
+        data = path.read_bytes()
+        assert _value(data) == f"ret{path.stem}"
+        path.write_bytes(
+            {
+                "not a pickle": b"not a pickle",
+                "cut short": data[: len(data) // 2],
+                "failed": cloudpickle.dumps(_returned(RuntimeError("x"), "FAILED")),
+                "empty": b"",
+            }[saved]
+        )
     again = cloudpickle.loads(submitted)
     out = again(_cells(1, 2))
     assert again.launcher.calls == [1, 2]
-    assert pickle.loads(out[1]) == "ret1"
+    assert _value(out[1]) == "ret1"
 
 
 def test_a_cell_that_cannot_be_saved_still_returns(tmp_path, monkeypatch, caplog):
-    """Saving a finished cell only spares a job run again from running it
+    """Saving a completed cell only spares a job run again from running it
     again: a folder the job cannot write in leaves each cell's return to
     the job's result, as before, and says why in the job's log."""
     import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
@@ -2098,12 +2216,64 @@ def test_a_cell_that_cannot_be_saved_still_returns(tmp_path, monkeypatch, caplog
 
     folder = _in_a_job(monkeypatch, tmp_path, "slurm")
     folder.write_text("")  # a file where the job's folder should be
-    fake = _Cells()
+    fake = _Completed()
     with caplog.at_level("WARNING", logger="hydra_plugins.mushin_submitit.launcher"):
         out = _CellGroup(fake)(_cells(1, 2))
     assert fake.calls == [1, 2]
-    assert {n: pickle.loads(out[n]) for n in (1, 2)} == {1: "ret1", 2: "ret2"}
+    assert {n: _value(out[n]) for n in (1, 2)} == {1: "ret1", 2: "ret2"}
     assert "could not save" in caplog.text
+
+
+def test_a_saved_cell_is_synced_to_disk_first(tmp_path, monkeypatch, caplog):
+    """A saved cell is synced to disk before it is put in place, so a node
+    that fails just after leaves the whole file or none. One that cannot be
+    synced is not saved (and the file begun is removed): the job run again
+    runs that cell again."""
+    import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    folder = _in_a_job(monkeypatch, tmp_path, "slurm")
+    submitted = cloudpickle.dumps(_CellGroup(_Completed()))
+
+    def unsynced(fd):
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as patched, caplog.at_level("WARNING"):
+        patched.setattr(os, "fsync", unsynced)
+        out = cloudpickle.loads(submitted)(_cells(1, 2))
+    assert {n: _value(out[n]) for n in (1, 2)} == {1: "ret1", 2: "ret2"}
+    assert caplog.text.count("could not save") == 2
+    assert [path for path in folder.rglob("*") if path.is_file()] == []
+    again = cloudpickle.loads(submitted)
+    again(_cells(1, 2))
+    assert again.launcher.calls == [1, 2]
+
+
+def test_a_cell_group_pickled_without_a_token_saves_nothing(tmp_path, monkeypatch):
+    """A job queued before mushin 0.22.4 carries a `_CellGroup` pickled with
+    no token, which the job, run with the upgraded mushin, unpickles into
+    the new class: it runs its cells and saves none, as it did then, and
+    its checkpoint is given a token.
+
+    Regression: found in a review of #419's saved cells: the job read the
+    token it did not have, and failed."""
+    import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    _in_a_job(monkeypatch, tmp_path, "slurm")
+    old = _CellGroup(_Completed())
+    del old.token  # as mushin 0.22.3 pickled it
+    group = cloudpickle.loads(cloudpickle.dumps(old))
+    out = group(_cells(1, 2))
+    assert group.launcher.calls == [1, 2]
+    assert {n: _value(out[n]) for n in (1, 2)} == {1: "ret1", 2: "ret2"}
+    assert list(tmp_path.rglob("*.pkl")) == []
+    delayed = group.checkpoint(_cells(1, 2))
+    assert delayed.function.token and delayed.function.done == group.done
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
