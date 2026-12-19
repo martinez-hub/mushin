@@ -21,6 +21,7 @@ submitit, Hydra and the launcher plugin are imported only by a collect.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,9 @@ def collect(working_dir, metrics_filename="mushin_metrics.json"):
     ------
     FileNotFoundError
         ``working_dir`` is not a sweep's directory.
+    ValueError
+        Another ``run()`` or collect is running in ``working_dir``, from any
+        process (nothing is written): two would record the same cells.
     RuntimeError
         A job of the run has not ended: queued, running, or requeued after
         preemption (nothing is written; collect again later). Or a job's
@@ -112,13 +116,32 @@ def collect(working_dir, metrics_filename="mushin_metrics.json"):
 def collect_into(wf, working_dir, metrics_filename):
     """`MultiRunMetricsWorkflow.collect`: finish the run in ``working_dir``
     into ``wf``, and return it."""
-    from ._jobs import read_launches
+    from ._jobs import JOBS_DIR, driving
 
     root = Path(working_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"mushin.collect: {str(root)!r} is not a directory")
     root = root.resolve()
     multirun_cfg = _multirun(root)
+    # Collect records cells, as a driver does, so it holds the dir's driver
+    # lock while it runs, as run() does: a run() started meanwhile (a
+    # resume, once the jobs have ended) would write the cells collect
+    # records, and so would a second collect. A dir with no launch file has
+    # nothing to collect, and is not given the lock's file.
+    held = (
+        driving(root, "mushin.collect")
+        if (root / JOBS_DIR).is_dir()
+        else contextlib.nullcontext()
+    )
+    with held:
+        return _collect(wf, root, multirun_cfg, metrics_filename)
+
+
+def _collect(wf, root: Path, multirun_cfg, metrics_filename):
+    """`collect_into`, for sweep dir ``root``, whose driver lock it holds,
+    and its ``multirun_cfg``."""
+    from ._jobs import read_launches
+
     run_id = _run_stamp(multirun_cfg)
     # A workflow collected on keeps nothing of a run it held before, whatever
     # collect does next: raises, reloads, or post-processes.

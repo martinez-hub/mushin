@@ -249,6 +249,11 @@ rules:
   whose config cannot be resolved (an unset `${oc.env:...}`) reuses no cell
   it cannot check: each runs again, and fails, with a warning; a later resume
   under the config that computed a cell's earlier result still reuses it.
+- **One run at a time per `working_dir`.** While a `run()` or
+  `mushin.collect` runs there, a `run()` started there from any process
+  raises a `ValueError` naming the one running (its process and host): two
+  runs would write the same cells. Wait for it, or stop it; a killed run
+  holds nothing, and `resume=True` then reuses what it completed.
 - **`compare_methods` needs exactly two dims, `method` and `seed`,** and
   `method` labels that stay distinct as text (it names them by `str()`, so an
   integer id is fine). Select or average away other dims on the Dataset first:

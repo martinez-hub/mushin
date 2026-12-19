@@ -326,11 +326,14 @@ with Hydra callbacks, since the job's environment, imports and callbacks are
 not the driver's. With `cells_per_job`, a resume groups only the cells it
 submits, so its jobs can be fewer than the first run's.
 
-`run()` refuses a `working_dir` whose earlier jobs may still be queued or
-running, whichever launcher it uses: two drivers on one sweep would each
-submit the cells they find unfinished, and two jobs would then write one
-cell. It reads the submissions listed under `<working_dir>/mushin_jobs/`
-(below). It asks `scontrol` about each SLURM job, as `mushin.cancel` does,
+`run()` refuses a `working_dir` another driver (a `run()` or a
+`mushin.collect`) is running in
+([one run at a time](resilience.md#one-run-at-a-time-per-working_dir)), and
+one whose earlier jobs may still be queued or running, whichever launcher it
+uses: two drivers on one sweep would each submit the cells they find
+unfinished, and two jobs would then write one cell. A driver killed
+mid-sweep holds no lock, but its jobs run on, so `run()` reads the
+submissions listed under `<working_dir>/mushin_jobs/` (below). It asks `scontrol` about each SLURM job, as `mushin.cancel` does,
 even one whose cell has recorded its end: a job preempted after that may be
 requeued. Where `scontrol` is not found, a job whose cell has recorded its end
 is taken as over. For `launcher="submitit_local"` on the machine that
