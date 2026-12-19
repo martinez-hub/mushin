@@ -67,9 +67,10 @@ def collect(working_dir, metrics_filename="mushin_metrics.json"):
     RuntimeError
         A job of the run has not ended: queued, running, or requeued after
         preemption (nothing is written; collect again later). Or a job's
-        end cannot be read here: ``sacct`` gives no answer (the state reads
-        ``UNKNOWN``), or a ``submitit_local`` run was submitted from another
-        host. Or the jobs' files cannot be loaded here: their submissions,
+        end cannot be read here: ``sacct`` does not list it (the state reads
+        ``UNKNOWN``) and ``scontrol`` lists it as not ended or cannot be
+        asked, or a ``submitit_local`` run was submitted from another host.
+        Or the jobs' files cannot be loaded here: their submissions,
         or a result whose type does not import here (nothing is written;
         collect where it does). Or ``working_dir`` is not the dir the run
         was submitted in, but a copy or a move of it (nothing is written).
@@ -486,8 +487,10 @@ def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
     `_wait` would record a cell whose job still runs as dead. A SLURM job
     has ended once each of its tasks wrote its result or SLURM says it has
     (`_jobs.slurm_ended`: an end state in its accounting, or PREEMPTED with
-    no requeue; submitit's own test also takes, for one, SUSPENDED and
-    other states a job resumes from), the rule a waiting driver waits by;
+    no requeue, or, for a job its accounting does not list, an end state
+    the controller shows or no listing there; submitit's own test also
+    takes, for one, SUSPENDED and other states a job resumes from), the
+    rule a waiting driver waits by;
     a local job, once its process is no longer running, which only its host
     can tell. Counted per job (``rebuilt``, one per job): a job of several
     cells (``cells_per_job``, #348) is one job however many cells name it."""
@@ -523,8 +526,10 @@ def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
         count = sum(states.values())
         listed = ", ".join(f"{s}: {n}" for s, n in sorted(states.items()))
         hint = (
-            " UNKNOWN is a job sacct did not report: it may not be listed yet, "
-            "or sacct may not be available or reach the job's cluster here."
+            " UNKNOWN is a job sacct did not report (it may not be listed yet, "
+            "or sacct may not be available or reach the job's cluster here) "
+            "that scontrol still lists as queued or running, or could not be "
+            "asked about."
             if "UNKNOWN" in states
             else ""
         )

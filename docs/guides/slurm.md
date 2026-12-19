@@ -53,7 +53,13 @@ ds = experiment.run(
 ```
 
 - `timeout_min` is each job's time limit; a cell that runs past it is
-  stopped.
+  stopped. submitit asks SLURM to signal each job `signal_delay_s` (120 by
+  default) before its limit, so the job can checkpoint, and SLURM may send
+  the signal up to 60 s earlier still: leave each job more than the delay
+  and a minute. A limit the delay alone does not fit in would signal each
+  job as it starts and fail its cells before they run, so `run()` refuses
+  it (a `timeout_min` of 1 or 2, unless `signal_delay_s` is lowered with
+  it).
 - `setup` lines run in each job before the cell, for module loads or
   environment variables. They cannot choose the Python: each job runs the
   driver's own interpreter, by its path (see below), so start the driver from
@@ -133,8 +139,11 @@ sweep. Some details:
   federated give out the same job ids, so `sacct` may list a job's id on
   more than one of them: the job then reads as a row that has not ended, so
   another job of its id only delays the verdict. A job `sacct` does not
-  report reads `UNKNOWN`, which also refuses: `sacct` may be missing here,
-  or may not list the job yet.
+  report reads `UNKNOWN` (`sacct` may be missing here, or may not list the
+  job yet), and is asked about with `scontrol show job <array>`: it has
+  ended once the controller shows it ended or no longer lists it, as for a
+  task of an array cancelled while it was pending, which SLURM records
+  nowhere. Until then, or where `scontrol` gives no answer, it refuses.
 - `collect` loads the jobs' submission and result files under
   `<working_dir>/.submitit/` and imports your task's code, as the jobs did:
   keep that folder until you have collected, run `collect` where the code
@@ -289,7 +298,8 @@ that requeue then) runs its cell again instead, from the start or from its
 checkpoint. With `on_error="nan"`, the
 sweep goes on, the cell is NaN in the dataset, and `mushin_error.txt` in the
 cell's directory holds, after a first line naming the run, the traceback, or,
-for a job that ended without returning, what ended it and where its log is. A reload of the sweep
+for a job that ended without returning, what ended it and where its log is
+(or, for one cancelled before it started, that it wrote none). A reload of the sweep
 (`load_from_dir`) can then report the cell failed too, as the run did. The
 [resilience guide](resilience.md) covers failed cells and checkpoints.
 
@@ -298,8 +308,10 @@ gives each such job up to 15 seconds from when it saw the job end for its
 file to show (a shared filesystem can show one late), so the waits for
 several dead jobs run together rather than one after another. It takes a
 job for ended as `collect` does (above): a job SLURM has suspended is waited
-on until it resumes and ends, and one ended by preemption that SLURM does
-not requeue fails its cell once `scontrol` says so.
+on until it resumes and ends, one ended by preemption that SLURM does not
+requeue fails its cell once `scontrol` says so, and a task of an array
+cancelled while it was pending, which `sacct` then lists nowhere, fails its
+cell once `scontrol` no longer holds it either.
 
 A job of several cells (`cells_per_job`, below) goes on to its next cell
 after one raises. When the job itself ends without returning, the cells it

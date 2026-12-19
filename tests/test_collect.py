@@ -398,14 +398,42 @@ def test_collect_refuses_while_a_slurm_job_has_not_ended(tmp_path, sacct, state)
 
 
 @needs_launchers
-def test_collect_refuses_when_sacct_gives_no_answer(tmp_path, sacct):
+def test_collect_refuses_when_sacct_gives_no_answer(tmp_path, sacct, monkeypatch):
+    """A job sacct does not list, which the controller lists as running, has
+    not ended: collect refuses, naming sacct and scontrol."""
     wd = tmp_path / "s"
     _detached(wd, [(0, "100_0")])
     sacct["fail"] = True
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100"] = shown(job("RUNNING", str(wd / ".submitit"), task=0))
     with pytest.raises(RuntimeError, match="UNKNOWN") as caught:
         mushin.collect(wd)
-    assert "sacct" in str(caught.value)
+    assert "sacct" in str(caught.value) and "scontrol" in str(caught.value)
+    assert slurm.asked == ["100"]
     assert _untouched(wd) == ["multirun.yaml", "mushin_jobs"]
+
+
+@needs_launchers
+def test_collect_takes_a_job_neither_sacct_nor_the_controller_lists_as_ended(
+    tmp_path, sacct, monkeypatch
+):
+    """A task of an array cancelled while it was pending is in no record of
+    SLURM's: sacct does not list it, and the controller no longer holds it
+    among the array's tasks. It has ended: collect goes on to its submission
+    file (not written here).
+
+    Regression: found on a single-node SLURM (#419): such a job read
+    UNKNOWN for good, so collect refused its run forever, and a waiting
+    driver waited on it forever."""
+    wd = tmp_path / "s"
+    _detached(wd, [(0, "100_0"), (1, "100_1"), (2, "100_2")])
+    sacct.update({"100_0": "COMPLETED", "100_2": "COMPLETED"})
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100"] = shown(job("COMPLETED", str(wd / ".submitit"), task=2))
+    with pytest.raises(RuntimeError) as caught:
+        mushin.collect(wd)
+    assert "_submitted.pkl" in str(caught.value)
+    assert slurm.asked == ["100"]
 
 
 @needs_launchers
@@ -490,11 +518,130 @@ def test_a_preempted_slurm_job_has_ended_once_the_controller_says_so(
     assert _jobs.slurm_ended("PREEMPTED", "100_1", "other") is ended
     assert slurm.asked_on == [(None, "100_1"), ("other", "100_1")]
     for state, end in [("COMPLETED", True), ("CANCELLED by 1000", True)] + [
-        (s, False) for s in ("SUSPENDED", "REQUEUED", "RUNNING", "", "UNKNOWN")
+        (s, False) for s in ("SUSPENDED", "REQUEUED", "RUNNING")
     ]:
         assert _jobs.slurm_ended(state, "100_1") is end, state
         assert _jobs.slurm_ended(state, "100_1", "a,b") is end, state
     assert len(slurm.asked) == 2
+
+
+def _array(folder, *lines):
+    """scontrol's answer for array 100 (``show job 100``): a line for each
+    ``(state, task)``, ``task`` an index or a run of pending tasks."""
+    return shown(*(job(state, folder, task=task) for state, task in lines))
+
+
+# A job sacct does not list (UNKNOWN): what scontrol answers about its
+# array, job 100, and whether its task 1 has ended by it.
+_UNLISTED_ANSWERS = {
+    # SLURM takes a pending task cancelled on its own out of the array.
+    "cancelled while pending": ([("RUNNING", 0), ("PENDING", "2-3%1")], True),
+    "pending in the array": ([("RUNNING", 0), ("PENDING", "1-3%1")], False),
+    "pending among other runs": ([("PENDING", "0,1,3-4")], False),
+    "running": ([("RUNNING", 1), ("PENDING", "2-3")], False),
+    "ended, not yet in accounting": ([("COMPLETED", 1)], True),
+    "ended by preemption": ([("PREEMPTED", 1)], True),
+    "cancelled with its pending tasks": ([("CANCELLED", "1-3")], True),
+    "requeued and held": ([("REQUEUE_HOLD", 1)], False),
+    "a task list it cannot read": ([("PENDING", "0-6:2")], False),
+    "forgotten by the controller": (PURGED, True),
+    "no answer from scontrol": (subprocess.TimeoutExpired(["scontrol"], 10), False),
+}
+
+
+@pytest.mark.parametrize("state", ["UNKNOWN", ""])
+@pytest.mark.parametrize("case", list(_UNLISTED_ANSWERS))
+def test_a_job_accounting_does_not_list_has_ended_once_the_controller_says_so(
+    tmp_path, monkeypatch, case, state
+):
+    """A job sacct does not list has ended once the controller lists it
+    ended, or no longer holds it: SLURM records a task of an array
+    cancelled while it was pending nowhere, so asked about on its own it
+    "is not found", and the array's own listing leaves it out. The array is
+    asked about, once, whatever task: its answer is kept. A job the
+    controller lists as queued, running or held, or gives no answer about,
+    has not ended.
+
+    Regression: found on a single-node SLURM (#419): such a job never
+    ended, so a driver waiting on it waited forever, and collect refused
+    its run for good."""
+    answer, ended = _UNLISTED_ANSWERS[case]
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    slurm.jobs["100"] = (
+        answer if not isinstance(answer, list) else _array(folder, *answer)
+    )
+    answers: dict = {}
+    assert _jobs.slurm_ended(state, "100_1", None, answers) is ended
+    assert slurm.asked_on == [(None, "100")]
+    # Kept: another task of the array is judged on the same answer.
+    _jobs.slurm_ended(state, "100_0", None, answers)
+    assert slurm.asked_on == [(None, "100")]
+    # A job of its own (not an array's) is its own line.
+    if isinstance(answer, list):
+        slurm.jobs["7"] = shown(job(answer[0][0], folder, job="7"))
+        alone = answer[0][0] in _jobs._ENDED | {"PREEMPTED"}
+        assert _jobs.slurm_ended(state, "7") is alone
+
+
+def test_the_controllers_answer_about_an_unlisted_job_is_asked_again_once_old(
+    tmp_path, monkeypatch
+):
+    """The answer about an array is kept only so long: a job that was
+    pending ends, and the next question after that sees it."""
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    slurm.jobs["100"] = _array(folder, ("PENDING", "1-2"))
+    answers: dict = {}
+    assert _jobs.slurm_ended("UNKNOWN", "100_1", None, answers) is False
+    slurm.jobs["100"] = _array(folder, ("CANCELLED", "1-2"))
+    assert _jobs.slurm_ended("UNKNOWN", "100_1", None, answers) is False
+    monkeypatch.setattr(_jobs, "_UNLISTED_ANSWER_TTL_S", -1.0)
+    assert _jobs.slurm_ended("UNKNOWN", "100_1", None, answers) is True
+    assert slurm.asked == ["100", "100"]
+
+
+@pytest.mark.parametrize(
+    ("on_a", "on_b", "ended"),
+    [
+        (PURGED, [("COMPLETED", 1)], True),
+        (PURGED, [("PENDING", "1-2")], False),
+        ([("RUNNING", 0)], PURGED, True),
+        (PURGED, subprocess.TimeoutExpired(["scontrol"], 10), False),
+    ],
+    ids=["ended on b", "pending on b", "not held on a", "no answer from b"],
+)
+def test_a_job_accounting_does_not_list_is_asked_about_on_each_cluster(
+    tmp_path, monkeypatch, on_a, on_b, ended
+):
+    """Sent to clusters a and b, the job is asked about on each: it has
+    ended where each that holds it shows it ended, and each other holds it
+    no longer."""
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    for cluster, answer in (("a", on_a), ("b", on_b)):
+        slurm.jobs[cluster, "100"] = (
+            _array(folder, *answer) if isinstance(answer, list) else answer
+        )
+    assert _jobs.slurm_ended("UNKNOWN", "100_1", "a,b") is ended
+    assert slurm.asked_on == [("a", "100"), ("b", "100")]
+
+
+def test_a_job_accounting_does_not_list_has_not_ended_where_scontrol_is_not_found(
+    monkeypatch,
+):
+    monkeypatch.setattr(_jobs, "_which", lambda name: None)
+    assert _jobs.slurm_ended("UNKNOWN", "100_1") is False
+
+
+def test_a_job_accounting_does_not_list_has_not_ended_where_no_cluster_is_named(
+    monkeypatch,
+):
+    """Clusters that name no cluster (``","``) ask no controller, and no
+    answer is no end."""
+    slurm = fake_slurm(monkeypatch)
+    assert _jobs.slurm_ended("UNKNOWN", "100_1", ",") is False
+    assert slurm.asked == []
 
 
 # A PREEMPTED job sent to clusters a and b: what scontrol answers on each,
@@ -882,6 +1029,83 @@ def test_a_waiting_driver_records_a_job_ended_by_preemption(
     assert not thread.is_alive()
     assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
     assert slurm.asked == ["100_0"]  # once per sacct answer, not per poll
+
+
+@needs_launchers
+def test_a_waiting_driver_records_a_task_cancelled_while_it_was_pending(
+    tmp_path, sacct, monkeypatch
+):
+    """A task of an array cancelled while it was pending is first listed
+    among the array's pending tasks, then nowhere: the driver waits on it
+    while it is listed pending, and, once sacct lists the array's other
+    tasks but not it, asks the controller, which no longer holds it either,
+    and records its cell as a job that gave no result.
+
+    Regression: found on a single-node SLURM (#419): submitit kept the
+    task's last row, PENDING, for good, so the driver waited forever."""
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    sacct["100_[0-1%1]"] = "PENDING"
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    slurm.jobs["100"] = _array(folder, ("RUNNING", 1))
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(3)
+    assert thread.is_alive() and dead == [] and slurm.asked == []
+    # `scancel 100_0`: the array's other task starts; 100_0 is listed nowhere.
+    del sacct["100_[0-1%1]"]
+    sacct["100_1"] = "RUNNING"
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
+    assert slurm.asked == ["100"]
+    assert jobs[0].state == "UNKNOWN"
+
+
+@needs_launchers
+def test_the_sacct_reader_drops_a_row_sacct_no_longer_lists(
+    sacct, monkeypatch, tmp_path
+):
+    """A job of an array whose rows sacct's latest answer lists, but not
+    its own, has no row (UNKNOWN), and is asked of the controller; a job
+    whose array that answer lists no row of keeps the row it read. Once
+    ended, a job with no row stays ended, whatever the controller answers
+    later."""
+    from hydra_plugins.mushin_submitit.launcher import _slurm_watcher
+
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    watcher = _slurm_watcher()(None)
+    for job_id in ("100_0", "100_1", "100_2", "200_0"):
+        watcher.register_job(job_id)
+    sacct.update({"100_0": "RUNNING", "100_[1-2%1]": "PENDING", "200_0": "COMPLETED"})
+    watcher.update()
+    assert [watcher.get_state(j, mode="cache") for j in ("100_1", "200_0")] == [
+        "PENDING",
+        "COMPLETED",
+    ]
+    assert not watcher.is_done("100_1", mode="cache")
+    # 100_1 is cancelled while pending; 200 is no longer asked about.
+    sacct.clear()
+    sacct.update({"100_0": "RUNNING", "100_[2%1]": "PENDING"})
+    slurm.jobs["100"] = _array(folder, ("RUNNING", 0), ("PENDING", "2%1"))
+    watcher.update()
+    assert watcher.get_state("100_1", mode="cache") == "UNKNOWN"
+    assert watcher.get_state("100_2", mode="cache") == "PENDING"
+    assert watcher.get_state("200_0", mode="cache") == "COMPLETED"
+    assert watcher.is_done("100_1", mode="cache")
+    assert watcher.is_done("200_0", mode="cache")
+    assert not watcher.is_done("100_2", mode="cache")
+    assert slurm.asked == ["100"]
+    # The controller no longer answers: 100_1 has still ended.
+    slurm.jobs["100"] = subprocess.TimeoutExpired(["scontrol"], 10)
+    monkeypatch.setattr(_jobs, "_UNLISTED_ANSWER_TTL_S", -1.0)
+    assert watcher.is_done("100_1", mode="cache")
+    assert slurm.asked == ["100"]
+    # Listed again (requeued, say), it reads its row.
+    sacct["100_1"] = "RUNNING"
+    watcher.update()
+    assert watcher.get_state("100_1", mode="cache") == "RUNNING"
+    assert not watcher.is_done("100_1", mode="cache")
 
 
 @needs_launchers

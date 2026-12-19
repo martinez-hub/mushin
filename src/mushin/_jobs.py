@@ -1697,16 +1697,22 @@ def slurm_state_ended(state: str) -> bool:
     return bool(words) and words[0].upper() in _ENDED
 
 
-def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
+def slurm_ended(
+    state: str,
+    job_id: str,
+    clusters: str | None = None,
+    answers: dict | None = None,
+) -> bool:
     """Whether SLURM job ``job_id``, which accounting (``sacct``) reports in
     ``state``, has ended for good: what mushin's submitit launcher waits
     for before it records a cell whose job gave no result, and `collect`
     before it collects a run.
 
-    A state in `_ENDED` has (`slurm_state_ended`). So has PREEMPTED, once the controller says so too, or no longer lists the
-    job: accounting reports PREEMPTED for a job ended by preemption, and,
-    until the requeued run's record is written, for one SLURM requeues,
-    which the controller shows as COMPLETING, REQUEUED or PENDING instead.
+    A state in `_ENDED` has (`slurm_state_ended`). So has PREEMPTED, once
+    the controller says so too, or no longer lists the job: accounting
+    reports PREEMPTED for a job ended by preemption, and, until the
+    requeued run's record is written, for one SLURM requeues, which the
+    controller shows as COMPLETING, REQUEUED or PENDING instead.
     ``scontrol`` is asked, as `cancel` asks it (`_ask`): of the default
     cluster, or of each of ``clusters`` (a comma list, as sbatch takes it,
     where ``all`` names each cluster `_all_clusters` reads) in turn, since
@@ -1714,14 +1720,21 @@ def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
     the job has ended where each that shows it shows it ended (PREEMPTED
     or a state in `_ENDED`) and each other no longer lists it. Anything
     else (scontrol not found here, no answer from any one cluster, an
-    answer it cannot read, clusters that cannot be named) is not an end. Every other state has not ended
-    either: one SLURM resumes or runs the job again from (SUSPENDED,
-    REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one this does not know,
-    though submitit's own ``done()`` takes most of them for an end."""
+    answer it cannot read, clusters that cannot be named) is not an end.
+
+    A job accounting does not list (``UNKNOWN``, or no state) is asked
+    about the same way, by `_unlisted_ended`, which keeps the controller's
+    answers in ``answers`` (a dict its caller holds) for a few seconds.
+    Every other state has not ended: one SLURM resumes or runs the job
+    again from (SUSPENDED, REQUEUED, REQUEUE_HOLD, RESIZING, ...), and one
+    this does not know, though submitit's own ``done()`` takes most of
+    them for an end."""
     if slurm_state_ended(state):
         return True
     words = state.split()
-    if not words or words[0].upper() != "PREEMPTED":
+    if not words or words[0].upper() == "UNKNOWN":
+        return _unlisted_ended(job_id, clusters, answers)
+    if words[0].upper() != "PREEMPTED":
         return False
     scontrol = _which("scontrol")
     if scontrol is None:
@@ -1741,6 +1754,126 @@ def slurm_ended(state: str, job_id: str, clusters: str | None = None) -> bool:
         if kind == "shown"
         for line in lines
     )
+
+
+#: How long `_unlisted_ended` keeps the controller's answer about an array:
+#: a waiting driver asks after every job it waits on each half second, and
+#: on a cluster without accounting no job is listed.
+_UNLISTED_ANSWER_TTL_S = 10.0
+
+# The `ArrayTaskId=` of a line of `scontrol --oneliner show job`: one task,
+# or the pending tasks of an array as ranges (`1-2,4-5%1`, the `%` giving
+# the array's limit of tasks run at once).
+_TASKS = re.compile(r"(?:^|\s)ArrayTaskId=(\S+)")
+_SHOWN_JOB_ID = re.compile(r"(?:^|\s)JobId=(\S+)")
+_ARRAY_ID = re.compile(r"(?:^|\s)ArrayJobId=(\S+)")
+
+
+def _unlisted_ended(
+    job_id: str, clusters: str | None, answers: dict | None = None
+) -> bool:
+    """Whether SLURM job ``job_id``, which accounting does not list, has
+    ended, as the controller tells: it has where each cluster asked
+    (``clusters``, as `slurm_ended` names them) lists it in a state of
+    `_ENDED` or PREEMPTED, or no longer lists it.
+
+    Accounting never lists a task of a job array cancelled while it was
+    pending: SLURM takes it out of the array's pending tasks, and no record
+    of it is written anywhere (SLURM 23.11), so a driver waiting on it, and
+    `collect`, waited for good. Nor does accounting list any job where it is
+    off, or before it has caught up with a job just submitted, which the
+    controller lists as pending. The controller is asked about the whole
+    array (``scontrol show job <array>``), which names a task it no longer
+    holds nowhere (``show job <array>_<task>`` answers that it is not
+    found). Its answer is read once (`_read_shown`) and kept in ``answers``
+    for `_UNLISTED_ANSWER_TTL_S`, so each task of an array a driver waits
+    on costs a lookup. Anything it does not tell (scontrol not found, no
+    answer, a line or task list it cannot read) is not an end."""
+    import time
+
+    array, _, task = job_id.partition("_")
+    if not array or (task and not task.isdigit()):
+        return False
+    answers = {} if answers is None else answers
+    kept = answers.get((array, clusters))
+    if kept is None or time.monotonic() - kept[0] > _UNLISTED_ANSWER_TTL_S:
+        kept = (time.monotonic(), _ask_unlisted(array, clusters))
+        answers[(array, clusters)] = kept
+    readings = kept[1]
+    if readings is None:
+        return False
+    ended = _ENDED | {"PREEMPTED"}
+    for reading in readings:
+        if reading is None:  # no longer listed on this cluster
+            continue
+        jobs, tasks, runs = reading
+        if task:
+            wanted = int(task)
+            states = [
+                *tasks.get(wanted, ()),
+                *(s for a, b, s in runs if a <= wanted <= b),
+            ]
+        else:
+            states = jobs
+        if any(state not in ended for state in states):
+            return False
+    return True
+
+
+def _ask_unlisted(array: str, clusters: str | None) -> list | None:
+    """The controller's answer about job ``array`` on each cluster asked (the
+    default one, or each ``clusters`` names): per cluster, its lines read
+    by `_read_shown`, or None where it no longer lists the job. None where
+    any one cannot tell, as `_unlisted_ended` takes no end then."""
+    scontrol = _which("scontrol")
+    if scontrol is None:
+        return None
+    names = [None] if clusters is None else _cluster_names(clusters)
+    if not names:
+        return None
+    readings: list = []
+    for name in names:
+        kind, lines = _ask(scontrol, array, cluster=name)
+        if kind == "gone":
+            readings.append(None)
+            continue
+        reading = _read_shown(lines, array) if kind == "shown" else None
+        if reading is None:
+            return None
+        readings.append(reading)
+    return readings
+
+
+def _read_shown(lines: list[str], array: str) -> tuple | None:
+    """scontrol's ``lines`` about job ``array``, read: the states of its
+    lines as a job of its own (``JobId=<array>``), the states of each array
+    task a line names alone (``{task: [state, ...]}``), and the runs of
+    tasks a line names as ranges (``(first, last, state)``, the pending
+    tasks of the array). None for a task list it cannot read."""
+    jobs: list[str] = []
+    tasks: dict[int, list[str]] = {}
+    runs: list[tuple[int, int, str]] = []
+    for line in lines:
+        state = _STATE.search(line)[1]
+        shown = _SHOWN_JOB_ID.search(line)
+        if shown is not None and shown[1] == array:
+            jobs.append(state)
+        found = _ARRAY_ID.search(line)
+        if found is None or found[1] != array:
+            continue
+        listed = _TASKS.search(line)
+        if listed is None:
+            return None
+        parts = listed[1].split("%")[0].split(",")
+        for part in parts:
+            first, _, last = part.partition("-")
+            if not first.isdigit() or (last and not last.isdigit()):
+                return None
+            if last:
+                runs.append((int(first), int(last), state))
+            else:
+                tasks.setdefault(int(first), []).append(state)
+    return jobs, tasks, runs
 
 
 def _cluster_names(clusters: str) -> list[str] | None:

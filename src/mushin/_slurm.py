@@ -81,7 +81,11 @@ def slurm(
         Memory per job, in whole GB (``--mem``); unset leaves SLURM's default.
     timeout_min : int, optional
         The job's time limit, in minutes (``--time``); 60 when unset, as in
-        hydra-submitit-launcher.
+        hydra-submitit-launcher. It must leave room for submitit's timeout
+        signal, which SLURM sends ``signal_delay_s`` (120 by default, one of
+        ``**extra``) before the limit: ``run()`` refuses a limit the delay
+        does not fit in (``timeout_min`` of 1 or 2 by default), whose jobs
+        would be signalled as they start.
     partition, account, qos : str, optional
         Written into each job's script; unset leaves SLURM's defaults. An
         ``SBATCH_PARTITION``, ``SBATCH_ACCOUNT``, ``SBATCH_QOS`` or
