@@ -720,17 +720,22 @@ def test_a_job_that_never_ran_is_not_sent_to_a_log_it_never_wrote(tmp_path):
     class Pending(_Ended):
         paths = Paths()
 
+    def shown(path):
+        # As the summary, an error's repr, shows it: a Windows path's
+        # backslashes doubled.
+        return repr(str(path))[1:-1]
+
     exc = UncompletedJobError("x")
     never = _summary(Pending(), exc, {}, unstarted=True)
     assert never == (
         "UncompletedJobError('submitit job 1 ended before its runner started "
-        f"(state: COMPLETED); it wrote no log (its folder: {tmp_path})')"
+        f"(state: COMPLETED); it wrote no log (its folder: {shown(tmp_path)})')"
     )
     # The summary of a job that gave no result names its log as before.
-    assert f"its log: {Paths.stderr}" in _summary(Pending(), exc, {})
+    assert f"its log: {shown(Paths.stderr)}" in _summary(Pending(), exc, {})
     Paths.stdout.write_text("")
     started = _summary(Pending(), exc, {}, unstarted=True)
-    assert started.endswith(f"its log: {Paths.stderr}')")
+    assert started.endswith(f"its log: {shown(Paths.stderr)}')")
 
 
 @pytest.mark.parametrize(
