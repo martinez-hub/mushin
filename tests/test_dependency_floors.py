@@ -13,6 +13,10 @@ has. And a platform marker drops a dependency from every install on that
 platform without a word: `sys_platform != 'win32'` took pycocotools and pystoi
 out of every Windows install of their extras, for a native build neither
 needed (both install from wheels there).
+
+A floor also needs its reason beside it, or the next change cannot tell
+whether it may move: six floors of the core and the extras once had none,
+and the reasons later found for them were six different ones.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import pytest
 import yaml
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[1]
 # Marker variables that pick a platform, as opposed to a Python version.
@@ -150,3 +155,147 @@ def test_a_platform_marker_is_seen():
     """Guards the check above: a marker it misses would pass vacuously."""
     marker = Requirement("pycocotools >= 2.0.8 ; sys_platform != 'win32'").marker
     assert any(name in str(marker) for name in PLATFORM_MARKERS)
+
+
+def _requirement_comments(text: str) -> dict[tuple[str, str], str]:
+    """The comment that goes with each requirement of the core and the
+    extras (what a user installs; the groups are this repository's own),
+    keyed by where it is declared, as `_all_requirements` names it, and the
+    requirement: the comment lines directly above it, its own trailing
+    comment, and those of the line that opens its list, which speak for the
+    whole list (`lightning = [`). tomllib drops comments, so the text is read
+    line by line."""
+    found: dict[tuple[str, str], str] = {}
+    table = where = None
+    above: list[str] = []
+    opener: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if header := re.fullmatch(r"\[\[?([^\]]+)\]\]?\s*(#.*)?", stripped):
+            table, where, above = header[1], None, []
+            continue
+        if not stripped:
+            above = []
+            continue
+        if stripped.startswith("#"):
+            above.append(stripped[1:])
+            continue
+        code, _, comment = line.partition("#")
+        own = [*above, comment]
+        above = []
+        key = re.match(r"\s*([\w-]+)\s*=", code)
+        if key and table == "project":
+            where = "dependencies" if key[1] == "dependencies" else None
+            opener = own
+        elif key and table == "project.optional-dependencies":
+            where, opener = f"extra {key[1]}", own
+        if where is None:
+            continue
+        for requirement in re.findall(r'"([^"]*)"', code):
+            found[where, requirement] = " ".join([*opener, *own])
+        # A `]` outside the strings closes the list (`mushin-py[eval]` holds one).
+        if "]" in re.sub(r'"[^"]*"', "", code):
+            where = None
+    return found
+
+
+def _floor(requirement: Requirement) -> Version | None:
+    """The lowest version a requirement allows, if it sets one."""
+    lows = [
+        Version(spec.version)
+        for spec in requirement.specifier
+        if spec.operator in (">=", ">", "==", "~=")
+    ]
+    return max(lows, default=None)
+
+
+def _names_its_floor(comment: str, requirement: Requirement) -> bool:
+    """Whether a comment names the package (in any spelling pip would
+    accept: `PyYAML`, `PyTorch Lightning`) and its floor (`2.4` for 2.4.0;
+    `2.x` for 2, but not `0.22`)."""
+    words = re.sub(r"[\s._-]+", "-", comment.lower())
+    name = re.escape(canonicalize_name(requirement.name))
+    named = re.search(rf"(?<![a-z0-9]){name}(?![a-z0-9])", words)
+    versions = re.findall(r"(?<![\w.])\d+(?:\.\d+)*", comment)
+    return bool(named) and _floor(requirement) in {Version(v) for v in versions}
+
+
+@cache
+def _floor_comments() -> dict[tuple[str, str], str]:
+    return _requirement_comments((ROOT / "pyproject.toml").read_text("utf-8"))
+
+
+def test_the_comment_reader_finds_every_requirement_of_the_core_and_extras():
+    """Guards the check below: a requirement the line reader misses is one
+    it passes unread."""
+    declared = {
+        (where, requirement)
+        for where, requirements in _all_requirements().items()
+        if not where.startswith("group ")
+        for requirement in requirements
+    }
+    assert set(_floor_comments()) == declared
+
+
+def test_every_floor_of_the_core_and_extras_says_why():
+    """A floor with no reason beside it cannot be judged: the next change
+    cannot tell whether it may move. Its comment (on its line, directly
+    above it, or above the line that opens its list) names the package and
+    the floor, and says why that version; only the first two can be checked."""
+    unexplained = [
+        f"{where}: {requirement}"
+        for (where, requirement), comment in _floor_comments().items()
+        if _floor(Requirement(requirement)) is not None
+        and not _names_its_floor(comment, Requirement(requirement))
+    ]
+    assert not unexplained, (
+        "floors whose comment does not name the package and the floor version "
+        f"(say why it is that version): {unexplained}"
+    )
+
+
+def test_a_floor_comment_is_read_where_it_is_written():
+    """Guards the check above on a made-up pyproject.toml."""
+    text = (
+        "[project]\n"
+        'name = "demo"\n'
+        "dependencies = [\n"
+        "    # numpy 2 only: ...\n"
+        "    #\n"
+        "    # (a second paragraph of the same comment)\n"
+        '    "numpy >= 2",\n'
+        '    "omegaconf >= 2.2",\n'
+        '    "pandas >= 2.2.2",  # pandas 2.2.2: the first that reads NumPy 2\n'
+        "]\n"
+        "\n"
+        "[project.optional-dependencies]\n"
+        "# torch 2.8.0 and Lightning 2.4, because ...\n"
+        "lightning = [\n"
+        '    "torch >= 2.8.0",\n'
+        '    "pytorch-lightning >= 2.4.0",\n'
+        "]\n"
+        "# The mcp extra, deprecated in 0.22.\n"
+        'mcp = ["mcp >= 2, < 3"]\n'
+        'detection = ["mushin-py[eval]", "pycocotools >= 2.0.8"]\n'
+        "\n"
+        "[dependency-groups]\n"
+        'dev = ["ruff >= 0.16"]\n'
+    )
+    comments = _requirement_comments(text)
+    assert ("extra detection", "mushin-py[eval]") in comments  # no floor to check
+    explained = {
+        key: _names_its_floor(comment, Requirement(key[1]))
+        for key, comment in comments.items()
+        if _floor(Requirement(key[1])) is not None
+    }
+    assert explained == {
+        ("dependencies", "numpy >= 2"): True,
+        ("dependencies", "omegaconf >= 2.2"): False,  # no comment
+        ("dependencies", "pandas >= 2.2.2"): True,
+        ("extra lightning", "torch >= 2.8.0"): True,
+        # Names Lightning, not pytorch-lightning, which `torch` is no part of.
+        ("extra lightning", "pytorch-lightning >= 2.4.0"): False,
+        ("extra mcp", "mcp >= 2, < 3"): False,  # 0.22 is not 2
+        # A list closed on one line does not lend its comment to the next.
+        ("extra detection", "pycocotools >= 2.0.8"): False,
+    }
