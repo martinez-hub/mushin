@@ -22,6 +22,7 @@ import errno
 import os
 import signal
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -151,6 +152,141 @@ def test_a_run_whose_dir_cannot_be_locked_warns_and_runs(tmp_path, monkeypatch, 
     assert warned.filename == __file__
     assert ds["v"].values.tolist() == [0.0, 1.0]
     assert not (wd / "mushin_jobs").exists()
+
+
+def _as_another_users(monkeypatch, lock_path, *, readable=True) -> None:
+    """Refuse to open ``lock_path`` to write, as for a file another user
+    made under a umask that lets no one else write it (``022``), and with
+    ``readable=False`` to read too. Made anew (``O_CREAT``), it opens."""
+    real = os.open
+    path = os.fspath(lock_path)
+
+    def opening(file, flags, *args, **kwargs):
+        if os.fspath(file) == path and not flags & os.O_CREAT:
+            if flags & (os.O_RDWR | os.O_WRONLY) or not readable:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no umask modes")
+@pytest.mark.parametrize(("umask", "mode"), [(0o002, 0o664), (0o022, 0o644)])
+def test_the_lock_file_is_made_as_the_umask_says(tmp_path, umask, mode):
+    """As the cells and launch files beside it are: under a umask of
+    ``002``, which a dir users share through a group has them use, every
+    user's driver can write the file another's made. It was made ``0o644``
+    whatever the umask, and another user's driver then ran without the
+    lock (below)."""
+    lock_path = tmp_path / "s" / "mushin_jobs" / "driver.lock"
+    old = os.umask(umask)
+    try:
+        with _jobs.driving(tmp_path / "s", "run()"):
+            assert os.stat(lock_path).st_mode & 0o777 == mode
+    finally:
+        os.umask(old)
+
+
+def test_a_lock_another_user_made_is_held_by_its_driver(tmp_path, monkeypatch):
+    """In a dir users share, the lock's file another user's driver made,
+    which this one cannot write: opened to read, and locked, so a run is
+    refused while that driver holds it. It ran without the lock before,
+    silently, and wrote the cells that driver wrote."""
+    wd = tmp_path / "s"
+    proc = holder(wd, tmp_path)
+    try:
+        _as_another_users(monkeypatch, wd / "mushin_jobs" / "driver.lock")
+        with pytest.raises(ValueError, match="another driver is running") as info:
+            _t.run(x=multirun([0, 1]), working_dir=str(wd))
+        said = str(info.value)
+        assert f"(run(), process {proc.driver} on host " in said, said
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+@pytest.mark.parametrize("removable", [True, False])
+def test_a_lock_another_user_left_is_taken(tmp_path, monkeypatch, removable):
+    """The file another user's driver left (it was killed), which this one
+    cannot write, so cannot say there who holds it: removed, and taken
+    again on a file this driver makes, which names it. Where the dir
+    refuses to remove it (its sticky bit; Windows, which removes no open
+    file), held as it is, and naming the driver that held it last: a
+    second driver is refused all the same."""
+    if removable and sys.platform == "win32":
+        pytest.skip("Windows removes no file this process has open")
+    wd = tmp_path / "s"
+    lock_path = wd / "mushin_jobs" / "driver.lock"
+    lock_path.parent.mkdir(parents=True)
+    last = "run(), process 1 on host elsewhere\n"
+    lock_path.write_text(last, encoding="utf-8")
+    _as_another_users(monkeypatch, lock_path)
+    if not removable:
+        real = Path.unlink
+
+        def unlink(self, *args, **kwargs):
+            if self == lock_path:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+    with _jobs.driving(wd, "run()"):
+        said = lock_path.read_text(encoding="utf-8")
+        if removable:
+            assert said.startswith(f"run(), process {os.getpid()} on host "), said
+        else:
+            assert said == last
+        assert second_driver(wd, tmp_path).startswith(
+            "refused: mushin: another driver is running"
+        )
+    assert lock_path.exists() is not removable
+
+
+def test_a_lock_file_that_cannot_be_opened_warns_and_runs(tmp_path, monkeypatch):
+    """There, and opened neither to write nor to read: whether another
+    driver holds it cannot be told, so the run warns, as where the
+    filesystem cannot lock, and goes ahead. It went ahead silently before."""
+    wd = tmp_path / "s"
+    lock_path = wd / "mushin_jobs" / "driver.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_text("", encoding="utf-8")
+    _as_another_users(monkeypatch, lock_path, readable=False)
+    with pytest.warns(UserWarning, match="could not lock") as record:
+        ds = _t.run(x=multirun([0, 1]), working_dir=str(wd))
+    (warned,) = (w for w in record if "could not lock" in str(w.message))
+    assert "its file cannot be opened: PermissionError(" in str(warned.message)
+    assert warned.filename == __file__
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows removes no file another process has open",
+)
+def test_a_lock_file_replaced_at_every_attempt_warns_and_runs(tmp_path, monkeypatch):
+    """Removed each time after this driver opened it and before it locked
+    it (`_LOCK_ATTEMPTS` times): the run warns, as where the filesystem
+    cannot lock, and goes ahead, leaving no dir it made. It went ahead
+    silently before."""
+    wd = tmp_path / "s"
+    lock_path = wd / "mushin_jobs" / "driver.lock"
+    original = _jobs._lock_driver_fd
+    calls = []
+
+    def lock(fd):
+        calls.append(fd)
+        lock_path.unlink()  # as a holder's release does
+        return original(fd)
+
+    monkeypatch.setattr(_jobs, "_lock_driver_fd", lock)
+    with pytest.warns(UserWarning, match="could not lock") as record:
+        with _jobs.driving(wd, "run()"):
+            pass
+    (warned,) = (w for w in record if "could not lock" in str(w.message))
+    assert f"each of the {_jobs._LOCK_ATTEMPTS} times" in str(warned.message)
+    assert warned.filename == __file__
+    assert len(calls) == _jobs._LOCK_ATTEMPTS
+    assert not wd.exists()
 
 
 @pytest.mark.skipif(
