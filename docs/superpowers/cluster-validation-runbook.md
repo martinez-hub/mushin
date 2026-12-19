@@ -837,13 +837,18 @@ minutes with `additional_parameters={"requeue": True}` and a config value
    checkpoint as `last_ckpt`, though its `${now:...}` value differs.
 2. Once it completes, change a config value and `resume=True`: the cell
    trains from scratch (`last_ckpt` is None).
-3. Since 0.22.2 (#563): give the config a value a resolver returns as an
-   object (register `OmegaConf.register_new_resolver("settings", lambda:
-   Settings())` at the top of the task's module, and set a field to
-   `${settings:}`), so it has no fingerprint. Kill the job once it has
-   written a checkpoint (`scancel`), then `resume=True`: the cell trains
-   from scratch, and the run warns `resume: cell ...: its config could not
-   be ..., so the checkpoint an earlier run left in its dir (...) cannot be
+3. Since 0.22.2 (#563): give the config a value a resolver builds from an
+   object, so it has no fingerprint. At the top of the task's module,
+   register `OmegaConf.register_new_resolver("settings", lambda:
+   OmegaConf.create({"s": Settings()}, flags={"allow_objects": True}))`,
+   and set a field to `${settings:}`. (A resolver that returns the bare
+   object fails each cell before its task runs, with OmegaConf's
+   `UnsupportedValueType`, since a cell's config is resolved in place, as
+   `OmegaConf.resolve` does.) Kill the job once it has written a checkpoint
+   (`scancel`), then `resume=True`: the cell trains from scratch, and its
+   job warns, in the job's log (`.submitit/<job id>/<job id>_0_log.err`,
+   not the driver's output), `resume: cell ...: its config could not be
+   ..., so the checkpoint an earlier run left in its dir (...) cannot be
    shown to be of this config and task code`. A requeue within one run
    (step 1 with this config) is still handed its checkpoint.
 
@@ -860,7 +865,8 @@ raising, from a `MultiRunMetricsWorkflow` subclass `W` with `working_dir`
 spelled through the link. Since 0.22.2, `wf.failures[0]["working_dir"]`
 and `wf.to_xarray(include_working_subdirs_as_data_var=True)
 ["working_subdir"]` name each cell's dir by its resolved path (`realpath`),
-as `wf.working_dir` and a reload (`W().load_from_dir(<the link>)`) name
-them; before, the run spelled them through the link.
+as `wf.working_dir` and a reload (`W().load_from_dir(<the link>,
+"mushin_metrics.json")`) name them; before, the run spelled them through
+the link.
 
 **Report:** the three paths, and the reload's.
