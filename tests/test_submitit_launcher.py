@@ -1905,6 +1905,32 @@ def _cells(*nums):
     return [([f"seed={n}"], "hydra.sweep.dir", n, f"job_id_for_{n}", {}) for n in nums]
 
 
+def test_each_run_of_a_job_records_itself_before_its_cells_run(monkeypatch):
+    """A job of one cell (the launcher's `__call__`) and one of several
+    (`_CellGroup`) each begin by removing the result an earlier run of the
+    job left and recording which run this is (`_begin_run`, #419), before
+    any cell runs."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit import launcher as module
+
+    fake = _Cells()
+    calls = fake.calls
+    monkeypatch.setattr(module, "_begin_run", lambda: calls.append("begin"))
+    module._CellGroup(fake)(_cells(1, 2))
+    assert calls == ["begin", 1, 2]
+    calls.clear()
+    # The plugin's `__call__`, as the launcher's class reaches it: Hydra's
+    # plugin scan executes this module again, so the plugin's module this
+    # one names may not be the one the class was built on.
+    cls = module.MushinSlurmLauncher
+    after = cls.__mro__[cls.__mro__.index(module._MushinSubmititMixin) + 1 :]
+    plugin = next(c for c in after if "__call__" in vars(c))
+    monkeypatch.setattr(plugin, "__call__", lambda self, *args: calls.append(args))
+    cls.__call__(object.__new__(cls), "a")
+    assert calls == ["begin", ("a",)]
+
+
 def test_a_jobs_cells_run_in_turn_through_the_launchers_call():
     """Every cell runs, in order, through the launcher's own `__call__`. A
     cell whose Hydra job raises outside its task, or whose return would not

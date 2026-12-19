@@ -125,7 +125,9 @@ sweep. Some details:
   `mushin.collect` does.
 - While any job of the run has not ended, `collect` raises a `RuntimeError`
   with the count of each state and writes nothing: collect again later. A
-  job each of whose tasks wrote its result has ended, whatever SLURM says.
+  job each of whose tasks wrote its result has ended, unless SLURM requeued
+  it after the run that wrote it (below): while `scontrol` shows the job
+  requeued since, it has the state shown there (`PENDING`, `RUNNING`).
   For the others it reads each job's state from `sacct`, and takes a job
   for ended once its
   state is one SLURM ends a job in (`COMPLETED`, `FAILED`, `CANCELLED`,
@@ -315,6 +317,18 @@ on until it resumes and ends, one ended by preemption that SLURM does not
 requeue fails its cell once `scontrol` says so, and a task of an array
 cancelled while it was pending, which `sacct` then lists nowhere, fails its
 cell once `scontrol` no longer holds it either.
+
+A job SLURM requeues while it runs (`scontrol requeue`, a preemption) is sent
+`SIGTERM`, which submitit's process ignores, so a job that finishes inside
+the cluster's `KillWait` still writes its result, and SLURM then runs it
+again. Each run of a job records SLURM's count of its requeues next to its
+result (`<job id>_<task>_run.txt`, after it removes the result an earlier run
+left), and a waiting driver takes a job's result only once `scontrol` shows
+the run that wrote it as the job's latest: until then it waits for the next
+run, and reads that run's result. A job SLURM requeued and then cancelled
+before it ran again keeps the result its last run wrote. Where `scontrol`
+cannot tell (not found, no answer, a job it no longer holds), the result
+file is the job's.
 
 A job of several cells (`cells_per_job`, below) goes on to its next cell
 after one raises. When the job itself ends without returning, the cells it

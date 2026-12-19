@@ -485,7 +485,9 @@ def _refuse_missing(root: Path, launches, multirun_cfg) -> None:
 def _refuse_unended(root: Path, launches, rebuilt, plugin) -> None:
     """Raise unless every job of ``launches`` has ended, writing nothing:
     `_wait` would record a cell whose job still runs as dead. A SLURM job
-    has ended once each of its tasks wrote its result or SLURM says it has
+    has ended once each of its tasks wrote its result, unless the controller
+    shows the job requeued after the run that wrote it (the launcher's
+    `_rerun_of`, #419), or once SLURM says it has
     (`_jobs.slurm_ended`: an end state in its accounting, or PREEMPTED or
     NODE_FAIL with no requeue, or, for a job its accounting does not list, an
     end state the controller shows or no listing there; submitit's own test
