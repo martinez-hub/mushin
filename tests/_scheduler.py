@@ -123,11 +123,22 @@ def launch(wd, run, cells, *, executor="slurm", folder=None, starts=None, **fiel
     )
 
 
-def job(state, folder, *, job="100", task=None, command=None, out=None, err=None):
+def job(
+    state,
+    folder,
+    *,
+    job="100",
+    task=None,
+    command=None,
+    out=None,
+    err=None,
+    restarts=0,
+):
     """One line of `scontrol --oneliner show job <job>`, as SLURM prints it,
     for a job submitit wrote under ``folder``: task ``task`` of array
     ``job`` (an index, or a range of pending tasks shown as one line), or
-    the plain job ``job`` when ``task`` is None."""
+    the plain job ``job`` when ``task`` is None, requeued ``restarts``
+    times."""
     if task is None:
         ids = [f"JobId={job}"]
         logs = f"{folder}/%j/%j_0_log"
@@ -147,6 +158,9 @@ def job(state, folder, *, job="100", task=None, command=None, out=None, err=None
         "Priority=1",
         f"JobState={state}",
         "Reason=None",
+        "Requeue=1",
+        f"Restarts={restarts}",
+        "BatchFlag=1",
         "TimeLimit=01:00:00",
         f"Command={command or folder + '/.submission_file_0f3c.sh'}",
         "WorkDir=/home/me",

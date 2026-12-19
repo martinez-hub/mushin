@@ -648,7 +648,14 @@ cover what only SLURM does.
    sleeping a minute), the next cell longer than the cluster's `KillWait`:
    the worker dies of SLURM's `SIGTERM` and the cell fails, but is not
    saved, so the job run again runs it again (`attempt` 2, `completed`) and
-   skips the cells that completed (`attempt` 1).
+   skips the cells that completed (`attempt` 1). Then again with the next
+   cell shorter than `KillWait`, so the job writes its result before SLURM
+   kills it (submitit's process ignores the `SIGTERM`): a waiting driver
+   waits for the job's next run and returns its values (the failed cell
+   `completed` in the dataset), and its log says `SLURM requeued job <id>
+   after the run that wrote its result`; the job's
+   `<job id>_<task>_run.txt` reads 1. Before 0.22.4 the driver returned at
+   once, that cell NaN, while SLURM ran the job again.
 4. **An out-of-memory kill and `scancel` part-way**: the finished cells keep
    their values, the rest fail, and a resume runs them in fewer jobs.
 5. **Process reuse on GPUs.** A torch task that fills most of a GPU, four
