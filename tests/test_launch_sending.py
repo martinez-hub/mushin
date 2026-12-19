@@ -283,6 +283,28 @@ def test_a_failed_send_removes_its_record_only_once_what_it_sent_is_known(
     assert path.exists() is not known
 
 
+def test_a_send_that_never_began_sent_nothing(slurm, tmp_path):
+    """A failure before the sending section (the executor, the sweep dir)
+    leaves `_Sent` as made: known, and empty, so the record goes."""
+    launcher, sender, _ = slurm
+    path = _record(tmp_path)
+    sent = launcher._Sent()
+    assert (sent.known, sent.jobs, sent.params) == (True, [], [])
+    sender._after_failed_send(path, sent)
+    assert not path.exists()
+
+
+def test_what_was_sent_is_not_known_from_the_start_of_the_sending_section(slurm):
+    """Inside the section a job may be sent before the submission raises,
+    as a BaseException (Ctrl-C) does, which nothing makes out."""
+    launcher, sender, _ = slurm
+    sent = launcher._Sent()
+    with pytest.raises(KeyboardInterrupt), sender._sending(None, [], sent):
+        assert not sent.known
+        raise KeyboardInterrupt
+    assert not sent.known
+
+
 # What the launcher relies on in submitit (1.5.4), pinned so that a release
 # that changes it fails here.
 
