@@ -20,6 +20,10 @@ env/
 .coverage
 htmlcov/
 
+# Claude Code: a contributor's own settings (the shared ones are
+# .claude/settings.json)
+.claude/settings.local.json
+
 # Editors / OS
 .vscode/
 .idea/

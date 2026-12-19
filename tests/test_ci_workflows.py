@@ -300,10 +300,16 @@ def _is_code(path: str) -> bool:
 def test_what_the_suite_tests_counts_as_code():
     """A PR that changes only these must run the tests of them:
     tests/test_release_script.py loads scripts/release.py (which the release
-    workflows run), tests/test_release_metadata.py reads the README's BibTeX
-    and CITATION.cff, and tests/test_dependency_floors.py reads the Makefile."""
-    scripts = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob("scripts/*"))
-    assert scripts
+    workflows run), tests/test_claude_hooks.py runs the Claude Code hooks,
+    tests/test_release_metadata.py reads the README's BibTeX and
+    CITATION.cff, and tests/test_dependency_floors.py reads the Makefile."""
+    scripts = sorted(
+        p.relative_to(ROOT).as_posix()
+        for pattern in ("scripts/*", ".claude/*", ".claude/hooks/*")
+        for p in ROOT.glob(pattern)
+        if p.is_file()
+    )
+    assert "scripts/release.py" in scripts and ".claude/settings.json" in scripts
     for path in [*scripts, "README.md", "CITATION.cff", "Makefile"]:
         assert _is_code(path), path
 

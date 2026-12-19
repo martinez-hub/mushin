@@ -98,6 +98,7 @@ manual checks. A local pass does not cover them; do not claim it does.
 | `docs/llms.txt` | The LLM-facing index of the docs site, served at <https://martinez-hub.github.io/mushin/llms.txt>. |
 | `scripts/release.py` | Prepares a release's files and prints its notes; the release workflows run it (`RELEASING.md`). |
 | `scripts/llms_full.py` | The mkdocs hook that writes `llms-full.txt` (every page but the contributing guide and the changelog, as one Markdown file) into the built site. |
+| `.claude/settings.json`, `.claude/hooks/` | Claude Code hooks for contributors (`tests/test_claude_hooks.py`): an edit to `CHANGELOG.md` or `uv.lock` is refused with what to do instead, and each Python, notebook or Markdown file Claude edits is run through `ruff format`. They run in the project's environment (`uv run --no-sync`), so `uv sync` first. |
 | `changes/` | Towncrier news fragments (see below). |
 | `paper/` | The paper source (LaTeX); built by `.github/workflows/paper-pdf.yml`. |
 
