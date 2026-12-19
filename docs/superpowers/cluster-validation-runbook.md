@@ -630,8 +630,12 @@ cover what only SLURM does.
    stale read can fail up to `cells_per_job - 1` finished cells).
 3. **Requeue.** The same with `max_num_timeout=2`, and once on a
    preemptible partition: the requeued job skips the cells it finished and
-   runs the interrupted one again (its `attempt` is 2). Also SLURM's own
-   `--requeue` after a node failure, which reruns the whole job.
+   runs the interrupted one again (its `attempt` is 2). Since 0.22.4 such a
+   job is submitted with `--requeue` (`scontrol show job <id>` reads
+   `Requeue=1`): before, a cluster whose `JobRequeue` is 0 refused
+   submitit's `scontrol requeue`, and the interrupted cell failed with
+   that command's error. Also SLURM's own `--requeue` after a node
+   failure, which reruns the whole job.
 4. **An out-of-memory kill and `scancel` part-way**: the finished cells keep
    their values, the rest fail, and a resume runs them in fewer jobs.
 5. **Process reuse on GPUs.** A torch task that fills most of a GPU, four

@@ -89,7 +89,8 @@ if _plugin_launcher is not None:
             self._cells_per_job = cells_per_job
 
         def setup(self, *, hydra_context, task_function, config):
-            """The plugin's `setup`, then the refusals of ``cells_per_job``:
+            """The plugin's `setup`, then the checks of its config (the time
+            limit, ``--requeue`` for ``max_num_timeout``, ``cells_per_job``):
             Hydra sets the launcher up before it writes anything for the
             sweep (``multirun.yaml``), and `launcher_config` and a raw
             ``hydra.launcher.cells_per_job`` override both arrive here."""
@@ -99,6 +100,7 @@ if _plugin_launcher is not None:
                 config=config,
             )
             _refuse_no_time_before_signal(self._EXECUTOR, self.params)
+            _requeue_for_timeouts(self._EXECUTOR, self.params)
             cells = self._cells_per_job
             # Not a bool: `True` is an int, but not a count anyone means.
             if isinstance(cells, bool) or not isinstance(cells, int) or cells < 1:
@@ -1355,6 +1357,50 @@ if _plugin_launcher is not None:
             "early."
         )
 
+    def _requeue_for_timeouts(executor: str, params, environ=None) -> None:
+        """Submit each SLURM job with ``--requeue`` when ``max_num_timeout``
+        asks submitit to requeue it at its time limit (#419).
+
+        submitit requeues a timed-out job with ``scontrol requeue``, which a
+        cluster whose ``JobRequeue`` is 0 refuses for a job submitted without
+        ``--requeue`` ("Requested operation is presently disabled"): the cell
+        the job was running failed with that command's error, and the job
+        went on, never requeued, until SLURM ended it. Under SLURM's default
+        (``JobRequeue=1``) a job can be requeued anyway, so the flag changes
+        nothing there. Sets ``requeue`` in ``params``'
+        ``additional_parameters`` (the launcher's own copy), unless the
+        config gives it. One that forbids the requeue (``no_requeue``, or
+        ``SBATCH_NO_REQUEUE`` in this environment, which sbatch reads over
+        the script's lines, whatever its value) is refused."""
+        environ = os.environ if environ is None else environ
+        timeouts = params.get("max_num_timeout")
+        if (
+            executor != "slurm"
+            or isinstance(timeouts, bool)
+            or not isinstance(timeouts, int)
+            or timeouts < 1
+        ):
+            return
+        extra = dict(params.get("additional_parameters") or {})
+        given = {str(key).replace("-", "_"): value for key, value in extra.items()}
+        # submitit writes `True` as a bare `--no-requeue`; any other value
+        # as `--no-requeue=<value>`, which sbatch refuses on its own.
+        if given.get("no_requeue") is True:
+            forbidden = "no_requeue=True in additional_parameters"
+        elif "SBATCH_NO_REQUEUE" in environ:
+            forbidden = "SBATCH_NO_REQUEUE in this environment"
+        else:
+            if "requeue" not in given:
+                params["additional_parameters"] = {**extra, "requeue": True}
+            return
+        raise ValueError(
+            f"max_num_timeout={timeouts} has submitit requeue a job at its "
+            f"time limit, which {forbidden} forbids: SLURM would refuse the "
+            "requeue, and the cell the job was running would fail. Drop one "
+            "of them; with max_num_timeout=0, a job at its time limit fails "
+            "the cell it was running and goes on to its next one."
+        )
+
     def _tasks_per_job(params) -> int:
         """How many tasks a launcher config gives each job: ``tasks_per_node``
         times ``nodes``, each 1 when absent or unreadable. An ``ntasks`` in
@@ -1984,10 +2030,9 @@ if _plugin_launcher is not None:
                 text = traceback.format_exc()
                 for params in cells:
                     done.setdefault(params[2], ("not run", text))
-            # Built only now: the first cell's `run_job` runs Hydra's plugin
-            # scan, which executes this module again and rebinds its classes,
-            # and cloudpickle pickles an instance of a class since rebound by
-            # value, as a class the driver's `_wait` would not know.
+            # Of classes kept the same objects across the plugin scan each
+            # cell's `run_job` runs (`_keep_first_classes`): pickled by
+            # reference, as classes the driver's `_wait` knows.
             return _GroupReturns(
                 {
                     num: value if how == "returned" else _Unreturned(how, value)
@@ -2023,6 +2068,30 @@ if _plugin_launcher is not None:
     class MushinLocalQueueConf(_plugin_config.LocalQueueConf):
         _target_: str = "hydra_plugins.mushin_submitit.launcher.MushinLocalLauncher"
         cells_per_job: int = 1
+
+    def _keep_first_classes(namespace: dict) -> None:
+        """Bind each class this module defines to the one its first
+        execution made, so its classes stay the same objects (#419).
+
+        Hydra's plugin scan executes this module again, in place, in every
+        process that runs a Hydra app or job (each job's first `run_job`
+        included), and each class statement binds a new class. cloudpickle
+        pickles an object whose class its module no longer binds by value,
+        and a job's checkpoint holds the launcher and its config, typed by a
+        queue conf above: the classes a requeued job rebuilt from that pickle
+        failed to pickle at its next checkpoint ("cannot pickle
+        'weakref.ReferenceType' object"), so a job requeued a second time
+        failed the cell it was in instead. Kept, they pickle by reference,
+        and `isinstance` holds across scans. The first classes are kept in
+        the namespace itself, which the scan executes the module in again."""
+        first = namespace.setdefault("_FIRST_CLASSES", {})
+        for name, value in list(namespace.items()):
+            if isinstance(value, type) and value.__module__ == namespace["__name__"]:
+                namespace[name] = first.setdefault(name, value)
+
+    # After every class statement, and before the configs are stored, so the
+    # store's nodes are of the classes kept.
+    _keep_first_classes(globals())
 
     ConfigStore.instance().store(
         group="hydra/launcher",

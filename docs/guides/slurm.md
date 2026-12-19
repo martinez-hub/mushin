@@ -326,6 +326,14 @@ fails the cell it was running and goes on to the next ones until SLURM ends
 it; a job that is requeued skips the cells it finished and runs the
 interrupted one again.
 
+With `max_num_timeout` above 0, submitit requeues a job at its time limit,
+and mushin submits each job with `--requeue`: a cluster whose `JobRequeue` is
+0 refuses to requeue a job submitted without it, and the job would go on as
+one that is not requeued, the cell it was running failed with `scontrol`'s
+error. A `requeue` you pass in `additional_parameters` is kept; `no_requeue`
+there, or `SBATCH_NO_REQUEUE` in the environment, contradicts
+`max_num_timeout` and is refused before anything is submitted.
+
 ## Resume, and cancel
 
 Run the same sweep again with `resume=True` and the same `working_dir`.

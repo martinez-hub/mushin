@@ -54,6 +54,87 @@ def test_hydra_finds_both_launchers_and_scans_without_a_warning(recwarn):
     assert not [w for w in recwarn if "mushin_submitit" in str(w.message)]
 
 
+# One job's life between requeues: load what the last checkpoint pickled (or
+# make the launcher, as the driver submits it, with a config typed by its
+# queue conf), run Hydra's plugin scan, as a job's first `run_job` does, and
+# pickle the checkpoint, as submitit does at the timeout signal.
+_REQUEUED_JOB = textwrap.dedent(
+    """
+    import pickle
+    import sys
+
+    import cloudpickle
+    from omegaconf import OmegaConf
+
+    import hydra_plugins.mushin_submitit.launcher as m
+
+    path, group = sys.argv[1], sys.argv[2] == "group"
+    try:
+        with open(path, "rb") as f:
+            function = pickle.load(f).function
+    except FileNotFoundError:
+        launcher = m.MushinSlurmLauncher.__new__(m.MushinSlurmLauncher)
+        launcher.__dict__.update(
+            params={"max_num_timeout": 3},
+            config=OmegaConf.create(
+                {"hydra": {"launcher": OmegaConf.structured(m.MushinSlurmQueueConf)}}
+            ),
+            _cells_per_job=2,
+        )
+        function = m._CellGroup(launcher, {0: ("raised", "x")}) if group else launcher
+    from hydra.core.plugins import Plugins
+
+    Plugins.instance()  # executes the launcher module again, in place
+    # What a driver composes its config from, of the classes kept.
+    from hydra.core.config_store import ConfigStore
+
+    for name, conf in [
+        ("mushin_submitit_slurm", m.MushinSlurmQueueConf),
+        ("mushin_submitit_local", m.MushinLocalQueueConf),
+    ]:
+        stored = ConfigStore.instance().load(f"hydra/launcher/{name}.yaml").node
+        assert OmegaConf.get_type(stored) is conf, name
+    checkpoint = function.checkpoint([("cell",)] if group else "cell")
+    data = cloudpickle.dumps(checkpoint)
+    with open(path, "wb") as f:
+        f.write(data)
+    # Nothing of the module's pickled by value: a class rebuilt from such a
+    # pickle failed to pickle again.
+    assert b"_make_skeleton_class" not in data
+    launcher = checkpoint.function.launcher if group else checkpoint.function
+    assert type(launcher) is m.MushinSlurmLauncher
+    assert launcher.params == {"max_num_timeout": 3}, vars(launcher)
+    assert OmegaConf.get_type(launcher.config.hydra.launcher) is m.MushinSlurmQueueConf
+    assert not group or checkpoint.function.done == {0: ("raised", "x")}
+    """
+)
+
+
+@pytest.mark.parametrize("group", [False, True], ids=["one-cell", "cells_per_job"])
+def test_a_job_can_be_requeued_more_than_once(tmp_path, group):
+    """Each job's first `run_job` runs Hydra's plugin scan, which executes
+    the launcher module again and rebound its classes, so a checkpoint
+    pickled the launcher's class and its config's queue conf by value; the
+    classes the requeued job rebuilt from that pickle failed to pickle at
+    its next checkpoint ("cannot pickle 'weakref.ReferenceType' object"),
+    failing the cell the job was in where it should have been requeued a
+    second time (seen on SLURM, #419). Each job runs in a process of its
+    own, as on a cluster: within one, cloudpickle hands back the class it
+    pickled, which hides the failure. Mutants caught: the classes not kept;
+    kept after the configs are stored."""
+    script = tmp_path / "job.py"
+    script.write_text(_REQUEUED_JOB)
+    submitted = tmp_path / "submitted.pkl"
+    for _ in range(3):
+        done = subprocess.run(
+            [sys.executable, str(script), str(submitted), "group" if group else ""],
+            capture_output=True,
+            text=True,
+            cwd=tmp_path,
+        )
+        assert done.returncode == 0, done.stderr
+
+
 def test_mushins_config_has_the_plugins_fields_and_only_another_target():
     """`launcher_config` and `submitit_slurm_config` keys stay valid: mushin's
     config is the plugin's, with another target, plus `cells_per_job`."""
@@ -851,6 +932,121 @@ def test_run_refuses_a_time_limit_before_anything_is_written(
             launcher_config=config,
         )
     assert not (wd / "multirun.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    ("executor", "params", "environ", "extra"),
+    [
+        # Requeued at its time limit: the job is submitted with --requeue.
+        ("slurm", {"max_num_timeout": 2}, {}, {"requeue": True}),
+        (
+            "slurm",
+            {"max_num_timeout": 1, "additional_parameters": {"qos": "low"}},
+            {},
+            {"qos": "low", "requeue": True},
+        ),
+        (
+            "slurm",
+            {"max_num_timeout": 1, "additional_parameters": None},
+            {},
+            {"requeue": True},
+        ),
+        # Not requeued at its time limit: nothing added.
+        ("slurm", {"max_num_timeout": 0}, {}, None),
+        ("slurm", {}, {}, None),
+        ("slurm", {"max_num_timeout": True}, {}, None),
+        # The local controller requeues a job itself, without SLURM.
+        ("local", {"max_num_timeout": 2}, {}, None),
+        # A requeue the config gives, in either spelling, is left as given.
+        (
+            "slurm",
+            {"max_num_timeout": 2, "additional_parameters": {"requeue": True}},
+            {},
+            {"requeue": True},
+        ),
+        (
+            "slurm",
+            {"max_num_timeout": 2, "additional_parameters": {"requeue": "x"}},
+            {},
+            {"requeue": "x"},
+        ),
+        (
+            "slurm",
+            {"max_num_timeout": 2, "additional_parameters": {"requeue": False}},
+            {},
+            {"requeue": False},
+        ),
+        # A no_requeue submitit would not write as the bare flag: sbatch's
+        # to refuse.
+        (
+            "slurm",
+            {"max_num_timeout": 2, "additional_parameters": {"no_requeue": False}},
+            {},
+            {"no_requeue": False, "requeue": True},
+        ),
+        # SBATCH_REQUEUE asks for what the flag does.
+        ("slurm", {"max_num_timeout": 2}, {"SBATCH_REQUEUE": "1"}, {"requeue": True}),
+    ],
+)
+def test_a_job_requeued_at_its_time_limit_is_submitted_requeueable(
+    executor, params, environ, extra
+):
+    """submitit requeues a timed-out job with `scontrol requeue`, which a
+    cluster whose `JobRequeue` is 0 refuses for a job submitted without
+    `--requeue`: on such a SLURM (#419), `max_num_timeout=2` failed the cell
+    a job was running at its limit with that command's error, and the job
+    was never requeued. Mutants caught: no flag added; added with
+    `max_num_timeout=0`; a given `requeue` overwritten; the config's other
+    `additional_parameters` dropped."""
+    from hydra_plugins.mushin_submitit.launcher import _requeue_for_timeouts
+
+    params = {
+        key: dict(value) if isinstance(value, dict) else value
+        for key, value in params.items()
+    }
+    before = params.get("additional_parameters")
+    _requeue_for_timeouts(executor, params, environ)
+    if extra is None:
+        assert params.get("additional_parameters") == before
+    else:
+        assert params["additional_parameters"] == extra
+
+
+@pytest.mark.parametrize(
+    ("params", "environ", "named"),
+    [
+        (
+            {"max_num_timeout": 2, "additional_parameters": {"no_requeue": True}},
+            {},
+            "no_requeue=True in additional_parameters",
+        ),
+        (
+            {"max_num_timeout": 2, "additional_parameters": {"no-requeue": True}},
+            {},
+            "no_requeue=True in additional_parameters",
+        ),
+        # sbatch takes any value of it, an empty one included, as the flag.
+        ({"max_num_timeout": 1}, {"SBATCH_NO_REQUEUE": ""}, "SBATCH_NO_REQUEUE"),
+        # The environment wins over the script's lines, a given requeue too.
+        (
+            {"max_num_timeout": 1, "additional_parameters": {"requeue": True}},
+            {"SBATCH_NO_REQUEUE": "0"},
+            "SBATCH_NO_REQUEUE",
+        ),
+    ],
+)
+def test_a_requeue_at_the_time_limit_that_slurm_is_told_to_refuse_is_refused(
+    params, environ, named
+):
+    """`no_requeue` (or `SBATCH_NO_REQUEUE`) with `max_num_timeout` above
+    0 has SLURM refuse each requeue submitit asks for, failing the cell the
+    job was running: the two contradict, and the launch is refused. Without
+    `max_num_timeout`, they are the config's own."""
+    from hydra_plugins.mushin_submitit.launcher import _requeue_for_timeouts
+
+    with pytest.raises(ValueError, match=f"max_num_timeout=.*{named}.* forbids"):
+        _requeue_for_timeouts("slurm", dict(params), environ)
+    _requeue_for_timeouts("slurm", {**params, "max_num_timeout": 0}, environ)
 
 
 THIS, OTHER = {"lr": 0.2}, {"lr": 0.1}
