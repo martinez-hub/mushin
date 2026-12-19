@@ -30,9 +30,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # Lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this package.
-    # Lightning sets no ceiling on torch, and the min-version CI job runs 2.4.0
-    # with torch at its 2.8.0 floor below.
+    # pytorch-lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this
+    # package. Lightning sets no ceiling on torch, and the min-version CI job
+    # runs 2.4.0 with torch at its 2.8.0 floor below.
     # A core dependency for this release only, as torch below is: the next
     # keeps both only in the `lightning` extra, which users can depend on now.
     "pytorch-lightning >= 2.4.0",
@@ -80,6 +80,9 @@ dependencies = [
     # floors for and test against. Every floor here that names NumPy 2 as its
     # reason follows from this choice.
     "numpy >= 2",
+    # omegaconf floor is 2.2, the lowest that the hydra-core floor above
+    # accepts (1.3.7 requires `omegaconf >= 2.2, < 2.4`): a lower floor is
+    # never installed beside it, so no CI job could test it (#120).
     "omegaconf >= 2.2",
     # mushin reads each job's hydra.yaml with PyYAML itself (on libyaml's C
     # parser when present) instead of through OmegaConf, so it declares the
@@ -112,11 +115,19 @@ dependencies = [
 # cap numpy<2, and older wheels fail its ABI ("numpy.core.multiarray failed to
 # import"). Verified by the min-version CI job (matplotlib is in the dev group).
 viz = ["matplotlib >= 3.8.4"]
+# netCDF4 1.7.0 is the first release built against NumPy 2 (its build requires
+# numpy >= 2.0.0rc1); 1.6.5 and older were built against NumPy 1.x, which
+# NumPy 2 cannot import. Verified by the min-version CI job (netCDF4 is in the
+# dev group).
 netcdf = ["netCDF4 >= 1.7.0"]
+# The MCP server builds on the mcp 2.x SDK's `mcp.server.mcpserver`; 2.0
+# removed the 1.x `mcp.server.fastmcp` it was first built on (#163). The `< 3`
+# cap guards against the next major removing a module the same way.
 # Deprecated in 0.22, with the MCP server it installs for; both go in 0.23.
 mcp = ["mcp >= 2, < 3"]
-# The Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell
-# to SLURM. Floor 1.2.0: the first release whose SLURM config takes `account`,
+# hydra-submitit-launcher, the Hydra launcher behind
+# `launcher="submitit_slurm"`, which submits each cell to SLURM.
+# Floor 1.2.0: the first release whose SLURM config takes `account`,
 # which the multi-node guide and `submitit_slurm_config` pass (1.1.6 lacks it;
 # 1.1.5 also lacks `qos` and `gres`; releases before 1.1.5 predate Hydra 1.1's
 # launcher API). tests/test_cluster.py checks those keys against the installed
@@ -127,7 +138,8 @@ slurm = ["hydra-submitit-launcher >= 1.2.0"]
 # hydra-zen, for users who build configs with it (`builds`, `make_config`).
 # mushin itself does not import it. It is also a core dependency for this
 # release only (see above), so this extra changes nothing yet; it lets users
-# depend on it ahead of the release that drops it from the core. Same floor.
+# depend on it ahead of the release that drops it from the core. Same floor,
+# 0.17.1, for the reasons given there.
 zen = ["hydra-zen >= 0.17.1"]
 # torch and PyTorch Lightning: `mushin.lightning` (HydraDDP, HydraFSDP,
 # MetricsCallback), the tuners, and the torch-format files (checkpoints and
@@ -147,7 +159,11 @@ lightning = [
 # `Study`. Kept out of the core install (whose identity is sweep -> dataset) so a
 # plain `pip install mushin-py` stays lean. torchmetrics/scipy are used ONLY here.
 # Floors: scipy 1.13 is the first NumPy-2-compatible release (lower floors are ABI-
-# incompatible, `_ARRAY_API not found`). Verified by the min-version CI job.
+# incompatible, `_ARRAY_API not found`). torchmetrics 1.0 is the first release
+# with the IoU metrics the detection battery builds (`IntersectionOverUnion`
+# and its generalized, complete and distance variants) and with an LPIPS
+# network of its own, which the image_quality battery loads (`_lpips_net`);
+# 0.11 has neither. Both batteries go in 0.23. Verified by the min-version CI job.
 eval = [
     "torchmetrics >= 1.0",
     "scipy >= 1.13",
@@ -170,7 +186,11 @@ detection = [
 ]
 # Image-quality LPIPS needs torchvision (backbone) + the lpips package; SSIM/PSNR/
 # MS-SSIM are core torchmetrics but the battery is all-or-nothing, so it requires
-# this extra as a whole. torchvision's floor is the `detection` one's.
+# this extra as a whole. torchvision's floor, 0.23.0, is the `detection` one's.
+# lpips: torchmetrics 1.0 (the `eval` floor) will not build its LPIPS metric
+# unless the lpips package is installed, though it only checks that it is (the
+# network is its own; 1.9 checks for torchvision instead). Floor 0.1.4: lpips's
+# newest release (2021), and the only one CI has installed.
 image = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
     "torchvision >= 0.23.0",
@@ -178,9 +198,11 @@ image = [
 ]
 # Audio STOI needs the pystoi package; SI-SDR/SI-SNR are core but the battery is
 # all-or-nothing. pystoi is pure Python (on numpy and scipy), so it installs
-# everywhere. PESQ is intentionally excluded: every `pesq` release (the latest
-# is 0.0.4, 2022) is source-only and needs a C compiler to install. With one it
-# builds and runs under NumPy 2; add it via a custom Task.
+# everywhere. pystoi 0.3.3 is the first release that runs on the `eval` extra's
+# scipy floor: 0.3.2 and older call `scipy.hanning`, which SciPy 1.12 removed
+# (0.3.3 calls `np.hanning`). PESQ is intentionally excluded: every `pesq`
+# release (the latest is 0.0.4, 2022) is source-only and needs a C compiler to
+# install. With one it builds and runs under NumPy 2; add it via a custom Task.
 audio = [
     "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
     "pystoi >= 0.3.3",
@@ -227,8 +249,8 @@ dev = [
     "pytest-random-order >= 1.1.1",
     "towncrier >= 23.11",
     "matplotlib >= 3.8.4",  # the `viz` extra's floor (explained there)
-    "netCDF4 >= 1.7.0",
-    "mcp >= 2, < 3",
+    "netCDF4 >= 1.7.0",  # the `netcdf` extra's floor (explained there)
+    "mcp >= 2, < 3",  # the `mcp` extra's bounds (explained there)
     # dev-only: powers examples/sklearn_sweep.py (a non-Lightning sweep demo) and
     # its test. mushin itself has no scikit-learn dependency or integration.
     # Floor is 1.4.2 — the first release compatible with NumPy 2; earlier
