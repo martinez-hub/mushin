@@ -10,6 +10,7 @@ sweeper that returns no job results is named as the cause."""
 from __future__ import annotations
 
 import json
+import re
 from collections import UserDict
 from pathlib import Path
 
@@ -86,7 +87,7 @@ def test_under_on_error_nan_a_task_that_returns_no_dict_records_failed_cells(
     """Under on_error="nan", each such cell is a failure the run reports and
     the dataset leaves empty, as for any failure of the task."""
     wf = _returning(result)()
-    with pytest.warns(UserWarning, match=r"2 run\(s\) failed"):
+    with pytest.warns(UserWarning, match=r"2 run\(s\) failed: .*; " + _NO_METRIC):
         wf.run(x=multirun([1, 2]), working_dir=tmp_path, on_error="nan")
     assert [f["combo"] for f in wf.failures] == ["x=1", "x=2"]
     assert all(
@@ -96,6 +97,95 @@ def test_under_on_error_nan_a_task_that_returns_no_dict_records_failed_cells(
     )
     assert list(wf.to_xarray().data_vars) == []
     assert _statuses(tmp_path) == {"0": "failed", "1": "failed"}
+
+
+class _FailsFrom(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x, fail_from):
+        if x >= fail_from:
+            raise RuntimeError(f"x={x} fails on purpose")
+        return {"score": float(x)}
+
+
+_NO_METRIC = re.escape(
+    "no cell reported a metric, so the dataset has no data variables."
+)
+
+
+@pytest.mark.parametrize(
+    "fail_from, said, metrics",
+    [
+        pytest.param(2, re.escape("grid cells set to NaN."), ["score"], id="some"),
+        pytest.param(0, _NO_METRIC, [], id="every"),
+    ],
+)
+def test_the_failure_warning_says_whether_any_cell_reported_a_metric(
+    tmp_path, fail_from, said, metrics
+):
+    """A failed cell's value is NaN only in a dataset that has a metric to
+    hold it. Regression (#419, T16): a sweep whose every cell failed warned
+    "grid cells set to NaN", and its dataset had no data variables, so
+    ``ds["score"]`` raised a KeyError the warning did not prepare for."""
+    wf = _FailsFrom()
+    with pytest.warns(UserWarning, match=r"run\(s\) failed: .*; " + said) as caught:
+        wf.run(
+            x=multirun([1, 2]),
+            fail_from=fail_from,
+            working_dir=tmp_path,
+            on_error="nan",
+        )
+    assert list(wf.to_xarray().data_vars) == metrics
+    assert len([w for w in caught if "run(s) failed" in str(w.message)]) == 1
+
+
+def test_a_metric_from_a_reused_cell_is_one_the_dataset_has(tmp_path):
+    """On a resume, a cell the earlier run completed gives the dataset its
+    metric, though every cell this run ran failed."""
+    with pytest.warns(UserWarning, match=r"1 run\(s\) failed"):
+        _FailsFrom().run(
+            x=multirun([1, 2]), fail_from=2, working_dir=tmp_path, on_error="nan"
+        )
+    wf = _FailsFrom()
+    with pytest.warns(
+        UserWarning, match=r"1 run\(s\) failed: .*grid cells set to NaN\."
+    ):
+        wf.run(
+            x=multirun([1, 2]),
+            fail_from=2,
+            working_dir=tmp_path,
+            on_error="nan",
+            resume=True,
+        )
+    assert list(wf.to_xarray().data_vars) == ["score"]
+
+
+@pytest.mark.parametrize(
+    "fail_from, said",
+    [
+        pytest.param(99, re.escape("their grid cells are set to NaN."), id="completed"),
+        pytest.param(0, _NO_METRIC, id="failed"),
+    ],
+)
+def test_the_skipped_warning_says_whether_any_cell_reported_a_metric(
+    tmp_path, fail_from, said
+):
+    """The same for the cells a sampled sweep leaves out: their values are
+    NaN only when the cell it ran reported a metric."""
+    wf = _FailsFrom()
+    with pytest.warns(UserWarning) as caught:
+        wf.run(
+            x=multirun([1, 2]),
+            fail_from=fail_from,
+            working_dir=tmp_path,
+            on_error="nan",
+            sample=1,
+        )
+    said_by = {str(w.message).split(" ", 2)[1]: str(w.message) for w in caught}
+    assert re.search(
+        r"^1 cell\(s\) were not run \(skipped\); " + said, said_by["cell(s)"]
+    )
+    if fail_from == 0:
+        assert re.search(r"^1 run\(s\) failed: .*; " + _NO_METRIC, said_by["run(s)"])
 
 
 def test_a_long_result_is_shortened_in_the_error(tmp_path):

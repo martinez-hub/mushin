@@ -20,7 +20,9 @@ Hydra's sweeper raises once the batch holding the failure has run, and the
 batches after it do not run (a rerun with `resume=True` runs them). Pass
 `on_error="nan"` instead and mushin returns the results: the failing cell is recorded, its grid
 position becomes `NaN`, a `UserWarning` is emitted, and every other cell
-completes normally.
+completes normally. A metric's variable exists once some cell reports it: if
+every cell fails, the dataset keeps the grid's coordinates but has no data
+variables, and the warning says so instead of "grid cells set to NaN".
 
 ```python
 from mushin import multirun
