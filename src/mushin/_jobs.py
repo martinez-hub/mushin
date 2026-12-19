@@ -21,7 +21,13 @@ once its jobs have all exited.
 or running (a driver killed mid-sweep leaves its files behind), and `run()`
 reads them to refuse a ``working_dir`` whose earlier jobs may still run
 (`refuse_live_launches`): two drivers would each submit the sweep's cells,
-and two jobs would then write one cell.
+and two jobs would then write one cell. A driver that is still running
+says so with a lock instead (`driving`): `run()` and `mushin.collect` hold
+``mushin_jobs/driver.lock`` locked from before they first read the dir
+until they return, which covers what no launch file does (before the first
+launch, between two, and while a driver records the cells of jobs that
+have all exited). The system releases it when the driver's process ends,
+so only a running driver refuses another.
 
 A run submitted with ``wait=False`` leaves its files for `mushin.collect`,
 which finishes the run once its jobs have ended: such a launch is
@@ -58,6 +64,10 @@ try:
     import fcntl
 except ImportError:  # Windows, where submitit's local executor does not run
     fcntl = None
+try:
+    import msvcrt  # Windows: the driver lock (`driving`) locks a byte instead
+except ImportError:
+    msvcrt = None
 
 log = logging.getLogger(__name__)
 
@@ -229,6 +239,7 @@ def record_launch(
     first = cells[0].num if cells else settled[0].num
     path = Path(root) / JOBS_DIR / f"{run_id}.{first}.json"
     _atomic_write_json(path, payload)
+    _note_launch(path.parent)
     return path
 
 
@@ -429,6 +440,449 @@ def _driver_waits(launch: Launch) -> bool:
         os.close(fd)
         return False
     return True
+
+
+#: The file under `JOBS_DIR` that a driver (`run()`, `mushin.collect`) holds
+#: locked for as long as it runs (`driving`).
+DRIVER_LOCK = "driver.lock"
+
+#: How often a driver tries for the lock (`_take_driver_lock`) when the file
+#: it locked was removed meanwhile by the driver that held it.
+_LOCK_ATTEMPTS = 5
+
+#: Where on Windows, which locks a byte range and refuses a read of a locked
+#: one, the driver lock is taken: past what the file holds (who holds it).
+_WINDOWS_LOCK_AT = 1 << 20
+
+
+@dataclass
+class _Driving:
+    """A driver lock this process holds: its descriptor, what holds it, and
+    whether a launch file was recorded beside it (`record_launch`), whose
+    dir then stays as it did before the lock (`_release_driver_lock`)."""
+
+    fd: int
+    who: str
+    launched: bool = False
+
+
+#: The driver locks this process holds (`driving`), by the identity of the
+#: file, ``(st_dev, st_ino)``. A second driver in this process is refused
+#: from here, without opening the file: where `flock` is emulated with
+#: POSIX locks, closing any descriptor of the file would let go of the
+#: first driver's lock.
+_DRIVING: dict[tuple[int, int], _Driving] = {}
+_DRIVING_GUARD = threading.Lock()
+
+
+def _forget_driver_locks_in_child() -> None:
+    """In a child forked while this process held driver locks (a task's
+    worker under multiprocessing's fork start method, or `os.fork`): close
+    the child's copies of their descriptors, and forget them.
+
+    A `flock` lock belongs to the open file, which a forked child shares,
+    and holds until the last descriptor of it is closed: a worker that
+    outlived its killed driver kept the dir locked, and every later run
+    refused, until the worker ended. Only closed here: unlocked, it would be
+    let go for the parent too, and its file stays the parent's to remove.
+    A child that runs a driver of the same dir is then refused by the
+    parent's lock, as another process is. Where `flock` is emulated with
+    POSIX locks, a child holds none of its parent's, and closing its copy
+    changes nothing. A child of `fork` and `exec` (`subprocess`) has no
+    copy: the descriptor is not inheritable."""
+    global _DRIVING_GUARD
+    # Another thread of the parent may have held the guard at the fork: in
+    # the child, nothing would ever release that copy.
+    _DRIVING_GUARD = threading.Lock()
+    for driving in _DRIVING.values():
+        try:
+            os.close(driving.fd)
+        except OSError:  # closed already
+            pass
+    _DRIVING.clear()
+
+
+if hasattr(os, "register_at_fork"):  # not on Windows, which does not fork
+    os.register_at_fork(after_in_child=_forget_driver_locks_in_child)
+
+
+class _DriverLock(NamedTuple):
+    fd: int
+    identity: tuple[int, int]
+    path: Path
+    # The dirs taking it made (the lock's own, the working dir, ...),
+    # deepest first: removed with it while empty.
+    made: tuple[Path, ...]
+
+
+def driving(working_dir, who: str) -> _Driver:
+    """Hold the driver lock of ``working_dir`` (`DRIVER_LOCK`) while the
+    body runs, a driver that writes the cells of the sweep there: ``who``
+    (`run()`, or `mushin.collect`). Raise a ValueError when another driver
+    holds it.
+
+    Two drivers on one sweep each write the cells they find unfinished, so
+    two jobs, or a job and a driver recording a dead job's cell, write one
+    cell. A driver's launch files (`refuse_live_launches`) say so only while
+    it waits on a launch's jobs that still run: not before its first launch
+    is recorded, between two launches (a sweeper that launches in batches),
+    nor while it records the cells of jobs that have all exited, which a
+    driver does for a dead job only once submitit stops waiting for its
+    result. The lock holds for the whole run. The system releases it when
+    the driver's process ends, however it ends (SIGKILL included), so a
+    killed driver never holds it: its launch files, if any, then tell
+    whether its jobs still run.
+
+    The lock's file, and the dirs taking it made, are removed as it is
+    released (the dirs while empty): a sweep dir holds no more than it did
+    before the lock, and a run refused before its launch leaves none.
+
+    In a sweep dir that users share, each user's driver locks the file
+    another's made, opened to read where it cannot write it (`_open_lock`).
+
+    Where the lock cannot be taken, the driver runs without it, as before
+    the lock, guarded by the launch files alone: it warns that it does on a
+    filesystem that refuses the lock, or whose lock server does not answer
+    within `_LOCK_TIMEOUT_S`, and where the lock's file is there but
+    cannot be opened, even to read. Not where the lock's file cannot be
+    made (a dir that cannot be written): the run then fails as it writes
+    the dir, with the error that says why."""
+    return _Driver(Path(working_dir) / JOBS_DIR / DRIVER_LOCK, who)
+
+
+class _Driver:
+    """`driving`'s context manager. A class, not a generator under
+    `contextlib.contextmanager`, so that no frame outside mushin lies
+    between its warning (`_warn_unlocked`) and the line of the driver
+    that took the lock."""
+
+    def __init__(self, lock: Path, who: str) -> None:
+        self._lock, self._who = lock, who
+        self._held: _DriverLock | None = None
+
+    def __enter__(self) -> None:
+        self._held = _take_driver_lock(self._lock, self._who)
+
+    def __exit__(self, *exc_info) -> None:
+        held, self._held = self._held, None
+        if held is not None:
+            _release_driver_lock(held)
+
+
+def _take_driver_lock(lock: Path, who: str) -> _DriverLock | None:
+    """The driver lock ``lock``, taken for ``who``; None where it cannot be
+    taken (`driving`), with a warning where the filesystem would not lock
+    it. Raises a ValueError when another driver holds it."""
+    if fcntl is None and msvcrt is None:
+        return None
+    # The dirs an attempt made, deepest first. One that finds them all
+    # there (an earlier attempt made them) has made them still: the longer
+    # chain holds the shorter.
+    made: tuple[Path, ...] = ()
+    with _DRIVING_GUARD:
+        for _ in range(_LOCK_ATTEMPTS):
+            try:
+                info = os.stat(lock)
+            except OSError:
+                pass  # made below
+            else:
+                mine = _DRIVING.get((info.st_dev, info.st_ino))
+                if mine is not None:
+                    _refuse_driven(lock, f"{mine.who}, in this process")
+            missing = _missing_dirs(lock.parent)
+            made = missing if len(missing) > len(made) else made
+            try:
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                fd, created, writable = _open_lock(lock)
+            except FileNotFoundError:
+                continue  # a driver letting go of it removed its dir meanwhile
+            except _LockUnopenable as exc:
+                _remove_dirs(made)
+                _warn_unlocked(lock, f"its file cannot be opened: {exc.__cause__!r}")
+                return None
+            except OSError as exc:
+                log.debug(f"mushin could not make the driver lock {lock} ({exc!r})")
+                _remove_dirs(made)
+                return None
+            try:
+                got = _lock_driver_fd(fd)
+            except BaseException as exc:  # Ctrl-C included: nothing is left held
+                _forget_lock_file(lock, created)
+                _remove_dirs(made)
+                if not isinstance(exc, OSError):
+                    raise
+                # A filesystem without locks (ENOLCK where an NFS mount has
+                # no lock daemon, EOPNOTSUPP), or a refusal of another kind:
+                # EBADF where an NFS client emulates `flock` with POSIX
+                # locks, which lock no file opened only to read.
+                why = f"the filesystem refused: {exc!r}"
+                if not writable:
+                    why += ", on the file opened only to read (another user's)"
+                _warn_unlocked(lock, why)
+                return None
+            if got is None:
+                _forget_lock_file(lock, created)
+                _remove_dirs(made)
+                _warn_unlocked(
+                    lock,
+                    f"its filesystem's lock server did not answer within "
+                    f"{_LOCK_TIMEOUT_S} s",
+                )
+                return None
+            if got is False:
+                _refuse_driven(lock, _holder(lock))
+            opened = os.fstat(fd)
+            identity = (opened.st_dev, opened.st_ino)
+            try:
+                now = os.stat(lock)
+            except OSError:
+                now = None
+            if now is None or (now.st_dev, now.st_ino) != identity:
+                # The driver that held it removed it as it let go: the file
+                # this one opened before then is no longer the dir's lock.
+                _unlock_and_close(fd)
+                continue
+            if not writable:
+                # Another user's file, opened only to read (`_open_lock`),
+                # and now held: no driver holds it. Its driver ended without
+                # removing it (killed), or made it and has yet to lock it,
+                # and then finds it is no longer the dir's lock, as after a
+                # release. It names the driver that held it last, and this
+                # one cannot write its own name there: removed, as a holder
+                # letting go removes it, and taken again on a file this
+                # driver makes. Where the dir refuses that (its sticky bit;
+                # Windows, which removes no open file), held as it is: it
+                # excludes all the same, and a driver it refuses reads the
+                # name of the driver that held it last.
+                try:
+                    lock.unlink()
+                except OSError as exc:
+                    log.debug(f"mushin could not replace the driver lock ({exc!r})")
+                else:
+                    _unlock_and_close(fd)
+                    continue
+            held = _DriverLock(fd, identity, lock, made)
+            _DRIVING[identity] = _Driving(fd, who)
+            break
+        else:
+            _remove_dirs(made)
+            _warn_unlocked(
+                lock,
+                f"its file was replaced each of the {_LOCK_ATTEMPTS} times "
+                "this driver locked it",
+            )
+            return None
+    _write_holder(fd, who)
+    return held
+
+
+class _LockFile(NamedTuple):
+    fd: int
+    #: The call made the file.
+    created: bool
+    #: Open to write, so that its holder can say who it is (`_write_holder`).
+    writable: bool
+
+
+class _LockUnopenable(Exception):
+    """The driver lock's file is there, and cannot be opened even to read:
+    the OSError that says why is its ``__cause__``."""
+
+
+def _open_lock(lock: Path) -> _LockFile:
+    """A descriptor of the driver lock's file ``lock``, made if missing.
+
+    It is made with the mode the umask leaves of ``0o666``, as the cells
+    and launch files a driver writes beside it are: in a sweep dir that
+    users share through a group (a umask of ``002``), a driver opens the
+    file another user's driver made, to lock it and say who holds it. A
+    file this driver cannot write (another user's, made under a umask of
+    ``022``) is opened to read, and locked all the same: a lock on it
+    excludes as one on a file opened to write does (`_take_driver_lock`).
+    Its lock was lost before: with the file made ``0o644``, a driver of
+    another user failed to open it, and ran without the lock, silently,
+    while the first driver held it.
+
+    Raises FileNotFoundError when a driver letting go of it removed it
+    meanwhile, and `_LockUnopenable` when it is there but cannot be opened
+    at all: whether another driver holds it then cannot be told."""
+    try:
+        return _LockFile(
+            os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True, True
+        )
+    except FileExistsError:
+        pass
+    try:
+        return _LockFile(os.open(lock, os.O_RDWR), False, True)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        pass  # another user's file, or one on a filesystem mounted read-only
+    try:
+        return _LockFile(os.open(lock, os.O_RDONLY), False, False)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise _LockUnopenable from exc
+
+
+def _forget_lock_file(lock: Path, created: bool) -> None:
+    """Remove the driver lock's file ``lock`` that a driver made and could
+    not lock (its descriptor closed): it holds nothing. One it found there
+    is another driver's, which may hold it."""
+    if created:
+        try:
+            lock.unlink()
+        except OSError as exc:  # left in place, unlocked, it says nothing
+            log.debug(f"mushin could not remove the driver lock {lock} ({exc!r})")
+
+
+def _warn_unlocked(lock: Path, why: str) -> None:
+    """Warn that a driver runs without the driver lock ``lock``: at the
+    caller's line (`run()`, `mushin.collect` and the workflow's ``collect``
+    reach it at different depths), and only logged where warnings are
+    errors, since the driver runs on regardless."""
+    from ._console import warn_best_effort
+
+    warn_best_effort(
+        f"mushin could not lock {str(lock)!r} ({why}), so it cannot tell "
+        f"whether another driver is running in {str(lock.parent.parent)!r}, "
+        "and runs anyway. If one is, both write the same cells.",
+        stacklevel=None,
+    )
+
+
+def _missing_dirs(path: Path) -> tuple[Path, ...]:
+    """``path`` and its parents that do not exist, deepest first."""
+    missing = []
+    while not path.exists() and path.parent != path:
+        missing.append(path)
+        path = path.parent
+    return tuple(missing)
+
+
+def _remove_dirs(dirs: Iterable[Path]) -> None:
+    """Remove ``dirs``, deepest first, while each is empty."""
+    for d in dirs:
+        try:
+            d.rmdir()
+        except OSError:  # not empty (a cell, a launch file), or gone
+            return
+
+
+def _lock_driver_fd(fd: int) -> bool | None:
+    """Take an exclusive lock on ``fd`` without waiting for it: True once
+    held, False when another holds it, None when the lock server did not
+    answer. Unless held, ``fd`` is closed (`_flock_within`)."""
+    if fcntl is not None:
+        return _flock_within(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        os.lseek(fd, _WINDOWS_LOCK_AT, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        os.close(fd)
+        # Held by another process: Windows says it is locked, or that it
+        # violates a lock.
+        if exc.errno in (13, 36):  # EACCES, EDEADLOCK
+            return False
+        raise
+    return True
+
+
+def _unlock_and_close(fd: int) -> None:
+    """Let go of the driver lock ``fd`` holds, and close it."""
+    if fcntl is None:
+        try:
+            os.lseek(fd, _WINDOWS_LOCK_AT, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError as exc:  # closing the file releases it all the same
+            log.debug(f"mushin could not unlock a driver lock ({exc!r})")
+    os.close(fd)
+
+
+def _release_driver_lock(held: _DriverLock) -> None:
+    """Let go of a driver lock this process holds, and remove its file and
+    the dirs taking it made, while empty.
+
+    The file goes while still locked, where the system allows that (not on
+    Windows while another process has it open): a driver that opens the
+    path later makes a new file, and one that opened this one, and then
+    locks it, finds it is no longer the dir's lock (`_take_driver_lock`)."""
+    with _DRIVING_GUARD:
+        driving = _DRIVING.pop(held.identity, None)
+        if driving is None:
+            # A child forked while its parent held the lock, leaving the
+            # parent's `with` (`_forget_driver_locks_in_child`): its copy of
+            # the descriptor is closed, the number perhaps another file's
+            # since, and the lock and its file are the parent's.
+            return
+        try:
+            os.ftruncate(held.fd, 0)  # where it stays (Windows), no stale holder
+        except OSError:
+            pass
+        if fcntl is not None:
+            try:
+                held.path.unlink()
+            except OSError as exc:  # left in place, unlocked, it says nothing
+                log.debug(f"mushin could not remove the driver lock ({exc!r})")
+            _unlock_and_close(held.fd)
+        else:
+            _unlock_and_close(held.fd)
+            try:
+                held.path.unlink()
+            except OSError:  # another process has it open: it stays
+                pass
+        if not driving.launched:
+            # Once a launch was recorded there, its dir stays, empty, as a
+            # submitit launcher always left it.
+            _remove_dirs(held.made)
+
+
+def _note_launch(jobs_dir: Path) -> None:
+    """Note, on the driver lock this process holds in ``jobs_dir``, if any,
+    that a launch file was recorded there (`_Driving.launched`)."""
+    try:
+        info = os.stat(jobs_dir / DRIVER_LOCK)
+    except OSError:
+        return
+    with _DRIVING_GUARD:
+        driving = _DRIVING.get((info.st_dev, info.st_ino))
+        if driving is not None:
+            driving.launched = True
+
+
+def _write_holder(fd: int, who: str) -> None:
+    """Say in the driver lock who holds it, for the message of a driver it
+    refuses: ``who``, this process's id and its host."""
+    import socket  # here, not at the top: the module stays cheap to import
+
+    line = f"{who}, process {os.getpid()} on host {socket.gethostname()}\n"
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, line.encode("utf-8", "backslashreplace"))
+    except OSError as exc:  # the refusal then names no holder
+        log.debug(f"mushin could not say who holds a driver lock ({exc!r})")
+
+
+def _holder(lock: Path) -> str:
+    """Who holds the driver lock ``lock``, as its holder wrote it."""
+    try:
+        text = lock.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        text = ""
+    return text.splitlines()[0] if text else "a driver that did not say which"
+
+
+def _refuse_driven(lock: Path, holder: str) -> None:
+    where = str(lock.parent.parent)
+    raise ValueError(
+        f"mushin: another driver is running in working_dir {where!r} "
+        f"({holder}), and two drivers on one sweep would write the same cells. "
+        "Wait for it to return, or stop it, then run again: `resume=True` "
+        "reuses the cells it completed. It holds a lock the system releases "
+        "when its process ends."
+    )
 
 
 def read_launches(root) -> tuple[list[Launch], list[Path]]:
@@ -1309,12 +1763,14 @@ def refuse_live_launches(working_dir) -> list[Path]:
       wrote, with none, while it runs submitit's local controller on the
       launch's folder.
 
-    Where the jobs cannot be checked at all (no scontrol here, or a local
-    launch of another host, or of another pid namespace on this one, in
-    which its pids name other processes), the run warns and goes ahead:
-    the check is a net for the likely mistake, not a lock, and refusing
-    would block every run on a machine without SLURM whose dir once ran
-    there. Not for a run submitted with ``wait=False`` and not yet
+    A driver still running holds the dir's driver lock (`driving`), which
+    refuses the run before this check: these files speak for a driver that
+    is gone (killed mid-sweep, or returned with ``wait=False``), whose jobs
+    may run on. Where the jobs cannot be checked at all (no scontrol here,
+    or a local launch of another host, or of another pid namespace on this
+    one, in which its pids name other processes), the run warns and goes
+    ahead: refusing would block every run on a machine without SLURM whose
+    dir once ran there. Not for a run submitted with ``wait=False`` and not yet
     collected (a detached launch): going ahead would replace its
     multirun.yaml, and `mushin.collect` could no longer find it, so the run
     is refused with a RuntimeError. Each message names the launch file to

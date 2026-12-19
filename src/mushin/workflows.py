@@ -7960,7 +7960,12 @@ class BaseWorkflow:
             (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
             parameter or config group, ``${hydra:overrides.task}``), or that
             cannot be resolved, raises a ``ValueError`` before anything is
-            written; per-cell naming is ``hydra.sweep.subdir``'s. A run refuses a ``working_dir`` whose
+            written; per-cell naming is ``hydra.sweep.subdir``'s. A run
+            refuses, with a ``ValueError``, a ``working_dir`` another
+            ``run()`` or `mushin.collect` is running in, from any process:
+            it holds a lock there (``mushin_jobs/driver.lock``) until it
+            returns, which the system releases when its process ends. And
+            it refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when
@@ -9474,249 +9479,265 @@ class BaseWorkflow:
             echo(_format_dry_run(summary))
             return summary
 
-        # Two drivers on one sweep: refuse a working_dir whose earlier jobs,
-        # submitted by mushin's submitit launchers, may still be queued or
-        # running, whatever launcher this run uses (#345). Each driver would
-        # submit the cells it finds unfinished, and two jobs would write one
-        # cell. Before anything is written, and after every check that needs
-        # no scheduler. The launches it found over are removed once this
-        # run's own launch has returned.
-        _over_launches = []
-        if working_dir is not None:
-            from ._jobs import refuse_live_launches
-
-            _over_launches = refuse_live_launches(str(working_dir))
-
-        if task_fn_wrapper is None:
-            task_fn_wrapper = _identity
-
-        if pre_task_fn_wrapper is None:
-            pre_task_fn_wrapper = _identity
-
-        # Swept dimension names for the per-cell combo: from the full parse,
-        # `hydra.*` keys included (unlike `_grid`, which drops them).
-        _swept_names = tuple(k for k, v in parsed.items() if isinstance(v, multirun))
-        # BaseWorkflow (no sanitizer) records an empty combo, as before.
-        _runner_swept = (
-            _swept_names if hasattr(self, "_sanitize_coordinate_for_xarray") else ()
-        )
-
         from ._provenance import capture_base
 
         # The git state of the work tree holding the sweep's own code: the
         # task, the code a Study trains, else the workflow class, the first
         # defined in the project's files; else of the working directory.
+        # Before the driver lock, whose file would read as an untracked one
+        # in a working_dir inside that tree, and the sweep as run from a
+        # dirty tree.
         _base_provenance = capture_base(
             (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
         )
 
-        # Kill-durable resume state (only when resuming) — built here so the
-        # runner can hold it. Slimmed to the completed {combo_key: dir} map:
-        # out-of-process launchers pickle the runner to EVERY worker, so
-        # shipping the full N-cell manifest would cost O(N^2) serialized bytes
-        # across an N-cell sweep.
-        _prior_manifest = None
-        if resume:
-            _prior_manifest = _PriorCells.for_resume(
-                # The dir Hydra writes to, not the text of an interpolation
-                # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410):
-                # `working_dir` holds what it resolved to (above).
-                Path(working_dir).resolve(),
-                list(_swept_names),
-            )
-            # A resume whose grid shape differs from the prior sweep (an axis
-            # added or removed) cannot reuse the old cells — their combo keys
-            # no longer correspond. Warn once so the full re-run isn't a
-            # surprise (the per-cell lookup already refuses the mismatched
-            # cells; this is the user-facing signal).
-            if _prior_manifest.completed and set(_prior_manifest.params) != set(
-                _swept_names
-            ):
-                import warnings
+        # Two drivers on one sweep: each would submit the cells it finds
+        # unfinished, and two jobs would write one cell. Refuse a working_dir
+        # another driver is running in, whatever launcher either uses: it
+        # holds the dir's driver lock for as long as it runs, which this run
+        # now takes until it returns. Then refuse one whose earlier jobs,
+        # submitted by mushin's submitit launchers, may still be queued or
+        # running (#345): a driver killed mid-sweep holds no lock, but its
+        # jobs run on. Before anything else is written, and after every
+        # check that needs no scheduler. The launches found over are removed
+        # once this run's own launch has returned.
+        from ._jobs import driving, refuse_live_launches
 
-                warnings.warn(
-                    f"resume: the sweep grid changed (was over "
-                    f"{sorted(_prior_manifest.params)}, now over "
-                    f"{sorted(_swept_names)}); prior cells cannot be reused and "
-                    "the full grid will be re-run.",
-                    UserWarning,
-                    stacklevel=2,
+        with (
+            contextlib.nullcontext()
+            if working_dir is None
+            else driving(str(working_dir), "run()")
+        ):
+            _over_launches = []
+            if working_dir is not None:
+                _over_launches = refuse_live_launches(str(working_dir))
+
+            if task_fn_wrapper is None:
+                task_fn_wrapper = _identity
+
+            if pre_task_fn_wrapper is None:
+                pre_task_fn_wrapper = _identity
+
+            # Swept dimension names for the per-cell combo: from the full parse,
+            # `hydra.*` keys included (unlike `_grid`, which drops them).
+            _swept_names = tuple(
+                k for k, v in parsed.items() if isinstance(v, multirun)
+            )
+            # BaseWorkflow (no sanitizer) records an empty combo, as before.
+            _runner_swept = (
+                _swept_names if hasattr(self, "_sanitize_coordinate_for_xarray") else ()
+            )
+
+            # Kill-durable resume state (only when resuming) — built here so the
+            # runner can hold it. Slimmed to the completed {combo_key: dir} map:
+            # out-of-process launchers pickle the runner to EVERY worker, so
+            # shipping the full N-cell manifest would cost O(N^2) serialized bytes
+            # across an N-cell sweep.
+            _prior_manifest = None
+            if resume:
+                _prior_manifest = _PriorCells.for_resume(
+                    # The dir Hydra writes to, not the text of an interpolation
+                    # (`${oc.env:SWEEP_ROOT}`), or a resume found no cells (#410):
+                    # `working_dir` holds what it resolved to (above).
+                    Path(working_dir).resolve(),
+                    list(_swept_names),
                 )
+                # A resume whose grid shape differs from the prior sweep (an axis
+                # added or removed) cannot reuse the old cells — their combo keys
+                # no longer correspond. Warn once so the full re-run isn't a
+                # surprise (the per-cell lookup already refuses the mismatched
+                # cells; this is the user-facing signal).
+                if _prior_manifest.completed and set(_prior_manifest.params) != set(
+                    _swept_names
+                ):
+                    import warnings
 
-        from ._resume import (
-            code_fingerprint,
-            driver_script_entries,
-            partial_task_cacheable,
-        )
+                    warnings.warn(
+                        f"resume: the sweep grid changed (was over "
+                        f"{sorted(_prior_manifest.params)}, now over "
+                        f"{sorted(_swept_names)}); prior cells cannot be reused and "
+                        "the full grid will be re-run.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
-        # Grid subsampling: pick a deterministic random subset of the job indices
-        # 0..num_cells-1. Seeding on (num_cells, sample, sample_seed) makes the
-        # selection reproducible (`resume` refuses `sample`), and the runner
-        # skips any cell whose job.num is not selected. `sample >= num_cells`
-        # runs the whole grid (nothing to subsample).
-        sampled_indices = None
-        if sample is not None and sample < num_cells:
-            import random as _random
-
-            _rng = _random.Random(f"{num_cells}:{sample}:{sample_seed}")
-            sampled_indices = frozenset(_rng.sample(range(num_cells), sample))
-
-        _task_fn, _wants_resume = _prepare_task(self.task)
-        _code_roots = (self.task, *getattr(self, "_mushin_code_roots", ()))
-        _wrapped_task = task_fn_wrapper(_task_fn)
-        # Whether each job's config holds the values its task ran with: a
-        # wrapper that resolves it in place first (`zen`'s default) leaves
-        # them there; a raw task may change it (`_resolved_by_jobs`, #392).
-        self._task_resolves = zen_resolves(_wrapped_task)
-        # The run's notes and tags, resolved now for collect to record, as
-        # `jobs_post_process` would resolve them once the jobs end (#345).
-        _lineage = None
-        lineage_of = getattr(self, "_lineage_of", None)
-        if detach and lineage_of is not None:
-            _notes, _tags = lineage_of(Path(working_dir))
-            _lineage = {"notes": _notes, "tags": list(_tags or [])}
-        task_call = _TaskRunner(
-            task=_wrapped_task,
-            pre_task=pre_task_fn_wrapper(_signed(self.pre_task)),
-            swept_names=_runner_swept,
-            base_provenance=_base_provenance,
-            on_error=on_error,
-            inject_resume=_wants_resume,
-            prior_manifest=_prior_manifest,
-            # The task's source, through decorators and partials, and the
-            # arguments a partial binds (`code_identity`): a resume after
-            # changing them re-runs its cells. What it cannot cover is
-            # warned about only where it matters: on a resume, or with
-            # cache_dir.
-            code_hash=code_fingerprint(
-                self.task, resume=resume, caching=bool(cache_dir)
-            ),
-            max_total_seconds=max_total_seconds,
-            sampled_indices=sampled_indices,
-            cache_dir=cache_dir,
-            # Further roots a subclass names (Study's training functions,
-            # which its task calls but does not import), and pre_task: the
-            # project files their modules import are recorded like the task's.
-            code_roots=_code_roots,
-            code_body_roots=(self.pre_task,),
-            cache_ok=partial_task_cacheable(self.task),
-            script_entries=driver_script_entries((*_code_roots, self.pre_task)),
-            detached=detach,
-            lineage=_lineage,
-            returns_metrics=self._task_returns_metrics,
-        )
-
-        self._capture_env = capture_env
-
-        # Reset memoized override caches and loaded-from-disk state so a SECOND
-        # run() on the same instance keys its grid on this sweep, not the
-        # previous one (mirrors the reset in `load_from_dir` for reused loader
-        # objects). Deliberately placed HERE — after every validation raise and
-        # the dry_run early-return — so a preview or a rejected call on a
-        # loaded workflow does not wipe state its next to_xarray() needs.
-        self._multirun_task_overrides = {}
-        self._interpolated_cells = None
-        self._interpolated_records = {}
-        self._interpolated_decision = None
-        self._target_dir_multirun_overrides = None
-        self._loaded_job_choices = None
-        self._job_metrics_by_index = None
-        self._job_keys_by_index = None
-        self._awaiting_collect = False
-
-        # Run a Multirun over epsilons
-        try:
-            jobs = launch(
-                self.eval_task_cfg,
-                task_call,
-                # Each job's hydra.yaml names this run, as its status records
-                # do, so a reload can tell a record an earlier run left in a
-                # reused dir (#355). Quoted: an id such as 1e5... must not
-                # read as a number.
-                overrides=[
-                    *_route_to_mushin_launchers(launch_overrides),
-                    f"++hydra.job.mushin_run_id='{task_call.run_id}'",
-                ],
-                version_base=version_base,
-                to_dictconfig=to_dictconfig,
-                config_name=config_name,
-                job_name=job_name,
-                with_log_configuration=with_log_configuration,
-                # Two cells in one dir, or one outside the sweep's: refused
-                # once the sweep's config is composed, before any job runs.
-                check_dirs=_refuse_cells_sharing_a_dir,
+            from ._resume import (
+                code_fingerprint,
+                driver_script_entries,
+                partial_task_cacheable,
             )
-        except Exception as e:
-            amended = _with_launcher_hint(e, launcher)
-            if amended is not None:
-                raise amended from e
-            raise
 
-        # This run's launch returned: it has superseded the earlier runs'
-        # launches found over, whose files nothing else would remove (every
-        # later run would ask about them again). Not when the launch raised:
-        # this run then left its cells to a later one.
-        if _over_launches:
-            from ._jobs import forget_launch
+            # Grid subsampling: pick a deterministic random subset of the job indices
+            # 0..num_cells-1. Seeding on (num_cells, sample, sample_seed) makes the
+            # selection reproducible (`resume` refuses `sample`), and the runner
+            # skips any cell whose job.num is not selected. `sample >= num_cells`
+            # runs the whole grid (nothing to subsample).
+            sampled_indices = None
+            if sample is not None and sample < num_cells:
+                import random as _random
 
-            for path in _over_launches:
-                forget_launch(path)
+                _rng = _random.Random(f"{num_cells}:{sample}:{sample_seed}")
+                sampled_indices = frozenset(_rng.sample(range(num_cells), sample))
 
-        summary = None  # what `wait=False` returns
-        if isinstance(jobs, list):
-            # Hydra returns a list of per-batch job lists (one batch for the
-            # basic sweeper, several when a sweeper/launcher batches — e.g.
-            # `hydra.sweeper.max_batch_size`). Flatten to a single JobReturn
-            # list; the old `len == 1` special case silently mishandled the
-            # multi-batch shape (AssertionError after all jobs had run).
-            flat = []
-            for batch in jobs:
-                flat.extend(batch) if isinstance(batch, list) else flat.append(batch)
-            jobs = flat
+            _task_fn, _wants_resume = _prepare_task(self.task)
+            _code_roots = (self.task, *getattr(self, "_mushin_code_roots", ()))
+            _wrapped_task = task_fn_wrapper(_task_fn)
+            # Whether each job's config holds the values its task ran with: a
+            # wrapper that resolves it in place first (`zen`'s default) leaves
+            # them there; a raw task may change it (`_resolved_by_jobs`, #392).
+            self._task_resolves = zen_resolves(_wrapped_task)
+            # The run's notes and tags, resolved now for collect to record, as
+            # `jobs_post_process` would resolve them once the jobs end (#345).
+            _lineage = None
+            lineage_of = getattr(self, "_lineage_of", None)
+            if detach and lineage_of is not None:
+                _notes, _tags = lineage_of(Path(working_dir))
+                _lineage = {"notes": _notes, "tags": list(_tags or [])}
+            task_call = _TaskRunner(
+                task=_wrapped_task,
+                pre_task=pre_task_fn_wrapper(_signed(self.pre_task)),
+                swept_names=_runner_swept,
+                base_provenance=_base_provenance,
+                on_error=on_error,
+                inject_resume=_wants_resume,
+                prior_manifest=_prior_manifest,
+                # The task's source, through decorators and partials, and the
+                # arguments a partial binds (`code_identity`): a resume after
+                # changing them re-runs its cells. What it cannot cover is
+                # warned about only where it matters: on a resume, or with
+                # cache_dir.
+                code_hash=code_fingerprint(
+                    self.task, resume=resume, caching=bool(cache_dir)
+                ),
+                max_total_seconds=max_total_seconds,
+                sampled_indices=sampled_indices,
+                cache_dir=cache_dir,
+                # Further roots a subclass names (Study's training functions,
+                # which its task calls but does not import), and pre_task: the
+                # project files their modules import are recorded like the task's.
+                code_roots=_code_roots,
+                code_body_roots=(self.pre_task,),
+                cache_ok=partial_task_cacheable(self.task),
+                script_entries=driver_script_entries((*_code_roots, self.pre_task)),
+                detached=detach,
+                lineage=_lineage,
+                returns_metrics=self._task_returns_metrics,
+            )
+
+            self._capture_env = capture_env
+
+            # Reset memoized override caches and loaded-from-disk state so a SECOND
+            # run() on the same instance keys its grid on this sweep, not the
+            # previous one (mirrors the reset in `load_from_dir` for reused loader
+            # objects). Deliberately placed HERE — after every validation raise and
+            # the dry_run early-return — so a preview or a rejected call on a
+            # loaded workflow does not wipe state its next to_xarray() needs.
+            self._multirun_task_overrides = {}
+            self._interpolated_cells = None
+            self._interpolated_records = {}
+            self._interpolated_decision = None
+            self._target_dir_multirun_overrides = None
+            self._loaded_job_choices = None
+            self._job_metrics_by_index = None
+            self._job_keys_by_index = None
+            self._awaiting_collect = False
+
+            # Run a Multirun over epsilons
+            try:
+                jobs = launch(
+                    self.eval_task_cfg,
+                    task_call,
+                    # Each job's hydra.yaml names this run, as its status records
+                    # do, so a reload can tell a record an earlier run left in a
+                    # reused dir (#355). Quoted: an id such as 1e5... must not
+                    # read as a number.
+                    overrides=[
+                        *_route_to_mushin_launchers(launch_overrides),
+                        f"++hydra.job.mushin_run_id='{task_call.run_id}'",
+                    ],
+                    version_base=version_base,
+                    to_dictconfig=to_dictconfig,
+                    config_name=config_name,
+                    job_name=job_name,
+                    with_log_configuration=with_log_configuration,
+                    # Two cells in one dir, or one outside the sweep's: refused
+                    # once the sweep's config is composed, before any job runs.
+                    check_dirs=_refuse_cells_sharing_a_dir,
+                )
+            except Exception as e:
+                amended = _with_launcher_hint(e, launcher)
+                if amended is not None:
+                    raise amended from e
+                raise
+
+            # This run's launch returned: it has superseded the earlier runs'
+            # launches found over, whose files nothing else would remove (every
+            # later run would ask about them again). Not when the launch raised:
+            # this run then left its cells to a later one.
+            if _over_launches:
+                from ._jobs import forget_launch
+
+                for path in _over_launches:
+                    forget_launch(path)
+
+            summary = None  # what `wait=False` returns
+            if isinstance(jobs, list):
+                # Hydra returns a list of per-batch job lists (one batch for the
+                # basic sweeper, several when a sweeper/launcher batches — e.g.
+                # `hydra.sweeper.max_batch_size`). Flatten to a single JobReturn
+                # list; the old `len == 1` special case silently mishandled the
+                # multi-batch shape (AssertionError after all jobs had run).
+                flat = []
+                for batch in jobs:
+                    if isinstance(batch, list):
+                        flat.extend(batch)
+                    else:
+                        flat.append(batch)
+                jobs = flat
+                if detach:
+                    pending = [
+                        job_return_value(j)
+                        for j in jobs
+                        if isinstance(job_return_value(j), _Pending)
+                    ]
+                    summary = self._detached_summary(working_dir, task_call, pending)
+                    if pending:
+                        # The jobs run on: their launch files stay for collect,
+                        # and so does the budget start they read. The run is in
+                        # the state of a waited run whose driver stopped
+                        # mid-wait, which `show`, `cancel` and resume read.
+                        if capture_env:
+                            # The environment is this driver's either way.
+                            _capture_env_snapshot(self.working_dir)
+                        return summary
+                if all(isinstance(j, JobReturn) for j in jobs):
+                    # ensure jobs are always sorted by job-num. Results of another
+                    # kind, from a sweeper of another kind, go to
+                    # `jobs_post_process` as they came: a BaseWorkflow subclass's
+                    # reads them, and a MultiRunMetricsWorkflow's refuses them.
+                    _job_nums = [j.hydra_cfg.hydra.job.num for j in jobs]
+                    jobs = _sort_x_by_k(jobs, _job_nums)
+
+            # launch() returned, so every cell of this run is done with its budget
+            # start: remove it from the sweep root. Only on a normal return of the
+            # launch: when launch() raises (a failed cell under on_error="raise",
+            # Ctrl-C, a submitit timeout), jobs a scheduler still holds can start
+            # after this process is gone, and they must find the same start, not
+            # create a fresh one. A start left behind is inert: no later run has
+            # its id. Before the post-processing, which can raise on its own.
+            _remove_budget_start(
+                task_call, jobs if isinstance(jobs, list) else [jobs], working_dir
+            )
+
+            self.jobs = jobs
+            self.jobs_post_process()
+
+            if getattr(self, "_capture_env", False):
+                _capture_env_snapshot(self.working_dir)
             if detach:
-                pending = [
-                    job_return_value(j)
-                    for j in jobs
-                    if isinstance(job_return_value(j), _Pending)
-                ]
-                summary = self._detached_summary(working_dir, task_call, pending)
-                if pending:
-                    # The jobs run on: their launch files stay for collect,
-                    # and so does the budget start they read. The run is in
-                    # the state of a waited run whose driver stopped
-                    # mid-wait, which `show`, `cancel` and resume read.
-                    if capture_env:
-                        # The environment is this driver's either way.
-                        _capture_env_snapshot(self.working_dir)
-                    return summary
-            if all(isinstance(j, JobReturn) for j in jobs):
-                # ensure jobs are always sorted by job-num. Results of another
-                # kind, from a sweeper of another kind, go to
-                # `jobs_post_process` as they came: a BaseWorkflow subclass's
-                # reads them, and a MultiRunMetricsWorkflow's refuses them.
-                _job_nums = [j.hydra_cfg.hydra.job.num for j in jobs]
-                jobs = _sort_x_by_k(jobs, _job_nums)
-
-        # launch() returned, so every cell of this run is done with its budget
-        # start: remove it from the sweep root. Only on a normal return of the
-        # launch: when launch() raises (a failed cell under on_error="raise",
-        # Ctrl-C, a submitit timeout), jobs a scheduler still holds can start
-        # after this process is gone, and they must find the same start, not
-        # create a fresh one. A start left behind is inert: no later run has
-        # its id. Before the post-processing, which can raise on its own.
-        _remove_budget_start(
-            task_call, jobs if isinstance(jobs, list) else [jobs], working_dir
-        )
-
-        self.jobs = jobs
-        self.jobs_post_process()
-
-        if getattr(self, "_capture_env", False):
-            _capture_env_snapshot(self.working_dir)
-        if detach:
-            # Nothing needed a job (a resume reusing every cell): the run
-            # finished here, and returns the same shape either way.
-            return summary
+                # Nothing needed a job (a resume reusing every cell): the run
+                # finished here, and returns the same shape either way.
+                return summary
 
     def _detached_summary(self, working_dir, runner, pending: list) -> dict:
         """What ``run(wait=False)`` returns (#345), once the launch has
@@ -12886,7 +12907,12 @@ class RobustnessCurve(MultiRunMetricsWorkflow):
             (``${hydra:runtime.output_dir}``, ``${hydra:job.num}``, a swept
             parameter or config group, ``${hydra:overrides.task}``), or that
             cannot be resolved, raises a ``ValueError`` before anything is
-            written; per-cell naming is ``hydra.sweep.subdir``'s. A run refuses a ``working_dir`` whose
+            written; per-cell naming is ``hydra.sweep.subdir``'s. A run
+            refuses, with a ``ValueError``, a ``working_dir`` another
+            ``run()`` or `mushin.collect` is running in, from any process:
+            it holds a lock there (``mushin_jobs/driver.lock``) until it
+            returns, which the system releases when its process ends. And
+            it refuses a ``working_dir`` whose
             earlier jobs, submitted by ``launcher="submitit_slurm"`` or
             ``"submitit_local"``, may still be queued or running, whatever
             launcher it uses: a ``ValueError``, or a ``RuntimeError`` when

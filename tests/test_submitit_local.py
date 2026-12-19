@@ -38,6 +38,7 @@ import submitit
 
 import _submitit_tasks as tasks
 import mushin
+from _drivers import second_driver
 from mushin import multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
@@ -1929,6 +1930,83 @@ def test_a_cell_whose_job_died_before_starting_is_queued_while_the_driver_waits(
     assert np.isnan(ds["v"].values[1])
     assert _show(wd) == {0: "completed", 1: "failed", 2: "completed"}
     assert sorted(p.name for p in (wd / "mushin_jobs").iterdir()) == []
+
+
+def test_a_driver_waiting_on_jobs_that_have_exited_refuses_a_second(
+    tmp_path, monkeypatch, mushin_local
+):
+    """Every job of the launch has exited, one before its cell began, and
+    the driver, still in its wait, has yet to record that cell's end. The
+    launch file says no more than that the jobs ended, but a second driver
+    is refused: the first holds the dir's driver lock until it returns.
+
+    Regression: none released; found by a model of the launch protocol
+    (checked with TLC). The second run went ahead on the launch files
+    alone, and the first driver then recorded the dead job's cell failed
+    over the second run's record."""
+    from mushin import _jobs
+
+    wd = tmp_path / "s"
+    seen = {}
+    original = mushin_local.MushinLocalLauncher._wait
+
+    def wait(self, jobs, job_params):
+        ((launch,), _) = _jobs.read_launches(wd)
+        pids = [int(cell.job_id) for cell in launch.cells]
+        seen["exited"] = _until(lambda: not _jobs._any_alive(pids, None))
+        # What the launch files alone say: over.
+        seen["over"] = _jobs.refuse_live_launches(wd) == [launch.path]
+        seen["second"] = second_driver(wd, tmp_path)
+        return original(self, jobs, job_params)
+
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_wait", wait)
+    monkeypatch.setenv("MUSHIN_TEST_DIE_BEFORE_START", "1")
+    with pytest.warns(UserWarning, match="failed"):
+        ds = tasks.die_when_told.run(
+            seed=multirun([0, 1, 2]),
+            overrides=[tasks.DIE_BEFORE_START],
+            working_dir=str(wd),
+            on_error="nan",
+            **LOCAL,
+        )
+    assert seen["exited"] and seen["over"]
+    assert seen["second"].startswith("refused: mushin: another driver is running")
+    assert f"(run(), process {os.getpid()} on host " in seen["second"]
+    assert np.isnan(ds["v"].values[1])
+    assert _show(wd) == {0: "completed", 1: "failed", 2: "completed"}
+
+
+def test_a_driver_between_two_launches_refuses_a_second(
+    tmp_path, monkeypatch, mushin_local
+):
+    """A sweep launched in batches (``max_batch_size``): between two, the
+    run has no launch file in the dir, its first batch's removed and its
+    next not yet written, but a second driver is refused, by the driver
+    lock the first holds.
+
+    Regression: none released; found by a model of the launch protocol
+    (checked with TLC)."""
+    wd = tmp_path / "s"
+    seen = []
+    original = mushin_local.MushinLocalLauncher.launch
+
+    def launch(self, job_overrides, initial_job_idx):
+        if initial_job_idx > 0:
+            seen.append((_launches(wd), second_driver(wd, tmp_path)))
+        return original(self, job_overrides, initial_job_idx)
+
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "launch", launch)
+    ds = tasks.record_pid.run(
+        seed=multirun([0, 1]),
+        overrides=["hydra.sweeper.max_batch_size=1"],
+        working_dir=str(wd),
+        **LOCAL,
+    )
+    ((files, said),) = seen
+    assert files == []
+    assert said.startswith("refused: mushin: another driver is running")
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+    assert _show(wd) == {0: "completed", 1: "completed"}
 
 
 def test_wait_raising_after_waiting_removes_the_launch(

@@ -384,6 +384,30 @@ use, and one that fails to import can make `run()` raise its error. If such
 a module has side effects or can fail to import, import it yourself before
 calling `run()`.
 
+### One run at a time per `working_dir`
+
+While a `run()` or `mushin.collect` is running in a `working_dir`, a
+`run()` started there, from any process, raises a `ValueError` that names the
+one running (its process and host). Two runs on one sweep would each run the
+cells they find unfinished, and write the same cells. Wait for it to return,
+or stop it, then run again: `resume=True` reuses the cells it completed.
+
+The running one holds a lock on `<working_dir>/mushin_jobs/driver.lock` from
+before it first reads the directory until it returns, and removes the file as
+it does. The system releases the lock when its process ends, however it ends,
+so a killed run never blocks the next. Its jobs may still run, though; on
+SLURM or `submitit_local`, `run()` checks them as well
+([Resume, and cancel](slurm.md#resume-and-cancel)). Where the filesystem
+cannot lock the file (an NFS mount with no lock service, or one whose lock
+server does not answer), or the file is there and cannot even be read,
+`run()` warns and goes ahead without the lock.
+
+In a directory that several users share, a run locks the file another
+user's run made. Under a umask that lets the group write it (`002`), that
+works on any filesystem that locks. Under one that does not (`022`), the run
+opens the file to read and locks that, which works where `flock` locks a
+file opened to read, but not on NFS, where `run()` then warns as above.
+
 ### The full loop
 
 ```
