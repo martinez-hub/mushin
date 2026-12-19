@@ -133,9 +133,17 @@ def test_batchpin_and_lrpin_are_frozen_dataclasses():
 
 def _make_trainer():
     import pytorch_lightning as pl
+    from lightning_fabric.plugins.environments import LightningEnvironment
 
+    # Lightning's own environment, not one it detects: on a host with SLURM
+    # installed it warns (a PossibleUserWarning) that `srun` is there but
+    # unused, which the tests that fail on any UserWarning took for the
+    # tuner's.
     return pl.Trainer(
-        logger=False, enable_checkpointing=False, enable_progress_bar=False
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        plugins=[LightningEnvironment()],
     )
 
 
