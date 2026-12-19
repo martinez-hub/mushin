@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.22.3] - 2026-12-19
+
+### Fixed
+
+- `run()` and `mushin.collect` now hold a lock on the `working_dir` for as long as they run, and a `run()` started there meanwhile, from any process, raises a `ValueError` that names the one running. Before, a second run could start whenever the first had no launch file saying its jobs might still run: on any launcher before its first launch, between two batches of a sweep launched in batches, and while a submitit driver recorded the cells of jobs that had all exited. Both then wrote the same cells, and the first could record a dead job's cell as failed over the second run's result. The lock is `<working_dir>/mushin_jobs/driver.lock`, removed as the run returns; the system releases it when the run's process ends, however it ends, so a killed run never blocks a resume. In a directory several users share, a run locks the file another user's run made, even one it cannot write. On a filesystem that cannot lock it, `run()` warns and goes ahead as before. (#580)
+- A `run()` stopped while it sent its jobs to SLURM or `submitit_local` (killed, or interrupted while `sbatch` ran), before it wrote the file under `mushin_jobs/` that names them, left jobs that nothing named: the next `run()` in the `working_dir` could not tell they might still run, and ran their cells again beside them. A launch now writes a `.sending` file before it sends its jobs and removes it once they are named; one that stays makes `run()` and `mushin.collect` raise a `RuntimeError` that says where to look for the jobs, and `mushin.show` and `mushin.cancel` warn of it. Delete the file once the jobs are over, or were never sent. A submission that failed having sent nothing removes it, and a `submitit_local` one names the jobs it had started. (#582)
+
+### Misc
+
+- #578, #579, #581, #583
+
+
 ## [0.22.2] - 2026-12-18
 
 ### Fixed
@@ -1226,7 +1238,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.2...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.3...HEAD
+[0.22.3]: https://github.com/martinez-hub/mushin/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/martinez-hub/mushin/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/martinez-hub/mushin/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/martinez-hub/mushin/compare/v0.21.0...v0.22.0
