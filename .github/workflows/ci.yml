@@ -25,9 +25,10 @@ jobs:
   # Detect whether the change touches code, so docs-only PRs can skip the heavy
   # test matrix. The `ci-ok` summary job (bottom) is the single required status
   # check, so jobs that are skipped here never block a merge. scripts/,
-  # README.md, CITATION.cff and the Makefile count as code: the suite tests
-  # scripts/release.py (which the release workflows run), the README's BibTeX,
-  # CITATION.cff, and the Makefile's floor and suite commands.
+  # .claude/, README.md, CITATION.cff and the Makefile count as code: the
+  # suite tests scripts/release.py (which the release workflows run), the
+  # Claude Code hooks, the README's BibTeX, CITATION.cff, and the Makefile's
+  # floor and suite commands.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -51,6 +52,7 @@ jobs:
               - 'uv.lock'
               - '.github/workflows/**'
               - 'scripts/**'
+              - '.claude/**'
               - 'README.md'
               - 'CITATION.cff'
               - 'Makefile'
