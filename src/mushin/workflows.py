@@ -11113,12 +11113,21 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
 
         _warn_jobs_received_one_cell(self.jobs, keyed)
 
+        # With no metric from any cell, the dataset has no data variables to
+        # set to NaN: a sweep whose every cell failed said "grid cells set to
+        # NaN", and its `ds["score"]` then raised a KeyError (#419, T16).
+        no_metric = (
+            None
+            if self.metrics
+            else "no cell reported a metric, so the dataset has no data variables"
+        )
         if self.failures:
             import warnings
 
             warnings.warn(
                 f"{len(self.failures)} run(s) failed: "
-                f"{[f['combo'] for f in self.failures]}; grid cells set to NaN.",
+                f"{[f['combo'] for f in self.failures]}; "
+                f"{no_metric or 'grid cells set to NaN'}.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -11127,8 +11136,9 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
             import warnings
 
             warnings.warn(
-                f"{len(self.skipped)} cell(s) were not run (skipped); their grid "
-                "cells are set to NaN. Resume to run them (a budget-exhausted "
+                f"{len(self.skipped)} cell(s) were not run (skipped); "
+                f"{no_metric or 'their grid cells are set to NaN'}. "
+                "Resume to run them (a budget-exhausted "
                 "sweep needs more time; a sampled sweep needs a resume without "
                 "`sample`).",
                 UserWarning,
