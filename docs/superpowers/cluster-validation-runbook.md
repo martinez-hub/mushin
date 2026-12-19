@@ -5,6 +5,13 @@
 > multi-node DDP (#50), HydraFSDP (#58), GPU packing (#59); resume (#83) and
 > out-of-process submitit (#86) were covered too. This document is retained as a
 > reusable template for validating future HPC features.
+>
+> **Status (2026-12-19): T9 to T20 are open.** They check mushin's own
+> submitit launchers and the SLURM features built on them, which have not run
+> on a real cluster: issue #419 tracks them. Run them against mushin 0.22.3 or
+> later (`pip install "mushin-py[slurm]>=0.22.3"`, or `main`), not the branches
+> the table below names: T9 to T13 were written for 0.20.0, and their notes
+> marked "since" give what changed after it.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with
@@ -14,7 +21,7 @@ to mergeable** once its tests PASS.
 
 **Who runs it:** you or a colleague with access to a SLURM cluster with multi-GPU
 nodes. You need: SSH to the cluster, the ability to `pip install` into a Python
-3.10+ env, and (for Phase 2) the ability to submit SLURM jobs.
+3.11+ env, and (for Phase 2) the ability to submit SLURM jobs.
 
 **What's being validated, and where it lives (branch → PR):**
 
@@ -375,7 +382,7 @@ cells re-executed.
 
 ### T9: A job that ends without a result is a failed cell (#345)
 
-**Branch:** the #345 branch (then `main`) · **Needs:** SLURM + the `slurm` extra.
+**Branch:** `main` (mushin 0.22.3 or later) · **Needs:** SLURM + the `slurm` extra.
 
 mushin runs `submitit_slurm` through its own subclass of the plugin's launcher
 (`hydra_plugins/mushin_submitit/launcher.py`), which waits on every job and
@@ -430,8 +437,9 @@ what SLURM does:
 - with `launcher_config={"nodes": 1, "tasks_per_node": 2}`, a task where rank
   1 calls `os._exit(9)` after rank 0 has returned its metrics (read the rank
   from `SLURM_PROCID`; sleep a few seconds on rank 1 first). The cell fails
-  (a job of several tasks is not kept: every rank writes the cell's
-  record). Expect `failed` in both the manifest and the cell's
+  (a job of several tasks is not kept, whatever rank 0 recorded; since
+  0.22.0 only global rank 0 writes the cell's record, #453). Expect `failed`
+  in both the manifest and the cell's
   `mushin_cell_status.json`, and no `mushin_metrics.json` (#406). Record
   them, the error line `run()` warned with, whether a reload
   (`load_from_dir`) reports the cell failed, and whether every rank had
@@ -445,6 +453,31 @@ what SLURM does:
   node, wrote it). Check that a reload reports the cell failed, and record
   the two files' mtimes on the shared filesystem (the record must be older
   than the snapshot).
+
+**Since 0.20.0**, also check:
+
+- **A suspended or held job is waited on** (#561, 0.22.2). While a cell's
+  job runs, `scontrol suspend <job>` (an operator's command: ask an admin, or
+  use a partition whose `PreemptMode` is `SUSPEND`), wait a minute, then
+  `scontrol resume <job>`: the cell completes. Before 0.22.2 it was recorded
+  failed as soon as SLURM read `SUSPENDED`. The same for a job requeued and
+  held (`scontrol requeuehold <job>`, then `scontrol release <job>`).
+- **A job preempted and not requeued fails its cell** (#561, 0.22.2). On a
+  partition whose `PreemptMode` is `CANCEL`, let a cell's job be preempted:
+  the driver records the cell failed once `scontrol show job` says
+  `PREEMPTED`, where it waited for good before. Record the `sacct` and
+  `scontrol` lines for the job.
+- **Rank 0 decides for every rank** (#453, 0.22.0). In a job of two tasks
+  (`launcher_config={"nodes": 1, "tasks_per_node": 2}`) whose task returns
+  `{"rank": float(os.environ["SLURM_PROCID"])}`, the cell's metric is 0.
+  Give the task a `mushin_resume=None` parameter and have each rank print
+  its `attempt`, `is_resume` and `last_ckpt`: every rank prints rank 0's, on
+  a first run and on a requeue.
+- **Dead jobs are waited on together** (#519, 0.22.0). Run 100 cells of a
+  task that sleeps 10 minutes, with `on_error="nan"`, and `scancel` the
+  array once some have started. `run()` returns about 15 s after the last job ends
+  (30 s in a folder another user owns), not 15 s per job (25 minutes).
+  Report the time and the filesystem of the `.submitit` folder.
 
 **Report:** what `sacct` says for seeds 0, 2 and 3 (`TIMEOUT`,
 `OUT_OF_MEMORY`, `CANCELLED`),
@@ -483,12 +516,14 @@ tests fake `sacct` and use `submitit_local` jobs. On the cluster:
 3. Right after the jobs end, `sacct -o JobID,State,NodeList --parsable2 -j
    <array>` lists every task with its end state. On a cluster without
    accounting, `collect` must raise with `UNKNOWN`, never record a live job's
-   cell. A sweep with `additional_parameters={"clusters": ...}`: does `sacct`
-   on the login node see its jobs?
+   cell.
 4. Dead jobs while detached, each collected as a failed cell with the state
    SLURM gives in its summary: an out-of-memory kill, `scancel` of a running
    task, `scancel` of a pending task (it never started), and a time limit hit
-   in C code.
+   in C code. Since 0.22.0 (#497), collect the same once more under
+   `on_error="raise"`: `collect` records every cell and raises a dead
+   cell's error once, and the next `collect` reloads the sweep, where before
+   every `collect` raised and recorded nothing.
 5. A job preempted and requeued while detached: `collect` raises until the
    requeued job ends, then takes its result.
 6. DDP (`submitit_slurm_config`, several tasks per job), detached and
@@ -497,8 +532,22 @@ tests fake `sacct` and use `submitit_local` jobs. On the cluster:
    node is refused, naming `mushin.collect`.
 8. Collect after upgrading mushin, or from another Python, against the
    submission files the earlier version wrote.
+9. **Jobs sent to other clusters** (#561, 0.22.2), on a site of several
+   clusters. Run a 3-cell sweep with `launcher_config=mushin.slurm(
+   timeout_min=10, partition="<P on cluster C>",
+   additional_parameters={"clusters": "<C>"})`, once waited and once with
+   `wait=False` then `collect`; and once with `SBATCH_CLUSTERS=<C>` in the
+   environment in place of the parameter. Before 0.22.2, `sacct` was asked of
+   the default cluster alone, so each job read `UNKNOWN` for good: the
+   waited run never returned, and `collect` always raised. Each now returns
+   the three values (`mushin.slurm` skips its check of the request when the
+   job goes to another cluster). Where cluster C preempts without requeue,
+   let one job be preempted: its cell fails once `scontrol -M <C> show job`
+   says `PREEMPTED`. With `"clusters": "all"`, mushin asks `scontrol` on
+   each cluster `sacctmgr list clusters` lists.
 
-**Report:** the `sacct` lines, the error messages, and the timings.
+**Report:** the `sacct` lines, the error messages, the timings, and for
+step 9 `sacct -M <C> -j <array> -o JobID,State`.
 
 ---
 
@@ -536,8 +585,15 @@ The check is written from SLURM's documentation; its tests stand in
    setup=["echo setup ran on $HOSTNAME"])`. Each cell's job log must show the
    setup line once and the cell once (`sacct -j <array id> --format=JobID,NTasks`
    shows one task per job).
+4. **A mapping in `launcher_config` reaches `sbatch`** (#497, 0.22.0). Run
+   one cell with `launcher_config=mushin.slurm(timeout_min=10,
+   partition="<P>", additional_parameters={"requeue": True})`. In 0.20.0
+   this failed the launch with `Key 'requeue' is not in struct`. The job's
+   script (`scontrol write batch_script <job> -`) holds `#SBATCH --requeue`,
+   and `scontrol show job <job>` says `Requeue=1`.
 
-**Report:** the saved output, the two error messages, and the `sacct` lines.
+**Report:** the saved output, the two error messages, the `sacct` lines, and
+step 4's `#SBATCH` lines.
 
 ### T12: Several cells per job (`cells_per_job`, #348)
 
@@ -574,6 +630,237 @@ cover what only SLURM does.
    `MaxArraySize` or the submit limit with one cell per job, and that
    `cells_per_job` brings it under; the wall time of 500 cells of 30 s at
    `cells_per_job=1` and `25`.
+7. **No second run while packed jobs may run** (#556, 0.22.2). Kill the
+   driver of step 1 (`kill -9`) once one cell of each job has completed,
+   and start the same sweep with `resume=True` from another login node
+   while the jobs still run their other cells: it raises a `ValueError`
+   naming the launch file. Before 0.22.2 it went ahead, and the jobs still
+   running overwrote its cells. Once the jobs end, the resume runs.
 
 **Report:** the `sacct` lines, the records' `job_id`s, the error file of the
-cell at the time limit, the mtimes in step 2, and the timings in step 6.
+cell at the time limit, the mtimes in step 2, the timings in step 6, and the
+error in step 7.
+
+### T14: A record names its job, host and logs (#402)
+
+**Needs:** SLURM; two nodes for step 2.
+
+1. Run a 3-cell sweep with `launcher="submitit_slurm"`. Each cell's
+   `mushin_cell_status.json` holds `submitit: {job_id, logs, host,
+   partition}`: `job_id` equals `hydra.job.id` in the cell's
+   `.hydra/hydra.yaml` (`<array>_<task>`); `logs` is the folder holding that
+   task's `<array>_<task>_0_log.out`; `partition` is the one requested; and
+   `host` is the node `sacct -j <job> -o JobID,NodeList` names.
+2. A cell of two nodes (`launcher_config={"nodes": 2, "tasks_per_node":
+   1}`): `host` is global rank 0's node, the only one that writes the record
+   since 0.22.0 (#453).
+3. `scontrol requeue <job>` a running cell's job: once it runs again,
+   `host` names the node of the new attempt.
+
+**Report:** one record's `submitit` entry, and the `sacct` lines.
+
+### T15: `show` lists queued cells (#403, #569)
+
+**Needs:** SLURM for step 1; a `working_dir` on an NFS mount for step 2.
+
+1. **Queued SLURM cells** (#403). Run a 3-cell sweep of 2-minute cells with
+   `launcher_config=mushin.slurm(timeout_min=10, partition="<P>",
+   array_parallelism=1)`. While the first runs, `print(mushin.show(wd,
+   jobs=True))` from another login node lists it `running` and the other
+   two `queued`, each with its job id. Then make two cells fail
+   (`on_error="nan"`), fix the cause and `resume=True`: while the
+   resubmitted jobs wait, `show` lists those cells `queued`, not `failed`,
+   until each job starts. Note whether file times seen from different NFS
+   clients ever make a started cell look queued, or the reverse.
+2. **A local launch's marker on NFS** (#569, 0.22.2). A `submitit_local`
+   driver holds a lock on `mushin_jobs/<run id>.<first job>.waiting` while
+   it waits on its jobs; on the driver's host, that tells `show` the launch
+   has not ended though its processes have. On an NFS mount that emulates
+   `flock` with POSIX locks (`findmnt -no FSTYPE,OPTIONS -T <wd>` shows
+   `nfs` or `nfs4` without `local_lock=flock` or `local_lock=all`), a
+   `show` from the driver's own process released that lock before 0.22.2.
+   On a login node, run 2 cells of 3 minutes with `launcher="submitit_local"`
+   in such a `working_dir`, from a script that first starts
+   `threading.Timer(30, lambda: print(mushin.show(wd, jobs=True))).start()`.
+   Once the timer has printed, from another shell on the same host:
+
+   ```bash
+   python -c "import fcntl, glob, os; fd = os.open(glob.glob('<wd>/mushin_jobs/*.waiting')[0], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)"
+   ```
+
+   must raise `BlockingIOError`: the driver still holds the lock. `kill -9`
+   the driver, and the same command succeeds at once.
+
+**Report:** `show`'s tables in step 1, the `findmnt` line, and what the
+command printed before and after the kill.
+
+### T16: `mushin.cancel` (#405)
+
+**Needs:** SLURM; two login nodes for step 3.
+
+`cancel` reads the launch files under `mushin_jobs/`, asks `scontrol --all
+--oneliner show job <array>` about each job array, and runs `scancel` once
+for those still queued or running whose script or logs lie under the
+sweep's submitit folder. Its tests stand in `scontrol` output. On the
+cluster:
+
+1. Save `scontrol --all --oneliner show job <array>` for a pending array
+   collapsed into one line (`ArrayTaskId=1-99`, with `array_parallelism=1`),
+   and report whether its `StdOut` is expanded per task. Save it too for an
+   id SLURM has purged (some minutes after its job ended): "Invalid job id
+   specified".
+2. Run 10 cells of 5 minutes with `array_parallelism=2`. With two tasks
+   running and eight pending, `mushin.cancel(wd, dry_run=True)` returns the
+   array's id once and cancels nothing; `mushin.cancel(wd)` then cancels
+   both the running and the pending tasks (`sacct -j <array> -o
+   JobID,State` lists each `CANCELLED`), and the driver, still running,
+   records the ten cells failed.
+3. The same, with the driver killed (`kill -9`) first and `cancel` called
+   from another login node: it cancels the array and removes the launch
+   file, and a `resume=True` then runs the ten cells.
+4. A second `cancel` says there is nothing to cancel.
+
+**Report:** the saved `scontrol` lines (redact names if needed), the ids
+each call returned, and the `sacct` lines.
+
+### T17: One driver per `working_dir` (#410, #580)
+
+**Needs:** two login nodes that share the filesystem the `working_dir` is
+on; SLURM for step 5. Report each filesystem used (`findmnt -no
+SOURCE,FSTYPE,OPTIONS -T <wd>`).
+
+Since 0.22.3, `run()` and `mushin.collect` hold a lock on
+`<working_dir>/mushin_jobs/driver.lock` while they run, and write into it
+which driver holds it. Its tests lock one machine's local filesystem. On
+the cluster:
+
+1. **A live driver refuses a second.** On login node A, run 3 cells of 5
+   minutes with the default launcher. While it runs, start the same sweep
+   into the same `working_dir` on login node B, with and without
+   `resume=True`: each raises a `ValueError` saying another driver is
+   running there and naming it (`run(), process <pid> on host <A>`, as
+   `cat <wd>/mushin_jobs/driver.lock` shows). Once A's run returns,
+   `driver.lock` is gone and B's run goes ahead.
+2. **A killed driver's lock goes with it.** `kill -9` A's driver mid-run,
+   then start `resume=True` on B in a loop until it is let through, and
+   report how long that took. Expect at once: a client releases a dead
+   process's locks. An NFS lease (about 90 s) holds them only when node A
+   itself is lost; if you have a node you may reboot, report that case too.
+3. **Two users.** In a directory two users share through a group, start
+   user 1's run under a umask of `002`: user 2's run, started while it
+   runs, raises the `ValueError` naming user 1's driver. Repeat with user
+   1's umask at `022` (the lock file is then not group-writable): report
+   whether user 2's run raises the same, or warns that it `could not lock`
+   the file (`the filesystem refused: ..., on the file opened only to read
+   (another user's)`) and runs anyway, as NFS emulating `flock` makes it.
+4. **A filesystem that cannot lock.** Run a 1-cell sweep on each
+   filesystem a user can write ($HOME, project space, scratch, a node's
+   `/tmp`): report any that warns `mushin could not lock '...' (...), so it
+   cannot tell whether another driver is running ...`, and why. A lock
+   server that does not answer gives that warning after 10 s (`its
+   filesystem's lock server did not answer within 10 s`), and the run goes
+   on.
+5. **The launch-file guard, with the driver dead** (#410). While a killed
+   driver's SLURM array is still pending, a `resume=True` from another
+   login node raises a `ValueError` naming the launch file. Once the jobs
+   end (or are cancelled), the resume goes ahead and removes the launch
+   file. A preempted job blocks the run until it ends.
+
+**Report:** the error and warning messages, the time in step 2, and for
+step 5 the `scontrol` lines of a live array, a purged id and a preempted
+job.
+
+### T18: A driver killed while it sends its jobs (#582)
+
+**Needs:** SLURM.
+
+Since 0.22.3, a launch writes `mushin_jobs/<run id>.<first job>.sending`
+before it sends its jobs, and removes it once the launch file names them.
+Its tests stand in a fake `sbatch`. On the cluster, so that the driver can
+be killed once its jobs are queued but before `sbatch` returns, put first
+on the driver's `PATH` a wrapper that runs the real `sbatch` and then
+sleeps:
+
+```bash
+mkdir -p ~/slow-sbatch
+cat > ~/slow-sbatch/sbatch <<EOF
+#!/bin/bash
+$(command -v sbatch) "\$@"
+status=\$?
+sleep 60
+exit \$status
+EOF
+chmod +x ~/slow-sbatch/sbatch
+```
+
+1. With `PATH=~/slow-sbatch:$PATH`, run 3 cells of 5 minutes. Once `squeue
+   --me` lists the array, `kill -9` the driver: `mushin_jobs/` holds the
+   `.sending` file and no launch file. Report whether the submitit folder
+   (`<wd>/.submitit/`) holds a `.submission_file_*.sh`: mushin compares
+   those files before and after `sbatch` to tell whether it sent anything.
+2. While the jobs are queued or running, a new `run()` (a resume or not)
+   and `mushin.collect(wd)` raise a `RuntimeError` naming the `.sending`
+   file, with where to look for the jobs (`squeue --me`, logs under the
+   submitit folder); `mushin.show(wd)` and `mushin.cancel(wd)` warn of it.
+   Check that the commands it gives find the jobs.
+3. `scancel` the jobs, delete the `.sending` file, and resume: the three
+   cells run.
+4. **A refused `sbatch` leaves nothing.** Without the wrapper, run with
+   `launcher_config=mushin.slurm(timeout_min=10, partition="<P>",
+   account="<an account that does not exist>")` (`mushin.slurm` does not
+   check accounts): the run raises submitit's error with `sbatch`'s
+   message, and `mushin_jobs/` holds no `.sending` file. Report `sbatch`'s
+   exact message: mushin reads one that mentions a timeout, a socket, a
+   connection or communication as an `sbatch` that may have queued the job,
+   and keeps the file. Then run with a valid account in the same
+   `working_dir`: it goes ahead.
+5. **An `sbatch` that lost the controller.** If you see one (during a
+   controller restart, say), the `.sending` file stays, as in step 1, and
+   the jobs `sbatch` queued, if any, are found by step 2's commands.
+
+**Report:** the messages, the `mushin_jobs/` and `.submitit/` listings in
+step 1, and `sbatch`'s message in step 4.
+
+### T19: A checkpoint survives a requeue (#399, #563)
+
+**Needs:** SLURM, and the right to `scontrol requeue` your own jobs (or a
+partition that preempts with requeue).
+
+Use the resilience guide's task: one that writes a checkpoint at the top of
+`mushin_resume.dir` and resumes from `mushin_resume.last_ckpt`, printing
+`mushin_resume`'s `attempt`, `is_resume` and `last_ckpt`. Run 1 cell of 10
+minutes with `additional_parameters={"requeue": True}` and a config value
+`${now:%H%M%S}`, so each attempt resolves its config differently.
+
+1. Once it has written a checkpoint, `scontrol requeue <job>`: the requeued
+   attempt (the same run) prints `attempt=2`, `is_resume=True` and that
+   checkpoint as `last_ckpt`, though its `${now:...}` value differs.
+2. Once it completes, change a config value and `resume=True`: the cell
+   trains from scratch (`last_ckpt` is None).
+3. Since 0.22.2 (#563): give the config a value a resolver returns as an
+   object (register `OmegaConf.register_new_resolver("settings", lambda:
+   Settings())` at the top of the task's module, and set a field to
+   `${settings:}`), so it has no fingerprint. Kill the job once it has
+   written a checkpoint (`scancel`), then `resume=True`: the cell trains
+   from scratch, and the run warns `resume: cell ...: its config could not
+   be ..., so the checkpoint an earlier run left in its dir (...) cannot be
+   shown to be of this config and task code`. A requeue within one run
+   (step 1 with this config) is still handed its checkpoint.
+
+**Report:** what the task printed in each step, and the warning in step 3.
+
+### T20: A `working_dir` reached through a symlink (#567)
+
+**Needs:** SLURM, and a path reached through a symlink: a cluster's own
+(`/scratch` to `/gpfs/...`), or one you make (`ln -s /scratch/$USER
+~/scr`).
+
+Run 3 cells with `launcher="submitit_slurm"` and `on_error="nan"`, one
+raising, from a `MultiRunMetricsWorkflow` subclass `W` with `working_dir`
+spelled through the link. Since 0.22.2, `wf.failures[0]["working_dir"]`
+and `wf.to_xarray(include_working_subdirs_as_data_var=True)
+["working_subdir"]` name each cell's dir by its resolved path (`realpath`),
+as `wf.working_dir` and a reload (`W().load_from_dir(<the link>)`) name
+them; before, the run spelled them through the link.
+
+**Report:** the three paths, and the reload's.
