@@ -277,8 +277,9 @@ def _check(
     limit = _minutes(target.get("MaxTime", ""))
     if qos is None and limit is not None and minutes is not None and minutes > limit:
         raise ValueError(
-            f"A time limit of {minutes:g} minutes is past partition {partition!r}'s "
-            f"(MaxTime={target['MaxTime']}). {_fitting(partitions, minutes)}{_SKIP}"
+            f"A time limit of {minutes:g} minutes is past the limit of partition "
+            f"{partition!r} (MaxTime={target['MaxTime']}). "
+            f"{_fitting(partitions, minutes)}{_SKIP}"
         )
 
 
