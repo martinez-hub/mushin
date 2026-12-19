@@ -28,7 +28,7 @@ version.
 # not the installed distribution's metadata, which describes the install and
 # not the code imported: an editable install made before a version bump, or a
 # checkout on PYTHONPATH over an older install, reads as the older version.
-__version__ = "0.22.2"
+__version__ = "0.22.3"
 
 import importlib
 from typing import TYPE_CHECKING
