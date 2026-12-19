@@ -124,8 +124,10 @@ sweep. Some details:
   `to_xarray()` until it is collected, and its `collect()` does what
   `mushin.collect` does.
 - While any job of the run has not ended, `collect` raises a `RuntimeError`
-  with the count of each state and writes nothing: collect again later. It
-  reads each job's state from `sacct`, and takes a job for ended once its
+  with the count of each state and writes nothing: collect again later. A
+  job each of whose tasks wrote its result has ended, whatever SLURM says.
+  For the others it reads each job's state from `sacct`, and takes a job
+  for ended once its
   state is one SLURM ends a job in (`COMPLETED`, `FAILED`, `CANCELLED`,
   `TIMEOUT`, `OUT_OF_MEMORY` and the like). A job SLURM has paused
   (`SUSPENDED`) or will run again (`REQUEUED`) has not ended. Nor has a

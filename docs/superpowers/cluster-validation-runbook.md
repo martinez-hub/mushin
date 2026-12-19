@@ -517,9 +517,10 @@ tests fake `sacct` and use `submitit_local` jobs. On the cluster:
    <array>` lists every task with its end state. On a cluster without
    accounting, `collect` must raise with `UNKNOWN` while `scontrol show job
    <array>` lists a job as queued or running, never record a live job's
-   cell; since 0.22.4 it takes a job as ended once `scontrol` shows it ended
-   or no longer lists it (after `MinJobAge`), where before it raised for
-   good.
+   cell. A job whose tasks all wrote their results has ended there as
+   anywhere; one that wrote none (it died, or was cancelled) is taken as
+   ended, since 0.22.4, once `scontrol` shows it ended or no longer lists it
+   (after `MinJobAge`), where before `collect` raised for good.
 4. Dead jobs while detached, each collected as a failed cell with the state
    SLURM gives in its summary: an out-of-memory kill, `scancel` of a running
    task, `scancel` of a pending task (it never started), and a time limit hit

@@ -1789,11 +1789,41 @@ def _unlisted_ended(
     for `_UNLISTED_ANSWER_TTL_S`, so each task of an array a driver waits
     on costs a lookup. Anything it does not tell (scontrol not found, no
     answer, a line or task list it cannot read) is not an end."""
+    states = _unlisted_states(job_id, clusters, answers)
+    ended = _ENDED | {"PREEMPTED"}
+    return states is not None and all(state in ended for state in states)
+
+
+def unlisted_end_state(
+    job_id: str, clusters: str | None = None, answers: dict | None = None
+) -> str | None:
+    """The state the controller shows SLURM job ``job_id`` ended in, where
+    accounting does not list it (`_unlisted_ended`, whose answer in
+    ``answers`` it reads): what a cell's error then names for the job's
+    state, in place of ``UNKNOWN``, where accounting is off. None where the
+    job has not ended by that answer, or has but is shown nowhere (no
+    longer listed, as a task of an array cancelled while it was pending)."""
+    states = _unlisted_states(job_id, clusters, answers)
+    ended = _ENDED | {"PREEMPTED"}
+    if not states or any(state not in ended for state in states):
+        return None
+    return states[0]
+
+
+def _unlisted_states(
+    job_id: str, clusters: str | None, answers: dict | None
+) -> list[str] | None:
+    """The states the controller shows SLURM job ``job_id`` in, on each
+    cluster asked that lists it (none where no cluster does), from its
+    answer about the job's array: kept in ``answers`` for
+    `_UNLISTED_ANSWER_TTL_S`, asked anew (`_ask_unlisted`) once older. None
+    where the controller cannot tell, or ``job_id`` is not a job or task id
+    it could be asked about."""
     import time
 
     array, _, task = job_id.partition("_")
     if not array or (task and not task.isdigit()):
-        return False
+        return None
     answers = {} if answers is None else answers
     kept = answers.get((array, clusters))
     if kept is None or time.monotonic() - kept[0] > _UNLISTED_ANSWER_TTL_S:
@@ -1801,23 +1831,21 @@ def _unlisted_ended(
         answers[(array, clusters)] = kept
     readings = kept[1]
     if readings is None:
-        return False
-    ended = _ENDED | {"PREEMPTED"}
+        return None
+    states: list[str] = []
     for reading in readings:
         if reading is None:  # no longer listed on this cluster
             continue
         jobs, tasks, runs = reading
         if task:
             wanted = int(task)
-            states = [
+            states += [
                 *tasks.get(wanted, ()),
                 *(s for a, b, s in runs if a <= wanted <= b),
             ]
         else:
-            states = jobs
-        if any(state not in ended for state in states):
-            return False
-    return True
+            states += jobs
+    return states
 
 
 def _ask_unlisted(array: str, clusters: str | None) -> list | None:

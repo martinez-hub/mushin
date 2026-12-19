@@ -547,6 +547,14 @@ _UNLISTED_ANSWERS = {
     "forgotten by the controller": (PURGED, True),
     "no answer from scontrol": (subprocess.TimeoutExpired(["scontrol"], 10), False),
 }
+# The state `_jobs.unlisted_end_state` reads for task 1 by each answer above:
+# the one the controller shows it ended in; none for every other case (not
+# ended, or ended but shown nowhere).
+_UNLISTED_END_STATES = {
+    "ended, not yet in accounting": "COMPLETED",
+    "ended by preemption": "PREEMPTED",
+    "cancelled with its pending tasks": "CANCELLED",
+}
 
 
 @pytest.mark.parametrize("state", ["UNKNOWN", ""])
@@ -573,6 +581,10 @@ def test_a_job_accounting_does_not_list_has_ended_once_the_controller_says_so(
     )
     answers: dict = {}
     assert _jobs.slurm_ended(state, "100_1", None, answers) is ended
+    assert slurm.asked_on == [(None, "100")]
+    # The state it ended in, read from the answer kept.
+    end_state = _jobs.unlisted_end_state("100_1", None, answers)
+    assert end_state == _UNLISTED_END_STATES.get(case)
     assert slurm.asked_on == [(None, "100")]
     # Kept: another task of the array is judged on the same answer.
     _jobs.slurm_ended(state, "100_0", None, answers)
@@ -1106,6 +1118,63 @@ def test_the_sacct_reader_drops_a_row_sacct_no_longer_lists(
     watcher.update()
     assert watcher.get_state("100_1", mode="cache") == "RUNNING"
     assert not watcher.is_done("100_1", mode="cache")
+
+
+@needs_launchers
+def test_a_job_accounting_does_not_list_reads_the_state_the_controller_ended_it_in(
+    sacct, monkeypatch, tmp_path
+):
+    """Where accounting is off (sacct fails), a job the controller shows
+    ended reads, once taken for ended, the state it shows it in (TIMEOUT
+    here), so its cell's error names that state; one the controller shows
+    running, or no longer holds (a task cancelled while it was pending),
+    reads UNKNOWN.
+
+    Regression: found on a single-node SLURM (#419): where accounting was
+    off, the error of every dead job's cell named its state UNKNOWN, though
+    the controller had shown it CANCELLED, TIMEOUT or OUT_OF_MEMORY."""
+    from hydra_plugins.mushin_submitit.launcher import _slurm_watcher
+
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    watcher = _slurm_watcher()(None)
+    ids = ("100_0", "100_1", "100_2")
+    for job_id in ids:
+        watcher.register_job(job_id)
+    sacct["fail"] = True
+    slurm.jobs["100"] = _array(folder, ("TIMEOUT", 0), ("RUNNING", 1))
+    watcher.update()  # which judges each job (submitit's own `update`)
+    assert [watcher.is_done(j, mode="cache") for j in ids] == [True, False, True]
+    assert [watcher.get_state(j, mode="cache") for j in ids] == [
+        "TIMEOUT",
+        "UNKNOWN",
+        "UNKNOWN",
+    ]
+    assert slurm.asked == ["100"]
+
+
+@needs_launchers
+def test_a_waiting_driver_without_accounting_names_the_state_the_controller_shows(
+    tmp_path, sacct, monkeypatch
+):
+    """With sacct failing (no accounting), a driver waits on a job the
+    controller shows running, and, once it shows the job ended with no
+    result, records its cell, the job reading the state the controller
+    showed (OUT_OF_MEMORY), which the cell's error names."""
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    sacct["fail"] = True
+    slurm = fake_slurm(monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    slurm.jobs["100"] = _array(folder, ("RUNNING", 0))
+    monkeypatch.setattr(_jobs, "_UNLISTED_ANSWER_TTL_S", -1.0)
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(3)
+    assert thread.is_alive() and dead == []
+    slurm.jobs["100"] = _array(folder, ("OUT_OF_MEMORY", 0))
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["dead"]] and dead == [(0, "UncompletedJobError")]
+    assert jobs[0].state == "OUT_OF_MEMORY"
 
 
 @needs_launchers

@@ -1147,6 +1147,9 @@ if _plugin_launcher is not None:
                 self.listed: set | None = None
                 self.answered: dict = {}
                 self.unlisted: set = set()
+                # The state the controller showed each job sacct does not
+                # list in, when it took that job for ended (`get_state`).
+                self.ended_as: dict = {}
 
             def _make_command(self):
                 # submitit's sacct command (None when no job is left to ask
@@ -1212,8 +1215,18 @@ if _plugin_launcher is not None:
                         self.unlisted.add(job_id)
                 return {} if job_id in self.unlisted else info
 
+            def get_state(self, job_id, mode="standard"):
+                # A job sacct does not list reads UNKNOWN, which a dead
+                # cell's error then named where accounting is off, though
+                # the controller showed it CANCELLED, TIMEOUT or
+                # OUT_OF_MEMORY when it was taken for ended: that state.
+                state = super().get_state(job_id, mode=mode)
+                if state == "UNKNOWN" and self.ended_as.get(job_id):
+                    return self.ended_as[job_id]
+                return state
+
             def is_done(self, job_id, mode="standard"):
-                from mushin._jobs import slurm_ended
+                from mushin._jobs import slurm_ended, unlisted_end_state
 
                 info = self.get_info(job_id, mode=mode)
                 seen = self.verdicts.get(job_id)
@@ -1229,6 +1242,11 @@ if _plugin_launcher is not None:
                         slurm_ended(state, job_id, self.clusters, self.answers),
                     )
                     self.verdicts[job_id] = seen
+                    if seen[1] and state == "UNKNOWN":
+                        # The answer the verdict was reached on, kept.
+                        self.ended_as[job_id] = unlisted_end_state(
+                            job_id, self.clusters, self.answers
+                        )
                 return seen[1]
 
         return _SlurmWatcher
