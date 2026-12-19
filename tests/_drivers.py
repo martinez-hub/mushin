@@ -105,3 +105,43 @@ def holder(wd, scratch, fork: str | None = None) -> subprocess.Popen:
     proc.driver = int(driver)
     proc.child = int(child)
     return proc
+
+
+def kill(proc: subprocess.Popen) -> None:
+    """Kill the holder ``proc`` (`holder`), and return once the process that
+    holds the lock has ended, the system having let go of the lock.
+
+    On Windows that process is the child of a venv's python.exe launcher,
+    in the launcher's job object, which kills it once the launcher has
+    ended: after, not before, `Popen.wait` returns, so a run started next
+    was refused by a lock still held (seen on CI's Windows legs). It is
+    killed, and waited for, by itself."""
+    if sys.platform == "win32" and proc.driver != proc.pid:
+        _end_windows_process(proc.driver)
+    proc.kill()
+    proc.wait()
+
+
+def _end_windows_process(pid: int) -> None:
+    """Terminate the process ``pid``, and wait until it has ended, through
+    a handle to it, which keeps the pid from being reused meanwhile."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    synchronize, terminate, wait_object_0 = 0x00100000, 0x0001, 0
+    handle = kernel32.OpenProcess(synchronize | terminate, False, pid)
+    assert handle, f"cannot open process {pid}: error {ctypes.get_last_error()}"
+    try:
+        kernel32.TerminateProcess(handle, 1)
+        assert kernel32.WaitForSingleObject(handle, 60_000) == wait_object_0
+    finally:
+        kernel32.CloseHandle(handle)
