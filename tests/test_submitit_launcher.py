@@ -702,6 +702,157 @@ def test_the_summary_names_what_ended_the_job_and_its_log():
     assert "its log: /logs (one per task)" in several
 
 
+def test_a_job_that_never_ran_is_not_sent_to_a_log_it_never_wrote(tmp_path):
+    """A job cancelled while pending ended before its runner started, and
+    wrote no log: its summary says so and names its folder, where it named
+    the log file it would have written (seen on SLURM, #419). One that
+    started and died before its runner (its log written) keeps naming it.
+    Mutant caught: the existence check dropped."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+    from submitit.core.utils import UncompletedJobError
+
+    from hydra_plugins.mushin_submitit.launcher import _summary
+
+    class Paths:
+        folder = tmp_path
+        stderr, stdout = tmp_path / "1_0_log.err", tmp_path / "1_0_log.out"
+
+    class Pending(_Ended):
+        paths = Paths()
+
+    def shown(path):
+        # As the summary, an error's repr, shows it: a Windows path's
+        # backslashes doubled.
+        return repr(str(path))[1:-1]
+
+    exc = UncompletedJobError("x")
+    never = _summary(Pending(), exc, {}, unstarted=True)
+    assert never == (
+        "UncompletedJobError('submitit job 1 ended before its runner started "
+        f"(state: COMPLETED); it wrote no log (its folder: {shown(tmp_path)})')"
+    )
+    # The summary of a job that gave no result names its log as before.
+    assert f"its log: {shown(Paths.stderr)}" in _summary(Pending(), exc, {})
+    Paths.stdout.write_text("")
+    started = _summary(Pending(), exc, {}, unstarted=True)
+    assert started.endswith(f"its log: {shown(Paths.stderr)}')")
+
+
+@pytest.mark.parametrize(
+    ("executor", "params", "environ", "refused"),
+    [
+        # The plugin's default delay (120 s) against SLURM time limits.
+        ("slurm", {"timeout_min": 1, "signal_delay_s": 120}, {}, "60 s"),
+        ("slurm", {"timeout_min": 2, "signal_delay_s": 120}, {}, "120 s"),
+        ("slurm", {"timeout_min": 3, "signal_delay_s": 120}, {}, None),
+        ("slurm", {"timeout_min": 2, "signal_delay_s": 60}, {}, None),
+        # 0 asks SLURM for no time limit, which is never signalled.
+        ("slurm", {"timeout_min": 0, "signal_delay_s": 120}, {}, None),
+        # sbatch reads its environment over the script, and the script's
+        # additional_parameters over submitit's own lines.
+        (
+            "slurm",
+            {"timeout_min": 2, "signal_delay_s": 120},
+            {"SBATCH_TIMELIMIT": "10"},
+            None,
+        ),
+        (
+            "slurm",
+            {"timeout_min": 60, "signal_delay_s": 120},
+            {"SBATCH_TIMELIMIT": "2"},
+            "SBATCH_TIMELIMIT='2'",
+        ),
+        (
+            "slurm",
+            {
+                "timeout_min": 60,
+                "signal_delay_s": 120,
+                "additional_parameters": {"time": "1:30"},
+            },
+            {},
+            "time='1:30' in additional_parameters, 90 s",
+        ),
+        (
+            "slurm",
+            {
+                "timeout_min": 2,
+                "signal_delay_s": 120,
+                "additional_parameters": {"time": "0-01:00:00"},
+            },
+            {},
+            None,
+        ),
+        # A signal set elsewhere is the user's own: not judged.
+        (
+            "slurm",
+            {
+                "timeout_min": 2,
+                "signal_delay_s": 120,
+                "additional_parameters": {"signal": "B:USR2@30"},
+            },
+            {},
+            None,
+        ),
+        (
+            "slurm",
+            {"timeout_min": 2, "signal_delay_s": 120},
+            {"SBATCH_SIGNAL": "USR2@30"},
+            None,
+        ),
+        # A limit sbatch cannot read is left to sbatch to refuse.
+        ("slurm", {"timeout_min": -1, "signal_delay_s": 120}, {}, None),
+        # A local job is killed when its limit ends.
+        ("local", {"timeout_min": 0}, {}, "submitit_local job no time"),
+        ("local", {"timeout_min": 1}, {}, None),
+    ],
+)
+def test_a_time_limit_the_timeout_signal_does_not_fit_in_is_refused(
+    executor, params, environ, refused
+):
+    """SLURM signals a job `signal_delay_s` before its time limit, and
+    submitit reads that as the job timing out; with the plugin's default
+    delay of 120 s, a `timeout_min` of 1 or 2 signalled each job as it
+    started, and every cell failed before its task ran ("timed-out too many
+    times", seen on SLURM, #419). The limit judged is the one sbatch
+    applies. Mutants caught: no check; the environment or
+    additional_parameters not read; 0 refused."""
+    from hydra_plugins.mushin_submitit.launcher import _refuse_no_time_before_signal
+
+    if refused is None:
+        _refuse_no_time_before_signal(executor, params, environ)
+        return
+    with pytest.raises(ValueError) as info:
+        _refuse_no_time_before_signal(executor, params, environ)
+    assert refused in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("launcher", "config", "message"),
+    [
+        ("submitit_slurm", {"timeout_min": 2}, "signal_delay_s=120 leaves no time"),
+        ("submitit_local", {"timeout_min": 0}, "timeout_min=0 gives each"),
+    ],
+    ids=["slurm", "local"],
+)
+def test_run_refuses_a_time_limit_before_anything_is_written(
+    tmp_path, launcher, config, message
+):
+    """Refused in the launcher's `setup`, before Hydra writes the sweep's
+    `multirun.yaml` or anything is submitted (no SLURM is needed to see it).
+    Mutant caught: the check not called from `setup`."""
+    from mushin import multirun
+
+    wd = tmp_path / "s"
+    with pytest.raises(ValueError, match=message):
+        tasks.record_pid.run(
+            seed=multirun([0, 1]),
+            working_dir=str(wd),
+            launcher=launcher,
+            launcher_config=config,
+        )
+    assert not (wd / "multirun.yaml").exists()
+
+
 THIS, OTHER = {"lr": 0.2}, {"lr": 0.1}
 
 

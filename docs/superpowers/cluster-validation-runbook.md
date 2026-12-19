@@ -396,7 +396,7 @@ experiment.run(
     seed=mushin.multirun([0, 1, 2, 3]),
     working_dir="t9_runs",
     launcher="submitit_slurm",
-    launcher_config={"timeout_min": 2, "mem_gb": 1, "partition": "<PARTITION>"},
+    launcher_config={"timeout_min": 3, "mem_gb": 1, "partition": "<PARTITION>"},
     on_error="nan",
 )
 ```
@@ -515,15 +515,24 @@ tests fake `sacct` and use `submitit_local` jobs. On the cluster:
    before submitting, which must stay within the login node's limits.
 3. Right after the jobs end, `sacct -o JobID,State,NodeList --parsable2 -j
    <array>` lists every task with its end state. On a cluster without
-   accounting, `collect` must raise with `UNKNOWN`, never record a live job's
-   cell.
+   accounting, `collect` must raise with `UNKNOWN` while `scontrol show job
+   <array>` lists a job as queued or running, never record a live job's
+   cell. A job whose tasks all wrote their results has ended there as
+   anywhere; one that wrote none (it died, or was cancelled) is taken as
+   ended, since 0.22.4, once `scontrol` shows it ended or no longer lists it
+   (after `MinJobAge`), where before `collect` raised for good.
 4. Dead jobs while detached, each collected as a failed cell with the state
    SLURM gives in its summary: an out-of-memory kill, `scancel` of a running
    task, `scancel` of a pending task (it never started), and a time limit hit
    in C code. Since 0.22.0 (#497), collect the same once more under
    `on_error="raise"`: `collect` records every cell and raises a dead
    cell's error once, and the next `collect` reloads the sweep, where before
-   every `collect` raised and recorded nothing.
+   every `collect` raised and recorded nothing. A pending task cancelled on
+   its own (`scancel <array>_<task>`) leaves no `sacct` row and no
+   `scontrol` record: before 0.22.4 `collect` raised `UNKNOWN` for it for
+   good and a waited run never returned; each now fails its cell with
+   "gave no result (state: UNKNOWN)" and "it wrote no log". Check both, the
+   waited run with a pending task cancelled while the driver waits.
 5. A job preempted and requeued while detached: `collect` raises until the
    requeued job ends, then takes its result.
 6. DDP (`submitit_slurm_config`, several tasks per job), detached and
@@ -610,9 +619,12 @@ cover what only SLURM does.
    `queued` with its id, and `mushin.cancel(wd, dry_run=True)` names the
    array once.
 2. **The time limit mid-job, without requeue** (the plugin's SLURM default,
-   `max_num_timeout=0`). Four 60 s cells per job with `timeout_min=2`: the
-   running cell at the limit fails with "Job not requeued", the next cells run
-   in the 120 s window, and the job is then killed. After the kill, the
+   `max_num_timeout=0`). Six 45 s cells per job with `timeout_min=3` (since
+   0.22.4, `run()` refuses a `timeout_min` of 2 or less with the default
+   `signal_delay_s=120`, which signalled each job as it started): the
+   running cell at the signal (due at 60 s; SLURM may send it up to 60 s
+   early) fails with "Job not requeued", the next cells run in the 120 s
+   window, and the job is then killed. After the kill, the
    finished cells keep their values from their records; record each cell's
    record and metrics mtimes against the driver's read (a slow filesystem's
    stale read can fail up to `cells_per_job - 1` finished cells).

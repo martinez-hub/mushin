@@ -98,6 +98,7 @@ if _plugin_launcher is not None:
                 task_function=task_function,
                 config=config,
             )
+            _refuse_no_time_before_signal(self._EXECUTOR, self.params)
             cells = self._cells_per_job
             # Not a bool: `True` is an int, but not a count anyone means.
             if isinstance(cells, bool) or not isinstance(cells, int) or cells < 1:
@@ -1137,6 +1138,18 @@ if _plugin_launcher is not None:
                 # on: a PREEMPTED one asks scontrol once per answer, not on
                 # each of submitit's polls.
                 self.verdicts: dict = {}
+                # The controller's answers about the arrays of jobs sacct
+                # does not list, kept a few seconds (`slurm_ended`).
+                self.answers: dict = {}
+                # The arrays sacct's latest answer lists a row of
+                # (`read_info`), and the jobs of such arrays it did not list
+                # (`get_info`).
+                self.listed: set | None = None
+                self.answered: dict = {}
+                self.unlisted: set = set()
+                # The state the controller showed each job sacct does not
+                # list in, when it took that job for ended (`get_state`).
+                self.ended_as: dict = {}
 
             def _make_command(self):
                 # submitit's sacct command (None when no job is left to ask
@@ -1176,17 +1189,64 @@ if _plugin_launcher is not None:
                             or not slurm_state_ended(stats.get("State", ""))
                         ):
                             info[job_id] = stats
+                self.listed = {job_id.partition("_")[0] for job_id in info}
+                self.answered = info
                 return info
 
+            def get_info(self, job_id, mode="standard"):
+                # submitit keeps the last row sacct gave a job and only adds
+                # the rows of each new answer, so a job sacct stops listing
+                # kept its last row for good: a task of an array cancelled
+                # while it was pending, which sacct listed among the
+                # array's pending tasks (`100_[2-3%1]`) and then lists
+                # nowhere, read PENDING, and a driver waiting on it waited
+                # for good. sacct lists every task of an array it is asked
+                # about, so a job of an array sacct's latest answer lists a
+                # row of, which that answer does not list, has no row: it
+                # reads UNKNOWN, which `slurm_ended` asks the controller
+                # about. A job whose array that answer lists no row of (it
+                # was not asked about, each of its jobs having ended, or
+                # gave no answer) keeps what it read.
+                info = super().get_info(job_id, mode=mode)
+                if self.listed is not None:
+                    if job_id in self.answered:
+                        self.unlisted.discard(job_id)
+                    elif job_id.partition("_")[0] in self.listed:
+                        self.unlisted.add(job_id)
+                return {} if job_id in self.unlisted else info
+
+            def get_state(self, job_id, mode="standard"):
+                # A job sacct does not list reads UNKNOWN, which a dead
+                # cell's error then named where accounting is off, though
+                # the controller showed it CANCELLED, TIMEOUT or
+                # OUT_OF_MEMORY when it was taken for ended: that state.
+                state = super().get_state(job_id, mode=mode)
+                if state == "UNKNOWN" and self.ended_as.get(job_id):
+                    return self.ended_as[job_id]
+                return state
+
             def is_done(self, job_id, mode="standard"):
-                from mushin._jobs import slurm_ended
+                from mushin._jobs import slurm_ended, unlisted_end_state
 
                 info = self.get_info(job_id, mode=mode)
                 seen = self.verdicts.get(job_id)
+                if seen is not None and seen[1] and not info:
+                    # A job sacct does not list, once ended, has ended for
+                    # good: the controller is not asked again, so a later
+                    # failure to answer does not keep it waited on.
+                    return True
                 if seen is None or seen[0] is not info:
                     state = info.get("State") or "UNKNOWN"
-                    seen = (info, slurm_ended(state, job_id, self.clusters))
+                    seen = (
+                        info,
+                        slurm_ended(state, job_id, self.clusters, self.answers),
+                    )
                     self.verdicts[job_id] = seen
+                    if seen[1] and state == "UNKNOWN":
+                        # The answer the verdict was reached on, kept.
+                        self.ended_as[job_id] = unlisted_end_state(
+                            job_id, self.clusters, self.answers
+                        )
                 return seen[1]
 
         return _SlurmWatcher
@@ -1226,6 +1286,74 @@ if _plugin_launcher is not None:
             if not collects:
                 raise
             return None, exc, _ended(job)
+
+    def _refuse_no_time_before_signal(executor: str, params, environ=None) -> None:
+        """Refuse a time limit that ends before a job can run (#419).
+
+        SLURM sends submitit's timeout signal (``--signal=USR2@<delay>``,
+        ``signal_delay_s``: 120 by the plugin's default) that many seconds
+        before the job's time limit, and submitit reads it as the job timing
+        out. With a delay of the whole limit or more, SLURM signals each job
+        as it starts: its cell fails before its task runs ("timed-out too
+        many times"), or, with ``max_num_timeout``, the job is requeued until
+        its timeouts run out, so `timeout_min` of 1 or 2 fails every cell.
+        The limit judged is the one sbatch applies: ``SBATCH_TIMELIMIT``,
+        else a ``time`` in ``additional_parameters``, else `timeout_min`
+        (0 asks SLURM for no limit, which is never signalled). Nothing is
+        judged when the signal is set elsewhere (``signal`` in
+        ``additional_parameters``, ``SBATCH_SIGNAL``), or the limit is not
+        one of SLURM's formats (sbatch then refuses it).
+
+        A local job (signalled 30 s before its limit) is killed when its
+        limit ends, so `timeout_min` of 0 or less kills it as it starts."""
+        from mushin._slurm import _requested_minutes
+
+        environ = os.environ if environ is None else environ
+        if executor == "local":
+            minutes = params.get("timeout_min")
+            if isinstance(minutes, (int, float)) and minutes <= 0:
+                raise ValueError(
+                    f"timeout_min={minutes!r} gives each submitit_local job no "
+                    "time: a local job is killed when its time limit ends, so "
+                    "it would be killed as it starts. Give timeout_min a whole "
+                    "number of minutes >= 1."
+                )
+            return
+        if executor != "slurm":
+            return
+        extra = {
+            str(key).replace("-", "_"): value
+            for key, value in (params.get("additional_parameters") or {}).items()
+        }
+        if "signal" in extra or environ.get("SBATCH_SIGNAL"):
+            return
+        delay = params.get("signal_delay_s")
+        if not isinstance(delay, (int, float)) or isinstance(delay, bool):
+            return
+        if environ.get("SBATCH_TIMELIMIT"):
+            text = environ["SBATCH_TIMELIMIT"]
+            source = f"SBATCH_TIMELIMIT={text!r} in this environment"
+        elif extra.get("time") is not None:
+            text = str(extra["time"])
+            source = f"time={text!r} in additional_parameters"
+        else:
+            text = str(params.get("timeout_min"))
+            source = f"timeout_min={params.get('timeout_min')!r}"
+        minutes = _requested_minutes(text)
+        if minutes is None or minutes * 60 > delay:
+            return
+        raise ValueError(
+            f"signal_delay_s={delay!r} leaves no time before the job's time "
+            f"limit ({source}, {round(minutes * 60)} s): SLURM sends submitit's "
+            f"timeout signal (--signal=USR2@{delay}) {delay} s before the "
+            "limit, so it would signal each job as it starts, and the job's "
+            "cells would fail before their task ran ('timed-out too many "
+            "times'), or, with max_num_timeout, the job would be requeued "
+            "until its timeouts ran out. Raise timeout_min, or lower "
+            "signal_delay_s in launcher_config; leave the task time to "
+            "checkpoint, and note that SLURM may send the signal up to 60 s "
+            "early."
+        )
 
     def _tasks_per_job(params) -> int:
         """How many tasks a launcher config gives each job: ``tasks_per_node``
@@ -1759,11 +1887,24 @@ if _plugin_launcher is not None:
             what = "ended before its runner started"
         else:
             what = "gave no result"
-        message = (
-            f"submitit job {job.job_id} {what} (state: {state}); "
-            f"its log: {_log_of(job, params)}"
-        )
+        if unstarted and not _wrote_a_log(job):
+            # A job cancelled while it was pending never ran: naming the log
+            # it would have written sent the reader to a file that is not
+            # there. Its folder holds only its submission.
+            where = f"it wrote no log (its folder: {job.paths.folder})"
+        else:
+            where = f"its log: {_log_of(job, params)}"
+        message = f"submitit job {job.job_id} {what} (state: {state}); {where}"
         return f"{type(exc).__name__}({message!r})"
+
+    def _wrote_a_log(job) -> bool:
+        """Whether the job's first task left a log (its stdout or stderr);
+        True when that cannot be told, so the summary keeps naming it."""
+        paths = job.paths
+        try:
+            return Path(paths.stdout).exists() or Path(paths.stderr).exists()
+        except OSError:
+            return True
 
     class _Unreturned:
         """A cell of a job of several with no return of its own (#348):
