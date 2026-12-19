@@ -98,6 +98,7 @@ manual checks. A local pass does not cover them; do not claim it does.
 | `docs/llms.txt` | The LLM-facing index of the docs site, served at <https://martinez-hub.github.io/mushin/llms.txt>. |
 | `scripts/release.py` | Prepares a release's files and prints its notes; the release workflows run it (`RELEASING.md`). |
 | `scripts/llms_full.py` | The mkdocs hook that writes `llms-full.txt` (every page but the contributing guide and the changelog, as one Markdown file) into the built site. |
+| `specs/launch-protocol/`, `scripts/check_launch_model.py` | A TLA+ model of how two `run()` calls on one `working_dir` keep from writing one cell (the driver lock, the sending record, launch files, the waiting marker, what `show` lists), and the script that model-checks it with TLC; CI's `launch-model` job runs it when either changes. A change to that protocol in the code needs one in the model: its README says what maps to what, and `tests/test_launch_model.py` pins the names. |
 | `.claude/settings.json`, `.claude/hooks/` | Claude Code hooks for contributors (`tests/test_claude_hooks.py`): an edit to `CHANGELOG.md` or `uv.lock` is refused with what to do instead, and each Python, notebook or Markdown file Claude edits is run through `ruff format`. They run in the project's environment (`uv run --no-sync`), so `uv sync` first. |
 | `changes/` | Towncrier news fragments (see below). |
 | `paper/` | The paper source (LaTeX); built by `.github/workflows/paper-pdf.yml`. |

@@ -25,10 +25,11 @@ jobs:
   # Detect whether the change touches code, so docs-only PRs can skip the heavy
   # test matrix. The `ci-ok` summary job (bottom) is the single required status
   # check, so jobs that are skipped here never block a merge. scripts/,
-  # .claude/, README.md, CITATION.cff and the Makefile count as code: the
-  # suite tests scripts/release.py (which the release workflows run), the
-  # Claude Code hooks, the README's BibTeX, CITATION.cff, and the Makefile's
-  # floor and suite commands.
+  # specs/, .claude/, README.md, CITATION.cff and the Makefile count as code:
+  # the suite tests scripts/release.py (which the release workflows run), the
+  # launch model's README and names (tests/test_launch_model.py), the Claude
+  # Code hooks, the README's BibTeX, CITATION.cff, and the Makefile's floor and
+  # suite commands.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -38,6 +39,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       notebooks: ${{ steps.filter.outputs.notebooks }}
       notebook_prereqs: ${{ steps.filter.outputs.notebook_prereqs }}
+      model: ${{ steps.filter.outputs.model }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -52,6 +54,7 @@ jobs:
               - 'uv.lock'
               - '.github/workflows/**'
               - 'scripts/**'
+              - 'specs/**'
               - '.claude/**'
               - 'README.md'
               - 'CITATION.cff'
@@ -69,6 +72,12 @@ jobs:
               - 'scripts/check_notebook_prereqs.py'
               - 'src/mushin/**/__init__.py'
               - 'src/mushin/_extras.py'
+              - '.github/workflows/ci.yml'
+            # The launch model checks the design in specs/, not the code, so
+            # it runs only when the model, its checker or this job changes.
+            model:
+              - 'specs/**'
+              - 'scripts/check_launch_model.py'
               - '.github/workflows/ci.yml'
 
   lint:
@@ -311,6 +320,32 @@ jobs:
           enable-cache: true
       - name: Run each notebook with only its declared prerequisites
         run: uv run python scripts/check_notebook_prereqs.py
+
+  launch-model:
+    needs: changes
+    if: needs.changes.outputs.model == 'true'
+    # TLC checks every interleaving of two runs on one working_dir against
+    # specs/launch-protocol/MushinLaunch.tla, under each configuration in
+    # scripts/check_launch_model.py: the design holds every property, and
+    # each configuration that puts a fixed bug back breaks what it expects
+    # (specs/launch-protocol/README.md). The runner's own Java runs it; the
+    # jar is pinned by version and checksum.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TLA2TOOLS_VERSION: v1.7.4
+      TLA2TOOLS_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download TLC
+        shell: bash  # with pipefail: a failed checksum fails the step
+        run: |
+          java -version
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/$TLA2TOOLS_VERSION/tla2tools.jar"
+          echo "$TLA2TOOLS_SHA256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - name: Check the launch model
+        run: python3 scripts/check_launch_model.py --jar "$RUNNER_TEMP/tla2tools.jar"
 
   changelog:
     runs-on: ubuntu-latest
@@ -661,7 +696,7 @@ jobs:
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, changelog, min-versions, hydra-prerelease, docs, core-only]
+    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than
