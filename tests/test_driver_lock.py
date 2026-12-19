@@ -194,6 +194,45 @@ def test_the_lock_is_released_with_its_process_however_it_ends(tmp_path):
     assert second_driver(wd, tmp_path) == "ran"
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork")
+def test_a_forked_worker_that_outlives_its_driver_does_not_hold_the_lock(
+    tmp_path,
+):
+    """A task's worker forked without exec (multiprocessing's fork start
+    method) shares the lock's open file: before, the lock held until the
+    worker ended too, and a resume after the driver was killed was refused
+    as long as a stuck worker lived. Found in review."""
+    wd = tmp_path / "s"
+    proc = holder(wd, tmp_path, fork="stay")
+    try:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait()
+        os.kill(proc.child, 0)  # the worker lives on
+        assert second_driver(wd, tmp_path) == "ran"
+    finally:
+        try:
+            os.kill(proc.child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="no fork")
+def test_a_forked_child_does_not_release_or_remove_its_parents_lock(tmp_path):
+    """The child closes only its copy: the parent's lock holds, and its file
+    stays, though the child left the parent's `with` and exited."""
+    wd = tmp_path / "s"
+    proc = holder(wd, tmp_path, fork="leave")
+    try:
+        assert (wd / "mushin_jobs" / "driver.lock").exists()
+        assert second_driver(wd, tmp_path).startswith(
+            "refused: mushin: another driver is running"
+        )
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    assert not (wd / "mushin_jobs").exists()
+
+
 def test_collect_holds_the_lock_and_is_refused_while_another_holds_it(
     tmp_path, monkeypatch
 ):

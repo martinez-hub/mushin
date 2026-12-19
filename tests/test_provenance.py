@@ -1331,6 +1331,26 @@ def test_the_git_state_is_that_of_the_tasks_source(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_working_dir_inside_the_clean_tree_records_it_clean(tmp_path, monkeypatch):
+    """A sweep whose working_dir lies inside the task's committed tree, not
+    ignored: its first run records the tree clean, as the capture comes
+    before the run writes anything there.
+
+    Regression: found in review. The driver lock's file, made before the
+    capture, read as an untracked file, and every cell recorded
+    ``dirty=True``."""
+    repo = tmp_path / "code"
+    repo.mkdir()
+    _git_here("init", "-q", cwd=repo)
+    module = _project_module(repo, "provenance_inside_task", monkeypatch)
+    _git_here("add", ".", cwd=repo)
+    _git_here("commit", "-q", "-m", "code", cwd=repo)
+    monkeypatch.chdir(repo)
+    for git in _sweep_git(module.task, repo / "runs"):
+        assert git["dirty"] is False
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_a_task_in_no_work_tree_records_the_launch_directorys(tmp_path, monkeypatch):
     """A task whose source is in no work tree (a script in a scratch
     directory) records the tree it was launched from, as before, but not

@@ -33,13 +33,28 @@ else:
 """
 
 _HOLDER = """\
+import os
 import sys
+import time
 
 from mushin._jobs import driving
 
+fork = sys.argv[2] if len(sys.argv) > 2 else None
 with driving(sys.argv[1], "run()"):
-    print("held", flush=True)
-    sys.stdin.read()
+    child = os.fork() if fork else 0
+    if child == 0 and fork == "stay":
+        # A worker forked without exec, as multiprocessing's fork start
+        # method makes one, that outlives its driver.
+        time.sleep(120)
+        os._exit(0)
+    if child or fork != "leave":
+        if fork == "leave":
+            os.waitpid(child, 0)
+        print("held", child, flush=True)
+        sys.stdin.read()
+    # Else a child that leaves the `with` it was forked in.
+if fork == "leave" and child == 0:
+    os._exit(0)
 """
 
 
@@ -66,17 +81,23 @@ def second_driver(wd, scratch) -> str:
     return said
 
 
-def holder(wd, scratch) -> subprocess.Popen:
+def holder(wd, scratch, fork: str | None = None) -> subprocess.Popen:
     """A process holding the driver lock of ``wd``, as a driver does, until
-    its stdin closes or it is killed. ``scratch`` holds the script."""
+    its stdin closes or it is killed. ``scratch`` holds the script. With
+    ``fork``, it forks a child once it holds the lock: ``"stay"``, one that
+    sleeps on, whose pid is the process's ``child`` attribute (else 0);
+    ``"leave"``, one that leaves the driver's `with` and exits, before the
+    process says it holds the lock."""
     script = Path(scratch) / "holder.py"
     script.write_text(_HOLDER, encoding="utf-8")
     proc = subprocess.Popen(
-        [sys.executable, str(script), str(wd)],
+        [sys.executable, str(script), str(wd), *([fork] if fork else [])],
         cwd=scratch,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
-    assert proc.stdout.readline().strip() == "held"
+    said, child = proc.stdout.readline().split()
+    assert said == "held"
+    proc.child = int(child)
     return proc

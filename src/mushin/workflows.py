@@ -9479,6 +9479,18 @@ class BaseWorkflow:
             echo(_format_dry_run(summary))
             return summary
 
+        from ._provenance import capture_base
+
+        # The git state of the work tree holding the sweep's own code: the
+        # task, the code a Study trains, else the workflow class, the first
+        # defined in the project's files; else of the working directory.
+        # Before the driver lock, whose file would read as an untracked one
+        # in a working_dir inside that tree, and the sweep as run from a
+        # dirty tree.
+        _base_provenance = capture_base(
+            (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
+        )
+
         # Two drivers on one sweep: each would submit the cells it finds
         # unfinished, and two jobs would write one cell. Refuse a working_dir
         # another driver is running in, whatever launcher either uses: it
@@ -9514,15 +9526,6 @@ class BaseWorkflow:
             # BaseWorkflow (no sanitizer) records an empty combo, as before.
             _runner_swept = (
                 _swept_names if hasattr(self, "_sanitize_coordinate_for_xarray") else ()
-            )
-
-            from ._provenance import capture_base
-
-            # The git state of the work tree holding the sweep's own code: the
-            # task, the code a Study trains, else the workflow class, the first
-            # defined in the project's files; else of the working directory.
-            _base_provenance = capture_base(
-                (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
             )
 
             # Kill-durable resume state (only when resuming) — built here so the
