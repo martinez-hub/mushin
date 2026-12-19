@@ -537,12 +537,16 @@ def driving(working_dir, who: str) -> _Driver:
     released (the dirs while empty): a sweep dir holds no more than it did
     before the lock, and a run refused before its launch leaves none.
 
+    In a sweep dir that users share, each user's driver locks the file
+    another's made, opened to read where it cannot write it (`_open_lock`).
+
     Where the lock cannot be taken, the driver runs without it, as before
     the lock, guarded by the launch files alone: it warns that it does on a
     filesystem that refuses the lock, or whose lock server does not answer
-    within `_LOCK_TIMEOUT_S`. Not where the lock's file cannot be made (a
-    dir that cannot be written): the run then fails as it writes the dir,
-    with the error that says why."""
+    within `_LOCK_TIMEOUT_S`, and where the lock's file is there but
+    cannot be opened, even to read. Not where the lock's file cannot be
+    made (a dir that cannot be written): the run then fails as it writes
+    the dir, with the error that says why."""
     return _Driver(Path(working_dir) / JOBS_DIR / DRIVER_LOCK, who)
 
 
@@ -589,9 +593,13 @@ def _take_driver_lock(lock: Path, who: str) -> _DriverLock | None:
             made = missing if len(missing) > len(made) else made
             try:
                 lock.parent.mkdir(parents=True, exist_ok=True)
-                fd, created = _open_lock(lock)
+                fd, created, writable = _open_lock(lock)
             except FileNotFoundError:
                 continue  # a driver letting go of it removed its dir meanwhile
+            except _LockUnopenable as exc:
+                _remove_dirs(made)
+                _warn_unlocked(lock, f"its file cannot be opened: {exc.__cause__!r}")
+                return None
             except OSError as exc:
                 log.debug(f"mushin could not make the driver lock {lock} ({exc!r})")
                 _remove_dirs(made)
@@ -604,8 +612,13 @@ def _take_driver_lock(lock: Path, who: str) -> _DriverLock | None:
                 if not isinstance(exc, OSError):
                     raise
                 # A filesystem without locks (ENOLCK where an NFS mount has
-                # no lock daemon, EOPNOTSUPP), or a refusal of another kind.
-                _warn_unlocked(lock, f"the filesystem refused: {exc!r}")
+                # no lock daemon, EOPNOTSUPP), or a refusal of another kind:
+                # EBADF where an NFS client emulates `flock` with POSIX
+                # locks, which lock no file opened only to read.
+                why = f"the filesystem refused: {exc!r}"
+                if not writable:
+                    why += ", on the file opened only to read (another user's)"
+                _warn_unlocked(lock, why)
                 return None
             if got is None:
                 _forget_lock_file(lock, created)
@@ -629,23 +642,88 @@ def _take_driver_lock(lock: Path, who: str) -> _DriverLock | None:
                 # this one opened before then is no longer the dir's lock.
                 _unlock_and_close(fd)
                 continue
+            if not writable:
+                # Another user's file, opened only to read (`_open_lock`),
+                # and now held: no driver holds it. Its driver ended without
+                # removing it (killed), or made it and has yet to lock it,
+                # and then finds it is no longer the dir's lock, as after a
+                # release. It names the driver that held it last, and this
+                # one cannot write its own name there: removed, as a holder
+                # letting go removes it, and taken again on a file this
+                # driver makes. Where the dir refuses that (its sticky bit;
+                # Windows, which removes no open file), held as it is: it
+                # excludes all the same, and a driver it refuses reads the
+                # name of the driver that held it last.
+                try:
+                    lock.unlink()
+                except OSError as exc:
+                    log.debug(f"mushin could not replace the driver lock ({exc!r})")
+                else:
+                    _unlock_and_close(fd)
+                    continue
             held = _DriverLock(fd, identity, lock, made)
             _DRIVING[identity] = _Driving(fd, who)
             break
         else:
-            log.debug(f"mushin could not take the driver lock {lock}: it kept moving")
+            _remove_dirs(made)
+            _warn_unlocked(
+                lock,
+                f"its file was replaced each of the {_LOCK_ATTEMPTS} times "
+                "this driver locked it",
+            )
             return None
     _write_holder(fd, who)
     return held
 
 
-def _open_lock(lock: Path) -> tuple[int, bool]:
-    """A descriptor of the driver lock's file ``lock``, made if missing,
-    and whether this call made it."""
+class _LockFile(NamedTuple):
+    fd: int
+    #: The call made the file.
+    created: bool
+    #: Open to write, so that its holder can say who it is (`_write_holder`).
+    writable: bool
+
+
+class _LockUnopenable(Exception):
+    """The driver lock's file is there, and cannot be opened even to read:
+    the OSError that says why is its ``__cause__``."""
+
+
+def _open_lock(lock: Path) -> _LockFile:
+    """A descriptor of the driver lock's file ``lock``, made if missing.
+
+    It is made with the mode the umask leaves of ``0o666``, as the cells
+    and launch files a driver writes beside it are: in a sweep dir that
+    users share through a group (a umask of ``002``), a driver opens the
+    file another user's driver made, to lock it and say who holds it. A
+    file this driver cannot write (another user's, made under a umask of
+    ``022``) is opened to read, and locked all the same: a lock on it
+    excludes as one on a file opened to write does (`_take_driver_lock`).
+    Its lock was lost before: with the file made ``0o644``, a driver of
+    another user failed to open it, and ran without the lock, silently,
+    while the first driver held it.
+
+    Raises FileNotFoundError when a driver letting go of it removed it
+    meanwhile, and `_LockUnopenable` when it is there but cannot be opened
+    at all: whether another driver holds it then cannot be told."""
     try:
-        return os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644), True
+        return _LockFile(
+            os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o666), True, True
+        )
     except FileExistsError:
-        return os.open(lock, os.O_RDWR), False
+        pass
+    try:
+        return _LockFile(os.open(lock, os.O_RDWR), False, True)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        pass  # another user's file, or one on a filesystem mounted read-only
+    try:
+        return _LockFile(os.open(lock, os.O_RDONLY), False, False)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise _LockUnopenable from exc
 
 
 def _forget_lock_file(lock: Path, created: bool) -> None:
