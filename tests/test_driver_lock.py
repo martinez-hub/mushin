@@ -27,7 +27,7 @@ from pathlib import Path
 import pytest
 
 import mushin
-from _drivers import holder, second_driver
+from _drivers import holder, kill, second_driver
 from mushin import _jobs, multirun
 from mushin import workflows as _workflows
 
@@ -54,8 +54,7 @@ def test_a_run_is_refused_while_another_process_drives_its_dir(tmp_path):
         assert f"(run(), process {proc.driver} on host " in said, said
         assert _listing(wd) == before
     finally:
-        proc.kill()
-        proc.wait()
+        kill(proc)
     # The system let go of the killed holder's lock: a run goes ahead, and
     # removes the lock's file as it returns.
     ds = _t.run(x=multirun([0, 1]), working_dir=str(wd))
@@ -201,8 +200,7 @@ def test_a_lock_another_user_made_is_held_by_its_driver(tmp_path, monkeypatch):
         said = str(info.value)
         assert f"(run(), process {proc.driver} on host " in said, said
     finally:
-        proc.kill()
-        proc.wait()
+        kill(proc)
 
 
 @pytest.mark.parametrize("removable", [True, False])
@@ -385,8 +383,7 @@ def test_collect_holds_the_lock_and_is_refused_while_another_holds_it(
         with pytest.raises(ValueError, match="another driver is running"):
             MultiRunMetricsWorkflow().collect(wd)
     finally:
-        proc.kill()
-        proc.wait()
+        kill(proc)
     said = []
 
     def at_point(wf, *args):
