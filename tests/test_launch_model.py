@@ -16,6 +16,7 @@ import fnmatch
 import importlib
 import importlib.util
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,10 @@ def _checker():
         "check_launch_model", ROOT / "scripts" / "check_launch_model.py"
     )
     module = importlib.util.module_from_spec(spec)
+    # Registered before it runs, as an import would: under postponed
+    # annotations, `@dataclass` reads the class's module from `sys.modules`
+    # (to tell a `ClassVar` string), and before Python 3.15 fails without it.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
