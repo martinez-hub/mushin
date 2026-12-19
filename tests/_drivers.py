@@ -50,7 +50,7 @@ with driving(sys.argv[1], "run()"):
     if child or fork != "leave":
         if fork == "leave":
             os.waitpid(child, 0)
-        print("held", child, flush=True)
+        print("held", os.getpid(), child, flush=True)
         sys.stdin.read()
     # Else a child that leaves the `with` it was forked in.
 if fork == "leave" and child == 0:
@@ -87,7 +87,10 @@ def holder(wd, scratch, fork: str | None = None) -> subprocess.Popen:
     ``fork``, it forks a child once it holds the lock: ``"stay"``, one that
     sleeps on, whose pid is the process's ``child`` attribute (else 0);
     ``"leave"``, one that leaves the driver's `with` and exits, before the
-    process says it holds the lock."""
+    process says it holds the lock. Its ``driver`` attribute is the pid of
+    the process that holds the lock, which the lock's file names: on
+    Windows a venv's python.exe is a launcher that runs the interpreter in
+    a child process, so the `Popen`'s own pid is the launcher's."""
     script = Path(scratch) / "holder.py"
     script.write_text(_HOLDER, encoding="utf-8")
     proc = subprocess.Popen(
@@ -97,7 +100,8 @@ def holder(wd, scratch, fork: str | None = None) -> subprocess.Popen:
         stdout=subprocess.PIPE,
         text=True,
     )
-    said, child = proc.stdout.readline().split()
+    said, driver, child = proc.stdout.readline().split()
     assert said == "held"
+    proc.driver = int(driver)
     proc.child = int(child)
     return proc
