@@ -411,7 +411,8 @@ def test_a_time_past_the_partitions_limit_is_refused(cluster, partition, minutes
     """Refused (``fit`` given) with the partitions whose limit allows it, or
     taken."""
     if fit is not None:
-        with pytest.raises(ValueError, match="past partition") as info:
+        refused = f"past the limit of partition '{partition}' \\(MaxTime="
+        with pytest.raises(ValueError, match=refused) as info:
             mushin.slurm(partition=partition, timeout_min=minutes)
         assert f"allows {minutes} minutes: {fit}." in str(info.value)
         assert "check=False" in str(info.value)
@@ -434,7 +435,8 @@ def test_the_environment_sbatch_will_read_is_what_is_judged(cluster, monkeypatch
         mushin.slurm(partition="short", timeout_min=10)
     # SBATCH_TIMELIMIT=0 asks sbatch for no time limit.
     monkeypatch.setenv("SBATCH_TIMELIMIT", "0")
-    with pytest.warns(UserWarning), pytest.raises(ValueError, match="past partition"):
+    refused = "past the limit of partition 'short' \\(MaxTime="
+    with pytest.warns(UserWarning), pytest.raises(ValueError, match=refused):
         mushin.slurm(partition="short", timeout_min=10)
     monkeypatch.setenv("SBATCH_TIMELIMIT", "1:00:00")
     # SBATCH_QOS is a QoS, which may lift the partition's limit.
