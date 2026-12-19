@@ -2150,6 +2150,36 @@ def test_a_submission_that_raised_having_sent_unknown_jobs_stops_later_runs(
     assert ds["v"].values.tolist() == [0.0, 1.0]
 
 
+@pytest.mark.parametrize("fails", ["sweep-mode", "executor"])
+def test_a_launch_that_raised_before_sending_leaves_no_record(
+    tmp_path, monkeypatch, mushin_local, fails
+):
+    """What raises before the jobs are sent (the sweep dir's mode, the
+    executor) has sent nothing: no sending record stays, and the run
+    corrected goes ahead in the same dir.
+
+    Regression: none released; found in review of the sending record."""
+    wd = tmp_path / "s"
+    sweep = dict(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    if fails == "sweep-mode":
+        with pytest.raises(ValueError, match="invalid literal for int"):
+            tasks.record_pid.run(overrides=["+hydra.sweep.mode=rwx"], **sweep)
+    else:
+        auto = submitit.AutoExecutor
+
+        def refused(*args, **kwargs):
+            raise RuntimeError("cannot make the executor")
+
+        monkeypatch.setattr(submitit, "AutoExecutor", refused)
+        with pytest.raises(RuntimeError, match="cannot make the executor"):
+            tasks.record_pid.run(**sweep)
+        monkeypatch.setattr(submitit, "AutoExecutor", auto)
+    assert (_sendings(wd), _launches(wd), _markers(wd)) == ([], [], [])
+    ds = tasks.record_pid.run(**sweep)
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+    assert (_sendings(wd), _launches(wd), _markers(wd)) == ([], [], [])
+
+
 def test_a_submission_interrupted_keeps_its_sending_record(
     tmp_path, monkeypatch, mushin_local
 ):

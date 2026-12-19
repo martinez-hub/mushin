@@ -162,16 +162,15 @@ if _plugin_launcher is not None:
             planned = self._planned_launch(sending_nums[0])
             sending = self._record_sending(planned, sending_nums)
             jobs = launch = None
+            # What the submission sent, made out by `_sending` around the
+            # one section that sends; whatever raises before it has sent
+            # nothing.
+            sent = _Sent()
             try:
                 with _waiting_on(None if detached else planned, self._EXECUTOR):
-                    sent = _Sent()
-                    try:
-                        jobs, job_params = self._submit(
-                            job_overrides, initial_job_idx, skip=settled, sent=sent
-                        )
-                    except Exception:
-                        self._after_failed_send(sending, sent)
-                        raise
+                    jobs, job_params = self._submit(
+                        job_overrides, initial_job_idx, skip=settled, sent=sent
+                    )
                     launch = self._record_launch(
                         jobs,
                         job_params,
@@ -198,13 +197,17 @@ if _plugin_launcher is not None:
                         )
                     waited = self._wait(jobs, job_params)
             except Exception:
+                if jobs is None:
+                    # The submission raised, or what comes before it: what
+                    # it sent decides the record's fate.
+                    self._after_failed_send(sending, sent)
                 # `_wait` raises only once it has visited every job, but a
                 # job it could not tell had ended may still be queued: then
                 # the launch stays, and so does a sending record that stands
                 # for a launch file that could not be written. Without
                 # either (a plain Hydra task) the scheduler is not asked
-                # again. A submission that raised has settled its record.
-                if jobs is not None and all(_ended(job) for job in jobs):
+                # again.
+                elif all(_ended(job) for job in jobs):
                     _forget(launch)
                     _forget_sending(sending)
                 raise
@@ -262,13 +265,15 @@ if _plugin_launcher is not None:
                 return None
 
         def _after_failed_send(self, sending, sent) -> None:
-            """The submission raised, having sent what ``sent`` (a `_Sent`)
-            makes out. Name the jobs it started in a launch file, which a
-            later run reads as any other (they run on: stopping a local
-            job's controller would orphan its task), and remove the sending
-            record; nothing sent, remove it. Where what was sent is not
-            known, the record stays, and a later run refuses the dir until
-            someone has looked."""
+            """The submission raised, or what comes before it in `launch`
+            or `_submit` did, having sent what ``sent`` (a `_Sent`) makes
+            out. Name the jobs it started in a launch file, which a later
+            run reads as any other (they run on: stopping a local job's
+            controller would orphan its task), and remove the sending
+            record; nothing sent (as before the sending section, where the
+            executor is built and the sweep dir made), remove it. Where
+            what was sent is not known, the record stays, and a later run
+            refuses the dir until someone has looked."""
             if sending is None or not sent.known:
                 return
             if sent.jobs:
@@ -476,6 +481,8 @@ if _plugin_launcher is not None:
                     self.params["submitit_folder"]
                 )
             before = _submission_scripts(folder)
+            # From here a job may be sent before the submission raises.
+            sent.known = False
             try:
                 yield
             except Exception as exc:
@@ -1029,11 +1036,14 @@ if _plugin_launcher is not None:
 
     class _Sent:
         """What a submission that raised had sent, as `_sending` makes it
-        out: ``known`` once ``jobs`` (one per cell, the cell's job, with
-        the cell's ``params``) is all it sent."""
+        out: ``known`` while ``jobs`` (one per cell, the cell's job, with
+        the cell's ``params``) is all it sent. Known and empty until the
+        sending section starts (a failure before it, building the
+        executor or the sweep dir, sent nothing); not known from then
+        until `_sending` has made out what was sent."""
 
         def __init__(self) -> None:
-            self.known = False
+            self.known = True
             self.jobs: list = []
             self.params: list = []
 
