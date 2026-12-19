@@ -396,7 +396,8 @@ The running one holds a lock on `<working_dir>/mushin_jobs/driver.lock` from
 before it first reads the directory until it returns, and removes the file as
 it does. The system releases the lock when its process ends, however it ends,
 so a killed run never blocks the next. Its jobs may still run, though; on
-SLURM or `submitit_local`, `run()` checks them as well
+SLURM or `submitit_local`, `run()` checks them as well, even those of a run
+stopped while it sent them
 ([Resume, and cancel](slurm.md#resume-and-cancel)). Where the filesystem
 cannot lock the file (an NFS mount with no lock service, or one whose lock
 server does not answer), or the file is there and cannot even be read,

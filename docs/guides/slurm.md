@@ -360,6 +360,18 @@ submitted it, it looks for the job's process. Then:
   could no longer find the earlier run. Once its jobs have ended, a
   `resume=True` may go ahead in place of `collect`: it reuses the cells they
   completed, and the earlier run can no longer be collected.
+- A driver stopped while it sent a submission's jobs (killed, or interrupted
+  while `sbatch` ran) wrote no file that names them, and whether they were
+  queued cannot be told. It wrote a file first that says they were being
+  sent, `<run id>.<first job number>.sending`, and that file stays: `run()`
+  and `mushin.collect` raise a `RuntimeError` that names it and says where to
+  look for the jobs (`squeue --me` and their logs' folder on SLURM, the
+  controllers' processes for `submitit_local`), and `mushin.show` and
+  `mushin.cancel` warn of it. A submission that failed having sent nothing
+  (an error before `sbatch`, or `sbatch` refusing the script) removes it,
+  and so does a `submitit_local` one once it has named the jobs it started
+  in a submission's file. Delete it once the jobs are over, or were never
+  sent.
 
 Once you know a submission's jobs are over, or are not this sweep's, deleting
 the file the message names lets the run go ahead. A run that goes ahead

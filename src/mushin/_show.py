@@ -770,6 +770,26 @@ def _loose_key(combo: dict) -> str:
     )
 
 
+def _warn_sending(root: Path) -> None:
+    """Warn of each sending record under ``root`` (`_jobs.record_sending`):
+    a run sending jobs, or stopped while it sent them, has not named them,
+    so no row lists their cells as queued."""
+    from ._jobs import read_sendings, sending_lines
+
+    records, bad = read_sendings(root)
+    if not (records or bad):
+        return
+    from ._console import warn_best_effort
+
+    listed = "".join(f"\n  - {line}" for line in sending_lines(records, bad))
+    warn_best_effort(
+        "mushin.show: a run is sending jobs, or stopped while it sent them, "
+        "before it recorded which: no row lists their cells as queued, though "
+        f"they may be.{listed}",
+        stacklevel=None,
+    )
+
+
 def _queued(root, cells: list[dict], records: list[dict]) -> tuple[list[dict], set]:
     """The rows of the cells whose jobs a launch submitted and that have not
     started (#345), and the indices of the rows in ``cells`` they replace.
@@ -1377,6 +1397,7 @@ def show(
     cells, _ = _scan(root, records=records, latest=latest, lost=lost)
     queued, replaced = _queued(root, cells, records)
     cells = [c for i, c in enumerate(cells) if i not in replaced] + queued
+    _warn_sending(root)
     progress = _progress(root, cells, latest, lost)
     # A row another run wrote (`SweepProgress.earlier`: an earlier run's
     # record in a dir of this run, or a queued cell of its launch) looks
