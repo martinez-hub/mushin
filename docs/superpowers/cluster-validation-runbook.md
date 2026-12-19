@@ -630,8 +630,25 @@ cover what only SLURM does.
    stale read can fail up to `cells_per_job - 1` finished cells).
 3. **Requeue.** The same with `max_num_timeout=2`, and once on a
    preemptible partition: the requeued job skips the cells it finished and
-   runs the interrupted one again (its `attempt` is 2). Also SLURM's own
-   `--requeue` after a node failure, which reruns the whole job.
+   runs the interrupted one again (its `attempt` is 2). Since 0.22.4 such a
+   job is submitted with `--requeue` (`scontrol show job <id>` reads
+   `Requeue=1`): before, a cluster whose `JobRequeue` is 0 refused
+   submitit's `scontrol requeue`, and the interrupted cell failed with
+   that command's error. On a partition that preempts without a signal
+   first (`PreemptParameters` without `send_user_signal`, SLURM's default),
+   the job is run again from its submission: since 0.22.4 it still skips
+   the cells it completed, read back from the `<job id>_cells_<token>/`
+   folder in its log folder; before, it ran them again (each one's
+   `attempt` 2). Also SLURM's own `--requeue` after a node failure, which
+   likewise runs again only the cells the job had not completed; while the
+   job is pending again (`sacct` reports `NODE_FAIL` for the run it
+   requeued, as it reports `PREEMPTED` after a preemption), a waiting
+   driver and `collect` still wait for it. And `scontrol requeue <id>`
+   while a cell runs a worker process (a `DataLoader`'s, or a `subprocess`
+   sleeping a minute), the next cell longer than the cluster's `KillWait`:
+   the worker dies of SLURM's `SIGTERM` and the cell fails, but is not
+   saved, so the job run again runs it again (`attempt` 2, `completed`) and
+   skips the cells that completed (`attempt` 1).
 4. **An out-of-memory kill and `scancel` part-way**: the finished cells keep
    their values, the rest fail, and a resume runs them in fewer jobs.
 5. **Process reuse on GPUs.** A torch task that fills most of a GPU, four

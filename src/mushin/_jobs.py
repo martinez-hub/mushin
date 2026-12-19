@@ -1663,10 +1663,11 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
 
 
 # The states of a job that has ended (SLURM's JOB STATE CODES). Any other,
-# a state this list does not know included, counts as not ended. PREEMPTED is
-# not here: SLURM may requeue such a job, and cancelling one that did end is
-# harmless (scancel's "already completed" is tolerated). A waiting driver and
-# `collect` ask the controller about one (`slurm_ended`).
+# a state this list does not know included, counts as not ended. The states
+# of `_REQUEUED_FROM` are not here: SLURM may requeue such a job, and
+# cancelling one that did end is harmless (scancel's "already completed" is
+# tolerated). A waiting driver and `collect` ask the controller about one
+# (`slurm_ended`).
 _ENDED = frozenset(
     {
         "BOOT_FAIL",
@@ -1675,12 +1676,18 @@ _ENDED = frozenset(
         "DEADLINE",
         "FAILED",
         "LAUNCH_FAILED",
-        "NODE_FAIL",
         "OUT_OF_MEMORY",
         "REVOKED",
         "TIMEOUT",
     }
 )
+# The states SLURM ends a job in, or requeues it from: PREEMPTED (preemption
+# in REQUEUE mode), and NODE_FAIL (a node failure, for a job that may be
+# requeued: submitted with ``--requeue``, which mushin's submitit launcher
+# asks for with ``max_num_timeout``, or where ``JobRequeue=1``). Accounting
+# reports either for a job SLURM requeues until the requeued run's record is
+# written (#419).
+_REQUEUED_FROM = frozenset({"NODE_FAIL", "PREEMPTED"})
 # A job's line of `scontrol --oneliner show job`, and its state. Fields are
 # `Key=value` tokens: a field name starts the line or follows whitespace, so
 # `ArrayJobId=` is not `JobId=`.
@@ -1692,7 +1699,8 @@ def slurm_state_ended(state: str) -> bool:
     """Whether accounting's (``sacct``'s) ``state`` is one SLURM ends a job
     in, by itself: a state in `_ENDED` (``CANCELLED by <uid>`` reads as
     CANCELLED). What `slurm_ended` takes for an end with no question asked;
-    PREEMPTED is not, since it asks the controller about that one."""
+    PREEMPTED and NODE_FAIL are not, since it asks the controller about
+    those (`_REQUEUED_FROM`)."""
     words = state.split()
     return bool(words) and words[0].upper() in _ENDED
 
@@ -1708,17 +1716,18 @@ def slurm_ended(
     for before it records a cell whose job gave no result, and `collect`
     before it collects a run.
 
-    A state in `_ENDED` has (`slurm_state_ended`). So has PREEMPTED, once
-    the controller says so too, or no longer lists the job: accounting
-    reports PREEMPTED for a job ended by preemption, and, until the
-    requeued run's record is written, for one SLURM requeues, which the
+    A state in `_ENDED` has (`slurm_state_ended`). So has PREEMPTED or
+    NODE_FAIL (`_REQUEUED_FROM`), once the controller says so too, or no
+    longer lists the job: accounting reports PREEMPTED for a job ended by
+    preemption, NODE_FAIL for one a node failure ended, and either, until
+    the requeued run's record is written, for one SLURM requeues, which the
     controller shows as COMPLETING, REQUEUED or PENDING instead.
     ``scontrol`` is asked, as `cancel` asks it (`_ask`): of the default
     cluster, or of each of ``clusters`` (a comma list, as sbatch takes it,
     where ``all`` names each cluster `_all_clusters` reads) in turn, since
     scontrol asks one cluster at a time. Every cluster asked must answer:
-    the job has ended where each that shows it shows it ended (PREEMPTED
-    or a state in `_ENDED`) and each other no longer lists it. Anything
+    the job has ended where each that shows it shows it ended (a state in
+    `_ENDED` or `_REQUEUED_FROM`) and each other no longer lists it. Anything
     else (scontrol not found here, no answer from any one cluster, an
     answer it cannot read, clusters that cannot be named) is not an end.
 
@@ -1734,7 +1743,7 @@ def slurm_ended(
     words = state.split()
     if not words or words[0].upper() == "UNKNOWN":
         return _unlisted_ended(job_id, clusters, answers)
-    if words[0].upper() != "PREEMPTED":
+    if words[0].upper() not in _REQUEUED_FROM:
         return False
     scontrol = _which("scontrol")
     if scontrol is None:
@@ -1747,7 +1756,7 @@ def slurm_ended(
     # none (requeued there), whatever another shows of a job of its id.
     if not answers or any(kind not in ("shown", "gone") for kind, _ in answers):
         return False
-    ended = _ENDED | {"PREEMPTED"}
+    ended = _ENDED | _REQUEUED_FROM
     return all(
         _STATE.search(line)[1] in ended
         for kind, lines in answers
@@ -1775,7 +1784,7 @@ def _unlisted_ended(
     """Whether SLURM job ``job_id``, which accounting does not list, has
     ended, as the controller tells: it has where each cluster asked
     (``clusters``, as `slurm_ended` names them) lists it in a state of
-    `_ENDED` or PREEMPTED, or no longer lists it.
+    `_ENDED` or `_REQUEUED_FROM`, or no longer lists it.
 
     Accounting never lists a task of a job array cancelled while it was
     pending: SLURM takes it out of the array's pending tasks, and no record
@@ -1790,7 +1799,7 @@ def _unlisted_ended(
     on costs a lookup. Anything it does not tell (scontrol not found, no
     answer, a line or task list it cannot read) is not an end."""
     states = _unlisted_states(job_id, clusters, answers)
-    ended = _ENDED | {"PREEMPTED"}
+    ended = _ENDED | _REQUEUED_FROM
     return states is not None and all(state in ended for state in states)
 
 
@@ -1804,7 +1813,7 @@ def unlisted_end_state(
     job has not ended by that answer, or has but is shown nowhere (no
     longer listed, as a task of an array cancelled while it was pending)."""
     states = _unlisted_states(job_id, clusters, answers)
-    ended = _ENDED | {"PREEMPTED"}
+    ended = _ENDED | _REQUEUED_FROM
     if not states or any(state not in ended for state in states):
         return None
     return states[0]
@@ -2113,10 +2122,10 @@ def refuse_live_launches(working_dir) -> list[Path]:
     otherwise:
 
     - a SLURM job is asked about with ``scontrol``, as `cancel` asks
-      (`_ask`, `_judge`). One not ended (PREEMPTED included: SLURM may
-      requeue it) refuses the run with a ValueError, and one SLURM no longer
-      lists is over. One SLURM lists that is not this sweep's (its id
-      reused) does not refuse the run: it warns, and the launch file is
+      (`_ask`, `_judge`). One not ended (PREEMPTED or NODE_FAIL included:
+      SLURM may requeue it) refuses the run with a ValueError, and one SLURM
+      no longer lists is over. One SLURM lists that is not this sweep's (its
+      id reused) does not refuse the run: it warns, and the launch file is
       kept, as `cancel` keeps it. When scontrol is found but gives no answer
       to read (it failed, or took too long), the run is refused with a
       RuntimeError, as `cancel` then cancels nothing; so is a launch sent to

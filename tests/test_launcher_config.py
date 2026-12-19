@@ -233,6 +233,51 @@ def test_a_mapping_launcher_field_reaches_the_job_script(tmp_path, monkeypatch, 
     assert "#SBATCH --requeue" in script.read_text().splitlines()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
+@pytest.mark.parametrize(("timeouts", "flagged"), [(2, True), (0, False)])
+def test_a_job_requeued_at_its_time_limit_asks_slurm_to_allow_it(
+    tmp_path, monkeypatch, timeouts, flagged
+):
+    """With `max_num_timeout` above 0, the job script asks for `--requeue`:
+    a cluster whose `JobRequeue` is 0 refuses submitit's `scontrol requeue`
+    of a job submitted without it (#419). Mutant caught: the flag not
+    reaching the script the launcher submits."""
+    monkeypatch.delenv("SBATCH_NO_REQUEUE", raising=False)
+    script = _stand_in_slurm(tmp_path, monkeypatch)
+    _W().run(
+        a=multirun([1]),
+        working_dir=str(tmp_path / "s"),
+        launcher="submitit_slurm",
+        launcher_config={"max_num_timeout": timeouts},
+        wait=False,
+    )
+    assert ("#SBATCH --requeue" in script.read_text().splitlines()) is flagged
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
+def test_a_requeue_slurm_is_told_to_refuse_is_refused_before_anything_is_written(
+    tmp_path, monkeypatch
+):
+    """Refused in the launcher's `setup`, before Hydra writes the sweep's
+    `multirun.yaml` or anything is submitted. The stand-in sbatch keeps a
+    launch that is not refused off any real SLURM on the host."""
+    script = _stand_in_slurm(tmp_path, monkeypatch)
+    wd = tmp_path / "s"
+    with pytest.raises(ValueError, match="no_requeue=True in additional_parameters"):
+        _W().run(
+            a=multirun([1]),
+            working_dir=str(wd),
+            launcher="submitit_slurm",
+            launcher_config={
+                "max_num_timeout": 1,
+                "additional_parameters": {"no_requeue": True},
+            },
+            wait=False,
+        )
+    assert not (wd / "multirun.yaml").exists()
+    assert not script.exists()
+
+
 def test_a_mapping_under_a_field_the_launcher_lacks_is_refused(tmp_path):
     """A mapping is merged with `++`, which would add a field the launcher
     lacks, and joblib's ignores one: it is refused as a scalar is, before

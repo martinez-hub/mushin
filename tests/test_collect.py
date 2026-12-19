@@ -496,32 +496,42 @@ def _answer(answer, folder: str):
     return answer
 
 
+@pytest.mark.parametrize("state", ["PREEMPTED", "NODE_FAIL"])
 @pytest.mark.parametrize("case", list(_PREEMPTED_ANSWERS))
 def test_a_preempted_slurm_job_has_ended_once_the_controller_says_so(
-    tmp_path, monkeypatch, case
+    tmp_path, monkeypatch, case, state
 ):
     """A PREEMPTED job has ended only once the controller says so too
     (PREEMPTED there, or no longer listed): one it shows as requeued, or
-    one it gives no answer about, has not. Every other state is SLURM's
-    end state or not by `_jobs._ENDED` alone, with no question asked.
+    one it gives no answer about, has not. So has a NODE_FAIL one, which
+    SLURM requeues as it does a preempted one where the job may be requeued
+    (``--requeue``). Every other state is SLURM's end state or not by
+    `_jobs._ENDED` alone, with no question asked.
 
     Regression: found in an audit of the launchers: PREEMPTED was
     never taken as an end, so a waiting driver waited on a job ended by
-    preemption forever, and collect refused its run for good."""
+    preemption forever, and collect refused its run for good. NODE_FAIL,
+    found in a review of #419's requeue: taken as an end with no question
+    asked, so a driver waiting on a job SLURM requeued after a node
+    failure recorded its cell as failed, and forgot the launch, while the
+    job ran again and wrote the cell."""
     answer, ended = _PREEMPTED_ANSWERS[case]
+    # The controller shows a job that ended so in the state accounting does.
+    answer = state if answer == "PREEMPTED" else answer
     slurm = fake_slurm(monkeypatch)
     slurm.jobs["100_1"] = _answer(answer, str(tmp_path / ".submitit"))
-    assert _jobs.slurm_ended("PREEMPTED", "100_1") is ended
+    assert _jobs.slurm_ended(state, "100_1") is ended
     assert slurm.asked_on == [(None, "100_1")]
     # A job sent to another cluster is asked about there.
     slurm.jobs["other", "100_1"] = slurm.jobs.pop("100_1")
-    assert _jobs.slurm_ended("PREEMPTED", "100_1", "other") is ended
+    assert _jobs.slurm_ended(state, "100_1", "other") is ended
     assert slurm.asked_on == [(None, "100_1"), ("other", "100_1")]
-    for state, end in [("COMPLETED", True), ("CANCELLED by 1000", True)] + [
+    assert not _jobs.slurm_state_ended(state)
+    for other, end in [("COMPLETED", True), ("CANCELLED by 1000", True)] + [
         (s, False) for s in ("SUSPENDED", "REQUEUED", "RUNNING")
     ]:
-        assert _jobs.slurm_ended(state, "100_1") is end, state
-        assert _jobs.slurm_ended(state, "100_1", "a,b") is end, state
+        assert _jobs.slurm_ended(other, "100_1") is end, other
+        assert _jobs.slurm_ended(other, "100_1", "a,b") is end, other
     assert len(slurm.asked) == 2
 
 
@@ -541,6 +551,7 @@ _UNLISTED_ANSWERS = {
     "running": ([("RUNNING", 1), ("PENDING", "2-3")], False),
     "ended, not yet in accounting": ([("COMPLETED", 1)], True),
     "ended by preemption": ([("PREEMPTED", 1)], True),
+    "ended by a node failure": ([("NODE_FAIL", 1)], True),
     "cancelled with its pending tasks": ([("CANCELLED", "1-3")], True),
     "requeued and held": ([("REQUEUE_HOLD", 1)], False),
     "a task list it cannot read": ([("PENDING", "0-6:2")], False),
@@ -553,6 +564,7 @@ _UNLISTED_ANSWERS = {
 _UNLISTED_END_STATES = {
     "ended, not yet in accounting": "COMPLETED",
     "ended by preemption": "PREEMPTED",
+    "ended by a node failure": "NODE_FAIL",
     "cancelled with its pending tasks": "CANCELLED",
 }
 
@@ -592,7 +604,7 @@ def test_a_job_accounting_does_not_list_has_ended_once_the_controller_says_so(
     # A job of its own (not an array's) is its own line.
     if isinstance(answer, list):
         slurm.jobs["7"] = shown(job(answer[0][0], folder, job="7"))
-        alone = answer[0][0] in _jobs._ENDED | {"PREEMPTED"}
+        alone = answer[0][0] in _jobs._ENDED | _jobs._REQUEUED_FROM
         assert _jobs.slurm_ended(state, "7") is alone
 
 
@@ -790,6 +802,8 @@ _ON_ANOTHER_CLUSTER = {
     "ended by preemption, then forgotten": ("PREEMPTED", PURGED, True),
     "ended by preemption": ("PREEMPTED", "PREEMPTED", True),
     "requeued after preemption": ("PREEMPTED", "PENDING", False),
+    "ended by a node failure": ("NODE_FAIL", "NODE_FAIL", True),
+    "requeued after a node failure": ("NODE_FAIL", "PENDING", False),
     "running": ("RUNNING", None, False),
 }
 
@@ -801,9 +815,9 @@ def test_collect_asks_about_a_job_on_the_cluster_it_was_sent_to(
 ):
     """A launch's jobs sent to other clusters are asked about there: sacct
     of their clusters, which lists no job of another's, and scontrol of
-    each (a PREEMPTED job). One that has ended there passes the check, and
-    collect goes on to its submission file (not written here); one that
-    has not is refused.
+    each (a PREEMPTED or NODE_FAIL job). One that has ended there passes the
+    check, and collect goes on to its submission file (not written here);
+    one that has not is refused.
 
     Regression: found in an audit of the launchers: sacct was asked of
     the default cluster alone, so such a job read UNKNOWN for good, and

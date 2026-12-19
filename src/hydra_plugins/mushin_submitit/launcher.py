@@ -89,7 +89,8 @@ if _plugin_launcher is not None:
             self._cells_per_job = cells_per_job
 
         def setup(self, *, hydra_context, task_function, config):
-            """The plugin's `setup`, then the refusals of ``cells_per_job``:
+            """The plugin's `setup`, then the checks of its config (the time
+            limit, ``--requeue`` for ``max_num_timeout``, ``cells_per_job``):
             Hydra sets the launcher up before it writes anything for the
             sweep (``multirun.yaml``), and `launcher_config` and a raw
             ``hydra.launcher.cells_per_job`` override both arrive here."""
@@ -99,6 +100,7 @@ if _plugin_launcher is not None:
                 config=config,
             )
             _refuse_no_time_before_signal(self._EXECUTOR, self.params)
+            _requeue_for_timeouts(self._EXECUTOR, self.params)
             cells = self._cells_per_job
             # Not a bool: `True` is an int, but not a count anyone means.
             if isinstance(cells, bool) or not isinstance(cells, int) or cells < 1:
@@ -1355,6 +1357,50 @@ if _plugin_launcher is not None:
             "early."
         )
 
+    def _requeue_for_timeouts(executor: str, params, environ=None) -> None:
+        """Submit each SLURM job with ``--requeue`` when ``max_num_timeout``
+        asks submitit to requeue it at its time limit (#419).
+
+        submitit requeues a timed-out job with ``scontrol requeue``, which a
+        cluster whose ``JobRequeue`` is 0 refuses for a job submitted without
+        ``--requeue`` ("Requested operation is presently disabled"): the cell
+        the job was running failed with that command's error, and the job
+        went on, never requeued, until SLURM ended it. Under SLURM's default
+        (``JobRequeue=1``) a job can be requeued anyway, so the flag changes
+        nothing there. Sets ``requeue`` in ``params``'
+        ``additional_parameters`` (the launcher's own copy), unless the
+        config gives it. One that forbids the requeue (``no_requeue``, or
+        ``SBATCH_NO_REQUEUE`` in this environment, which sbatch reads over
+        the script's lines, whatever its value) is refused."""
+        environ = os.environ if environ is None else environ
+        timeouts = params.get("max_num_timeout")
+        if (
+            executor != "slurm"
+            or isinstance(timeouts, bool)
+            or not isinstance(timeouts, int)
+            or timeouts < 1
+        ):
+            return
+        extra = dict(params.get("additional_parameters") or {})
+        given = {str(key).replace("-", "_"): value for key, value in extra.items()}
+        # submitit writes `True` as a bare `--no-requeue`; any other value
+        # as `--no-requeue=<value>`, which sbatch refuses on its own.
+        if given.get("no_requeue") is True:
+            forbidden = "no_requeue=True in additional_parameters"
+        elif "SBATCH_NO_REQUEUE" in environ:
+            forbidden = "SBATCH_NO_REQUEUE in this environment"
+        else:
+            if "requeue" not in given:
+                params["additional_parameters"] = {**extra, "requeue": True}
+            return
+        raise ValueError(
+            f"max_num_timeout={timeouts} has submitit requeue a job at its "
+            f"time limit, which {forbidden} forbids: SLURM would refuse the "
+            "requeue, and the cell the job was running would fail. Drop one "
+            "of them; with max_num_timeout=0, a job at its time limit fails "
+            "the cell it was running and goes on to its next one."
+        )
+
     def _tasks_per_job(params) -> int:
         """How many tasks a launcher config gives each job: ``tasks_per_node``
         times ``nodes``, each 1 when absent or unreadable. An ``ntasks`` in
@@ -1923,12 +1969,92 @@ if _plugin_launcher is not None:
         number (#348). `_wait` tells it from a one-cell job's `JobReturn`
         by its type."""
 
+    def _saved_cells(token: str) -> Path | None:
+        """Where a job of several cells saves each cell it completes (#419):
+        a folder of its own in the job's log folder, named for the job and
+        for the submission ``token`` its `_CellGroup` was sent with, or None
+        outside a submitit job.
+
+        SLURM runs a requeued job again from the submission it last saved:
+        the one it was sent with, when nothing checkpointed the job (a
+        preemption without a signal first, SLURM's default, or a node
+        failure). The cells it completed before are read back from here and
+        skipped. The token keeps another launch's job, given the same id (a
+        local job's id is its controller's pid), from skipping cells it
+        never ran."""
+        if not os.environ.get("SUBMITIT_EXECUTOR"):
+            return None
+        import submitit
+
+        try:
+            env = submitit.JobEnvironment()
+            return Path(env.paths.folder) / f"{env.job_id}_cells_{token}"
+        except (RuntimeError, KeyError):  # not in a submitit job after all
+            return None
+
+    def _load_saved_cell(folder: Path, num: int) -> bytes | None:
+        """The return this job saved for cell ``num`` (`_save_cell`),
+        pickled, or None to run the cell (again): none saved, or one that
+        does not load back to a completed cell's return."""
+        import pickle
+
+        path = folder / f"{num}.pkl"
+        try:
+            data = path.read_bytes()
+            ret = pickle.loads(data)
+        except FileNotFoundError:
+            return None
+        except Exception:  # noqa: BLE001 - one that does not load is run again
+            log.warning(f"mushin: running cell {num} again: {path} does not load")
+            return None
+        return None if _task_failed(ret) else data
+
+    def _save_cell(folder: Path, num: int, data: bytes) -> None:
+        """Save cell ``num``'s pickled return for a run of this job again,
+        whole or not at all: written aside and synced to disk, then renamed
+        over, so a node that fails while it writes leaves no part of it."""
+        path = folder / f"{num}.pkl"
+        aside = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(aside, "wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(aside, path)
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                aside.unlink(missing_ok=True)
+            # The cell's return is still the job's result: only a run of the
+            # job again would run the cell again, as it did before.
+            log.warning(
+                f"mushin: could not save cell {num} in {folder} ({exc!r}): "
+                "if SLURM runs this job again, it runs the cell again"
+            )
+
     class _CellGroup:
         """The callable each job of several cells runs (#348): the cells'
         Hydra jobs, one after another, each through the launcher's own
         `__call__` (so through Hydra's `run_job`, as a one-cell job runs),
-        skipping those in ``done``, which a requeued job carries from its
-        `checkpoint()`.
+        skipping those it finished before it was run again: in ``done``,
+        which a requeued job carries from its `checkpoint()`, or saved as
+        each completed (`_saved_cells`), which a job SLURM runs again from
+        the submission it was sent with reads back (#419). Either way it
+        runs again the cell it was in, as that cell's one-cell job would.
+
+        Only a cell that completed is saved, not one that failed: SLURM
+        requeues a job without the signal submitit checkpoints at by
+        sending every process of it SIGTERM, which submitit's own process
+        ignores but the task's processes (a DataLoader's workers) die of,
+        so the cell the job was in may fail of the requeue itself. And a
+        job preempted with submitit's signal late in its time limit (past
+        80% of it, or in its last ten minutes), which submitit takes for a
+        timeout, fails its cell with "timed-out too many times" once
+        ``max_num_timeout`` is spent, while SLURM requeues it. Saved, such a
+        cell would stay failed. A cell that failed for its own reasons runs
+        again too, and fails again. A checkpoint carries the cells that
+        failed: it is taken at the signal, so every failure in it came
+        before.
 
         A cell's error never stops the job: Hydra returns a task that raised
         as a FAILED return, and an error outside the task (in `run_job`, or
@@ -1940,11 +2066,17 @@ if _plugin_launcher is not None:
 
         ``done`` maps a finished cell's job number to ``(how, value)``: its
         return, pickled (``"returned"``), or the traceback of a cell that
-        ``"raised"``."""
+        ``"raised"``. ``token`` names the submission, the same in every
+        job it sent and in their checkpoints. A group mushin 0.22.3 or
+        older pickled (a job queued before an upgrade) has none: it saves no
+        cell, as it did not then, and its checkpoint is given one."""
 
-        def __init__(self, launcher, done=()):
+        def __init__(self, launcher, done=(), token=None):
+            import uuid
+
             self.launcher = launcher
             self.done = dict(done)
+            self.token = token or uuid.uuid4().hex
 
         def __call__(self, cells):
             import pickle
@@ -1953,11 +2085,20 @@ if _plugin_launcher is not None:
             import cloudpickle
 
             done = dict(self.done)
+            token = getattr(self, "token", None)
+            saved = None if token is None else _saved_cells(token)
+            if saved is not None:
+                for params in cells:
+                    if params[2] not in done:
+                        data = _load_saved_cell(saved, params[2])
+                        if data is not None:
+                            done[params[2]] = ("returned", data)
+                self.done = dict(done)
             try:
                 for params in cells:
                     num = params[2]
                     if num in done:
-                        continue  # finished before a requeue
+                        continue  # finished before the job was run again
                     try:
                         ret = self.launcher(*params)
                         # Each cell's return is a pickle of its own, which
@@ -1975,19 +2116,22 @@ if _plugin_launcher is not None:
                         data = cloudpickle.dumps(ret)
                         pickle.loads(data)
                         done[num] = ("returned", data)
+                        completed = not _task_failed(ret)
                     except Exception:  # noqa: BLE001 - the cell's, not the job's
                         done[num] = ("raised", traceback.format_exc())
+                        completed = False
                     self.done = dict(done)
+                    if saved is not None and completed:
+                        _save_cell(saved, num, data)
             except Exception:  # noqa: BLE001 - e.g. a signal's error between cells
                 # Raised outside any cell's Hydra job: the job stops here,
                 # and returns what it finished.
                 text = traceback.format_exc()
                 for params in cells:
                     done.setdefault(params[2], ("not run", text))
-            # Built only now: the first cell's `run_job` runs Hydra's plugin
-            # scan, which executes this module again and rebinds its classes,
-            # and cloudpickle pickles an instance of a class since rebound by
-            # value, as a class the driver's `_wait` would not know.
+            # Of classes kept the same objects across the plugin scan each
+            # cell's `run_job` runs (`_keep_first_classes`): pickled by
+            # reference, as classes the driver's `_wait` knows.
             return _GroupReturns(
                 {
                     num: value if how == "returned" else _Unreturned(how, value)
@@ -2002,7 +2146,8 @@ if _plugin_launcher is not None:
             import submitit
 
             return submitit.helpers.DelayedSubmission(
-                _CellGroup(self.launcher, self.done), cells
+                _CellGroup(self.launcher, self.done, getattr(self, "token", None)),
+                cells,
             )
 
     class MushinSlurmLauncher(_MushinSubmititMixin, _plugin_launcher.SlurmLauncher):
@@ -2023,6 +2168,30 @@ if _plugin_launcher is not None:
     class MushinLocalQueueConf(_plugin_config.LocalQueueConf):
         _target_: str = "hydra_plugins.mushin_submitit.launcher.MushinLocalLauncher"
         cells_per_job: int = 1
+
+    def _keep_first_classes(namespace: dict) -> None:
+        """Bind each class this module defines to the one its first
+        execution made, so its classes stay the same objects (#419).
+
+        Hydra's plugin scan executes this module again, in place, in every
+        process that runs a Hydra app or job (each job's first `run_job`
+        included), and each class statement binds a new class. cloudpickle
+        pickles an object whose class its module no longer binds by value,
+        and a job's checkpoint holds the launcher and its config, typed by a
+        queue conf above: the classes a requeued job rebuilt from that pickle
+        failed to pickle at its next checkpoint ("cannot pickle
+        'weakref.ReferenceType' object"), so a job requeued a second time
+        failed the cell it was in instead. Kept, they pickle by reference,
+        and `isinstance` holds across scans. The first classes are kept in
+        the namespace itself, which the scan executes the module in again."""
+        first = namespace.setdefault("_FIRST_CLASSES", {})
+        for name, value in list(namespace.items()):
+            if isinstance(value, type) and value.__module__ == namespace["__name__"]:
+                namespace[name] = first.setdefault(name, value)
+
+    # After every class statement, and before the configs are stored, so the
+    # store's nodes are of the classes kept.
+    _keep_first_classes(globals())
 
     ConfigStore.instance().store(
         group="hydra/launcher",
