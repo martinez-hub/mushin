@@ -253,7 +253,10 @@ rules:
   `mushin.collect` runs there, a `run()` started there from any process
   raises a `ValueError` naming the one running (its process and host): two
   runs would write the same cells. Wait for it, or stop it; a killed run
-  holds nothing, and `resume=True` then reuses what it completed.
+  holds nothing, and `resume=True` then reuses what it completed. A submitit
+  run killed while it sent its jobs leaves a `mushin_jobs/*.sending` file,
+  and `run()` raises a `RuntimeError` naming it and where to look for the
+  jobs; delete it once they are over, or were never sent.
 - **`compare_methods` needs exactly two dims, `method` and `seed`,** and
   `method` labels that stay distinct as text (it names them by `str()`, so an
   integer id is fine). Select or average away other dims on the Dataset first:

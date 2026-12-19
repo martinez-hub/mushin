@@ -117,7 +117,8 @@ def test_the_submission_is_the_plugins_own():
     )
     original = body(theirs, "import submitit", "jobs = executor.map_array")
     # mushin's edits, exactly: a local job's controller makes its log folder
-    # first; a cell settled in the driver needs no job; and (#348) a job of
+    # first; a cell settled in the driver needs no job; what a submission
+    # that raises had sent is made out (`_sending`); and (#348) a job of
     # several cells is submitted as `_submit_groups` submits it, just before
     # the plugin's own submission.
     lines = copied.splitlines()
@@ -130,6 +131,10 @@ def test_the_submission_is_the_plugins_own():
             "# mushin's: a cell settled in the driver needs no job.",
             "if idx in skip:",
             "continue",
+        ],
+        [
+            "# mushin's: what a submission that raises had sent is made out.",
+            "with self._sending(executor, job_params, sent or _Sent()):",
         ],
         [
             "# mushin's: several cells per job (#348).",
@@ -235,8 +240,10 @@ def test_a_local_jobs_controller_is_submitits_own():
             "job: LocalJob[R] = LocalJob(\nfolder=self.folder, "
             "job_id=str(process.pid), process=process, tasks=list(range(ntasks))\n)"
             "\nreturn job",
-            "return local.LocalJob(\nfolder=self.folder,\njob_id=str(process.pid),"
-            "\nprocess=process,\ntasks=list(range(ntasks)),\n)",
+            # Kept as started, for a submission that raises after it.
+            "return _started(\nself,\nlocal.LocalJob(\nfolder=self.folder,"
+            "\njob_id=str(process.pid),\nprocess=process,"
+            "\ntasks=list(range(ntasks)),\n),\n)",
         )
     )
     assert signature(executor._submit_command) == signature(

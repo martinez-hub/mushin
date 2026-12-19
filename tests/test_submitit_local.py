@@ -2009,6 +2009,168 @@ def test_a_driver_between_two_launches_refuses_a_second(
     assert _show(wd) == {0: "completed", 1: "completed"}
 
 
+def _sendings(wd: Path) -> list[str]:
+    return sorted(p.name for p in (wd / "mushin_jobs").glob("*.sending"))
+
+
+def _markers(wd: Path) -> list[str]:
+    return sorted(p.name for p in (wd / "mushin_jobs").glob("*.waiting"))
+
+
+def test_a_launch_is_recorded_as_sending_until_its_file_names_the_jobs(
+    tmp_path, monkeypatch, mushin_local
+):
+    """While its jobs are sent, a launch has no launch file yet: a record
+    beside where the file goes says they are being sent, and the marker
+    that says the driver waits is locked already; once the file names the
+    jobs, the record goes, and after the wait, the marker.
+
+    Regression: none released; found by a model of the launch protocol
+    (checked with TLC)."""
+    import socket
+
+    wd = tmp_path / "s"
+    seen = {}
+    submit = mushin_local.MushinLocalLauncher._submit
+    wait = mushin_local.MushinLocalLauncher._wait
+
+    def submitting(self, *args, **kwargs):
+        seen["sending"] = _sendings(wd)
+        seen["markers"] = _markers(wd)
+        seen["launches"] = _launches(wd)
+        (record,) = (wd / "mushin_jobs").glob("*.sending")
+        seen["record"] = json.loads(record.read_text(encoding="utf-8"))
+        return submit(self, *args, **kwargs)
+
+    def waiting(self, jobs, job_params):
+        seen["waiting"] = (_sendings(wd), _launches(wd), _markers(wd))
+        return wait(self, jobs, job_params)
+
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_submit", submitting)
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_wait", waiting)
+    ds = tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    run_id = seen["record"]["run_id"]
+    assert seen["sending"] == [f"{run_id}.0.sending"]
+    assert seen["markers"] == [f"{run_id}.0.waiting"]
+    assert seen["launches"] == []
+    assert seen["record"]["executor"] == "local"
+    assert seen["record"]["nums"] == [0, 1]
+    assert seen["record"]["host"] == socket.gethostname()
+    assert Path(seen["record"]["folder"]).is_relative_to(wd)
+    assert seen["waiting"] == (
+        [],
+        [f"{run_id}.0.json"],
+        [f"{run_id}.0.waiting"],
+    )
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+    assert (_sendings(wd), _launches(wd), _markers(wd)) == ([], [], [])
+
+
+def test_jobs_started_before_a_submission_raised_are_recorded(
+    tmp_path, monkeypatch, mushin_local
+):
+    """Starting the second cell's job raised, the first's running: the
+    launch file names the job started, which a later run judges as any
+    other, and no sending record stays.
+
+    Regression: none released; found by a model of the launch protocol
+    (checked with TLC)."""
+    wd = tmp_path / "s"
+    start = mushin_local._start_controller
+    started = []
+
+    def start_one(*args, **kwargs):
+        if started:
+            raise OSError("cannot start another process")
+        started.append(start(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(mushin_local, "_start_controller", start_one)
+    with pytest.raises(OSError, match="cannot start another process"):
+        tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    ((launch,),) = [_launches(wd)]
+    named = json.loads((wd / "mushin_jobs" / launch).read_text(encoding="utf-8"))
+    assert [(cell["num"], cell["job_id"]) for cell in named["cells"]] == [
+        (0, str(started[0].pid))
+    ]
+    assert _sendings(wd) == []
+    assert started[0].wait(timeout=60) == 0
+    monkeypatch.setattr(mushin_local, "_start_controller", start)
+    ds = tasks.record_pid.run(
+        seed=multirun([0, 1]), working_dir=str(wd), resume=True, **LOCAL
+    )
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+    assert (_sendings(wd), _launches(wd)) == ([], [])
+
+
+def test_a_submission_that_raised_having_sent_unknown_jobs_stops_later_runs(
+    tmp_path, monkeypatch, mushin_local
+):
+    """With submitit's own local executor, which keeps no account of what
+    it started, a submission that raised may have sent jobs that nothing
+    names: the sending record stays, `show` and `cancel` warn of it, and a
+    later run is refused until it is deleted.
+
+    Regression: none released; found by a model of the launch protocol
+    (checked with TLC)."""
+    from submitit.local import local
+
+    wd = tmp_path / "s"
+    start = local.start_controller
+    started = []
+
+    def start_one(*args, **kwargs):
+        if started:
+            raise OSError("cannot start another process")
+        started.append(start(*args, **kwargs))
+        return started[-1]
+
+    local_executor = mushin_local._local_executor
+    monkeypatch.setattr(mushin_local, "_local_executor", lambda: None)
+    monkeypatch.setattr(local, "start_controller", start_one)
+    with pytest.raises(OSError, match="cannot start another process"):
+        tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    started[0].wait(timeout=60)
+    ((name,),) = [_sendings(wd)]
+    assert _launches(wd) == []
+    with pytest.warns(UserWarning, match=re.escape(name)) as shown:
+        mushin.show(wd)
+    assert "ps -ef | grep" in str(shown[0].message)
+    with pytest.warns(UserWarning, match="cannot cancel the jobs of a run"):
+        assert mushin.cancel(wd) == []
+    monkeypatch.setattr(mushin_local, "_local_executor", local_executor)
+    monkeypatch.setattr(local, "start_controller", start)
+    with pytest.raises(RuntimeError, match=re.escape(name)) as refused:
+        tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    assert "stopped while it sent jobs" in str(refused.value)
+    (wd / "mushin_jobs" / name).unlink()
+    ds = tasks.record_pid.run(
+        seed=multirun([0, 1]), working_dir=str(wd), resume=True, **LOCAL
+    )
+    assert ds["v"].values.tolist() == [0.0, 1.0]
+
+
+def test_a_submission_interrupted_keeps_its_sending_record(
+    tmp_path, monkeypatch, mushin_local
+):
+    """Ctrl-C while the jobs are sent: what was sent is not known, so the
+    record stays, and the next run is refused."""
+    wd = tmp_path / "s"
+    submit = mushin_local.MushinLocalLauncher._submit
+
+    def interrupted(self, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_submit", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+    assert len(_sendings(wd)) == 1
+    assert (_launches(wd), _markers(wd)) == ([], [])
+    monkeypatch.setattr(mushin_local.MushinLocalLauncher, "_submit", submit)
+    with pytest.raises(RuntimeError, match="stopped while it sent jobs"):
+        tasks.record_pid.run(seed=multirun([0, 1]), working_dir=str(wd), **LOCAL)
+
+
 def test_wait_raising_after_waiting_removes_the_launch(
     tmp_path, monkeypatch, mushin_local
 ):
@@ -2356,6 +2518,8 @@ def test_wait_false_returns_while_the_jobs_wait(tmp_path, monkeypatch, left):
         **_gated(),
     )
     (launch,) = _launches(wd)
+    # Removed once the launch file named the jobs.
+    assert _sendings(wd) == []
     cells = json.loads((wd / "mushin_jobs" / launch).read_text())["cells"]
     assert summary == {
         "working_dir": str(wd.resolve()),

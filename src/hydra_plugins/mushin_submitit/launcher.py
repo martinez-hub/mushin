@@ -24,6 +24,10 @@ unchanged.
 For mushin's runner, each launch also names its jobs in a launch file
 under `<working_dir>/mushin_jobs/` until it has waited on them, so
 `mushin.show` can list the cells whose jobs have not started (`queued`).
+Until that file is written, a sending record beside it says that the jobs
+are being sent (`mushin._jobs.record_sending`): a driver stopped in between
+leaves jobs nothing else names, and the record stops a later run until
+someone has looked.
 
 Under `run(..., wait=False)` a launch records its jobs and returns without
 waiting on them; `mushin.collect` later rebuilds the jobs from their files
@@ -47,6 +51,7 @@ import re
 import shlex
 import subprocess
 import sys
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -144,47 +149,135 @@ if _plugin_launcher is not None:
                     # none does.
                     self._record_launch([], [], settled, job_overrides, initial_job_idx)
                 return [settled[n] for n in numbers]
-            jobs, job_params = self._submit(
-                job_overrides, initial_job_idx, skip=settled
-            )
-            launch = self._record_launch(
-                jobs,
-                job_params,
-                settled if detached else None,
-                job_overrides,
-                initial_job_idx,
-            )
-            if detached:
-                if launch is not None:
-                    _hold(jobs)
-                    returns = {
-                        p[2]: _pending_return(job)
-                        for job, p in zip(jobs, job_params, strict=True)
-                    }
-                    returns.update(settled)
-                    return [returns[n] for n in numbers]
-                # Nothing would find these jobs later.
-                log.warning(
-                    "mushin could not record this launch's jobs for "
-                    "`mushin.collect`, so it waits on them, as with wait=True."
-                )
+            sending_nums = [n for n in numbers if n not in settled]
+            # The launch file's path, known before any job is sent. Until
+            # the file names the jobs, a record beside it says they are
+            # being sent: a driver stopped in between leaves jobs nothing
+            # else names, and the record stops a later run (`_jobs.
+            # record_sending`). And a driver that waits holds the file's
+            # marker locked from before the file is written, so `show`
+            # never finds the file with no driver waiting on it while one
+            # does, which a job that died in between would drop out of
+            # the view.
+            planned = self._planned_launch(sending_nums[0])
+            sending = self._record_sending(planned, sending_nums)
+            jobs = launch = None
             try:
-                with _waiting_on(launch, self._EXECUTOR):
+                with _waiting_on(None if detached else planned, self._EXECUTOR):
+                    sent = _Sent()
+                    try:
+                        jobs, job_params = self._submit(
+                            job_overrides, initial_job_idx, skip=settled, sent=sent
+                        )
+                    except Exception:
+                        self._after_failed_send(sending, sent)
+                        raise
+                    launch = self._record_launch(
+                        jobs,
+                        job_params,
+                        settled if detached else None,
+                        job_overrides,
+                        initial_job_idx,
+                    )
+                    if launch is not None:
+                        _forget_sending(sending)
+                    if detached:
+                        if launch is not None:
+                            _hold(jobs)
+                            returns = {
+                                p[2]: _pending_return(job)
+                                for job, p in zip(jobs, job_params, strict=True)
+                            }
+                            returns.update(settled)
+                            return [returns[n] for n in numbers]
+                        # Nothing would find these jobs later.
+                        log.warning(
+                            "mushin could not record this launch's jobs for "
+                            "`mushin.collect`, so it waits on them, as with "
+                            "wait=True."
+                        )
                     waited = self._wait(jobs, job_params)
             except Exception:
                 # `_wait` raises only once it has visited every job, but a
                 # job it could not tell had ended may still be queued: then
-                # the launch stays. Without one (a plain Hydra task, or a
-                # write that failed) the scheduler is not asked again.
-                if launch is not None and all(_ended(job) for job in jobs):
+                # the launch stays, and so does a sending record that stands
+                # for a launch file that could not be written. Without
+                # either (a plain Hydra task) the scheduler is not asked
+                # again. A submission that raised has settled its record.
+                if jobs is not None and all(_ended(job) for job in jobs):
                     _forget(launch)
+                    _forget_sending(sending)
                 raise
             # A BaseException (Ctrl-C, SystemExit) leaves the launch: its
             # jobs may still be queued, and `show` keeps listing them so.
             _forget(launch)
+            _forget_sending(sending)
             returns = dict(zip([p[2] for p in job_params], waited, strict=True))
             returns.update(settled)
             return [returns[n] for n in numbers]
+
+        def _planned_launch(self, first) -> Path | None:
+            """The launch file `_record_launch` writes for a launch whose
+            first job is number ``first``; None for a task function other
+            than mushin's runner, which gets none."""
+            runner = self.task_function
+            run_id = getattr(runner, "run_id", None)
+            if not getattr(runner, "_mushin_collects_dead_jobs", False) or not run_id:
+                return None
+            from mushin._jobs import launch_path
+
+            return launch_path(Path(str(self.config.hydra.sweep.dir)), run_id, first)
+
+        def _record_sending(self, planned, nums) -> Path | None:
+            """Record, beside the launch file ``planned``, that the jobs of
+            cells ``nums`` are being sent (`mushin._jobs.record_sending`);
+            return the record's path, or None with no ``planned`` or when
+            the record cannot be written, which warns: the sweep goes on."""
+            if planned is None:
+                return None
+            try:
+                import socket
+
+                from submitit.core.utils import JobPaths
+
+                from mushin._jobs import record_sending
+
+                folder = JobPaths.get_first_id_independent_folder(
+                    self.params["submitit_folder"]
+                )
+                return record_sending(
+                    planned,
+                    run_id=self.task_function.run_id,
+                    executor=self._EXECUTOR,
+                    folder=str(folder),
+                    host=socket.gethostname(),
+                    nums=nums,
+                )
+            except Exception as exc:  # noqa: BLE001 - the sweep goes on
+                log.warning(
+                    "mushin could not record that this launch's jobs are being "
+                    "sent: if this driver stops before it records them, a later "
+                    f"run() will not know that they may still run ({exc!r})."
+                )
+                return None
+
+        def _after_failed_send(self, sending, sent) -> None:
+            """The submission raised, having sent what ``sent`` (a `_Sent`)
+            makes out. Name the jobs it started in a launch file, which a
+            later run reads as any other (they run on: stopping a local
+            job's controller would orphan its task), and remove the sending
+            record; nothing sent, remove it. Where what was sent is not
+            known, the record stays, and a later run refuses the dir until
+            someone has looked."""
+            if sending is None or not sent.known:
+                return
+            if sent.jobs:
+                if self._record_launch(sent.jobs, sent.params) is None:
+                    return
+                # Held, as a detached launch's are: dropped while running,
+                # a `Popen` warns whenever it is collected.
+                _hold(sent.jobs)
+            _forget_sending(sending)
 
         def _settled_in_driver(self, job_overrides, initial_job_idx):
             """The JobReturns of the cells mushin's runner says need no job
@@ -279,11 +372,13 @@ if _plugin_launcher is not None:
                 )
             return settled
 
-        def _submit(self, job_overrides, initial_job_idx, skip=()):
+        def _submit(self, job_overrides, initial_job_idx, skip=(), sent=None):
             """hydra-submitit-launcher 1.4's `launch()` up to its submission,
             but for the cells in ``skip``, which need no job
             (`tests/test_submitit_launcher.py` pins that body, so a
             plugin release that changes it fails until this is compared).
+            When the submission raises, ``sent`` (a `_Sent`) says what it
+            had sent, as far as `_sending` can tell.
             1.2.0's differs only in leaving ``python`` out of
             ``specific_init_keys``; its config has no ``python`` field, so
             on 1.2.0 the key changes nothing unless a config adds one."""
@@ -347,13 +442,66 @@ if _plugin_launcher is not None:
                     )
                 )
 
-            # mushin's: several cells per job (#348).
-            if self._cells_per_job > 1:
-                return self._submit_groups(executor, job_params), job_params
-            jobs = executor.map_array(self, *zip(*job_params))  # noqa: B905
+            # mushin's: what a submission that raises had sent is made out.
+            with self._sending(executor, job_params, sent or _Sent()):
+                # mushin's: several cells per job (#348).
+                if self._cells_per_job > 1:
+                    return self._submit_groups(executor, job_params), job_params
+                jobs = executor.map_array(self, *zip(*job_params))  # noqa: B905
             # mushin's: a SLURM job has ended when SLURM says so.
             _watch(jobs, _clusters(self.params))
             return jobs, job_params
+
+        @contextlib.contextmanager
+        def _sending(self, executor, job_params, sent):
+            """Around the submission of ``job_params`` by ``executor``: when
+            it raises, make out what it had sent into ``sent`` (a `_Sent`).
+
+            A local job's controller is started one job after another, so a
+            submission can raise having started some: mushin's executor
+            (`_local_executor`) keeps those it started, in order, one per
+            job, and so per cell or per group of cells. A SLURM submission
+            is one ``sbatch`` call, of an array or of one job. submitit
+            writes its script into the jobs' folder just before it runs
+            ``sbatch``: with no new script, nothing was sent; with
+            ``sbatch`` refusing the script (it exited with an error), nor
+            was anything. Otherwise what was sent is not known (``sbatch``
+            killed, or the submission raised once it had returned), nor
+            with submitit's own local executor, which keeps nothing."""
+            folder = None
+            if self._EXECUTOR == "slurm":
+                from submitit.core.utils import JobPaths
+
+                folder = JobPaths.get_first_id_independent_folder(
+                    self.params["submitit_folder"]
+                )
+            before = _submission_scripts(folder)
+            try:
+                yield
+            except Exception as exc:
+                if folder is not None:
+                    after = _submission_scripts(folder)
+                    sent.known = _sbatch_refused(exc) or (
+                        before is not None and after is not None and after <= before
+                    )
+                else:
+                    started = _started_jobs(executor)
+                    if started is not None:
+                        size = self._cells_per_job
+                        groups = [
+                            job_params[i : i + size]
+                            for i in range(0, len(job_params), size)
+                        ]
+                        sent.known = True
+                        sent.jobs = [
+                            job
+                            for job, group in zip(started, groups, strict=False)
+                            for _ in group
+                        ]
+                        sent.params = [
+                            p for group in groups[: len(started)] for p in group
+                        ]
+                raise
 
         def _submit_groups(self, executor, job_params):
             """Submit the cells of ``job_params`` (one per cell, in order) as
@@ -844,14 +992,99 @@ if _plugin_launcher is not None:
                 )
                 # Returned as built: bound to a name, it would read to
                 # tests/test_upstream_internals.py's scan as every `job` here.
-                return local.LocalJob(
-                    folder=self.folder,
-                    job_id=str(process.pid),
-                    process=process,
-                    tasks=list(range(ntasks)),
+                # Kept as started, for a submission that raises after it
+                # (`_MushinSubmititMixin._sending`).
+                return _started(
+                    self,
+                    local.LocalJob(
+                        folder=self.folder,
+                        job_id=str(process.pid),
+                        process=process,
+                        tasks=list(range(ntasks)),
+                    ),
                 )
 
         return _LocalExecutor
+
+    #: The jobs each of `_local_executor`'s executors has started, in
+    #: order, kept here rather than on submitit's object; an executor is
+    #: built for one submission, and its entry goes with it.
+    _STARTED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+    def _started(executor, job):
+        """Keep ``job``, which ``executor`` (`_local_executor`'s) has just
+        started; return it."""
+        _STARTED.setdefault(executor, []).append(job)
+        return job
+
+    def _started_jobs(executor) -> list | None:
+        """The jobs a `submitit_local` launch's executor has started, in
+        order (`_started`), none if it started none; None where its
+        executor is submitit's own, which keeps none (`_local_executor`)."""
+        inner = executor._executor
+        mine = _local_executor()
+        if mine is None or type(inner) is not mine:
+            return None
+        return list(_STARTED.get(inner, ()))
+
+    class _Sent:
+        """What a submission that raised had sent, as `_sending` makes it
+        out: ``known`` once ``jobs`` (one per cell, the cell's job, with
+        the cell's ``params``) is all it sent."""
+
+        def __init__(self) -> None:
+            self.known = False
+            self.jobs: list = []
+            self.params: list = []
+
+    def _submission_scripts(folder) -> frozenset | None:
+        """The names of the scripts submitit has written into ``folder`` to
+        send with ``sbatch`` (``.submission_file_<uuid>.sh``, kept there as
+        a link once sent); none without a folder, or before it is made;
+        None where it cannot be listed, so nothing is concluded from it.
+        Listed with `os.listdir`, which raises where `Path.glob` may pass
+        an error over in silence."""
+        if folder is None:
+            return frozenset()
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            return frozenset()
+        except OSError:
+            return None
+        return frozenset(n for n in names if n.startswith(".submission_file_"))
+
+    # What an ``sbatch`` that lost its controller mid-call writes before it
+    # exits with an error, though the controller may have queued the job
+    # ("Socket timed out on send/recv operation", "Zero Bytes were
+    # transmitted or received"): such an error does not say that nothing
+    # was sent.
+    _SBATCH_UNSURE = re.compile(
+        r"timed out|zero bytes|socket|connection|communication", re.IGNORECASE
+    )
+
+    def _sbatch_refused(exc) -> bool:
+        """Whether ``exc`` is submitit's error for an ``sbatch`` that exited
+        with an error, having queued nothing: one whose error names no lost
+        connection to the controller (`_SBATCH_UNSURE`), and not one that
+        submitit killed."""
+        from submitit.core.utils import FailedJobError
+
+        cause = exc.__cause__
+        if not (
+            isinstance(exc, FailedJobError)
+            and isinstance(cause, subprocess.CalledProcessError)
+        ):
+            return False
+        return not _SBATCH_UNSURE.search(str(cause.stderr or ""))
+
+    def _forget_sending(path) -> None:
+        """Remove a sending record (`mushin._jobs.forget_sending`);
+        nothing for a launch that wrote none."""
+        if path is not None:
+            from mushin._jobs import forget_sending
+
+            forget_sending(path)
 
     def _make_log_folders_first(executor) -> None:
         """Give a `submitit_local` launch's executor `_local_executor`'s
@@ -1006,10 +1239,12 @@ if _plugin_launcher is not None:
             return None
 
     def _waiting_on(launch, executor):
-        """While its body runs, the driver's wait on a local launch's jobs,
-        hold the lock that tells `show` the driver still waits, though each
-        job's process may have exited (`mushin._jobs.waiting_on`). A SLURM
-        launch needs none: its jobs are never judged by their processes."""
+        """While its body runs, from before a local launch's jobs are sent
+        to the end of the driver's wait on them, hold the lock that tells
+        `show` the driver still waits, though each job's process may have
+        exited (`mushin._jobs.waiting_on`); ``launch`` is the launch file
+        the driver will write (`_planned_launch`). A SLURM launch needs
+        none: its jobs are never judged by their processes."""
         if launch is None or executor != "local":
             return contextlib.nullcontext()
         from mushin._jobs import waiting_on

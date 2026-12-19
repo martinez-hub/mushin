@@ -99,6 +99,8 @@ SCHEMA = 1
 # A launch file's name; a writer's temporary sibling (``<name>.<pid>.<hex>.tmp``)
 # does not match, and is not read.
 _NAME = re.compile(r"(?P<run_id>[0-9a-f]{32})\.\d+\.json")
+# A sending record's name (`record_sending`), beside its launch file's.
+_SENDING_NAME = re.compile(r"(?P<run_id>[0-9a-f]{32})\.\d+\.sending")
 # A SLURM job id (``<array>_<index>`` for an array task) or a local process
 # id: digits only, so an id never reaches a command line as anything else.
 _JOB_ID = re.compile(r"\d+(?:_\d+)?")
@@ -237,10 +239,18 @@ def record_launch(
     if sweep_dir is not None:
         payload["sweep_dir"] = sweep_dir
     first = cells[0].num if cells else settled[0].num
-    path = Path(root) / JOBS_DIR / f"{run_id}.{first}.json"
+    path = launch_path(root, run_id, first)
     _atomic_write_json(path, payload)
     _note_launch(path.parent)
     return path
+
+
+def launch_path(root, run_id: str, first: int) -> Path:
+    """The launch file of run ``run_id``'s launch whose first job is number
+    ``first``, under sweep root ``root`` (`record_launch`): known before
+    the launch's jobs are sent, so its marker (`waiting_on`) and sending
+    record (`record_sending`) can be made first."""
+    return Path(root) / JOBS_DIR / f"{run_id}.{first}.json"
 
 
 def forget_launch(path) -> None:
@@ -262,6 +272,155 @@ def forget_launch(path) -> None:
     # The marker a killed driver left (`waiting_on`): unlocked, it says
     # nothing, so one that stays is only clutter.
     _unlink_marker(waiting_path(path))
+    # A sending record its driver had no time to remove once it wrote the
+    # launch file (`record_sending`): it named no more than the launch
+    # file, but alone it would stop every later run.
+    forget_sending(sending_path(path))
+
+
+@dataclass(frozen=True)
+class Sending:
+    """A sending record (`record_sending`): the run ``run_id`` was sending
+    the jobs of cells ``nums`` with ``executor`` from ``host``, their files
+    under submitit's ``folder``."""
+
+    path: Path
+    run_id: str
+    executor: str
+    folder: str
+    host: str
+    nums: tuple[int, ...]
+
+
+def sending_path(path) -> Path:
+    """The sending record of launch file ``path`` (`record_sending`):
+    ``<run id>.<first job number>.sending``, a name `read_launches` does
+    not read."""
+    return Path(path).with_suffix(".sending")
+
+
+def record_sending(
+    path, *, run_id: str, executor: str, folder: str, host: str, nums: Iterable[int]
+) -> Path:
+    """Record, before a launch's jobs are sent, that they are: the cells
+    ``nums``, beside where the launch file ``path`` will name their jobs
+    (`launch_path`). Return the record's path. Its driver removes it once
+    the launch file is written (`forget_sending`), or the submission has
+    failed having sent nothing.
+
+    A driver stopped between sending its jobs and recording them (killed,
+    or Ctrl-C while ``sbatch`` ran) leaves jobs that no file names: they
+    may be queued or running, and would write the cells of a run started
+    next. The record left behind says so (`read_sendings`): `run()` and
+    `mushin.collect` refuse the dir until it is deleted, and `mushin.show`
+    and `mushin.cancel` warn."""
+    from ._sweep_io import _atomic_write_json
+
+    record = sending_path(path)
+    _atomic_write_json(
+        record,
+        {
+            "schema": SCHEMA,
+            "run_id": run_id,
+            "executor": executor,
+            "folder": folder,
+            "host": host,
+            "nums": list(nums),
+        },
+    )
+    return record
+
+
+def forget_sending(path) -> None:
+    """Remove a sending record (`record_sending`), if it is still there.
+    One that stays stops every later run in the dir, so a failure is
+    logged, with the file to delete."""
+    from ._sweep_io import _while_held
+
+    try:
+        _while_held(lambda: Path(path).unlink(missing_ok=True))
+    except OSError as exc:
+        log.warning(
+            f"mushin could not remove {str(path)!r} ({exc!r}), which says a run "
+            "was sending jobs: a later run() in this dir refuses to start until "
+            "it is deleted."
+        )
+
+
+def read_sendings(root) -> tuple[list[Sending], list[Path]]:
+    """The sending records under sweep root ``root`` that no launch file
+    stands beside (`record_sending`), and the paths of those that cannot be
+    read. One beside its launch file says no more than the file: its driver
+    had sent the jobs and named them."""
+    folder = Path(root) / JOBS_DIR
+    try:
+        paths = sorted(p for p in folder.iterdir() if _SENDING_NAME.fullmatch(p.name))
+    except OSError:  # no launch was ever recorded here
+        return [], []
+    records, bad = [], []
+    for path in paths:
+        if path.with_suffix(".json").exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:  # removed by its driver meanwhile
+            continue
+        except (OSError, ValueError, RecursionError):
+            bad.append(path)
+            continue
+        record = _sending(path, data)
+        if record is None:
+            bad.append(path)
+        else:
+            records.append(record)
+    return records, bad
+
+
+def _sending(path: Path, data: Any) -> Sending | None:
+    """``data`` as a Sending, or None when it is not one as written."""
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        return None
+    nums = data.get("nums")
+    fields = (data.get(k) for k in ("run_id", "executor", "folder", "host"))
+    run_id, executor, folder, host = fields
+    if not (
+        isinstance(run_id, str)
+        and executor in _EXECUTORS
+        and isinstance(folder, str)
+        and isinstance(host, str)
+        and isinstance(nums, list)
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in nums)
+    ):
+        return None
+    return Sending(path, run_id, executor, folder, host, tuple(nums))
+
+
+def sending_lines(records: Iterable[Sending], bad: Iterable[Path]) -> list[str]:
+    """A line per sending record (`read_sendings`), for a message that
+    says what to look for before deleting it."""
+    lines = []
+    for record in records:
+        cells = (
+            f"cell {record.nums[0]}"
+            if len(record.nums) == 1
+            else f"{len(record.nums)} cells from number {min(record.nums, default=0)}"
+        )
+        if record.executor == "slurm":
+            where = (
+                f"sent to SLURM from host {record.host!r}: look for them with "
+                "`squeue --me`, those whose logs are under "
+                f"{record.folder!r} (`scontrol show job <id>` names them), and "
+                "cancel them with `scancel <id>`"
+            )
+        else:
+            where = (
+                f"run as processes on host {record.host!r}: look there for "
+                f"submitit's controllers on {record.folder!r} "
+                f"(`ps -ef | grep {record.folder}`), and stop them"
+            )
+        lines.append(f"{record.path} (run {record.run_id}, {cells}): {where}")
+    lines.extend(f"{path} (cannot be read)" for path in bad)
+    return lines
 
 
 def waiting_path(path) -> Path:
@@ -292,7 +451,11 @@ def waiting_on(path) -> Iterator[None]:
     thread of it, does not ask the lock, which on a filesystem that emulates
     `flock` with POSIX locks it could not read.
 
-    Nothing is held when ``path`` is None (no launch file was written), or
+    The launcher takes the lock before it sends the jobs and writes the
+    file, so no reader finds the file before the lock that goes with it.
+
+    Nothing is held when ``path`` is None (a plain Hydra task's launch,
+    which gets no launch file), or
     when the marker cannot be made or locked (no `fcntl`, as on Windows, a
     filesystem without locks, or a lock server that does not answer within
     `_LOCK_TIMEOUT_S`): the launch is then read by its jobs alone, as before
@@ -1241,6 +1404,12 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
     clusters (``--clusters``) is out of plain ``scontrol``'s sight: the
     warning names the ``scancel --clusters=...`` command to run, and its
     file is removed.
+
+    Nor are the jobs of a submission being sent, whose file does not yet
+    name them, or of a driver stopped while it sent them (killed, or
+    interrupted while ``sbatch`` ran), which never named them: a
+    ``.sending`` file under ``mushin_jobs/`` stands for them, and
+    ``cancel`` warns with the commands that find them.
     """
     from ._console import echo
 
@@ -1253,6 +1422,18 @@ def cancel(working_dir, *, dry_run: bool = False) -> list[str]:
             f"mushin.cancel could not read the launch files {[p.name for p in bad]} "
             f"in {str(root / JOBS_DIR)!r}; the jobs they name, if any, are not "
             "cancelled.",
+            UserWarning,
+            stacklevel=2,
+        )
+    records, unread = read_sendings(root)
+    if records or unread:
+        listed = "".join(f"\n  - {line}" for line in sending_lines(records, unread))
+        warnings.warn(
+            "mushin.cancel cannot cancel the jobs of a run that is sending them, "
+            "or stopped while it sent them, before it recorded which: nothing "
+            f"names them.{listed}\nOnce the run has recorded them (its driver "
+            "still runs), cancel again; or cancel them by hand and delete the "
+            "file listed.",
             UserWarning,
             stacklevel=2,
         )
@@ -1607,6 +1788,30 @@ def _first_line(text: str) -> str:
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
+def _refuse_sending(root: Path, who: str, run_id: str | None = None) -> None:
+    """Raise a RuntimeError when a sending record is left under ``root``
+    (`read_sendings`), of run ``run_id`` if given: a driver stopped while
+    it sent jobs, before it recorded which, so nothing tells whether they
+    still run. Read by a driver that holds the dir's lock (`driving`), so
+    the driver that wrote it is not running (unless the dir could not be
+    locked)."""
+    records, bad = read_sendings(root)
+    if run_id is not None:
+        records = [r for r in records if r.run_id == run_id]
+        bad = [p for p in bad if p.name.startswith(f"{run_id}.")]
+    if not (records or bad):
+        return
+    listed = "".join(f"\n  - {line}" for line in sending_lines(records, bad))
+    raise RuntimeError(
+        f"mushin: {who} found that a run stopped while it sent jobs into "
+        f"working_dir {str(root)!r}, before it recorded which, so it cannot tell "
+        "whether they are queued or running, and they would write the cells "
+        f"this run writes. Nothing was written.{listed}\nOnce they are over, or "
+        "were never sent, delete the file listed to run again: `resume=True` "
+        "reuses the cells they completed."
+    )
+
+
 def _forget_all(paths: Iterable[Path]) -> None:
     for path in paths:
         forget_launch(path)
@@ -1660,6 +1865,7 @@ def refuse_live_launches(working_dir) -> list[Path]:
     is refused with a RuntimeError. Each message names the launch file to
     delete once its jobs are known to be over."""
     root = Path(working_dir)
+    _refuse_sending(root, "run()")
     launches, bad = read_launches(root)
     if bad:
         warnings.warn(

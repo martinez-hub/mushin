@@ -140,9 +140,13 @@ def collect_into(wf, working_dir, metrics_filename):
 def _collect(wf, root: Path, multirun_cfg, metrics_filename):
     """`collect_into`, for sweep dir ``root``, whose driver lock it holds,
     and its ``multirun_cfg``."""
-    from ._jobs import read_launches
+    from ._jobs import _refuse_sending, read_launches
 
     run_id = _run_stamp(multirun_cfg)
+    if run_id is not None:
+        # Its driver stopped while it sent jobs, before it recorded which:
+        # nothing names them to wait on.
+        _refuse_sending(root, "mushin.collect", run_id)
     # A workflow collected on keeps nothing of a run it held before, whatever
     # collect does next: raises, reloads, or post-processes.
     _forget_run(wf)
