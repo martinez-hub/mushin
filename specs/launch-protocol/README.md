@@ -97,3 +97,8 @@ The driver lock (`FixDriverLock`) fixes G1 and G2. The sending record
   TLC checks every state within them, but a bug that needs three runs or
   three cells is out of its reach.
 - `cancel`, `collect` with `wait=False`, `sample=` and `cache_dir` are left out.
+- Its driver lock is always taken. Where mushin cannot take it (a filesystem
+  that refuses `flock` or whose lock server does not answer, a lock file that
+  cannot be opened), `run()` warns and goes ahead without it: that run is the
+  design without `FixDriverLock`, whose gaps the `gap-driver-lock`
+  configurations show.
