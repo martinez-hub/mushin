@@ -9,10 +9,13 @@ how `run()` chooses it.
 
 import hashlib
 import inspect
+import json
+import os
 import pickle
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -1988,6 +1991,192 @@ def test_a_checkpoint_carries_the_finished_cells():
     returned = {n: pickle.loads(data) for n, data in delayed.result().items()}
     assert returned == {1: "ret1", 2: "ret2", 3: "ret3"}
     assert fake.calls == [2, 3]
+
+
+def _in_a_job(monkeypatch, folder, executor):
+    """The environment submitit runs a job's process in, as its
+    `JobEnvironment` reads it: SLURM's task 0 of array 4242, or local job
+    77, logging under ``folder``; returns that job's own folder."""
+    for name in ("SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "_TEST_CLUSTER_"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("SUBMITIT_EXECUTOR", executor)
+    monkeypatch.setenv("SUBMITIT_FOLDER", str(folder / "%j"))
+    if executor == "slurm":
+        monkeypatch.setenv("SLURM_JOB_ID", "4243")
+        monkeypatch.setenv("SLURM_ARRAY_JOB_ID", "4242")
+        monkeypatch.setenv("SLURM_ARRAY_TASK_ID", "0")
+        return folder / "4242_0"
+    monkeypatch.setenv("SUBMITIT_LOCAL_JOB_ID", "77")
+    return folder / "77"
+
+
+@pytest.mark.parametrize("executor", ["slurm", "local"])
+def test_a_job_run_again_from_its_submission_skips_the_cells_it_finished(
+    tmp_path, monkeypatch, executor
+):
+    """SLURM runs a requeued job again from the submission it last saved,
+    which is the one it was sent with when nothing checkpointed the job: a
+    preemption without a signal first (SLURM's default) or a node failure.
+    Each cell the job finishes is saved as it ends, in the job's log folder,
+    so the job run again skips those and runs again only the cell it was
+    in, as that cell's one-cell job would, where it ran every cell again
+    (seen on SLURM, #419). A cell that raised stays raised, as a checkpoint
+    keeps it. Mutants caught: nothing saved; saved but not read back."""
+    import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup, _Unreturned
+
+    _in_a_job(monkeypatch, tmp_path, executor)
+    cells = _cells(1, 2, 3, 4)
+    fake = _Cells({2: RuntimeError("its own"), 3: KeyboardInterrupt()})
+    submitted = cloudpickle.dumps(_CellGroup(fake))
+    first = cloudpickle.loads(submitted)
+    with pytest.raises(KeyboardInterrupt):  # the job, killed in cell 3
+        first(cells)
+    assert first.launcher.calls == [1, 2, 3]
+    again = cloudpickle.loads(submitted)
+    del again.launcher.outcomes[3]
+    out = again(cells)
+    assert again.launcher.calls == [3, 4]
+    returned = {n: pickle.loads(out[n]) for n in (1, 3, 4)}
+    assert returned == {1: "ret1", 3: "ret3", 4: "ret4"}
+    assert isinstance(out[2], _Unreturned) and out[2].why == "raised"
+    assert "RuntimeError: its own" in out[2].text
+    # And once more, as a job requeued after it had finished every cell.
+    last = cloudpickle.loads(submitted)
+    assert {n: pickle.loads(last(cells)[n]) for n in (1, 3, 4)} == returned
+    assert last.launcher.calls == []
+
+
+def test_cells_another_launch_saved_are_run(tmp_path, monkeypatch):
+    """A local job's id is its controller's pid, which a later launch into
+    the same sweep can be given again, so its log folder can hold what an
+    earlier launch's job saved: those cells are not this job's to skip.
+    Mutant caught: the saved cells keyed by the job alone."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    _in_a_job(monkeypatch, tmp_path, "local")
+    _CellGroup(_Cells({2: "old"}))(_cells(1, 2))
+    fake = _Cells()
+    out = _CellGroup(fake)(_cells(1, 2))
+    assert fake.calls == [1, 2]
+    assert pickle.loads(out[2]) == "ret2"
+
+
+def test_a_saved_cell_that_does_not_load_runs_again(tmp_path, monkeypatch):
+    """What a job saved is read back by the same job, but a file that does
+    not load (cut short by a full disk, say) is no reason to fail the job:
+    its cell runs again."""
+    import cloudpickle
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    folder = _in_a_job(monkeypatch, tmp_path, "slurm")
+    submitted = cloudpickle.dumps(_CellGroup(_Cells()))
+    cloudpickle.loads(submitted)(_cells(1, 2))
+    saved = [path for path in folder.rglob("*") if path.is_file()]
+    assert len(saved) == 2
+    for path in saved:
+        path.write_bytes(b"not a pickle")
+    again = cloudpickle.loads(submitted)
+    out = again(_cells(1, 2))
+    assert again.launcher.calls == [1, 2]
+    assert pickle.loads(out[1]) == "ret1"
+
+
+def test_a_cell_that_cannot_be_saved_still_returns(tmp_path, monkeypatch, caplog):
+    """Saving a finished cell only spares a job run again from running it
+    again: a folder the job cannot write in leaves each cell's return to
+    the job's result, as before, and says why in the job's log."""
+    import hydra_plugins.hydra_submitit_launcher  # noqa: F401 - declared: must import, not skip
+
+    from hydra_plugins.mushin_submitit.launcher import _CellGroup
+
+    folder = _in_a_job(monkeypatch, tmp_path, "slurm")
+    folder.write_text("")  # a file where the job's folder should be
+    fake = _Cells()
+    with caplog.at_level("WARNING", logger="hydra_plugins.mushin_submitit.launcher"):
+        out = _CellGroup(fake)(_cells(1, 2))
+    assert fake.calls == [1, 2]
+    assert {n: pickle.loads(out[n]) for n in (1, 2)} == {1: "ret1", 2: "ret2"}
+    assert "could not save" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
+def test_slurm_running_a_job_again_runs_only_the_cells_it_had_not_finished(
+    tmp_path, monkeypatch
+):
+    """End to end on the job's side: a sweep of three cells in one job,
+    submitted through a stand-in sbatch, whose job is then run as SLURM runs
+    it (submitit's `_submit` under SLURM's environment), twice: killed in its
+    second cell, as a preemption without a signal kills it, then to its end,
+    as SLURM runs it requeued. The second run skips the first cell: its
+    record says it ran once, and the job's result holds all three cells."""
+    from mushin import multirun
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "sbatch").write_text('#!/bin/sh\necho "Submitted batch job 4242"\n')
+    (bin_dir / "srun").write_text("#!/bin/sh\nexit 0\n")
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    wd = tmp_path / "s"
+    summary = tasks.die_when_told.run(
+        seed=multirun([0, 1, 2]),
+        working_dir=str(wd),
+        launcher="submitit_slurm",
+        launcher_config={"cells_per_job": 3},
+        wait=False,
+    )
+    assert summary["job_ids"] == ["4242"]
+    tests = str(Path(__file__).resolve().parent)
+    # Only the job's own: a suite run inside a SLURM job (or a submitit
+    # one) must not lend this job that job's ids.
+    env = {
+        **{
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("SLURM_", "SUBMITIT_")) and key != "_TEST_CLUSTER_"
+        },
+        "PYTHONPATH": os.pathsep.join(
+            p for p in (tests, os.environ.get("PYTHONPATH", "")) if p
+        ),
+        "SUBMITIT_EXECUTOR": "slurm",
+        "SLURM_JOB_ID": "4242",
+        "SLURM_NTASKS": "1",
+        "SLURM_PROCID": "0",
+        "SLURM_LOCALID": "0",
+        "SLURM_NODEID": "0",
+        "SLURM_JOB_NUM_NODES": "1",
+        "SLURM_JOB_NODELIST": "localhost",
+    }
+    job = [
+        sys.executable,
+        "-u",
+        "-m",
+        "submitit.core._submit",
+        str(wd / ".submitit" / "%j"),
+    ]
+    killed = subprocess.run(
+        job, env={**env, "MUSHIN_TEST_DIE": "1"}, cwd=tmp_path, capture_output=True
+    )
+    assert killed.returncode == 9, killed.stderr
+    result = wd / ".submitit" / "4242" / "4242_0_result.pkl"
+    assert not result.exists()
+    again = subprocess.run(job, env=env, cwd=tmp_path, capture_output=True, text=True)
+    assert again.returncode == 0, again.stderr
+    how, returns = pickle.loads(result.read_bytes())
+    assert how == "success" and sorted(returns) == [0, 1, 2]
+    attempts = [
+        json.loads((wd / str(n) / "mushin_cell_status.json").read_text())["attempt"]
+        for n in (0, 1, 2)
+    ]
+    assert attempts == [1, 2, 1]
 
 
 def test_a_job_of_several_cells_is_waited_on_once(launcher):

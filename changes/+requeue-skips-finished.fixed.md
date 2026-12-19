@@ -1,0 +1,1 @@
+A SLURM job of several cells (`cells_per_job`) that SLURM requeues without a signal first, as after a preemption (SLURM's default) or a node failure, runs again only the cells it had not finished. Before, it ran every cell again, since only submitit's checkpoint at a signal carried the finished ones: each cell's result is now saved in the job's log folder as the cell ends.

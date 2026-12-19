@@ -1969,12 +1969,74 @@ if _plugin_launcher is not None:
         number (#348). `_wait` tells it from a one-cell job's `JobReturn`
         by its type."""
 
+    def _saved_cells(token: str) -> Path | None:
+        """Where a job of several cells saves each cell it finishes (#419):
+        a folder of its own in the job's log folder, named for the job and
+        for the submission ``token`` its `_CellGroup` was sent with, or None
+        outside a submitit job.
+
+        SLURM runs a requeued job again from the submission it last saved:
+        the one it was sent with, when nothing checkpointed the job (a
+        preemption without a signal first, SLURM's default, or a node
+        failure). The cells it finished before are read back from here and
+        skipped. The token keeps another launch's job, given the same id (a
+        local job's id is its controller's pid), from skipping cells it
+        never ran."""
+        if not os.environ.get("SUBMITIT_EXECUTOR"):
+            return None
+        import submitit
+
+        try:
+            env = submitit.JobEnvironment()
+            return Path(env.paths.folder) / f"{env.job_id}_cells_{token}"
+        except (RuntimeError, KeyError):  # not in a submitit job after all
+            return None
+
+    def _load_saved_cell(folder: Path, num: int):
+        """The ``(how, value)`` this job saved for cell ``num``, or None to
+        run the cell (again)."""
+        import pickle
+
+        path = folder / f"{num}.pkl"
+        try:
+            how, value = pickle.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        except Exception:  # noqa: BLE001 - one that does not load is run again
+            log.warning(f"mushin: running cell {num} again: {path} does not load")
+            return None
+        if (how, type(value)) not in {("returned", bytes), ("raised", str)}:
+            return None
+        return how, value
+
+    def _save_cell(folder: Path, num: int, outcome) -> None:
+        """Save cell ``num``'s ``(how, value)`` for a run of this job again,
+        whole or not at all (written aside, then renamed over)."""
+        import pickle
+
+        path = folder / f"{num}.pkl"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            aside = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            aside.write_bytes(pickle.dumps(outcome))
+            os.replace(aside, path)
+        except OSError as exc:
+            # The cell's return is still the job's result: only a run of the
+            # job again would run the cell again, as it did before.
+            log.warning(
+                f"mushin: could not save cell {num} in {folder} ({exc!r}): "
+                "if SLURM runs this job again, it runs the cell again"
+            )
+
     class _CellGroup:
         """The callable each job of several cells runs (#348): the cells'
         Hydra jobs, one after another, each through the launcher's own
         `__call__` (so through Hydra's `run_job`, as a one-cell job runs),
-        skipping those in ``done``, which a requeued job carries from its
-        `checkpoint()`.
+        skipping those it finished before it was run again: in ``done``,
+        which a requeued job carries from its `checkpoint()`, or saved as
+        each ended (`_saved_cells`), which a job SLURM runs again from the
+        submission it was sent with reads back (#419). Either way it runs
+        again only the cell it was in, as that cell's one-cell job would.
 
         A cell's error never stops the job: Hydra returns a task that raised
         as a FAILED return, and an error outside the task (in `run_job`, or
@@ -1986,11 +2048,15 @@ if _plugin_launcher is not None:
 
         ``done`` maps a finished cell's job number to ``(how, value)``: its
         return, pickled (``"returned"``), or the traceback of a cell that
-        ``"raised"``."""
+        ``"raised"``. ``token`` names the submission, the same in every
+        job it sent and in their checkpoints."""
 
-        def __init__(self, launcher, done=()):
+        def __init__(self, launcher, done=(), token=None):
+            import uuid
+
             self.launcher = launcher
             self.done = dict(done)
+            self.token = token or uuid.uuid4().hex
 
         def __call__(self, cells):
             import pickle
@@ -1999,11 +2065,19 @@ if _plugin_launcher is not None:
             import cloudpickle
 
             done = dict(self.done)
+            saved = _saved_cells(self.token)
+            if saved is not None:
+                for params in cells:
+                    if params[2] not in done:
+                        outcome = _load_saved_cell(saved, params[2])
+                        if outcome is not None:
+                            done[params[2]] = outcome
+                self.done = dict(done)
             try:
                 for params in cells:
                     num = params[2]
                     if num in done:
-                        continue  # finished before a requeue
+                        continue  # finished before the job was run again
                     try:
                         ret = self.launcher(*params)
                         # Each cell's return is a pickle of its own, which
@@ -2024,6 +2098,8 @@ if _plugin_launcher is not None:
                     except Exception:  # noqa: BLE001 - the cell's, not the job's
                         done[num] = ("raised", traceback.format_exc())
                     self.done = dict(done)
+                    if saved is not None:
+                        _save_cell(saved, num, done[num])
             except Exception:  # noqa: BLE001 - e.g. a signal's error between cells
                 # Raised outside any cell's Hydra job: the job stops here,
                 # and returns what it finished.
@@ -2047,7 +2123,7 @@ if _plugin_launcher is not None:
             import submitit
 
             return submitit.helpers.DelayedSubmission(
-                _CellGroup(self.launcher, self.done), cells
+                _CellGroup(self.launcher, self.done, self.token), cells
             )
 
     class MushinSlurmLauncher(_MushinSubmititMixin, _plugin_launcher.SlurmLauncher):

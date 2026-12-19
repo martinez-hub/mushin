@@ -634,8 +634,13 @@ cover what only SLURM does.
    job is submitted with `--requeue` (`scontrol show job <id>` reads
    `Requeue=1`): before, a cluster whose `JobRequeue` is 0 refused
    submitit's `scontrol requeue`, and the interrupted cell failed with
-   that command's error. Also SLURM's own `--requeue` after a node
-   failure, which reruns the whole job.
+   that command's error. On a partition that preempts without a signal
+   first (`PreemptParameters` without `send_user_signal`, SLURM's default),
+   the job is run again from its submission: since 0.22.4 it still skips
+   the cells it finished, read back from the `<job id>_cells_<token>/`
+   folder in its log folder; before, it ran them again (each one's
+   `attempt` 2). Also SLURM's own `--requeue` after a node failure, which
+   likewise runs again only the cells the job had not finished.
 4. **An out-of-memory kill and `scancel` part-way**: the finished cells keep
    their values, the rest fail, and a resume runs them in fewer jobs.
 5. **Process reuse on GPUs.** A torch task that fills most of a GPU, four

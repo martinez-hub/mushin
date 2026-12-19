@@ -324,7 +324,10 @@ cells reports the job's error, not one of its own. At the time limit, a job
 that is not requeued (the plugin's default for SLURM, `max_num_timeout=0`)
 fails the cell it was running and goes on to the next ones until SLURM ends
 it; a job that is requeued skips the cells it finished and runs the
-interrupted one again.
+interrupted one again. That holds however SLURM requeues the job: each cell's
+result is saved in the job's log folder as the cell ends, so a job requeued
+without the signal submitit checkpoints at (after a preemption, which SLURM
+does not signal so by default, or a node failure) skips them too.
 
 With `max_num_timeout` above 0, submitit requeues a job at its time limit,
 and mushin submits each job with `--requeue`: a cluster whose `JobRequeue` is
