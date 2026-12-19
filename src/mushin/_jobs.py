@@ -620,10 +620,11 @@ _WINDOWS_LOCK_AT = 1 << 20
 
 @dataclass
 class _Driving:
-    """A driver lock this process holds: what holds it, and whether a launch
-    file was recorded beside it (`record_launch`), whose dir then stays as
-    it did before the lock (`_release_driver_lock`)."""
+    """A driver lock this process holds: its descriptor, what holds it, and
+    whether a launch file was recorded beside it (`record_launch`), whose
+    dir then stays as it did before the lock (`_release_driver_lock`)."""
 
+    fd: int
     who: str
     launched: bool = False
 
@@ -635,6 +636,37 @@ class _Driving:
 #: first driver's lock.
 _DRIVING: dict[tuple[int, int], _Driving] = {}
 _DRIVING_GUARD = threading.Lock()
+
+
+def _forget_driver_locks_in_child() -> None:
+    """In a child forked while this process held driver locks (a task's
+    worker under multiprocessing's fork start method, or `os.fork`): close
+    the child's copies of their descriptors, and forget them.
+
+    A `flock` lock belongs to the open file, which a forked child shares,
+    and holds until the last descriptor of it is closed: a worker that
+    outlived its killed driver kept the dir locked, and every later run
+    refused, until the worker ended. Only closed here: unlocked, it would be
+    let go for the parent too, and its file stays the parent's to remove.
+    A child that runs a driver of the same dir is then refused by the
+    parent's lock, as another process is. Where `flock` is emulated with
+    POSIX locks, a child holds none of its parent's, and closing its copy
+    changes nothing. A child of `fork` and `exec` (`subprocess`) has no
+    copy: the descriptor is not inheritable."""
+    global _DRIVING_GUARD
+    # Another thread of the parent may have held the guard at the fork: in
+    # the child, nothing would ever release that copy.
+    _DRIVING_GUARD = threading.Lock()
+    for driving in _DRIVING.values():
+        try:
+            os.close(driving.fd)
+        except OSError:  # closed already
+            pass
+    _DRIVING.clear()
+
+
+if hasattr(os, "register_at_fork"):  # not on Windows, which does not fork
+    os.register_at_fork(after_in_child=_forget_driver_locks_in_child)
 
 
 class _DriverLock(NamedTuple):
@@ -761,7 +793,7 @@ def _take_driver_lock(lock: Path, who: str) -> _DriverLock | None:
                 _unlock_and_close(fd)
                 continue
             held = _DriverLock(fd, identity, lock, made)
-            _DRIVING[identity] = _Driving(who)
+            _DRIVING[identity] = _Driving(fd, who)
             break
         else:
             log.debug(f"mushin could not take the driver lock {lock}: it kept moving")
@@ -863,6 +895,12 @@ def _release_driver_lock(held: _DriverLock) -> None:
     locks it, finds it is no longer the dir's lock (`_take_driver_lock`)."""
     with _DRIVING_GUARD:
         driving = _DRIVING.pop(held.identity, None)
+        if driving is None:
+            # A child forked while its parent held the lock, leaving the
+            # parent's `with` (`_forget_driver_locks_in_child`): its copy of
+            # the descriptor is closed, the number perhaps another file's
+            # since, and the lock and its file are the parent's.
+            return
         try:
             os.ftruncate(held.fd, 0)  # where it stays (Windows), no stale holder
         except OSError:
@@ -879,7 +917,7 @@ def _release_driver_lock(held: _DriverLock) -> None:
                 held.path.unlink()
             except OSError:  # another process has it open: it stays
                 pass
-        if driving is None or not driving.launched:
+        if not driving.launched:
             # Once a launch was recorded there, its dir stays, empty, as a
             # submitit launcher always left it.
             _remove_dirs(held.made)
