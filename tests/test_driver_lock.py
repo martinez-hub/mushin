@@ -49,7 +49,8 @@ def test_a_run_is_refused_while_another_process_drives_its_dir(tmp_path):
         with pytest.raises(ValueError, match="another driver is running") as info:
             _t.run(x=multirun([0, 1]), working_dir=str(wd))
         # It names the holder, as the holder wrote it, and wrote nothing.
-        assert f"(run(), process {proc.pid} on host " in str(info.value)
+        said = str(info.value)
+        assert f"(run(), process {proc.driver} on host " in said, said
         assert _listing(wd) == before
     finally:
         proc.kill()
