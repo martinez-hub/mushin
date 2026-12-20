@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from mushin.workflows import _mushin_launchers_available
+
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "specs" / "launch-protocol"
 MODEL = (SPEC / "MushinLaunch.tla").read_text(encoding="utf-8")
@@ -97,6 +99,21 @@ def test_the_design_is_checked_in_every_mode_the_model_has():
     assert {c.cells_per_job for c in designs} == {1, 2}
     assert {c.batches for c in designs} == {"OneLaunch", "TwoLaunches"}
     assert {c.flock for c in designs} == {False, True}
+    assert {c.slurm for c in designs} == {False, True}
+    # SLURM's packed jobs are the ones that save their cells (#590).
+    assert any(c.slurm and c.cells_per_job > 1 for c in designs)
+
+
+def test_only_slurm_configurations_break_what_only_slurm_can():
+    """A local job runs once, and its driver waits for its process: the
+    properties about a job SLURM runs again hold in every local
+    configuration, so none of those may expect them broken."""
+    for config in CHECKER.CONFIGS:
+        if not config.slurm:
+            assert not set(config.breaks) & set(CHECKER.SLURM_PROPERTIES), config.name
+    assert set(CHECKER.SLURM_PROPERTIES) | set(CHECKER.LAUNCH_PROPERTIES) == set(
+        CHECKER.PROPERTIES
+    )
 
 
 def test_the_cfg_sets_every_constant():
@@ -106,6 +123,10 @@ def test_the_cfg_sets_every_constant():
     for name in re.findall(r"^\s+(\w+)", constants, re.MULTILINE):
         assert re.search(rf"^    {name} (=|<-) ", text, re.MULTILINE), name
     assert "    Fix547 = FALSE" in text and "    Fix504 = TRUE" in text
+    # A local configuration has no requeue; a SLURM one, one per job.
+    assert "    Slurm = FALSE\n    Requeues = 0\n" in text
+    slurm = CHECKER.cfg_text(CHECKER.Config("y", "y", slurm=True), ())
+    assert "    Slurm = TRUE\n    Requeues = 1\n" in slurm
     assert "INVARIANTS\n    OneJobPerCell\n" in text
     assert "PROPERTIES\n    RecordsMoveForward\n" in text
 
@@ -130,6 +151,8 @@ def test_the_checker_reads_tlcs_verdict(line, broken):
     assert CHECKER._BROKEN.findall(line) == broken
 
 
+_LAUNCHER = "hydra_plugins.mushin_submitit.launcher"
+
 # The code each part of the model stands for (README.md's table). A rename
 # here means the model's mapping needs a look.
 CITED = [
@@ -142,11 +165,20 @@ CITED = [
     ("mushin._jobs", "ended_locally"),
     ("mushin._show", "_queued"),
     ("mushin.workflows", "_TaskRunner.record_dead_cell"),
+    ("mushin._jobs", "slurm_reruns"),
+    # The SLURM launcher's, defined only with the `slurm` extra.
+    (_LAUNCHER, "_begin_run"),
+    (_LAUNCHER, "_rerun_of"),
+    (_LAUNCHER, "_await_run"),
+    (_LAUNCHER, "_saved_cells"),
+    (_LAUNCHER, "_CellGroup"),
 ]
 
 
 @pytest.mark.parametrize("module, name", CITED)
 def test_the_code_the_model_cites_exists(module, name):
+    if module == _LAUNCHER and not _mushin_launchers_available():
+        pytest.skip("needs the `slurm` extra")
     obj = importlib.import_module(module)
     for part in name.split("."):
         obj = getattr(obj, part)
@@ -173,8 +205,6 @@ def test_the_readme_lists_every_configuration_and_what_it_finds():
         assert what.replace("`", "") == config.what, config.name
         if not config.breaks:
             assert expected == "every property holds", config.name
-        elif config.breaks == CHECKER.PROPERTIES:
-            assert expected == "breaks every property", config.name
         else:
             listed = re.findall(r"`(\w+)`", expected)
             assert expected.startswith("breaks ") and listed == list(config.breaks)
