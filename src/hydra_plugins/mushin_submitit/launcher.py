@@ -46,6 +46,7 @@ import contextlib
 import copy
 import functools
 import logging
+import math
 import os
 import re
 import shlex
@@ -457,6 +458,10 @@ if _plugin_launcher is not None:
                     )
                 )
 
+            # mushin's: an array too large for the cluster is refused (#419).
+            _refuse_array_past_max(
+                self._EXECUTOR, self.params, len(job_params), self._cells_per_job
+            )
             # mushin's: what a submission that raises had sent is made out.
             with self._sending(executor, job_params, sent or _Sent()):
                 # mushin's: several cells per job (#348).
@@ -1116,6 +1121,17 @@ if _plugin_launcher is not None:
         if mine is not None:
             executor._executor.__class__ = mine
 
+    # The longest a waiting driver goes without asking sacct about its jobs
+    # (`_slurm_watcher`). submitit's watcher asks at 2, 4, 8 ... seconds
+    # after the launch, then at most every `delay_s`; its `SlurmJob`'s is
+    # 600, so a job that died without a result (killed at its time limit,
+    # past its memory, cancelled) was seen up to ten minutes after it ended,
+    # and a sweep whose last job died so returned that late. A minute is
+    # submitit's own default, and the pace its `wait()` documents: one
+    # sacct call for all of a launch's jobs. A job that wrote its result is
+    # seen within a second either way (its file).
+    _SACCT_EVERY_S = 60
+
     @functools.cache
     def _slurm_watcher():
         """submitit's sacct reader, `SlurmInfoWatcher`, but a job is done
@@ -1142,8 +1158,7 @@ if _plugin_launcher is not None:
 
         class _SlurmWatcher(SlurmInfoWatcher):
             def __init__(self, clusters=None):
-                # submitit's own `SlurmJob.watcher` asks sacct as often.
-                super().__init__(delay_s=600)
+                super().__init__(delay_s=_SACCT_EVERY_S)
                 self.clusters = clusters
                 # Each job's verdict, with the sacct answer it was reached
                 # on: a PREEMPTED one asks scontrol once per answer, not on
@@ -1364,6 +1379,54 @@ if _plugin_launcher is not None:
             "signal_delay_s in launcher_config; leave the task time to "
             "checkpoint, and note that SLURM may send the signal up to 60 s "
             "early."
+        )
+
+    # `_refuse_array_past_max`'s default: the cluster's limit, read when
+    # needed.
+    _UNREAD: Any = object()
+
+    def _refuse_array_past_max(
+        executor: str, params, cells: int, per_job: int, limit=_UNREAD
+    ) -> None:
+        """Refuse to send ``cells`` cells to SLURM, ``per_job`` to a job,
+        when their jobs make an array larger than the cluster's
+        ``MaxArraySize`` (``limit``; read from `scontrol` when not given),
+        before anything is sent (#419).
+
+        submitit sends a launch's jobs as one array, of task ids 0 to the
+        number of jobs less one, which sbatch refuses when that passes
+        ``MaxArraySize`` with only "Invalid job array specification", naming
+        neither the limit nor ``cells_per_job``, which brings the jobs under
+        it. A single job is no array. Nothing is judged when the limit
+        cannot be read, or the jobs go to another cluster (``--clusters``),
+        whose limit this one's `scontrol` does not report."""
+        if executor != "slurm" or cells < 1:
+            return
+        jobs = math.ceil(cells / per_job)
+        if jobs < 2 or _clusters(params) is not None:
+            return
+        if limit is _UNREAD:
+            from mushin._slurm import max_array_size
+
+            limit = max_array_size()
+        if limit is None or jobs <= limit:
+            return
+        # The fewest cells a job may hold for the jobs to fit: all of them,
+        # one job, where the cluster takes no array.
+        need = math.ceil(cells / limit) if limit > 0 else cells
+        fits = (
+            f"{need} or more, which runs them in {math.ceil(cells / need)} jobs"
+            if math.ceil(cells / need) > 1
+            else f"{need}, which runs them in one job"
+        )
+        holds = f"holds at most {limit} jobs" if limit > 0 else "takes no job array"
+        raise ValueError(
+            f"this launch sends {cells} cells to SLURM as {jobs} jobs, one job "
+            f"array, but an array here {holds} (MaxArraySize={limit}, "
+            "`scontrol show config`): sbatch would refuse it ('Invalid job "
+            "array specification'). Nothing was sent. Give each job more "
+            "cells with cells_per_job in launcher_config (`mushin.slurm(..., "
+            f"cells_per_job=...)`): {fits}. Or sweep fewer cells per run()."
         )
 
     def _requeue_for_timeouts(executor: str, params, environ=None) -> None:

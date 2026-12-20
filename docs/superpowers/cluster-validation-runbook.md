@@ -17,10 +17,11 @@
 > touches code, on a single-node SLURM with accounting (CI's `slurm-cluster`
 > job, `tests/test_slurm_cluster.py`): T9's job ends (an error, memory, a
 > cancel while running and while queued, a preemption), T10 step 2, T11 step
-> 1, T12 steps 1, 3 (time limit, preemption, node failure) and 4, T13 steps
-> 1, 4 and 5, T14 step 1, T15 step 1, T16 steps 2 to 4, T17 steps 1 and 2, and
-> a requeue after the result (#591, #594). What needs GPUs, two nodes or NFS
-> still needs a real cluster.
+> 1, T12 steps 1, 2 (when the driver sees the killed job end), 3 (time
+> limit, preemption, node failure), 4 and 6 (a launch past `MaxArraySize`),
+> T13 steps 1, 4 and 5, T14 step 1, T15 step 1, T16 steps 2 to 4, T17 steps
+> 1 and 2, and a requeue after the result (#591, #594). What needs GPUs, two
+> nodes or NFS still needs a real cluster.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with
@@ -636,7 +637,13 @@ cover what only SLURM does.
    window, and the job is then killed. After the kill, the
    finished cells keep their values from their records; record each cell's
    record and metrics mtimes against the driver's read (a slow filesystem's
-   stale read can fail up to `cells_per_job - 1` finished cells).
+   stale read can fail up to `cells_per_job - 1` finished cells). Since
+   0.22.5 a waiting driver returns within about a minute and a quarter of
+   the kill (`sacct`'s `End`), however long the job ran: it asks `sacct`
+   at least once a minute, then waits 15 s for the job's result file.
+   Before, it asked at submitit's pace, which slows to once every ten
+   minutes as a launch ages: on the CI cluster, the driver of a job killed
+   at three minutes returned 170 to 200 s after the kill.
 3. **Requeue.** The same with `max_num_timeout=2`, and once on a
    preemptible partition: the requeued job skips the cells it finished and
    runs the interrupted one again (its `attempt` is 2). Since 0.22.4 such a
@@ -681,7 +688,12 @@ cover what only SLURM does.
 6. **The issue's question.** What the cluster says when a grid exceeds
    `MaxArraySize` or the submit limit with one cell per job, and that
    `cells_per_job` brings it under; the wall time of 500 cells of 30 s at
-   `cells_per_job=1` and `25`.
+   `cells_per_job=1` and `25`. Since 0.22.5 `run()` refuses a launch of
+   more jobs than `MaxArraySize` before it sends anything, naming the limit
+   and the `cells_per_job` that brings it under; before, sbatch refused it
+   with only "Invalid job array specification". A cluster's submit limit
+   (`MaxSubmitJobs` in an association or QOS) is not read: record what
+   sbatch says past it.
 7. **No second run while packed jobs may run** (#556, 0.22.2). Kill the
    driver of step 1 (`kill -9`) once one cell of each job has completed,
    and start the same sweep with `resume=True` from another login node

@@ -24,6 +24,8 @@ import re
 import shutil
 import socket
 import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -322,6 +324,69 @@ def test_the_request_is_checked_against_the_clusters_partitions():
     with pytest.raises(ValueError, match=r"past the limit of partition 'short'"):
         mushin.slurm(partition="short", timeout_min=6)
     assert mushin.slurm(partition="short", timeout_min=5)["partition"] == "short"
+
+
+def test_an_array_larger_than_the_cluster_takes_is_refused_naming_cells_per_job(
+    tmp_path, start
+):
+    """T12 step 6 (#419): a launch of more jobs than the cluster's
+    `MaxArraySize` is refused before anything is sent, naming the limit and
+    `cells_per_job` (sbatch's own refusal, "Invalid job array
+    specification", named neither), and leaves nothing that stops the next
+    run; that run, its cells packed as the refusal says, completes them
+    all."""
+    from mushin._slurm import max_array_size
+
+    limit = max_array_size()
+    assert limit == 201  # tests/slurm_cluster/slurm.conf
+    cells = limit + 49
+    wd = tmp_path / "sweep"
+    raised = start(range(cells)).outcome()["raised"]
+    assert raised.startswith("ValueError: ")
+    assert f"sends {cells} cells to SLURM as {cells} jobs" in raised
+    assert f"MaxArraySize={limit}" in raised and "Nothing was sent" in raised
+    assert "cells_per_job" in raised
+    assert not list(wd.glob("mushin_jobs/*.sending"))
+    assert not list(wd.glob(".submitit/*"))
+    outcome = start(range(cells), slurm={"cells_per_job": 25}).outcome()
+    assert outcome["values"]["value"] == [float(c) for c in range(cells)]
+    assert len({record(wd, c)["job_id"] for c in range(cells)}) == 10
+
+
+def _ended_at(job: str) -> float:
+    """When sacct says the job ended, as a timestamp."""
+    out = subprocess.run(
+        ["sacct", "--noheader", "--parsable2", "-X", "-j", job, "-o", "End"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    return datetime.fromisoformat(out[-1]).timestamp()
+
+
+def test_a_waiting_driver_sees_a_dead_job_end_within_a_minute(tmp_path, start):
+    """T12 step 2 (#419): a job of several cells killed at its time limit
+    leaves no result file, so the driver learns of its end from sacct, which
+    submitit asks at 2, 4, 8, ... seconds into a launch and at most every
+    ten minutes after: the driver of a three-minute job returned 170 to 200
+    s after the job ended. It asks at least once a minute now,
+    then gives the job 15 seconds for its file. Cell 0 completes, cell 1
+    is failed by the timeout signal, cell 2 runs into the limit and cell 3
+    never starts."""
+    wd = tmp_path / "sweep"
+    driver = start(
+        [0, 1, 2, 3],
+        plan={1: ["sleep"], 2: ["sleep"]},
+        slurm={"timeout_min": 3, "signal_delay_s": 60, "cells_per_job": 4},
+        on_error="nan",
+    )
+    outcome = driver.outcome()
+    returned = time.time()
+    assert _nan(outcome["values"]["value"]) == [0.0, "nan", "nan", "nan"]
+    job = record(wd, 0)["job_id"]
+    until(f"sacct to report {job} ended", lambda: "TIMEOUT" in sacct_states(job))
+    late = returned - _ended_at(job)
+    assert late < 90, f"the driver returned {late:.0f} s after the job ended"
 
 
 @pytest.mark.slurm_exclusive

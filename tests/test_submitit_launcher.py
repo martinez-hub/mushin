@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 import textwrap
@@ -201,10 +202,11 @@ def test_the_submission_is_the_plugins_own():
     )
     original = body(theirs, "import submitit", "jobs = executor.map_array")
     # mushin's edits, exactly: a local job's controller makes its log folder
-    # first; a cell settled in the driver needs no job; what a submission
-    # that raises had sent is made out (`_sending`); and (#348) a job of
-    # several cells is submitted as `_submit_groups` submits it, just before
-    # the plugin's own submission.
+    # first; a cell settled in the driver needs no job; an array larger than
+    # the cluster's `MaxArraySize` is refused before anything is sent
+    # (#419); what a submission that raises had sent is made out
+    # (`_sending`); and (#348) a job of several cells is submitted as
+    # `_submit_groups` submits it, just before the plugin's own submission.
     lines = copied.splitlines()
     for edit in (
         [
@@ -215,6 +217,12 @@ def test_the_submission_is_the_plugins_own():
             "# mushin's: a cell settled in the driver needs no job.",
             "if idx in skip:",
             "continue",
+        ],
+        [
+            "# mushin's: an array too large for the cluster is refused (#419).",
+            "_refuse_array_past_max(",
+            "self._EXECUTOR, self.params, len(job_params), self._cells_per_job",
+            ")",
         ],
         [
             "# mushin's: what a submission that raises had sent is made out.",
@@ -935,6 +943,149 @@ def test_run_refuses_a_time_limit_before_anything_is_written(
             launcher_config=config,
         )
     assert not (wd / "multirun.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    ("executor", "params", "cells", "per_job", "limit", "refused"),
+    [
+        # One job per cell, past the limit: refused, naming what fits.
+        (
+            "slurm",
+            {},
+            250,
+            1,
+            201,
+            "sends 250 cells to SLURM as 250 jobs, one job array, but an array "
+            "here holds at most 201 jobs (MaxArraySize=201",
+        ),
+        ("slurm", {}, 250, 1, 201, "2 or more, which runs them in 125 jobs"),
+        ("slurm", {}, 403, 1, 201, "3 or more, which runs them in 135 jobs"),
+        # Several cells per job, the jobs still past it.
+        ("slurm", {}, 1000, 4, 201, "as 250 jobs"),
+        ("slurm", {}, 1000, 4, 201, "5 or more, which runs them in 200 jobs"),
+        # A cluster that takes no array: one job of every cell.
+        ("slurm", {}, 5, 1, 0, "takes no job array (MaxArraySize=0"),
+        ("slurm", {}, 5, 1, 0, "5, which runs them in one job"),
+        # At the limit, under it, or packed under it: sent.
+        ("slurm", {}, 201, 1, 201, None),
+        ("slurm", {}, 250, 2, 201, None),
+        ("slurm", {}, 250, 25, 201, None),
+        # One job is no array.
+        ("slurm", {}, 1, 1, 0, None),
+        ("slurm", {}, 5, 5, 0, None),
+        # The limit not read: sbatch decides.
+        ("slurm", {}, 250, 1, None, None),
+        # Another cluster's limit is not this one's to read.
+        (
+            "slurm",
+            {"additional_parameters": {"clusters": "other"}},
+            250,
+            1,
+            201,
+            None,
+        ),
+        # A local launch sends no array.
+        ("local", {}, 250, 1, 201, None),
+    ],
+)
+def test_an_array_larger_than_the_cluster_takes_is_refused_naming_what_fits(
+    executor, params, cells, per_job, limit, refused
+):
+    """submitit sends a launch's jobs as one array, which sbatch refuses
+    past the cluster's `MaxArraySize` with only "Invalid job array
+    specification": a 250-cell sweep on a cluster of `MaxArraySize=201`
+    failed so, the message naming neither the limit nor `cells_per_job`
+    (#419). Mutants caught: no check; the limit off by one; `cells_per_job`
+    not counted; the advice not bringing the jobs under the limit."""
+    from hydra_plugins.mushin_submitit.launcher import _refuse_array_past_max
+
+    if refused is None:
+        _refuse_array_past_max(executor, params, cells, per_job, limit)
+        return
+    with pytest.raises(ValueError) as info:
+        _refuse_array_past_max(executor, params, cells, per_job, limit)
+    message = str(info.value)
+    assert refused in message
+    assert "Nothing was sent" in message and "cells_per_job" in message
+    # The advice fits: that many cells per job makes jobs the array holds.
+    need = int(re.search(r"cells_per_job=\.\.\.\)`\): (\d+)", message).group(1))
+    assert -(-cells // need) <= max(limit, 1)
+    assert need == 1 or -(-cells // (need - 1)) > max(limit, 1)
+
+
+@pytest.mark.parametrize(
+    ("text", "limit"),
+    [
+        # As `scontrol show config` prints it: the name padded to a column.
+        ("MaxArraySize            = 201\nMaxJobCount             = 10000\n", 201),
+        ("JobRequeue              = 0\nMaxArraySize            = 0\n", 0),
+        ("MaxArraySizeX           = 5\n", None),
+        ("MaxJobCount             = 10000\n", None),
+        ("", None),
+    ],
+)
+def test_max_array_size_is_read_from_scontrols_config(text, limit):
+    from mushin._slurm import _parse_max_array_size
+
+    assert _parse_max_array_size(text) == limit
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
+def test_run_refuses_an_array_too_large_before_anything_is_sent(tmp_path, monkeypatch):
+    """Refused in the launch, once the cells needing a job are known (a
+    resume or `sample=` sends fewer), and before submitit writes or sends
+    anything: no sending record is left to stop the next run, and sbatch
+    (a stand-in, as is the srun submitit looks for) is never called. Mutant
+    caught: the check not called from the launch."""
+    from mushin import _slurm, multirun
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sent = tmp_path / "sent"
+    (bin_dir / "sbatch").write_text(
+        f'#!/bin/sh\ntouch "{sent}"\necho "Submitted batch job 4242"\n'
+    )
+    (bin_dir / "srun").write_text("#!/bin/sh\nexit 0\n")
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(_slurm, "max_array_size", lambda: 2)
+    wd = tmp_path / "s"
+    with pytest.raises(ValueError, match=r"as 3 jobs.*MaxArraySize=2"):
+        tasks.record_pid.run(
+            seed=multirun([0, 1, 2]),
+            working_dir=str(wd),
+            launcher="submitit_slurm",
+            launcher_config={"timeout_min": 10},
+        )
+    assert not list((wd / "mushin_jobs").glob("*.sending"))
+    assert not list((wd / ".submitit").glob(".submission_file_*"))
+    assert not sent.exists()
+
+
+def test_a_waiting_driver_asks_sacct_about_its_jobs_at_least_once_a_minute(
+    monkeypatch,
+):
+    """submitit's watcher asks sacct at 2, 4, 8 ... seconds after a launch,
+    then at most every `delay_s`, which its SLURM job's watcher sets to 600:
+    a job killed at its time limit three minutes in was seen ended almost
+    three minutes later (#419), and one of hours, up to ten. Mutant caught:
+    submitit's 600 kept."""
+    import time
+
+    from hydra_plugins.mushin_submitit.launcher import _slurm_watcher
+
+    watcher = _slurm_watcher()()
+    asked = []
+    monkeypatch.setattr(watcher, "update", lambda: asked.append(True))
+    now = time.time()
+    watcher._start_time = now - 3600  # a launch an hour ago
+    watcher._last_status_check = now - 55
+    watcher.update_if_long_enough("standard")
+    assert not asked  # not more often than submitit asks a young launch
+    watcher._last_status_check = now - 65
+    watcher.update_if_long_enough("standard")
+    assert asked
 
 
 @pytest.mark.parametrize(
