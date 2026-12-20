@@ -1824,27 +1824,37 @@ def unlisted_end_state(
 _RESTARTS = re.compile(r"(?:^|\s)Restarts=(\d+)")
 
 
-def slurm_reruns(job_id: str, run: int, clusters: str | None = None) -> str | None:
-    """The state the controller shows SLURM job ``job_id`` in where SLURM
-    will run it again, or runs it again, after its run ``run`` (the job's
-    ``SLURM_RESTART_COUNT`` in that run): the job is not ended (a state
-    outside `_ENDED` and `_REQUEUED_FROM`) and was requeued more often than
-    that (``Restarts=``), on a cluster asked (``clusters``, as `slurm_ended`
-    names them). None otherwise, and where the controller cannot tell
-    (scontrol not found, no answer, a job no longer listed): no rerun.
+def slurm_reruns(
+    job_id: str, run: int, clusters: str | None = None
+) -> tuple[str, int] | None:
+    """Where SLURM job ``job_id``'s run ``run`` (the job's
+    ``SLURM_RESTART_COUNT`` in that run) may not be its last: the state the
+    controller shows the job in, and how often SLURM has requeued it
+    (``Restarts=``). That is where the job is not ended (a state outside
+    `_ENDED` and `_REQUEUED_FROM`) and either SLURM requeued it after that
+    run, so runs it again or will, or the controller still shows that run
+    going, in any state but COMPLETING (RUNNING, SUSPENDED and the like), so
+    SLURM may yet requeue it; on a cluster asked (``clusters``, as
+    `slurm_ended` names them). None otherwise, and where the controller
+    cannot tell (scontrol not found, no answer, a job no longer listed): the
+    run is the job's last.
 
     What a job's result file is judged by (#419). SLURM requeues a job
     (``scontrol requeue``, a preemption, a node failure) with SIGTERM, which
     submitit's process ignores, so a job that ends inside the cluster's
     ``KillWait`` writes its result, and SLURM then runs it again: that file
-    is not the job's result. The controller counts the requeue as it makes
-    it (it shows the job COMPLETING, then PENDING, restarted once more), so
-    asked once the file is seen, it tells which run wrote it, where its
-    state alone could not: a job that wrote its result and ended is
-    COMPLETING too, for good on a node whose processes will not die.
-    Accounting has no restart count. Only the job is asked about
-    (``show job <array>_<task>``), not its array: each job a waiting driver
-    reads costs one short answer."""
+    is not the job's result. Nor, yet, is one a run wrote that the
+    controller still shows going: the run's process outlives the file (it
+    still exits, running the task's exit handlers), and a preemption in
+    that time requeues the job just the same. The controller counts a
+    requeue as it makes it (it shows the job COMPLETING, then PENDING,
+    restarted once more), and shows a run that ended COMPLETING at the
+    count it ran at, so asked once the file is seen, it tells which run
+    wrote it and whether that run is over, where its state alone could not:
+    a job that wrote its result and ended is COMPLETING too, for good on a
+    node whose processes will not die. Accounting has no restart count. Only
+    the job is asked about (``show job <array>_<task>``), not its array:
+    each job a waiting driver reads costs one short answer."""
     array, _, task = job_id.partition("_")
     if not array or (task and not task.isdigit()):
         return None
@@ -1867,8 +1877,12 @@ def slurm_reruns(job_id: str, run: int, clusters: str | None = None) -> str | No
             elif (shown := _SHOWN_JOB_ID.search(line)) is None or shown[1] != array:
                 continue
             state, restarts = _STATE.search(line)[1], _RESTARTS.search(line)
-            if state not in ended and restarts and int(restarts[1]) > run:
-                return state
+            if state in ended or restarts is None:
+                continue
+            count = int(restarts[1])
+            # Requeued since the run; or that run, still going.
+            if count > run or (count == run and state != "COMPLETING"):
+                return state, count
     return None
 
 

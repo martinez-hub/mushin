@@ -1533,10 +1533,10 @@ if _plugin_launcher is not None:
         one sacct call for them all, through the reader `_wait` then waits
         by (`_slurm_watcher`): ``"ENDED"`` for a job each of whose tasks
         wrote its result, unless SLURM runs it again after the run that
-        wrote it (`_rerun_of`: then the state the controller shows it in),
-        or that has ended by `mushin._jobs.slurm_ended`, else sacct's state
-        for it. A state sacct does not give (it failed, or does not list the
-        job) is ``"UNKNOWN"``."""
+        wrote it, or may yet (`_rerun_of`: then the state the controller
+        shows it in), or that has ended by `mushin._jobs.slurm_ended`, else
+        sacct's state for it. A state sacct does not give (it failed, or
+        does not list the job) is ``"UNKNOWN"``."""
         for watcher in {id(job.watcher): job.watcher for job in jobs}.values():
             watcher.update()
         states = []
@@ -1609,12 +1609,13 @@ if _plugin_launcher is not None:
         job this is (`_run_file`): SLURM's count of its requeues,
         ``SLURM_RESTART_COUNT`` (unset, 0, in its first run). A waiting
         driver, or `collect`, takes the job's result file for its result
-        unless the controller shows the job requeued after the run its run
-        file names (`_rerun_of`, #419). The result is removed before the
-        run is recorded, so a result next to a run file was written by that
-        run or a later one. Nothing outside such a job, nor where the file
-        cannot be removed: the run file then names the run before this one,
-        and a driver waits for this run to end before it reads the result."""
+        once the controller shows the run its run file names ended, and the
+        job not requeued since (`_rerun_of`, #419). The result is removed
+        before the run is recorded, so a result next to a run file was
+        written by that run or a later one. Nothing outside such a job, nor
+        where the file cannot be removed: the run file then names the run
+        before this one, and a driver waits for this run to end before it
+        reads the result."""
         if os.environ.get("SUBMITIT_EXECUTOR") != "slurm":
             return
         import submitit
@@ -1657,15 +1658,16 @@ if _plugin_launcher is not None:
 
     def _rerun_of(job) -> tuple | None:
         """Where SLURM runs ``job`` again after the run that wrote its
-        result (#419): the state the controller shows the job in
-        (`mushin._jobs.slurm_reruns`, asked about the earliest run a task's
-        result was written by), and what its tasks had written
-        (`_runs_written`). None where the result stands: a job not of SLURM,
-        with no result written, or none next to a run file (a job an older
-        mushin sent, or one whose run could not be recorded); one whose
-        accounting, as its watcher last read it, shows it ended (a requeued
-        job's shows the requeue, or its next run, not an end); and where the
-        controller cannot tell.
+        result, or may yet (#419): the state the controller shows the job
+        in (`mushin._jobs.slurm_reruns`, asked about the earliest run a
+        task's result was written by), whether SLURM has requeued it since
+        that run (False: that run still goes), and what its tasks had
+        written (`_runs_written`). None where the result stands: a job not
+        of SLURM, with no result written, or none next to a run file (a job
+        an older mushin sent, or one whose run could not be recorded); one
+        whose accounting, as its watcher last read it, shows it ended (a
+        requeued job's shows the requeue, or its next run, not an end); and
+        where the controller cannot tell.
 
         SLURM requeues a job (``scontrol requeue``, a preemption, a node
         failure) with SIGTERM, which submitit's process ignores, so a job
@@ -1674,7 +1676,10 @@ if _plugin_launcher is not None:
         job's result: the cell it was running, failed of the SIGTERM (its
         worker processes died of it), was NaN in the run's dataset while
         the job ran the cell again, and the launch was forgotten, so a
-        resume did not wait for the job."""
+        resume did not wait for the job. A run's process also outlives the
+        result it wrote (it still exits, running the task's exit handlers),
+        and a preemption in that time requeues the job as well, which then
+        ran its cell again after `run()` had returned that result."""
         from submitit.slurm.slurm import SlurmJob
 
         from mushin._jobs import slurm_reruns, slurm_state_ended
@@ -1688,8 +1693,11 @@ if _plugin_launcher is not None:
         if slurm_state_ended(job.watcher.get_state(job.job_id, mode="cache")):
             return None
         clusters = getattr(job.watcher, "clusters", None)
-        state = slurm_reruns(str(job.job_id), min(runs), clusters)
-        return None if state is None else (state, written)
+        shown = slurm_reruns(str(job.job_id), min(runs), clusters)
+        if shown is None:
+            return None
+        state, restarts = shown
+        return state, restarts > min(runs), written
 
     def _watched_end(job) -> bool:
         """Whether ``job``'s accounting shows it ended, read through its
@@ -1700,18 +1708,34 @@ if _plugin_launcher is not None:
         except Exception:  # noqa: BLE001 - the scheduler may not answer
             return False
 
+    # How long a waiting driver watches a job's files before it asks the
+    # controller about the job again (`_await_run`): at first, and at most
+    # (the pause doubles each time). A run's process mostly exits within a
+    # second or two of writing its result, so the first answer usually
+    # shows it ended; a requeued job pends for minutes, asked about at most
+    # twice a minute. And how long the run that wrote a job's result may
+    # still run before the driver says why it waits: a process that does not
+    # exit (a thread the task left running) keeps its job running until
+    # SLURM ends it.
+    _ASK_AGAIN_S, _ASK_AGAIN_MAX_S, _RUN_ON_WARN_S = 2.0, 30.0, 120.0
+
     def _await_run(job, jobs, seen_ended) -> bool:
         """Wait for ``job`` to end, as submitit waits (`wait`), and on while
-        SLURM runs it again after the run that wrote its result
+        SLURM runs it again after the run that wrote its result, or may yet
         (`_rerun_of`): until a later run takes that result away or records
-        itself, then for that run in turn; or until the job's accounting
-        shows it ended with no other run (a requeued job cancelled while it
-        was pending), when that result stands. Each other job of ``jobs``
-        seen ended meanwhile is noted in ``seen_ended``, as `_await_files`
-        notes it. False for a job submitit cannot wait on, left to raise
-        in `_outcome`."""
+        itself, then for that run in turn; until the controller, asked
+        again (after `_ASK_AGAIN_S`, the pause doubling up to
+        `_ASK_AGAIN_MAX_S`), shows that run ended with no other to follow;
+        or until the job's accounting shows it ended with no other run (a
+        requeued job cancelled while it was pending). Then that result
+        stands. A run still going `_RUN_ON_WARN_S` after its result was
+        seen is warned of once. Each other job of ``jobs`` seen ended
+        meanwhile is noted in ``seen_ended``, as `_await_files` notes it.
+        False for a job submitit cannot wait on, left to raise in
+        `_outcome`."""
         import time
 
+        told = None
         while True:
             try:
                 job.wait()
@@ -1720,32 +1744,63 @@ if _plugin_launcher is not None:
             rerun = _rerun_of(job)
             if rerun is None:
                 return True
-            state, written = rerun
-            log.info(
-                f"mushin: SLURM requeued job {job.job_id} after the run that "
-                f"wrote its result (it shows the job {state}); waiting for "
-                "its next run"
-            )
+            state, requeued, written = rerun
+            if told is None or told[1:] != (requeued, written):
+                pause, since, warned = _ASK_AGAIN_S, time.monotonic(), False
+                if requeued:
+                    log.info(
+                        f"mushin: SLURM requeued job {job.job_id} after the run "
+                        f"that wrote its result (it shows the job {state}); "
+                        "waiting for its next run"
+                    )
+                else:
+                    # The usual end of a job: its process still exiting.
+                    log.debug(
+                        f"mushin: job {job.job_id} wrote its result while SLURM "
+                        f"shows the run that wrote it {state}; waiting for that "
+                        "run to end, as SLURM may yet requeue the job"
+                    )
+            elif not (requeued or warned) and (
+                time.monotonic() - since >= _RUN_ON_WARN_S
+            ):
+                warned = True
+                log.warning(
+                    f"mushin: job {job.job_id} wrote its result "
+                    f"{time.monotonic() - since:.0f} s ago, but SLURM still "
+                    f"shows the run that wrote it {state}: its process has not "
+                    "exited (a thread or a child process the task started may "
+                    "keep it running). mushin waits for that run to end, since "
+                    "SLURM could still requeue the job and run its cells again; "
+                    f"`scancel {job.job_id}` ends it, and the wait, with that "
+                    "result."
+                )
+            told = rerun
             others = {
                 id(j): j for j in jobs if j is not job and id(j) not in seen_ended
             }
+            asked = time.monotonic()
             while _runs_written(job) == written:
                 if _watched_end(job):
                     return True
+                if time.monotonic() - asked >= pause:
+                    break  # ask the controller again
                 time.sleep(1.0)
                 for key, other in list(others.items()):
                     if _ended(other):
                         seen_ended[key] = time.monotonic()
                         del others[key]
+            else:
+                continue  # a run took the result away or recorded itself
+            pause = min(2 * pause, _ASK_AGAIN_MAX_S)
 
     def _await_files(job, jobs, seen_ended) -> None:
         """Wait for ``job`` to end (`_await_run`, which waits on where SLURM
-        runs it again), then for its result files as long as submitit would,
-        counted from when the driver first saw it ended, then have it read
-        them at once. While it waits for the files, each other job of
-        ``jobs`` seen ended is noted in ``seen_ended``, so the waits for
-        several dead jobs' files run together. A waited run read each job's
-        result in turn, submitit waiting for each dead one's file, so a
+        runs it again, or may yet), then for its result files as long as
+        submitit would, counted from when the driver first saw it ended, then
+        have it read them at once. While it waits for the files, each other
+        job of ``jobs`` seen ended is noted in ``seen_ended``, so the waits
+        for several dead jobs' files run together. A waited run read each
+        job's result in turn, submitit waiting for each dead one's file, so a
         sweep whose jobs were all killed sat that long per job once they had
         ended. A job submitit cannot wait on is left to raise in
         `_outcome`."""

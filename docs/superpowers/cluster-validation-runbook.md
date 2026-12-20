@@ -655,7 +655,14 @@ cover what only SLURM does.
    `completed` in the dataset), and its log says `SLURM requeued job <id>
    after the run that wrote its result`; the job's
    `<job id>_<task>_run.txt` reads 1. Before 0.22.4 the driver returned at
-   once, that cell NaN, while SLURM ran the job again.
+   once, that cell NaN, while SLURM ran the job again. Then a one-cell job
+   preempted after it wrote its result, while its process still exits (a
+   task that registers an `atexit` handler sleeping 40 s; the preemption a
+   `high` job wanting the whole node): a waiting driver waits while
+   `scontrol` shows the job `RUNNING` at `Restarts=0`, then for its next
+   run, and returns that run's values (`attempt` 2). Before 0.22.4 it
+   returned the first run's values within seconds, and SLURM then ran the
+   cell again after `run()` had returned.
 4. **An out-of-memory kill and `scancel` part-way**: the finished cells keep
    their values, the rest fail, and a resume runs them in fewer jobs.
 5. **Process reuse on GPUs.** A torch task that fills most of a GPU, four
