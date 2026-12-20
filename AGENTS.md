@@ -70,10 +70,14 @@ Tests marked `real_data` download data and are deselected by default;
 are deselected by default too: CI's `slurm-cluster` job starts a single-node
 cluster on its Ubuntu runner (`tests/slurm_cluster/start.sh`, run as root),
 runs them, then alone the ones marked `slurm_exclusive`, which preempt or down
-the node. No test runs multi-node DDP or `HydraFSDP` end to end (FSDP needs
-GPUs):
-`docs/guides/multinode.md` and `examples/sharding_fsdp_multirun.py` are their
-manual checks. A local pass does not cover them; do not claim it does.
+the node. Tests marked `slurm_multinode` (`tests/test_slurm_multinode.py`)
+need two nodes: CI's `slurm-multinode` job starts a cluster of three Docker
+containers (`tests/slurm_multinode/start.sh`), whose cells train with
+`HydraDDP` over gloo on two nodes, and runs them from the runner with
+`--basetemp` in a directory the cluster shares. No test runs DDP on GPUs or
+`HydraFSDP` end to end (FSDP needs GPUs): `docs/guides/multinode.md` and
+`examples/sharding_fsdp_multirun.py` are their manual checks. A local pass
+does not cover them; do not claim it does.
 
 ## Layout
 

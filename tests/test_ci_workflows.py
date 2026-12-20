@@ -1102,6 +1102,42 @@ def test_the_slurm_cluster_tests_run_in_their_job_and_only_there():
     assert " -n " in runs[shared] and " -n " not in runs[alone]
 
 
+def test_the_multinode_tests_run_in_their_job_and_only_there():
+    """addopts deselects the tests marked `slurm_multinode`, which need the
+    Docker cluster tests/slurm_multinode/start.sh starts, so the
+    `slurm-multinode` job is the one place they run, on every PR that
+    touches code: it starts the cluster, sharing the checkout, uv's
+    interpreter (the venv's, a build of uv's own) and the tests' temporary
+    directory, which pytest's basetemp is under."""
+    ini = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+    addopts = ini["tool"]["pytest"]["ini_options"]["addopts"]
+    assert re.search(r"-m '[^']*not slurm_multinode\b", addopts)
+    marked = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "tests").rglob("test_*.py")
+        if path.name != Path(__file__).name
+        and "pytest.mark.slurm_multinode" in path.read_text("utf-8")
+    )
+    assert marked == ["tests/test_slurm_multinode.py"]
+    job = _workflow("ci.yml")["jobs"]["slurm-multinode"]
+    assert job["needs"] == "changes"
+    assert job["if"] == "needs.changes.outputs.code == 'true'"
+    runs = [re.sub(r"\\\n\s*", " ", step.get("run", "")) for step in job["steps"]]
+    assert any("--managed-python" in run and "uv sync" in run for run in runs)
+    [start] = [
+        i for i, run in enumerate(runs) if "tests/slurm_multinode/start.sh" in run
+    ]
+    shared = re.search(
+        r'start\.sh "\$GITHUB_WORKSPACE" "\$\(uv python dir\)" "([^"]+)"', runs[start]
+    )
+    assert shared, runs[start]
+    [tests] = [i for i, run in enumerate(runs) if "-m slurm_multinode" in run]
+    assert start < tests
+    assert "pytest tests/test_slurm_multinode.py " in runs[tests]
+    basetemp = re.search(r'--basetemp "([^"]+)"', runs[tests])
+    assert basetemp and basetemp.group(1).startswith(shared.group(1) + "/")
+
+
 @pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("jq"),
     reason="the step runs in Linux's bash, with jq",

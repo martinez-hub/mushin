@@ -1,7 +1,8 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """The task and the driver of the tests marked `slurm_cluster`
-(tests/test_slurm_cluster.py, tests/test_slurm_node.py).
+(tests/test_slurm_cluster.py) and `slurm_multinode`
+(tests/test_slurm_multinode.py).
 
 The task is at module level, so a SLURM job imports it by name: the tests put
 this folder on the PYTHONPATH of the driver, whose environment sbatch passes
@@ -139,31 +140,66 @@ def main(spec: dict) -> None:
     """Run ``act`` over ``spec["seeds"]`` into ``spec["working_dir"]`` on
     ``submitit_slurm``, with ``mushin.slurm(**spec["slurm"])`` (or, with
     ``spec["raw"]``, ``spec["slurm"]`` itself) and ``run(**spec["run"])``,
-    and print the outcome as JSON."""
+    and print the outcome as JSON. With ``spec["local"]``, on the default
+    launcher: each cell in this process. With ``spec["call"]``, call that
+    function of mushin's on ``spec["working_dir"]`` instead
+    (`call`)."""
     started = time.monotonic()
     try:
-        ds = act.run(
-            seed=mushin.multirun(spec["seeds"]),
-            working_dir=spec["working_dir"],
-            launcher="submitit_slurm",
-            # A job of several tasks, which `mushin.slurm` refuses (it is for
-            # jobs of one task), is configured with a plain mapping.
-            launcher_config=(
-                spec["slurm"] if spec.get("raw") else mushin.slurm(**spec["slurm"])
-            ),
-            **spec.get("run", {}),
-        )
+        if spec.get("call"):
+            outcome = _called(spec)
+        else:
+            outcome = _ran(spec)
     except Exception as exc:  # noqa: BLE001 - reported to the test, which judges it
         outcome = {"raised": f"{type(exc).__name__}: {exc}"}
-    else:
-        if isinstance(ds, dict):  # run(wait=False): what it submitted
-            outcome = {"values": None, "submitted": ds}
-        else:
-            outcome = {"values": {k: ds[k].values.tolist() for k in ds.data_vars}}
-        if spec.get("paths"):
-            outcome["paths"] = _paths(spec["working_dir"])
     outcome["elapsed"] = round(time.monotonic() - started, 1)
     print(RESULT_PREFIX + json.dumps(outcome, default=str), flush=True)
+
+
+def _ran(spec: dict) -> dict:
+    if spec.get("local"):
+        launch = {}
+    else:
+        launch = {
+            "launcher": "submitit_slurm",
+            # A job of several tasks, which `mushin.slurm` refuses (it is
+            # for jobs of one task), is configured with a plain mapping.
+            "launcher_config": (
+                spec["slurm"] if spec.get("raw") else mushin.slurm(**spec["slurm"])
+            ),
+        }
+    ds = act.run(
+        seed=mushin.multirun(spec["seeds"]),
+        working_dir=spec["working_dir"],
+        **launch,
+        **spec.get("run", {}),
+    )
+    if isinstance(ds, dict):  # run(wait=False): what it submitted
+        outcome = {"values": None, "submitted": ds}
+    else:
+        outcome = {"values": _values(ds)}
+    if spec.get("paths"):
+        outcome["paths"] = _paths(spec["working_dir"])
+    return outcome
+
+
+def _values(ds) -> dict:
+    return {k: ds[k].values.tolist() for k in ds.data_vars}
+
+
+def _called(spec: dict) -> dict:
+    """What ``mushin.collect``, ``mushin.show(jobs=True)`` or
+    ``mushin.cancel`` gave for ``spec["working_dir"]``, called with
+    ``spec["kwargs"]``: the dataset's values, the rows, the job ids."""
+    wd, kwargs = spec["working_dir"], spec.get("kwargs", {})
+    if spec["call"] == "collect":
+        return {"values": _values(mushin.collect(wd, **kwargs))}
+    if spec["call"] == "show":
+        shown = mushin.show(wd, jobs=True, **kwargs)
+        return {"rows": [dict(row) for row in shown.rows]}
+    if spec["call"] == "cancel":
+        return {"cancelled": list(mushin.cancel(wd, **kwargs))}
+    raise ValueError(f"no such call: {spec['call']!r}")
 
 
 def _paths(working_dir) -> dict:
@@ -188,6 +224,44 @@ def _paths(working_dir) -> dict:
 TESTS = Path(__file__).resolve().parent
 
 
+class Node:
+    """Where a command runs: this machine, or (``container``) a machine of
+    the multi-node test cluster (tests/slurm_multinode/start.sh), through
+    ``docker exec`` as this user. The cluster shares the tests' directories
+    with every machine at the same paths, so a command there names the same
+    files, and runs this interpreter."""
+
+    def __init__(self, container: str | None = None):
+        self.container = container
+
+    def argv(self, argv, *, env=None, cwd=None) -> list[str]:
+        """``argv`` as this node runs it, in ``cwd`` with ``env`` (on a
+        container, its own environment and these variables alone)."""
+        if self.container is None:
+            return [str(a) for a in argv]
+        flags = ["-u", f"{os.getuid()}:{os.getgid()}"]
+        if cwd is not None:
+            flags += ["-w", str(cwd)]
+        for name, value in (env or {}).items():
+            flags += ["-e", f"{name}={value}"]
+        return ["docker", "exec", *flags, self.container, *map(str, argv)]
+
+    def run(self, argv, *, env=None, cwd=None, check=False):
+        """Run ``argv`` here, its output captured as text."""
+        local = self.container is None
+        return subprocess.run(
+            self.argv(argv, env=env, cwd=cwd),
+            cwd=cwd if local else None,
+            env={**os.environ, **(env or {})} if local else None,
+            capture_output=True,
+            text=True,
+            check=check,
+        )
+
+
+HERE = Node()
+
+
 class Driver:
     """A driver process: one `main` run, its output in a log file (a pipe
     left unread could fill and stall it)."""
@@ -203,12 +277,19 @@ class Driver:
         env=None,
         python=sys.executable,
         paths=False,
+        node=HERE,
+        module="_slurm_tasks",
+        local=False,
         **run,
     ):
         """``raw`` gives ``slurm`` as the launcher config itself; ``env`` adds
         to the driver's environment, which its jobs inherit (its
         ``PYTHONPATH`` replaces the test's, after this folder); ``python``
-        runs it; ``paths`` reports `_paths`."""
+        runs it; ``paths`` reports `_paths`. ``node`` runs it (there, with
+        the test's plan, ``PYTHONPATH`` and ``env`` in its environment),
+        ``module`` is the module whose ``main`` it runs (`_slurm_ddp`), and
+        ``local`` runs the sweep on the default launcher, in the driver."""
+        self.node = node
         working_dir = Path(working_dir)
         working_dir.parent.mkdir(parents=True, exist_ok=True)
         spec = {
@@ -218,20 +299,27 @@ class Driver:
             "run": run,
             "raw": raw,
             "paths": paths,
+            "local": local,
         }
-        env = {**os.environ, **(env or {})}
-        env[PLAN_ENV] = json.dumps({str(k): v for k, v in (plan or {}).items()})
-        path = [str(TESTS), env.get("PYTHONPATH", "")]
-        env["PYTHONPATH"] = os.pathsep.join(p for p in path if p)
+        given = dict(env or {})
+        given[PLAN_ENV] = json.dumps({str(k): v for k, v in (plan or {}).items()})
+        path = [str(TESTS), given.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))]
+        given["PYTHONPATH"] = os.pathsep.join(p for p in path if p)
         fd, log = tempfile.mkstemp(
             prefix="driver-", suffix=".log", dir=working_dir.parent
         )
         self.log = Path(log)
+        argv = [python, "-m", module, json.dumps(spec)]
+        if node.container is not None:
+            # Its process id, for `kill`: the test's `docker exec` process
+            # is not the driver's, which outlives it.
+            self.pid_file = self.log.with_suffix(".pid")
+            argv = ["sh", "-c", 'echo $$ >"$0" && exec "$@"', self.pid_file, *argv]
         with os.fdopen(fd, "w") as out:
             self.process = subprocess.Popen(
-                [python, "-m", "_slurm_tasks", json.dumps(spec)],
+                node.argv(argv, env=given, cwd=working_dir.parent),
                 cwd=working_dir.parent,
-                env=env,
+                env={**os.environ, **given} if node.container is None else None,
                 stdout=out,
                 stderr=subprocess.STDOUT,
             )
@@ -254,10 +342,44 @@ class Driver:
     def output(self) -> str:
         return self.log.read_text()[-8000:]
 
+    def pid(self, timeout: float = 30) -> int:
+        """The driver's process id, on its node."""
+        if self.node.container is None:
+            return self.process.pid
+        return int(until("the driver's pid", self._written_pid, timeout))
+
+    def _written_pid(self) -> str:
+        try:
+            return self.pid_file.read_text().strip()
+        except FileNotFoundError:
+            return ""
+
     def kill(self) -> None:
-        if self.process.poll() is None:
+        """``kill -9`` the driver, if it still runs."""
+        if self.process.poll() is not None:
+            return
+        if self.node.container is None:
             self.process.kill()
-            self.process.wait()
+        else:
+            self.node.run(["kill", "-9", str(self.pid())])
+        self.process.wait()
+
+
+def call(node: Node, what: str, working_dir, **kwargs) -> dict:
+    """Call ``mushin.<what>`` (``collect``, ``show`` or ``cancel``) on
+    ``working_dir`` in a process on ``node``, as from a login node, and
+    return what it gave or raised (`_called`)."""
+    spec = {"call": what, "working_dir": str(working_dir), "kwargs": kwargs}
+    path = [str(TESTS), os.environ.get("PYTHONPATH", "")]
+    env = {"PYTHONPATH": os.pathsep.join(p for p in path if p)}
+    done = node.run(
+        [sys.executable, "-m", "_slurm_tasks", json.dumps(spec)],
+        env=env,
+        cwd=Path(working_dir).parent,
+    )
+    results = [ln for ln in done.stdout.splitlines() if ln.startswith(RESULT_PREFIX)]
+    assert results, f"{what} printed no result:\n{done.stdout}{done.stderr}"
+    return json.loads(results[-1][len(RESULT_PREFIX) :])
 
 
 def until(what: str, check, timeout: float = 240):
@@ -309,42 +431,30 @@ def completed(working_dir, cell: int, timeout: float = 240) -> dict:
     return until(f"cell {cell} to complete", done, timeout)
 
 
-def job_info(job: str) -> dict:
+def job_info(job: str, node: Node = HERE) -> dict:
     """``scontrol show job``'s fields of the job, {} once SLURM forgets it."""
-    shown = subprocess.run(
-        ["scontrol", "--oneliner", "show", "job", job],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    shown = node.run(["scontrol", "--oneliner", "show", "job", job])
     if shown.returncode:
         return {}
     return dict(re.findall(r"(\w+)=(\S*)", shown.stdout.splitlines()[0]))
 
 
-def sacct_states(job: str) -> list[str]:
+def sacct_states(job: str, node: Node = HERE) -> list[str]:
     """The state sacct gives each run of the job (a requeued job has one
     row per run), oldest first."""
-    out = subprocess.run(
+    out = node.run(
         ["sacct", "--noheader", "--parsable2", "-X", "-D", "-j", job, "-o", "State"],
-        capture_output=True,
-        text=True,
         check=True,
     ).stdout
     return out.split()
 
 
-def cancel_jobs_under(folder) -> None:
+def cancel_jobs_under(folder, node: Node = HERE) -> None:
     """Cancel every job submitted from under ``folder`` (what a failed
     test left queued or running)."""
-    listed = subprocess.run(
-        # The array's own id: a queued array's tasks show as one line,
-        # `12_[3-5%1]`, which scancel does not take.
-        ["squeue", "--noheader", "-o", "%F|%Z"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
+    # The array's own id: a queued array's tasks show as one line,
+    # `12_[3-5%1]`, which scancel does not take.
+    listed = node.run(["squeue", "--noheader", "-o", "%F|%Z"]).stdout
     root = str(Path(folder).resolve())
     jobs = sorted(
         {
@@ -354,7 +464,7 @@ def cancel_jobs_under(folder) -> None:
         }
     )
     if jobs:
-        subprocess.run(["scancel", *jobs], check=False)
+        node.run(["scancel", *jobs])
 
 
 if __name__ == "__main__":

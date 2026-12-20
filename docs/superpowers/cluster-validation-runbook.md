@@ -24,8 +24,17 @@
 > limit, preemption, node failure, a worker process), 4, 6 (a launch past
 > `MaxArraySize`) and 7; T13 steps 1 to 5 and 7; T14 step 1; T15 step 1;
 > T16 steps 1 to 4; T17 steps 1 and 2; T18 steps 1 to 4; T19 steps 1 to 4;
-> T20; and a requeue after the result (#591, #594). What needs GPUs, two
-> nodes or NFS still needs a real cluster.
+> T20; and a requeue after the result (#591, #594). The steps that need two
+> nodes or two login nodes, but no GPU, run on a cluster of three Docker
+> containers (CI's `slurm-multinode` job, `tests/test_slurm_multinode.py`):
+> T6 on CPUs (a cell trained with `HydraDDP` over gloo, one rank on each of
+> two nodes, fit then test, and the world-size error for a task count the
+> Trainer does not expect); T13 steps 1 and 7 from the other login node,
+> and 6; T14 steps 2 and 3; T15 step 1 from the other login node; T16 step
+> 3; T17 steps 1, 2 and 5. Its login nodes share the sweep through one
+> machine's filesystem, not NFS. What needs GPUs (T1 to T3, T6 and T7 on
+> GPUs) or NFS (T15 step 2, T17 steps 3 and 4 as written) still needs a
+> real cluster.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with
