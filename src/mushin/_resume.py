@@ -91,9 +91,18 @@ def write_cell_status(
     last_ckpt: str | None = None,
     reused: str | None = None,
     overrides: list[str] | None = None,
+    legacy: bool = False,
 ) -> None:
     """Atomically write this cell's status sidecar into its own dir. Every
     record holds ``format``, `RECORD_FORMAT`: one writer per cell attempt.
+    Every record but one written with ``legacy``: a cell that runs no
+    attempt (``sample=`` left it out, or the budget ran out) whose record
+    keeps the fingerprints of an earlier record of the cell with no format
+    (`workflows._kept_fingerprint`). That record may be from before mushin
+    took fingerprints, so one it lacks says nothing of its run
+    (`lacked_fingerprints`), and the skipped record, which holds no more
+    than it did, says no more either: its checkpoints go on as they would
+    have from it.
 
     ``job_num`` and ``choices`` are the Hydra job number and config-group
     choices the job's hydra.yaml also records. Written when both are known
@@ -155,9 +164,10 @@ def write_cell_status(
         # A copy, NaN tagged: a null is a swept None (#355).
         "combo": _json_normalize(combo, tag_nan=True),
         "attempt": int(attempt),
-        # One writer per cell attempt (`RECORD_FORMAT`).
-        "format": RECORD_FORMAT,
     }
+    if not legacy:
+        # One writer per cell attempt (`RECORD_FORMAT`).
+        payload["format"] = RECORD_FORMAT
     # The combo as the job received it, where its JSON form above is not:
     # a dict keyed by numbers keeps its keys there only as text. A reload
     # that reads a cell's value from its record (its snapshot lost, or a

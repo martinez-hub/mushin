@@ -1169,6 +1169,46 @@ def test_a_cell_sample_left_out_keeps_its_checkpoint_for_its_config(tmp_path):
     assert sorted(map(str, seen)) == ["None", "lr=0.1"]
 
 
+def test_a_cell_sample_left_out_keeps_a_record_from_before_fingerprints(tmp_path):
+    """A cell `sample=` leaves out over a record with no format (one that may
+    be from before mushin took fingerprints) records no more than it did:
+    the next run is handed the checkpoint, as a resume over that record is.
+
+    Regression: unreleased (review of #600): the skipped record took this
+    mushin's format with the old record's missing hashes, and so read as a
+    run whose config had no fingerprint: the cell trained from scratch."""
+    import warnings
+
+    from mushin import multirun
+
+    seen = []
+    sweep = dict(x=multirun([1, 2]), working_dir=str(tmp_path), on_error="nan")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ckpt_sweep(seen, fail=True)().run(lr=0.1, **sweep)
+    for cell in ("0", "1"):
+        status = tmp_path / cell / STATUS_FILE
+        record = json.loads(status.read_text())
+        for key in ("format", "config_hash", "code_hash"):
+            record.pop(key, None)
+        status.write_text(json.dumps(record))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ckpt_sweep(seen, fail=True)().run(lr=0.1, sample=1, **sweep)
+    left_out = [
+        c for c in ("0", "1") if read_cell_status(tmp_path / c)["status"] == "skipped"
+    ]
+    assert len(left_out) == 1
+    assert "format" not in read_cell_status(tmp_path / left_out[0])
+    seen.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ckpt_sweep(seen)().run(lr=0.1, resume=True, **sweep)
+    said = [str(w.message) for w in caught]
+    assert seen == ["lr=0.1", "lr=0.1"], said
+    assert not any("trains from scratch" in m for m in said), said
+
+
 def test_a_cell_the_budget_skips_keeps_its_checkpoint_for_its_config(tmp_path):
     """A cell the wall-clock budget skips records no attempt either: a later
     run under the config that left its checkpoint is handed it (#391)."""

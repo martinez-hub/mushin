@@ -886,3 +886,69 @@ def test_a_skipped_run_keeps_a_cells_checkpoint_for_the_config_that_wrote_it(
         d.skip(run, _FINGERPRINTS[other], 0)
     handed = d.attempt(len(skipped_under) + 1, fingerprint, 0, None, "completed")
     assert handed is not None and handed.name == ckpt
+
+
+# The record a cell's attempt left, as a later mushin reads it: as written
+# (with a format), one from before mushin took fingerprints (no format, and
+# no hash, or only the config's), or one of a run whose config had no
+# fingerprint (a format, and no config hash).
+_LEFT = ("format", "legacy", "legacy-config", "unfingerprinted")
+
+
+@_SETTINGS
+@given(
+    left=st.sampled_from(_LEFT),
+    fp=st.integers(0, len(_FINGERPRINTS) - 1),
+    skipped_under=st.lists(
+        st.integers(0, len(_FINGERPRINTS) - 1), min_size=1, max_size=3
+    ),
+    then=st.integers(0, len(_FINGERPRINTS) - 1),
+)
+@example(left="legacy", fp=0, skipped_under=[1], then=0)
+@example(left="legacy-config", fp=0, skipped_under=[0], then=0)
+@example(left="unfingerprinted", fp=0, skipped_under=[0], then=0)
+def test_a_skipped_run_changes_no_checkpoint_handed_on(
+    tmp_path, left, fp, skipped_under, then
+):
+    """A cell left out of any number of runs (sampled out, or past the
+    budget: no attempt runs) hands the next attempt, under any config and
+    task code, the checkpoint the record before those runs would have handed
+    it, whatever that record is: a run that records no attempt changes
+    nothing about where a checkpoint goes.
+
+    Regression: unreleased (review of #600): the skipped record kept the
+    fingerprints of a record from before mushin took them, but not its lack
+    of a format, so it read as the record of a run whose config had none,
+    and the next run trained from scratch where a resume over the record
+    itself was handed its checkpoint."""
+    config_hash, code_hash = _FINGERPRINTS[fp]
+    if left == "unfingerprinted":
+        config_hash = None
+
+    def leave(d):
+        d.attempt(0, (config_hash, code_hash), 0, "last.ckpt", "failed")
+        if left.startswith("legacy"):
+            status = d.path / STATUS_FILE
+            record = json.loads(status.read_text())
+            dropped = ("format", "code_hash")
+            if left == "legacy":
+                dropped += ("config_hash",)
+            for key in dropped:
+                record.pop(key, None)
+            status.write_text(json.dumps(record))
+
+    direct = _Dir(_fresh(tmp_path))
+    leave(direct)
+    expected = direct.attempt(1, _FINGERPRINTS[then], 0, None, "completed")
+    skipped = _Dir(_fresh(tmp_path))
+    leave(skipped)
+    for run, other in enumerate(skipped_under, start=1):
+        skipped.skip(run, _FINGERPRINTS[other], 0)
+    handed = skipped.attempt(
+        len(skipped_under) + 1, _FINGERPRINTS[then], 0, None, "completed"
+    )
+    assert (handed is None) == (expected is None), (handed, expected)
+    if left == "legacy":  # unchecked, as its completed result is reused
+        assert handed is not None
+    if left == "unfingerprinted":  # its checkpoint goes to no config
+        assert handed is None

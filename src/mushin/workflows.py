@@ -3745,8 +3745,11 @@ def _kept_fingerprint(cell_dir, combo) -> dict:
     out, or past the wall-clock budget): the prior record's fingerprint, when
     that record is this cell's, so a later run under the config that left its
     checkpoints is still handed them (#391); else nothing, and the record
-    takes this run's."""
-    from ._resume import read_cell_status, same_cell
+    takes this run's. The fingerprint includes whether the prior record has
+    a format (``legacy`` when it has none, `_resume.write_cell_status`): one
+    that has none may be from before mushin took fingerprints, and the
+    checkpoints it left go on to a later run as they would have from it."""
+    from ._resume import read_cell_status, record_format, same_cell
 
     prior = read_cell_status(cell_dir) or {}
     if not same_cell(prior.get("combo"), combo):
@@ -3754,6 +3757,7 @@ def _kept_fingerprint(cell_dir, combo) -> dict:
     return {
         "config_hash": prior.get("config_hash"),
         "code_hash": prior.get("code_hash"),
+        "legacy": record_format(prior) is None,
     }
 
 
@@ -3866,9 +3870,10 @@ def _record_dead_cell(
     perhaps before Hydra made the cell's dir), or the job's own completed
     record when it cannot stand for the job's result (#406).
     ``launched`` is the record's ``attempt``, ``config_hash`` and
-    ``code_hash`` (`_TaskRunner._launched_attempt`): those the job's runner
-    would have written for the attempt the run launched, whatever it got to
-    write before it died.
+    ``code_hash``, and for a skipped cell ``legacy``
+    (`_TaskRunner._launched_attempt`): those the job's runner would have
+    written for the attempt the run launched, whatever it got to write
+    before it died.
 
     The cell gets the ``status`` the runner would have recorded: 'skipped'
     for a cell ``sample=`` left out, else 'failed', as for a task that
@@ -3942,6 +3947,7 @@ def _record_dead_cell(
             attempt=launched["attempt"],
             config_hash=launched["config_hash"],
             code_hash=launched["code_hash"],
+            legacy=launched.get("legacy", False),
             job_num=num,
             choices=_group_choices_of_job(ret),
             run_id=run_id,
