@@ -761,8 +761,10 @@ def test_a_driver_killed_while_it_sends_leaves_its_jobs_named(tmp_path, start):
     slow.kill()
     sending = list((wd / "mushin_jobs").glob("*.sending"))
     assert len(sending) == 1, sending
-    for driver in (start(seeds, resume=True), start(seeds)):
-        raised = driver.outcome()["raised"]
+    # One at a time: two drivers at once would race for the driver lock, and
+    # the one that lost would be refused for that, not for the record.
+    for resume in (True, False):
+        raised = start(seeds, resume=resume).outcome()["raised"]
         assert "stopped while it sent jobs" in raised, raised
         assert sending[0].name in raised
     with pytest.raises(RuntimeError, match="stopped while it sent jobs"):
