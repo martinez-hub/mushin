@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.22.4] - 2026-12-20
+
+### Fixed
+
+- A SLURM job `sacct` does not list is now asked about with `scontrol show job`, and has ended once the controller shows it ended or no longer lists it. A task of an array cancelled while it was pending is recorded nowhere, neither by `sacct` nor by `scontrol`, so before, a waited `run()` with such a task never returned, and `mushin.collect` refused its sweep for good ("UNKNOWN"); its cell now fails as a job that gave no result. The same holds on a cluster without accounting, where `sacct` lists no job: a job that wrote no result (one that died or was cancelled) has ended once the controller shows it ended or no longer lists it, where before it refused for good, and one it lists as queued or running still refuses. A job whose tasks all wrote their results had ended there already. There, the error of a dead job's cell now names the state the controller showed it ended in (`CANCELLED`, `TIMEOUT`, `OUT_OF_MEMORY`), where it said `UNKNOWN`. (#587)
+- `run()` refuses, before it writes or submits anything, a `submitit_slurm` time limit that leaves no room for submitit's timeout signal: SLURM sends it `signal_delay_s` (120 by default) before the limit, so a `timeout_min` of 1 or 2 had every job signalled as it started, and every cell failed before its task ran ("timed-out too many times"). It judges the limit sbatch applies (`SBATCH_TIMELIMIT`, then a `time` in `additional_parameters`, then `timeout_min`), and refuses a `submitit_local` `timeout_min` of 0, which killed each job as it started. A job cancelled before it started is no longer reported with the log it never wrote: its cell's error says it wrote no log and names its folder. (#587)
+- A SLURM job of several cells (`cells_per_job`) that SLURM requeues without a signal first, as after a preemption (SLURM's default) or a node failure, runs again only the cells it had not completed. Before, it ran every cell again, since only submitit's checkpoint at a signal carried the finished ones: each cell that completes is now saved in the job's log folder as it ends. A cell that failed is not saved and runs again, since SLURM's requeue sends the job's processes `SIGTERM`, which can fail the cell itself (its worker processes die of it). (#590)
+- `max_num_timeout` above 0 now requeues a SLURM job at its time limit on a cluster whose `JobRequeue` is 0. There, SLURM refused submitit's `scontrol requeue` of a job submitted without `--requeue`: the cell the job was running failed with that command's error, and the job was never requeued. mushin now submits such jobs with `--requeue`, unless `additional_parameters` gives `requeue` itself, and refuses `no_requeue` (or `SBATCH_NO_REQUEUE`) with `max_num_timeout` above 0, since SLURM would refuse every requeue it asks for. (#590)
+- A SLURM job can be requeued at its time limit more than once (`max_num_timeout` of 2 or more). At the second requeue, submitit could not pickle the job's checkpoint ("cannot pickle 'weakref.ReferenceType' object"), and the cell the job was running failed instead: Hydra's plugin scan, which runs in each job, executes mushin's launcher module again, and the checkpoint pickled the classes the scan had rebound (the launcher's, and its config's) by value, which the requeued job could not pickle again. The module's classes now stay the same objects across the scan. (#590)
+- A waiting driver and `mushin.collect` no longer take a SLURM job that `sacct` reports `NODE_FAIL` for as ended without asking the controller, as they already asked about a `PREEMPTED` one: SLURM requeues a job a node failure ended when it may be requeued (`--requeue`, which `max_num_timeout` now asks for, or `JobRequeue=1`), and `sacct` reports `NODE_FAIL` until the requeued run's record is written. Before, the driver recorded the job's cells as failed and forgot the launch while the job ran again and wrote them. (#590)
+- A waiting driver and `mushin.collect` no longer take a SLURM job's result file for the job's result when SLURM requeued the job (`scontrol requeue`, a preemption, a node failure) after the run that wrote it, as it does to a job that ends inside the cluster's `KillWait`, since submitit's process ignores the requeue's `SIGTERM`. Each run of a job now records SLURM's count of its requeues next to its result (`<job id>_<task>_run.txt`), and while `scontrol` shows the job requeued since, a waiting driver waits for the job's next run and reads its result, and `collect` refuses the run as not ended. Before, the driver recorded the first run's result (the cell it was running, failed of the `SIGTERM`, was NaN) and forgot the launch while SLURM ran the job again. A job's result the controller cannot judge (no `scontrol`, no answer, a job an older mushin sent) is taken as before. (#591)
+- `mushin.slurm` names a partition whose time limit a request is past as "the limit of partition 'short'", not "partition 'short''s". (#592)
+- When every cell of an `on_error="nan"` sweep fails (or is skipped), the warning says that no cell reported a metric, so the dataset has no data variables, instead of "grid cells set to NaN". (#593)
+- A waiting driver and `mushin.collect` no longer take a SLURM job's result file for the job's result while `scontrol` still shows the run that wrote it going (`RUNNING`, `SUSPENDED`): a run's process outlives the result it writes (it still has to exit, running the task's exit handlers), and a preemption in that time requeues the job, which then runs its cells again. The driver now waits until `scontrol` shows that run ended (`COMPLETING`, or an end state) with no requeue since, asking it again as it waits (after 2 s, the pause doubling up to 30 s), or until accounting shows the job ended; once the job is requeued, it waits for the next run and reads that run's result. A run whose process does not exit after its result (a thread the task left running) is waited on until SLURM ends it, with a warning after two minutes naming `scancel` to end it. Before, the driver returned the first run's values, and forgot the launch, while SLURM ran the job again after `run()` had returned. (#594)
+
+### Misc
+
+- #585, #586, #588, #589, #595, #596
+
+
 ## [0.22.3] - 2026-12-19
 
 ### Fixed
@@ -1238,7 +1258,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.3...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.4...HEAD
+[0.22.4]: https://github.com/martinez-hub/mushin/compare/v0.22.3...v0.22.4
 [0.22.3]: https://github.com/martinez-hub/mushin/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/martinez-hub/mushin/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/martinez-hub/mushin/compare/v0.22.0...v0.22.1
