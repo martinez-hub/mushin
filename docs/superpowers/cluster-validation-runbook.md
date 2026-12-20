@@ -23,7 +23,7 @@
 > to 3; T12 steps 1, 2 (when the driver sees the killed job end), 3 (time
 > limit, preemption, node failure, a worker process), 4, 6 (a launch past
 > `MaxArraySize`) and 7; T13 steps 1 to 5 and 7; T14 step 1; T15 step 1;
-> T16 steps 1 to 4; T17 steps 1 and 2; T18 steps 1 to 4; T19 steps 1 to 3;
+> T16 steps 1 to 4; T17 steps 1 and 2; T18 steps 1 to 4; T19 steps 1 to 4;
 > T20; and a requeue after the result (#591, #594). What needs GPUs, two
 > nodes or NFS still needs a real cluster.
 

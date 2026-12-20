@@ -861,6 +861,41 @@ def test_a_config_with_no_fingerprint_hands_on_no_checkpoint(tmp_path, start):
     )
 
 
+@pytest.mark.parametrize("left", ["killed", "completed"])
+def test_a_record_of_a_run_with_no_fingerprint_matches_a_later_one_never(
+    tmp_path, start, left
+):
+    """T19 step 4 (#600): a cell recorded by a run whose config had no
+    fingerprint (a value a resolver builds from an object), then resumed
+    with that value gone, so the config has a fingerprint again. Killed
+    after it wrote a checkpoint, or completed, it trains from scratch and
+    returns a new result; its job warns that the run that recorded it had
+    no fingerprint of its config."""
+    wd = tmp_path / "sweep"
+    env = {RESOLVER_ENV: "1"}
+    first = ["ckpt:600"] if left == "killed" else ["ckpt:1"]
+    driver = start([0], plan={0: first}, env=env, note="${settings:}")
+    if left == "killed":
+        job = running(wd, 0)
+        until("the checkpoint", (wd / "0" / "last.ckpt").is_file)
+        driver.kill()
+        subprocess.run(["scancel", job], check=True)
+        until(f"job {job} to end", lambda: _ended(job))
+    else:
+        assert driver.outcome()["values"]["value"] == [0.0]
+        job = record(wd, 0)["job_id"]
+    resumed = start([0], plan={0: ["ckpt:1"]}, resume=True).outcome()
+    assert resumed["values"]["value"] == [0.0], resumed
+    rec = record(wd, 0)
+    assert (rec["status"], rec.get("reused")) == ("completed", None), rec
+    assert rec["job_id"] != job
+    log = Path(rec["submitit"]["logs"]) / f"{rec['job_id']}_0_log"
+    assert [c["last_ckpt"] for c in _contexts(Path(f"{log}.out"))] == [None]
+    assert "the run that recorded it had no fingerprint of its config" in _text(
+        Path(f"{log}.err")
+    )
+
+
 def test_a_working_dir_through_a_symlink_names_cells_by_their_real_path(
     tmp_path, start
 ):
