@@ -16,11 +16,15 @@
 > **CI (2026-12-20):** the steps one node can cover now run on every PR that
 > touches code, on a single-node SLURM with accounting (CI's `slurm-cluster`
 > job, `tests/test_slurm_cluster.py`): T9's job ends (an error, memory, a
-> cancel while running and while queued, a preemption), T10 step 2, T11 step
-> 1, T12 steps 1, 2 (when the driver sees the killed job end), 3 (time
-> limit, preemption, node failure), 4 and 6 (a launch past `MaxArraySize`),
-> T13 steps 1, 4 and 5, T14 step 1, T15 step 1, T16 steps 2 to 4, T17 steps
-> 1 and 2, and a requeue after the result (#591, #594). What needs GPUs, two
+> cancel while running and while queued, a preemption) under `"nan"` and
+> `"raise"`, its suspended and held jobs, rank 0 deciding for a job of two
+> tasks, dead jobs waited on together and the fresh run over a cell whose
+> job never started (#406); T10 steps 2 to 4 (without a GPU); T11 steps 1
+> to 3; T12 steps 1, 2 (when the driver sees the killed job end), 3 (time
+> limit, preemption, node failure, a worker process), 4, 6 (a launch past
+> `MaxArraySize`) and 7; T13 steps 1 to 5 and 7; T14 step 1; T15 step 1;
+> T16 steps 1 to 4; T17 steps 1 and 2; T18 steps 1 to 4; T19 steps 1 to 4;
+> T20; and a requeue after the result (#591, #594). What needs GPUs, two
 > nodes or NFS still needs a real cluster.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
@@ -458,11 +462,13 @@ what SLURM does:
 - (#406) run a 3-cell sweep into `t9_reuse`, then the same sweep again,
   fresh (not `resume=True`), into the same `working_dir`, and `scancel
   <array>_1` while that task is still pending, so it never starts. The
-  cell keeps the first run's `mushin_cell_status.json` and metrics, and its
-  `.hydra/hydra.yaml` now names the second run (the driver, on the login
+  second run records the cell failed (its `mushin_cell_status.json` names
+  that run and the cancelled job, and holds no metrics), and its
+  `.hydra/hydra.yaml` names the second run's job (the driver, on the login
   node, wrote it). Check that a reload reports the cell failed, and record
-  the two files' mtimes on the shared filesystem (the record must be older
-  than the snapshot).
+  the two files' mtimes on the shared filesystem. (This step once expected
+  the first run's record and metrics to stay; 0.22.4 on the single-node CI
+  cluster records the cell as above.)
 
 **Since 0.20.0**, also check:
 
