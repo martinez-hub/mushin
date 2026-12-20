@@ -382,12 +382,42 @@ def test_a_node_failure_requeues_the_job_which_skips_the_cells_it_finished(
             lambda: job_info(job).get("JobState") == "PENDING",
         )
     finally:
-        subprocess.run(
-            ["scontrol", "update", f"NodeName={node}", "State=RESUME"], check=True
-        )
+        _return_to_service(node)
     outcome = driver.outcome()
     assert outcome["values"] == {"value": [0.0, 1.0, 2.0], "attempt": [1.0, 2.0, 1.0]}
     assert sacct_states(job)[0] == "NODE_FAIL"
+
+
+def _return_to_service(node: str) -> None:
+    """Return a node a test set DOWN to service, and wait until it is.
+
+    Under ReturnToService=2 (tests/slurm_cluster/slurm.conf) the node may be
+    back already: it rejoins as soon as its slurmd answers the controller,
+    which a ping can ask milliseconds after the DOWN, and the controller then
+    refuses RESUME for a node that is IDLE ("Invalid node state transition").
+    So the RESUME may fail; what must hold is that the node serves again.
+    """
+    subprocess.run(
+        ["scontrol", "update", f"NodeName={node}", "State=RESUME"],
+        capture_output=True,
+        check=False,
+    )
+
+    def in_service():
+        shown = subprocess.run(
+            ["scontrol", "--oneliner", "show", "node", node],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        state = re.search(r"\bState=(\S+)", shown)
+        # IDLE+DRAIN, IDLE+NOT_RESPONDING, ...: a flag of a node out of
+        # service. A node resumed from DOWN is NOT_RESPONDING until the ping
+        # the RESUME sends is answered, about a second later.
+        out = {"DOWN", "DRAIN", "DRAINED", "DRAINING", "FAIL", "NOT_RESPONDING"}
+        return state and not out & set(state.group(1).split("+"))
+
+    until(f"node {node} to be back in service", in_service, timeout=60)
 
 
 def _preempt_the_node(folder) -> None:
