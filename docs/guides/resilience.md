@@ -271,8 +271,9 @@ defaults and the values it closes over in turn. A task whose source no file hold
 (a script piped to `python`, `python -c`, a function `exec` made) has no
 code fingerprint: a resume does not see an edit to it and reuses the cells
 a run of it computed, cells a run of a task with source recorded run again
-instead, and `cache_dir=` is not used; a run that resumes or uses
-`cache_dir=` says so. Define the task in a file to have its edits seen. If you edit a
+instead (as do its own cells once the task is in a file), and `cache_dir=`
+is not used; a run that resumes or uses `cache_dir=` says so. Define the
+task in a file to have its edits seen. If you edit a
 module and resume in the same Python process without reloading it, the old
 code still runs: reload it (or restart) first. The
 script rule follows names, so a statement that changes an object in place
@@ -287,7 +288,8 @@ int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from
 whose name holds a comma, and a numpy scalar from a 0-d array. A
 config value mushin cannot compare faithfully (an object of a class of
 yours, a masked numpy array) leaves the config with no fingerprint, and its
-cells run again as below.
+cells run again as below. So do they at a later resume under a config that
+has one: their records hold no fingerprint to check them by.
 If the resume's config cannot be resolved (an `${oc.env:...}` whose variable
 is unset, say), no completed cell can be checked against it, so each runs
 again, with a warning saying so, rather than return a result its config cannot
@@ -300,7 +302,11 @@ config's, the task code's or the project code's) has nothing to compare that
 one with, so a resume reuses its result unchecked against it, with a warning
 naming what the record lacked. The record then carries this run's
 fingerprints: a later resume under the same config and code reuses the cell
-without a word, and one under another runs it. A record mushin 0.22.1 or
+without a word, and one under another runs it. A record mushin 0.22.0 or
+later wrote lacks the config's or the task code's only where its run had
+none (a config it could not compare, a task with no source), so a resume
+that has one runs the cell again, with a warning saying why, and hands it
+no checkpoint. A record mushin 0.22.1 or
 earlier wrote runs its cell again, once, where that mushin's fingerprint
 could not tell this cell's computation from another: a config with a key or
 value of a type JSON lacks (an int or enum key, a path, bytes; a warning
@@ -468,7 +474,8 @@ it. When either has changed since, `last_ckpt` is None and the cell trains from
 scratch, though `is_resume` is still True. So does a later run that cannot show
 they are the same: one whose config has no fingerprint (it holds a value mushin
 cannot compare, or cannot be resolved) or whose task has no source where the
-earlier run's had, with a warning saying why. A requeued attempt of the same
+earlier run's had, and one after a run that had no such fingerprint where it
+has one, with a warning saying why. A requeued attempt of the same
 run is still handed its checkpoint. A task with no source in either run is
 handed it, as its completed cells are reused: a resume does not see an edit to
 such a task. To continue from the old checkpoint

@@ -915,8 +915,17 @@ minutes with `additional_parameters={"requeue": True}` and a config value
    ..., so the checkpoint an earlier run left in its dir (...) cannot be
    shown to be of this config and task code`. A requeue within one run
    (step 1 with this config) is still handed its checkpoint.
+4. Since 0.22.5: after step 3, drop `${settings:}` from the config (so it
+   has a fingerprint again) and `resume=True`, once with the cell killed
+   mid-run and once with it completed. Either way the cell trains from
+   scratch (`last_ckpt` is None) and returns a new result, and its job
+   warns `resume: cell ...: the run that recorded it had no fingerprint of
+   its config (...)`. Before, the completed cell was reused unchecked,
+   with a warning that its result predates fingerprinting, and the killed
+   one was handed the checkpoint step 3's config left.
 
-**Report:** what the task printed in each step, and the warning in step 3.
+**Report:** what the task printed in each step, and the warnings in steps 3
+and 4.
 
 ### T20: A `working_dir` reached through a symlink (#567)
 

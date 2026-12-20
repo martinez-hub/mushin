@@ -643,13 +643,19 @@ def test_every_task_of_a_job_of_several_takes_the_attempt_its_first_task_decided
     cell.mkdir()
     prior_attempt = 0
     if before != "nothing":
+        # The earlier run's config fingerprint: this config's, or another's.
+        # A record of it without one would be of a run that had none, whose
+        # checkpoint no later run takes (`_resume.lacked_fingerprints`).
+        this_config = resume.resolved_config_hash(
+            resume.resolved_config(OmegaConf.create({"seed": 0}))
+        )
         resume.write_cell_status(
             cell,
             status="running",
             combo={"seed": 0},
             attempt=3,
             run_id="earlier",
-            config_hash="another" if "another config" in before else None,
+            config_hash="another" if "another config" in before else this_config,
             # The earlier run had its task's source: a run without it
             # (``code`` False) cannot show its checkpoint is of this code.
             code_hash="0123456789abcdef",

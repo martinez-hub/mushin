@@ -91,9 +91,18 @@ def write_cell_status(
     last_ckpt: str | None = None,
     reused: str | None = None,
     overrides: list[str] | None = None,
+    legacy: bool = False,
 ) -> None:
     """Atomically write this cell's status sidecar into its own dir. Every
     record holds ``format``, `RECORD_FORMAT`: one writer per cell attempt.
+    Every record but one written with ``legacy``: a cell that runs no
+    attempt (``sample=`` left it out, or the budget ran out) whose record
+    keeps the fingerprints of an earlier record of the cell with no format
+    (`workflows._kept_fingerprint`). That record may be from before mushin
+    took fingerprints, so one it lacks says nothing of its run
+    (`lacked_fingerprints`), and the skipped record, which holds no more
+    than it did, says no more either: its checkpoints go on as they would
+    have from it.
 
     ``job_num`` and ``choices`` are the Hydra job number and config-group
     choices the job's hydra.yaml also records. Written when both are known
@@ -155,9 +164,10 @@ def write_cell_status(
         # A copy, NaN tagged: a null is a swept None (#355).
         "combo": _json_normalize(combo, tag_nan=True),
         "attempt": int(attempt),
-        # One writer per cell attempt (`RECORD_FORMAT`).
-        "format": RECORD_FORMAT,
     }
+    if not legacy:
+        # One writer per cell attempt (`RECORD_FORMAT`).
+        payload["format"] = RECORD_FORMAT
     # The combo as the job received it, where its JSON form above is not:
     # a dict keyed by numbers keeps its keys there only as text. A reload
     # that reads a cell's value from its record (its snapshot lost, or a
@@ -305,6 +315,32 @@ def _foreign_mark(
     return _checkpoints_mark(cell_dir)
 
 
+def lacked_fingerprints(prior: dict, code_hash: Any) -> list[str]:
+    """The fingerprints the run that wrote ``prior``, a cell's record, had
+    none of, where a run with ``code_hash`` (None for a task with no source)
+    has one: ``"config"`` and ``"task code"``. A record of a format
+    (`RECORD_FORMAT`, mushin 0.22.0 and later) holds every fingerprint its
+    run had, so one it lacks, that run had none of: a config holding a
+    value mushin cannot compare (an object a resolver returns), or one that
+    did not resolve; a task whose source could not be read. A record with no
+    format may be from before mushin took fingerprints, and is judged as
+    such (`_same_fingerprint`, `workflows._TaskRunner._settle`).
+
+    Such a record's result and checkpoints cannot be shown to be of any
+    config or task code: they were reused unchecked, and its checkpoints
+    handed on, under whatever config the next run had. A task with no source
+    in either run is not named: a resume does not see an edit to such a
+    task, which `run()` warns of, and its completed cells are reused."""
+    if not isinstance(prior.get("format"), int):
+        return []
+    lacked = []
+    if prior.get("config_hash") is None:
+        lacked.append("config")
+    if prior.get("code_hash") is None and code_hash is not None:
+        lacked.append("task code")
+    return lacked
+
+
 def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
     """Whether a record of a cell from another run can be shown to have the
     config and task code of the record about to replace it, so that the
@@ -325,15 +361,15 @@ def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
     task, which `run()` warns of, and its checkpoints are handed on as its
     completed results are reused.
 
-    A hash the new record has, under a prior that lacks it, is not compared:
-    such a prior was written before mushin recorded that fingerprint, and
-    resume reuse takes its result unchecked too, so a sweep begun under that
-    mushin resumes from its checkpoints after an upgrade, as its completed
-    cells are reused. A record written since by a run that had no config
-    fingerprint reads the same (a record omits a hash it has not), so its
-    checkpoints go to the next run whose config has one, and from that run
-    on every attempt is checked against it."""
-    if config_hash is None:
+    A prior that lacks a hash the new record has matches it only where it
+    has no format: such a record may have been written before mushin
+    recorded that fingerprint, and resume reuse takes its result unchecked
+    too, so a sweep begun under that mushin resumes from its checkpoints
+    after an upgrade, as its completed cells are reused. A record of a
+    format lacks one only where its run had none (`lacked_fingerprints`),
+    and matches no record that has it: its checkpoints went to the next run
+    whose config had a fingerprint, whatever that config was."""
+    if config_hash is None or lacked_fingerprints(prior, code_hash):
         return False
     for was, now in (
         (prior.get("config_hash"), config_hash),
@@ -348,17 +384,17 @@ def checkpoint_refused(
     cell_dir, combo: Any, run_id: str | None, config_hash: Any, code_hash: Any
 ) -> tuple[Path, list[str]] | None:
     """The checkpoint an attempt of ``combo`` about to record itself in
-    ``cell_dir`` is refused only for a fingerprint it lacks, with what it
-    lacks (``"config"``, ``"task code"``): the record there is this cell's,
-    from another run, and no hash both have differs, so the attempt's record
-    marks that run's checkpoints foreign (`_same_fingerprint`) where it
-    would hand over the one `discover_last_ckpt` finds now. None when the
-    attempt lacks nothing `_same_fingerprint` asks of it, or the record is
-    this run's or another cell's, or of another config or task code, or
-    there is no checkpoint to hand over; the runner warns of the refusal
-    (#391)."""
-    if config_hash is not None and code_hash is not None:
-        return None
+    ``cell_dir`` is refused only for a fingerprint one of the two runs
+    lacks, with what is lacked: ``"config"`` and ``"task code"`` for this
+    attempt's, ``"earlier config"`` and ``"earlier task code"`` for those the
+    run that wrote the record there had none of (`lacked_fingerprints`).
+    The record there is this cell's, from another run, and no hash both have
+    differs, so the attempt's record marks that run's checkpoints foreign
+    (`_same_fingerprint`) where it would hand over the one
+    `discover_last_ckpt` finds now. None when neither lacks anything
+    `_same_fingerprint` asks of it, or the record is this run's or another
+    cell's, or of another config or task code, or there is no checkpoint to
+    hand over; the runner warns of the refusal (#391)."""
     prior = read_cell_status(cell_dir)
     if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
         return None
@@ -371,6 +407,7 @@ def checkpoint_refused(
         lacks.append("config")
     if code_hash is None and prior.get("code_hash") is not None:
         lacks.append("task code")
+    lacks += [f"earlier {what}" for what in lacked_fingerprints(prior, code_hash)]
     if not lacks:
         return None
     for was, now in (

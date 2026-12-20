@@ -49,6 +49,24 @@ def _fresh(tmp_path) -> Path:
     return Path(tempfile.mkdtemp(dir=tmp_path))
 
 
+def _record(d: Path, x, config_hash) -> None:
+    """Write cell ``x``'s completed record into ``d``, fingerprinted with
+    ``config_hash``; ``"legacy"`` writes one from before fingerprints, which
+    had no ``format`` either (0.22.0), and ``None`` one whose run had no
+    config fingerprint, which matches no later run's."""
+    write_cell_status(
+        d,
+        status="completed",
+        combo={"x": x},
+        attempt=1,
+        config_hash=None if config_hash == "legacy" else config_hash,
+    )
+    if config_hash == "legacy":
+        data = json.loads((d / STATUS_FILE).read_text())
+        del data["format"]
+        (d / STATUS_FILE).write_text(json.dumps(data))
+
+
 def _cell(root: Path, name: str, x, status="completed", value=None) -> Path:
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
@@ -288,17 +306,20 @@ def _runner(prior: _PriorCells):
 @_SETTINGS
 @given(
     recorded=st.one_of(st.none(), st.integers(0, 3), st.just("unreadable")),
-    fingerprinted=st.booleans(),
+    fingerprint=st.sampled_from(["c", "legacy", None]),
 )
-@example(recorded=3, fingerprinted=False)  # the reported case
+@example(recorded=3, fingerprint="legacy")  # the reported case
+@example(recorded=1, fingerprint=None)
 def test_a_resume_reuses_a_cell_only_from_its_own_record(
-    tmp_path, recorded, fingerprinted
+    tmp_path, recorded, fingerprint
 ):
     """Whatever record the dir the prior map names for cell x=1 holds
     (another cell's, x=1's own, an unreadable one, or none, as in a sweep
     from before records, whose manifest alone said it completed), the cell
-    is reused exactly when it is x=1's own or there is none, with or without
-    fingerprints to compare."""
+    is reused exactly when it is x=1's own or there is none, its own with a
+    matching fingerprint or from before fingerprints, so none to compare;
+    its own from a run that had no config fingerprint is not reused, since
+    nothing says that run's config was this one's."""
     from omegaconf import OmegaConf
 
     from mushin.workflows import _COMPUTE
@@ -310,24 +331,24 @@ def test_a_resume_reuses_a_cell_only_from_its_own_record(
     if recorded == "unreadable":
         (d / STATUS_FILE).write_text("{ cut short")
     elif recorded is not None:
-        write_cell_status(
-            d,
-            status="completed",
-            combo={"x": recorded},
-            attempt=1,
-            config_hash="c" if fingerprinted else None,
-        )
+        _record(d, recorded, fingerprint)
     key = combo_key({"x": 1})
     runner = _runner(_PriorCells(str(root), ("x",), {key: "0"}))
     cwd = root / "new"
     cwd.mkdir()
-    value, _, record = runner._settle(
-        OmegaConf.create({"x": 1}), cwd, {"x": 1}, "c", 0, write_cell_status
-    )
-    if recorded in (1, None):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        value, _, record = runner._settle(
+            OmegaConf.create({"x": 1}), cwd, {"x": 1}, "c", 0, write_cell_status
+        )
+    if recorded is None or (recorded == 1 and fingerprint is not None):
         assert value == {"v": 9.0} and record is not None
     else:
         assert value is _COMPUTE and record is None
+    # A cell not reused for its run's want of a fingerprint says so.
+    said = [str(w.message) for w in caught]
+    if recorded == 1 and fingerprint is None:
+        assert any("had no fingerprint of its config" in m for m in said), said
 
 
 def test_a_cell_from_before_records_set_aside_is_found_again(tmp_path):
@@ -532,7 +553,15 @@ def test_a_resume_reuses_the_record_that_matches_whatever_the_listing_order(
 
 
 _KINDS = st.sampled_from(
-    ["own", "own-legacy", "other-cell", "unreadable", "no-record", "unresolvable"]
+    [
+        "own",
+        "own-legacy",
+        "own-unfingerprinted",
+        "other-cell",
+        "unreadable",
+        "no-record",
+        "unresolvable",
+    ]
 )
 
 
@@ -547,16 +576,20 @@ _KINDS = st.sampled_from(
 @example(candidates=[("own-legacy", "c"), ("own", "c")])  # matching beats legacy
 @example(candidates=[("own", "d"), ("own-legacy", "c")])  # R06: no legacy then
 @example(candidates=[("unresolvable", "c"), ("own", "c")])
+@example(candidates=[("own-unfingerprinted", "c")])
+@example(candidates=[("own-unfingerprinted", "c"), ("own-legacy", "c")])
+@example(candidates=[("own-unfingerprinted", "c"), ("own", "c")])
 def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, candidates):
     """Whatever records a cell's candidates (newest first) hold, another
     cell's, an unreadable one, none (a sweep from before records), a dir
     that cannot be resolved (a symlink loop), or the cell's own with a
-    matching, other or no config fingerprint: the cell reuses the first of
-    its own whose fingerprint matches, else, when none of its own has a
-    fingerprint (a sweep from before them), the first of its own with none
-    to compare (or a dir with no record, which only its manifest names),
-    and otherwise computes; no candidate makes it raise, and none of
-    another cell's result is ever returned for it.
+    matching or other config fingerprint, with none from before mushin took
+    them, or with none because its run had none: the cell reuses the first
+    of its own whose fingerprint matches, else, when none of its own is
+    from a run that took fingerprints (a sweep from before them), the first
+    of its own with none to compare (or a dir with no record, which only
+    its manifest names), and otherwise computes; no candidate makes it
+    raise, and none of another cell's result is ever returned for it.
 
     Regression: unreleased (R06): a record without a fingerprint was
     reused after the cell's record with one was refused, so a resume under
@@ -583,14 +616,9 @@ def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, cand
         write_metrics_sidecar(d, {"v": float(i)})
         if kind == "unreadable":
             (d / STATUS_FILE).write_text("{ cut short")
-        elif kind in ("own", "own-legacy", "other-cell"):
-            write_cell_status(
-                d,
-                status="completed",
-                combo={"x": 9 if kind == "other-cell" else 1},
-                attempt=1,
-                config_hash=None if kind == "own-legacy" else chash,
-            )
+        elif kind in ("own", "own-legacy", "own-unfingerprinted", "other-cell"):
+            fingerprint = {"own-legacy": "legacy", "own-unfingerprinted": None}
+            _record(d, 9 if kind == "other-cell" else 1, fingerprint.get(kind, chash))
     key = combo_key({"x": 1})
     prior = _PriorCells(str(root), ("x",), {key: wheres[0]}, {key: tuple(wheres[1:])})
     runner = _runner(prior)
@@ -605,7 +633,7 @@ def test_a_resume_reuses_a_cell_only_from_its_own_matching_record(tmp_path, cand
     unchecked = [
         i for i, (k, _) in enumerate(candidates) if k in ("own-legacy", "no-record")
     ]
-    fingerprinted = any(k == "own" for k, _ in candidates)
+    fingerprinted = any(k in ("own", "own-unfingerprinted") for k, _ in candidates)
     chosen = (matching or ([] if fingerprinted else unchecked) or [None])[0]
     if chosen is None:
         assert value is _COMPUTE and record is None

@@ -1575,7 +1575,10 @@ _AB = {"code": {"pkg/a.py": "1", "pkg/b.py": "2"}}
 def _resuming_runner(tmp_path, monkeypatch, prior, *, code_hash=None, deps=None):
     """A `_TaskRunner` resuming a sweep whose cell ``lr=0.2`` completed in
     dir 0 with the record ``prior``; its own project-code record is
-    ``deps``."""
+    ``deps``. The record has no ``format`` unless ``prior`` names one: it is
+    from before 0.22.0, its fingerprints those it holds, where one of a
+    format lacks a fingerprint only if its run had none
+    (`_resume.lacked_fingerprints`)."""
     from mushin import _resume
     from mushin._resume import write_cell_status
     from mushin._sweep_io import write_metrics_sidecar
@@ -1583,7 +1586,13 @@ def _resuming_runner(tmp_path, monkeypatch, prior, *, code_hash=None, deps=None)
 
     monkeypatch.setattr(_resume, "cell_project_record", lambda *a, **k: deps)
     cell = tmp_path / "0"
+    prior = dict(prior)
+    of_a_format = prior.pop("format", None) is not None
     write_cell_status(cell, status="completed", combo={"lr": 0.2}, attempt=1, **prior)
+    if not of_a_format:
+        record = json.loads((cell / _resume.STATUS_FILE).read_text())
+        del record["format"]
+        (cell / _resume.STATUS_FILE).write_text(json.dumps(record))
     write_metrics_sidecar(cell, {"v": 1.0})
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
@@ -1636,6 +1645,13 @@ def _strictly(runner, cwd, chash):
         (dict(code_deps=_A), "c", None, None, False),  # cannot compare
         (dict(code_deps=_A), "c", None, {"code": {"pkg/a.py": "9"}}, False),
         (dict(code_deps="garbled"), "c", None, _A, False),  # not comparable
+        # A record of a format lacks a fingerprint only where its run had
+        # none: nothing says that run's config or task code was this one's.
+        (dict(format=1), "c", None, None, False),
+        (dict(config_hash="c", format=1), "c", "x", None, False),
+        (dict(config_hash="c", format=1), "c", None, None, True),  # no source
+        (dict(config_hash="c", code_hash="x", format=1), "c", "x", None, True),
+        (dict(config_hash="c", code_hash="x", format=1), "c", "y", None, False),
     ],
 )
 def test_the_driver_reuses_only_what_it_can_judge_as_the_job_would(

@@ -684,7 +684,7 @@ def test_a_record_without_fingerprints_is_not_reused_over_a_refused_one(
         T().run(x=multirun([1, 2, 3, 4]), lr=1.0, working_dir=wd)
         for record in tmp_path.glob(f"*/{STATUS_FILE}"):  # before fingerprints
             data = json.loads(record.read_text())
-            for key in ("config_hash", "code_hash", "code_deps"):
+            for key in ("config_hash", "code_hash", "code_deps", "format"):
                 data.pop(key, None)
             record.write_text(json.dumps(data))
         T().run(x=multirun([4]), lr=1.0, working_dir=wd, resume=True)
@@ -887,7 +887,8 @@ def test_a_record_without_a_fingerprint_hands_its_checkpoint(tmp_path):
         _ckpt_sweep(seen, fail=True)().run(lr=0.1, **sweep)
         status = tmp_path / "0" / "mushin_cell_status.json"
         record = json.loads(status.read_text())
-        record.pop("config_hash"), record.pop("code_hash")
+        # Before fingerprints, and before records had a format.
+        record.pop("config_hash"), record.pop("code_hash"), record.pop("format")
         status.write_text(json.dumps(record))
         _ckpt_sweep(seen)().run(lr=0.2, resume=True, **sweep)
     assert seen == [None, "lr=0.1"]
@@ -984,8 +985,22 @@ def test_a_resume_of_a_config_with_no_fingerprint_starts_fresh(tmp_path, optimiz
         pytest.param(
             dict(config_hash=None, code_hash="c"),
             dict(config_hash=None, code_hash="c"),
-            ["config"],
+            ["config", "earlier config"],
             id="no config fingerprint",
+        ),
+        # The earlier run had none: a record of a format holds every
+        # fingerprint its run had, so it is of no config this one can match.
+        pytest.param(
+            dict(config_hash=None, code_hash="c"),
+            dict(config_hash="a", code_hash="c"),
+            ["earlier config"],
+            id="no config fingerprint earlier",
+        ),
+        pytest.param(
+            dict(config_hash="a", code_hash=None),
+            dict(config_hash="a", code_hash="c"),
+            ["earlier task code"],
+            id="no task source earlier",
         ),
         pytest.param(
             dict(config_hash="a", code_hash="c"),
@@ -1032,14 +1047,107 @@ def test_a_skipped_record_passes_on_the_checkpoint_it_found(tmp_path):
     """A cell left out of a run (``sample=``, the budget) records the
     fingerprint it found, and the checkpoints beside it go on to the next
     attempt as they would have from the record it replaced: here one under
-    a config of the same hash, the earlier task code having had none."""
+    a config of the same hash, neither run's task having had source."""
     _write(tmp_path, "running", run_id="r1", config_hash="a", code_hash=None)
     (tmp_path / "last.ckpt").write_text("lr=0.1")
     _write(tmp_path, "failed", run_id="r1", config_hash="a", code_hash=None)
     _write(tmp_path, "skipped", run_id="r2", config_hash="a", code_hash=None)
     assert "foreign_ckpts" not in read_cell_status(tmp_path)
-    _write(tmp_path, "running", run_id="r3", config_hash="a", code_hash="c")
+    _write(tmp_path, "running", run_id="r3", config_hash="a", code_hash=None)
     assert discover_last_ckpt(tmp_path).read_text() == "lr=0.1"
+
+
+def test_a_skipped_record_passes_on_no_checkpoint_of_a_task_with_no_source(
+    tmp_path,
+):
+    """The checkpoint of a run whose task had no source goes to no run whose
+    task has one: that run cannot show its task's code is the code that
+    wrote it. A record of a format holds each fingerprint its run had, so
+    the one it lacks is no sign of a record from before fingerprints.
+
+    Regression: the skipped record passed it on to the next run with task
+    source, as one from before fingerprints, whatever its code."""
+    from mushin._resume import checkpoint_refused
+
+    _write(tmp_path, "running", run_id="r1", config_hash="a", code_hash=None)
+    (tmp_path / "last.ckpt").write_text("lr=0.1")
+    _write(tmp_path, "failed", run_id="r1", config_hash="a", code_hash=None)
+    _write(tmp_path, "skipped", run_id="r2", config_hash="a", code_hash=None)
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r3", "a", "c") == (
+        tmp_path / "last.ckpt",
+        ["earlier task code"],
+    )
+    _write(tmp_path, "running", run_id="r3", config_hash="a", code_hash="c")
+    assert discover_last_ckpt(tmp_path) is None
+
+
+def test_a_record_from_before_fingerprints_still_hands_its_checkpoint(tmp_path):
+    """A record with no format may be from before mushin took fingerprints:
+    its checkpoints go to the next run as its completed result is reused,
+    so a sweep begun under that mushin resumes after an upgrade."""
+    from mushin._resume import checkpoint_refused, lacked_fingerprints
+
+    _write(tmp_path, "running", run_id="r1", config_hash=None, code_hash=None)
+    (tmp_path / "last.ckpt").write_text("lr=0.1")
+    _write(tmp_path, "failed", run_id="r1", config_hash=None, code_hash=None)
+    status = tmp_path / STATUS_FILE
+    record = json.loads(status.read_text())
+    assert lacked_fingerprints(record, "c") == ["config", "task code"]
+    del record["format"]
+    status.write_text(json.dumps(record))
+    assert lacked_fingerprints(record, "c") == []
+    assert checkpoint_refused(tmp_path, {"x": 1}, "r2", "a", "c") is None
+    _write(tmp_path, "running", run_id="r2", config_hash="a", code_hash="c")
+    assert discover_last_ckpt(tmp_path).read_text() == "lr=0.1"
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["completed", "killed"])
+def test_a_cell_whose_config_had_no_fingerprint_matches_no_later_config(
+    tmp_path, optimizer, fails
+):
+    """T19 (#419): a config a resolver fills with an object has no
+    fingerprint, and the record of its cell holds none. A resume under
+    another config that has one neither reuses the cell's result nor hands
+    it the cell's checkpoint: the cell trains from scratch, with a warning
+    saying why.
+
+    Regression: the record read as one from before fingerprints. The
+    completed cell was reused unchecked, with a warning that it was recorded
+    before mushin fingerprinted its config, and a killed one was handed the
+    checkpoint the other config left."""
+    import warnings
+
+    from mushin import multirun
+
+    seen = []
+    sweep = dict(x=multirun([1]), working_dir=str(tmp_path), on_error="nan")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ckpt_sweep(seen, fail=fails)().run(lr=optimizer % 0.1, **sweep)
+    assert seen == [None]
+    assert "config_hash" not in read_cell_status(tmp_path / "0")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        wf = _ckpt_sweep(seen)()
+        wf.run(lr=0.2, resume=True, **sweep)
+    said = [str(w.message) for w in caught]
+    assert seen == [None, None], said
+    assert wf.is_complete
+    lacked = "the run that recorded it had no fingerprint of its config"
+    scratch = [m for m in said if "trains from scratch" in m]
+    assert len(scratch) == 1 and lacked in scratch[0], said
+    if not fails:
+        runs = [m for m in said if "runs instead of being reused" in m]
+        assert len(runs) == 1 and lacked in runs[0], said
+    assert not any("before mushin fingerprinted" in m for m in said), said
+    # The cell now holds this run's fingerprint: a resume under it reuses
+    # the cell, in silence.
+    seen.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ckpt_sweep(seen)().run(lr=0.2, resume=True, **sweep)
+    assert seen == []
+    assert not [w for w in caught if "resume:" in str(w.message)]
 
 
 def test_a_cell_sample_left_out_keeps_its_checkpoint_for_its_config(tmp_path):
@@ -1059,6 +1167,46 @@ def test_a_cell_sample_left_out_keeps_its_checkpoint_for_its_config(tmp_path):
         seen.clear()
         _ckpt_sweep(seen)().run(lr=0.1, resume=True, **sweep)
     assert sorted(map(str, seen)) == ["None", "lr=0.1"]
+
+
+def test_a_cell_sample_left_out_keeps_a_record_from_before_fingerprints(tmp_path):
+    """A cell `sample=` leaves out over a record with no format (one that may
+    be from before mushin took fingerprints) records no more than it did:
+    the next run is handed the checkpoint, as a resume over that record is.
+
+    Regression: unreleased (review of #600): the skipped record took this
+    mushin's format with the old record's missing hashes, and so read as a
+    run whose config had no fingerprint: the cell trained from scratch."""
+    import warnings
+
+    from mushin import multirun
+
+    seen = []
+    sweep = dict(x=multirun([1, 2]), working_dir=str(tmp_path), on_error="nan")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ckpt_sweep(seen, fail=True)().run(lr=0.1, **sweep)
+    for cell in ("0", "1"):
+        status = tmp_path / cell / STATUS_FILE
+        record = json.loads(status.read_text())
+        for key in ("format", "config_hash", "code_hash"):
+            record.pop(key, None)
+        status.write_text(json.dumps(record))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ckpt_sweep(seen, fail=True)().run(lr=0.1, sample=1, **sweep)
+    left_out = [
+        c for c in ("0", "1") if read_cell_status(tmp_path / c)["status"] == "skipped"
+    ]
+    assert len(left_out) == 1
+    assert "format" not in read_cell_status(tmp_path / left_out[0])
+    seen.clear()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ckpt_sweep(seen)().run(lr=0.1, resume=True, **sweep)
+    said = [str(w.message) for w in caught]
+    assert seen == ["lr=0.1", "lr=0.1"], said
+    assert not any("trains from scratch" in m for m in said), said
 
 
 def test_a_cell_the_budget_skips_keeps_its_checkpoint_for_its_config(tmp_path):

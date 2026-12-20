@@ -2341,6 +2341,7 @@ def test_resume_reuses_legacy_sidecars(tmp_path, legacy_key):
     for status_file in status_files:
         d = _json.loads(status_file.read_text())
         assert d.pop(legacy_key) is not None
+        d.pop("format")  # nor did records have a format then (0.22.0)
         status_file.write_text(_json.dumps(d))
 
     CALLS["n"] = 0
@@ -2494,6 +2495,7 @@ def test_resume_reruns_full_grid_when_axis_added(tmp_path):
         d = json.loads(sf.read_text())
         d.pop("config_hash", None)
         d.pop("code_hash", None)
+        d.pop("format", None)  # nor did records have a format then (0.22.0)
         sf.write_text(json.dumps(d))
 
     CALLS["n"] = 0

@@ -3745,8 +3745,11 @@ def _kept_fingerprint(cell_dir, combo) -> dict:
     out, or past the wall-clock budget): the prior record's fingerprint, when
     that record is this cell's, so a later run under the config that left its
     checkpoints is still handed them (#391); else nothing, and the record
-    takes this run's."""
-    from ._resume import read_cell_status, same_cell
+    takes this run's. The fingerprint includes whether the prior record has
+    a format (``legacy`` when it has none, `_resume.write_cell_status`): one
+    that has none may be from before mushin took fingerprints, and the
+    checkpoints it left go on to a later run as they would have from it."""
+    from ._resume import read_cell_status, record_format, same_cell
 
     prior = read_cell_status(cell_dir) or {}
     if not same_cell(prior.get("combo"), combo):
@@ -3754,6 +3757,7 @@ def _kept_fingerprint(cell_dir, combo) -> dict:
     return {
         "config_hash": prior.get("config_hash"),
         "code_hash": prior.get("code_hash"),
+        "legacy": record_format(prior) is None,
     }
 
 
@@ -3866,9 +3870,10 @@ def _record_dead_cell(
     perhaps before Hydra made the cell's dir), or the job's own completed
     record when it cannot stand for the job's result (#406).
     ``launched`` is the record's ``attempt``, ``config_hash`` and
-    ``code_hash`` (`_TaskRunner._launched_attempt`): those the job's runner
-    would have written for the attempt the run launched, whatever it got to
-    write before it died.
+    ``code_hash``, and for a skipped cell ``legacy``
+    (`_TaskRunner._launched_attempt`): those the job's runner would have
+    written for the attempt the run launched, whatever it got to write
+    before it died.
 
     The cell gets the ``status`` the runner would have recorded: 'skipped'
     for a cell ``sample=`` left out, else 'failed', as for a task that
@@ -3942,6 +3947,7 @@ def _record_dead_cell(
             attempt=launched["attempt"],
             config_hash=launched["config_hash"],
             code_hash=launched["code_hash"],
+            legacy=launched.get("legacy", False),
             job_num=num,
             choices=_group_choices_of_job(ret),
             run_id=run_id,
@@ -4839,11 +4845,26 @@ def _config_failure(resolved: Any) -> str:
     return "fingerprinted" if error is None else f"fingerprinted ({_error_line(error)})"
 
 
+def _earlier_lacked(lacked: list[str]) -> str:
+    """Why a record cannot be checked against this run: the run that wrote
+    it had no fingerprint of its ``lacked`` (`_resume.lacked_fingerprints`),
+    completing "resume: cell ...: "."""
+    causes = {
+        "config": "a config holding a value mushin cannot compare, such as an "
+        "object a resolver returns, or one that did not resolve",
+        "task code": "a task whose source could not be read",
+    }
+    return (
+        f"the run that recorded it had no fingerprint of its "
+        f"{' or '.join(lacked)} ({'; '.join(causes[w] for w in lacked)})"
+    )
+
+
 def _checkpoint_refused(combo, refused, resolved) -> str:
     """The warning for a resumed cell that trains from scratch because this
-    run has no fingerprint to show that the checkpoint an earlier run left
-    in its dir is of this config and task code (``refused``, from
-    `checkpoint_refused`)."""
+    run, or the earlier one, has no fingerprint to show that the checkpoint
+    the earlier run left in its dir is of this config and task code
+    (``refused``, from `checkpoint_refused`)."""
     from ._sweep_io import combo_key
 
     checkpoint, lacks = refused
@@ -4852,6 +4873,9 @@ def _checkpoint_refused(combo, refused, resolved) -> str:
         why.append(f"its config could not be {_config_failure(resolved)}")
     if "task code" in lacks:
         why.append("no source of the task can be read")
+    earlier = [what[len("earlier ") :] for what in lacks if what.startswith("earlier ")]
+    if earlier:
+        why.append(_earlier_lacked(earlier))
     return (
         f"resume: cell {combo_key(combo)!r}: {' and '.join(why)}, so the "
         f"checkpoint an earlier run left in its dir ({checkpoint.name}) cannot "
@@ -5407,7 +5431,11 @@ class _TaskRunner:
         A record is reused only if the resolved config, the task source AND
         the project code the task reaches all match its own. A hash the
         record lacks (a pre-fingerprint sweep) cannot be checked, so it is
-        no reason to re-run: legacy sweeps still resume. A config this run
+        no reason to re-run: legacy sweeps still resume. A record of a
+        format (`RECORD_FORMAT`) lacks one only where the run that wrote it
+        had none (`lacked_fingerprints`: a config holding a value mushin
+        cannot compare, a task with no source where this run's has one), and
+        is not reused: the cell runs, with a warning. A config this run
         has no fingerprint of (one that cannot be resolved) cannot be shown
         to match any record, and a task with no source cannot be shown to
         match a record that has its code's: the cell runs, with a warning
@@ -5420,7 +5448,11 @@ class _TaskRunner:
         warning saying why."""
         import warnings
 
-        from ._resume import changed_project_code, config_hash_from_before_types
+        from ._resume import (
+            changed_project_code,
+            config_hash_from_before_types,
+            lacked_fingerprints,
+        )
 
         root = Path(self.prior_manifest.root)
         refusal = None  # what kept the newest record from reuse, if none is
@@ -5434,7 +5466,12 @@ class _TaskRunner:
             if prior is None:
                 continue
             prior_config = prior.get("config_hash")
-            fingerprinted = fingerprinted or prior_config is not None
+            # Fingerprints the record's run had none of (a record of a
+            # format holds each one its run had): its result cannot be
+            # checked against this run's, and it is no record from before
+            # fingerprints, reused unchecked (`lacked_fingerprints`).
+            lacked = lacked_fingerprints(prior, self.code_hash)
+            fingerprinted = fingerprinted or prior_config is not None or bool(lacked)
             prior_code = prior.get("code_hash")
             prior_deps = prior.get("code_deps")
             config_changed = (
@@ -5474,6 +5511,7 @@ class _TaskRunner:
                 unchecked
                 or code_unchecked
                 or earlier
+                or lacked
                 or (prior_deps is not None and changed_deps is None)
                 or config_changed
                 or code_changed
@@ -5502,6 +5540,13 @@ class _TaskRunner:
                     "from others (it wrote a key or value of a type JSON lacks, "
                     "an int or enum key, a path, as text, or took none); it "
                     "runs again, once, instead of being reused."
+                )
+                continue
+            if lacked:
+                refusal = refusal or (
+                    f"resume: cell {key!r}: {_earlier_lacked(lacked)}, so its "
+                    "prior result cannot be checked against this run's; it runs "
+                    "instead of being reused."
                 )
                 continue
             if config_changed or code_changed or deps_changed:
