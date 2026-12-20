@@ -1163,3 +1163,18 @@ def test_the_statistics_guide_quotes_the_per_pair_underpowered_warning():
         warnings.simplefilter("always")
         compare_methods(ds, allow_incomplete=True)
     assert any(quoted in str(c.message) for c in caught)
+
+
+def test_the_slurm_guide_says_how_often_a_waiting_driver_asks_sacct():
+    """The SLURM guide says a waiting driver sees a dead job end within a
+    minute, however long it ran; the watcher's pace decides it (submitit's
+    own asks at most every ten minutes once a launch is old)."""
+    from hydra_plugins.mushin_submitit.launcher import _SACCT_EVERY_S, _slurm_watcher
+
+    text = " ".join(
+        (ROOT / "docs" / "guides" / "slurm.md").read_text(encoding="utf-8").split()
+    )
+    assert "asks `sacct` about its jobs at least once a minute" in text
+    assert "within a minute of its end, however long the job ran" in text
+    assert _SACCT_EVERY_S == 60
+    assert _slurm_watcher()()._delay_s == _SACCT_EVERY_S

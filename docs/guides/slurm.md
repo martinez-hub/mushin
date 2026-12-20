@@ -309,9 +309,11 @@ for a job that ended without returning, what ended it and where its log is
 [resilience guide](resilience.md) covers failed cells and checkpoints.
 
 A job that ended without returning leaves no result file. A waiting driver
-gives each such job up to 15 seconds from when it saw the job end for its
-file to show (a shared filesystem can show one late), so the waits for
-several dead jobs run together rather than one after another. It takes a
+asks `sacct` about its jobs at least once a minute, so it sees such a job end
+within a minute of its end, however long the job ran. It then gives each such
+job up to 15 seconds from when it saw the job end for its file to show (a
+shared filesystem can show one late), so the waits for several dead jobs run
+together rather than one after another. It takes a
 job for ended as `collect` does (above): a job SLURM has suspended is waited
 on until it resumes and ends, one ended by preemption that SLURM does not
 requeue fails its cell once `scontrol` says so, and a task of an array
@@ -508,7 +510,10 @@ the same dataset.
 - With `wait=False`, `collect` counts each job once among those not yet
   ended, and records its cells as a waiting `run()` would.
 - Choose `cells_per_job` so the number of jobs fits the cluster's
-  `MaxArraySize` and your queue limit.
+  `MaxArraySize` and your queue limit. A launch of more jobs than
+  `MaxArraySize` is refused before anything is sent, with the
+  `cells_per_job` that fits (sbatch's own message, "Invalid job array
+  specification", names neither).
 
 Other ways to do better:
 

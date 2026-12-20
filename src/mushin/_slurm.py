@@ -337,6 +337,39 @@ def _ask_scontrol() -> list[dict[str, str]] | None:
     return _parse_partitions(out.stdout)
 
 
+def max_array_size() -> int | None:
+    """The cluster's ``MaxArraySize`` (`scontrol show config`): a job array
+    holds at most that many tasks, numbered from 0, and 0 takes no array.
+    None when there is no `scontrol`, it fails, it takes too long, or its
+    answer does not hold the value. Asked anew each time: a launcher asks
+    once per launch, before it sends an array."""
+    exe = shutil.which("scontrol")
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run(
+            [exe, "show", "config"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SCONTROL_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return _parse_max_array_size(out.stdout)
+
+
+def _parse_max_array_size(text: str) -> int | None:
+    """``MaxArraySize`` from `scontrol show config` output, whose lines read
+    ``Name = value`` (the name padded with spaces)."""
+    found = re.search(r"^\s*MaxArraySize\s*=\s*(\d+)\s*$", text, re.MULTILINE)
+    return int(found.group(1)) if found else None
+
+
 def _parse_partitions(text: str) -> list[dict[str, str]] | None:
     """`scontrol --oneliner show partition` output: a record per line, of
     space-separated ``Key=value`` fields."""

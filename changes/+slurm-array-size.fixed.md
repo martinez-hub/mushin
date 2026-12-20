@@ -1,0 +1,1 @@
+`run()` refuses, before it sends anything, a SLURM launch of more jobs than the cluster's `MaxArraySize` (read from `scontrol show config`), naming the limit and the `cells_per_job` that brings it under. submitit sends a launch's jobs as one array, which sbatch refused with only "Invalid job array specification".

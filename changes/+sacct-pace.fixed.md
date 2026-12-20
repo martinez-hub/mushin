@@ -1,0 +1,1 @@
+A driver waiting on SLURM jobs asks `sacct` about them at least once a minute, so it sees a job that ended without a result (killed at its time limit, out of memory, cancelled) within a minute of its end. It asked at submitit's pace, which slows as a launch ages to once every ten minutes: the driver of a three-minute job returned about three minutes after the job was killed.
