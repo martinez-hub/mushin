@@ -1123,8 +1123,9 @@ def test_a_waiting_driver_waits_on_a_job_slurm_runs_again_after_it_wrote_its_res
     ran, which wrote its result inside the cluster's ``KillWait`` (its
     process ignores the SIGTERM), is run again: the driver takes that
     result for the job's only once the run that wrote it is the job's
-    latest by the controller, and so reads the next run's. Asked once:
-    then it watches the job's files. So for any task function.
+    latest by the controller, and so reads the next run's. It watches the
+    job's files, and asks the controller about the job again, less often
+    as it waits. So for any task function.
 
     Regression: found on a single-node SLURM (#419): the driver took the
     first run's result, its cell failed of the SIGTERM (NaN), and forgot
@@ -1140,7 +1141,8 @@ def test_a_waiting_driver_waits_on_a_job_slurm_runs_again_after_it_wrote_its_res
     thread, out = _waited(launcher, jobs, params)
     thread.join(3)
     assert thread.is_alive() and out == [] and dead == []
-    assert slurm.asked == ["100_0"]
+    # Asked at once, then again 2 s on (the next pause is 4 s).
+    assert 1 <= len(slurm.asked) <= 2 and set(slurm.asked) == {"100_0"}
     # The next run starts, then writes its result.
     _rerun(jobs[0], 1)
     sacct["100_0"] = "RUNNING"
@@ -1216,10 +1218,10 @@ def _answered(answer, folder: str):
 # wrote the file (None: no run file), and what the controller answers about
 # it; the result is the job's at once in each.
 _RESULT_STANDS = {
-    # Its process exits after the result is written; SLURM shows it so.
-    "its latest run, running": (1, _Line(("RUNNING", 0, 1))),
     # A node whose processes will not die keeps a job COMPLETING for good.
     "its latest run, completing": (0, _Line(("COMPLETING", 0, 0))),
+    "its latest run, ended": (1, _Line(("COMPLETED", 0, 1))),
+    "its latest run, failed": (0, _Line(("FAILED", 0, 0))),
     "no run file (an older mushin's job)": (None, _Line(("PENDING", 0, 1))),
     "no answer from scontrol": (0, subprocess.TimeoutExpired(["scontrol"], 10)),
     "forgotten by the controller": (0, PURGED),
@@ -1232,10 +1234,11 @@ _RESULT_STANDS = {
 def test_a_waiting_driver_takes_a_result_no_later_run_follows(
     tmp_path, sacct, monkeypatch, case
 ):
-    """A result the job's latest run wrote is the job's, whatever state the
-    controller shows the job in (a job is COMPLETING for good on a node
-    whose processes will not die, which a wait for its end would wait on
-    forever); so is one the controller cannot judge, as before."""
+    """A result the job's latest run wrote is the job's once the controller
+    shows that run ended: COMPLETING is enough (a job is COMPLETING for
+    good on a node whose processes will not die, which a wait for its end
+    would wait on forever). So is one the controller cannot judge, as
+    before."""
     run, answer = _RESULT_STANDS[case]
     launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
     folder = str(tmp_path / ".submitit")
@@ -1254,38 +1257,184 @@ def test_a_waiting_driver_takes_a_result_no_later_run_follows(
 
 
 @needs_launchers
+@pytest.mark.parametrize("then", ["ends", "is preempted"])
+def test_a_waiting_driver_waits_for_the_run_that_wrote_its_result_to_end(
+    tmp_path, sacct, monkeypatch, then
+):
+    """A run's process outlives the result it writes (it still exits,
+    running the task's exit handlers), and SLURM shows the run going
+    (RUNNING) until it has exited: a preemption in that time requeues the
+    job, which then runs its cell again. The driver takes the result only
+    once the controller, asked again as it waits, shows that run ended
+    (COMPLETING), and once the job is requeued, it waits for the next run
+    and reads that run's result.
+
+    Regression: found on a single-node SLURM (#419, job 791): a job whose
+    process lingered after its result, preempted then, ran its cell again
+    after `run()` had returned the first run's values, and its launch was
+    forgotten, so no later run waited for it."""
+    from hydra_plugins.mushin_submitit import launcher as plugin
+
+    monkeypatch.setattr(plugin, "_ASK_AGAIN_S", 0.1)
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    _wrote(jobs[0], "first run's", run=0)
+    sacct["100_0"] = "RUNNING"
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_0"] = shown(job("RUNNING", folder, task=0, restarts=0))
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(3)
+    assert thread.is_alive() and out == [] and dead == []
+    assert len(slurm.asked) >= 2 and set(slurm.asked) == {"100_0"}
+    if then == "ends":
+        slurm.jobs["100_0"] = shown(job("COMPLETING", folder, task=0, restarts=0))
+        thread.join(30)
+        assert not thread.is_alive()
+        assert out == [["first run's"]] and dead == []
+        return
+    # Preempted and requeued: the controller counts the requeue at once.
+    slurm.jobs["100_0"] = shown(job("COMPLETING", folder, task=0, restarts=1))
+    sacct["100_0"] = "PREEMPTED"
+    thread.join(3)
+    slurm.jobs["100_0"] = shown(job("PENDING", folder, task=0, restarts=1))
+    sacct["100_0"] = "PENDING"
+    thread.join(3)
+    assert thread.is_alive() and out == []
+    _rerun(jobs[0], 1)
+    slurm.jobs["100_0"] = shown(job("RUNNING", folder, task=0, restarts=1))
+    sacct["100_0"] = "RUNNING"
+    thread.join(3)
+    assert thread.is_alive() and out == []
+    _wrote(jobs[0], "next run's", run=1)
+    slurm.jobs["100_0"] = shown(job("COMPLETED", folder, task=0, restarts=1))
+    sacct["100_0"] = "COMPLETED"
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["next run's"]] and dead == []
+
+
+@needs_launchers
+def test_a_waiting_driver_says_why_it_waits_on_a_run_that_does_not_exit(
+    tmp_path, sacct, monkeypatch, caplog
+):
+    """A run whose process does not exit after its result (a thread the
+    task left running) keeps its job running: the driver waits for it, and
+    says once why, and how to end the wait; `scancel` then ends the job, and
+    its result stands."""
+    import logging
+
+    from hydra_plugins.mushin_submitit import launcher as plugin
+
+    monkeypatch.setattr(plugin, "_ASK_AGAIN_S", 0.1)
+    monkeypatch.setattr(plugin, "_RUN_ON_WARN_S", 1.0)
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    _wrote(jobs[0], "its result", run=0)
+    sacct["100_0"] = "RUNNING"
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_0"] = shown(job("RUNNING", folder, task=0, restarts=0))
+    with caplog.at_level(logging.WARNING, logger=plugin.__name__):
+        thread, out = _waited(launcher, jobs, params)
+        thread.join(5)
+        assert thread.is_alive() and out == []
+        slurm.jobs["100_0"] = shown(job("CANCELLED", folder, task=0, restarts=0))
+        thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["its result"]] and dead == []
+    said = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(said) == 1, said
+    assert "job 100_0 wrote its result" in said[0]
+    assert "still shows the run that wrote it RUNNING" in said[0]
+    assert "`scancel 100_0` ends it" in said[0]
+
+
+@needs_launchers
+def test_a_waiting_driver_asks_the_controller_less_often_as_it_waits(
+    tmp_path, sacct, monkeypatch
+):
+    """Where accounting never shows the job ended (no sacct answer), the
+    controller's answer ends the wait: asked again after each pause, the
+    pause doubling up to its bound, and the result taken once the job
+    shows ended."""
+    from hydra_plugins.mushin_submitit import launcher as plugin
+
+    monkeypatch.setattr(plugin, "_ASK_AGAIN_S", 0.5)
+    monkeypatch.setattr(plugin, "_ASK_AGAIN_MAX_S", 2.0)
+    launcher, jobs, params, dead = _submitted_slurm_job(tmp_path, monkeypatch)
+    folder = str(tmp_path / ".submitit")
+    _wrote(jobs[0], "its result", run=0)
+    sacct["fail"] = True
+    slurm = fake_slurm(monkeypatch)
+    slurm.jobs["100_0"] = shown(job("RUNNING", folder, task=0, restarts=0))
+    slurm.jobs["100"] = slurm.jobs["100_0"]
+    times: list = []
+    ask = plugin._rerun_of
+
+    def timed(job):
+        times.append(time.monotonic())
+        return ask(job)
+
+    monkeypatch.setattr(plugin, "_rerun_of", timed)
+    thread, out = _waited(launcher, jobs, params)
+    thread.join(9)
+    assert thread.is_alive() and out == []
+    # Each look but the first is a pause (a second at least, as the files
+    # are looked at each second) after the one before, the pauses growing
+    # up to the bound: 1, 1, 2, 2 s.
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert len(gaps) >= 3
+    assert all(0.9 <= gap < 3.5 for gap in gaps)
+    assert gaps[-1] >= 1.9
+    slurm.jobs["100_0"] = shown(job("COMPLETED", folder, task=0, restarts=0))
+    slurm.jobs["100"] = slurm.jobs["100_0"]
+    thread.join(30)
+    assert not thread.is_alive()
+    assert out == [["its result"]] and dead == []
+
+
+@needs_launchers
 def test_collect_counts_a_job_slurm_runs_again_after_it_wrote_its_result(
     tmp_path, sacct, monkeypatch
 ):
     """`slurm_states`, by which collect refuses a run whose jobs have not
     ended, judges a job's result as a waiting driver does: one written by a
     run SLURM then requeued is not the job's, and the job has the state
-    the controller shows it in; one accounting shows ended is not asked
-    about. A job of several tasks is judged by the earliest run any of its
-    results was written by."""
+    the controller shows it in, as has one whose result was written by the
+    run the controller still shows going; one accounting shows ended is not
+    asked about. A job of several tasks is judged by the earliest run any of
+    its results was written by."""
     from submitit.slurm.slurm import SlurmJob
 
     from hydra_plugins.mushin_submitit.launcher import _watch, slurm_states
 
     folder = tmp_path / ".submitit" / "%j"
-    jobs = [SlurmJob(folder=folder, job_id=f"100_{i}") for i in range(3)]
+    jobs = [SlurmJob(folder=folder, job_id=f"100_{i}") for i in range(4)]
     jobs.append(SlurmJob(folder=folder, job_id="200", tasks=(0, 1)))
     _watch(jobs, None)
     _wrote(jobs[0], "a", run=0)  # requeued since: pending again
     _wrote(jobs[1], "b", run=0)  # ended, by accounting
     _wrote(jobs[2], "c", run=1)  # written by its latest run, completing
-    _wrote(jobs[3]._sub_jobs[0], "d0", run=1)
-    _wrote(jobs[3]._sub_jobs[1], "d1", run=0)  # an earlier run's
+    _wrote(jobs[3], "e", run=0)  # written by its latest run, still going
+    _wrote(jobs[4]._sub_jobs[0], "d0", run=1)
+    _wrote(jobs[4]._sub_jobs[1], "d1", run=0)  # an earlier run's
     sacct.update(
-        {"100_0": "PENDING", "100_1": "COMPLETED", "100_2": "RUNNING", "200": "RUNNING"}
+        {
+            "100_0": "PENDING",
+            "100_1": "COMPLETED",
+            "100_2": "RUNNING",
+            "100_3": "RUNNING",
+            "200": "RUNNING",
+        }
     )
     slurm = fake_slurm(monkeypatch)
     f = str(tmp_path / ".submitit")
     slurm.jobs["100_0"] = shown(job("PENDING", f, task=0, restarts=1))
     slurm.jobs["100_2"] = shown(job("COMPLETING", f, task=2, restarts=1))
+    slurm.jobs["100_3"] = shown(job("RUNNING", f, task=3, restarts=0))
     slurm.jobs["200"] = shown(job("RUNNING", f, job="200", restarts=1))
-    assert slurm_states(jobs) == ["PENDING", "ENDED", "ENDED", "RUNNING"]
-    assert slurm.asked == ["100_0", "100_2", "200"]
+    states = slurm_states(jobs)
+    assert states == ["PENDING", "ENDED", "ENDED", "RUNNING", "RUNNING"]
+    assert slurm.asked == ["100_0", "100_2", "100_3", "200"]
 
 
 @needs_launchers
@@ -1311,12 +1460,18 @@ def test_collect_refuses_a_run_whose_job_slurm_runs_again(tmp_path, sacct, monke
 # What the controller shows job 100_1 as: (state, task, restarts), or an
 # answer as it is; and what `slurm_reruns` makes of it after the job's run 1.
 _RERUN_ANSWERS = {
-    "requeued, pending": (_Line(("PENDING", 1, 2)), "PENDING"),
-    "requeued, completing": (_Line(("COMPLETING", 1, 2)), "COMPLETING"),
-    "running again": (_Line(("RUNNING", 1, 2)), "RUNNING"),
-    "requeued and held": (_Line(("REQUEUE_HOLD", 1, 3)), "REQUEUE_HOLD"),
-    "run 1, running": (_Line(("RUNNING", 1, 1)), None),
+    "requeued, pending": (_Line(("PENDING", 1, 2)), ("PENDING", 2)),
+    "requeued, completing": (_Line(("COMPLETING", 1, 2)), ("COMPLETING", 2)),
+    "running again": (_Line(("RUNNING", 1, 2)), ("RUNNING", 2)),
+    "requeued and held": (_Line(("REQUEUE_HOLD", 1, 3)), ("REQUEUE_HOLD", 3)),
+    # The run still going: SLURM may yet requeue the job.
+    "run 1, running": (_Line(("RUNNING", 1, 1)), ("RUNNING", 1)),
+    "run 1, suspended": (_Line(("SUSPENDED", 1, 1)), ("SUSPENDED", 1)),
     "run 1, completing": (_Line(("COMPLETING", 1, 1)), None),
+    "run 1, completed": (_Line(("COMPLETED", 1, 1)), None),
+    "run 1, preempted for good": (_Line(("PREEMPTED", 1, 1)), None),
+    # A line counting fewer requeues than the run is no rerun of it.
+    "fewer requeues than the run": (_Line(("RUNNING", 1, 0)), None),
     "requeued, then cancelled": (_Line(("CANCELLED", 1, 2)), None),
     "requeued, then preempted for good": (_Line(("PREEMPTED", 1, 2)), None),
     "requeued, then lost with its node": (_Line(("NODE_FAIL", 1, 2)), None),
@@ -1330,9 +1485,10 @@ _RERUN_ANSWERS = {
 def test_slurm_reruns_reads_the_controllers_count_of_requeues(
     tmp_path, monkeypatch, case
 ):
-    """A job runs again after its run ``run`` where the controller shows it
-    not ended and requeued more often (``Restarts=``); only the job is asked
-    about. Anything the controller does not tell is no rerun."""
+    """A job may run again after its run ``run`` where the controller shows
+    it not ended and requeued more often (``Restarts=``), or shows that run
+    still going (any state but COMPLETING at its count); only the job is
+    asked about. Anything the controller does not tell is no rerun."""
     answer, rerun = _RERUN_ANSWERS[case]
     slurm = fake_slurm(monkeypatch)
     slurm.jobs["100_1"] = _answered(answer, str(tmp_path))
@@ -1348,11 +1504,11 @@ def test_slurm_reruns_asks_each_cluster_and_reads_a_plain_job(tmp_path, monkeypa
     folder = str(tmp_path)
     slurm.jobs["a", "100_1"] = PURGED
     slurm.jobs["b", "100_1"] = shown(job("PENDING", folder, task=1, restarts=1))
-    assert _jobs.slurm_reruns("100_1", 0, "a,b") == "PENDING"
+    assert _jobs.slurm_reruns("100_1", 0, "a,b") == ("PENDING", 1)
     assert slurm.asked_on == [("a", "100_1"), ("b", "100_1")]
     slurm.jobs["200"] = shown(job("PENDING", folder, job="200", restarts=1))
-    assert _jobs.slurm_reruns("200", 0) == "PENDING"
-    assert _jobs.slurm_reruns("200", 1) is None
+    assert _jobs.slurm_reruns("200", 0) == ("PENDING", 1)
+    assert _jobs.slurm_reruns("200", 2) is None
     line = job("PENDING", folder, job="200").replace(" Restarts=0", "")
     slurm.jobs["200"] = shown(line)
     assert _jobs.slurm_reruns("200", 0) is None

@@ -126,8 +126,8 @@ sweep. Some details:
 - While any job of the run has not ended, `collect` raises a `RuntimeError`
   with the count of each state and writes nothing: collect again later. A
   job each of whose tasks wrote its result has ended, unless SLURM requeued
-  it after the run that wrote it (below): while `scontrol` shows the job
-  requeued since, it has the state shown there (`PENDING`, `RUNNING`).
+  it after the run that wrote it, or still shows that run going (below): it
+  then has the state `scontrol` shows (`PENDING`, `RUNNING`).
   For the others it reads each job's state from `sacct`, and takes a job
   for ended once its
   state is one SLURM ends a job in (`COMPLETED`, `FAILED`, `CANCELLED`,
@@ -321,11 +321,18 @@ cell once `scontrol` no longer holds it either.
 A job SLURM requeues while it runs (`scontrol requeue`, a preemption) is sent
 `SIGTERM`, which submitit's process ignores, so a job that finishes inside
 the cluster's `KillWait` still writes its result, and SLURM then runs it
-again. Each run of a job records SLURM's count of its requeues next to its
-result (`<job id>_<task>_run.txt`, after it removes the result an earlier run
-left), and a waiting driver takes a job's result only once `scontrol` shows
-the run that wrote it as the job's latest: until then it waits for the next
-run, and reads that run's result. A job SLURM requeued and then cancelled
+again. A run's process also outlives the result it writes (it still has to
+exit), and a preemption in that time requeues the job just the same. Each
+run of a job records SLURM's count of its requeues next to its result
+(`<job id>_<task>_run.txt`, after it removes the result an earlier run left),
+and a waiting driver takes a job's result only once `scontrol` shows the run
+that wrote it ended (`COMPLETING`, or an end state) with no requeue since:
+while that run still runs, it waits for it to end, and once SLURM requeues
+the job, it waits for the next run and reads that run's result. A run whose
+process does not exit after its result (a thread or a child process the task
+left running) keeps its job running until SLURM ends it: the driver waits,
+logs a warning after two minutes, and `scancel <job id>` ends the job and the
+wait, with that result. A job SLURM requeued and then cancelled
 before it ran again keeps the result its last run wrote. Where `scontrol`
 cannot tell (not found, no answer, a job it no longer holds), the result
 file is the job's.
