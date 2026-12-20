@@ -12,6 +12,15 @@
 > later (`pip install "mushin-py[slurm]>=0.22.3"`, or `main`), not the branches
 > the table below names: T9 to T13 were written for 0.20.0, and their notes
 > marked "since" give what changed after it.
+>
+> **CI (2026-12-20):** the steps one node can cover now run on every PR that
+> touches code, on a single-node SLURM with accounting (CI's `slurm-cluster`
+> job, `tests/test_slurm_cluster.py`): T9's job ends (an error, memory, a
+> cancel while running and while queued, a preemption), T10 step 2, T11 step
+> 1, T12 steps 1, 3 (time limit, preemption, node failure) and 4, T13 steps
+> 1, 4 and 5, T14 step 1, T15 step 1, T16 steps 2 to 4, T17 steps 1 and 2, and
+> a requeue after the result (#591, #594). What needs GPUs, two nodes or NFS
+> still needs a real cluster.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with

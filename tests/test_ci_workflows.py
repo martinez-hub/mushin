@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import tomllib
 from functools import cache
 from pathlib import Path
 
@@ -1066,6 +1067,39 @@ def test_every_ci_job_is_required():
     assert jobs["ci-ok"]["if"] == "always()"
     assert set(jobs["ci-ok"]["needs"]) == set(jobs) - {"ci-ok"}
     assert "hydra-prerelease" in jobs["ci-ok"]["needs"]
+
+
+def test_the_slurm_cluster_tests_run_in_their_job_and_only_there():
+    """addopts deselects the tests marked `slurm_cluster`, which need a
+    SLURM cluster, so the `slurm-cluster` job is the one place they run, on
+    every PR that touches code: it starts the cluster, runs the tests that
+    share it on several workers, then the `slurm_exclusive` ones, which
+    preempt or down the node, on one."""
+    ini = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+    addopts = ini["tool"]["pytest"]["ini_options"]["addopts"]
+    assert re.search(r"-m '[^']*not slurm_cluster\b", addopts)
+    marked = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "tests").rglob("test_*.py")
+        if path.name != Path(__file__).name
+        and "pytest.mark.slurm_cluster" in path.read_text("utf-8")
+    )
+    assert marked == ["tests/test_slurm_cluster.py"]
+    job = _workflow("ci.yml")["jobs"]["slurm-cluster"]
+    assert job["needs"] == "changes"
+    assert job["if"] == "needs.changes.outputs.code == 'true'"
+    runs = [re.sub(r"\\\n\s*", " ", step.get("run", "")) for step in job["steps"]]
+    [start] = [i for i, run in enumerate(runs) if "tests/slurm_cluster/start.sh" in run]
+    [shared] = [
+        i
+        for i, run in enumerate(runs)
+        if '-m "slurm_cluster and not slurm_exclusive"' in run
+    ]
+    [alone] = [i for i, run in enumerate(runs) if "-m slurm_exclusive" in run]
+    assert start < shared < alone
+    for i in (shared, alone):
+        assert "pytest tests/test_slurm_cluster.py " in runs[i]
+    assert " -n " in runs[shared] and " -n " not in runs[alone]
 
 
 @pytest.mark.skipif(
