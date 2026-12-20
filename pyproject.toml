@@ -293,10 +293,12 @@ mushin = ["py.typed", "agent_guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers and the leak guard (_global_state, _docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks); tests/plugins: hydra_plugins test sweeper
-addopts = "-m 'not real_data'"
+pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers and the leak guard (_global_state, _docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks); tests/plugins: hydra_plugins test sweeper
+addopts = "-m 'not real_data and not slurm_cluster'"
 markers = [
     "real_data: end-to-end checks that download a real dataset/model (deselected by default; run with -m real_data)",
+    "slurm_cluster: runs sweeps on a SLURM cluster, the one tests/slurm_cluster/start.sh starts (deselected by default; CI's slurm-cluster job runs them)",
+    "slurm_exclusive: a slurm_cluster test that needs the cluster to itself: it preempts every job on the node or takes the node down",
     "config_group: names user-stored ConfigStore group(s) to remove after the test (see restore_config_group fixture)",
 ]
 filterwarnings = [

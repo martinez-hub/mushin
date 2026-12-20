@@ -691,12 +691,62 @@ jobs:
           print("torch-free core smoke test passed")
           PY
 
+  slurm-cluster:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The checks of the cluster-validation runbook (#419) that one node can
+    # make, on a real SLURM with accounting: Ubuntu 24.04's packages, started
+    # by tests/slurm_cluster/start.sh. On the runner itself, not in a
+    # container: on a cgroup v2 machine slurmd (23.11) sets up its cgroup
+    # plugin through systemd, which a container does not run, and fails to
+    # start without it. The tests marked `slurm_cluster`, which addopts
+    # deselects everywhere else, run here as the runner's user: those that
+    # share the cluster on several workers, then those marked
+    # `slurm_exclusive`, which preempt every job on the node or take it
+    # down, alone.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install SLURM, munge and MariaDB
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # Installed, not started: policy-rc.d keeps the packages from
+          # starting their daemons, which start.sh starts with its configs.
+          sudo sh -c 'printf "#!/bin/sh\nexit 101\n" >/usr/sbin/policy-rc.d'
+          sudo chmod +x /usr/sbin/policy-rc.d
+          sudo apt-get update -qq
+          # The image's MySQL makes way for MariaDB: their packages conflict,
+          # and MariaDB cannot read MySQL 8's data.
+          sudo apt-get purge -y -qq mysql-server mysql-client mysql-common
+          sudo rm -rf /var/lib/mysql /etc/mysql
+          sudo apt-get install -y -qq slurm-wlm slurmdbd munge mariadb-server
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra eval --extra lightning --python 3.12
+      - name: Start the cluster
+        run: sudo bash tests/slurm_cluster/start.sh
+      - name: Run the tests that share the cluster
+        timeout-minutes: 20
+        run: |
+          uv run --no-sync pytest tests/test_slurm_cluster.py \
+            -m "slurm_cluster and not slurm_exclusive" -n 4 -p no:cacheprovider
+      - name: Run the tests that need the cluster to themselves
+        timeout-minutes: 10
+        run: uv run --no-sync pytest tests/test_slurm_cluster.py -m slurm_exclusive -p no:cacheprovider
+      - name: Show the daemons' logs
+        if: failure()
+        run: sudo sh -c 'tail -n 200 /var/log/slurm/*.log'
+
   # Single required status check. Passes when no needed job failed or was
   # cancelled — skipped jobs (e.g. the test matrix on a docs-only PR) are fine.
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only]
+    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only, slurm-cluster]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than
