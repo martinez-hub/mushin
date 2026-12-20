@@ -7,8 +7,8 @@ jobs they send and the drivers' deaths, under each configuration in CONFIGS,
 and this script checks what it finds against what the configuration expects:
 
 - the design as mushin has it (every fix on) holds every property, launched
-  in one go or in batches, with several cells per job, and where `flock` is
-  emulated;
+  in one go or in batches, with several cells per job, where `flock` is
+  emulated, and on SLURM, which may requeue a job and run it again;
 - each configuration that puts back a bug mushin fixed, or turns off one of
   the fixes the model led to, breaks each property listed for it. So a change
   to the model that stops it catching a known bug fails here, as one that
@@ -47,13 +47,33 @@ FIXES = (
     "Fix569",
     "FixDriverLock",
     "FixPendingLaunch",
+    "Fix590",
+    "Fix590Failed",
+    "Fix591",
+    "FixRunEnded",
 )
 #: The model's invariants, checked in every state TLC reaches.
-INVARIANTS = ("TypeOK", "OneJobPerCell", "ShowListsWaitedCells", "DoneRunsRecorded")
+INVARIANTS = (
+    "TypeOK",
+    "OneJobPerCell",
+    "ShowListsWaitedCells",
+    "DoneRunsRecorded",
+    "NoJobRunsAfterItsWait",
+    "RequeuedCellsRunAgain",
+)
 #: Its action properties, checked on every step.
-ACTION_PROPERTIES = ("RecordsMoveForward",)
+ACTION_PROPERTIES = ("RecordsMoveForward", "CompletedCellsStay")
 #: Every property but TypeOK, which only says the variables keep their types.
 PROPERTIES = INVARIANTS[1:] + ACTION_PROPERTIES
+#: Those about a job SLURM runs again, which only SLURM can break: a local job
+#: runs once, and its driver waits for its process to end.
+SLURM_PROPERTIES = (
+    "NoJobRunsAfterItsWait",
+    "RequeuedCellsRunAgain",
+    "CompletedCellsStay",
+)
+#: Every other one: what two drivers that do not see each other break.
+LAUNCH_PROPERTIES = tuple(p for p in PROPERTIES if p not in SLURM_PROPERTIES)
 
 
 @dataclass(frozen=True)
@@ -68,6 +88,8 @@ class Config:
     cells_per_job: int = 1
     #: flock emulated with per-process POSIX locks (NFS, CIFS).
     flock: bool = False
+    #: The jobs are SLURM's, which SLURM may requeue once each.
+    slurm: bool = False
     #: The fixes turned off.
     off: tuple[str, ...] = ()
     #: The properties TLC must find broken; none: every one must hold.
@@ -79,6 +101,13 @@ CONFIGS = (
     Config("design-packed", "the design, two cells per job", cells_per_job=2),
     Config("design-batches", "the design, a launch per cell", batches="TwoLaunches"),
     Config("design-nfs", "the design, flock emulated", flock=True),
+    Config("design-slurm", "the design on SLURM, which may requeue a job", slurm=True),
+    Config(
+        "design-slurm-packed",
+        "the design on SLURM, two cells per job",
+        slurm=True,
+        cells_per_job=2,
+    ),
     Config(
         "bug-504",
         "#504: show dropped the cells of a launch whose driver still waited",
@@ -106,23 +135,63 @@ CONFIGS = (
         breaks=("ShowListsWaitedCells",),
     ),
     Config(
+        "bug-590",
+        "#590: a job SLURM ran again ran the cells it had completed again",
+        slurm=True,
+        cells_per_job=2,
+        off=("Fix590",),
+        breaks=("CompletedCellsStay",),
+    ),
+    Config(
+        "bug-590-failed",
+        "#590 as first written: a cell a requeue's SIGTERM failed stayed failed",
+        slurm=True,
+        cells_per_job=2,
+        off=("Fix590Failed",),
+        breaks=("RequeuedCellsRunAgain",),
+    ),
+    Config(
+        "bug-591",
+        "#591: a result written after a requeue read as the job's end",
+        slurm=True,
+        off=("Fix591",),
+        breaks=(
+            "OneJobPerCell",
+            "DoneRunsRecorded",
+            "NoJobRunsAfterItsWait",
+            "RecordsMoveForward",
+        ),
+    ),
+    Config(
+        "bug-594",
+        "#594: a result read as the job's end while the run that wrote it went on",
+        slurm=True,
+        off=("FixRunEnded",),
+        breaks=(
+            "OneJobPerCell",
+            "DoneRunsRecorded",
+            "NoJobRunsAfterItsWait",
+            "RecordsMoveForward",
+        ),
+    ),
+    Config(
         "gap-driver-lock",
         "G1: a run started while another driver ran with no launch file",
         off=("FixDriverLock",),
-        breaks=PROPERTIES,
+        breaks=LAUNCH_PROPERTIES,
     ),
     Config(
         "gap-driver-lock-batches",
         "G2: a run started between another run's two launches",
         batches="TwoLaunches",
         off=("FixDriverLock",),
-        breaks=PROPERTIES,
+        breaks=LAUNCH_PROPERTIES,
     ),
     Config(
         "gap-sending",
         "G3: a driver killed between sending its jobs and naming them",
         off=("FixPendingLaunch",),
-        breaks=PROPERTIES,
+        breaks=LAUNCH_PROPERTIES,
     ),
 )
 
@@ -145,6 +214,8 @@ def cfg_text(config: Config, checked: tuple[str, ...]) -> str:
         f"    Batches <- {config.batches}",
         f"    CellsPerJob = {config.cells_per_job}",
         f"    EmulatedFlock = {'TRUE' if config.flock else 'FALSE'}",
+        f"    Slurm = {'TRUE' if config.slurm else 'FALSE'}",
+        f"    Requeues = {1 if config.slurm else 0}",
     ]
     lines += [f"    {f} = {'FALSE' if f in config.off else 'TRUE'}" for f in FIXES]
     invariants = [p for p in checked if p in INVARIANTS]
