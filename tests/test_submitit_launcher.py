@@ -1030,13 +1030,25 @@ def test_max_array_size_is_read_from_scontrols_config(text, limit):
     assert _parse_max_array_size(text) == limit
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="stand-in sbatch and srun")
 def test_run_refuses_an_array_too_large_before_anything_is_sent(tmp_path, monkeypatch):
     """Refused in the launch, once the cells needing a job are known (a
     resume or `sample=` sends fewer), and before submitit writes or sends
-    anything: no sending record is left to stop the next run. Mutant
+    anything: no sending record is left to stop the next run, and sbatch
+    (a stand-in, as is the srun submitit looks for) is never called. Mutant
     caught: the check not called from the launch."""
     from mushin import _slurm, multirun
 
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sent = tmp_path / "sent"
+    (bin_dir / "sbatch").write_text(
+        f'#!/bin/sh\ntouch "{sent}"\necho "Submitted batch job 4242"\n'
+    )
+    (bin_dir / "srun").write_text("#!/bin/sh\nexit 0\n")
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(_slurm, "max_array_size", lambda: 2)
     wd = tmp_path / "s"
     with pytest.raises(ValueError, match=r"as 3 jobs.*MaxArraySize=2"):
@@ -1048,6 +1060,7 @@ def test_run_refuses_an_array_too_large_before_anything_is_sent(tmp_path, monkey
         )
     assert not list((wd / "mushin_jobs").glob("*.sending"))
     assert not list((wd / ".submitit").glob(".submission_file_*"))
+    assert not sent.exists()
 
 
 def test_a_waiting_driver_asks_sacct_about_its_jobs_at_least_once_a_minute(
