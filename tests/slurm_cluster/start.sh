@@ -3,14 +3,21 @@
 # SPDX-License-Identifier: MIT
 #
 # Start a single-node SLURM cluster with accounting on this machine, for the
-# tests marked `slurm_cluster` (CI's `slurm-cluster` job runs it in an Ubuntu
-# 24.04 container). Run as root, after
+# tests marked `slurm_cluster` (CI's `slurm-cluster` job runs it on an Ubuntu
+# 24.04 runner). Run as root, through sudo where the tests run as another
+# user, after
 #   apt-get install slurm-wlm slurmdbd munge mariadb-server
-# It needs no systemd: it starts each daemon itself, and starts none that is
-# running already. The cluster's user is root, the one it adds.
+# It starts each daemon itself, none that is running already, so it needs no
+# systemd (slurmd does on a cgroup v2 machine: see the workflow). The
+# cluster's users are root and the user who ran sudo, an administrator, as
+# the tests requeue jobs and take the node down.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 host=$(hostname -s)
+user=${SUDO_USER:-root}
+
+# The daemons find each other by this name.
+getent hosts "$host" >/dev/null || echo "127.0.0.1 $host" >>/etc/hosts
 
 # The configs name this machine: slurmd registers under its host name.
 sed "s/@HOST@/$host/g" "$here/slurm.conf" >/etc/slurm/slurm.conf
@@ -69,17 +76,19 @@ for _ in $(seq 60); do
   sleep 1
 done
 # AccountingStorageEnforce=associations: a user submits only under an account.
+# (Each add fails when it was made by an earlier start.)
 sacctmgr -i add account ci Description=ci Organization=ci >/dev/null 2>&1 || true
 sacctmgr -i add user root Account=ci >/dev/null 2>&1 || true
+sacctmgr -i add user "$user" Account=ci AdminLevel=Admin >/dev/null 2>&1 || true
 sinfo
 if [ "$idle" != true ]; then
   echo "start.sh: the node never came up idle" >&2
   tail -n 50 /var/log/slurm/slurmctld.log /var/log/slurm/slurmd.log >&2 || true
   exit 1
 fi
-# The association must reach the controller before a job is submitted.
+# The association must reach the controller before the user's job runs.
 for _ in $(seq 30); do
-  if sbatch --wrap true -o /dev/null --wait >/dev/null 2>&1; then
+  if runuser -u "$user" -- sbatch --chdir=/tmp --wrap true -o /dev/null --wait >/dev/null 2>&1; then
     echo "start.sh: the cluster runs jobs"
     exit 0
   fi
