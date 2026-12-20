@@ -42,19 +42,22 @@ class Settings:
     """An object a config value holds, which no fingerprint can read (#563)."""
 
 
+def _settings():
+    """A container holding a `Settings`: a resolver that returns the bare
+    object fails each cell before its task runs (OmegaConf's
+    UnsupportedValueType), since a cell's config is resolved in place."""
+    from omegaconf import OmegaConf
+
+    return OmegaConf.create({"s": Settings()}, flags={"allow_objects": True})
+
+
+# Registered on import, which a job does when it unpickles a task from here,
+# and only where the variable is set. Replaced, not added: the driver runs
+# this module as `__main__`, then imports it by name.
 if os.environ.get(RESOLVER_ENV):
     from omegaconf import OmegaConf
 
-    # A container holding the object: a resolver that returns the bare
-    # object fails each cell before its task runs (OmegaConf's
-    # UnsupportedValueType), since a cell's config is resolved in place.
-    # Replaced, not added: the driver runs this module as `__main__`, then
-    # imports it by name.
-    OmegaConf.register_new_resolver(
-        "settings",
-        lambda: OmegaConf.create({"s": Settings()}, flags={"allow_objects": True}),
-        replace=True,
-    )
+    OmegaConf.register_new_resolver("settings", _settings, replace=True)
 
 
 def _hog(mb: int) -> bytearray:

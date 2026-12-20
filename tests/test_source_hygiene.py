@@ -482,9 +482,11 @@ def test_the_docs_scan_reads_code_not_docstrings(tmp_path):
 # resolver closing over something that cannot be pickled (an itertools.count)
 # then fails every joblib sweep later in the run, far from its cause. A test
 # registers its resolver in a fixture and clears it afterwards. The helper
-# module the submitit jobs import registers named, importable functions with
-# replace=True, which a worker unpickles by reference: it is the one exception.
-_RESOLVER_MODULES = {"tests/_submitit_tasks.py"}
+# modules the submitit and SLURM jobs import are the exceptions: a job
+# registers its resolvers by importing the module it unpickles its task from,
+# so they register at import, with replace=True (`_slurm_tasks` only where
+# the variable its driver sets is, which the test process never sets).
+_RESOLVER_MODULES = {"tests/_submitit_tasks.py", "tests/_slurm_tasks.py"}
 
 
 def _module_level_resolvers(path: Path) -> list[int]:
