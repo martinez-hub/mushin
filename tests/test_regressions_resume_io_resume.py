@@ -232,10 +232,12 @@ def _unchecked_cells(wd: Path) -> set[int]:
 
 def _legacy(wd: Path) -> None:
     """Strip the fingerprints from every cell record: a sweep from before
-    they were recorded, which has nothing else to tell a cell by."""
+    they were recorded, which has nothing else to tell a cell by. Its
+    records had no ``format`` either (0.22.0), which a record without a
+    fingerprint has only where its run had none (`lacked_fingerprints`)."""
     for record in wd.glob(f"*/{STATUS_FILE}"):
         data = json.loads(record.read_text())
-        for key in ("config_hash", "code_hash", "code_deps"):
+        for key in ("config_hash", "code_hash", "code_deps", "format"):
             data.pop(key, None)
         record.write_text(json.dumps(data))
 
@@ -373,10 +375,12 @@ class _Lr(MultiRunMetricsWorkflow):
 
 def _strip(wd: Path, keys) -> None:
     """Drop ``keys`` from every cell record: one written before mushin took
-    those fingerprints."""
+    those fingerprints, so before records had a ``format`` (0.22.0), which a
+    record without a fingerprint has only where its run had none
+    (`lacked_fingerprints`)."""
     for record in wd.glob(f"*/{STATUS_FILE}"):
         data = json.loads(record.read_text())
-        for key in keys:
+        for key in (*keys, "format"):
             data.pop(key, None)
         record.write_text(json.dumps(data))
 
