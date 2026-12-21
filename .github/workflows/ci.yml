@@ -741,12 +741,51 @@ jobs:
         if: failure()
         run: sudo sh -c 'tail -n 200 /var/log/slurm/*.log'
 
+  slurm-multinode:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    # The checks of the cluster-validation runbook (#419) that need two
+    # nodes or two login nodes, without a GPU: a cell trained with HydraDDP
+    # on two nodes, a requeue onto another node, and drivers, collect, show
+    # and cancel on two login nodes sharing the sweep's directory. The
+    # cluster is three Docker containers (tests/slurm_multinode/start.sh)
+    # running Debian 13's SLURM 24.11, whose slurmd runs without cgroups,
+    # where Ubuntu's 23.11 needs systemd for them (see `slurm-cluster`). The
+    # tests run on the runner and reach the cluster through `docker exec`;
+    # the containers share the checkout, the tests' temporary directory and
+    # the interpreter at the same paths, so the interpreter is uv's own build
+    # (--managed-python), not one the containers lack.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --extra eval --extra lightning --python 3.12 --managed-python
+      - name: Start the cluster
+        run: |
+          mkdir -p "$RUNNER_TEMP/slurm"
+          bash tests/slurm_multinode/start.sh "$GITHUB_WORKSPACE" "$(uv python dir)" "$RUNNER_TEMP/slurm"
+      - name: Run the tests
+        timeout-minutes: 25
+        run: |
+          uv run --no-sync pytest tests/test_slurm_multinode.py -m slurm_multinode \
+            --basetemp "$RUNNER_TEMP/slurm/pytest" -p no:cacheprovider
+      - name: Show the daemons' logs
+        if: failure()
+        run: |
+          for name in ctl c1 c2; do
+            docker exec "mushin-slurm-$name" sh -c 'tail -n 200 /var/log/slurm/*.log'
+          done
+
   # Single required status check. Passes when no needed job failed or was
   # cancelled — skipped jobs (e.g. the test matrix on a docs-only PR) are fine.
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only, slurm-cluster]
+    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only, slurm-cluster, slurm-multinode]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than
