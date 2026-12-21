@@ -74,10 +74,12 @@ the node. Tests marked `slurm_multinode` (`tests/test_slurm_multinode.py`)
 need two nodes: CI's `slurm-multinode` job starts a cluster of three Docker
 containers (`tests/slurm_multinode/start.sh`), whose cells train with
 `HydraDDP` over gloo on two nodes, and runs them from the runner with
-`--basetemp` in a directory the cluster shares. No test runs DDP on GPUs or
-`HydraFSDP` end to end (FSDP needs GPUs): `docs/guides/multinode.md` and
-`examples/sharding_fsdp_multirun.py` are their manual checks. A local pass
-does not cover them; do not claim it does.
+`--basetemp` in a directory the cluster shares. Tests marked `slurm_gpu`
+(`tests/test_slurm_gpu.py`) need a real cluster of GPU nodes, so no CI job
+runs them: run by hand from a login node (its docstring says how), they train
+with `HydraDDP` and `HydraFSDP` over NCCL on one node and two, pack cells onto
+GPUs, and check the driver lock on the cluster's filesystems and from a second
+login node. A local pass covers none of these markers; do not claim it does.
 
 ## Layout
 
