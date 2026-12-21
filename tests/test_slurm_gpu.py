@@ -21,6 +21,9 @@ These variables set it up (`Cluster`):
 
 - ``MUSHIN_CLUSTER_PARTITION`` (needed): the partition of the GPU jobs.
 - ``MUSHIN_CLUSTER_GPUS``: the GPUs of each node to train on (2).
+- ``MUSHIN_CLUSTER_TWO_NODE_GPUS``: the GPUs of each node in the checks of
+  two nodes (by default ``MUSHIN_CLUSTER_GPUS``); 1 fits them in a limit of
+  two GPUs a user.
 - ``MUSHIN_CLUSTER_GPU_TYPE``: a GPU type to ask for (``--gres=gpu:<type>:<n>``
   in place of ``--gpus-per-node=<n>``).
 - ``MUSHIN_CLUSTER_CPUS``: the CPUs of each task (4).
@@ -84,6 +87,11 @@ class Cluster:
 
     partition: str = os.environ.get("MUSHIN_CLUSTER_PARTITION", "")
     gpus: int = int(os.environ.get("MUSHIN_CLUSTER_GPUS") or 2)
+    two_node_gpus: int = int(
+        os.environ.get("MUSHIN_CLUSTER_TWO_NODE_GPUS")
+        or os.environ.get("MUSHIN_CLUSTER_GPUS")
+        or 2
+    )
     gpu_type: str = os.environ.get("MUSHIN_CLUSTER_GPU_TYPE", "")
     cpus: int = int(os.environ.get("MUSHIN_CLUSTER_CPUS") or 4)
     slurm: dict = field(
@@ -195,6 +203,8 @@ def _need_the_cluster() -> None:
         pytest.skip("needs SLURM's commands: run it on a login node")
     if CLUSTER.gpus < 2:
         pytest.fail("MUSHIN_CLUSTER_GPUS must be 2 or more: the checks spread ranks")
+    if CLUSTER.two_node_gpus < 1:
+        pytest.fail("MUSHIN_CLUSTER_TWO_NODE_GPUS must be 1 or more")
 
 
 def _default_basetemp() -> Path:
@@ -472,23 +482,25 @@ def test_one_node_trains_each_cell_on_all_its_gpus(
 @pytest.mark.parametrize("strategy", ["ddp", "fsdp"])
 def test_two_nodes_train_each_cell_on_all_their_gpus(tmp_path, start, report, strategy):
     """T6 (`HydraDDP`), T7 (`HydraFSDP`): each cell is a job of two nodes,
-    a task per GPU, which trains on every GPU of both in one group over
-    NCCL, then tests in the group its fit formed: every rank trains rank 0's
-    module, only rank 0 writes the cell's metrics, and no rank's error log
-    says it was terminated without an active exception (#528)."""
+    a task per GPU (`two_node_gpus` on each), which trains on every GPU of
+    both in one group over NCCL, then tests in the group its fit formed:
+    every rank trains rank 0's module, only rank 0 writes the cell's
+    metrics, and no rank's error log says it was terminated without an
+    active exception (#528)."""
     if strategy == "fsdp" and not CLUSTER.on_gpus:
         pytest.skip("FSDP shares rank 0's module states only from a GPU")
     wd = tmp_path / "sweep"
-    world = 2 * CLUSTER.gpus
+    per_node = CLUSTER.two_node_gpus
+    world = 2 * per_node
     kit = {
         "mode": "train",
         "strategy": strategy,
         "accelerator": CLUSTER.accelerator,
-        "devices": CLUSTER.gpus,
+        "devices": per_node,
         "nodes": 2,
         "test": True,
     }
-    jobs = CLUSTER.jobs(2, CLUSTER.gpus)
+    jobs = CLUSTER.jobs(2, per_node, gpus=per_node)
     driver = start([0, 1], slurm=jobs, raw=True, kit=kit, module="_slurm_gpu")
     outcome = driver.outcome(timeout=CLUSTER.wait)
     expected = {"world_size": [float(world)] * 2, "test": [1.0, 1.0]}
@@ -511,19 +523,20 @@ def _ran_for(job: str) -> str:
 def test_a_task_count_the_trainer_does_not_expect_fails_at_once(
     tmp_path, start, report
 ):
-    """T6: a job of one task on each of two nodes, for a Trainer that
-    expects a rank on each of its GPUs, fails its cell with `HydraDDP`'s
-    world-size error rather than hanging at the rendezvous."""
+    """T6: a job of a task and a GPU on each of two nodes, for a Trainer
+    that expects one rank on one node, fails its cell with `HydraDDP`'s
+    world-size error rather than hanging at the rendezvous. (Two GPUs in
+    all, within a limit of two a user.)"""
     wd = tmp_path / "sweep"
     kit = {
         "mode": "train",
         "strategy": "ddp",
         "accelerator": CLUSTER.accelerator,
-        "devices": CLUSTER.gpus,
-        "nodes": 2,
+        "devices": 1,
+        "nodes": 1,
         "test": False,
     }
-    jobs = CLUSTER.jobs(2, 1)
+    jobs = CLUSTER.jobs(2, 1, gpus=1)
     driver = start(
         [0], slurm=jobs, raw=True, kit=kit, module="_slurm_gpu", on_error="nan"
     )
@@ -531,7 +544,7 @@ def test_a_task_count_the_trainer_does_not_expect_fails_at_once(
     assert outcome.get("values") is not None, (outcome, driver.output())
     said = error(wd, 0)
     assert "distributed world size mismatch: the launcher started 2 process" in said
-    assert f"num_nodes=2 x devices={CLUSTER.gpus} = {2 * CLUSTER.gpus}" in said
+    assert "num_nodes=1 x devices=1 = 1" in said
     job = record(wd, 0)["submitit"]["job_id"]
     report(f"job {job} ran for {_ran_for(job)}", said.strip().splitlines()[-1])
 

@@ -49,12 +49,18 @@
 > uv sync --extra eval --extra lightning --extra slurm
 > sinfo -o "%P %G %l"   # the partitions, their GPUs and time limits
 > MUSHIN_CLUSTER_PARTITION=<partition> MUSHIN_CLUSTER_GPUS=2 \
+>   MUSHIN_CLUSTER_TWO_NODE_GPUS=1 \
 >   MUSHIN_CLUSTER_OTHER_LOGIN=<another login node> \
 >   MUSHIN_CLUSTER_FILESYSTEMS="$HOME:<project or scratch dir>" \
 >   uv run --extra eval --extra lightning --extra slurm \
 >   pytest tests/test_slurm_gpu.py -m slurm_gpu -p no:cacheprovider \
 >   --basetemp "$HOME/mushin-gpu-check" -v
 > ```
+>
+> `MUSHIN_CLUSTER_TWO_NODE_GPUS=1` keeps the checks of two nodes within a
+> limit of two GPUs a user; leave it out to train on every GPU of both nodes.
+> Leave `MUSHIN_CLUSTER_OTHER_LOGIN` out unless `ssh -o BatchMode=yes <node>
+> hostname` works from this login node: those checks are then skipped.
 >
 > Send back pytest's summary and `$HOME/mushin-gpu-check/slurm-gpu-report.md`,
 > which gives what each test saw (the GPU of each rank, how long the NCCL
