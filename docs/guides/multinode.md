@@ -196,3 +196,10 @@ filesystem). To check a real multi-node run on your cluster, by hand:
 
 `examples/multinode_ddp.py` is such a run, with the partition and account to
 fill in.
+
+From a checkout of the repository, `tests/test_slurm_gpu.py` runs these checks
+on a login node of your cluster, on its GPUs: `HydraDDP` and `HydraFSDP` on
+one node and on two, over NCCL, each rank on a GPU of its own and training rank
+0's module, and the mismatched `tasks_per_node`. Its docstring gives the
+command and the variables that describe your cluster (partition, GPUs per
+node, account); it writes what it saw to a report.

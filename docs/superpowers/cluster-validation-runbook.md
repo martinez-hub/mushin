@@ -35,6 +35,37 @@
 > machine's filesystem, not NFS. What needs GPUs (T1 to T3, T6 and T7 on
 > GPUs) or NFS (T15 step 2, T17 steps 3 and 4 as written) still needs a
 > real cluster.
+>
+> **On a real cluster, in one command:** `tests/test_slurm_gpu.py` (marked
+> `slurm_gpu`, which no CI job runs) runs the rest from a login node: T1,
+> with the NCCL paths of `tests/test_lightning_hydra_ddp.py`; T2; T3; T6 and
+> T7 on GPUs; T13 step 1, T15 step 1 and T17 steps 1 and 2 from a second
+> login node, on the cluster's shared filesystem; and T15 step 2 and T17
+> step 4 as the regular suite's lock tests, run on each filesystem you name.
+> Its docstring lists the variables that describe the cluster. With uv
+> installed, from a checkout on a login node:
+>
+> ```bash
+> uv sync --extra eval --extra lightning --extra slurm
+> sinfo -o "%P %G %l"   # the partitions, their GPUs and time limits
+> MUSHIN_CLUSTER_PARTITION=<partition> MUSHIN_CLUSTER_GPUS=2 \
+>   MUSHIN_CLUSTER_TWO_NODE_GPUS=1 \
+>   MUSHIN_CLUSTER_OTHER_LOGIN=<another login node> \
+>   MUSHIN_CLUSTER_FILESYSTEMS="$HOME:<project or scratch dir>" \
+>   uv run --extra eval --extra lightning --extra slurm \
+>   pytest tests/test_slurm_gpu.py -m slurm_gpu -p no:cacheprovider \
+>   --basetemp "$HOME/mushin-gpu-check" -v
+> ```
+>
+> `MUSHIN_CLUSTER_TWO_NODE_GPUS=1` keeps the checks of two nodes within a
+> limit of two GPUs a user; leave it out to train on every GPU of both nodes.
+> Leave `MUSHIN_CLUSTER_OTHER_LOGIN` out unless `ssh -o BatchMode=yes <node>
+> hostname` works from this login node: those checks are then skipped.
+>
+> Send back pytest's summary and `$HOME/mushin-gpu-check/slurm-gpu-report.md`,
+> which gives what each test saw (the GPU of each rank, how long the NCCL
+> tests took, each filesystem's mount and whether mushin could lock it). T17
+> step 3 (two users) stays a check by hand.
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with

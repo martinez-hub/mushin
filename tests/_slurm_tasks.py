@@ -21,6 +21,7 @@ of the test's process.
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -225,18 +226,32 @@ TESTS = Path(__file__).resolve().parent
 
 
 class Node:
-    """Where a command runs: this machine, or (``container``) a machine of
-    the multi-node test cluster (tests/slurm_multinode/start.sh), through
-    ``docker exec`` as this user. The cluster shares the tests' directories
-    with every machine at the same paths, so a command there names the same
-    files, and runs this interpreter."""
+    """Where a command runs: this machine; (``container``) a machine of the
+    multi-node test cluster (tests/slurm_multinode/start.sh), through
+    ``docker exec`` as this user; or (``host``) another login node of a real
+    cluster (tests/test_slurm_gpu.py), through ``ssh``. Either shares the
+    tests' directories with this machine at the same paths, so a command
+    there names the same files, and runs this interpreter."""
 
-    def __init__(self, container: str | None = None):
+    def __init__(self, container: str | None = None, *, host: str | None = None):
         self.container = container
+        self.host = host
+
+    @property
+    def remote(self) -> bool:
+        return self.container is not None or self.host is not None
 
     def argv(self, argv, *, env=None, cwd=None) -> list[str]:
-        """``argv`` as this node runs it, in ``cwd`` with ``env`` (on a
-        container, its own environment and these variables alone)."""
+        """``argv`` as this node runs it, in ``cwd`` with ``env`` (on another
+        machine, its own environment and these variables alone)."""
+        if self.host is not None:
+            # ssh runs one command line, in the other node's login shell.
+            line = shlex.join(
+                ["env", *(f"{k}={v}" for k, v in (env or {}).items()), *map(str, argv)]
+            )
+            if cwd is not None:
+                line = f"cd {shlex.quote(str(cwd))} && {line}"
+            return ["ssh", "-o", "BatchMode=yes", self.host, line]
         if self.container is None:
             return [str(a) for a in argv]
         flags = ["-u", f"{os.getuid()}:{os.getgid()}"]
@@ -248,7 +263,10 @@ class Node:
 
     def run(self, argv, *, env=None, cwd=None, check=False):
         """Run ``argv`` here, its output captured as text."""
-        local = self.container is None
+        # On another machine, the command's environment is given in its
+        # argv; ``docker`` or ``ssh`` itself runs in this one's (ssh's
+        # credentials among it).
+        local = not self.remote
         return subprocess.run(
             self.argv(argv, env=env, cwd=cwd),
             cwd=cwd if local else None,
@@ -280,6 +298,7 @@ class Driver:
         node=HERE,
         module="_slurm_tasks",
         local=False,
+        kit=None,
         **run,
     ):
         """``raw`` gives ``slurm`` as the launcher config itself; ``env`` adds
@@ -287,8 +306,10 @@ class Driver:
         ``PYTHONPATH`` replaces the test's, after this folder); ``python``
         runs it; ``paths`` reports `_paths`. ``node`` runs it (there, with
         the test's plan, ``PYTHONPATH`` and ``env`` in its environment),
-        ``module`` is the module whose ``main`` it runs (`_slurm_ddp`), and
-        ``local`` runs the sweep on the default launcher, in the driver."""
+        ``module`` is the module whose ``main`` it runs (`_slurm_ddp`,
+        `_slurm_gpu`), ``kit`` what that ``main`` reads beyond the sweep
+        (``spec["kit"]``), and ``local`` runs the sweep on the default
+        launcher, in the driver."""
         self.node = node
         working_dir = Path(working_dir)
         working_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -300,6 +321,7 @@ class Driver:
             "raw": raw,
             "paths": paths,
             "local": local,
+            "kit": kit,
         }
         given = dict(env or {})
         given[PLAN_ENV] = json.dumps({str(k): v for k, v in (plan or {}).items()})
@@ -310,16 +332,16 @@ class Driver:
         )
         self.log = Path(log)
         argv = [python, "-m", module, json.dumps(spec)]
-        if node.container is not None:
-            # Its process id, for `kill`: the test's `docker exec` process
-            # is not the driver's, which outlives it.
+        if node.remote:
+            # Its process id, for `kill`: the test's `docker exec` or `ssh`
+            # process is not the driver's, which may outlive it.
             self.pid_file = self.log.with_suffix(".pid")
             argv = ["sh", "-c", 'echo $$ >"$0" && exec "$@"', self.pid_file, *argv]
         with os.fdopen(fd, "w") as out:
             self.process = subprocess.Popen(
                 node.argv(argv, env=given, cwd=working_dir.parent),
                 cwd=working_dir.parent,
-                env={**os.environ, **given} if node.container is None else None,
+                env={**os.environ, **given} if not node.remote else None,
                 stdout=out,
                 stderr=subprocess.STDOUT,
             )
@@ -344,7 +366,7 @@ class Driver:
 
     def pid(self, timeout: float = 30) -> int:
         """The driver's process id, on its node."""
-        if self.node.container is None:
+        if not self.node.remote:
             return self.process.pid
         return int(until("the driver's pid", self._written_pid, timeout))
 
@@ -358,7 +380,7 @@ class Driver:
         """``kill -9`` the driver, if it still runs."""
         if self.process.poll() is not None:
             return
-        if self.node.container is None:
+        if not self.node.remote:
             self.process.kill()
         else:
             self.node.run(["kill", "-9", str(self.pid())])
