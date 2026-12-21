@@ -695,7 +695,11 @@ def test_without_accounting_collect_reads_scontrol(tmp_path, start, monkeypatch)
         on_error="nan",
     ).outcome()
     first = running(wd, 0)
-    completed(wd, 1)
+    second = completed(wd, 1)["job_id"]
+    # A cell's record says it completed while its job's process still
+    # exits, and `collect` counts that job as not ended (#594) until SLURM
+    # says it has.
+    until(f"job {second} to end", lambda: _state(second) in (None, "COMPLETED"))
     monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
     with pytest.raises(RuntimeError, match=r"jobs \(UNKNOWN: 2\).*have not ended"):
         mushin.collect(wd)
