@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.22.5] - 2026-12-22
+
+### Fixed
+
+- A driver waiting on SLURM jobs asks `sacct` about them at least once a minute, so it sees a job that ended without a result (killed at its time limit, out of memory, cancelled) within a minute of its end. It asked at submitit's pace, which slows as a launch ages to once every ten minutes: the driver of a three-minute job returned about three minutes after the job was killed. (#599)
+- `run()` refuses, before it sends anything, a SLURM launch of more jobs than the cluster's `MaxArraySize` (read from `scontrol show config`), naming the limit and the `cells_per_job` that brings it under. submitit sends a launch's jobs as one array, which sbatch refused with only "Invalid job array specification". (#599)
+- A resume no longer reuses the result of a cell whose config had no fingerprint (a value a resolver builds from an object, which mushin cannot compare) when the resume's config has one, nor hands it that cell's checkpoint: the cell runs again, with a warning saying why. Its record read as one from before fingerprints, so the result was reused unchecked under whatever config the resume had, with a warning that it was recorded before mushin fingerprinted its config, and a killed cell resumed from the checkpoint the other config left. The same holds for a task with no source (piped to `python`, `python -c`) whose cells a run of it from a file resumes. (#600)
+
+### Misc
+
+- #598, #601, #602, #603, #604, #605
+
+
 ## [0.22.4] - 2026-12-20
 
 ### Fixed
@@ -1258,7 +1271,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.4...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.5...HEAD
+[0.22.5]: https://github.com/martinez-hub/mushin/compare/v0.22.4...v0.22.5
 [0.22.4]: https://github.com/martinez-hub/mushin/compare/v0.22.3...v0.22.4
 [0.22.3]: https://github.com/martinez-hub/mushin/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/martinez-hub/mushin/compare/v0.22.1...v0.22.2
