@@ -46,7 +46,12 @@ import mushin
 from mushin import export, multirun
 from mushin._resume import STATUS_FILE, write_cell_status
 from mushin._sweep_io import MANIFEST_FILE, combo_key, write_metrics_sidecar
-from mushin.workflows import BaseWorkflow, MultiRunMetricsWorkflow, _to_override_element
+from mushin.workflows import (
+    BaseWorkflow,
+    MultiRunMetricsWorkflow,
+    _refuse_unreadable_interpolation,
+    _to_override_element,
+)
 
 # Each example builds its own directory under the test's tmp_path, so the
 # function-scoped fixture is shared on purpose.
@@ -107,8 +112,9 @@ def _write_cell(
     if run is not None:
         (d / ".hydra").mkdir(exist_ok=True)
         snapshot = d / ".hydra" / "hydra.yaml"
-        # Each value as run() writes it into its override, so any text
-        # parses back as itself; dumped as YAML, so any text is quoted.
+        # Each value as run() writes it into its override, so any text it
+        # writes parses back as itself (`_sweeps` draws no other); dumped as
+        # YAML, so any text is quoted.
         task = [f"{k}={_to_override_element(v)}" for k, v in combo.items()]
         hydra = {"job": {"mushin_run_id": run[1]}, "overrides": {"task": task}}
         snapshot.write_text(
@@ -169,15 +175,33 @@ def _sweeps(draw):
     earlier run wrote late, in a dir of the latest run (`_write_sweep`)."""
     params = draw(st.lists(_PARAM_NAMES, min_size=1, max_size=4, unique=True))
     metrics = draw(_metric_names(params))
+    count = draw(st.integers(1, 4))
+    late = draw(st.none() | st.integers(0, count - 1))
+    # With a late cell every dir holds a Hydra snapshot of its overrides,
+    # which holds only what run() writes there: no text with a `${` that
+    # OmegaConf cannot read, which run() refuses. Regression: such a value
+    # left the snapshot unreadable, so the dirs were read as ones whose
+    # snapshot names no cell, not the late-job path this sets up.
+    combos = _VALUES if late is None else _VALUES.filter(_a_run_writes)
     cells = []
-    for _ in range(draw(st.integers(1, 4))):
-        combo = {p: draw(_VALUES) for p in params}
+    for _ in range(count):
+        combo = {p: draw(combos) for p in params}
         names = draw(st.lists(st.sampled_from(metrics), unique=True)) if metrics else []
         cells.append(
             (combo, draw(st.sampled_from(_STATUSES)), {m: draw(_VALUES) for m in names})
         )
-    late = draw(st.none() | st.integers(0, len(cells) - 1))
     return cells, draw(st.booleans()), late
+
+
+def _a_run_writes(value) -> bool:
+    """Whether run() writes ``value`` into a job's override: not text
+    holding a `${` OmegaConf's grammar cannot read, which it refuses
+    (`_refuse_unreadable_interpolation`)."""
+    try:
+        _refuse_unreadable_interpolation("p", value, _to_override_element(value))
+    except ValueError:
+        return False
+    return True
 
 
 #: The runs `_write_sweep` names: the latest, and an earlier one.
