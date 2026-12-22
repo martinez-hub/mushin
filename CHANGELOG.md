@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.22.6] - 2026-12-22
+
+### Fixed
+
+- Under torch 2.16, a `HydraDDP` or `HydraFSDP` stage again holds its process group's port alone. torch 2.16 serves its store on libuv alone, which on Windows binds without exclusive use and falls back to IPv4 when the IPv6 port is taken: a stage's store could be served at a port another cell's store held, and the ranks of two cells run at once on one host could join one group. mushin now binds the port itself, failing where another socket holds it, and hands the socket to the store. The ranks' store clients no longer pass `use_libuv=False` to torch 2.16, which warned (`FutureWarning`) that it ignores it. (#610)
+
+### Misc
+
+- #608, #611
+
+
 ## [0.22.5] - 2026-12-22
 
 ### Fixed
@@ -1271,7 +1282,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.5...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.6...HEAD
+[0.22.6]: https://github.com/martinez-hub/mushin/compare/v0.22.5...v0.22.6
 [0.22.5]: https://github.com/martinez-hub/mushin/compare/v0.22.4...v0.22.5
 [0.22.4]: https://github.com/martinez-hub/mushin/compare/v0.22.3...v0.22.4
 [0.22.3]: https://github.com/martinez-hub/mushin/compare/v0.22.2...v0.22.3
