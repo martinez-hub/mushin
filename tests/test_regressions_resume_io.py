@@ -29,6 +29,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from omegaconf import ListConfig, OmegaConf
+from omegaconf.errors import OmegaConfBaseException
 
 from _sweep_files import as_before_records
 from mushin import _sweep_io, multirun
@@ -236,6 +237,17 @@ _SPY = _Spy()
 _PLAIN = st.none() | st.booleans() | st.integers(-5, 5) | st.text(max_size=3)
 
 
+def _a_dictconfig_keeps(value) -> bool:
+    """Whether a DictConfig gives ``value`` back as itself: not the string
+    "???", which OmegaConf holds as a missing value, nor one with "${",
+    which it reads as an interpolation (reading either raises). Asked of
+    OmegaConf, so a release that reads more strings so is followed."""
+    try:
+        return OmegaConf.create({"v": value})["v"] == value
+    except OmegaConfBaseException:
+        return False
+
+
 @st.composite
 def _array_named_mappings(draw):
     """A mapping whose keys include the names numpy's and torch's values
@@ -245,7 +257,15 @@ def _array_named_mappings(draw):
     callable that records its calls."""
     kind = draw(st.sampled_from(["dict", "DictConfig", "attribute dict"]))
     names = draw(st.lists(st.sampled_from(_ARRAY_NAMES), min_size=1, unique=True))
-    values = _PLAIN if kind == "DictConfig" else _PLAIN | st.just(_SPY)
+    # A DictConfig's values are those it holds as themselves: a plain dict
+    # of them is what each reader is checked against. Regression: drew
+    # {"item": "???"}, whose plain dict the test could not build (CI's
+    # hydra-prerelease job on #610).
+    values = (
+        _PLAIN.filter(_a_dictconfig_keeps)
+        if kind == "DictConfig"
+        else _PLAIN | st.just(_SPY)
+    )
     plain = {name: draw(values) for name in names}
     if draw(st.booleans()):
         plain["ndim"] = 0  # as a 0-d numpy value's
@@ -257,6 +277,7 @@ def _array_named_mappings(draw):
 @_SETTINGS
 @given(m=_array_named_mappings())
 @example(m=OmegaConf.create({"tolist": None}))
+@example(m={"item": "???", "size": "${"})  # OmegaConf's marks, in a plain dict
 @example(m=OmegaConf.create({"item": 1, "ndim": 0}))
 @example(m=_AttrDict({"item": _SPY, "ndim": 0, "tolist": _SPY, "size": 1}))
 def test_a_mapping_with_array_method_keys_is_read_as_a_mapping(tmp_path, m):
