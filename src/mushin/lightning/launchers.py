@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import atexit
+import errno
 import hashlib
 import inspect
 import json
@@ -625,25 +626,44 @@ def _put_back_group_count(count: int | None) -> None:
     )
 
 
+def _libuv_only() -> bool:
+    """Whether the installed torch serves a c10d store on libuv alone: from
+    2.16, where every build has libuv and ``use_libuv=False`` is ignored,
+    with a FutureWarning. Read from the release number, so a pre-release
+    of 2.16 counts."""
+    import torch
+
+    major, minor = (int(part) for part in torch.__version__.split(".")[:2])
+    return (major, minor) >= (2, 16)
+
+
+def _libuv_option(use: bool) -> dict[str, bool]:
+    """TCPStore's ``use_libuv`` argument, as ``use``; none where torch has
+    no other backend (`_libuv_only`), which would only warn that it ignores
+    it."""
+    return {} if _libuv_only() else {"use_libuv": use}
+
+
 def _store_client(environment: Any, timeout: timedelta) -> "distributed.TCPStore":
     """A client of the process group's c10d store, which rank 0 serves at
     the cluster's main address and port.
 
-    It is opened with ``use_libuv=False`` on every platform and torch. A
-    client starts no server: for one, the flag only makes torch check that
-    it was built with libuv, and it connects to either kind of server, and
-    speaks to it, the same way. torch's Windows builds have no libuv, so
-    the default (``True``) raised there ("use_libuv was requested but
-    PyTorch was built without libuv support") and every stage failed. The
-    server is the one rank 0 holds for the stage (`_hold_main_port`), from
-    which torch's rendezvous serves the process group, with or without
-    libuv as chosen there; this client works with either."""
+    Before torch 2.16 it is opened with ``use_libuv=False``, on every
+    platform. A client starts no server: for one, the flag only makes torch
+    check that it was built with libuv, and it connects to either kind of
+    server, and speaks to it, the same way. torch's Windows builds had no
+    libuv then, so the default (``True``) raised there ("use_libuv was
+    requested but PyTorch was built without libuv support") and every stage
+    failed. From 2.16, which has only libuv and warns that it ignores
+    ``False``, it takes the default (`_libuv_option`). The server is the
+    one rank 0 holds for the stage (`_hold_main_port`), from which torch's
+    rendezvous serves the process group; this client works with either kind."""
     return distributed.TCPStore(
         host_name=environment.main_address,
         port=environment.main_port,
         is_master=False,
         timeout=timeout,
-        use_libuv=False,
+        **_libuv_option(False),
     )
 
 
@@ -672,9 +692,10 @@ def _serve_store(port: int) -> "distributed.TCPStore":
     starts rank 0's, multi-tenant: that rendezvous, run later in this
     process for the same port, then serves the process group from this
     server instead of binding the port again. It counts as no rank (no
-    world size, ``wait_for_workers=False``). With libuv or without, as that
-    rendezvous chooses by default (``USE_LIBUV``, off on Windows, whose
-    torch builds have no libuv).
+    world size, ``wait_for_workers=False``). Before torch 2.16, with libuv
+    or without, as that rendezvous chooses by default (``USE_LIBUV``, off
+    on Windows, whose torch builds had no libuv then); from 2.16 on libuv,
+    torch's only backend.
 
     The port is named, never 0 (`_serve_free_store` picks one). torch finds
     a multi-tenant server by its port in a table of the servers this
@@ -685,6 +706,15 @@ def _serve_store(port: int) -> "distributed.TCPStore":
     rendezvous, finding it closed, bound the port again: "address already
     in use", and the stage failed.
 
+    The server listens on a socket mushin binds (`_bind_store_port`),
+    which fails, raising `DistNetworkError`, where another socket holds the
+    port. From torch 2.16, whose store binds with libuv alone, torch binds
+    it without the exclusive use Windows needs (SO_EXCLUSIVEADDRUSE, which
+    torch set before), and falls back to IPv4 where the IPv6 bind fails:
+    bound by torch, a stage's store on Windows bound a port another cell's
+    store was serving at, so the stage held "its" port and its ranks could
+    reach the other cell's store.
+
     The server listens on every interface whatever the address; the
     address names where the server's own client connects, here the
     loopback one (Lightning's default address), so a MASTER_ADDR this
@@ -692,6 +722,9 @@ def _serve_store(port: int) -> "distributed.TCPStore":
     if port <= 0:
         raise ValueError(f"a store is served at a named port, not {port}")
     default = "0" if sys.platform == "win32" else "1"
+    # The server owns the socket from here, and closes it, also when it
+    # fails to start: Python must not close it again.
+    listening = _bind_store_port(port).detach()
     return distributed.TCPStore(
         host_name="127.0.0.1",
         port=port,
@@ -699,7 +732,87 @@ def _serve_store(port: int) -> "distributed.TCPStore":
         wait_for_workers=False,
         timeout=_HOLD_TIMEOUT,
         multi_tenant=True,
-        use_libuv=os.environ.get("USE_LIBUV", default) == "1",
+        master_listen_fd=listening,
+        **_libuv_option(os.environ.get("USE_LIBUV", default) == "1"),
+    )
+
+
+def _errnos(*names: str) -> frozenset[int]:
+    """The codes of ``names`` in `errno`, and of their Windows sockets
+    twins (``WSA`` + name), which Windows reports for a socket's errors."""
+    codes = (
+        getattr(errno, prefix + name, None) for name in names for prefix in ("", "WSA")
+    )
+    return frozenset(code for code in codes if code is not None)
+
+
+# A bind of a store's port that fails with one of these finds no such
+# address on this host (no IPv6 stack, or no IPv6 address): the next
+# address family is tried. Any other failure leaves the port unheld.
+_NO_SUCH_ADDRESS = _errnos("EAFNOSUPPORT", "EADDRNOTAVAIL", "EPROTONOSUPPORT")
+
+
+def _bind_store_port(port: int) -> socket.socket:
+    """A socket listening at ``port`` on every interface, as torch's store
+    server binds one: IPv6 with IPv4 on the same socket (dual-stack), or
+    IPv4 alone on a host with no IPv6. Raises `DistNetworkError` where it
+    cannot be bound, above all where another socket holds the port.
+
+    It listens at once, as torch's server does once bound: on Linux two
+    sockets with SO_REUSEADDR can both bind a port no socket listens at,
+    and the second's listen would fail only later, in torch.
+
+    Unlike torch's server, it never falls back to IPv4 from an IPv6 port
+    another socket holds, and on Windows it binds with exclusive use
+    (SO_EXCLUSIVEADDRUSE), as torch did before 2.16: without it Windows
+    lets a second socket bind a port the first left to it. Elsewhere it
+    binds with SO_REUSEADDR, as torch does, so that connections an earlier
+    server left waiting to close (TIME_WAIT) do not hold the port; no two
+    servers can listen on one port that way."""
+    families = [(socket.AF_INET, "0.0.0.0")]
+    if socket.has_ipv6:
+        families.insert(0, (socket.AF_INET6, "::"))
+    unbound = []
+    for family, everywhere in families:
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError as exc:
+            if not _no_such_address(exc):
+                raise distributed.DistNetworkError(
+                    f"no socket for port {port}: {exc}"
+                ) from exc
+            unbound.append(exc)
+            continue
+        try:
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            if sys.platform == "win32":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((everywhere, port))
+            sock.listen()
+        except OSError as exc:
+            sock.close()
+            if not _no_such_address(exc):
+                raise distributed.DistNetworkError(
+                    f"could not bind port {port}: {exc}"
+                ) from exc
+            unbound.append(exc)
+            continue
+        return sock
+    raise distributed.DistNetworkError(
+        f"could not bind port {port} on any address family: "
+        + "; ".join(str(exc) for exc in unbound)
+    )
+
+
+def _no_such_address(exc: OSError) -> bool:
+    """Whether ``exc``, from opening or binding a socket, says this host
+    has no address of that family (`_NO_SUCH_ADDRESS`)."""
+    return (
+        exc.errno in _NO_SUCH_ADDRESS
+        or getattr(exc, "winerror", None) in _NO_SUCH_ADDRESS
     )
 
 
