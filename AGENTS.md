@@ -50,11 +50,13 @@ uv run --extra eval --extra lightning pytest tests/test_show.py -k mid_sweep \
 CI runs the suite on one pytest-xdist worker per logical CPU (`-n logical`;
 add it locally to match), except in one Linux leg that runs it serially in an
 order shuffled within each module (pytest-random-order, seeded from the
-commit). The nightly workflow (`.github/workflows/nightly.yml`) shuffles
-across modules and runs the `nightly` Hypothesis profile. A shuffled failure
-comes with the command that reproduces it, in the leg's notice or the nightly
-issue. Run that command whole: one file alone runs in another order, and its
-`CI=true` makes Hypothesis draw what CI drew.
+commit). A PR runs macOS on four Pythons; a push to `main` only on the newest,
+since GitHub's macOS runners are scarce. The nightly workflow
+(`.github/workflows/nightly.yml`) shuffles across modules and runs the
+`nightly` Hypothesis profile. A shuffled failure comes with the command that
+reproduces it, in the leg's notice or the nightly issue. Run that command
+whole: one file alone runs in another order, and its `CI=true` makes
+Hypothesis draw what CI drew.
 
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
