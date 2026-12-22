@@ -162,7 +162,9 @@ def _advised_overrides(message: str) -> list[str]:
 @_SHARED_TMP
 @given(
     # A string reading as None's text would key None's cell: not this bug.
-    others=_axis(_SCALARS.filter(lambda v: str(v) != "None"), min_size=0),
+    # '???', which run() refuses before launch, is its own property
+    # (tests/test_regressions_overrides_values.py).
+    others=_axis(_SCALARS.filter(lambda v: str(v) not in ("None", "???")), min_size=0),
     at=st.integers(0, 3),
     dry_run=st.booleans(),
 )
@@ -3136,7 +3138,9 @@ def test_a_type_refusal_reads_as_a_sentence(name, optional, value, types):
 # --------------------------------------------------------------------------
 
 
-@given(value=_STRINGS)
+# '???', which run() refuses before launch (#560), is its own property
+# (tests/test_regressions_overrides_values.py).
+@given(value=_STRINGS.filter(lambda s: s != "???"))
 @example(value="a,b")
 @example(value="a=b")
 @example(value="true")
@@ -3164,8 +3168,9 @@ def test_a_fixed_string_previews_as_one_string(value):
 def test_a_string_reaches_the_task_as_written(tmp_path, fixed, swept):
     """A string with any backslashes and quotes reaches the task as the same
     string: fixed, always; swept, unless run() refuses the axis before
-    writing anything. ('???' fixed is OmegaConf's missing value, and fails in
-    its job by design.) Regression: 0.18.1 (feb58af, #320): every backslash
+    writing anything. ('???', OmegaConf's missing value, is refused before
+    launch, swept or fixed: its own property, in
+    tests/test_regressions_overrides_values.py.) Regression: 0.18.1 (feb58af, #320): every backslash
     was doubled, and Hydra undoes only those before a quote, so `C:\\data`
     arrived as `C:\\\\data`; and 0.10.0 (548fcc7, #114), the reverse: no
     backslash was escaped, so one ending a string escaped its closing
