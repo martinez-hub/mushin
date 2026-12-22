@@ -490,14 +490,20 @@ def _rank_0_store(environment, use_libuv=False):
     """The c10d store rank 0 serves, at ``environment``'s main address and
     port, as a process group's rendezvous would start it: multi-tenant, so
     the server rank 0 holds for its stage (`_hold_main_port`), in this
-    process, is this one.
+    process, is this one. Open it where the rendezvous does, once a launch
+    has held the port: a port this process already serves at is not one a
+    stage can hold, and the launch would move the stage to another.
 
-    Without libuv by default: the only kind torch's Windows builds can
-    start, and the kind its rendezvous starts there. TCPStore asks for
-    libuv unless told not to, and raises on those builds."""
+    Without libuv by default: before torch 2.16, the only kind its Windows
+    builds can start, and the kind its rendezvous starts there. TCPStore
+    asks for libuv unless told not to, and raises on those builds. From
+    2.16, which has only libuv and warns that it ignores the option, none
+    is passed (`_libuv_option`)."""
     from datetime import timedelta
 
     from torch.distributed import TCPStore
+
+    import mushin.lightning.launchers as L
 
     store = TCPStore(
         environment.main_address,
@@ -507,7 +513,7 @@ def _rank_0_store(environment, use_libuv=False):
         timedelta(seconds=30),
         wait_for_workers=False,
         multi_tenant=True,
-        use_libuv=use_libuv,
+        **L._libuv_option(use_libuv),
     )
     try:
         yield store
@@ -559,6 +565,7 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
         mock.patch.object(
             L, "_destroy_launched_process_group", lambda env: state("destroy", False)
         ),
+        contextlib.ExitStack() as stack,
     ):
         environment = LightningEnvironment()
         strategy = HydraDDP(
@@ -568,9 +575,11 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
         )
         strategy._configure_launcher()
         closing_step = strategy._end_stage_together
+        stores = []
 
         def end_stage_together(ours):
             state("closing step")
+            (store,) = stores
             for proc in children:  # as each child does at its own end
                 rank = ours._rank_of[proc]
                 store.set(L._stage_end_key(ours._stage, rank), "ended")
@@ -579,6 +588,10 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
         strategy._end_stage_together = end_stage_together
 
         def _fit_impl():
+            # Rank 0's rendezvous opens the group's store as the stage sets
+            # up, once the launch has held the stage's port and started the
+            # other ranks: from the server held there.
+            stores.append(stack.enter_context(_rank_0_store(environment)))
             # The end of Lightning's `_run`: the strategy's teardown, then the
             # stage's end hooks (on_fit_end, teardown(stage)).
             if fails:
@@ -587,15 +600,14 @@ def test_a_stage_ends_on_every_rank_before_its_ranks_are_reaped(fails):
             state("end hooks")
             return "fit"
 
-        with _rank_0_store(environment) as store:
-            if fails:
-                with pytest.raises(ValueError):
-                    strategy.launcher.launch(_fit_impl, trainer=None)
-                strategy.on_exception(ValueError())  # as Lightning's `_interrupt`
-                strategy.teardown()
-            else:
-                assert strategy.launcher.launch(_fit_impl, trainer=None) == "fit"
-                state("returned")
+        if fails:
+            with pytest.raises(ValueError):
+                strategy.launcher.launch(_fit_impl, trainer=None)
+            strategy.on_exception(ValueError())  # as Lightning's `_interrupt`
+            strategy.teardown()
+        else:
+            assert strategy.launcher.launch(_fit_impl, trainer=None) == "fit"
+            state("returned")
     unreaped = (None, None)
     if fails:
         assert events == [("destroy", 0)]
@@ -2449,8 +2461,9 @@ def test_a_childs_closing_wait_ends_at_once_when_rank_0_dies(tmp_path):
             "import os, time, pathlib; from datetime import timedelta; "
             "from torch.distributed import TCPStore; "
             "s = TCPStore('127.0.0.1', 0, None, True, timedelta(seconds=60), "
-            # Without libuv, which torch's Windows builds lack (`_rank_0_store`).
-            "wait_for_workers=False, use_libuv=False); "
+            # Without libuv where torch has another backend, which its Windows
+            # builds had alone before 2.16 (`_rank_0_store`).
+            f"wait_for_workers=False, **{L._libuv_option(False)!r}); "
             # Written whole, then moved into place: the port is read once the
             # file exists, and a write seen halfway would be a wrong port.
             f"tmp = pathlib.Path({str(ready)!r} + '.tmp'); "
@@ -2625,6 +2638,11 @@ def test_the_closing_step_opens_its_store_as_a_build_without_libuv_can(
     import mushin.lightning.launchers as L
     from mushin.lightning import HydraDDP
 
+    if L._libuv_only():
+        pytest.skip(
+            "from torch 2.16 every build has libuv, the store's only backend, "
+            "and the clients take its default"
+        )
     if libuv_server and not _build_has_libuv():
         pytest.skip("this torch build cannot serve a store on libuv")
     with socket.socket() as free:

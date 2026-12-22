@@ -134,8 +134,15 @@ def _another_cells_store():
     cannot share another process's."""
     from torch import distributed
 
+    import mushin.lightning.launchers as L
+
+    # Without libuv where torch has another backend (`_rank_0_store`).
     return distributed.TCPStore(
-        "127.0.0.1", 0, is_master=True, wait_for_workers=False, use_libuv=False
+        "127.0.0.1",
+        0,
+        is_master=True,
+        wait_for_workers=False,
+        **L._libuv_option(False),
     )
 
 
@@ -506,6 +513,139 @@ def test_a_stage_picks_again_when_its_free_port_is_bound_first(monkeypatch):
         L._serve_free_store()
     assert len(tries) == L._FREE_PORT_TRIES
     assert "No rank was started" in str(raised.value)
+
+
+def test_a_port_held_on_one_address_family_is_held(monkeypatch):
+    """A port another socket holds on IPv6 alone is held: a stage's store
+    is not served there over IPv4 instead, whether the port is the user's
+    (the stage fails before any rank starts) or one mushin picked (the
+    stage picks another).
+
+    Regression: found as torch 2.16 reached CI's Windows legs (Dependabot's
+    update of the lock), where a stage's store was served at a port
+    another cell's store held, and its ranks could reach that store. torch
+    bound the port, and from 2.16 binds it with libuv alone: without the
+    exclusive use Windows needs, and falling back to IPv4 where the IPv6
+    bind fails, as here, on every platform."""
+    import socket
+
+    from lightning_fabric.plugins.environments import LightningEnvironment
+    from torch import distributed
+
+    import mushin.lightning.launchers as L
+
+    try:
+        other = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    except OSError:
+        pytest.skip("this host has no IPv6 stack")
+    with other:
+        other.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        try:
+            other.bind(("::", 0))
+        except OSError:
+            pytest.skip("this host has no IPv6 address")
+        other.listen()
+        port = other.getsockname()[1]
+        with pytest.raises(distributed.DistNetworkError, match=f"port {port}"):
+            L._serve_store(port)
+
+        _clear_rendezvous_variables(monkeypatch)
+        monkeypatch.setenv("MASTER_PORT", str(port))
+        with pytest.raises(RuntimeError, match=f"could not hold port {port}"):
+            L._hold_main_port(LightningEnvironment())
+
+        monkeypatch.delenv("MASTER_PORT")
+        environment = LightningEnvironment()
+        environment._main_port = port  # as if Lightning had picked it
+        held = L._hold_main_port(environment)
+        assert held.port != port
+        assert environment.main_port == held.port
+        del held
+
+
+def test_a_bound_store_port_is_held_by_its_socket():
+    """The socket `_bind_store_port` gives listens at the port at once (a
+    client connects before torch's server takes it over), and holds it: a
+    second bind of the port fails, naming it. Once closed, the port is free
+    again, also, off Windows, while a connection the server closed first
+    waits out its close (TIME_WAIT), as it does for torch's own server.
+
+    Regression: found as torch 2.16 reached CI's Windows legs, where
+    torch's own bind of a stage's port did not hold it
+    (`test_a_port_held_on_one_address_family_is_held`); mushin binds it
+    since."""
+    import socket
+    import sys
+
+    from torch import distributed
+
+    import mushin.lightning.launchers as L
+
+    held = L._bind_store_port(L._free_port())
+    port = held.getsockname()[1]
+    with held:
+        with pytest.raises(distributed.DistNetworkError, match=f"port {port}"):
+            L._bind_store_port(port)
+        with socket.create_connection(("127.0.0.1", port), timeout=10):
+            accepted, _ = held.accept()
+            accepted.close()  # the server's end closes first: TIME_WAIT
+    if sys.platform != "win32":
+        L._bind_store_port(port).close()
+
+
+@pytest.mark.parametrize(
+    ("version", "libuv_only"),
+    [
+        ("2.8.0", False),
+        ("2.15.1+cu128", False),
+        ("2.16.0", True),
+        ("2.16.0a0+git1a2b3c4", True),
+        ("2.17.0.dev20270101+cpu", True),
+        ("3.0.0", True),
+    ],
+)
+def test_a_store_names_libuv_only_to_a_torch_with_another_backend(
+    monkeypatch, version, libuv_only
+):
+    """The stage's store server and the ranks' clients pass ``use_libuv``
+    to a torch that has another backend, and none to one that has only
+    libuv (2.16 on), which ignores it and warns.
+
+    Regression: found as torch 2.16 reached the lock: the clients always
+    passed ``use_libuv=False``, which torch 2.16 answers with a
+    FutureWarning, once in each process that ran a HydraDDP or HydraFSDP
+    stage."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import torch
+
+    import mushin.lightning.launchers as L
+
+    monkeypatch.setattr(torch, "__version__", version)
+    assert L._libuv_only() is libuv_only
+    calls = []
+    monkeypatch.setattr(L, "_bind_store_port", lambda port: _FakeSocket())
+    monkeypatch.setattr(
+        L.distributed, "TCPStore", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    environment = SimpleNamespace(main_address="127.0.0.1", main_port=29500)
+    L._store_client(environment, timedelta(seconds=1))
+    L._serve_store(29500)
+    client, server = calls
+    assert ("use_libuv" in client) is not libuv_only
+    assert ("use_libuv" in server) is not libuv_only
+    assert server["master_listen_fd"] == _FakeSocket.FD
+
+
+class _FakeSocket:
+    """What `_serve_store` takes from `_bind_store_port`: a listening
+    socket, whose descriptor it hands to the store's server."""
+
+    FD = 4242
+
+    def detach(self):
+        return self.FD
 
 
 def test_setup_environment_noop_when_distributed_uninitialized():
