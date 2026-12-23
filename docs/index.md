@@ -18,9 +18,9 @@ rows in a dashboard you have to export.
       recomputing finished cells. See [resilience](guides/resilience.md).
     - **Laptop → cluster, one code path:** out-of-process launchers
       (`launcher="joblib"` / submitit) and multi-GPU / multi-node training
-      (`HydraDDP` / `HydraFSDP`, GPU packing). These were validated on real
-      cluster hardware with mushin 0.7.0; mushin's own SLURM launcher, used since
-      0.20.0, has not yet run on a cluster
+      (`HydraDDP` / `HydraFSDP`, GPU packing). CI runs the SLURM launcher and
+      `HydraDDP` on real SLURM clusters, without GPUs; the last run on GPU nodes
+      was with mushin 0.7.0
       ([#419](https://github.com/martinez-hub/mushin/issues/419)).
       See [multi-node training](guides/multinode.md).
     - **Lean core, opt-in eval:** the evaluation layer (`compare`, the batteries,

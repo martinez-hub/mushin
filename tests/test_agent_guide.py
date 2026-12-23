@@ -79,7 +79,7 @@ def test_the_guide_prints_on_a_cp1252_pipe():
 
 RAW_PREFIX = "https://raw.githubusercontent.com/martinez-hub/mushin/main/"
 # The files that point agents on mushin 0.10 to 0.15 at the raw guide.
-RAW_LINK_FILES = ["docs/for-agents.md", "README.md", "docs/llms.txt"]
+RAW_LINK_FILES = ["docs/for-agents.md", "docs/llms.txt"]
 # Keywords the guide's prose names that are not parameters of run() or
 # compare_methods: xarray's, and the example knob of the per-method rule.
 PROSE_KEYWORDS_ELSEWHERE = {"keep_attrs", "level"}

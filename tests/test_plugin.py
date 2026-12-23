@@ -50,7 +50,12 @@ def test_marketplace_and_plugin_manifests_agree():
     assert entry["source"].startswith("./") and ".." not in entry["source"]
     assert (REPO / entry["source"]).resolve() == PLUGIN_DIR
     assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", plugin["name"])
-    assert plugin["description"] and plugin["version"]
+    assert plugin["description"]
+    # A version in either manifest pins everyone who installed the plugin to
+    # their copy until it changes, however many commits edit the skill; with
+    # none, Claude Code takes the commit as the version, so each edit reaches
+    # them (code.claude.com/docs/en/plugins/loading, "Versions and updates").
+    assert "version" not in plugin and "version" not in entry
 
 
 def test_skill_prints_the_installed_guide_and_nothing_else():
@@ -96,9 +101,9 @@ def test_docs_install_commands_name_the_manifests():
     # the README names the version it needs and points at the two-step page.
     one_step = f"/plugin install {plugin['name']} --marketplace {source}"
     readme = README.read_text(encoding="utf-8")
-    # The README's Claude Code paragraph only: the page link above it predates
-    # this plugin and would satisfy a whole-file check.
-    paragraph = readme[readme.index("/mushin:guide") : readme.index("## What else")]
+    # The README's section on agents only, from the skill's name to the next
+    # heading: a docs link elsewhere would satisfy a whole-file check.
+    paragraph = readme[readme.index("/mushin:guide") :].split("\n## ", 1)[0]
     assert one_step in docs and one_step in paragraph
     assert "2.1.275" in docs and "2.1.275" in paragraph
     assert "for-agents/" in paragraph
