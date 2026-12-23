@@ -109,25 +109,36 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.12", "3.13"]
-        include:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        # All supported, advertised versions: every leg blocks.
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        exclude:
           # macOS (Apple Silicon): researchers' most common dev platform, and its
-          # arm64 wheels are exercised nowhere else. Legs on the oldest (3.11)
-          # and a recent (3.13) Python, plus 3.14 and 3.15 below. Intel macOS is
-          # not supported (no x86_64 macOS torch wheels after 2.2).
-          - { os: macos-latest, python-version: "3.11" }
-          - { os: macos-latest, python-version: "3.13" }
-          # 3.14 and 3.15 are supported, advertised versions: these legs block
-          # like any other.
-          - { os: ubuntu-latest, python-version: "3.14" }
-          - { os: windows-latest, python-version: "3.14" }
-          - { os: macos-latest, python-version: "3.14" }
+          # arm64 wheels are exercised nowhere else. But GitHub is short of
+          # macOS runners, and a leg that gets none is cancelled: with four legs
+          # on each PR and four more on its merge, main went red four times on
+          # 2026-12-22 with no test failing, and #615 waited all day. So a PR runs
+          # macOS on the newest Python and the push to main that merges it on
+          # the oldest, one leg each. A manual run has all but 3.12. Of the 13
+          # runs from 2026-11-20 on that failed on macOS alone, none failed for
+          # its Python: each hit a race on whichever leg was unlucky. Intel
+          # macOS is not supported (no x86_64 macOS torch wheels after 2.2).
+          #
+          # These are excludes, not a condition on `include`, because GitHub
+          # applies `exclude` first: it cannot drop an included leg.
+          - { os: "${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}", python-version: "3.11" }
+          - { os: macos-latest, python-version: "3.12" }
+          - { os: "${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}", python-version: "3.13" }
+          - { os: "${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}", python-version: "3.14" }
+          - { os: "${{ github.event_name == 'push' && 'macos-latest' || 'none' }}", python-version: "3.15" }
+          # Included below instead, with its order.
+          - { os: ubuntu-latest, python-version: "3.15" }
+        include:
           # This leg runs the suite in a shuffled order (the "Choose the test
-          # order" step); every other leg keeps the fixed one.
+          # order" step); every other leg keeps the fixed one. It is excluded
+          # above because GitHub leaves a key that `include` adds to a leg the
+          # matrix has out of the job's name, which should say `shuffled`.
           - { os: ubuntu-latest, python-version: "3.15", order: shuffled }
-          - { os: windows-latest, python-version: "3.15" }
-          - { os: macos-latest, python-version: "3.15" }
 
     steps:
       - uses: actions/checkout@v7
