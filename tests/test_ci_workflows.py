@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -339,6 +340,70 @@ def test_every_test_leg_fails_where_pyyaml_lacks_libyaml():
     assert without.returncode != 0
 
 
+def _test_legs(event: str) -> dict[tuple[str, str], str | None]:
+    """The legs ci.yml's test matrix has in a run ``event`` triggers, as
+    ``{(os, python-version): order}``, by GitHub's rules: each `exclude` entry
+    drops the combination it matches, then each `include` entry adds a leg.
+    (One that matched a combination would only add its other keys to it, and
+    GitHub would leave those out of the job's name.)"""
+    matrix = _workflow("ci.yml")["jobs"]["test"]["strategy"]["matrix"]
+    assert set(matrix) == {"os", "python-version", "exclude", "include"}
+
+    def value(text: str) -> str:
+        """``text`` with the one expression form the matrix uses evaluated."""
+        if "${{" not in text:
+            return text
+        match = re.fullmatch(
+            r"\$\{\{ github\.event_name ([!=]=) '(\w+)'"
+            r" && '([^']+)' \|\| '([^']+)' \}\}",
+            text,
+        )
+        assert match, f"an expression this test cannot evaluate: {text}"
+        operator, name, then, otherwise = match.groups()
+        return then if (event == name) == (operator == "==") else otherwise
+
+    legs = dict.fromkeys(itertools.product(matrix["os"], matrix["python-version"]))
+    for entry in matrix["exclude"]:
+        assert set(entry) == {"os", "python-version"}
+        legs.pop((value(entry["os"]), value(entry["python-version"])), None)
+    for entry in matrix["include"]:
+        leg = entry["os"], entry["python-version"]
+        assert leg not in legs, f"{leg} would lose `order` from its job's name"
+        legs[leg] = entry.get("order")
+    return legs
+
+
+@pytest.mark.parametrize(
+    ("event", "macos"),
+    [
+        ("pull_request", {"3.15"}),
+        ("push", {"3.11"}),
+        ("workflow_dispatch", {"3.11", "3.13", "3.14", "3.15"}),
+    ],
+)
+def test_a_pr_and_its_merge_each_run_macos_on_one_python(event, macos):
+    """GitHub is short of macOS runners, and a leg that gets none fails the
+    run with no test failing. A PR ran macOS on four Pythons and its merge on
+    the same four. Each now runs one, the PR the newest Python and the merge
+    the oldest; a manual run has all four. Linux and Windows run every
+    supported Python every time."""
+    every = {"3.11", "3.12", "3.13", "3.14", "3.15"}
+    legs = _test_legs(event)
+    ran = {os_: {py for o, py in legs if o == os_} for os_, _ in legs}
+    assert ran == {
+        "ubuntu-latest": every,
+        "windows-latest": every,
+        "macos-latest": macos,
+    }
+    assert [leg for leg, order in legs.items() if order] == [("ubuntu-latest", "3.15")]
+
+
+def test_a_push_runs_ci_only_on_main():
+    """What makes "push" above mean a merge, whose PR ran macOS too."""
+    # YAML 1.1 reads the key `on` as true.
+    assert _workflow("ci.yml")[True]["push"] == {"branches": ["main"]}
+
+
 def _macos_lookup_check() -> str:
     steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
     [step] = [
@@ -356,8 +421,7 @@ def test_macos_legs_run_on_uvs_own_python_and_check_it():
     a leg on it. Every macOS leg runs on uv's own Python instead, set before
     the environment is made, and checks the Python it got before the suite."""
     job = _workflow("ci.yml")["jobs"]["test"]
-    legs = job["strategy"]["matrix"]["include"]
-    assert any(leg["os"] == "macos-latest" for leg in legs)
+    assert "macos-latest" in job["strategy"]["matrix"]["os"]
     steps = job["steps"]
     names = [s.get("name") for s in steps]
     use = steps[names.index("Use uv's own Python")]
