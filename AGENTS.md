@@ -51,8 +51,9 @@ CI runs the suite on one pytest-xdist worker per logical CPU (`-n logical`;
 add it locally to match), except in one Linux leg that runs it serially in an
 order shuffled within each module (pytest-random-order, seeded from the
 commit). GitHub's macOS runners are scarce, so a PR runs macOS only on the
-newest Python and a push to `main` only on the oldest; a manual run of the CI
-workflow has four. The nightly workflow (`.github/workflows/nightly.yml`)
+newest Python and a push to `main` not at all; `.github/workflows/macos.yml`
+runs it there on the oldest once a day, and a manual run of the CI workflow has
+four. The nightly workflow (`.github/workflows/nightly.yml`)
 shuffles across modules and runs the `nightly` Hypothesis profile. A shuffled
 failure comes with the command that reproduces it, in the leg's notice or the
 nightly issue. Run that command whole: one file alone runs in another order,

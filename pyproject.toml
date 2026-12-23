@@ -22,8 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    # 3.14 and 3.15 are classified because their CI legs (linux/windows/
-    # macos-arm64) run and block a merge like every other leg.
+    # 3.14 and 3.15 are classified because their CI legs (linux and windows,
+    # and macos-arm64 for 3.15) run and block a merge like every other leg.
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "License :: OSI Approved :: MIT License",
