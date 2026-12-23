@@ -50,7 +50,12 @@ def test_marketplace_and_plugin_manifests_agree():
     assert entry["source"].startswith("./") and ".." not in entry["source"]
     assert (REPO / entry["source"]).resolve() == PLUGIN_DIR
     assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", plugin["name"])
-    assert plugin["description"] and plugin["version"]
+    assert plugin["description"]
+    # A version in either manifest pins everyone who installed the plugin to
+    # their copy until it changes, however many commits edit the skill; with
+    # none, Claude Code takes the commit as the version, so each edit reaches
+    # them (code.claude.com/docs/en/plugins/loading, "Versions and updates").
+    assert "version" not in plugin and "version" not in entry
 
 
 def test_skill_prints_the_installed_guide_and_nothing_else():
