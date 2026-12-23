@@ -1,0 +1,110 @@
+name: macOS
+
+# The suite on macOS with the oldest supported Python, once a day on main. A
+# PR runs it on macOS with the newest (ci.yml's `test` job), and nothing else
+# runs it on the oldest.
+#
+# Not part of CI: GitHub is short of macOS runners, and a job that gets none
+# is cancelled after 15 minutes. While each push to main had a macOS leg, that
+# turned main red with no test failing. It is not a job of nightly.yml either,
+# where it would leave a night whose jobs all passed marked cancelled.
+#
+# A failure files an issue, like latest-deps.yml's. A job that got no runner
+# runs no step, so it files nothing and closes nothing, and the next day's run
+# tries again. A label GitHub no longer serves would not go unseen: the PRs'
+# leg waits on the same one, and blocks.
+on:
+  schedule:
+    - cron: "47 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write          # to create its label and file, update or close its issue
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: test (macos-latest, 3.11)
+    runs-on: macos-latest
+    # The setup, sync, checks and tests are those of ci.yml's macOS legs, whose
+    # comments say why each is there (tests/test_ci_workflows.py keeps them
+    # the same).
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Use uv's own Python
+        run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
+      - name: Sync environment (Python 3.11)
+        run: uv sync --extra eval --extra lightning --extra detection --extra image --extra audio --python 3.11
+      - name: Show resolved environment
+        run: uv pip list
+      - name: Check that PyYAML has libyaml
+        run: uv run --no-sync python -c "import sys, yaml; sys.exit(0 if yaml.__with_libyaml__ else 'PyYAML was built without libyaml')"
+      - name: Check that the Python looks names up at once
+        run: uv run --no-sync python scripts/check_name_lookups.py
+      # The leg takes 15 to 45 minutes. The timeout is the step's, not the
+      # job's, so that a suite that hangs still files its issue below.
+      - name: Run tests
+        timeout-minutes: 120
+        run: uv run --extra eval --extra lightning --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
+
+      # A scheduled job whose failure only appears in the Actions tab is a job
+      # nobody reads. The open issue is reused, not duplicated each day.
+      - name: Report a failure as an issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: macos-daily
+          TITLE: The suite fails on macOS with Python 3.11
+        run: |
+          gh label create "$LABEL" --force --color B60205 --description "$TITLE"
+          existing=$(gh issue list --state open --label "$LABEL" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Failed again at $GITHUB_SHA: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --label "$LABEL" --body "$(printf '%s\n' \
+              "The scheduled \`macOS\` run failed at $GITHUB_SHA: $RUN_URL" "" \
+              "A PR runs the suite on macOS with Python 3.15 only, so a failure of macOS with 3.11 shows here first." "" \
+              "Triage:" \
+              "1. Read the failing step's log. A failure of the setup or the sync (a download, the runner) is transient if a re-run passes." \
+              "2. For a failing test, look at what merged since the last run that passed. To run macOS on a branch with the fix, dispatch the \`CI\` workflow on it, which has a 3.11 leg." "" \
+              "This issue is reused while it stays open, and closed by the next run that passes.")"
+          fi
+
+      # As in latest-deps.yml, a run that passes closes the issue.
+      - name: Close the issue a passing run answers
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LABEL: macos-daily
+          TITLE: The suite fails on macOS with Python 3.11
+          PASSED: The suite passed on macOS with Python 3.11
+        run: |
+          # On the default branch only: a run dispatched from a branch
+          # says nothing about it. Only this workflow's own issue: its
+          # label, its title and the bot as author, so an issue a person
+          # filed under the same label stays open.
+          default=$(gh api "repos/$GH_REPO" --jq .default_branch)
+          if [ "$GITHUB_REF_NAME" != "$default" ]; then
+            echo "Ran on $GITHUB_REF_NAME, not $default: no issue closed."
+            exit 0
+          fi
+          open=$(gh api "repos/$GH_REPO/issues?state=open&labels=$LABEL&per_page=100" \
+            --jq '.[] | select(.pull_request | not) | [.number, .user.login, .title] | @tsv')
+          while IFS=$'\t' read -r n author title; do
+            [ "$author" = "github-actions[bot]" ] && [ "$title" = "$TITLE" ] || continue
+            gh issue close "$n" --reason completed --comment "$(printf '%s\n' \
+              "$PASSED: $RUN_URL" "" \
+              "Closed by this run. A later failure opens a new issue.")"
+          done <<< "$open"

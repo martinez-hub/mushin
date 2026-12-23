@@ -377,41 +377,79 @@ def _test_legs(event: str) -> dict[tuple[str, str], str | None]:
     ("event", "macos"),
     [
         ("pull_request", {"3.15"}),
-        ("push", {"3.11"}),
+        ("push", set()),
         ("workflow_dispatch", {"3.11", "3.13", "3.14", "3.15"}),
     ],
 )
-def test_a_pr_and_its_merge_each_run_macos_on_one_python(event, macos):
+def test_macos_runs_on_one_python_in_a_pr_and_not_on_its_merge(event, macos):
     """GitHub is short of macOS runners, and a leg that gets none fails the
-    run with no test failing. A PR ran macOS on four Pythons and its merge on
-    the same four. Each now runs one, the PR the newest Python and the merge
-    the oldest; a manual run has all four. Linux and Windows run every
-    supported Python every time."""
+    run with no test failing: a merge that had such a leg turned main red. The
+    PR runs the newest Python and blocks on it, macos.yml the oldest daily,
+    and a manual run has four. Linux and Windows run every supported Python
+    every time."""
     every = {"3.11", "3.12", "3.13", "3.14", "3.15"}
     legs = _test_legs(event)
-    ran = {os_: {py for o, py in legs if o == os_} for os_, _ in legs}
-    assert ran == {
-        "ubuntu-latest": every,
-        "windows-latest": every,
-        "macos-latest": macos,
+    assert {os_ for os_, _ in legs} <= {
+        "ubuntu-latest",
+        "windows-latest",
+        "macos-latest",
     }
+    assert {py for os_, py in legs if os_ == "ubuntu-latest"} == every
+    assert {py for os_, py in legs if os_ == "windows-latest"} == every
+    assert {py for os_, py in legs if os_ == "macos-latest"} == macos
     assert [leg for leg, order in legs.items() if order] == [("ubuntu-latest", "3.15")]
 
 
 def test_a_push_runs_ci_only_on_main():
-    """What makes "push" above mean a merge, whose PR ran macOS too."""
+    """What makes "push" above mean a merge, whose PR ran macOS."""
     # YAML 1.1 reads the key `on` as true.
     assert _workflow("ci.yml")[True]["push"] == {"branches": ["main"]}
 
 
-def _macos_lookup_check() -> str:
-    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
-    [step] = [
-        s
-        for s in steps
-        if s.get("name") == "Check that the Python looks names up at once"
+def test_macos_runs_daily_on_the_oldest_python_apart_from_ci():
+    """In a workflow of its own, which no push or PR triggers: main's CI badge
+    is ci.yml's, and a job no runner took leaves its whole run cancelled."""
+    macos = _workflow("macos.yml")
+    # YAML 1.1 reads the key `on` as true.
+    assert set(macos[True]) == {"schedule", "workflow_dispatch"}
+    [schedule] = macos[True]["schedule"]
+    minute, hour, *days = schedule["cron"].split()
+    assert minute.isdigit() and hour.isdigit() and days == ["*", "*", "*"]
+    [job] = macos["jobs"].values()
+    assert job["runs-on"] == "macos-latest"
+    # What a hang leaves time to report is the step's timeout, not the job's.
+    assert "timeout-minutes" not in job
+    assert _step(job["steps"], name="Run tests")["timeout-minutes"] < 360
+
+
+def test_the_daily_macos_job_runs_what_a_macos_ci_leg_does():
+    """Its steps, up to the ones that file and close its issue, are those of
+    ci.yml's `test` job for a macOS leg on the oldest supported Python."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    oldest = project["requires-python"].removeprefix(">=")
+
+    def on_this_leg(step: dict) -> dict:
+        kept = {k: v for k, v in step.items() if k not in ("if", "timeout-minutes")}
+        for key in kept.keys() & {"name", "run"}:
+            kept[key] = (
+                kept[key]
+                .replace("${{ matrix.python-version }}", oldest)
+                .replace("${{ steps.order.outputs.args }}", "-n logical")
+            )
+        return kept
+
+    ci = [
+        on_this_leg(s)
+        for s in _workflow("ci.yml")["jobs"]["test"]["steps"]
+        if s.get("name") != "Choose the test order"
     ]
-    return step["run"].split("<<'EOF'\n", 1)[1].rsplit("\nEOF", 1)[0]
+    daily = _workflow("macos.yml")["jobs"]["test"]["steps"]
+    assert [on_this_leg(s) for s in daily[: len(ci)]] == ci
+    assert [s["if"] for s in daily[len(ci) :]] == ["failure()", "success()"]
+    assert not any("if" in s or "continue-on-error" in s for s in daily[: len(ci)])
+
+
+_LOOKUP_CHECK = "scripts/check_name_lookups.py"
 
 
 def test_macos_legs_run_on_uvs_own_python_and_check_it():
@@ -435,7 +473,7 @@ def test_macos_legs_run_on_uvs_own_python_and_check_it():
     assert names.index(check["name"]) < names.index("Run tests")
     # The check runs the synced environment's Python, the one the suite runs
     # on, not the runner's python3.
-    assert check["run"].startswith("uv run --no-sync python - <<'EOF'\n")
+    assert check["run"] == f"uv run --no-sync python {_LOOKUP_CHECK}"
     assert not any("continue-on-error" in s for s in (use, check))
 
 
@@ -458,7 +496,7 @@ def test_the_macos_lookup_check_fails_a_slow_lookup(clock, fails_on):
         "time.monotonic = lambda: next(_clock)\n"
     )
     run = subprocess.run(
-        [sys.executable, "-c", stand_in + _macos_lookup_check()],
+        [sys.executable, "-c", stand_in + (ROOT / _LOOKUP_CHECK).read_text("utf-8")],
         capture_output=True,
         text=True,
     )
@@ -745,6 +783,7 @@ _FILERS = {
     "latest-deps.yml": "latest",
     "advisories.yml": "audit",
     "link-check.yml": "links",
+    "macos.yml": "test",
 }
 
 

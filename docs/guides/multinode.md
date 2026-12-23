@@ -174,10 +174,10 @@ Two multi-rank cautions:
 
 ## Runbook (manual check)
 
-On every CI run (Linux, macOS and Windows), `HydraDDP` trains a two-cell sweep
-on two CPU ranks of one node (each cell completes, `MetricsCallback` writes
-once, from rank 0, and the sweep reloads), which covers the single-node
-launch. On every change to the code, CI also starts a SLURM cluster of two
+On every pull request that changes the code, `HydraDDP` trains a two-cell sweep
+on two CPU ranks of one node on Linux, macOS and Windows (each cell completes,
+`MetricsCallback` writes once, from rank 0, and the sweep reloads), which
+covers the single-node launch. On every change to the code, CI also starts a SLURM cluster of two
 compute nodes in Docker and trains a sweep there whose cells each run one CPU
 rank on each node, over gloo: each cell fits, then tests in the process group
 the fit formed, its record names rank 0's node, `MetricsCallback` writes once,
