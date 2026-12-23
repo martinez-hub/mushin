@@ -353,11 +353,14 @@ def _test_legs(event: str) -> dict[tuple[str, str], str | None]:
         """``text`` with the one expression form the matrix uses evaluated."""
         if "${{" not in text:
             return text
-        form = r"\$\{\{ github\.event_name == '(\w+)' && '([^']+)' \|\| '([^']+)' \}\}"
-        match = re.fullmatch(form, text)
+        match = re.fullmatch(
+            r"\$\{\{ github\.event_name ([!=]=) '(\w+)'"
+            r" && '([^']+)' \|\| '([^']+)' \}\}",
+            text,
+        )
         assert match, f"an expression this test cannot evaluate: {text}"
-        when, then, otherwise = match.groups()
-        return then if event == when else otherwise
+        operator, name, then, otherwise = match.groups()
+        return then if (event == name) == (operator == "==") else otherwise
 
     legs = dict.fromkeys(itertools.product(matrix["os"], matrix["python-version"]))
     for entry in matrix["exclude"]:
@@ -373,16 +376,17 @@ def _test_legs(event: str) -> dict[tuple[str, str], str | None]:
 @pytest.mark.parametrize(
     ("event", "macos"),
     [
-        ("pull_request", {"3.11", "3.13", "3.14", "3.15"}),
+        ("pull_request", {"3.15"}),
+        ("push", {"3.11"}),
         ("workflow_dispatch", {"3.11", "3.13", "3.14", "3.15"}),
-        ("push", {"3.15"}),
     ],
 )
-def test_a_push_to_main_runs_macos_once_and_a_pr_runs_every_leg(event, macos):
-    """A merge repeated its PR's four macOS legs, and the ones GitHub had no
-    runner for turned main red with no test failing. A push now runs macOS on
-    the newest Python alone. A PR, where a break must show, still runs all
-    four, and Linux and Windows run every supported Python either way."""
+def test_a_pr_and_its_merge_each_run_macos_on_one_python(event, macos):
+    """GitHub is short of macOS runners, and a leg that gets none fails the
+    run with no test failing. A PR ran macOS on four Pythons and its merge on
+    the same four. Each now runs one, the PR the newest Python and the merge
+    the oldest; a manual run has all four. Linux and Windows run every
+    supported Python every time."""
     every = {"3.11", "3.12", "3.13", "3.14", "3.15"}
     legs = _test_legs(event)
     ran = {os_: {py for o, py in legs if o == os_} for os_, _ in legs}
@@ -391,12 +395,11 @@ def test_a_push_to_main_runs_macos_once_and_a_pr_runs_every_leg(event, macos):
         "windows-latest": every,
         "macos-latest": macos,
     }
-    assert _newest_python() in macos
     assert [leg for leg, order in legs.items() if order] == [("ubuntu-latest", "3.15")]
 
 
 def test_a_push_runs_ci_only_on_main():
-    """What makes "a push" above mean a merge, whose PR ran every leg."""
+    """What makes "push" above mean a merge, whose PR ran macOS too."""
     # YAML 1.1 reads the key `on` as true.
     assert _workflow("ci.yml")[True]["push"] == {"branches": ["main"]}
 
