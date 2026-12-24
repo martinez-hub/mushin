@@ -22,8 +22,6 @@ importing hydra-zen. `run()` still takes hydra-zen's, as mushin's, with a
 
 ::: mushin.workflows.MultiRunMetricsWorkflow
 
-::: mushin.workflows.RobustnessCurve
-
 ::: mushin.workflows.ConfigValidationError
 
 ## Running on SLURM

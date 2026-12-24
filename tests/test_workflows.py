@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import hypothesis.strategies as st
-import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch as tr
@@ -26,7 +25,6 @@ from mushin.workflows import (
     BaseWorkflow,
     ConfigValidationError,
     MultiRunMetricsWorkflow,
-    RobustnessCurve,
     hydra_list,
 )
 
@@ -52,7 +50,7 @@ class MyWorkflow(BaseWorkflow):
 
 
 def create_workflow(as_array=False):
-    class LocalRobustness(RobustnessCurve):
+    class Curve(MultiRunMetricsWorkflow):
         @staticmethod
         def task(epsilon):
             val = 100 - epsilon**2
@@ -64,10 +62,10 @@ def create_workflow(as_array=False):
             tr.save(result, "test_metrics.pt")
             return result
 
-    return LocalRobustness
+    return Curve
 
 
-def test_robustnesscurve_raises_notimplemented():
+def test_base_workflow_raises_notimplemented():
     task = MyWorkflow()
 
     with pytest.raises(NotImplementedError):
@@ -78,13 +76,13 @@ def test_robustnesscurve_raises_notimplemented():
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_robustnesscurve_validate():
-    LocalRobustness = create_workflow()
+def test_workflow_validate():
+    Curve = create_workflow()
 
-    task = LocalRobustness(make_config(epsilon=0))
+    task = Curve(make_config(epsilon=0))
     task.validate()
 
-    task = LocalRobustness()
+    task = Curve()
     with pytest.raises(ConfigValidationError):
         task.validate()
 
@@ -94,11 +92,11 @@ def test_robustnesscurve_validate():
     "config", [None, make_config(epsilon=0), make_config(epsilon=None)]
 )
 @pytest.mark.parametrize("as_array", [True, False])
-def test_robustnesscurve_run(config, as_array):
+def test_workflow_run(config, as_array):
     epsilon = [0, 1, 2, 3.0]
-    LocalRobustness = create_workflow(as_array)
-    task = LocalRobustness(config)
-    task.run(epsilon=epsilon)
+    Curve = create_workflow(as_array)
+    task = Curve(config)
+    task.run(epsilon=multirun(epsilon))
 
     assert "result" in task.metrics
     assert len(task.metrics["result"]) == len(epsilon)
@@ -110,15 +108,16 @@ def test_robustnesscurve_run(config, as_array):
     assert isinstance(extracted_epsilon, Sequence)
     assert len(extracted_epsilon) == len(epsilon)
 
-    # will raise if not set correctly
-    task.plot("result")
+    result = task.to_xarray()["result"]
+    assert result["epsilon"].values.tolist() == epsilon
+    assert result.values.ravel().tolist() == [100, 99, 96, 91]
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_robustnesscurve_working_dir():
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
-    task.run(epsilon="0,1,2,3", working_dir="test_dir")
+def test_workflow_working_dir():
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
+    task.run(epsilon=multirun([0, 1, 2, 3]), working_dir="test_dir")
 
     assert str(task.working_dir).endswith("test_dir")
     assert Path("test_dir").exists()
@@ -128,19 +127,19 @@ def test_robustnesscurve_working_dir():
 @pytest.mark.parametrize(
     "sweeper,launcher", [(None, None), (None, "basic"), ("basic", None)]
 )
-def test_robustnesscurve_hydra(sweeper, launcher):
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
-    task.run(epsilon=[0, 1, 2, 3], sweeper=sweeper, launcher=launcher)
+def test_workflow_hydra(sweeper, launcher):
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
+    task.run(epsilon=multirun([0, 1, 2, 3]), sweeper=sweeper, launcher=launcher)
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_robustnesscurve_override():
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
+def test_workflow_override():
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
 
     overrides = ["hydra.sweep.dir=test_sweep_dir"]
-    task.run(epsilon=[0, 1, 2, 3], overrides=overrides)
+    task.run(epsilon=multirun([0, 1, 2, 3]), overrides=overrides)
     assert Path("test_sweep_dir").exists()
 
     # make sure overrides is not modified
@@ -150,10 +149,10 @@ def test_robustnesscurve_override():
 @pytest.mark.usefixtures("cleandir")
 @settings(deadline=None, max_examples=10)
 @given(epsilon=epsilons)
-def test_robustnesscurve_to_data(epsilon):
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
-    task.run(epsilon=epsilon)
+def test_workflow_to_data(epsilon):
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
+    task.run(epsilon=multirun(epsilon))
 
     xd = task.to_xarray(non_multirun_params_as_singleton_dims=True)
 
@@ -162,14 +161,14 @@ def test_robustnesscurve_to_data(epsilon):
 
 
 @pytest.mark.usefixtures("cleandir")
-def test_robustnesscurve_load_from_dir():
-    LocalRobustness = create_workflow()
-    task = LocalRobustness()
-    task.run(epsilon=[0, 1, 2, 3], working_dir="test_dir")
+def test_workflow_load_from_dir():
+    Curve = create_workflow()
+    task = Curve()
+    task.run(epsilon=multirun([0, 1, 2, 3]), working_dir="test_dir")
 
     working_dir = "test_dir"
-    LocalRobustness = create_workflow()
-    load_task = LocalRobustness()
+    Curve = create_workflow()
+    load_task = Curve()
     load_task.load_from_dir(working_dir, "test_metrics.pt")
 
     for k, v in task.multirun_task_overrides.items():
@@ -186,39 +185,41 @@ def test_robustnesscurve_load_from_dir():
 
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.parametrize("fake_param_string", [True, False])
-def test_robustnesscurve_extra_param(fake_param_string: bool):
+def test_workflow_extra_param(fake_param_string: bool):
     class BadVal:
         pass
 
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
 
     if fake_param_string:
-        task.run(epsilon=[0, 1, 2, 3], fake_param="some_value")
+        task.run(epsilon=multirun([0, 1, 2, 3]), fake_param="some_value")
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=BadVal)
+            task.run(epsilon=multirun([0, 1, 2, 3]), fake_param=BadVal)
         return
 
     assert "fake_param" in task.multirun_task_overrides
     assert task.multirun_task_overrides["fake_param"] == "some_value"
-    task.plot("result", group="fake_param", non_multirun_params_as_singleton_dims=True)
+    ds = task.to_xarray(non_multirun_params_as_singleton_dims=True)
+    assert dict(ds.sizes) == {"epsilon": 4, "fake_param": 1}
+    assert ds["fake_param"].values.tolist() == ["some_value"]
 
 
 @pytest.mark.usefixtures("cleandir")
 @pytest.mark.parametrize("fake_param_string", [True, False])
-def test_robustnesscurve_extra_param_multirun(fake_param_string: bool):
-    LocalRobustness = create_workflow()
-    task = LocalRobustness(make_config(epsilon=0))
+def test_workflow_extra_param_multirun(fake_param_string: bool):
+    Curve = create_workflow()
+    task = Curve(make_config(epsilon=0))
 
     if fake_param_string:
         # An extra sweep axis is declared explicitly with multirun (a bare
         # string like "1,2" is now a fixed literal value, not an auto-sweep).
-        task.run(epsilon=[0, 1, 2, 3], fake_param=multirun([1, 2]))
-        task.plot("result")
+        task.run(epsilon=multirun([0, 1, 2, 3]), fake_param=multirun([1, 2]))
+        assert dict(task.to_xarray().sizes) == {"epsilon": 4, "fake_param": 2}
     else:
         with pytest.raises(TypeError):
-            task.run(epsilon=[0, 1, 2, 3], fake_param=[1, 2])
+            task.run(epsilon=multirun([0, 1, 2, 3]), fake_param=[1, 2])
         return
 
     multirun_task_overrides = task.multirun_task_overrides
@@ -229,17 +230,7 @@ def test_robustnesscurve_extra_param_multirun(fake_param_string: bool):
     assert len(extracted_fake_param) == 2
 
 
-@pytest.mark.usefixtures("cleandir")
-@pytest.mark.parametrize("ax", [None, plt.subplots()[1]])
-def test_robustnesscurve_plot_save(ax):
-    LocalRobustness = create_workflow()
-    task = LocalRobustness()
-    task.run(epsilon=[0, 1, 2, 3])
-    task.plot("result", save_filename="test_save.png", ax=ax)
-    assert Path("test_save.png").exists()
-
-
-class MultiDimMetrics(RobustnessCurve):
+class MultiDimMetrics(MultiRunMetricsWorkflow):
     # returns     "images" -> shape-(4, 1)
     #         "accuracies" -> scalar
     @staticmethod
@@ -257,7 +248,7 @@ class MultiDimMetrics(RobustnessCurve):
 @pytest.mark.parametrize("bar", [multirun(["a", "b"]), multirun(["[a,b]", "[c,d]"])])
 def test_robustness_with_multidim_metrics(foo, foo_expected, bar):
     wf = MultiDimMetrics()
-    wf.run(epsilon=[1.0, 3.0, 2.0], foo=foo, bar=bar)
+    wf.run(foo=foo, bar=bar, epsilon=multirun([1.0, 3.0, 2.0]))
     xarray = wf.to_xarray()
     assert list(xarray.data_vars.keys()) == ["images", "accuracies"]
     assert list(xarray.coords.keys()) == [
@@ -335,7 +326,7 @@ def test_robustness_with_multidim_metrics_with_iteration(as_tensor: bool):
 @pytest.mark.usefixtures("cleandir")
 def test_xarray_from_loaded_workflow():
     wf = MultiDimMetrics()
-    wf.run(epsilon=[1.0, 3.0, 2.0], foo="val", bar=multirun(["a", "b"]))
+    wf.run(foo="val", bar=multirun(["a", "b"]), epsilon=multirun([1.0, 3.0, 2.0]))
     xarray1 = wf.to_xarray()
 
     wf2 = MultiDimMetrics().load_from_dir(wf.working_dir, "test_metrics.pt")
@@ -361,7 +352,7 @@ def test_return_not_list_jobreturn():
     assert wf.jobs == dict(hi=1)
 
 
-class FirstMultiRun(RobustnessCurve):
+class FirstMultiRun(MultiRunMetricsWorkflow):
     # returns     "images" -> shape-(4, 1)
     #         "accuracies" -> scalar
     @staticmethod
@@ -393,9 +384,9 @@ def test_multirun_over_jobdir(load_from_working_dir):
     # their metrics and re-returning them
     wf = FirstMultiRun()
     wf.run(
-        epsilon=multirun([1.0, 2.0, 3.0]),
         acc=multirun([1, 2]),
         list_vals=multirun([[0, 1]]),  # ensure that multiruns over lists work
+        epsilon=multirun([1.0, 2.0, 3.0]),
         working_dir="first",
     )
 
@@ -966,22 +957,17 @@ def test_target_dirs_of_a_sweep_holding_none_label_job_dir_with_it(tmp_path):
         assert "lr" not in ds.coords  # each dir has it alike
 
 
-class _Curve(RobustnessCurve):
+class _Curve(MultiRunMetricsWorkflow):
     @staticmethod
     def task(epsilon, job_dir=None, width=1, depth=0):
         return dict(acc=np.array([1.0 - epsilon, 2.0]))
 
 
 @pytest.mark.parametrize("targets", [False, True])
-def test_robustness_curve_puts_epsilon_after_its_other_parameters(tmp_path, targets):
-    """As `RobustnessCurve.run` says: `epsilon` is the trailing dim of the
-    sweep's parameters, swept by keyword or by a raw override, and the
-    `job_dir` dim `target_job_dirs` adds comes after it, as it does in the
-    `MultiRunMetricsWorkflow` sweep that replaces the class; a metric's
-    own dims come last.
-
-    Regression: found in an audit of the dataset's dims. The comment said
-    epsilon is the trailing dim, which `job_dir` is with `target_job_dirs`."""
+def test_the_datasets_dims_follow_the_order_swept(tmp_path, targets):
+    """A raw override's dim comes first, then the keyword ones as `run()` was
+    given them, then the `job_dir` dim `target_job_dirs` adds; a metric's own
+    dims come last."""
     kwargs = {}
     if targets:
         train = _Checkpoint()
@@ -989,8 +975,8 @@ def test_robustness_curve_puts_epsilon_after_its_other_parameters(tmp_path, targ
         kwargs["target_job_dirs"] = train.multirun_working_dirs
     curve = _Curve()
     curve.run(
-        epsilon=[0.2, 0.0],
         width=multirun([1, 2]),
+        epsilon=multirun([0.2, 0.0]),
         overrides=["+depth=3,4"],
         working_dir=str(tmp_path / "curve"),
         **kwargs,
@@ -1000,8 +986,8 @@ def test_robustness_curve_puts_epsilon_after_its_other_parameters(tmp_path, targ
 
 
 def test_to_override_element_handles_numpy_scalars():
-    """NumPy/torch 0-d scalars (e.g. from np.arange or RobustnessCurve's epsilon
-    array) are emitted unquoted so Hydra sweeps over numbers, not strings."""
+    """NumPy/torch 0-d scalars (e.g. from np.arange) are emitted unquoted so
+    Hydra sweeps over numbers, not strings."""
     import numpy as np
 
     from mushin.workflows import _to_override_element
@@ -1013,22 +999,11 @@ def test_to_override_element_handles_numpy_scalars():
     assert _to_override_element("a,b") == "'a,b'"
 
 
-@pytest.mark.parametrize(
-    "cls", [BaseWorkflow, MultiRunMetricsWorkflow, RobustnessCurve]
-)
+@pytest.mark.parametrize("cls", [BaseWorkflow, MultiRunMetricsWorkflow])
 @pytest.mark.parametrize("param", ["config_name", "job_name"])
 def test_run_defaults_are_not_rai_branded(cls, param):
     default = inspect.signature(cls.run).parameters[param].default
     assert default == "mushin_workflow"
-
-
-@pytest.mark.parametrize("param", ["resume", "capture_env"])
-def test_robustnesscurve_run_forwards_resilience_params(param):
-    # RobustnessCurve.run must expose (and forward) resume/capture_env, mirroring
-    # on_error, so these resilience knobs are reachable on the public subclass.
-    params = inspect.signature(RobustnessCurve.run).parameters
-    assert param in params
-    assert params[param].default is False
 
 
 @pytest.mark.usefixtures("cleandir")

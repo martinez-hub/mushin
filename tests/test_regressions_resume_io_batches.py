@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """Property tests for the fixes that the resume_io batch entries hold
 outside the sweep records themselves: the rest of 0.10.0's defensive batch
-(#118: a plot's figure, a tuning pin, the lazy submodules, an unknown
-`correction=`, the MCP tools, a validation message), the rest of the
-exploration review (#140: the cell count, `allow_incomplete`, `show`'s
-sort), and the battery's scalar check (#115).
+(#118: a tuning pin, the lazy submodules, an unknown `correction=`, the MCP
+tools, a validation message), the rest of the exploration review (#140: the
+cell count, `allow_incomplete`, `show`'s sort), and the battery's scalar check
+(#115).
 
 They live in other areas' code; they are here because the changelog entries
 that hold them were assigned whole to this area."""
@@ -28,7 +28,7 @@ from hypothesis import strategies as st
 
 import mushin
 from mushin import multirun
-from mushin.workflows import MultiRunMetricsWorkflow, RobustnessCurve
+from mushin.workflows import MultiRunMetricsWorkflow
 
 _SETTINGS = settings(
     deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
@@ -54,42 +54,6 @@ _json_values = st.recursive(
 
 # --------------------------------------------------------------------------
 # #118 (0.10.0)
-
-
-class _Curve(RobustnessCurve):
-    @staticmethod
-    def task(epsilon):
-        return dict(result=100 - epsilon**2)
-
-
-@pytest.fixture(scope="module")
-def _curve(tmp_path_factory):
-    wf = _Curve()
-    wf.run(epsilon=[0, 1, 2], working_dir=str(tmp_path_factory.mktemp("curve")))
-    return wf
-
-
-@_SETTINGS
-@given(
-    # Neither of the curve's variables: `epsilon` plots, as a coordinate.
-    metric=st.text(string.ascii_letters + "_", min_size=1, max_size=8).filter(
-        lambda m: m not in ("result", "epsilon")
-    ),
-    group=st.none() | st.just("epsilon"),
-)
-@example(metric="does_not_exist", group=None)
-def test_a_plot_that_raises_leaves_no_figure_open(_curve, metric, group):
-    """Plotting a metric the curve does not have raises, and leaves as many
-    matplotlib figures open as before, whatever the metric and grouping.
-
-    Regression: 0.10.0 (313bed0, #118): `RobustnessCurve.plot` leaked the
-    figure it created when assembling or plotting raised."""
-    import matplotlib.pyplot as plt
-
-    before = plt.get_fignums()
-    with pytest.raises(KeyError, match=f"No variable named {metric!r}"):
-        _curve.plot(metric, group=group)
-    assert plt.get_fignums() == before
 
 
 _yaml_documents = st.recursive(

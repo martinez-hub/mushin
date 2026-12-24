@@ -3231,9 +3231,8 @@ def test_a_multirun_previews_as_exactly_its_values(axis):
     dtype=st.sampled_from([np.int64, np.int32, np.uint8, np.float32, np.float64]),
 )
 def test_numpy_scalars_sweep_as_the_numbers_they_hold(values, dtype):
-    """NumPy scalars swept (`multirun(np.arange(3))`, RobustnessCurve's
-    epsilon array) preview as the Python numbers they hold, of the matching
-    Python type. Regression: 0.4.0 (cf10162, #49): a NumPy integer is no
+    """NumPy scalars swept (`multirun(np.arange(3))`) preview as the Python
+    numbers they hold, of the matching Python type. Regression: 0.4.0 (cf10162, #49): a NumPy integer is no
     Python int, so it was quoted and swept as the string '1'."""
     assume(dtype is not np.uint8 or min(values) >= 0)
     arr = np.array(values, dtype=dtype)
