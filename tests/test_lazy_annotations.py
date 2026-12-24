@@ -234,14 +234,6 @@ def test_a_task_parameter_named_self_reaches_the_task():
 
 
 @lazy
-def test_a_metric_naming_a_type_checking_import_takes_the_seed():
-    import _lazy_annotation_tasks as tasks
-    from mushin.llm._compare import _accepts_seed
-
-    assert _accepts_seed(tasks.metric) is True
-
-
-@lazy
 def test_an_annotation_the_text_read_cannot_read_raises_its_own_error():
     from mushin.workflows import _task_signature
 

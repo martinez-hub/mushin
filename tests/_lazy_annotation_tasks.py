@@ -57,10 +57,6 @@ def with_self(self, a: int, h: Decimal = None) -> dict:
     return {"v": float(self + a)}
 
 
-def metric(output, reference, seed: int = 0, d: Decimal = None) -> float:
-    return 1.0
-
-
 # A module-level handle, so a parallel launcher unpickles its task by reference.
 @mushin.sweep
 def swept(a: int, h: Decimal = None) -> dict:
