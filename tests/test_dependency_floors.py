@@ -9,10 +9,11 @@ to leave out the battery extras, so their floors went untested: pycocotools'
 (2.0.7) could not even import under the NumPy 2 the core requires, and
 torchvision 0.19.0's Windows wheels require numpy<2. It also installed an old
 setuptools after resolving, so it tested an environment no user at the floors
-has. And a platform marker drops a dependency from every install on that
-platform without a word: `sys_platform != 'win32'` took pycocotools and pystoi
-out of every Windows install of their extras, for a native build neither
-needed (both install from wheels there).
+has. (Those extras went in 0.23, with their batteries.) And a platform marker
+drops a dependency from every install on that platform without a word:
+`sys_platform != 'win32'` took pycocotools and pystoi out of every Windows
+install of their extras, for a native build neither needed (both install from
+wheels there).
 
 A floor also needs its reason beside it, or the next change cannot tell
 whether it may move: six floors of the core and the extras once had none,

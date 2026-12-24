@@ -156,16 +156,16 @@ def test_the_num_classes_error_names_the_task_that_needs_it(task):
 
     # Only the batteries sized by class count need num_classes; the message
     # used to say it was required whenever `metrics` was not provided, which
-    # the regression, detection and other batteries contradict.
+    # the regression battery contradicts.
     with pytest.raises(ValueError, match=f"required for task='{task}' when"):
         compare(methods={"a": []}, data=[], task=task)
 
 
-def test_compare_detection_does_not_demand_num_classes(monkeypatch):
+def test_a_task_that_needs_no_num_classes_is_not_asked_for_it():
     import torch
     from torchmetrics import Metric
 
-    from mushin.benchmark import _tasks, compare
+    from mushin.benchmark import Task, compare, register_task
 
     class Const(Metric):
         def __init__(self):
@@ -181,23 +181,16 @@ def test_compare_detection_does_not_demand_num_classes(monkeypatch):
     def fake_battery(num_classes=None, ignore_index=None):
         return {"score": Const()}
 
-    monkeypatch.setitem(
-        _tasks._TASKS,
-        "detection",
-        _tasks.Task(
-            fake_battery,
-            lambda m, x: (m(x), None),
-            frozenset(),
-            requires_num_classes=False,
-        ),
-    )
+    # conftest restores the registry.
+    task = Task(fake_battery, lambda m, x: (m(x), None), requires_num_classes=False)
+    register_task("no_classes", task)
 
     class M(torch.nn.Module):
         def forward(self, x):
             return x
 
     data = [(torch.tensor([1.0]), torch.tensor([1.0]))]
-    result = compare({"a": [M(), M()], "b": [M(), M()]}, data, task="detection")
+    result = compare({"a": [M(), M()], "b": [M(), M()]}, data, task="no_classes")
     assert "score" in result.data.data_vars
 
 
@@ -514,8 +507,8 @@ def test_compare_refuses_data_whose_passes_give_other_items(kind):
 def test_compare_takes_data_whose_passes_give_the_same_items():
     """A loader that gives the same batches on every pass (no shuffle, a
     fixed transform; `drop_last` with no shuffle drops the same items each
-    time), a list of batches, and batches of nested dicts and lists, as a
-    detection task's targets are, are all taken; the same model given as
+    time), a list of batches, and batches of nested dicts and lists, as an
+    object detector's targets are, are all taken; the same model given as
     two methods then scores the same."""
     import numpy as np
 
@@ -534,7 +527,7 @@ def test_compare_takes_data_whose_passes_give_the_same_items():
         scores = result.data["accuracy"]
         assert np.array_equal(scores.sel({"method": "a"}), scores.sel({"method": "b"}))
 
-    # Targets as a detection task gives them: a list of dicts per batch,
+    # Targets as an object detector takes them: a list of dicts per batch,
     # here with a value of no type the fingerprint knows (an object: it
     # stands for its type, the same on every pass).
     nested = [

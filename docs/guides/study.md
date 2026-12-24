@@ -127,7 +127,7 @@ examples/study_mnist.py:run
 | `seeds` | List of integer seeds to train each method on. |
 | `data` | Re-iterable data loader for evaluation. |
 | `num_classes` | Number of classes: required for the `classification`/`segmentation` batteries, ignored for the others. |
-| `task` | Any registered task (default `"classification"`): `classification`, `segmentation`, `detection`, `regression`, `retrieval`, `image_quality`, `audio`, or a custom `Task` (see `list_tasks()`). |
+| `task` | Any registered task (default `"classification"`): `classification`, `segmentation`, `regression`, or a custom `Task` (see `list_tasks()`). |
 | `test` | Statistical test: `"welch"`, `"wilcoxon"`, `"mannwhitney"`, etc. |
 | `alpha` | Significance threshold (default `0.05`). |
 | `correction` | Multiple-comparison correction: `"holm"` (default), `"bonferroni"`, `"fdr_bh"` or `"none"`. |

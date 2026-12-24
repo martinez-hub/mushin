@@ -33,7 +33,6 @@ extra. Accessing those features without it raises a clear install hint.
 | `slurm` | the Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell to a SLURM cluster (adds hydra-submitit-launcher) | `pip install "mushin-py[slurm]"` |
 | `zen` | hydra-zen, to build configs with `builds` and `make_config` (installed with mushin until the next release; see below) | `pip install "mushin-py[zen]"` |
 | `lightning` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and reading torch-format checkpoints and `*.pt` metrics (installed with mushin until the next release; see below) | `pip install "mushin-py[lightning]"` |
-| `detection` / `image` / `audio` | extra metric batteries (imply `eval`). Deprecated in 0.22, removed in 0.23 with those batteries: see [Bring your own torchmetrics](guides/custom.md#bring-your-own-torchmetrics) | `pip install "mushin-py[detection]"` |
 
 Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
 
@@ -89,7 +88,5 @@ A few notes:
   an older one from source, and without libyaml's headers that build has no
   C parser, so mushin reads each run's `hydra.yaml` through OmegaConf
   instead (the same results, more slowly when you reload a large sweep).
-- The `detection`, `image` and `audio` extras install from wheels on every
-  platform above, Windows included.
 - These floors are enforced by the `min-versions` CI job, which runs the test
   suite at them (Python 3.11 on Linux) on every pull request that changes code.

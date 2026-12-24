@@ -11,19 +11,12 @@ from torchmetrics import Metric
 
 from ._inference import PredictFn, UpdateFn
 from ._metrics import (
-    _audio_battery,
-    _detection_battery,
-    _image_quality_battery,
-    _retrieval_battery,
-    battery_deprecation,
     classification_battery,
     regression_battery,
-    retrieval_update,
     segmentation_battery,
 )
 from ._predict import (
     default_classification_predict_fn,
-    default_detection_predict_fn,
     default_passthrough_predict_fn,
     default_segmentation_predict_fn,
 )
@@ -44,14 +37,14 @@ class Task:
         The metric names that consume probabilities rather than predictions.
     requires_num_classes : bool
         Whether the battery needs ``num_classes`` (classification and
-        segmentation do; detection, regression, retrieval and the paired
-        batteries do not).
+        segmentation do; regression does not).
     description : str
         Shown by ``list_tasks``.
     update_fn : UpdateFn | None
-        Replaces the default metric update when the battery takes grouped
-        inputs (retrieval), forwarded even when ``metrics=`` overrides the
-        battery.
+        Replaces the default metric update, ``metric.update(preds, target)``,
+        when the battery takes other arguments (torchmetrics' retrieval
+        metrics take each query's ``indexes``). Forwarded even when
+        ``metrics=`` overrides the battery.
     """
 
     battery: Callable[..., dict[str, Metric]]
@@ -76,14 +69,6 @@ _TASKS: dict[str, Task] = {
         frozenset(),
         description="Semantic segmentation (miou, dice, pixel_acc, precision, recall).",
     ),
-    "detection": Task(
-        _detection_battery,
-        default_detection_predict_fn,
-        frozenset(),
-        requires_num_classes=False,
-        description="Object detection (mAP/mAR family + IoU variants). "
-        "Deprecated: removed in mushin 0.23.",
-    ),
     "regression": Task(
         regression_battery,
         default_passthrough_predict_fn,
@@ -91,39 +76,6 @@ _TASKS: dict[str, Task] = {
         requires_num_classes=False,
         description="Scalar regression (mse, mae, rmse, r2, pearson, spearman).",
     ),
-    "retrieval": Task(
-        _retrieval_battery,
-        default_passthrough_predict_fn,
-        frozenset(),
-        requires_num_classes=False,
-        description="Information retrieval (retrieval_map, ndcg, mrr, precision, "
-        "recall). Deprecated: removed in mushin 0.23.",
-        update_fn=retrieval_update,
-    ),
-    "image_quality": Task(
-        _image_quality_battery,
-        default_passthrough_predict_fn,
-        frozenset(),
-        requires_num_classes=False,
-        description="Paired image quality (ssim, psnr, ms_ssim, lpips). "
-        "Deprecated: removed in mushin 0.23.",
-    ),
-    "audio": Task(
-        _audio_battery,
-        default_passthrough_predict_fn,
-        frozenset(),
-        requires_num_classes=False,
-        description="Speech/audio quality (si_sdr, si_snr, stoi). "
-        "Deprecated: removed in mushin 0.23.",
-    ),
-}
-
-
-# The built-in tasks deprecated in 0.22 and removed in 0.23. `get_task` warns
-# for one while the name still holds it, and not for a task a user registers
-# under the name (`overwrite=True`), which stays theirs.
-_DEPRECATED = {
-    name: _TASKS[name] for name in ("detection", "retrieval", "image_quality", "audio")
 }
 
 
@@ -143,25 +95,13 @@ def register_task(name: str, task: Task, *, overwrite: bool = False) -> None:
 
 
 def get_task(task: str) -> Task:
-    """Look up a registered task by name.
-
-    Warns
-    -----
-    DeprecationWarning
-        For the built-in ``"detection"``, ``"retrieval"``, ``"image_quality"``
-        and ``"audio"`` tasks, deprecated since 0.22 and removed in 0.23.
-    """
+    """Look up a registered task by name."""
     if task not in _TASKS:
         raise ValueError(
             f"task={task!r} is not a registered task; choose from "
             f"{sorted(_TASKS)} or register it with register_task(...)"
         )
-    found = _TASKS[task]
-    if _DEPRECATED.get(task) is found:
-        from .._zen import _warn_from_caller
-
-        _warn_from_caller(battery_deprecation(task, via_task=True), DeprecationWarning)
-    return found
+    return _TASKS[task]
 
 
 def list_tasks() -> dict[str, str]:

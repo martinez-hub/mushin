@@ -70,12 +70,10 @@ jobs:
         id: lock
         run: uv lock --upgrade
 
-      # `detection` for the real-data step below (and the detection
-      # battery's tests, which skip without it).
       - name: Show what that resolved to
         id: sync
         run: |
-          uv sync --extra eval --extra lightning --extra viz --extra netcdf --extra detection
+          uv sync --extra eval --extra lightning --extra viz --extra netcdf
           uv pip list
 
       # The newest version of each of Hydra's packages, pre-release or not,
@@ -182,19 +180,6 @@ jobs:
         # per logical CPU, as ci.yml's hydra-prerelease job runs this suite.
         run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider -n logical
 
-      # The tests marked `real_data`, which addopts deselects everywhere else:
-      # they download a pretrained detector's weights. Run here, where a failed
-      # download files an issue rather than blocking a merge, and even when the
-      # step above failed, so both results show. Not on the pre-release entry,
-      # whose Hydra does not reach them. The import check first: without the
-      # detection extra the test would skip, and the step pass on nothing.
-      - name: Run the real-data tests
-        id: real_data
-        if: ${{ !cancelled() && !matrix.prerelease && steps.sync.outcome == 'success' }}
-        run: |
-          uv run --no-sync python -c "import torchvision, pycocotools"
-          uv run --no-sync pytest tests/ -m real_data --hypothesis-profile ci -p no:cacheprovider
-
       # A scheduled job whose failure only appears in the Actions tab is a job
       # nobody reads. File an issue — and reuse the open one rather than posting a
       # duplicate every morning until it is fixed.
@@ -211,7 +196,6 @@ jobs:
           NEWEST: ${{ steps.newest.outcome }}
           INSTALL_PRERELEASE: ${{ steps.install_prerelease.outcome }}
           TESTS: ${{ steps.tests.outcome }}
-          REAL_DATA: ${{ steps.real_data.outcome }}
         run: |
           # Create the label on first use, so this step needs no manual repo
           # setup. --force makes it idempotent: it updates the label if it
@@ -237,9 +221,6 @@ jobs:
           elif [ "$TESTS" = failure ]; then
             stage="the tests"
             cause="**A released upstream version likely breaks mushin.** Anyone installing today may hit it, since our constraints permit that version. The step summary lists which versions differ from \`uv.lock\`."
-          elif [ "$REAL_DATA" = failure ]; then
-            stage="the real-data tests (\`pytest -m real_data\`)"
-            cause="These download a pretrained torchvision detector and run it through \`compare(task=\"detection\")\`. A failed download is transient: re-run the job. Otherwise a torchvision, pycocotools or torchmetrics release likely breaks the detection battery; the step summary lists which versions differ from \`uv.lock\`."
           else
             stage="another step"
             cause="Read the run log."

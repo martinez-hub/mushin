@@ -76,7 +76,7 @@ dependencies = [
     "torch >= 2.8.0",
     # NumPy 2 only, by choice: mushin uses no NumPy-2-only API, but taking
     # NumPy 1.x too would mean a second binary ABI for every compiled
-    # dependency (torch, scipy, pandas, matplotlib, pycocotools, ...) to pick
+    # dependency (torch, scipy, pandas, matplotlib, ...) to pick
     # floors for and test against. Every floor here that names NumPy 2 as its
     # reason follows from this choice.
     "numpy >= 2",
@@ -159,52 +159,12 @@ lightning = [
 # plain `pip install mushin-py` stays lean. torchmetrics/scipy are used ONLY here.
 # Floors: scipy 1.13 is the first NumPy-2-compatible release (lower floors are ABI-
 # incompatible, `_ARRAY_API not found`). torchmetrics 1.0 is the first release
-# with the IoU metrics the detection battery builds (`IntersectionOverUnion`
-# and its generalized, complete and distance variants) and with an LPIPS
-# network of its own, which the image_quality battery loads (`_lpips_net`);
-# 0.11 has neither. Both batteries go in 0.23. Verified by the min-version CI job.
+# that imports without `pkg_resources`: 0.11.4, the one before it, reads its
+# dependencies' versions through it, and setuptools no longer ships it.
+# Verified by the min-version CI job.
 eval = [
     "torchmetrics >= 1.0",
     "scipy >= 1.13",
-]
-# The `detection`, `image` and `audio` extras are deprecated in 0.22, with the
-# batteries they install for (pip cannot warn about an extra; the batteries
-# warn when used), and go in 0.23.
-# Detection metrics (MeanAveragePrecision + IoU variants) need torchvision and
-# pycocotools; gated so the core install stays lean. torchvision floor 0.23.0:
-# each torchvision release pins one torch, and 0.23.0 is the one that pins the
-# torch floor above, 2.8.0 (an older torchvision would hold torch below it).
-# pycocotools floor 2.0.8: the first release built against NumPy 2 (2.0.7's
-# wheels fail to import under numpy >= 2); it has wheels for Linux, macOS and
-# Windows. The min-version CI
-# job installs this extra, and the `image` and `audio` ones, at their floors.
-detection = [
-    "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.23.0",
-    "pycocotools >= 2.0.8",
-]
-# Image-quality LPIPS needs torchvision (backbone) + the lpips package; SSIM/PSNR/
-# MS-SSIM are core torchmetrics but the battery is all-or-nothing, so it requires
-# this extra as a whole. torchvision's floor, 0.23.0, is the `detection` one's.
-# lpips: torchmetrics 1.0 (the `eval` floor) will not build its LPIPS metric
-# unless the lpips package is installed, though it only checks that it is (the
-# network is its own; 1.9 checks for torchvision instead). Floor 0.1.4: lpips's
-# newest release (2021), and the only one CI has installed.
-image = [
-    "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "torchvision >= 0.23.0",
-    "lpips >= 0.1.4",
-]
-# Audio STOI needs the pystoi package; SI-SDR/SI-SNR are core but the battery is
-# all-or-nothing. pystoi is pure Python (on numpy and scipy), so it installs
-# everywhere. pystoi 0.3.3 is the first release that runs on the `eval` extra's
-# scipy floor: 0.3.2 and older call `scipy.hanning`, which SciPy 1.12 removed
-# (0.3.3 calls `np.hanning`). PESQ is intentionally excluded: every `pesq`
-# release (the latest is 0.0.4, 2022) is source-only and needs a C compiler to
-# install. With one it builds and runs under NumPy 2; add it via a custom Task.
-audio = [
-    "mushin-py[eval]",  # metric batteries live in the eval layer (torchmetrics)
-    "pystoi >= 0.3.3",
 ]
 
 [project.scripts]
@@ -278,9 +238,6 @@ dev = [
     # SLURM path's submission and wait without a cluster (#344).
     "hydra-submitit-launcher >= 1.2.0",
 ]
-# The battery deps (torchvision, pycocotools, lpips, pystoi) live in the
-# `detection`, `image` and `audio` extras, not here: the `test` CI job installs
-# those extras at their locked versions and `min-versions` at their floors.
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -293,9 +250,8 @@ mushin = ["py.typed", "agent_guide.md"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers and the leak guard (_global_state, _docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks, _slurm_ddp, _slurm_gpu); tests/plugins: hydra_plugins test sweeper
-addopts = "-m 'not real_data and not slurm_cluster and not slurm_multinode and not slurm_gpu'"
+addopts = "-m 'not slurm_cluster and not slurm_multinode and not slurm_gpu'"
 markers = [
-    "real_data: end-to-end checks that download a real dataset/model (deselected by default; run with -m real_data)",
     "slurm_cluster: runs sweeps on a SLURM cluster, the one tests/slurm_cluster/start.sh starts (deselected by default; CI's slurm-cluster job runs them)",
     "slurm_exclusive: a slurm_cluster test that needs the cluster to itself: it preempts every job on the node or takes the node down",
     "slurm_multinode: runs sweeps on a SLURM cluster of several machines, the one tests/slurm_multinode/start.sh starts in Docker (deselected by default; CI's slurm-multinode job runs them)",
@@ -312,8 +268,6 @@ filterwarnings = [
     # checks each warning; pytest.warns and simplefilter("always") record a
     # warning whatever these say. Each names its message, so any other
     # deprecation still shows.
-    "ignore:(detection|image_quality|audio|retrieval)_battery is deprecated:DeprecationWarning",
-    "ignore:task='(detection|image_quality|audio|retrieval)' is deprecated:DeprecationWarning",
     "ignore:mushin's MCP server:DeprecationWarning",
     "ignore:Study is deprecated:DeprecationWarning",
     "ignore:mushin\\.llm\\.compare_llms is deprecated:DeprecationWarning",

@@ -1,8 +1,7 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """What 0.22 deprecates warns where it is used, says what to use instead, and
-keeps working until 0.23 removes it: the detection, image quality, audio and
-retrieval batteries (with their built-in tasks), the MCP server, `Study`, and
+keeps working until 0.23 removes it: the MCP server, `Study`, and
 `mushin.llm.compare_llms` with the aliases that type its arguments.
 
 Each warning is a DeprecationWarning attributed to the caller's own line,
@@ -17,14 +16,6 @@ import warnings
 import pytest
 
 REMOVAL = "will be removed in mushin 0.23"
-
-GOING = {  # deprecated battery -> the extra it needs, which goes with it
-    "detection": "detection",
-    "image_quality": "image",
-    "audio": "audio",
-    "retrieval": None,
-}
-KEPT = ("classification", "segmentation", "regression")
 
 
 def _ours(record) -> list[warnings.WarningMessage]:
@@ -46,100 +37,6 @@ def test_reading_the_namespace_whole_says_nothing_deprecated():
         inspect.getmembers(mushin)
         exec("from mushin import *", {})
     assert not _ours(rec), [str(w.message) for w in _ours(rec)]
-
-
-# --- the batteries mushin.benchmark deprecates ---------------------------------
-
-
-@pytest.mark.parametrize("task", sorted(GOING))
-def test_a_deprecated_battery_warns_when_called(task, request):
-    from mushin import benchmark
-
-    if task == "image_quality":
-        request.getfixturevalue("alexnet_weights")
-    factory = getattr(benchmark, f"{task}_battery")
-    with pytest.warns(
-        DeprecationWarning, match=rf"^{task}_battery is deprecated"
-    ) as rec:
-        try:
-            battery = factory()
-        except ImportError:  # its extra is absent; the warning came first
-            battery = None
-    assert rec[0].filename == __file__
-    message = str(rec[0].message)
-    assert REMOVAL in message
-    assert f"the built-in {task!r} task" in message
-    extra = GOING[task]
-    if extra is None:
-        assert "extra" not in message
-    else:
-        assert f"the `{extra}` extra" in message
-    assert "Bring your own torchmetrics" in message
-    if battery is not None:  # still works until 0.23
-        assert battery and all(hasattr(m, "update") for m in battery.values())
-
-
-@pytest.mark.parametrize("task", KEPT)
-def test_a_kept_battery_does_not_warn(task):
-    from mushin import benchmark
-
-    kwargs = {} if task == "regression" else {"num_classes": 3}
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        getattr(benchmark, f"{task}_battery")(**kwargs)
-        benchmark.get_task(task)
-    assert not _ours(rec)
-
-
-@pytest.mark.parametrize("task", sorted(GOING))
-def test_a_deprecated_builtin_task_warns_when_looked_up(task):
-    from mushin.benchmark import get_task, list_tasks
-
-    with pytest.warns(
-        DeprecationWarning, match=rf"^task={task!r} is deprecated"
-    ) as rec:
-        found = get_task(task)
-    assert rec[0].filename == __file__
-    assert f"as will {task}_battery" in str(rec[0].message)
-    assert found.description.endswith("Deprecated: removed in mushin 0.23.")
-    assert list_tasks()[task] == found.description
-
-
-def test_a_task_registered_under_a_deprecated_name_is_the_users_and_does_not_warn():
-    from mushin.benchmark import Task, get_task, register_task
-
-    mine = Task(
-        battery=lambda num_classes=None, ignore_index=None: {},
-        predict_fn=lambda model, x: (model(x), None),
-        requires_num_classes=False,
-    )
-    register_task("audio", mine, overwrite=True)  # conftest restores the registry
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        assert get_task("audio") is mine
-    assert not _ours(rec)
-
-
-def test_compare_by_a_deprecated_task_name_warns_once_from_the_callers_line():
-    """compare(task="retrieval") warns for the task, and its battery, built
-    through the private factory, does not warn again."""
-    import torch
-
-    from mushin.benchmark import compare
-
-    batch = (
-        torch.tensor([0.9, 0.1, 0.5, 0.4]),  # each document's score
-        (torch.tensor([0, 1, 1, 0]), torch.tensor([0, 0, 1, 1])),  # relevance, query
-    )
-    methods = {"identity": [torch.nn.Identity(), torch.nn.Identity()]}
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        result = compare(methods, [batch], task="retrieval")
-    ours = _ours(rec)
-    assert len(ours) == 1, [str(w.message) for w in ours]
-    assert ours[0].filename == __file__
-    assert str(ours[0].message).startswith("task='retrieval' is deprecated")
-    assert "retrieval_map" in result.data  # and it still runs
 
 
 # --- the MCP server ----------------------------------------------------------------

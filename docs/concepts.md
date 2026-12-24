@@ -57,11 +57,9 @@ For a complete, runnable version see
 assume torch models and won't apply to a scikit-learn estimator:
 
 - `HydraDDP` and `MetricsCallback`: Lightning strategy/callback.
-- `compare` and the batteries (`classification`, `segmentation`, `detection`,
-  `regression`, `retrieval`, `image_quality`, `audio`) take
-  `torch.nn.Module` models and score them with `torchmetrics`. The
-  `detection`, `retrieval`, `image_quality` and `audio` batteries are
-  deprecated in 0.22 and removed in 0.23.
+- `compare` and the batteries (`classification`, `segmentation`,
+  `regression`) take `torch.nn.Module` models and score them with
+  `torchmetrics`.
 
 The rest of the evaluation layer reads numbers, not models:
 [`compare_methods`](reference/benchmark.md) tests any sweep's `(method, seed)`
@@ -121,13 +119,12 @@ and the default prediction logic:
 |---|---|---|
 | `"classification"` | accuracy, f1, precision, recall, auroc, ece | softmax over the last dim, argmax |
 | `"segmentation"` | miou, dice, pixel_acc, precision, recall | softmax over the class dim, argmax per pixel |
+| `"regression"` | mse, mae, rmse, r2, pearson, spearman | the model's output, as is |
 
-Five more batteries ship (`detection`, `regression`, `retrieval`,
-`image_quality`, `audio`); for all seven see the
-[batteries guide](guides/batteries.md); register your own with `register_task`.
-`detection`, `retrieval`, `image_quality` and `audio` are deprecated in 0.22
-and removed in 0.23: build the torchmetrics metrics you want into a `Task`
-instead (see
+The [batteries guide](guides/batteries.md) has a runnable toy for each. For any
+other domain (object detection, retrieval, image quality, audio, ...), build the
+torchmetrics metrics you want into a `Task` and pass it as `task=`, or name it
+with `register_task` (see
 [Bring your own torchmetrics](guides/custom.md#bring-your-own-torchmetrics)).
 
 You can override either end:
