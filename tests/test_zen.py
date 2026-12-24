@@ -682,7 +682,7 @@ def test_a_default_holding_a_function_reaches_the_task(tmp_path, steps):
 def test_zen_is_the_default_wrapper():
     import inspect
 
-    for cls in (MultiRunMetricsWorkflow, mushin.workflows.RobustnessCurve):
+    for cls in (mushin.workflows.BaseWorkflow, MultiRunMetricsWorkflow):
         params = inspect.signature(cls.run).parameters
         assert params["task_fn_wrapper"].default is zen
         assert params["pre_task_fn_wrapper"].default is zen

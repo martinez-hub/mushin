@@ -3,7 +3,7 @@
 """What 0.22 deprecates warns where it is used, says what to use instead, and
 keeps working until 0.23 removes it: the detection, image quality, audio and
 retrieval batteries (with their built-in tasks), the battery names on the
-top-level namespace, the tuners, `RobustnessCurve`, the MCP server, `Study`,
+top-level namespace, the tuners, the MCP server, `Study`,
 and `mushin.llm.compare_llms` with the aliases that type its arguments.
 
 Each warning is a DeprecationWarning attributed to the caller's own line,
@@ -207,62 +207,6 @@ def test_a_tuner_warns_before_it_does_anything(monkeypatch, name, finder, kwargs
     assert REMOVAL in str(rec[0].message)
     assert f"Tuner(trainer).{finder}(...)" in str(rec[0].message)
     assert name in mushin.__all__  # deprecated, not moved: still listed
-
-
-# --- RobustnessCurve -------------------------------------------------------------
-
-
-def test_robustness_curve_warns_when_made_and_its_replacement_does_not():
-    from mushin.workflows import MultiRunMetricsWorkflow, RobustnessCurve
-
-    class Curve(RobustnessCurve):
-        @staticmethod
-        def task(epsilon):
-            return dict(accuracy=1 - epsilon)
-
-    with pytest.warns(
-        DeprecationWarning, match=r"^RobustnessCurve is deprecated"
-    ) as rec:
-        Curve()
-    assert rec[0].filename == __file__
-    assert REMOVAL in str(rec[0].message)
-
-    class Replacement(MultiRunMetricsWorkflow):
-        @staticmethod
-        def task(epsilon):
-            return dict(accuracy=1 - epsilon)
-
-    with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        Replacement()
-    assert not _ours(rec)
-
-
-def test_robustness_curves_migration_gives_the_same_curve(tmp_path):
-    """The message's advice: a MultiRunMetricsWorkflow swept over epsilon, and
-    its dataset sorted by epsilon, is the curve RobustnessCurve gave."""
-    from mushin import MultiRunMetricsWorkflow, multirun
-    from mushin.workflows import RobustnessCurve
-
-    def task(epsilon):
-        return dict(accuracy=1 - epsilon)
-
-    class Old(RobustnessCurve):
-        pass
-
-    class New(MultiRunMetricsWorkflow):
-        pass
-
-    Old.task = New.task = staticmethod(task)
-    with pytest.warns(DeprecationWarning):
-        old = Old()
-    old.run(epsilon=[0.2, 0.0, 0.1], working_dir=str(tmp_path / "old"))
-    new = New()
-    new.run(epsilon=multirun([0.2, 0.0, 0.1]), working_dir=str(tmp_path / "new"))
-    expected = old.to_xarray()["accuracy"]
-    got = new.to_xarray()["accuracy"].sortby("epsilon")
-    assert list(got["epsilon"].values) == list(expected["epsilon"].values)
-    assert list(got.values) == list(expected.values)
 
 
 # --- the MCP server ----------------------------------------------------------------

@@ -326,26 +326,6 @@ def test_launcher_config_none_value_emits_null():
     assert parsed is None
 
 
-def test_robustness_curve_forwards_launcher_config(tmp_path):
-    """RobustnessCurve.run must forward launcher_config like the other
-    workflows — a bogus field must be rejected by the launcher config, not
-    silently dropped (which would submit with plugin-default resources)."""
-    from mushin.workflows import RobustnessCurve
-
-    class RC(RobustnessCurve):
-        @staticmethod
-        def task(epsilon):
-            return dict(result=float(epsilon))
-
-    with pytest.raises(Exception, match="bogus_field"):
-        RC().run(
-            epsilon=[0.0, 1.0],
-            launcher="joblib",
-            launcher_config={"bogus_field": 3},
-            working_dir=str(tmp_path / "s"),
-        )
-
-
 @dataclasses.dataclass
 class _OnCluster:
     """A config whose defaults list names a launcher not installed here."""

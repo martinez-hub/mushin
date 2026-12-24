@@ -252,18 +252,17 @@ def test_unknown_attribute_raises_attribute_error():
         raise AssertionError("expected AttributeError")
 
 
-@pytest.mark.parametrize("name", ["BaseWorkflow", "RobustnessCurve"])
-def test_aliases_removed_from_the_top_level(name):
-    """Deprecated in 0.4.0, then removed: both live in mushin.workflows."""
+def test_base_workflow_is_not_on_the_top_level():
+    """Deprecated there in 0.4.0, then removed: it lives in mushin.workflows."""
     import mushin
     from mushin import workflows
 
-    assert hasattr(workflows, name)
-    assert name not in mushin.__all__
-    with pytest.raises(AttributeError, match=name):
-        getattr(mushin, name)
-    with pytest.raises(ImportError, match=name):
-        exec(f"from mushin import {name}", {})
+    assert hasattr(workflows, "BaseWorkflow")
+    assert "BaseWorkflow" not in mushin.__all__
+    with pytest.raises(AttributeError, match="BaseWorkflow"):
+        mushin.BaseWorkflow  # noqa: B018
+    with pytest.raises(ImportError, match="BaseWorkflow"):
+        exec("from mushin import BaseWorkflow", {})
 
 
 def test_import_mushin_does_not_load_torch():

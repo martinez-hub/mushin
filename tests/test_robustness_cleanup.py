@@ -3,9 +3,9 @@
 Each test pins a small robustness fix: corrupt-but-valid-JSON sidecars must
 degrade rather than crash resume; public load paths must raise real errors (not
 -O-stripped asserts); the resume contextvar must not leak on a failed status
-write; a plot exception must not leak a figure; a malformed tuning pin must
-reach its friendly guard; lazy submodule access must work; a validation message
-must be well-formed; and `correction=` must be validated before any paid work.
+write; a malformed tuning pin must reach its friendly guard; lazy submodule
+access must work; a validation message must be well-formed; and `correction=`
+must be validated before any paid work.
 """
 
 import json
@@ -96,25 +96,6 @@ def test_resume_contextvar_not_leaked_when_status_write_fails(tmp_path, monkeypa
 
 
 # --- resource / robustness --------------------------------------------------
-def test_plot_does_not_leak_figure_on_exception(tmp_path):
-    import matplotlib.pyplot as plt
-
-    from mushin.workflows import RobustnessCurve
-
-    class RC(RobustnessCurve):
-        @staticmethod
-        def task(epsilon):
-            return dict(result=100 - epsilon**2)
-
-    wf = RC()
-    wf.run(epsilon=[0, 1, 2], working_dir=str(tmp_path / "s"))
-    before = len(plt.get_fignums())
-    for _ in range(3):
-        with pytest.raises(KeyError, match="No variable named 'does_not_exist'"):
-            wf.plot("does_not_exist")
-    assert len(plt.get_fignums()) == before  # no accumulated figures
-
-
 def test_malformed_pin_reaches_friendly_guard(tmp_path):
     from mushin._tuning import _read_pin
 
@@ -194,40 +175,3 @@ def test_mcp_get_provenance_tolerates_wrong_type_record(tmp_path):
     (d / "mushin_provenance.json").write_text('"just a string"')
     out = _get_provenance(tmp_path, include_config=True)  # must not raise
     assert out["num_runs"] == 0
-
-
-def test_plot_with_ax_saves_that_axes_figure(tmp_path, monkeypatch):
-    """plot(ax=..., save_filename=...) must save the figure `ax` belongs to,
-    not whatever figure happens to be matplotlib's current one."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.figure import Figure
-
-    from mushin.workflows import RobustnessCurve
-
-    class RC(RobustnessCurve):
-        @staticmethod
-        def task(epsilon):
-            return dict(result=100 - epsilon**2)
-
-    wf = RC()
-    wf.run(epsilon=[0, 1, 2], working_dir=str(tmp_path / "s"))
-
-    fig1, ax = plt.subplots()
-    plt.figure()  # a different, now-current figure
-
-    saved = []
-    orig = Figure.savefig
-
-    def spy(self, *args, **kwargs):
-        saved.append(self)
-        return orig(self, *args, **kwargs)
-
-    monkeypatch.setattr(Figure, "savefig", spy)
-    try:
-        wf.plot("result", ax=ax, save_filename=str(tmp_path / "p.png"))
-    finally:
-        plt.close("all")
-    assert saved and saved[0] is fig1
