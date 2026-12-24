@@ -87,7 +87,7 @@ def test_run_retrieval():
             assert got.tolist() == pytest.approx([value] * 3, abs=1e-6), (method, name)
 
 
-def test_run_image_quality():
+def test_run_image_quality(alexnet_weights):
     pytest.importorskip("torchvision")
     pytest.importorskip("lpips")
     result = batteries.run_image_quality()

@@ -311,7 +311,7 @@ filterwarnings = [
     # removes it (take these lines out with it). tests/test_deprecations.py
     # checks each warning; pytest.warns and simplefilter("always") record a
     # warning whatever these say. Each names its message, so any other
-    # deprecation, and the moved top-level battery names, still show.
+    # deprecation still shows.
     "ignore:(detection|image_quality|audio|retrieval)_battery is deprecated:DeprecationWarning",
     "ignore:task='(detection|image_quality|audio|retrieval)' is deprecated:DeprecationWarning",
     "ignore:mushin's MCP server:DeprecationWarning",
