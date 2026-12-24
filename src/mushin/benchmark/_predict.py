@@ -1,6 +1,6 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Default predict step for classification models."""
+"""The default predict steps of the built-in tasks."""
 
 from __future__ import annotations
 
@@ -36,20 +36,8 @@ def default_segmentation_predict_fn(
     return preds, probs
 
 
-def default_detection_predict_fn(model: torch.nn.Module, x):
-    """Run a detection model and return ``(predictions, None)``.
-
-    Assumes the torchvision detection convention: an eval-mode detector maps a
-    list of image tensors to a ``list[dict]`` with ``boxes``/``scores``/``labels``.
-    There are no probabilities to feed metrics, so the second element is ``None``.
-    Override ``predict_fn`` for non-torchvision detectors (DETR, YOLO, ...).
-    """
-    return model(x), None
-
-
 def default_passthrough_predict_fn(model: torch.nn.Module, x):
     """Return ``(model(x), None)``: the model's raw output is the prediction and
-    there are no probabilities. Used by tasks with no probability metrics
-    (regression, image quality, audio, retrieval), where metrics consume the raw
-    output directly against the target."""
+    there are no probabilities. Used by the regression task, whose metrics take
+    the raw output directly against the target."""
     return model(x), None

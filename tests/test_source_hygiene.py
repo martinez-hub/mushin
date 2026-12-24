@@ -371,8 +371,7 @@ def _importorskips(path: Path) -> list[tuple[int, str]]:
 
 
 def test_no_test_skips_on_a_package_every_environment_installs():
-    """`pytest.importorskip` is for a package a test environment may lack (an
-    extra such as `detection`, or inspect-ai). On one the core, `eval` or the
+    """`pytest.importorskip` is for a package a test environment may lack (inspect-ai). On one the core, `eval` or the
     dev group declares, a failed import is a broken install or floor
     (ipykernel 6.0.2 failed on an undeclared ipython_genutils), and the skip
     hides it. Import it; a platform limit is an explicit skip before the

@@ -712,43 +712,6 @@ def test_the_concepts_page_names_each_entry_points_default_test():
     assert "Default (`compare_scores` defaults to `welch`)" in guide
 
 
-def _ms_ssim_accepts(size: int) -> bool:
-    import torch
-    from torchmetrics.image import MultiScaleStructuralSimilarityIndexMeasure
-
-    metric = MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)
-    image = torch.rand(1, 1, size, size, generator=torch.Generator().manual_seed(0))
-    try:
-        metric.update(image, image)
-        metric.compute()
-    except ValueError:
-        return False
-    return True
-
-
-def test_the_docs_give_the_smallest_image_ms_ssim_takes():
-    """Regression: four places said ``ms_ssim`` needs ``H, W > 160`` (the
-    number in torchmetrics' own error), so 161 to 175 px were said to work
-    and raised. Each place quotes the smallest size, which works, one less
-    does not."""
-    places = {
-        "src/mushin/benchmark/_metrics.py": r"``H, W >= (\d+)``",
-        "docs/guides/batteries.md": r"`ms_ssim` needs `H, W >= (\d+)`",
-        "docs/guides/custom.md": r"`ms_ssim` needs `H, W >= (\d+)`",
-        "examples/batteries.py": r"ms_ssim needs H, W >= (\d+)",
-    }
-    quoted = set()
-    for rel, pattern in places.items():
-        found = re.findall(pattern, (ROOT / rel).read_text(encoding="utf-8"))
-        assert found, rel
-        quoted.update(int(n) for n in found)
-    custom = (ROOT / "docs/guides/custom.md").read_text(encoding="utf-8")
-    quoted.update(int(n) for n in re.findall(r"at least (\d+) px per side", custom))
-    (smallest,) = quoted
-    assert _ms_ssim_accepts(smallest)
-    assert not _ms_ssim_accepts(smallest - 1)
-
-
 def test_the_llm_notebooks_demos_show_what_their_text_says(capsys):
     """Regression: notebook 08's "When the two axes disagree" said the item
     axis was not decisive while its data made it as decisive as the seed
@@ -1017,26 +980,6 @@ def test_no_code_selects_a_method_with_the_sel_keyword():
             if cell["cell_type"] == "code" and keyword.search("".join(cell["source"])):
                 offenders.append(f"{path.relative_to(root)} cell {k}")
     assert offenders == []
-
-
-def test_the_retrieval_docs_recommend_the_map_the_warning_does():
-    """The batteries guide and `retrieval_battery`'s docstring tell a reader how
-    to score every candidate above 0 with the map `retrieval_update`'s
-    warning quotes (`tests/test_benchmark/test_metric_inputs.py` runs it).
-
-    Regression: they recommended `scores.exp()`, which ties every score it
-    underflows to 0 (below about -87 in float32) or overflows to inf."""
-    import inspect
-
-    from mushin.benchmark import _metrics, retrieval_battery
-
-    above_0 = "torch.where(s >= 0, 1 + s, 1 / (1 - s))"
-    guide = " ".join((ROOT / "docs" / "guides" / "batteries.md").read_text().split())
-    assert guide.count(f"`{above_0}`") == 2  # the warning box, the CLIP recipe
-    assert "exp()` keeps their order" not in guide
-    docstring = " ".join(retrieval_battery.__doc__.split())
-    assert f"``{above_0}``" in docstring
-    assert f"`{above_0}`" in inspect.getsource(_metrics.retrieval_update)
 
 
 def _progress_snippet() -> str:

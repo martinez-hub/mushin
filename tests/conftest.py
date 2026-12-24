@@ -1,9 +1,7 @@
 # Adapted from MASSACHUSETTS INSTITUTE OF TECHNOLOGY's responsible-ai-toolbox
 # (tests/conftest.py). Copyright 2023 MIT. SPDX-License-Identifier: MIT
-import importlib.util
 import logging
 import os
-from pathlib import Path
 
 import matplotlib
 
@@ -155,29 +153,6 @@ def logging_put_back():
 
     with _global_state.logging_kept():
         yield
-
-
-@pytest.fixture
-def alexnet_weights():
-    """AlexNet's weights, which an LPIPS metric loads, in torch's download cache.
-
-    pytest-xdist's workers share that cache, and torch does not keep two of them
-    from downloading one file at once: each moves its copy into place. On Windows
-    a file cannot be renamed onto one that exists, so ``shutil.move`` copies over
-    it instead, and a worker that opens the file meanwhile finds it corrupted, or
-    may not open it (``PermissionError``). So one worker at a time fetches it
-    here, and the test then finds it there. Without torchvision there is nothing
-    to fetch, and the test says what it does then."""
-    if importlib.util.find_spec("torchvision") is None:
-        return
-    import torch
-    from filelock import FileLock  # a dependency of torch
-    from torchvision.models import AlexNet_Weights
-
-    cache = Path(torch.hub.get_dir())
-    cache.mkdir(parents=True, exist_ok=True)
-    with FileLock(cache / "mushin-tests-alexnet.lock"):
-        AlexNet_Weights.DEFAULT.get_state_dict(progress=False, check_hash=True)
 
 
 @pytest.fixture

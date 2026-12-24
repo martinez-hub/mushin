@@ -67,22 +67,20 @@ uv run --extra eval --extra lightning --extra viz --extra netcdf \
     pytest --nbmake docs/notebooks/ -p no:cacheprovider
 ```
 
-Tests marked `real_data` download data and are deselected by default;
-`.github/workflows/latest-deps.yml` runs them daily on `main`. Tests marked
-`slurm_cluster` (`tests/test_slurm_cluster.py`) run sweeps on a real SLURM and
-are deselected by default too: CI's `slurm-cluster` job starts a single-node
-cluster on its Ubuntu runner (`tests/slurm_cluster/start.sh`, run as root),
-runs them, then alone the ones marked `slurm_exclusive`, which preempt or down
-the node. Tests marked `slurm_multinode` (`tests/test_slurm_multinode.py`)
-need two nodes: CI's `slurm-multinode` job starts a cluster of three Docker
-containers (`tests/slurm_multinode/start.sh`), whose cells train with
-`HydraDDP` over gloo on two nodes, and runs them from the runner with
-`--basetemp` in a directory the cluster shares. Tests marked `slurm_gpu`
-(`tests/test_slurm_gpu.py`) need a real cluster of GPU nodes, so no CI job
-runs them: run by hand from a login node (its docstring says how), they train
-with `HydraDDP` and `HydraFSDP` over NCCL on one node and two, pack cells onto
-GPUs, and check the driver lock on the cluster's filesystems and from a second
-login node. A local pass covers none of these markers; do not claim it does.
+Tests marked `slurm_cluster` (`tests/test_slurm_cluster.py`) run sweeps on a
+real SLURM and are deselected by default: CI's `slurm-cluster` job starts a
+single-node cluster on its Ubuntu runner (`tests/slurm_cluster/start.sh`, run
+as root), runs them, then alone the ones marked `slurm_exclusive`, which
+preempt or down the node. Tests marked `slurm_multinode`
+(`tests/test_slurm_multinode.py`) need two nodes: CI's `slurm-multinode` job
+starts a cluster of three Docker containers (`tests/slurm_multinode/start.sh`),
+whose cells train with `HydraDDP` over gloo on two nodes, and runs them from
+the runner with `--basetemp` in a directory the cluster shares. Tests marked
+`slurm_gpu` (`tests/test_slurm_gpu.py`) need a real cluster of GPU nodes, so no
+CI job runs them: run by hand from a login node (its docstring says how), they
+train with `HydraDDP` and `HydraFSDP` over NCCL on one node and two, pack cells
+onto GPUs, and check the driver lock on the cluster's filesystems and from a
+second login node. A local pass covers none of these markers; do not claim it does.
 
 ## Layout
 
@@ -97,7 +95,7 @@ login node. A local pass covers none of these markers; do not claim it does.
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_slurm.py`, `_collect.py` | `mushin.slurm` (the resources a sweep's SLURM jobs ask for) and `mushin.collect` (finishes a run submitted with `wait=False`). |
 | `src/mushin/_packing.py` | GPU packing (`pin_gpu_round_robin`). |
-| `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). The detection, retrieval, image-quality and audio batteries, their built-in tasks and the `detection`, `image` and `audio` extras are deprecated in 0.22 and removed in 0.23. |
+| `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
 | `src/mushin/llm/` | `compare_scores`, `llm_judge` and `compare_llms` (`eval` extra). `compare_llms`, its output cache and its `System`, `Metric` and `Example` aliases are deprecated in 0.22 and removed in 0.23. |
 | `src/mushin/study/` | `Study`: a training sweep routed into `compare`, deprecated in 0.22 and removed in 0.23. Its features need the `eval` extra, but `import mushin` loads it. |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
@@ -255,11 +253,11 @@ login node. A local pass covers none of these markers; do not claim it does.
   as the existing tests do, or request the `cleandir` fixture, which changes
   into a temporary directory. Requesting `tmp_path` alone isolates nothing.
 - `pytest.importorskip` is only for a package outside the core, the `eval`
-  extra and the dev group (a battery extra, inspect-ai), which every test
-  environment installs; put a platform limit in an explicit skip before the
-  import. A check of what a docs page says goes in a file the CI docs job
-  runs, usually `tests/test_docs_claims.py`, since the `test` job skips
-  docs-only PRs. `tests/test_source_hygiene.py` enforces both.
+  extra and the dev group, which every test environment installs (inspect-ai);
+  put a platform limit in an explicit skip before the import. A check of what
+  a docs page says goes in a file the CI docs job runs, usually
+  `tests/test_docs_claims.py`, since the `test` job skips docs-only PRs.
+  `tests/test_source_hygiene.py` enforces both.
 - A test that stores a ConfigStore group must both mark itself
   `@pytest.mark.config_group("name")` and request the `restore_config_group`
   fixture, which is not autouse (see `tests/test_workflows.py`). The

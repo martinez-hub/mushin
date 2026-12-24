@@ -161,10 +161,7 @@ jobs:
         if: runner.os == 'macOS'
         run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
       - name: Sync environment (Python ${{ matrix.python-version }})
-        # --extra detection/image/audio exercise the optional batteries, on
-        # every platform: their deps (torchvision, pycocotools, lpips, pystoi)
-        # all install from wheels on Linux, macOS and Windows.
-        run: uv sync --extra eval --extra lightning --extra detection --extra image --extra audio --python ${{ matrix.python-version }}
+        run: uv sync --extra eval --extra lightning --python ${{ matrix.python-version }}
       - name: Show resolved environment
         run: uv pip list
       - name: Check that PyYAML has libyaml
@@ -209,7 +206,7 @@ jobs:
           args="--random-order-bucket=module --random-order-seed=$seed"
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "Test order: $args (the seed is the first 8 hex digits of $HEAD_SHA)"
-          echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra lightning --extra detection --extra image --extra audio --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
+          echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra lightning --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
       # Fails the leg if its Python waits on name lookups again (a runner
       # image or a uv release changing which Python a leg gets, say), rather
       # than letting the DDP tests take hours.
@@ -217,7 +214,7 @@ jobs:
         if: runner.os == 'macOS'
         run: uv run --no-sync python scripts/check_name_lookups.py
       - name: Run tests
-        run: uv run --extra eval --extra lightning --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
+        run: uv run --extra eval --extra lightning pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
 
   inspect-ai-adapter:
     needs: changes
@@ -253,10 +250,10 @@ jobs:
   batteries-clean-install:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    # Install the BUILT wheel (not the editable repo) with the battery extras into
-    # a fresh environment and run the battery examples against it — catches
-    # packaging / optional-extra resolution issues the editable `test` job misses.
-    # Linux only: the battery extras carry no platform markers, so they resolve
+    # Install the BUILT wheel (not the editable repo) with the eval extra into a
+    # fresh environment and run the battery examples against it: catches
+    # packaging and extra-resolution issues the editable `test` job misses.
+    # Linux only: the eval extra carries no platform markers, so it resolves
     # alike everywhere, and the `test` job runs the batteries on every platform.
     runs-on: ubuntu-latest
     steps:
@@ -266,11 +263,11 @@ jobs:
           enable-cache: true
       - name: Build wheel
         run: uv build --wheel
-      - name: Clean-env install (wheel + battery extras) and run the examples
+      - name: Clean-env install (wheel + eval extra) and run the examples
         run: |
           uv venv /tmp/clean-batteries
           uv pip install --python /tmp/clean-batteries/bin/python \
-            "$(ls dist/*.whl)[detection,image,audio]"
+            "$(ls dist/*.whl)[eval]"
           /tmp/clean-batteries/bin/python examples/batteries.py
       - name: The built wheel ships the agent guide
         run: test -s "$(/tmp/clean-batteries/bin/python -m mushin guide --path)"
@@ -409,11 +406,10 @@ jobs:
         with:
           enable-cache: true
       - name: Sync lowest-direct dependency versions (Python 3.11)
-        # With the battery extras, so the torchvision, pycocotools, lpips and
-        # pystoi floors are tested too. No extra step installs anything: what
-        # this resolves is what a user at the floors gets (setuptools comes in
-        # only as torch's dependency, at a release without pkg_resources).
-        run: uv sync --resolution lowest-direct --extra eval --extra lightning --extra detection --extra image --extra audio --python 3.11
+        # No extra step installs anything: what this resolves is what a user
+        # at the floors gets (setuptools comes in only as torch's dependency,
+        # at a release without pkg_resources).
+        run: uv sync --resolution lowest-direct --extra eval --extra lightning --python 3.11
       - name: Show resolved environment
         run: uv pip list
       - name: Run tests
@@ -455,7 +451,7 @@ jobs:
         with:
           enable-cache: true
       - name: Sync environment (Python 3.15)
-        run: uv sync --extra eval --extra lightning --extra detection --extra image --extra audio --python 3.15
+        run: uv sync --extra eval --extra lightning --python 3.15
       # For each pin, whether the lock is behind it, in packaging's version
       # order (hydra-core depends on packaging, so the venv has it): a string
       # compare puts 1.4.0 before 1.4.0rc3, and 1.10 before 1.4. `want` holds an exact version for each package, its pin where

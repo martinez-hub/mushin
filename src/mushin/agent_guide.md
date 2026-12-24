@@ -28,7 +28,6 @@ package named `mushin` is not this project.
 | `pip install "mushin-py[viz]"` | matplotlib, for plots |
 | `pip install "mushin-py[netcdf]"` | saving datasets as `.nc` files |
 | `pip install "mushin-py[mcp]"` | `mushin-mcp`, a read-only MCP server over finished runs. Deprecated in 0.22 and removed in 0.23 with the server: read runs with `mushin.show`, `mushin.best` and `mushin.diff` instead |
-| `pip install "mushin-py[detection]"` (or `image`, `audio`) | more metric batteries. Deprecated in 0.22 and removed in 0.23 with the detection, image-quality and audio batteries (and the retrieval one, which needs no extra): build the torchmetrics metrics you want into a `mushin.benchmark.Task` instead |
 | `pip install "mushin-py[slurm]"` | `launcher="submitit_slurm"`, to submit cells to a SLURM cluster (adds hydra-submitit-launcher) |
 | `pip install "mushin-py[zen]"` | hydra-zen, for configs built with `builds` or `make_config`. mushin itself no longer imports it; it is installed with mushin until the next release, then only with this extra |
 | `pip install "mushin-py[lightning]"` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback` and torch-format (`.pt`) files. Installed with mushin until the next release, then only with this extra; without it each of these raises an ImportError naming it |

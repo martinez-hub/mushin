@@ -28,8 +28,8 @@ UpdateFn = Callable[
 
 def _to_device(obj, device: torch.device):
     """Recursively move tensors to ``device`` through tensors, lists/tuples, and
-    dicts; anything else passes through. Lets one streaming loop serve tensor tasks
-    and detection's ``list[dict]`` batches alike."""
+    dicts; anything else passes through. Lets one streaming loop serve batches of
+    tensors and of ``list[dict]`` (an object detector's) alike."""
     if isinstance(obj, torch.Tensor):
         return obj.to(device)
     if isinstance(obj, dict):
@@ -74,9 +74,10 @@ def _as_float(v) -> float:
     ``np.longdouble("1e400")`` or a ``Decimal("1e400")``, which ``float()``
     reads as ``inf``.
 
-    (The COCO ``-1.0`` 'not applicable' sentinel is normalized to ``NaN``
-    upstream, inside the detection mAP battery (not here) so it is not applied
-    to metrics like the IoU variants whose range legitimately includes ``-1``.)
+    (A ``-1.0`` stays one, though COCO's mean average precision gives it for
+    'not applicable': other metrics, such as the generalized IoU, have ``-1``
+    in their range. A metric whose ``-1`` means nothing was scored returns
+    ``NaN`` for it in its own ``compute``.)
     """
     x, outer = v, ()  # outer: the dims of the one-element containers unwrapped
     # The containers unwrapped so far, by id: one that holds itself, directly

@@ -41,7 +41,7 @@ jobs:
       - name: Use uv's own Python
         run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
       - name: Sync environment (Python 3.11)
-        run: uv sync --extra eval --extra lightning --extra detection --extra image --extra audio --python 3.11
+        run: uv sync --extra eval --extra lightning --python 3.11
       - name: Show resolved environment
         run: uv pip list
       - name: Check that PyYAML has libyaml
@@ -52,7 +52,7 @@ jobs:
       # job's, so that a suite that hangs still files its issue below.
       - name: Run tests
         timeout-minutes: 120
-        run: uv run --extra eval --extra lightning --extra detection --extra image --extra audio pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
+        run: uv run --extra eval --extra lightning pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
 
       # A scheduled job whose failure only appears in the Actions tab is a job
       # nobody reads. The open issue is reused, not duplicated each day.

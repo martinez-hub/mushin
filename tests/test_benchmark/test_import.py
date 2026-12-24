@@ -21,10 +21,6 @@ def test_public_task_api_exports():
         "classification_battery",
         "segmentation_battery",
         "regression_battery",
-        "detection_battery",
-        "retrieval_battery",
-        "image_quality_battery",
-        "audio_battery",
     ]:
         assert not hasattr(mushin, name), f"mushin.{name} still resolves"
         assert name not in mushin.__all__, f"{name} still in mushin.__all__"

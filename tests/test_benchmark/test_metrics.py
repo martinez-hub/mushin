@@ -89,57 +89,6 @@ def test_a_dict_metric_expands_to_one_value_per_key():
     assert out == {"x": 1.0, "y": 2.0}
 
 
-def test_detection_battery_contents_and_map_drops_metadata():
-    pytest = __import__("pytest")
-    # The detection metric classes are gated behind torchvision + pycocotools;
-    # the `torchmetrics.detection` module itself imports without them, so skip on
-    # the real deps (otherwise this would error instead of skip when absent).
-    pytest.importorskip("torchvision")
-    pytest.importorskip("pycocotools")
-    import torch
-
-    from mushin.benchmark._metrics import detection_battery
-
-    battery = detection_battery()
-    assert set(battery) == {"map", "iou", "giou", "ciou", "diou"}
-
-    preds = [
-        {
-            "boxes": torch.tensor([[0.0, 0.0, 10.0, 10.0]]),
-            "scores": torch.tensor([0.9]),
-            "labels": torch.tensor([0]),
-        }
-    ]
-    tgts = [
-        {"boxes": torch.tensor([[0.0, 0.0, 10.0, 10.0]]), "labels": torch.tensor([0])}
-    ]
-    battery["map"].update(preds, tgts)
-    keys = set(battery["map"].compute())
-    # the three non-scalar bookkeeping keys are dropped
-    assert {"classes", "map_per_class", "mar_100_per_class"}.isdisjoint(keys)
-    # the 12 scalar AP/AR values remain
-    assert {"map", "map_50", "map_75", "map_small", "mar_100"} <= keys
-
-
-def test_detection_battery_clear_error_without_extra(monkeypatch):
-    import builtins
-
-    import pytest
-
-    from mushin.benchmark import _metrics
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "torchmetrics.detection":
-            raise ImportError("no detection extra")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    with pytest.raises(ImportError, match="mushin-py\\[detection\\]"):
-        _metrics.detection_battery()
-
-
 def test_regression_battery_end_to_end():
     import torch
     from torch.utils.data import DataLoader, TensorDataset
@@ -183,18 +132,35 @@ def test_regression_battery_end_to_end():
     assert good_val("spearman") == pytest.approx(1.0, abs=1e-4)
 
 
-def test_retrieval_battery_end_to_end():
+def test_a_task_with_an_update_fn_scores_grouped_targets():
+    """The retrieval `Task` the custom metrics guide builds."""
     import torch
     from torch.utils.data import DataLoader, Dataset
+    from torchmetrics.retrieval import RetrievalMRR, RetrievalNormalizedDCG
 
-    from mushin.benchmark import BenchmarkResult, compare
+    from mushin.benchmark import BenchmarkResult, Task, compare
+
+    def grouped_update(battery, preds, probs, target):
+        relevance, indexes = target
+        for metric in battery.values():
+            metric.update(preds, relevance, indexes=indexes)
+
+    task = Task(
+        battery=lambda num_classes=None, ignore_index=None: {
+            "ndcg": RetrievalNormalizedDCG(),
+            "mrr": RetrievalMRR(),
+        },
+        predict_fn=lambda model, x: (model(x), None),
+        requires_num_classes=False,
+        update_fn=grouped_update,
+    )
 
     # Two queries, two docs each. y = (relevance, indexes); the model maps x -> a
     # score (Identity here). The data is chosen so that the per-query grouping
-    # MATTERS: query 0's relevant doc has a LOW score (ranked last -> AP 0.5) while
-    # query 1's relevant doc has a HIGH score (AP 1.0). Grouped MAP = 0.75; if the
+    # MATTERS: query 0's relevant doc has a LOW score (ranked last -> RR 0.5) while
+    # query 1's relevant doc has a HIGH score (RR 1.0). Grouped MRR = 0.75; if the
     # update_fn dropped the `indexes=` grouping (merging both queries into one
-    # ranking) the MAP would be 0.5 instead — so asserting 0.75 guards the hook.
+    # ranking) the MRR would be 0.5 instead, so asserting 0.75 guards the hook.
     class _RetrievalDS(Dataset):
         def __init__(self):
             self.scores = torch.tensor([0.9, 0.1, 0.5, 0.4])
@@ -213,21 +179,18 @@ def test_retrieval_battery_end_to_end():
     loader = DataLoader(_RetrievalDS(), batch_size=1, collate_fn=collate)
     models = [torch.nn.Identity() for _ in range(3)]
 
-    result = compare(methods={"m": models}, data=loader, task="retrieval")
+    result = compare(methods={"m": models}, data=loader, task=task)
     assert isinstance(result, BenchmarkResult)
-    for name in ["retrieval_map", "ndcg", "mrr", "precision", "recall"]:
-        assert name in result.data
+    assert set(result.data) == {"ndcg", "mrr"}
 
     import pytest
 
     def val(name):
         return float(result.data[name].sel({"method": "m"}).values.ravel()[0])
 
-    # Grouping-sensitive values: per-query MAP/MRR are mean(0.5, 1.0) = 0.75.
-    assert val("retrieval_map") == pytest.approx(0.75, abs=1e-4)
+    # Grouping-sensitive: the per-query reciprocal ranks are 0.5 and 1.0.
     assert val("mrr") == pytest.approx(0.75, abs=1e-4)
-    for name in ["retrieval_map", "ndcg", "mrr", "precision", "recall"]:
-        assert 0.0 <= val(name) <= 1.0
+    assert 0.0 <= val("ndcg") <= 1.0
 
 
 def test_classification_auroc_leaves_out_a_class_absent_from_the_targets():

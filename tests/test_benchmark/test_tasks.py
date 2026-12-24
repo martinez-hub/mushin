@@ -15,12 +15,12 @@ def test_unknown_task_raises():
         get_task("bogus_task")
 
 
-def test_detection_task_registered_and_optional_num_classes():
-    spec = get_task("detection")
+def test_only_a_task_sized_by_class_count_requires_num_classes():
+    spec = get_task("regression")
     assert spec.requires_num_classes is False
     assert spec.prob_metrics == frozenset()
-    # classification still requires num_classes
     assert get_task("classification").requires_num_classes is True
+    assert get_task("segmentation").requires_num_classes is True
 
 
 def test_task_is_public_and_frozen():
@@ -61,7 +61,7 @@ def test_list_tasks_returns_builtins_with_descriptions():
     from mushin.benchmark._tasks import list_tasks
 
     tasks = list_tasks()
-    assert set(tasks) >= {"classification", "segmentation", "detection"}
+    assert set(tasks) == {"classification", "segmentation", "regression"}
     assert all(desc for desc in tasks.values())
 
 

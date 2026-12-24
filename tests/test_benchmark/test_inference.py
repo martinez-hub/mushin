@@ -226,9 +226,8 @@ def test_expand_metric_value_scalar_dict_and_passthrough():
         "map", {"map": torch.tensor(0.25), "map_50": torch.tensor(0.75)}
     )
     assert out == {"map": 0.25, "map_50": 0.75}
-    # `expand_metric_value` does NOT special-case -1.0 — the COCO sentinel is
-    # normalized to NaN upstream (inside the detection mAP battery), so a -1 from
-    # any other metric (e.g. an IoU variant) passes through verbatim here.
+    # -1.0 passes through verbatim: COCO's mean average precision gives it for
+    # "not applicable", but the generalized IoU has it in its range.
     assert expand_metric_value("giou", {"giou": torch.tensor(-1.0)}) == {"giou": -1.0}
 
 
