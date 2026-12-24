@@ -765,8 +765,10 @@ only this axis; its toy task does no training). `HydraDDP` / `HydraFSDP` train a
     If the launcher's process count doesn't match `num_nodes × devices`, the run
     fails fast with a clear `DDP world size mismatch` error rather than hanging.
 
-Because these strategies need real multi-GPU / multi-node hardware, they aren't
-exercised by the CPU-only examples or CI. See the
+CI trains with `HydraDDP` on CPUs only, on one node and on a two-node SLURM
+cluster, and does not train with `HydraFSDP`, which needs GPUs: the
+[multi-node guide](multinode.md#runbook-manual-check) says how to check both on
+your cluster. See the
 [lightning reference](../reference/lightning.md) for the fully declarative
 `builds(Trainer, module)` form.
 

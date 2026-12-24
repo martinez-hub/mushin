@@ -175,17 +175,18 @@ Two multi-rank cautions:
 
 ## Runbook (manual check)
 
-On every pull request that changes the code, `HydraDDP` trains a two-cell sweep
-on two CPU ranks of one node on Linux, macOS and Windows (each cell completes,
-`MetricsCallback` writes once, from rank 0, and the sweep reloads), which
-covers the single-node launch. On every change to the code, CI also starts a SLURM cluster of two
-compute nodes in Docker and trains a sweep there whose cells each run one CPU
-rank on each node, over gloo: each cell fits, then tests in the process group
-the fit formed, its record names rank 0's node, `MetricsCallback` writes once,
-from rank 0, and a job of fewer tasks than the Trainer expects fails at once
-with the world-size error. That covers the multi-node launch, but not what a
-GPU cluster adds (NCCL, several GPUs per node, the site's network and
-filesystem). To check a real multi-node run on your cluster, by hand:
+CI trains with `HydraDDP` on CPUs. On one node, it trains a two-cell sweep on
+two ranks (each cell completes, `MetricsCallback` writes once, from rank 0, and
+the sweep reloads): on Linux for every pull request that changes the code, and
+on Windows and macOS once a day. On two nodes, it starts a SLURM cluster in
+Docker and trains a sweep whose cells each run one rank on each node, over
+gloo: each cell fits, then tests in the process group the fit formed, its
+record names rank 0's node, `MetricsCallback` writes once, from rank 0, and a
+job of fewer tasks than the Trainer expects fails at once with the world-size
+error. That runs once a day, and for every pull request that changes the SLURM
+or Lightning code. It covers the multi-node launch, but not what a GPU cluster
+adds (NCCL, several GPUs per node, the site's network and filesystem). To check
+a real multi-node run on your cluster, by hand:
 
 1. `pip install "mushin-py[slurm,lightning,zen]"` on the cluster.
 2. Build the launcher config with `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition=<P>, account=<A>)`.

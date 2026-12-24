@@ -223,9 +223,10 @@ It does so after a stage that raised too, so a task that catches a stage's
 error still ends cleanly; a collective left in flight then holds the exit
 until its peers' processes end, or until the group's timeout.
 
-None of the NCCL paths runs in CI, which has no GPUs: the GPU check is runbook
-T1 (`docs/superpowers/cluster-validation-runbook.md`), which runs
-`tests/test_lightning_hydra_ddp.py` on two GPUs.
+None of the NCCL paths runs in CI, which has no GPUs. From a checkout of the
+repository, `tests/test_lightning_hydra_ddp.py` runs them on a machine with two
+GPUs, and `tests/test_slurm_gpu.py` on a SLURM cluster, where it also trains
+with `HydraFSDP`.
 
 ## Checkpoints
 
