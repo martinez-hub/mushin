@@ -12,15 +12,14 @@ uv run python examples/<name>.py
 
 !!! note "Some examples need the `eval` extra"
     The comparison/battery/LLM examples (`compare_classifiers`,
-    `train_then_compare`, `study_mnist`, `segmentation_demo`,
-    `compare_llms_demo`, `batteries`,
+    `train_then_compare`, `segmentation_demo`, `compare_llms_demo`, `batteries`,
     `inspect_ai_compare`, `prompt_injection_eval`, `llm_prompt_sweep`) use
     mushin's optional evaluation layer. On a plain `pip install mushin-py` they
     raise an install hint; run them with `pip install "mushin-py[eval]"`
     (`uv run` in this repo already includes it).
-    `compare_classifiers` and `study_mnist` download MNIST with torchvision,
-    which plain `uv run` leaves out: run them with
-    `uv run --with torchvision python examples/<name>.py`, or
+    `compare_classifiers` downloads MNIST with torchvision, which plain
+    `uv run` leaves out: run it with
+    `uv run --with torchvision python examples/compare_classifiers.py`, or
     `pip install torchvision`.
 
 ## Sweeps → datasets
@@ -36,8 +35,7 @@ uv run python examples/<name>.py
 | Example | What it shows |
 |---|---|
 | [`compare_classifiers.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_classifiers.py) | `compare(...)` two classifiers across seeds on MNIST with significance (`BenchmarkResult`). |
-| [`train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py) | Train each method across seeds in a sweep that saves the models, then `compare` them: what `Study` ran, written out. |
-| [`study_mnist.py`](https://github.com/martinez-hub/mushin/blob/main/examples/study_mnist.py) | `Study` (deprecated in 0.22, removed in 0.23): a multi-seed training sweep routed straight into `compare`, in one call. |
+| [`train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py) | Train each method across seeds in a sweep that saves the models, then `compare` them. |
 | [`segmentation_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/segmentation_demo.py) | `compare(task="segmentation")` on synthetic masks (mIoU, Dice, …). |
 | [`compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py) | Compare LLM systems across reproducible seeds with significance: score each item and pass the scores to `llm.compare_scores`, or run a corpus-level metric in a sweep and use `compare_methods`. |
 

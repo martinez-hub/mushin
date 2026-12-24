@@ -48,8 +48,7 @@ The result is a `BenchmarkResult` with a paper-ready
 **Train, then compare.**
 A sweep that trains each method for each seed saves its models, and `compare`
 scores them: the two pillars above, joined, in a few lines
-([Moving off Study](guides/study.md#moving-off-study) shows them). `Study`,
-which ran both in one call, is deprecated in 0.22 and removed in 0.23.
+([Train, then compare](guides/study.md) shows them).
 
 ## Quick example
 
@@ -88,6 +87,6 @@ ds["accuracy"].mean("seed")  # average over seeds, per learning rate
   notebooks, executed in CI: sweeps → datasets, compare & batteries, train then compare,
   resilient sweeps, LLM eval, scikit-learn, analyzing results, and LLM examples
   end to end
-- [Guides](guides/workflows.md): workflows, compare, segmentation, and `Study`
-  and the MCP server (both deprecated in 0.22, removed in 0.23)
+- [Guides](guides/workflows.md): workflows, compare, segmentation, and the MCP
+  server (deprecated in 0.22, removed in 0.23)
 - [API Reference](reference/benchmark.md): full auto-generated docs

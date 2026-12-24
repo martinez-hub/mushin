@@ -44,7 +44,7 @@ Python 3.11 to 3.15 is supported. Intel macOS is not.
 | Collect results yourself, or train with Lightning | `mushin.MultiRunMetricsWorkflow` |
 | Compare methods across seeds, with significance | `mushin.benchmark.compare_methods` |
 | Score torch models on a metric battery | `mushin.compare` |
-| Train several methods, then compare them | a sweep whose task trains and saves one model, then `mushin.compare` on the saved models; see Studies (Going further). `mushin.Study` is deprecated in 0.22 and removed in 0.23 |
+| Train several methods, then compare them | a sweep whose task trains and saves one model, then `mushin.compare` on the saved models; see Train, then compare (Going further) |
 | Compare LLM systems | score each item yourself, then `mushin.llm.compare_scores`; see LLM evaluation (Going further) |
 | Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff` (the MCP server is deprecated in 0.22 and removed in 0.23) |
 | Run cells in parallel on one machine | `launcher="joblib"` |
@@ -479,7 +479,7 @@ Check each of these:
 - [From exploration to a paper](https://martinez-hub.github.io/mushin/guides/exploration-to-paper/)
 - [Workflows, launchers, and using W&B or TensorBoard alongside](https://martinez-hub.github.io/mushin/guides/workflows/)
 - [Comparing methods](https://martinez-hub.github.io/mushin/guides/compare/) and [the metric batteries](https://martinez-hub.github.io/mushin/guides/batteries/)
-- [Studies](https://martinez-hub.github.io/mushin/guides/study/)
+- [Train, then compare](https://martinez-hub.github.io/mushin/guides/study/)
 - [LLM evaluation](https://martinez-hub.github.io/mushin/guides/llm/)
 - [Running a sweep on SLURM](https://martinez-hub.github.io/mushin/guides/slurm/)
 - [Packing small jobs onto GPUs](https://martinez-hub.github.io/mushin/guides/packing/)

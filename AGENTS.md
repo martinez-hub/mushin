@@ -12,8 +12,7 @@ and docstring say more.
 A boilerplate-free sweep engine built on Hydra: decorate an experiment, sweep
 its parameters, and get the results back as a labeled `xarray.Dataset`. The core
 install is that sweep -> dataset path. An optional evaluation layer (`compare`,
-the metric batteries, LLM evaluation, and the deprecated `Study`) lives behind
-the `eval` extra.
+the metric batteries and LLM evaluation) lives behind the `eval` extra.
 The PyPI distribution is `mushin-py`; the import name is `mushin`.
 
 mushin launches sweeps through Hydra itself and does not import hydra-zen,
@@ -113,7 +112,6 @@ second login node. A local pass covers none of these markers; do not claim it do
 | `src/mushin/_packing.py` | GPU packing (`pin_gpu_round_robin`). |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
 | `src/mushin/llm/` | `compare_scores` and `llm_judge` (`eval` extra). |
-| `src/mushin/study/` | `Study`: a training sweep routed into `compare`, deprecated in 0.22 and removed in 0.23. Its features need the `eval` extra, but `import mushin` loads it. |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
 | `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra), which also serves the agent guide. Deprecated in 0.22 and removed in 0.23, with the extra. |
 | `src/hydra_plugins/mushin_submitit/` | The launchers `run()` uses in place of `submitit_slurm`/`submitit_local`: a cell that needs no job is settled in the driver, every job is waited on, and `cells_per_job` runs several cells in one job. Hydra imports this module in every Hydra app, so it imports nothing heavy and, without the `slurm` extra, defines nothing (CI's `core-only` job checks). |
@@ -149,11 +147,9 @@ second login node. A local pass covers none of these markers; do not claim it do
   (`tests/test_lazy_imports.py` scans for it). Elsewhere, import them inside
   the function that needs them, after `_extras.require_lightning(...)`, or
   reach the eval layer through `mushin.benchmark`, so a missing extra raises
-  an `ImportError` naming `mushin-py[lightning]` or `mushin-py[eval]`.
-  `study/` is imported eagerly, so it imports `mushin.benchmark` only inside
-  functions or under `TYPE_CHECKING`. CI's `core-only` job installs no
-  extras, then removes torch and Lightning, and checks that a sweep runs and
-  each such name raises.
+  an `ImportError` naming `mushin-py[lightning]` or `mushin-py[eval]`. CI's
+  `core-only` job installs no extras, then removes torch and Lightning, and
+  checks that a sweep runs and each such name raises.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen, submitit or stdlib `logging`
   (`hydra._internal`, `JobReturn._return_value`, `logging._handlerList`) is

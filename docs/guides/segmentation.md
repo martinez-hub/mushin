@@ -87,7 +87,7 @@ where `predictions` is a `(N, H, W)` long tensor of class indices and
 ## Training, then comparing, for segmentation
 
 Train each method across seeds in a sweep that saves its models, as
-[Moving off Study](study.md#moving-off-study) shows, then pass the segmentation
+[Train, then compare](study.md) shows, then pass the segmentation
 arguments to `compare`:
 
 ```python
@@ -105,8 +105,7 @@ result = mushin.compare(
 seeds to reach `alpha=0.05` for two methods (more for more methods), and
 warns when it cannot. Over 3 seeds, as here and in the runnable example
 above, pass `test="welch"`, or train more seeds: see
-[Statistics](statistics.md#underpowered-test-warning). `Study`, which took
-the same arguments, is deprecated in 0.22 and removed in 0.23.
+[Statistics](statistics.md#underpowered-test-warning).
 
 !!! tip "Pitfalls"
     - **Input shape:** Models must accept `(N, C, H, W)` and return

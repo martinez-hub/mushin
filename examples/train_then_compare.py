@@ -2,17 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Train several methods across seeds, then compare the trained models.
 
-These are the two steps `mushin.Study` ran for you, written out; `Study` is
-deprecated in 0.22 and removed in 0.23.
-
 1. A sweep over ``method`` x ``seed`` whose task trains one model and saves it
    at a path named by its method and seed.
-2. `mushin.compare` on the saved models, which is what `Study` and
-   `Study.from_checkpoints` called. It gives the same `BenchmarkResult`.
+2. `mushin.compare` on the saved models, which returns a `BenchmarkResult`.
 
 The sweep is an ordinary one, so ``on_error="nan"`` records a failed training
-run and ``resume=True`` trains only what is missing, as they did for `Study`;
-`run` refuses to compare while a training run is missing, as `Study.run` did.
+run and ``resume=True`` trains only what is missing; `run` refuses to compare
+while a training run is missing.
 
 Run it (CPU, a few seconds, synthetic data)::
 

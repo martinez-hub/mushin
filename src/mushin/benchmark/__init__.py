@@ -3,14 +3,14 @@
 """Standard evaluation protocols: run a benchmark, get a labeled dataset back."""
 # ruff: noqa: E402 - the install-hint guard runs before the imports it protects
 
-# The evaluation layer (compare, batteries, LLM eval, Study) is an optional extra
+# The evaluation layer (compare, batteries, LLM eval) is an optional extra
 # so the core sweep -> dataset install stays lean. Surface a clear install hint
 # instead of a raw torchmetrics/scipy ImportError when the extra is missing.
 from .._extras import require_eval as _require_eval
 
 _require_eval(
-    "mushin's evaluation features (compare, the metric batteries, LLM "
-    "evaluation, and Study) require the optional 'eval' extra:\n\n"
+    "mushin's evaluation features (compare, the metric batteries, and LLM "
+    "evaluation) require the optional 'eval' extra:\n\n"
     "    pip install mushin-py[eval]\n"
 )
 

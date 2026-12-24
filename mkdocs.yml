@@ -76,7 +76,7 @@ nav:
       - Comparing methods: guides/compare.md
       - Built-in batteries: guides/batteries.md
       - LLM evaluation: guides/llm.md
-      - Studies: guides/study.md
+      - Train, then compare: guides/study.md
       - Resilient & resumable sweeps: guides/resilience.md
       - From exploration to a paper: guides/exploration-to-paper.md
       - Running a sweep on SLURM: guides/slurm.md
@@ -101,7 +101,6 @@ nav:
       - analysis: reference/analysis.md
       - benchmark: reference/benchmark.md
       - llm: reference/llm.md
-      - study: reference/study.md
       - workflows: reference/workflows.md
       - lightning: reference/lightning.md
       - utils: reference/utils.md

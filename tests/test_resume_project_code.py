@@ -997,98 +997,6 @@ def test_an_unguarded_script_can_extend_its_grid(tmp_path):
     assert calls.read_text() == "xxxxxx"
 
 
-# --- Study ------------------------------------------------------------------
-
-
-def _train_module(root, name):
-    (root / f"{name}.py").write_text(
-        textwrap.dedent(f"""
-            from pathlib import Path
-
-            import {HELPERS} as helpers
-
-
-            def train(seed):
-                p = Path(f"ckpt_{{seed}}.bin")
-                p.write_text(str(helpers.scale(seed + 1)))
-                return str(p.resolve())
-            """)
-    )
-    sys.modules.pop(name, None)
-    return importlib.import_module(name)
-
-
-@pytest.fixture
-def in_cwd(tmp_path):
-    cwd = tmp_path / "cwd"
-    cwd.mkdir()
-    old = os.getcwd()
-    os.chdir(cwd)
-    yield cwd
-    os.chdir(old)
-
-
-def test_study_reruns_when_a_method_helper_changes(project, in_cwd):
-    from mushin.study._sweep import run_training_sweep
-
-    root, _ = project
-    train_mod = _train_module(root, "mushin_t_train")
-    try:
-        wd = str(root / "study")
-        run_training_sweep(
-            {"m": train_mod.train}, seeds=[0], ckpt_dir=root / "ck", working_dir=wd
-        )
-        _write(root, scale=100)
-        importlib.reload(sys.modules[HELPERS])
-        with pytest.warns(
-            UserWarning, match=rf"code the task reaches \({HELPERS} \(file\)\)"
-        ):
-            ckpts = run_training_sweep(
-                {"m": train_mod.train},
-                seeds=[0],
-                ckpt_dir=root / "ck",
-                working_dir=wd,
-                resume=True,
-            )
-        assert pathlib.Path(ckpts["m"][0]).read_text() == "100.0"
-    finally:
-        sys.modules.pop("mushin_t_train", None)
-
-
-def test_study_methods_fingerprint_is_the_one_main_recorded(project, in_cwd):
-    """The methods fingerprint is a config value: if it moved, every Study sweep
-    recorded before this change would re-train. Pin main's formula. Study's
-    own code (mushin) is not in the record, so a checkpoint path is not."""
-    import inspect
-
-    import yaml
-
-    from mushin.study._sweep import run_training_sweep
-
-    root, _ = project
-    train_mod = _train_module(root, "mushin_t_train2")
-    try:
-        wd = root / "study2"
-        run_training_sweep(
-            {"m": train_mod.train},
-            seeds=[0],
-            ckpt_dir=root / "ck2",
-            working_dir=str(wd),
-        )
-        text_hash = hashlib.sha256(
-            inspect.getsource(train_mod.train).encode()
-        ).hexdigest()[:16]
-        expected = hashlib.sha256(f"m:{text_hash}".encode()).hexdigest()[:16]
-        (config,) = wd.rglob(".hydra/config.yaml")
-        assert yaml.safe_load(config.read_text())["methods_fingerprint"] == expected
-        (status,) = wd.rglob(STATUS_FILE)
-        code = json.loads(status.read_text())["code_deps"]["code"]
-        assert f"{HELPERS} (file)" in code  # the training function's helper
-        assert not any(k.startswith("mushin") and "study" in k for k in code)
-    finally:
-        sys.modules.pop("mushin_t_train2", None)
-
-
 # --- pre_task and the config's targets -----------------------------------------
 
 
@@ -1756,7 +1664,7 @@ def test_a_partials_bound_function_records_its_module(project):
 
 
 def test_a_bound_method_root_records_its_module(project):
-    """Study can be given a bound method (`trainer.fit`)."""
+    """A task can be a bound method (`task = staticmethod(trainer.fit)`)."""
     root, _ = project
     mod = _module(
         root,
@@ -1913,8 +1821,8 @@ def test_a_nested_namespace_package_does_not_drop_the_record(project):
 
 
 def test_a_lambda_root_in_a_script_counts_what_it_reads(tmp_path):
-    """Study methods given as lambdas in the script: `{"a": lambda s: train(s,
-    LR)}` reads `train` and `LR`."""
+    """A task given as a lambda in the script, `lambda s: train(s, LR)`, reads
+    `train` and `LR`."""
     from mushin._resume import driver_script_entries
 
     path = tmp_path / "mushin_t_lam.py"

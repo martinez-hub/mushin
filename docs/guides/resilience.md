@@ -582,8 +582,7 @@ same options, so you get fail-soft, resumable *training* runs with the same
 guarantees. Check `is_complete` before comparing the saved models, so an
 incomplete training sweep stops there rather than compare the methods on the
 seeds that trained. With `train` the sweep from
-[Moving off Study](study.md#moving-off-study), whose task trains one model and
-saves it:
+[Train, then compare](study.md), whose task trains one model and saves it:
 
 ```python
 import mushin
@@ -605,12 +604,10 @@ if not train.workflow.is_complete:
 
 Then pass the saved models to `mushin.compare`. The `run` of
 [`examples/train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py)
-does both steps and passes these options to the sweep. `Study`, deprecated in
-0.22 and removed in 0.23, took the same options and raised the same way from
-`Study.run`.
+does both steps and passes these options to the sweep.
 
 ## See also
 
 - [Workflows & sweeps](workflows.md): the multirun API
 - [Comparing methods](compare.md): the `compare` API
-- [Studies](study.md): the train → compare motion
+- [Train, then compare](study.md): train in a sweep, then compare the saved models

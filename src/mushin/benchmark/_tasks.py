@@ -81,8 +81,7 @@ _TASKS: dict[str, Task] = {
 
 def register_task(name: str, task: Task, *, overwrite: bool = False) -> None:
     """Register ``task`` under ``name`` so ``compare(task=name)`` can look it
-    up (and the deprecated ``Study(task=name)``). Set ``overwrite=True`` to
-    replace an existing entry."""
+    up. Set ``overwrite=True`` to replace an existing entry."""
     if not isinstance(name, str) or not name:
         raise ValueError("`name` must be a non-empty string")
     if not isinstance(task, Task):

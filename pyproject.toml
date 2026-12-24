@@ -155,8 +155,8 @@ lightning = [
     "torch >= 2.8.0",
     "pytorch-lightning >= 2.4.0",
 ]
-# The evaluation layer: `compare`, the metric batteries, LLM evaluation, and
-# `Study`. Kept out of the core install (whose identity is sweep -> dataset) so a
+# The evaluation layer: `compare`, the metric batteries, and LLM evaluation.
+# Kept out of the core install (whose identity is sweep -> dataset) so a
 # plain `pip install mushin-py` stays lean. torchmetrics/scipy are used ONLY here.
 # Floors: scipy 1.13 is the first NumPy-2-compatible release (lower floors are ABI-
 # incompatible, `_ARRAY_API not found`). torchmetrics 1.0 is the first release
@@ -250,7 +250,7 @@ mushin = ["py.typed", "agent_guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["examples", "tests", "tests/plugins"]  # tests: the leak guard (_global_state), CI's split of the suite (_shards) and shared helpers (_docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks, _slurm_ddp, _slurm_gpu); tests/plugins: hydra_plugins test sweeper
+pythonpath = ["examples", "tests", "tests/plugins"]  # tests: the leak guard (_global_state), CI's split of the suite (_shards) and shared helpers (_docs_site, _separated, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks, _slurm_ddp, _slurm_gpu); tests/plugins: hydra_plugins test sweeper
 addopts = "-m 'not slurm_cluster and not slurm_multinode and not slurm_gpu'"
 markers = [
     "slurm_cluster: runs sweeps on a SLURM cluster, the one tests/slurm_cluster/start.sh starts (deselected by default; CI's slurm-cluster job runs them)",
@@ -270,7 +270,6 @@ filterwarnings = [
     # warning whatever these say. Each names its message, so any other
     # deprecation still shows.
     "ignore:mushin's MCP server:DeprecationWarning",
-    "ignore:Study is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]
