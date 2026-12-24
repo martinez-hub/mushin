@@ -4,9 +4,7 @@ Run it (no network, no real LLM):  python examples/compare_llms_demo.py
 Requires the eval extra:  pip install "mushin-py[eval]"
 
 `run_with_scores(data)` scores each item and compares the scores with
-`compare_scores`. `run(data)` makes the same comparison through `compare_llms`,
-which is deprecated in 0.22 and removed in 0.23, so it warns; the two give the
-same result (in general, up to floating-point rounding in the means). `run_corpus_metric` compares the systems on a metric with no
+`compare_scores`. `run_corpus_metric` compares the systems on a metric with no
 per-item scores, a corpus-level one, through a sweep and `compare_methods`.
 The test suite runs each on a small synthetic eval set, so CI never needs a
 real model or API key.
@@ -21,7 +19,7 @@ import pandas as pd
 
 import mushin
 from mushin.benchmark import BenchmarkResult, compare_methods
-from mushin.llm import compare_llms, compare_scores
+from mushin.llm import compare_scores
 
 
 # --8<-- [start:systems]
@@ -98,21 +96,6 @@ def run_with_scores(data: list[dict]) -> BenchmarkResult:
 
 
 # --8<-- [end:scores]
-
-
-# --8<-- [start:run]
-def run(data: list[dict]) -> BenchmarkResult:
-    """The same comparison through `compare_llms` (deprecated in 0.22)."""
-    return compare_llms(
-        systems=SYSTEMS,
-        data=data,
-        metric=exact_match,
-        seeds=SEEDS,
-        test="welch",
-    )
-
-
-# --8<-- [end:run]
 
 
 # --8<-- [start:corpus]

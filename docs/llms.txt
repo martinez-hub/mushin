@@ -47,7 +47,7 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 - [Batch size & learning rate](https://martinez-hub.github.io/mushin/guides/auto-tuning/): run Lightning's `Tuner` once, outside the sweep, and put the values in the config every run uses
 - [Comparing methods](https://martinez-hub.github.io/mushin/guides/compare/): `benchmark.compare` across seeds with significance tests
 - [Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/): classification, segmentation and regression metrics; for any other domain, build a `Task` from torchmetrics
-- [LLM evaluation](https://martinez-hub.github.io/mushin/guides/llm/): score each item, then `compare_scores` tests across seeds (Holm-corrected) and items; `llm_judge`; `compare_llms` is deprecated in 0.22 and removed in 0.23
+- [LLM evaluation](https://martinez-hub.github.io/mushin/guides/llm/): score each item, then `compare_scores` tests across seeds (Holm-corrected) and items; `llm_judge`
 - [Studies](https://martinez-hub.github.io/mushin/guides/study/): train each method in a sweep, then `compare` the saved models; `Study`, which did both, is deprecated in 0.22 and removed in 0.23
 - [Resilient & resumable sweeps](https://martinez-hub.github.io/mushin/guides/resilience/): `on_error="nan"`, `resume=True` across hard kills and preemption, per-run provenance
 - [From exploration to a paper](https://martinez-hub.github.io/mushin/guides/exploration-to-paper/): moving from a quick exploratory grid to a paper-ready sweep
@@ -64,7 +64,7 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 
 - [analysis](https://martinez-hub.github.io/mushin/reference/analysis/): `show`, `best`, `diff` and CSV export over a sweep directory
 - [benchmark](https://martinez-hub.github.io/mushin/reference/benchmark/): `compare_methods`, `compare` and `BenchmarkResult`, the `Task` registry, and the metric batteries
-- [llm](https://martinez-hub.github.io/mushin/reference/llm/): `compare_scores`, `llm_judge`, and the deprecated `compare_llms` with its `System`, `Metric` and `Example` types
+- [llm](https://martinez-hub.github.io/mushin/reference/llm/): `compare_scores` and `llm_judge`
 - [study](https://martinez-hub.github.io/mushin/reference/study/): `Study` (deprecated)
 - [workflows](https://martinez-hub.github.io/mushin/reference/workflows/): `sweep`, `multirun`, `hydra_list`, `MultiRunMetricsWorkflow`, `ResumeContext`
 - [lightning](https://martinez-hub.github.io/mushin/reference/lightning/): `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and the cluster and GPU helpers

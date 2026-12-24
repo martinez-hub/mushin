@@ -733,8 +733,6 @@ def test_the_llm_notebooks_demos_show_what_their_text_says(capsys):
         source = "".join(cell["source"])
         if cell["cell_type"] != "code":
             continue
-        if "compare_llms" in source and "import" in source:
-            break  # section 3 runs systems: not part of these two demos
         exec(compile(source, str(path), "exec"), namespace)
     capsys.readouterr()
     row = namespace["row"]
@@ -776,32 +774,20 @@ def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
     resamples that reverse the winner is half of it."""
     import numpy as np
 
-    from mushin.llm import compare_llms
+    from mushin.llm import compare_scores
 
     rng = np.random.default_rng(7)
     n = 200
     adv = rng.choice([1.0, -1.0], size=n, p=[0.55, 0.45])
     base = rng.random(n)
 
-    def make(sign):
-        def system(inputs, seed):
-            r = np.random.default_rng(1000 + seed)
-            return [
-                float(base[i] + 0.5 * sign * adv[i] + 0.01 * r.standard_normal())
-                for i in inputs
-            ]
-
-        return system
+    def scores(sign):
+        noise = [np.random.default_rng(1000 + s).standard_normal(n) for s in range(5)]
+        return base + 0.5 * sign * adv + 0.01 * np.array(noise)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        res = compare_llms(
-            {"A": make(+1), "B": make(-1)},
-            data=[{"input": i, "reference": None} for i in range(n)],
-            metric=lambda o, r: o,
-            seeds=range(5),
-            test="welch",
-        )
+        res = compare_scores({"A": scores(+1), "B": scores(-1)}, test="welch")
     row = res.comparisons.iloc[0]
     flat = " ".join(
         (ROOT / "docs" / "guides" / "llm.md").read_text(encoding="utf-8").split()

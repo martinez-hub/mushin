@@ -519,7 +519,7 @@ def zen_resolves(task: Any) -> bool:
 def instantiate(config: Any, *args: Any, **kwargs: Any) -> Any:
     """``hydra.utils.instantiate(config, *args, **kwargs)``, as hydra-zen's
     ``instantiate`` called it for mushin (``zen`` instantiates each config
-    field a task takes through it, and `mushin.llm` each system config).
+    field a task takes through it).
 
     A dataclass config (a type or an instance, as ``builds`` makes) becomes
     a structured config that may hold any object: Hydra 1.4 stopped allowing

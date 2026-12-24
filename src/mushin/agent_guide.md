@@ -45,7 +45,7 @@ Python 3.11 to 3.15 is supported. Intel macOS is not.
 | Compare methods across seeds, with significance | `mushin.benchmark.compare_methods` |
 | Score torch models on a metric battery | `mushin.compare` |
 | Train several methods, then compare them | a sweep whose task trains and saves one model, then `mushin.compare` on the saved models; see Studies (Going further). `mushin.Study` is deprecated in 0.22 and removed in 0.23 |
-| Compare LLM systems | score each item yourself, then `mushin.llm.compare_scores`; see LLM evaluation (Going further). `mushin.llm.compare_llms` is deprecated in 0.22 and removed in 0.23 |
+| Compare LLM systems | score each item yourself, then `mushin.llm.compare_scores`; see LLM evaluation (Going further) |
 | Inspect finished runs | `mushin.show`, `mushin.best`, `mushin.diff` (the MCP server is deprecated in 0.22 and removed in 0.23) |
 | Run cells in parallel on one machine | `launcher="joblib"` |
 | Run several jobs on each GPU | Ray; see the GPU packing guide (Going further). `pin_gpu_round_robin` needs a fresh process per job, which joblib does not promise: a worker runs a later job once its own has ended, and later sweeps in the same Python process; the pin raises then rather than mispin |

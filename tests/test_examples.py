@@ -75,7 +75,7 @@ def test_study_mnist_example_runs_on_synthetic(tmp_path):
 
 
 def test_compare_llms_demo_example_runs_on_synthetic():
-    from compare_llms_demo import run, run_with_scores
+    from compare_llms_demo import SEEDS, run_with_scores
 
     from mushin.benchmark import BenchmarkResult
 
@@ -89,36 +89,31 @@ def test_compare_llms_demo_example_runs_on_synthetic():
     # real (non-NaN) p-values, not a masked zero-variance result.
     assert not result.comparisons["p_value"].isna().any()
     assert bool(result.comparisons["significant"].iloc[0])
-    # What the guide says of moving off compare_llms (deprecated in 0.22):
-    # per-item scores through compare_scores give the comparison it gave.
-    with pytest.warns(DeprecationWarning, match=r"^mushin\.llm\.compare_llms"):
-        old = run(data)
-    pd.testing.assert_frame_equal(result.comparisons, old.comparisons)
-    xr.testing.assert_equal(result.data, old.data)
+    # The runs carry the seeds the systems were given, not 0, 1, ....
+    assert result.data["seed"].values.tolist() == list(SEEDS)
 
 
-def test_a_corpus_metric_compared_through_a_sweep_gives_what_compare_llms_gave(
-    tmp_path,
-):
-    """The guide's way off compare_llms (deprecated in 0.22) for a metric with
-    no per-item scores: a sweep over method and seed, then compare_methods,
-    gives the seed-axis comparison compare_llms gave for that metric."""
+def test_a_corpus_metric_is_compared_across_seeds_through_a_sweep(tmp_path):
+    """The guide's way to compare a metric with no per-item scores: a sweep
+    over method and seed whose task returns it, then compare_methods, is
+    Welch's test over the metric of each run."""
     from compare_llms_demo import SEEDS, SYSTEMS, build_data, run_corpus_metric
-    from torchmetrics.text import CharErrorRate
+    from scipy.stats import ttest_ind
+    from torchmetrics.functional.text import char_error_rate
 
-    from mushin.llm import compare_llms
-
-    table = run_corpus_metric(8, tmp_path)
-    with pytest.warns(DeprecationWarning, match=r"^mushin\.llm\.compare_llms"):
-        old = compare_llms(
-            SYSTEMS, build_data(8), metric=CharErrorRate(), seeds=SEEDS, test="welch"
-        ).comparisons
-    assert len(table) == len(old) == 1
-    shared = [c for c in table.columns if c in old.columns]
-    assert {"metric", "p_value", "significant"} <= set(shared)
-    pd.testing.assert_frame_equal(
-        table[shared].reset_index(drop=True), old[shared].reset_index(drop=True)
-    )
+    (row,) = run_corpus_metric(8, tmp_path).itertuples()
+    data = build_data(8)
+    inputs = [example["input"] for example in data]
+    references = [example["reference"] for example in data]
+    rates = {
+        name: [float(char_error_rate(run(inputs, s), references)) for s in SEEDS]
+        for name, run in SYSTEMS.items()
+    }
+    assert row.metric == "char_error_rate"
+    a, b = rates[row.method_a], rates[row.method_b]
+    assert row.mean_diff == pytest.approx(sum(a) / len(a) - sum(b) / len(b))
+    assert row.p_value == pytest.approx(ttest_ind(a, b, equal_var=False).pvalue)
+    assert "item_diff" not in row._fields  # no per-item scores to resample
 
 
 def test_train_then_compare_example_gives_what_study_gave(tmp_path):

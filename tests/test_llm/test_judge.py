@@ -1,6 +1,6 @@
 import pytest
 
-from mushin.llm import llm_judge
+from mushin.llm import compare_scores, llm_judge
 
 
 def test_judge_scores_and_is_seeded():
@@ -15,6 +15,29 @@ def test_judge_scores_and_is_seeded():
     assert seen["seed"] == 7
 
 
+def test_a_judges_scores_flow_through_compare_scores():
+    """The guide's loop: the judge gets each output, and the trial's seed in
+    place of the metric's default, and its scores are compared."""
+    seen = set()
+
+    def judge(prompt, seed):
+        seen.add(seed)
+        # the template embeds the candidate output; score 1 if it says "yes"
+        return "yes" if "Candidate answer:\nyes" in prompt else "no"
+
+    metric = llm_judge(judge, "Is the answer yes?")
+    outputs = {"A": ["yes"] * 6, "B": ["yes", "no"] * 3}
+    result = compare_scores(
+        {
+            name: [[metric(o, None, seed=seed) for o in outs] for seed in (5, 9)]
+            for name, outs in outputs.items()
+        },
+        item_bootstrap=0,
+    )
+    assert result.data["score"].values.tolist() == [[1.0, 1.0], [0.5, 0.5]]
+    assert seen == {5, 9}
+
+
 def test_parse_variants():
     from mushin.llm._judge import parse_score
 
@@ -26,23 +49,6 @@ def test_parse_variants():
         parse_score("hmm, maybe?")
 
 
-def test_judge_metric_flows_through_compare_llms():
-    from mushin.llm import compare_llms
-
-    data = [{"input": i, "reference": "yes" if i % 2 == 0 else "no"} for i in range(6)]
-
-    def judge(prompt, seed):
-        # the template embeds the candidate output; score 1 if it contains "yes"
-        return "yes" if "Candidate answer:\nyes" in prompt else "no"
-
-    def sysA(inputs, seed):
-        return ["yes"] * len(inputs)
-
-    metric = llm_judge(judge, "Is the answer yes?")
-    result = compare_llms({"A": sysA}, data, metric=metric, seeds=range(2))
-    assert "score" in result.data.data_vars
-
-
 def test_parse_rejects_out_of_range():
     from mushin.llm._judge import parse_score
 
@@ -50,25 +56,6 @@ def test_parse_rejects_out_of_range():
         parse_score("score: 5")
     with pytest.raises(ValueError, match="outside"):
         parse_score("7")
-
-
-def test_judge_receives_trial_seed():
-    """compare_llms threads the per-trial seed through an llm_judge metric."""
-    from mushin.llm import compare_llms
-
-    seen = set()
-
-    def judge(prompt, seed):
-        seen.add(seed)
-        return "yes"
-
-    data = [{"input": i, "reference": "x"} for i in range(3)]
-
-    def sysA(inputs, seed):
-        return ["yes"] * len(inputs)
-
-    compare_llms({"A": sysA}, data, metric=llm_judge(judge, "ok?"), seeds=[5, 9])
-    assert seen == {5, 9}  # judge got the trial seeds, not the fixed default 0
 
 
 def test_parse_explicit_score_beats_leading_verdict():

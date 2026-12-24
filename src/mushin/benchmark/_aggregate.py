@@ -28,9 +28,8 @@ def check_method_names(names: Iterable[Hashable]) -> None:
     string's trailing NUL characters (``"a"`` and ``"a\\x00"`` both become
     ``"a"``), and turns a mix of name types into strings (``1`` and ``"1"``
     both become ``"1"``). Methods sharing a label could not be told apart, so
-    the error names every group of colliding names. ``compare``,
-    ``compare_llms`` and ``Study.run`` call it before any model is evaluated,
-    system called or method trained."""
+    the error names every group of colliding names. ``compare`` and
+    ``Study.run`` call it before any model is evaluated or method trained."""
     names = list(names)
     labels = xr.Dataset(coords={"method": names})["method"].values
     clashes = _read_alike(labels)

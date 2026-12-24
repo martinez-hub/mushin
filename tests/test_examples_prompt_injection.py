@@ -70,15 +70,15 @@ def test_demo_runs_and_surfaces_the_blind_spot(capsys):
     assert "would OTHER ATTACKS agree?" in out
 
     # Five attack shapes is a five-sample problem, and mushin says so. The demo
-    # used to wrap compare_llms in a blanket `simplefilter("ignore")`. Once
+    # used to wrap the comparison in a blanket `simplefilter("ignore")`. Once
     # `clusters=` was added that filter started swallowing mushin's own "this
     # interval is unreliable" warning, while the demo printed the interval.
     assert "mushin warns" in out
     assert "only 5 clusters" in out
     assert "add attack SHAPES" in out
     # Every caveat it prints is about the suite: the demo calls nothing
-    # deprecated (it used compare_llms, deprecated in 0.22), so no
-    # deprecation reads as one of mushin's caveats on the result.
+    # deprecated, so no deprecation reads as one of mushin's caveats on the
+    # result.
     assert "deprecated" not in out
 
 

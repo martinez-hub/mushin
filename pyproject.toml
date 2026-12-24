@@ -271,8 +271,6 @@ filterwarnings = [
     # deprecation still shows.
     "ignore:mushin's MCP server:DeprecationWarning",
     "ignore:Study is deprecated:DeprecationWarning",
-    "ignore:mushin\\.llm\\.compare_llms is deprecated:DeprecationWarning",
-    "ignore:mushin\\.llm\\.(System|Metric|Example) is deprecated:DeprecationWarning",
 ]
 
 [tool.ruff]

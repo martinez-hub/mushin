@@ -615,32 +615,26 @@ def _same_float(got, expected):
 @example(case=(OverflowError, Decimal("1e400")))
 @example(case=(float("inf"), Decimal("Infinity")))
 def test_a_metric_value_is_scored_only_when_it_is_a_number(case):
-    """One rule for what a metric value holding one value scores, in
-    `compare`'s battery and in `compare_llms` (a plain callable's score, and
-    a torchmetrics metric's value): a real number (a bool, an int, a float, a
-    numpy or torch number, a Fraction, a Decimal) scores as itself, under
-    -W error; anything else raises TypeError saying it is not a number.
+    """What a metric value holding one value scores in `compare`'s battery: a
+    real number (a bool, an int, a float, a numpy or torch number, a
+    Fraction, a Decimal) scores as itself, under -W error; anything else
+    raises TypeError saying it is not a number.
 
     Regression: R14. The docs and fragment said a value that is not a number
     raises, but _as_float ended in float(), which reads text: "0.5", b"0.5",
-    ["0.5"] and np.array(["0.5"]) scored 0.5. compare_llms's torchmetrics
-    path read None as NaN and a bytearray as its byte codes, and failed on a
-    bfloat16 tensor. Round 2: a datetime64 or timedelta64 in nanoseconds
+    ["0.5"] and np.array(["0.5"]) scored 0.5. Round 2: a datetime64 or timedelta64 in nanoseconds
     still scored its count of units, as .item() gives it. Round 8 (K3): a
     finite number past float64's range raises OverflowError, as float() of
     such an int does, where a Decimal one scored inf."""
-    from mushin.llm._compare import _to_scalar
-
     expected, value = case
-    for coerce in (_as_float, lambda v: _to_scalar(v, "m")):
-        if expected is None:
-            with pytest.raises(TypeError, match="not a number"):
-                coerce(value)
-        elif expected is OverflowError:
-            with pytest.raises(OverflowError, match="too large"):
-                coerce(value)
-        else:
-            assert _same_float(coerce(value), expected)
+    if expected is None:
+        with pytest.raises(TypeError, match="not a number"):
+            _as_float(value)
+    elif expected is OverflowError:
+        with pytest.raises(OverflowError, match="too large"):
+            _as_float(value)
+    else:
+        assert _same_float(_as_float(value), expected)
 
 
 # --- Every numpy scalar type, at every entry point ----------------------------
@@ -802,45 +796,16 @@ def _within(seconds: float, call):
 
 def _read_by_each_entry_point(value):
     """``{entry point: float or exception type}``: ``value`` read as a
-    metric value by `compare`'s battery, by `compare_llms` (a plain
-    callable's score, and a torchmetrics metric's value), and by
-    `compare_scores` (one item, and the array as a system's scores)."""
-    import torchmetrics
-
+    metric value by `compare`'s battery, and by `compare_scores` (one item,
+    and the array as a system's scores)."""
     from mushin.benchmark._inference import expand_metric_value
-    from mushin.llm import compare_llms, compare_scores
+    from mushin.llm import compare_scores
 
-    class Computes(torchmetrics.Metric):
-        def update(self, preds, target):
-            pass
-
-        def compute(self):
-            return value
-
-    def system(inputs, seed):
-        return list(inputs)
-
-    def score_of(result, var="score"):
-        return float(result.data[var].values[0, 0])  # method "a", seed 0
-
-    def llms(*args, **kwargs):
-        # In the call, which `_within` may make on another thread: every
-        # warning but compare_llms' own deprecation (0.22) stays an error.
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", r"mushin\.llm\.compare_llms is deprecated", DeprecationWarning
-            )
-            return compare_llms(*args, **kwargs)
+    def score_of(result):
+        return float(result.data["score"].values[0, 0])  # method "a", seed 0
 
     calls = {
         "battery": lambda: expand_metric_value("m", value)["m"],
-        "callable": lambda: score_of(
-            llms({"a": system}, ["q"], lambda o, r: value, seeds=[0], item_bootstrap=0)
-        ),
-        "torchmetrics": lambda: score_of(
-            llms({"a": system}, ["q"], Computes(), seeds=[0], item_bootstrap=0),
-            "computes",
-        ),
         "scores": lambda: score_of(
             compare_scores({"a": [value], "b": [0.5]}, item_bootstrap=0)
         ),
@@ -858,8 +823,8 @@ def _read_by_each_entry_point(value):
     return read
 
 
-# Every warning is an error: one seed (one system in compare_llms, a single
-# run in compare_scores) warns of nothing, so it cannot hide behind one.
+# Every warning is an error: a single run in compare_scores warns of nothing,
+# so a warning of numpy's cannot hide behind one of its own.
 @pytest.mark.filterwarnings("error")
 @given(case=_numpy_value())
 # The reported values: each never returned.
@@ -869,7 +834,7 @@ def _read_by_each_entry_point(value):
 # A longdouble past float64's range, where the platform has one: inf.
 @example(case=(_PAST_FLOAT64, _PAST_FLOAT64))
 @example(case=(_PAST_FLOAT64, np.array([_PAST_FLOAT64])))
-# A 0-d one, which the torchmetrics path read as inf (round 10).
+# A 0-d one, which was read as inf (round 10).
 @example(case=(_PAST_FLOAT64, np.array(_PAST_FLOAT64)))
 # A void array, whose bytes compare_scores read as text ("1" as 1.0).
 @example(case=(np.void(b"1"), np.array([np.void(b"1")])))
@@ -890,8 +855,8 @@ def _read_by_each_entry_point(value):
         np.array([(0.5,)], dtype=[("x", "f8")])[0],
     )
 )
-# A masked time or record (round 10, G5), which compare_scores and the
-# torchmetrics path read as NaN where _as_float refuses it.
+# A masked time or record (round 10, G5), which compare_scores read as NaN
+# where _as_float refuses it.
 @example(
     case=(
         np.timedelta64(5, "ns"),
@@ -911,8 +876,7 @@ def _read_by_each_entry_point(value):
 def test_every_numpy_scalar_is_read_or_refused_at_every_entry_point(case):
     """Whatever numpy scalar a metric value holds (as itself, in a 0-d or
     one-element array of its dtype, or in an object array), `compare`'s
-    battery, `compare_llms` (a plain callable and a torchmetrics metric) and
-    `compare_scores` each read it as its float, or refuse it with the error
+    battery and `compare_scores` each read it as its float, or refuse it with the error
     their docs give, under -W error and in bounded time: a real number is
     read (a longdouble as the nearest float64), a finite one past float64's
     range raises OverflowError (as float(10**400) does), and a complex
@@ -989,25 +953,3 @@ def test_a_score_past_float64s_range_is_refused_naming_the_system_and_item(score
         compare_scores({"a": scores, "b": [0.5, 0.6]}, item_bootstrap=0)
     with pytest.raises(ValueError, match="NaN or infinite"):
         compare_scores({"a": [0.5, "-inf"], "b": [0.5, 0.6]}, item_bootstrap=0)
-
-
-@pytest.mark.parametrize(
-    "value",
-    [np.array([0.5, _PAST_FLOAT64]), [Decimal("1e400")], [0.5, 10**400]],
-    ids=["longdouble", "decimal", "int"],
-)
-def test_a_torchmetrics_value_past_float64s_range_is_refused_naming_the_metric(
-    value,
-):
-    """`compare_llms` refuses a torchmetrics value past float64's range with
-    an OverflowError naming the metric and the value, as `compare_scores`
-    names the system and the item.
-
-    Regression: round 8b. The error said only "longdouble too large to
-    convert to float", whichever metric computed it."""
-    from mushin.llm._compare import _to_scalar
-
-    if not np.isfinite(_PAST_FLOAT64) and isinstance(value, np.ndarray):
-        pytest.skip("this platform's longdouble is float64")
-    with pytest.raises(OverflowError, match=r"metric 'm' computed .*, which holds"):
-        _to_scalar(value, "m")
