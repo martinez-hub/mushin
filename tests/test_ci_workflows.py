@@ -102,6 +102,54 @@ def test_no_ci_job_or_step_may_fail_without_failing_ci():
             assert "continue-on-error" not in step, (name, step.get("name"))
 
 
+def _needs(job: dict) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
+
+
+def _skipped_in_silence(jobs: dict) -> list[str]:
+    """The jobs that GitHub skips, in a run that passes, because a job further
+    up was skipped, though the job they wait for went ahead without it."""
+    goes_ahead = re.compile(r"\b(always|cancelled|failure)\(\)")
+
+    def past_a_skip(name: str) -> bool:
+        job = jobs[name]
+        ahead = _needs(job) and goes_ahead.search(str(job.get("if", "")))
+        return bool(ahead) or any(map(past_a_skip, _needs(job)))
+
+    return [
+        name
+        for name, job in jobs.items()
+        if any(map(past_a_skip, _needs(job)))
+        and not goes_ahead.search(str(job.get("if", "")))
+    ]
+
+
+@pytest.mark.parametrize("path", WORKFLOWS, ids=lambda p: p.name)
+def test_no_job_is_skipped_for_one_that_the_job_before_it_did_without(path):
+    """A job with no `always()` or `!cancelled()` in its `if` runs only when
+    every job before it succeeded, not only those it `needs`. The docs site's
+    `deploy` waited for a `build` that goes ahead when the daily check is
+    skipped, as it is on a push, and so was skipped itself: for a month no push
+    published the site, and each run passed."""
+    assert _skipped_in_silence(yaml.safe_load(path.read_text("utf-8"))["jobs"]) == []
+
+
+def test_a_job_skipped_in_silence_is_found():
+    check = {"if": "github.event_name == 'schedule'"}
+    build = {"needs": "check", "if": "${{ !cancelled() }}"}
+    deploy = {"needs": ["build"]}
+    jobs = {"check": check, "build": build, "deploy": deploy}
+    assert _skipped_in_silence(jobs) == ["deploy"]
+    jobs["announce"] = {"needs": "deploy", "if": "github.ref_name == 'main'"}
+    assert _skipped_in_silence(jobs) == ["deploy", "announce"]
+    told = "${{ !cancelled() && needs.build.result == 'success' }}"
+    assert _skipped_in_silence({**jobs, "deploy": {**deploy, "if": told}}) == [
+        "announce"
+    ]
+    assert _skipped_in_silence({"check": check, "build": {"needs": "check"}}) == []
+
+
 def test_the_release_starts_its_notebook_refresh_unconditionally():
     """A release starts notebooks-refresh.yml at its tag. Behind a probe
     (`if gh workflow view ...`), any failure of the probe skipped the refresh
