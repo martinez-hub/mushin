@@ -57,8 +57,6 @@ For a complete, runnable version see
 assume torch models and won't apply to a scikit-learn estimator:
 
 - `HydraDDP` and `MetricsCallback`: Lightning strategy/callback.
-- Auto-tuning (`tune_batch_size` / `tune_learning_rate`): drives Lightning's
-  `Tuner`. Deprecated in 0.22, removed in 0.23.
 - `compare` and the batteries (`classification`, `segmentation`, `detection`,
   `regression`, `retrieval`, `image_quality`, `audio`) take
   `torch.nn.Module` models and score them with `torchmetrics`. The

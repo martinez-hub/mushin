@@ -6263,7 +6263,6 @@ class _TaskRunner:
             write_provenance,
         )
         from ._resume import (
-            _CURRENT_CONFIG,
             _CURRENT_RESUME,
             attempt_identity,
             checkpoint_refused,
@@ -6523,7 +6522,6 @@ class _TaskRunner:
             # write can't leave the token set with no matching reset -> a stale
             # ResumeContext leaking into later in-process cells.
             token = _CURRENT_RESUME.set(rc) if self.inject_resume else None
-            config_token = _CURRENT_CONFIG.set(chash)
             try:
                 result = self.task(cfg)
                 if (
@@ -6553,7 +6551,6 @@ class _TaskRunner:
                 failed_recorded = True
                 raise
             finally:
-                _CURRENT_CONFIG.reset(config_token)
                 if token is not None:
                     _CURRENT_RESUME.reset(token)
                 # The accelerator comes from this process, after the task that

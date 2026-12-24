@@ -435,7 +435,8 @@ def test_the_api_entries_match_the_built_site(built_site):
         )
         assert re.findall(r'<h[1-6] id="(mushin\.[^"]+)"', html) == entries, url
         checked += bool(entries)
-    assert checked >= 8
+    # Each page under docs/reference/ renders at least one object.
+    assert checked == len(list((ROOT / "docs" / "reference").glob("*.md")))
 
 
 def test_notebooks_bring_their_code_and_not_their_outputs():

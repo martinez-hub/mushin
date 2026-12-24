@@ -96,7 +96,7 @@ login node. A local pass covers none of these markers; do not claim it does.
 | `src/mushin/_zen.py` | What mushin took from hydra-zen, as its own: `zen` (`run()`'s default task wrapper), the `multirun`/`hydra_list` markers, `ConfigValidationError`, and the shims that still take hydra-zen's. |
 | `src/mushin/_show.py`, `export.py`, `_jobs.py` | Offline views of a sweep directory (`show`, `best`, `diff`, CSV export), and the launch files from which `show` lists queued cells. |
 | `src/mushin/_slurm.py`, `_collect.py` | `mushin.slurm` (the resources a sweep's SLURM jobs ask for) and `mushin.collect` (finishes a run submitted with `wait=False`). |
-| `src/mushin/_tuning.py`, `_packing.py` | Auto-tuning (`tune_batch_size`, `tune_learning_rate`: deprecated in 0.22, removed in 0.23) and GPU packing. |
+| `src/mushin/_packing.py` | GPU packing (`pin_gpu_round_robin`). |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). The detection, retrieval, image-quality and audio batteries, their built-in tasks and the `detection`, `image` and `audio` extras are deprecated in 0.22 and removed in 0.23. |
 | `src/mushin/llm/` | `compare_scores`, `llm_judge` and `compare_llms` (`eval` extra). `compare_llms`, its output cache and its `System`, `Metric` and `Example` aliases are deprecated in 0.22 and removed in 0.23. |
 | `src/mushin/study/` | `Study`: a training sweep routed into `compare`, deprecated in 0.22 and removed in 0.23. Its features need the `eval` extra, but `import mushin` loads it. |

@@ -142,8 +142,7 @@ slurm = ["hydra-submitit-launcher >= 1.2.0"]
 # 0.17.1, for the reasons given there.
 zen = ["hydra-zen >= 0.17.1"]
 # torch and PyTorch Lightning: `mushin.lightning` (HydraDDP, HydraFSDP,
-# MetricsCallback), the tuners, and the torch-format files (checkpoints and
-# `*.pt` metrics) that `load_from_checkpoint`, `load_experiment`,
+# MetricsCallback) and the torch-format files (checkpoints and `*.pt` metrics) that `load_from_checkpoint`, `load_experiment`,
 # `load_metrics` and the MCP server read. Without them each of these raises an
 # ImportError naming this extra, and the sweep -> dataset core runs. Both are
 # also core dependencies for this release only (see above), so this extra
@@ -315,7 +314,6 @@ filterwarnings = [
     # deprecation, and the moved top-level battery names, still show.
     "ignore:(detection|image_quality|audio|retrieval)_battery is deprecated:DeprecationWarning",
     "ignore:task='(detection|image_quality|audio|retrieval)' is deprecated:DeprecationWarning",
-    "ignore:mushin\\.tune_(batch_size|learning_rate) is deprecated:DeprecationWarning",
     "ignore:mushin's MCP server:DeprecationWarning",
     "ignore:Study is deprecated:DeprecationWarning",
     "ignore:mushin\\.llm\\.compare_llms is deprecated:DeprecationWarning",

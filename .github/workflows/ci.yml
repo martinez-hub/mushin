@@ -673,11 +673,6 @@ jobs:
                   raise SystemExit(f"expected ImportError accessing mushin.{name}")
               except ImportError as e:
                   assert "mushin-py[lightning]" in str(e), f"unhelpful error for {name}: {e}"
-          try:
-              mushin.tune_learning_rate(None, None)
-              raise SystemExit("expected ImportError calling tune_learning_rate")
-          except ImportError as e:
-              assert "mushin-py[lightning]" in str(e), e
 
           assert "python -m mushin guide" in pydoc.render_doc(mushin)
           inspect.getmembers(mushin)

@@ -1836,15 +1836,6 @@ class _RankObserver(threading.Thread):
         return False
 
 
-def _starts_ranks_from_config(trainer: Any) -> bool:
-    """Whether ``trainer``'s stages start its other ranks from the job's
-    saved config (HydraDDP or HydraFSDP on one node, over more than one
-    device): those ranks build a Trainer and module of their own and do not
-    run the task, so what the task sets on its objects stays on rank 0."""
-    launcher = getattr(getattr(trainer, "strategy", None), "launcher", None)
-    return isinstance(launcher, _HydraReattachLauncher) and launcher.num_processes > 1
-
-
 class _HydraReattachLauncher(_SubprocessScriptLauncher):
     # The child ranks not yet reaped, in the list handed to Lightning's
     # process observer (`procs` stays whole: Lightning's `kill` and its

@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Property tests for the fixes that the resume_io batch entries hold
 outside the sweep records themselves: the rest of 0.10.0's defensive batch
-(#118: a tuning pin, the lazy submodules, an unknown `correction=`, the MCP
-tools, a validation message), the rest of the exploration review (#140: the
-cell count, `allow_incomplete`, `show`'s sort), and the battery's scalar check
-(#115).
+(#118: the lazy submodules, an unknown `correction=`, the MCP tools, a
+validation message), the rest of the exploration review (#140: the cell count,
+`allow_incomplete`, `show`'s sort), and the battery's scalar check (#115).
 
 They live in other areas' code; they are here because the changelog entries
 that hold them were assigned whole to this area."""
@@ -15,7 +14,6 @@ from __future__ import annotations
 import importlib
 import json
 import math
-import string
 import tempfile
 import warnings
 from pathlib import Path
@@ -54,52 +52,6 @@ _json_values = st.recursive(
 
 # --------------------------------------------------------------------------
 # #118 (0.10.0)
-
-
-_yaml_documents = st.recursive(
-    st.none()
-    | st.booleans()
-    | st.integers()
-    | st.floats(allow_nan=False, allow_infinity=False)
-    | st.text(string.ascii_letters, max_size=6),
-    lambda c: (
-        st.lists(c, max_size=3)
-        | st.dictionaries(
-            st.text(string.ascii_letters, min_size=1, max_size=6), c, max_size=3
-        )
-    ),
-    max_leaves=8,
-)
-
-
-@_SETTINGS
-@given(
-    document=st.lists(_yaml_documents, max_size=3)
-    | st.dictionaries(
-        st.text(string.ascii_letters, min_size=1, max_size=6),
-        _yaml_documents,
-        max_size=3,
-    )
-)
-@example(document=[1, 2])
-def test_a_tuning_pin_reads_back_as_written_whatever_its_shape(tmp_path, document):
-    """A tuning pin file holding any YAML list or mapping reads back as that
-    document, never raising, so the callers' `isinstance(pin, dict)` guard
-    gives its "delete it or pass retune=True" error for a list.
-
-    Regression: 0.10.0 (313bed0, #118): `_read_pin` wrapped the document in
-    `dict(...)`, which raised an opaque TypeError or ValueError first."""
-    import yaml
-
-    from mushin._tuning import _read_pin
-
-    path = _fresh(tmp_path) / "pin.yaml"
-    path.write_text(yaml.safe_dump(document))
-    assert _read_pin(path) == document
-
-
-# A pin holding a bare YAML scalar (`64`), or bytes that are no YAML, is
-# refused through both public tuners in tests/test_regressions_launchers_misc.py.
 
 
 @pytest.mark.parametrize("name", ["llm", "lightning", "benchmark", "mcp", "testing"])

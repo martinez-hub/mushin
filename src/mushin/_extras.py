@@ -3,9 +3,8 @@
 """The optional extras: the modules each brings, and whether they are here.
 
 `eval` brings the evaluation layer's (scipy, torchmetrics). `lightning` brings
-torch and PyTorch Lightning, which the Lightning launchers and callback, the
-tuners and the torch-format files (checkpoints, ``*.pt`` metrics) need. Both
-are also core dependencies for this release only; the next drops them from
+torch and PyTorch Lightning, which the Lightning launchers and callback and
+the torch-format files (checkpoints, ``*.pt`` metrics) need. Both are also core dependencies for this release only; the next drops them from
 the core, so every path that needs them checks here and names the extra.
 """
 
