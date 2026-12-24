@@ -195,10 +195,9 @@ def _prepare(
 ) -> tuple[Task, dict, PredictFn, frozenset[str]]:
     """Check ``compare``'s arguments other than the models, and return the task,
     the battery, the predict function and the probability metrics they give.
-    ``Study.run`` calls it before training, so a typo'd test, correction or
-    task, an ``alpha`` outside (0, 1), a missing ``num_classes`` or a one-shot
-    ``data`` fails before any method trains, as ``compare`` fails before any
-    model is evaluated."""
+    ``compare`` calls it first, so a typo'd test, correction or task, an
+    ``alpha`` outside (0, 1), a missing ``num_classes`` or a one-shot ``data``
+    fails before any model is evaluated."""
     _check_test(test)
     _check_correction(correction)
     _check_alpha(alpha)

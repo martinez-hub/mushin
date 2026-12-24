@@ -14,7 +14,7 @@ help: ## Show this help
 sync: ## Create/update the dev environment (incl. the eval extra) from uv.lock
 	uv sync --extra eval --extra lightning
 
-test: ## Run the full test suite (eval extra on, so benchmark/LLM/Study tests run)
+test: ## Run the full test suite (eval extra on, so benchmark/LLM tests run)
 	uv run --extra eval --extra lightning pytest tests/ --hypothesis-profile $(HYPOTHESIS_PROFILE) -p no:cacheprovider
 
 test-fast: ## Run tests with the fast hypothesis profile (alias of default)

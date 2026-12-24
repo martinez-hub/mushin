@@ -55,25 +55,6 @@ def test_compare_classifiers_example_runs_on_synthetic():
     assert "accuracy" in result.data.data_vars
 
 
-def test_study_mnist_example_runs_on_synthetic(tmp_path):
-    import torch
-    from study_mnist import run
-    from torch.utils.data import DataLoader, TensorDataset
-
-    from mushin.benchmark import BenchmarkResult
-
-    def _loader(seed):
-        gg = torch.Generator().manual_seed(seed)
-        x = torch.randn(32, 1, 28, 28, generator=gg)
-        y = torch.randint(0, 10, (32,), generator=gg)
-        return DataLoader(TensorDataset(x, y), batch_size=16)
-
-    result = run(_loader(1), _loader(2), seeds=(0, 1), working_dir=tmp_path)
-    assert isinstance(result, BenchmarkResult)
-    assert result.data.sizes["seed"] == 2
-    assert "accuracy" in result.data.data_vars
-
-
 def test_compare_llms_demo_example_runs_on_synthetic():
     from compare_llms_demo import SEEDS, run_with_scores
 
@@ -116,47 +97,29 @@ def test_a_corpus_metric_is_compared_across_seeds_through_a_sweep(tmp_path):
     assert "item_diff" not in row._fields  # no per-item scores to resample
 
 
-def test_train_then_compare_example_gives_what_study_gave(tmp_path):
-    """The example the Studies guide shows in place of `Study` (deprecated in
-    0.22): the same models, trained in a sweep and compared with
-    `mushin.compare`, give the result a `Study` of them gave."""
-    import torch
-    from train_then_compare import checkpoint, fit, held_out, run
+def test_train_then_compare_example_compares_the_models_it_trained(tmp_path):
+    """The example the "Train, then compare" guide shows: the models its sweep
+    trained and saved give the result `mushin.compare` gives on the same models
+    trained here, with each score labelled by the seed that trained it."""
+    from train_then_compare import METHODS, NUM_CLASSES, fit, held_out, run
 
-    from mushin import Study
+    import mushin
 
     seeds = [3, 7]
-    result = run(tmp_path / "new", held_out(), seeds=seeds)
+    result = run(tmp_path, held_out(), seeds=seeds)
     assert result.data.sizes == {"method": 2, "seed": 2}
     assert list(result.data["seed"].values) == seeds
 
-    def method(name):
-        def train_fn(seed):
-            path = checkpoint(str(tmp_path / "study_out"), name, seed)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(fit(name, seed), path)
-            return str(path)
-
-        return train_fn
-
-    with pytest.warns(DeprecationWarning, match=r"^Study is deprecated"):
-        study = Study(
-            {"linear": method("linear"), "mlp": method("mlp")},
-            lambda path: torch.load(path, weights_only=False),
-            seeds,
-            held_out(),
-            num_classes=3,
-            working_dir=str(tmp_path / "study"),
-        )
-    old = study.run()
-    xr.testing.assert_allclose(result.data, old.data)
-    pd.testing.assert_frame_equal(result.comparisons, old.comparisons)
+    models = {name: [fit(name, seed) for seed in seeds] for name in METHODS}
+    expected = mushin.compare(models, held_out(), num_classes=NUM_CLASSES)
+    xr.testing.assert_allclose(result.data, expected.data.assign_coords(seed=seeds))
+    pd.testing.assert_frame_equal(result.comparisons, expected.comparisons)
 
 
 def test_train_then_compare_refuses_a_failed_training_run_then_resumes_it(
     tmp_path, monkeypatch
 ):
-    """As `Study.run` did: a training run that failed under on_error="nan"
+    """A training run that failed under on_error="nan"
     saved no model, so the example refuses to compare rather than compare the
     methods on the seeds that trained; resume=True then trains only that run,
     and gives what one clean run gives."""

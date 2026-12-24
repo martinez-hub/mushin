@@ -64,7 +64,7 @@ def _is_path(token: str) -> bool:
     """A token that names a repository path: a bare file name, or a token with
     a `/` that ends in `/` or a file suffix, or whose first segment is an
     entry of the repository or of the package (the Layout names modules by
-    their short names, `study/_study.py`). The shape decides, not existence,
+    their short names, `benchmark/_stats.py`). The shape decides, not existence,
     so a renamed directory is still checked. Not any token with a `/`
     (`actions/checkout`, `and/or`), and not a bare suffix (`.md`)."""
     token = token.rstrip(".,;:)")
@@ -101,7 +101,7 @@ def _named_paths(text: str | None = None) -> list[str]:
 
 def _exists(path: str) -> bool:
     # The Layout table names modules inside the package by their short names
-    # (`_show.py`, `study/_study.py`), so a path may be relative to it, and
+    # (`_show.py`, `benchmark/_stats.py`), so a path may be relative to it, and
     # the conventions name a test helper bare (`conftest.py`). Those places
     # only: a bare name matched anywhere would let a deleted
     # `src/mushin/__main__.py` pass on another package's `__main__.py`.
@@ -149,7 +149,7 @@ def test_a_slash_or_a_file_name_in_prose_is_read_rightly():
     assert not _is_path("actions/checkout")
     assert not _is_path("martinez-hub/mushin")
     assert not _is_path("and/or")
-    assert _is_path("src/mushin/_show.py") and _is_path("study/_study.py")
+    assert _is_path("src/mushin/_show.py") and _is_path("benchmark/_stats.py")
     assert _is_path("conftest.py") and _exists("conftest.py")
     # A path whose directory was renamed is still a path, and so is checked.
     assert _is_path("renamed_dir/") and _is_path("renamed_dir/helpers.py")
@@ -159,9 +159,9 @@ def test_a_slash_or_a_file_name_in_prose_is_read_rightly():
 
 
 def test_a_bare_name_resolves_only_where_agents_md_means_it():
-    """A module the Layout names by its package path (`study/_study.py`) is
+    """A module the Layout names by its package path (`benchmark/_stats.py`) is
     not found by its bare name, which would match any file of that name."""
-    assert _exists("study/_study.py") and not _exists("_study.py")
+    assert _exists("benchmark/_stats.py") and not _exists("_stats.py")
     assert _exists("__main__.py")  # the package's own
     assert not _exists("hydra_plugins")  # only under tests/plugins/
 

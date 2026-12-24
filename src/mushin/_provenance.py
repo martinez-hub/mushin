@@ -323,8 +323,8 @@ def _skipped_changes(root: str) -> bool | None:
 
 def _source_files(roots) -> list[str]:
     """The files that define the sweep's own code, in order and each once:
-    those of ``roots`` (the task, then the code a Study trains, then the
-    workflow class), or of a function one wraps (a partial's, a decorator's
+    those of ``roots`` (the task, then the workflow class), or of a function
+    one wraps (a partial's, a decorator's
     ``__wrapped__``), whose module is the project's rather than mushin's,
     the standard library's or a non-editable install's. A function defined
     in a notebook, or at an interactive prompt, has none."""

@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 """What a resume's code fingerprint covers, and what it says it cannot.
 
-The task's fingerprint (`code_fingerprint`) and Study's methods fingerprint
-share one implementation (`code_identity`): through decorators and
-``functools.partial`` in any order, a partial's bound arguments included, so
+The task's fingerprint (`code_fingerprint`) hashes its `code_identity`, taken
+through decorators and ``functools.partial`` in any order, a partial's bound arguments included, so
 a resume after changing them re-runs, and a value it cannot represent is
 warned about instead of being left out in silence. The same holds for the
 other parts of the project-code record that can fail: a project module, a
@@ -159,7 +158,7 @@ def test_a_partials_fingerprint_tells_its_bound_arguments_apart(
     Regression: unreleased (S05): a task's partial was fingerprinted by its
     function alone, so a resume after changing a bound argument reused the
     old cells; and a decorator around a partial unwrapped to the partial,
-    which has no source, so Study gave every such method one identity."""
+    which has no source, so every such task had one identity."""
 
     def bind(value):
         return wrap(
@@ -313,13 +312,14 @@ def test_a_task_whose_file_changed_since_import_runs_and_says_so(tmp_path, edite
 
 
 # --------------------------------------------------------------------------
-# Study's methods fingerprint: the same identity.
+# The text of an identity: recorded (hashed) with every cell, so a change to
+# how it is written runs those cells again on a resume.
 
 
-def test_studys_identity_of_a_plain_partial_is_the_one_it_always_recorded():
-    """A Study sweep recorded before the shared implementation resumes
-    without re-training: a partial over plain values, and a callable object
-    with plain state, keep the identity Study wrote for them."""
+def test_plain_bound_values_are_written_by_their_repr():
+    """A partial over plain values, and a callable object with plain state,
+    are written as their code's hash and the ``repr`` of what they hold: a
+    sweep recorded with either resumes without running its cells again."""
     fp = code_fingerprint(_f)
     p = functools.partial(_f, 1, b="x")
     kw = sorted(p.keywords.items())
@@ -336,33 +336,6 @@ def test_studys_identity_of_a_plain_partial_is_the_one_it_always_recorded():
     cls_fp = code_fingerprint(Trainer)
     state = repr(sorted(vars(obj).items()))
     assert code_identity(obj) == (f"obj:{cls_fp}:{state}", [])
-
-
-def test_study_tells_decorated_partials_apart(tmp_path):
-    """Two methods that are decorators around partials of one function over
-    other arguments get other identities, and Study warns of none."""
-    from mushin.study._sweep import run_training_sweep
-
-    ckpts = tmp_path / "src"
-    ckpts.mkdir()
-
-    def train(seed, tag):
-        path = ckpts / f"{tag}-{seed}.ckpt"
-        path.write_text(tag)
-        return str(path)
-
-    one = _wrapped(functools.partial(train, tag="a"))
-    other = _wrapped(functools.partial(train, tag="b"))
-    assert code_identity(one)[0] != code_identity(other)[0]
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        run_training_sweep(
-            {"m": one},
-            seeds=[0],
-            ckpt_dir=tmp_path / "ck",
-            working_dir=str(tmp_path / "wd"),
-        )
-    assert not [w for w in caught if "cannot detect" in str(w.message)]
 
 
 # --------------------------------------------------------------------------
@@ -436,9 +409,9 @@ def test_the_drivers_script_record_that_cannot_be_taken_is_warned_about(
     assert len(said) == 1 and "RuntimeError" in said[0], said
 
 
-# Study decides which methods it cannot fingerprint from what the shared
-# implementation reports, never from the text of an identity: a bound
-# string may hold any character, '?' included.
+# What a fingerprint leaves out is told by what `code_identity` reports, never
+# by the text of an identity: a bound string may hold any character, the '?'
+# an unrepresented value is written as included.
 _texts_with_marks = st.text(max_size=6).map(lambda t: f"http://x/?q={t}?")
 
 
@@ -446,34 +419,27 @@ _texts_with_marks = st.text(max_size=6).map(lambda t: f"http://x/?q={t}?")
 @given(value=_values | _texts_with_marks, wrap=_wrappings)
 @example(value="http://x/?q=1", wrap=lambda p: p)
 @example(value=["?", {"?": "?"}], wrap=_wrapped)
-def test_study_calls_no_method_with_faithful_bound_arguments_blind(value, wrap):
-    """A Study method that is a partial (through any wrapping) over values
-    the fingerprint represents faithfully, strings holding '?' included, is
-    fingerprinted, by the identity the task's guard takes, and is not
-    called blind or partly covered.
+def test_a_task_with_faithful_bound_arguments_is_said_to_be_covered(value, wrap):
+    """A partial (through any wrapping) over values the identity represents
+    faithfully, strings holding '?' included, has nothing left out, and a
+    resume of it warns of nothing.
 
-    Regression: unreleased (S05 review): Study took any identity holding a
-    '?' for an unreadable one, so `partial(train, url="http://x/?q=1")`
-    was warned about as a method whose changes a resume cannot detect."""
-    from mushin.study._sweep import _method_identities
-
-    method = wrap(functools.partial(_f, a=value))
-    identities, blind, uncovered = _method_identities({"m": method})
-    assert blind == [] and uncovered == {}
-    assert identities == {"m": code_identity(method)[0]}
+    Regression: unreleased (S05 review): an identity holding a '?' was taken
+    for an unreadable one, so `partial(train, url="http://x/?q=1")` was warned
+    about as code whose changes a resume cannot detect."""
+    task = wrap(functools.partial(_f, a=value))
+    assert code_identity(task)[1] == []
+    _, said = _caught(code_fingerprint, task, resume=True, caching=True)
+    assert said == []
 
 
-def test_study_names_what_it_cannot_fingerprint():
-    """A method with no source, and one binding a value with no faithful
-    text, are reported as such: the first blind, the second partly
-    covered."""
-    from mushin.study._sweep import _method_identities
-
-    methods = {"builtin": len, "object": functools.partial(_f, a=object())}
-    identities, blind, uncovered = _method_identities(methods)
-    assert blind == ["builtin"] and identities["builtin"] == "?"
-    assert list(uncovered) == ["object"]
-    assert "functools.partial binds" in uncovered["object"][0]
+def test_a_task_with_no_source_and_one_partly_covered_are_told_apart():
+    """A task with no source has no identity and nothing to name; one binding
+    a value with no faithful text has an identity, and names the value."""
+    assert code_identity(len) == (None, [])
+    identity, uncovered = code_identity(functools.partial(_f, a=object()))
+    assert identity is not None and len(uncovered) == 1
+    assert "functools.partial binds" in uncovered[0]
 
 
 # --------------------------------------------------------------------------

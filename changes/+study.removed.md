@@ -1,0 +1,5 @@
+`mushin.Study`, deprecated in 0.22, is removed, with `Study.from_checkpoints` and the `mushin.study` module.
+
+  Migration: train each method for each seed in a sweep whose task saves its model, then call `mushin.compare` on the saved models. [Train, then compare](https://martinez-hub.github.io/mushin/guides/study/) has both steps to copy, with failed and resumed training runs. For checkpoints already trained, replace `Study.from_checkpoints(checkpoints, load_fn, data, ...).run()` with `mushin.compare({method: [load_fn(path) for path in paths] for method, paths in checkpoints.items()}, data, ...)`. The evaluation arguments and their defaults are the same. Two differences: `compare` checks them when it is called, so after training, and it numbers the `seed` axis 0, 1, ...; `result.data = result.data.assign_coords(seed=seeds)` puts your seeds back.
+
+  A sweep directory a `Study` wrote still opens with `mushin.show`, which lists each run's checkpoint: they are in `study_checkpoints/`, named `m<i>__seed<seed>.ckpt`, `i` being the method's position, from 0.

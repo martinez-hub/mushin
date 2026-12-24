@@ -110,7 +110,7 @@ Every PR with a user-facing change must add a **news fragment** under
 Markdown, written for users. For example, `changes/123.fixed.md` containing:
 
 ```
-`Study.from_checkpoints` now validates that the checkpoint list is non-empty.
+`compare` now refuses a method with no models before it evaluates any.
 ```
 
 CI enforces this. For CI-only, refactor, or typo PRs with nothing user-facing,

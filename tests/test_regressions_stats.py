@@ -8,9 +8,9 @@ incompleteness guard, constant-method masking, the rank tests' ties,
 ``allow_incomplete`` and
 ``BenchmarkResult.summary``. Each quantifies over the inputs the bug lived in
 and asserts the invariant its fix restored; the originally reported input is
-pinned with ``@example``. The ``compare`` facades, the LLM layer and ``Study``
-have their own files: ``test_regressions_stats_compare.py``,
-``test_regressions_stats_llm.py`` and ``test_regressions_stats_study.py``.
+pinned with ``@example``. The ``compare`` facades and the LLM layer have their
+own files: ``test_regressions_stats_compare.py`` and
+``test_regressions_stats_llm.py``.
 """
 
 from __future__ import annotations

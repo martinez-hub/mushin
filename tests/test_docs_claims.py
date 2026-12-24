@@ -1030,7 +1030,7 @@ def test_the_resilience_guides_training_recipe_runs_on_the_example(
     tmp_path, monkeypatch
 ):
     """The resilience guide's "Training runs, then compare" recipe, run as
-    written with `train` from the example the Studies guide shows (as the
+    written with `train` from the example the study guide shows (as the
     guide says to): every run trains, and each model is saved.
 
     Regression: unreleased (found in review): the recipe swept methods the

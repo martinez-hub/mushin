@@ -5,7 +5,7 @@
 Facts to get right when writing code that uses mushin:
 
 - Install with `pip install mushin-py`, import with `import mushin`. The PyPI name is not `mushin`.
-- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, LLM evaluation (`mushin.llm`) and the deprecated `Study` need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `mcp`, `slurm`, `zen`, `lightning`. Of those, `mcp` is deprecated in 0.22 and removed in 0.23, with the MCP server it serves.
+- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, and LLM evaluation (`mushin.llm`) need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `mcp`, `slurm`, `zen`, `lightning`. Of those, `mcp` is deprecated in 0.22 and removed in 0.23, with the MCP server it serves.
 - mushin no longer imports hydra-zen; `mushin.multirun`, `mushin.hydra_list` and `run()`'s default task wrapper are mushin's own. hydra-zen is still installed with mushin, and from the next release only with the `zen` extra: code that imports hydra-zen (`builds`, `make_config`) should depend on `mushin-py[zen]`.
 - Supported Python: 3.11 to 3.15.
 - The public API is the top-level `mushin` namespace plus the documented `mushin.workflows`, `mushin.benchmark` and `mushin.llm` symbols. Modules whose names start with an underscore are internal.
@@ -48,7 +48,7 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 - [Comparing methods](https://martinez-hub.github.io/mushin/guides/compare/): `benchmark.compare` across seeds with significance tests
 - [Built-in batteries](https://martinez-hub.github.io/mushin/guides/batteries/): classification, segmentation and regression metrics; for any other domain, build a `Task` from torchmetrics
 - [LLM evaluation](https://martinez-hub.github.io/mushin/guides/llm/): score each item, then `compare_scores` tests across seeds (Holm-corrected) and items; `llm_judge`
-- [Studies](https://martinez-hub.github.io/mushin/guides/study/): train each method in a sweep, then `compare` the saved models; `Study`, which did both, is deprecated in 0.22 and removed in 0.23
+- [Train, then compare](https://martinez-hub.github.io/mushin/guides/study/): train each method in a sweep, then `compare` the saved models
 - [Resilient & resumable sweeps](https://martinez-hub.github.io/mushin/guides/resilience/): `on_error="nan"`, `resume=True` across hard kills and preemption, per-run provenance
 - [From exploration to a paper](https://martinez-hub.github.io/mushin/guides/exploration-to-paper/): moving from a quick exploratory grid to a paper-ready sweep
 - [Running a sweep on SLURM](https://martinez-hub.github.io/mushin/guides/slurm/): each cell as a SLURM job with `mushin.slurm`, or several short cells per job, from submitting (or submitting and returning with `wait=False`, then building the dataset with `mushin.collect`) and watching to resuming, and cancelling the sweep's jobs with `mushin.cancel`
@@ -65,7 +65,6 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 - [analysis](https://martinez-hub.github.io/mushin/reference/analysis/): `show`, `best`, `diff` and CSV export over a sweep directory
 - [benchmark](https://martinez-hub.github.io/mushin/reference/benchmark/): `compare_methods`, `compare` and `BenchmarkResult`, the `Task` registry, and the metric batteries
 - [llm](https://martinez-hub.github.io/mushin/reference/llm/): `compare_scores` and `llm_judge`
-- [study](https://martinez-hub.github.io/mushin/reference/study/): `Study` (deprecated)
 - [workflows](https://martinez-hub.github.io/mushin/reference/workflows/): `sweep`, `multirun`, `hydra_list`, `MultiRunMetricsWorkflow`, `ResumeContext`
 - [lightning](https://martinez-hub.github.io/mushin/reference/lightning/): `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and the cluster and GPU helpers
 - [utils](https://martinez-hub.github.io/mushin/reference/utils/): `load_experiment`, `load_from_checkpoint`, `original_cwd`

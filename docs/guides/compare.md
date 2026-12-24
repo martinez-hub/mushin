@@ -128,7 +128,7 @@ across all method pairs.
 
 - [Built-in batteries](batteries.md): the registered tasks (classification, segmentation, regression) with real-model recipes and runnable toys
 - [Segmentation guide](segmentation.md): `task="segmentation"` and `ignore_index`
-- [Studies guide](study.md): train in a sweep, then compare the trained models (`Study` itself is deprecated)
+- [Train, then compare](study.md): train each method in a sweep, then compare the saved models
 - [Custom metrics & predict_fn](custom.md): override the metric battery, or compare on other metrics (object detection, retrieval, audio, ...)
 - [Understanding the statistics](statistics.md): tests, Holm correction, effect size
 - [API Reference: benchmark](../reference/benchmark.md)

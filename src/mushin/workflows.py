@@ -4938,8 +4938,8 @@ class _TaskRunner:
         # Mapping nor None fails its cell (`_not_metrics`). A BaseWorkflow
         # subclass's own jobs_post_process reads whatever its task returns.
         self.returns_metrics = returns_metrics
-        # The roots of the project-code record (the task, Study's training
-        # functions, pre_task): the project files their modules import. The
+        # The roots of the project-code record (the task and pre_task): the
+        # project files their modules import. The
         # record is taken in each cell's own process (cell_project_record),
         # since a parallel worker imports the code it runs from disk, and the
         # code the driver loaded may not be what ran. The token keys the
@@ -8967,9 +8967,7 @@ class BaseWorkflow:
             for o in overrides or []
         )
         if launcher_set:
-            _check_sent_by_value(
-                (self.task, *getattr(self, "_mushin_code_roots", ()), self.pre_task)
-            )
+            _check_sent_by_value((self.task, self.pre_task))
 
         # The grid axes and cell count drive the dry-run preview, the pre-launch
         # gate, and `sample=`. Derived from the FULLY parsed launch overrides so a
@@ -9523,14 +9521,12 @@ class BaseWorkflow:
         from ._provenance import capture_base
 
         # The git state of the work tree holding the sweep's own code: the
-        # task, the code a Study trains, else the workflow class, the first
-        # defined in the project's files; else of the working directory.
+        # task, else the workflow class, the first defined in the project's
+        # files; else of the working directory.
         # Before the driver lock, whose file would read as an untracked one
         # in a working_dir inside that tree, and the sweep as run from a
         # dirty tree.
-        _base_provenance = capture_base(
-            (self.task, *getattr(self, "_mushin_code_roots", ()), type(self))
-        )
+        _base_provenance = capture_base((self.task, type(self)))
 
         # Two drivers on one sweep: each would submit the cells it finds
         # unfinished, and two jobs would write one cell. Refuse a working_dir
@@ -9621,7 +9617,6 @@ class BaseWorkflow:
                 sampled_indices = frozenset(_rng.sample(range(num_cells), sample))
 
             _task_fn, _wants_resume = _prepare_task(self.task)
-            _code_roots = (self.task, *getattr(self, "_mushin_code_roots", ()))
             _wrapped_task = task_fn_wrapper(_task_fn)
             # Whether each job's config holds the values its task ran with: a
             # wrapper that resolves it in place first (`zen`'s default) leaves
@@ -9653,13 +9648,12 @@ class BaseWorkflow:
                 max_total_seconds=max_total_seconds,
                 sampled_indices=sampled_indices,
                 cache_dir=cache_dir,
-                # Further roots a subclass names (Study's training functions,
-                # which its task calls but does not import), and pre_task: the
-                # project files their modules import are recorded like the task's.
-                code_roots=_code_roots,
+                # The project files that the modules of the task and of pre_task
+                # import are recorded.
+                code_roots=(self.task,),
                 code_body_roots=(self.pre_task,),
                 cache_ok=partial_task_cacheable(self.task),
-                script_entries=driver_script_entries((*_code_roots, self.pre_task)),
+                script_entries=driver_script_entries((self.task, self.pre_task)),
                 detached=detach,
                 lineage=_lineage,
                 returns_metrics=self._task_returns_metrics,

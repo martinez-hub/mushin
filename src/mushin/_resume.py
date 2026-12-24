@@ -846,9 +846,9 @@ _VALUE_DEPTH = 64
 
 
 def code_identity(fn) -> tuple[str | None, list[str]]:
-    """The identity of a task's or a training function's code, shared by the
-    resume guard (`code_fingerprint`) and Study's methods fingerprint, and
-    what it could not cover, as phrases for a warning.
+    """The identity of a task's code, which the resume guard compares
+    (`code_fingerprint`), and what it could not cover, as phrases for a
+    warning.
 
     A function with source is its source's hash. What the source does not
     fix follows it, as it is when the identity is taken: the defaults of
@@ -867,8 +867,7 @@ def code_identity(fn) -> tuple[str | None, list[str]]:
     arguments differ, and a callable object, which has no source of its
     own, ``obj:<its class's>:<its sorted attributes>``. Bound values are
     written as their ``repr`` when that is faithful (plain scalars, strings
-    and containers of them, as Study's fingerprint always wrote them, so its
-    recorded sweeps resume without re-training), else as `_value_text`; one
+    and containers of them), else as `_value_text`; one
     neither can represent (an object of an arbitrary class) is written
     ``?`` and named in what is not covered. A function or partial found in
     a bound value, at any depth (one closed over or taken as a default, one
@@ -6393,7 +6392,7 @@ def project_fingerprints(fn, *more, scripts=None) -> dict | None:
     Files are read as they are now; one that changed since this process
     first recorded that load of it warns, since unless it was reloaded the
     old code still runs. ``more`` adds roots taken
-    the same way (``pre_task``; ``Study``'s training functions), and
+    the same way (``pre_task``), and
     ``scripts`` the driver's script entries; the config's ``_target_``\\ s are
     added per cell (``cell_project_record``). A partial task's bound
     arguments are compared by its code fingerprint (`code_identity`), not

@@ -71,8 +71,8 @@ stored in `result.comparisons["p_corrected"]`.
 
 The family-wise error rate is controlled at your chosen `alpha` (default 0.05).
 `alpha` is a significance level, strictly between 0 and 1: any other value
-raises a `ValueError` before anything is computed (in `compare` and `Study`,
-before any model runs or trains), and a value above 0.5, which reads like a
+raises a `ValueError` before anything is computed (in `compare`, before any
+model runs), and a value above 0.5, which reads like a
 confidence level (0.95 for 95%), warns.
 
 Pass `correction=` to `compare`/`compare_methods`/`compare_scores` to choose the

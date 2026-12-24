@@ -1453,9 +1453,9 @@ def test_a_marked_file_that_is_gone_is_dirty_unless_sparse(
 
 
 def test_the_source_is_the_first_of_the_sweeps_own_code(tmp_path, monkeypatch):
-    """mushin's own code (a Study's task) is passed over, a partial is looked
-    through, a ``@mushin.sweep`` task and its workflow class are the
-    project's, and code with no file (a notebook cell's) is no source."""
+    """mushin's own code is passed over, a partial is looked through, a
+    ``@mushin.sweep`` task and its workflow class are the project's, and code
+    with no file (a notebook cell's) is no source."""
     import functools
 
     from mushin import _provenance, show, sweep

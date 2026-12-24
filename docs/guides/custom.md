@@ -8,9 +8,8 @@
 mushin's metric batteries and prediction logic are fully replaceable.
 
 !!! note "`compare` takes them"
-    `metrics`, `predict_fn`, and `prob_metrics` are arguments of **`compare`**
-    (the deprecated `Study` and `Study.from_checkpoints` forward them to
-    it). To reuse one evaluation across calls, pass a `Task` object
+    `metrics`, `predict_fn`, and `prob_metrics` are arguments of
+    **`compare`**. To reuse one evaluation across calls, pass a `Task` object
     (or a registered task name) as `task=` instead: its
     `battery`/`predict_fn`/`prob_metrics` are honored. See
     [Define a reusable task](#define-a-reusable-task) below.
