@@ -11,9 +11,9 @@ newest mushin; most of it applies from 0.10 on. For exact signatures, use
 mushin runs a Python function over a grid of parameters and seeds, and returns
 the results as a labeled `xarray.Dataset` (or a pandas table), with each run's
 provenance and paired statistics across seeds. The function can use any
-framework: scikit-learn, XGBoost, plain NumPy or PyTorch. torch and
-pytorch-lightning are installed with mushin in this release, and from the
-next only with the `lightning` extra; the optional evaluation layer (metric
+framework: scikit-learn, XGBoost, plain NumPy or PyTorch. mushin installs no
+framework itself: torch and pytorch-lightning come with the `lightning` extra
+(before 0.23, with mushin), and the optional evaluation layer (metric
 batteries, `compare`) brings torch too.
 
 ## Install
@@ -28,8 +28,8 @@ package named `mushin` is not this project.
 | `pip install "mushin-py[viz]"` | matplotlib, for plots |
 | `pip install "mushin-py[netcdf]"` | saving datasets as `.nc` files |
 | `pip install "mushin-py[slurm]"` | `launcher="submitit_slurm"`, to submit cells to a SLURM cluster (adds hydra-submitit-launcher) |
-| `pip install "mushin-py[zen]"` | hydra-zen, for configs built with `builds` or `make_config`. mushin itself no longer imports it; it is installed with mushin until the next release, then only with this extra |
-| `pip install "mushin-py[lightning]"` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback` and torch-format (`.pt`) files. Installed with mushin until the next release, then only with this extra; without it each of these raises an ImportError naming it |
+| `pip install "mushin-py[zen]"` | hydra-zen, for configs built with `builds` or `make_config`. mushin itself does not import it, and since 0.23 does not install it |
+| `pip install "mushin-py[lightning]"` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback` and torch-format (`.pt`) files; without it each of these raises an ImportError naming it. Needed since 0.23 by any task that imports torch or Lightning, unless the project installs them itself |
 | `pip install hydra-joblib-launcher` | `launcher="joblib"`, to run cells in parallel (a Hydra plugin, not an extra) |
 | `pip install hydra-ray-launcher` | the Ray launcher, to pack several jobs onto each GPU (a Hydra plugin, not an extra) |
 

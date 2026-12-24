@@ -81,8 +81,7 @@ def pytest_sessionstart(session):
     both (`uv sync --extra eval --extra lightning`); what a core install
     needs is checked by the core-only CI job's script. scipy probes `eval`
     (its other module, torchmetrics, comes with pytorch-lightning), and
-    pytorch_lightning, which brings torch, probes `lightning`: a core
-    dependency for this release only.
+    pytorch_lightning, which brings torch, probes `lightning`.
 
     The import also comes before the first test, whose leak guard would
     otherwise see the loggers it makes. pytest-xdist's controller runs no

@@ -7,20 +7,22 @@ so they run on a cluster rather than in CI). The guides embed pieces of them; th
 them all. Clone the repo and run any one with:
 
 ```bash
-uv run python examples/<name>.py
+uv run --extra eval --extra lightning python examples/<name>.py
 ```
 
-!!! note "Some examples need the `eval` extra"
+!!! note "Most examples need an extra"
+    Each script's docstring says what to install to run it outside this repo.
     The comparison/battery/LLM examples (`compare_classifiers`,
     `train_then_compare`, `segmentation_demo`, `compare_llms_demo`, `batteries`,
     `inspect_ai_compare`, `prompt_injection_eval`, `llm_prompt_sweep`) use
-    mushin's optional evaluation layer. On a plain `pip install mushin-py` they
-    raise an install hint; run them with `pip install "mushin-py[eval]"`
-    (`uv run` in this repo already includes it).
-    `compare_classifiers` downloads MNIST with torchvision, which plain
-    `uv run` leaves out: run it with
-    `uv run --with torchvision python examples/compare_classifiers.py`, or
-    `pip install torchvision`.
+    mushin's optional evaluation layer: `pip install "mushin-py[eval]"`.
+    `sweep_to_dataset` and the scaling examples train with torch or Lightning:
+    `pip install "mushin-py[lightning]"`, with `zen` too for the two that
+    build their configs with hydra-zen (`multinode_ddp`,
+    `sharding_fsdp_multirun`).
+    `compare_classifiers` downloads MNIST with torchvision, which no extra
+    installs: `pip install torchvision`, or here
+    `uv run --extra eval --with torchvision python examples/compare_classifiers.py`.
 
 ## Sweeps → datasets
 

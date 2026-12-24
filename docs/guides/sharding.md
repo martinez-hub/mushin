@@ -24,6 +24,9 @@ correctly.
 
 ## Configure with hydra-zen
 
+`HydraFSDP` needs the `lightning` extra, and this configuration the `zen`
+extra: `pip install "mushin-py[lightning,zen]"`.
+
 ```python
 import pytorch_lightning as pl
 from hydra_zen import builds, make_config

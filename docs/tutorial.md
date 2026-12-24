@@ -2,10 +2,11 @@
 
 This tutorial walks you through the full mushin workflow end to end.
 
-!!! note "The comparison steps need the `eval` extra"
-    The sweep → dataset steps run on the core install. The later `compare` +
-    significance steps use mushin's optional evaluation layer:
-    `pip install "mushin-py[eval]"`. See [Installation](install.md#optional-extras).
+!!! note "Install the `eval` extra first"
+    `pip install "mushin-py[eval]"` covers every step here. A sweep needs only
+    the core, but this one trains a torch model, and the later `compare` +
+    significance steps use mushin's optional evaluation layer; the extra
+    installs both. See [Installation](install.md#optional-extras).
 
 ## Step 1: Define a sweep
 

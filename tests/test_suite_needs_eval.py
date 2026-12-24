@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 # scipy is the `eval` extra's own module; pytorch_lightning, the `lightning`
-# extra's (a core dependency for this release only).
+# extra's.
 # Under pytest-xdist, the controller must say so: a worker that stops at
 # startup leaves a run of no tests, with exit code 5.
 @pytest.mark.parametrize("workers", [[], ["-n", "1"]], ids=["serial", "xdist"])

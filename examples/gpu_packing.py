@@ -12,8 +12,8 @@ process, since pinning must happen before CUDA initializes: so ``n_jobs`` is at
 least the number of jobs, and the sweep runs as a script of its own (joblib
 keeps its workers for later sweeps in the same Python process). Not run in CI.
 
-Run it:
-  pip install hydra-joblib-launcher
+Run it (the jobs train with torch, from the lightning extra):
+  pip install "mushin-py[lightning]" hydra-joblib-launcher
   python examples/gpu_packing.py
 
 See the GPU-packing guide for sizing ``jobs_per_gpu`` and the Ray alternative

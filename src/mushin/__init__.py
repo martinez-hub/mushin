@@ -152,6 +152,6 @@ _EVAL_NAMES = _LAZY_BENCHMARK | {"llm"}
 if not _eval_available():
     __all__ = [name for name in __all__ if name not in _EVAL_NAMES]
 # Likewise the Lightning names without the `lightning` extra (torch and
-# PyTorch Lightning, core dependencies for this release only).
+# PyTorch Lightning).
 if not _lightning_available():
     __all__ = [name for name in __all__ if name not in _LAZY_LIGHTNING]

@@ -30,51 +30,19 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+# hydra-zen, torch and PyTorch Lightning left the core in 0.23 for the `zen` and
+# `lightning` extras below, which hold their floors: a sweep needs none of them.
 dependencies = [
-    # pytorch-lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this
-    # package. Lightning sets no ceiling on torch, and the min-version CI job
-    # runs 2.4.0 with torch at its 2.8.0 floor below.
-    # A core dependency for this release only, as torch below is: the next
-    # keeps both only in the `lightning` extra, which users can depend on now.
-    "pytorch-lightning >= 2.4.0",
-    # mushin no longer imports hydra-zen (it launches through Hydra, and has
-    # its own `zen` and markers), but users build their configs with it
-    # (`builds`, `make_config`, as the docs do), and have it through mushin.
-    # So it stays here for this release, and the next keeps it only in the
-    # `zen` extra below, which users can depend on now. Floor 0.17.1: the
-    # first release that imports on Python 3.15 (0.17.0 imports
-    # `dataclasses._MISSING_TYPE`, which 3.15 removed; hydra-zen#903). 0.17.0
-    # was what made hydra-zen's `launch`, which mushin used to sweep, work on
-    # hydra-core 1.3.7 (hydra-zen#885).
-    "hydra-zen >= 0.17.1",
     # hydra-core floor is 1.3.7, the release that fixes GHSA-mwj6-rfh8-7qf4
     # (high; vulnerable `>= 1.3.4, < 1.3.7`), so this floor retires that range
     # rather than permitting it. That advisory is repository-scoped and does
     # not resolve through OSV or the global GitHub advisory DB; read it at
     # https://github.com/hydra-ecosystem/hydra/security/advisories/GHSA-mwj6-rfh8-7qf4
     # (1.3.6 also broke hydra-zen 0.17.0, whose target-policy patch calls a
-    # helper only 1.3.7 has; that release is now below the hydra-zen floor.)
+    # helper only 1.3.7 has; that release is below the `zen` extra's floor.)
     # No ceiling: a hard upper bound on a library propagates into every
     # downstream resolution. Both floors are verified by the min-version CI job.
     "hydra-core >= 1.3.7",
-    # torch floor is 2.8.0, the first release whose `destroy_process_group()`
-    # lets go of the GIL while it joins a gloo group's worker threads. A rank
-    # must destroy its group before it exits: a worker still releasing a
-    # finished collective's tensor, whose Python object C++ then owns, takes
-    # the GIL to free it, and one that gets it during interpreter shutdown is
-    # ended by Python (3.13 and earlier) mid-destructor, so the rank aborts
-    # ("terminate called without an active exception"), or, on torch 2.10 to
-    # 2.13, never exits. Before 2.8 the destroy itself deadlocks on that
-    # worker, as rank 0's did, which freezes a sweep's driver for good, so no
-    # older torch can shut a rank down safely (`launchers._destroy_rank_group`).
-    # NumPy 2 (see the numpy floor below) needed torch 2.4, so 2.8 takes it.
-    # Intel macOS (x86_64) is not supported: PyTorch publishes no x86_64 macOS
-    # wheels after 2.2. Do not encode that as `[tool.uv] environments`: uv applies
-    # the same per-fork wheel check to `environments` as to
-    # `required-environments`, so any fork with no torch wheel (Emscripten
-    # and Windows ARM64, for which PyPI has no torch wheels) makes the lock
-    # unresolvable.
-    "torch >= 2.8.0",
     # NumPy 2 only, by choice: mushin uses no NumPy-2-only API, but taking
     # NumPy 1.x too would mean a second binary ABI for every compiled
     # dependency (torch, scipy, pandas, matplotlib, ...) to pick
@@ -132,33 +100,55 @@ netcdf = ["netCDF4 >= 1.7.0"]
 # POSIX-only (its local executor sends SIGKILL), which suits a SLURM cluster.
 slurm = ["hydra-submitit-launcher >= 1.2.0"]
 # hydra-zen, for users who build configs with it (`builds`, `make_config`).
-# mushin itself does not import it. It is also a core dependency for this
-# release only (see above), so this extra changes nothing yet; it lets users
-# depend on it ahead of the release that drops it from the core. Same floor,
-# 0.17.1, for the reasons given there.
+# mushin itself does not import it: it launches through Hydra, and has its own
+# `zen` and markers. A core dependency until 0.23. Floor 0.17.1: the first
+# release that imports on Python 3.15 (0.17.0 imports
+# `dataclasses._MISSING_TYPE`, which 3.15 removed; hydra-zen#903). 0.17.0 was
+# what made it work on the core's hydra-core floor, 1.3.7 (hydra-zen#885). Also
+# in the dev group, since tests, examples and guides build configs with it.
 zen = ["hydra-zen >= 0.17.1"]
 # torch and PyTorch Lightning: `mushin.lightning` (HydraDDP, HydraFSDP,
 # MetricsCallback) and the torch-format files (checkpoints and `*.pt`
 # metrics) that `load_from_checkpoint`, `load_experiment` and `load_metrics`
 # read. Without them each of these raises an ImportError naming this extra,
-# and the sweep -> dataset core runs. Both are also core dependencies for
-# this release only (see above), so this extra changes nothing yet; it lets
-# users depend on it ahead of the release that drops them from the core.
-# Same floors as there, for the reasons given there: torch 2.8.0 is the first release that can destroy a process group
-# safely, and the min-version CI job runs Lightning 2.4 with it.
+# and the sweep -> dataset core runs. Core dependencies until 0.23.
 lightning = [
+    # torch floor is 2.8.0, the first release whose `destroy_process_group()`
+    # lets go of the GIL while it joins a gloo group's worker threads. A rank
+    # must destroy its group before it exits: a worker still releasing a
+    # finished collective's tensor, whose Python object C++ then owns, takes
+    # the GIL to free it, and one that gets it during interpreter shutdown is
+    # ended by Python (3.13 and earlier) mid-destructor, so the rank aborts
+    # ("terminate called without an active exception"), or, on torch 2.10 to
+    # 2.13, never exits. Before 2.8 the destroy itself deadlocks on that
+    # worker, as rank 0's did, which freezes a sweep's driver for good, so no
+    # older torch can shut a rank down safely (`launchers._destroy_rank_group`).
+    # The core's numpy >= 2 needed torch 2.4, so 2.8 takes it.
+    # Intel macOS (x86_64) has no wheel for it: PyTorch publishes none after
+    # 2.2. Do not encode that as `[tool.uv] environments`: uv applies the same
+    # per-fork wheel check to `environments` as to `required-environments`, so
+    # any fork with no torch wheel (Emscripten and Windows ARM64, for which
+    # PyPI has no torch wheels) makes the lock unresolvable.
     "torch >= 2.8.0",
+    # pytorch-lightning floor is 2.4: the pre-2.0 API (1.5) doesn't run this
+    # package. Lightning sets no ceiling on torch, and the min-version CI job
+    # runs 2.4.0 with torch at its 2.8.0 floor above.
     "pytorch-lightning >= 2.4.0",
 ]
 # The evaluation layer: `compare`, the metric batteries, and LLM evaluation.
 # Kept out of the core install (whose identity is sweep -> dataset) so a
 # plain `pip install mushin-py` stays lean. torchmetrics/scipy are used ONLY here.
-# Floors: scipy 1.13 is the first NumPy-2-compatible release (lower floors are ABI-
+# torch is listed because the layer imports it itself, not only through
+# torchmetrics.
+# Floors: torch 2.8.0 is the `lightning` extra's (explained there); the
+# min-version CI job installs both extras, so no older torch is tested here.
+# scipy 1.13 is the first NumPy-2-compatible release (lower floors are ABI-
 # incompatible, `_ARRAY_API not found`). torchmetrics 1.0 is the first release
 # that imports without `pkg_resources`: 0.11.4, the one before it, reads its
 # dependencies' versions through it, and setuptools no longer ships it.
 # Verified by the min-version CI job.
 eval = [
+    "torch >= 2.8.0",
     "torchmetrics >= 1.0",
     "scipy >= 1.13",
 ]
@@ -201,6 +191,7 @@ dev = [
     "towncrier >= 23.11",
     "matplotlib >= 3.8.4",  # the `viz` extra's floor (explained there)
     "netCDF4 >= 1.7.0",  # the `netcdf` extra's floor (explained there)
+    "hydra-zen >= 0.17.1",  # the `zen` extra's floor (explained there)
     # dev-only: powers examples/sklearn_sweep.py (a non-Lightning sweep demo) and
     # its test. mushin itself has no scikit-learn dependency or integration.
     # Floor is 1.4.2 — the first release compatible with NumPy 2; earlier

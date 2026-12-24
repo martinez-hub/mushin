@@ -38,6 +38,7 @@ reduction rather than manual grouping.
 
 Run the demo (no model, no keys)::
 
+    pip install "mushin-py[eval]"
     python examples/prompt_injection_eval.py --demo
 
 **The mushin part, in full** — wire up your own systems and this is all of it.

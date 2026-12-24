@@ -38,14 +38,14 @@ labeled `xarray.Dataset`, not rows in a dashboard you have to export.
 ## Installation
 
 ```bash
-pip install mushin-py           # the sweep -> dataset core
-pip install "mushin-py[eval]"   # + compare, metric batteries, LLM evaluation
+pip install mushin-py                # the sweep -> dataset core
+pip install "mushin-py[eval]"        # + compare, metric batteries, LLM evaluation
+pip install "mushin-py[lightning]"   # + torch and PyTorch Lightning, for multi-GPU training
 ```
 
 The package is `mushin-py`, but you `import mushin`. It supports Python 3.11 to
-3.15. The next minor release will install hydra-zen, torch and PyTorch Lightning
-only with the `zen` and `lightning` extras; the
-[install guide](https://martinez-hub.github.io/mushin/install/) lists every
+3.15. Since 0.23 the core no longer brings torch, PyTorch Lightning or hydra-zen;
+the [install guide](https://martinez-hub.github.io/mushin/install/) lists every
 extra and the supported platforms.
 
 ## Quickstart

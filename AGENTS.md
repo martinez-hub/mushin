@@ -18,9 +18,9 @@ The PyPI distribution is `mushin-py`; the import name is `mushin`.
 mushin launches sweeps through Hydra itself and does not import hydra-zen,
 which users build their configs with (`builds`, `make_config`); the task
 wrapper and markers it took from hydra-zen are its own (`_zen.py`).
-hydra-zen, torch and pytorch-lightning are core dependencies for this release
-only (the `zen` and `lightning` extras hold them for the next), so code treats
-them as optional (see the invariants below).
+hydra-zen is the `zen` extra, and torch and pytorch-lightning the `lightning`
+extra: none is in the core, so code treats them as optional (see the invariants
+below).
 
 ## Commands
 
@@ -147,8 +147,8 @@ second login node. A local pass covers none of these markers; do not claim it do
   the function that needs them, after `_extras.require_lightning(...)`, or
   reach the eval layer through `mushin.benchmark`, so a missing extra raises
   an `ImportError` naming `mushin-py[lightning]` or `mushin-py[eval]`. CI's
-  `core-only` job installs no extras, then removes torch and Lightning, and
-  checks that a sweep runs and each such name raises.
+  `core-only` job installs no extras, and checks that a sweep runs and each
+  such name raises.
 - **Upstream internals go through `src/mushin/_hydra.py`.** A private module
   or attribute of Hydra, OmegaConf, hydra-zen, submitit or stdlib `logging`
   (`hydra._internal`, `JobReturn._return_value`, `logging._handlerList`) is
@@ -193,6 +193,9 @@ second login node. A local pass covers none of these markers; do not claim it do
 - **Documented numbers are pinned by tests.** `tests/test_docs_claims.py`
   checks the numbers and claims the guides quote against the code. Change
   both sides together; do not just edit the test.
+- **What a guide or an example imports, it says to install.** An example's
+  docstring and a page whose code imports torch, Lightning or hydra-zen name
+  the extra in a `pip install` line (`tests/test_docs_claims.py`).
 - **`docs/llms.txt` lists every nav page.** Adding, renaming or removing a page
   in `mkdocs.yml`'s `nav` means editing `docs/llms.txt` too
   (`tests/test_llms_txt.py`, which also checks the facts it states against

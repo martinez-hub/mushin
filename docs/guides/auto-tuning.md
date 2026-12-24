@@ -7,7 +7,8 @@ so the same config gives different results on a 24 GB and an 80 GB card, and
 the sweep silently compares methods at different batch sizes.
 
 Run the `Tuner` once instead, outside the sweep, and set the values it finds
-in your config, so every run of the sweep uses the same ones:
+in your config, so every run of the sweep uses the same ones (Lightning comes
+with the `lightning` extra, `pip install "mushin-py[lightning]"`):
 
 ```python
 from pytorch_lightning.tuner import Tuner

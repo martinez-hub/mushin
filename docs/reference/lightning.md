@@ -1,5 +1,8 @@
 # lightning
 
+Everything here needs the `lightning` extra, which installs torch and PyTorch
+Lightning: `pip install "mushin-py[lightning]"`.
+
 ::: mushin.lightning.HydraDDP
     options:
       show_bases: false

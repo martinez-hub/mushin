@@ -5,8 +5,7 @@ and collects the ``dict`` your ``task`` returns. So you can train a
 **scikit-learn** model inside ``task`` (no torch, no Lightning in *your* code)
 and still get results back as a labeled ``xarray.Dataset``, exactly as with a
 torch model. mushin needs no scikit-learn integration for this — the sweep
-layer is neutral. (mushin itself still imports torch for provenance if it is
-installed; only your task body is framework-free.)
+layer is neutral, and installs no torch.
 
 This sweeps ``LogisticRegression``'s inverse-regularization strength ``C`` across
 seeds on a fixed synthetic 2-class dataset, recording held-out accuracy, and
@@ -14,6 +13,7 @@ returns an ``xarray.Dataset`` with dims ``(C, seed)``.
 
 Run as a script to also print the mean accuracy per ``C``::
 
+    pip install mushin-py scikit-learn
     python examples/sklearn_sweep.py
 """
 

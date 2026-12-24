@@ -6,6 +6,7 @@ and returns the results as an ``xarray.Dataset`` with dims ``(lr, seed)``.
 
 Run as a script to also print the dataset and save a plot::
 
+    pip install "mushin-py[lightning,viz]"   # for torch and matplotlib
     python examples/sweep_to_dataset.py
 """
 

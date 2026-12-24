@@ -6,12 +6,11 @@ sweep markers `multirun` and `hydra_list`, the wrapper ``run()`` applies to
 raises (`ConfigValidationError`).
 
 mushin launches each sweep through Hydra itself (`mushin._hydra.launch`),
-and with these it no longer imports hydra-zen: hydra-zen stays installed
-with mushin for a release, for the configs users build with it (``builds``,
-``make_config``), and then becomes the ``zen`` extra. Each piece behaves as
-hydra-zen's did for mushin (hydra-zen 0.17; the tests compare `zen` with
-hydra-zen's while it is installed), but for the two differences `Zen`
-names. Code written against hydra-zen's keeps working for a release:
+and with these it no longer imports hydra-zen, which is the ``zen`` extra,
+for the configs users build with it (``builds``, ``make_config``). Each piece
+behaves as hydra-zen's did for mushin (hydra-zen 0.17; the tests compare
+`zen` with hydra-zen's), but for the two differences `Zen` names. Code
+written against hydra-zen's keeps working:
 ``run()`` takes hydra-zen's markers, with a DeprecationWarning
 (`as_mushin_marker`), and hydra-zen's ``zen`` as a wrapper
 (``_hydra.zen_resolves``); and while hydra-zen is imported, the error
@@ -169,8 +168,7 @@ class ConfigValidationError(ValueError):
     is imported, the error raised is also hydra-zen's
     ``HydraZenValidationError``, which ``validate()`` raised before mushin
     had a ``zen`` of its own, so an ``except`` written for that one still
-    catches it. Catch this one: hydra-zen leaves mushin's dependencies in
-    the next release.
+    catches it. Catch this one: mushin does not install hydra-zen.
     """
 
 

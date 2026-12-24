@@ -14,9 +14,11 @@ seeds, 0.0625 at 5, 0.0313 at 6. Only the last clears ``alpha=0.05``.
 
 from __future__ import annotations
 
+import ast
 import functools
 import json
 import re
+import sys
 import warnings
 from pathlib import Path
 
@@ -27,9 +29,8 @@ from _separated import separated, underpowered_warnings
 from mushin.benchmark import compare_methods
 from mushin.benchmark._stats import warn_if_underpowered
 
-STATISTICS_GUIDE = (
-    Path(__file__).resolve().parent.parent / "docs" / "guides" / "statistics.md"
-)
+ROOT = Path(__file__).resolve().parent.parent
+STATISTICS_GUIDE = ROOT / "docs" / "guides" / "statistics.md"
 ALPHA = 0.05
 
 
@@ -723,6 +724,137 @@ def test_the_notebook_count_is_the_number_of_notebooks(page):
     text = " ".join((root / page).read_text(encoding="utf-8").split())
     (said,) = re.findall(rf"\b({'|'.join(_NUMBER_WORDS)}) runnable", text)
     assert _NUMBER_WORDS[said] == len(notebooks), page
+
+
+# What brings each module that a core install does not have: the extras that
+# do, or the package to install beside mushin.
+_BROUGHT_BY = {
+    "torch": {"eval", "lightning"},
+    "pytorch_lightning": {"lightning"},
+    "hydra_zen": {"zen"},
+    "torchmetrics": {"eval"},
+    "scipy": {"eval"},
+    "matplotlib": {"viz"},
+    "sklearn": {"scikit-learn"},
+    "torchvision": {"torchvision"},
+    "inspect_ai": {"inspect-ai"},
+    "mushin.benchmark": {"eval"},
+    "mushin.llm": {"eval"},
+    "mushin.lightning": {"lightning"},
+    "mushin.testing": {"lightning"},
+}
+_IN_THE_CORE = {"hydra", "mushin", "numpy", "omegaconf", "pandas", "xarray", "yaml"}
+
+
+def _said_to_install(text: str) -> set[str]:
+    """The packages and mushin extras that the `pip install`s in ``text`` name."""
+    said = set()
+    for command in re.findall(r"pip install ([^`#\n]+)", text):
+        for name, extras in re.findall(r"([\w-]+)(?:\[([\w,-]+)\])?", command):
+            said |= {name, *filter(None, extras.split(","))}
+    return said
+
+
+def _modules_of(tree: ast.AST) -> set[str]:
+    """Every module an example imports, wherever in it, with mushin's own as
+    `mushin.<subpackage>`: a lazy name (`mushin.compare`,
+    `from mushin import HydraDDP`) as the subpackage it comes from."""
+    import mushin
+
+    def own(name: str) -> str:
+        if name in mushin._LAZY_BENCHMARK:
+            return "mushin.benchmark"
+        return (
+            "mushin.lightning" if name in mushin._LAZY_LIGHTNING else f"mushin.{name}"
+        )
+
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module == "mushin":
+            names = [own(alias.name) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            names = [own(node.attr)] if node.value.id == "mushin" else []
+        else:
+            continue
+        for name in names:
+            top, _, rest = name.partition(".")
+            found.add(
+                f"mushin.{rest.split('.')[0]}" if top == "mushin" and rest else top
+            )
+    return found
+
+
+def _missing(modules: set[str], text: str) -> set[str]:
+    said = _said_to_install(text)
+    return {m for m in modules if m in _BROUGHT_BY and not _BROUGHT_BY[m] & said}
+
+
+_EXAMPLES = sorted((ROOT / "examples").glob("*.py"))
+_PAGES = [ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+_PAGES = [page for page in _PAGES if "superpowers" not in page.parts]
+
+
+@pytest.mark.parametrize("path", _EXAMPLES, ids=lambda path: path.stem)
+def test_an_example_says_to_install_what_it_imports(path):
+    """torch, Lightning and hydra-zen left the core in 0.23. Six examples
+    imported them, matplotlib, scikit-learn or the eval layer and did not say
+    what to install, so each failed on a core install with no way forward."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    modules = _modules_of(tree)
+    unknown = {
+        m
+        for m in modules
+        - set(_BROUGHT_BY)
+        - _IN_THE_CORE
+        - set(sys.stdlib_module_names)
+        if not m.startswith("mushin.") and not (ROOT / "examples" / f"{m}.py").exists()
+    }
+    assert not unknown, f"say in _BROUGHT_BY what installs {unknown}"
+    missing = _missing(modules, ast.get_docstring(tree) or "")
+    assert not missing, f"{path.name}'s docstring has no `pip install` for {missing}"
+
+
+@pytest.mark.parametrize(
+    "path", _PAGES, ids=lambda path: path.relative_to(ROOT).as_posix()
+)
+def test_a_page_says_to_install_what_its_code_imports(path):
+    """As above, for torch, Lightning and hydra-zen in a page's Python blocks,
+    and in the examples it includes."""
+    text = path.read_text(encoding="utf-8")
+    code = "\n".join(re.findall(r"```python.*?\n(.*?)```", text, re.S))
+    included = {
+        name for name in re.findall(r"^\s*examples/(\w+\.py)(?::\w+)?$", code, re.M)
+    }
+    code += "\n".join((ROOT / "examples" / n).read_text("utf-8") for n in included)
+    modules = {
+        m
+        for m in ("torch", "pytorch_lightning", "hydra_zen")
+        if re.search(rf"^\s*(?:import|from) {m}\b", code, re.M)
+    }
+    missing = _missing(modules, text)
+    assert not missing, f"{path.name} has no `pip install` for {missing}"
+
+
+def test_the_install_checks_find_what_is_missing():
+    tree = ast.parse(
+        "import torch.nn as nn\n"
+        "from mushin import HydraDDP, multirun\n"
+        "import mushin\n"
+        "def f():\n"
+        "    from hydra_zen import builds\n"
+        "    mushin.compare\n"
+    )
+    modules = _modules_of(tree)
+    assert {"torch", "hydra_zen", "mushin.lightning", "mushin.benchmark"} <= modules
+    everything = {"torch", "hydra_zen", "mushin.lightning", "mushin.benchmark"}
+    assert _missing(modules, "pip install mushin-py") == everything
+    said = 'pip install "mushin-py[eval]" x'
+    assert _missing(modules, said) == {"hydra_zen", "mushin.lightning"}
+    assert _missing(modules, 'pip install "mushin-py[eval,lightning,zen]"') == set()
 
 
 def test_the_llm_guide_quotes_its_worked_case_as_it_runs():
