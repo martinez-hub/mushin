@@ -6,18 +6,23 @@
 > out-of-process submitit (#86) were covered too. This document is retained as a
 > reusable template for validating future HPC features.
 >
-> **Status (2026-12-19): T9 to T20 are open.** They check mushin's own
-> submitit launchers and the SLURM features built on them, which have not run
-> on a real cluster: issue #419 tracks them. Run them against mushin 0.22.3 or
-> later (`pip install "mushin-py[slurm]>=0.22.3"`, or `main`), not the branches
-> the table below names: T9 to T13 were written for 0.20.0, and their notes
-> marked "since" give what changed after it.
+> **Status (2026-12-24): of T9 to T20, what needs GPUs, a network filesystem
+> or a site of several clusters is open.** They check mushin's own submitit
+> launchers and the SLURM features built on them. CI runs the rest on SLURM
+> clusters of its own (below); issue #419 tracks what is left. Run it from
+> `main`. T9 to T13 were written for 0.20.0, and their notes marked "since"
+> give what changed after it.
 >
-> **CI (2026-12-20):** the steps one node can cover now run on every PR that
-> touches code, on a single-node SLURM with accounting (CI's `slurm-cluster`
-> job, `tests/test_slurm_cluster.py`): T9's job ends (an error, memory, a
-> cancel while running and while queued, a preemption) under `"nan"` and
-> `"raise"`, its suspended and held jobs, rank 0 deciding for a job of two
+> **Installing:** since 0.23, `pip install mushin-py` brings no torch,
+> Lightning or hydra-zen. The steps that train need
+> `"mushin-py[slurm,lightning,zen]"`; those that only submit cells,
+> `"mushin-py[slurm]"`.
+>
+> **CI:** the steps one node can cover run every night, and on every PR that
+> touches the SLURM code or the Lightning launchers, on a single-node SLURM
+> with accounting (CI's `slurm-cluster` job, `tests/test_slurm_cluster.py`):
+> T9's job ends (an error, memory, a cancel while running and while queued, a
+> preemption) under `"nan"` and `"raise"`, its suspended and held jobs, rank 0 deciding for a job of two
 > tasks, dead jobs waited on together and the fresh run over a cell whose
 > job never started (#406); T10 steps 2 to 4 (without a GPU); T11 steps 1
 > to 3; T12 steps 1, 2 (when the driver sees the killed job end), 3 (time
@@ -39,7 +44,7 @@
 > **On a real cluster, in one command:** `tests/test_slurm_gpu.py` (marked
 > `slurm_gpu`, which no CI job runs) runs the rest from a login node: T1,
 > with the NCCL paths of `tests/test_lightning_hydra_ddp.py`; T2; T3; T6 and
-> T7 on GPUs; T13 step 1, T15 step 1 and T17 steps 1 and 2 from a second
+> T7 on GPUs; T10 steps 1 to 3; T13 step 1, T15 step 1 and T17 steps 1 and 2 from a second
 > login node, on the cluster's shared filesystem; and T15 step 2 and T17
 > step 4 as the regular suite's lock tests, run on each filesystem you name.
 > Its docstring lists the variables that describe the cluster. With uv
@@ -62,10 +67,14 @@
 > Leave `MUSHIN_CLUSTER_OTHER_LOGIN` out unless `ssh -o BatchMode=yes <node>
 > hostname` works from this login node: those checks are then skipped.
 >
+> By hand stay T12 step 5 (a GPU's memory and the DDP process group from one
+> cell to the next in a job of several), the wall times of T12 step 6, T13
+> step 8 (collect after an upgrade) and step 9 (several clusters), and T17
+> step 3 (two users).
+>
 > Send back pytest's summary and `$HOME/mushin-gpu-check/slurm-gpu-report.md`,
 > which gives what each test saw (the GPU of each rank, how long the NCCL
-> tests took, each filesystem's mount and whether mushin could lock it). T17
-> step 3 (two users) stays a check by hand.
+> tests took, each filesystem's mount and whether mushin could lock it).
 
 **Purpose:** a self-contained checklist to validate the mushin features that are
 unit-/adversarially-verified but never run on real GPU/SLURM hardware. Anyone with
@@ -77,19 +86,19 @@ to mergeable** once its tests PASS.
 nodes. You need: SSH to the cluster, the ability to `pip install` into a Python
 3.11+ env, and (for Phase 2) the ability to submit SLURM jobs.
 
-**What's being validated, and where it lives (branch → PR):**
+**What's being validated, and the PR it came from:**
 
-| Feature | Branch to install | PR | Phase |
-|---|---|---|---|
-| `HydraDDP` (single-node multi-GPU) | `main` | (on main) | 1 |
-| `pin_gpu_round_robin` (GPU packing) | `gpu-packing` | #59 | 1 |
-| `HydraFSDP` (single-node) | `hydra-fsdp` | #58 | 1 |
-| Resume: hard-kill durability | `main` | #83 | 1 |
-| Out-of-process submitit launcher | `main` | #86 | 2 |
-| Multi-node DDP | `multinode-ddp` | #50 | 2 |
-| `HydraFSDP` (multi-node) | `hydra-fsdp` | #58 | 2 |
-| Resume: real SLURM preemption | `main` | #83 | 2 |
-| A dead job is a failed cell | `fix/345-dead-jobs` | #345 | 2 |
+| Feature | PR | Phase |
+|---|---|---|
+| `HydraDDP` (single-node multi-GPU) | (on main) | 1 |
+| `pin_gpu_round_robin` (GPU packing) | #59 | 1 |
+| `HydraFSDP` (single-node) | #58 | 1 |
+| Resume: hard-kill durability | #83 | 1 |
+| Out-of-process submitit launcher | #86 | 2 |
+| Multi-node DDP | #50 | 2 |
+| `HydraFSDP` (multi-node) | #58 | 2 |
+| Resume: real SLURM preemption | #83 | 2 |
+| A dead job is a failed cell | #345 | 2 |
 
 > **Phase 1** needs one node with **2+ GPUs** (an interactive/`salloc` GPU session
 > is enough). **Phase 2** needs **2+ nodes + the SLURM scheduler** and the submitit
@@ -100,18 +109,18 @@ nodes. You need: SSH to the cluster, the ability to `pip install` into a Python
 ## 0. One-time setup
 
 ```bash
-# Clone once; you'll check out a specific branch per test.
 git clone https://github.com/martinez-hub/mushin.git && cd mushin
 
 # A clean env (uv recommended; plain venv + pip works too).
 python -m venv .venv && . .venv/bin/activate
 ```
 
-Each test says which **branch** to check out and what to install. To install a
-branch's mushin into the current env:
+Every test runs on `main` (the branches some were written on are merged).
+Install it with what the tests import: torch, PyTorch Lightning and hydra-zen
+are extras since 0.23.
 
 ```bash
-git checkout <branch> && pip install -e .        # editable install of that branch
+pip install -e ".[lightning,zen]"        # editable install of the checkout
 ```
 
 Two Hydra launcher plugins are used (install when a test calls for them):
@@ -196,7 +205,7 @@ job dirs under `t1_runs/` contains one `mushin_metrics.json`. **FAIL** if it han
 run the DDP end-to-end tests, which train on the two GPUs when they are there:
 
 ```bash
-uv run --extra eval pytest tests/test_lightning_hydra_ddp.py \
+uv run --extra eval --extra lightning pytest tests/test_lightning_hydra_ddp.py \
     -p no:cacheprovider --hypothesis-profile fast -n 0
 ```
 
@@ -228,7 +237,7 @@ duration (`--durations=0`).
 
 ### T2 — `pin_gpu_round_robin` packs a sweep across GPUs (PR #59)
 
-**Branch:** `gpu-packing` (`git checkout gpu-packing && pip install -e .`) · **Needs:**
+**Branch:** `main` · **Needs:**
 2+ GPUs + `pip install hydra-joblib-launcher`.
 
 `pin_gpu_round_robin` sets `CUDA_VISIBLE_DEVICES` from the Hydra job index so each
@@ -278,7 +287,7 @@ GPUs, not all on GPU 0. Check with:
 
 ### T3 — `HydraFSDP` (single-node) shards one model across GPUs (PR #58)
 
-**Branch:** `hydra-fsdp` (`git checkout hydra-fsdp && pip install -e .`) · **Needs:** 2+ GPUs.
+**Branch:** `main` · **Needs:** 2+ GPUs.
 
 Same shape as T1 but with `strategy=HydraFSDP()` in the `Trainer`. Copy
 `t1_hydraddp.py` to `t3_fsdp.py` and change the import + strategy:
@@ -390,15 +399,15 @@ a pickling error or missing results.
 
 ### T6 — Multi-node DDP, the merge gate (PR #50)
 
-**Branch:** `multinode-ddp` (`git checkout multinode-ddp && pip install -e .`) · **Needs:**
+**Branch:** `main` · **Needs:**
 2 nodes × `<G>` GPUs + submitit. This is the merge gate documented in
-`docs/guides/multinode.md` on that branch. The **one contract**:
+`docs/guides/multinode.md`. The **one contract**:
 `tasks_per_node == gpus_per_node == Trainer devices`, `world_size == nodes × gpus_per_node`.
 
 1. Build the launcher config: `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition="<PARTITION>", account="<ACCOUNT>")`.
 2. Trainer: `devices=<G>`, `num_nodes=2`, `strategy=builds(HydraDDP)`.
 3. Launch the hydra-zen workflow with `hydra/launcher=submitit_slurm` and `--multirun`
-   (see the branch's `docs/guides/multinode.md` for the full example).
+   (see `docs/guides/multinode.md` for the full example).
 
 **PASS if:** the 2-node job completes; `metrics.pt`/`mushin_metrics.json` exists
 exactly once per job dir; `load_experiment` aggregates results; a
@@ -414,7 +423,7 @@ and confirmation that the mismatch case fails fast.
 
 ### T7 — `HydraFSDP` multi-node (PR #58)
 
-**Branch:** `hydra-fsdp` · **Needs:** 2 nodes × `<G>` GPUs + submitit. Same as T6 but
+**Branch:** `main` · **Needs:** 2 nodes × `<G>` GPUs + submitit. Same as T6 but
 `strategy=builds(HydraFSDP)`.
 
 **PASS if:** the 2-node FSDP job completes, metrics once per job dir, no sharding/
