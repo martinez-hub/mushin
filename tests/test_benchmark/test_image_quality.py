@@ -23,7 +23,7 @@ def test_image_quality_missing_extra_raises(monkeypatch):
         image_quality_battery()
 
 
-def test_image_quality_battery_end_to_end():
+def test_image_quality_battery_end_to_end(alexnet_weights):
     pytest.importorskip("torchvision")
     pytest.importorskip("lpips")
     from torch.utils.data import DataLoader, TensorDataset
@@ -81,7 +81,9 @@ def _images():
     return gen, ref
 
 
-def test_the_lpips_metric_is_torchmetrics_own_with_its_shipped_weights(monkeypatch):
+def test_the_lpips_metric_is_torchmetrics_own_with_its_shipped_weights(
+    monkeypatch, alexnet_weights
+):
     """The battery's LPIPS is torchmetrics' metric, its network torchmetrics'
     class holding the weights torchmetrics ships, and is the metric
     torchmetrics builds itself where it can read them (any torch before 2.6,
@@ -127,7 +129,7 @@ def test_the_lpips_metric_is_torchmetrics_own_with_its_shipped_weights(monkeypat
 
 
 def test_the_lpips_metric_builds_where_torch_refuses_its_shipped_weights(
-    monkeypatch,
+    monkeypatch, alexnet_weights
 ):
     """Under torch 2.16, which refuses a checkpoint in the format from before
     torch 1.6 under ``weights_only=True`` (``torch.load``'s default), the

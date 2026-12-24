@@ -52,9 +52,11 @@ def test_reading_the_namespace_whole_says_nothing_deprecated():
 
 
 @pytest.mark.parametrize("task", sorted(GOING))
-def test_a_deprecated_battery_warns_when_called(task):
+def test_a_deprecated_battery_warns_when_called(task, request):
     from mushin import benchmark
 
+    if task == "image_quality":
+        request.getfixturevalue("alexnet_weights")
     factory = getattr(benchmark, f"{task}_battery")
     with pytest.warns(
         DeprecationWarning, match=rf"^{task}_battery is deprecated"
