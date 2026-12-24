@@ -13,7 +13,7 @@ This project uses [uv](https://docs.astral.sh/uv/).
 ```bash
 git clone https://github.com/martinez-hub/mushin
 cd mushin
-uv sync                 # create the dev environment from uv.lock
+make sync               # create the dev environment from uv.lock
 pre-commit install      # optional but recommended (see below)
 ```
 
