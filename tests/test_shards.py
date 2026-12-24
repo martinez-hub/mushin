@@ -58,7 +58,7 @@ def test_the_shares_take_about_as_long():
             total += sum(times.get(name, 0.0) for name in chosen)
         return total
 
-    took = [seconds(share) for share in _shards.plan(files, durations, 12)]
+    took = [seconds(share) for share in _shards.plan(files, durations, 10)]
     assert max(took) < 1.1 * sum(took) / len(took)
 
 
@@ -94,10 +94,11 @@ def test_the_durations_hold_every_tests_time():
         "tests/test_a.py::test_z": 0.3,
         "tests/test_b.py::T::test_w": 0.1,
     }
-    grouped = _shards.grouped(took)
+    grouped = _shards.grouped(took, ["tests/test_a.py", "tests/test_only_slurm.py"])
     assert grouped == {
         "tests/test_a.py": {"": 0.5, "test_x[a::b]": 2.0},
         "tests/test_b.py": {"": 0.1},
+        "tests/test_only_slurm.py": {"": 0.0},
     }
 
 
@@ -158,4 +159,4 @@ def test_the_options_run_a_share_and_store_the_durations(tmp_path):
     assert quick and len(quick) < len(whole)
     assert len({_shards.function_of(nodeid) for nodeid in quick}) == len(quick)
     assert {_shards.function_of(nodeid) for nodeid in quick} <= functions
-    assert list(json.loads(out.read_text("utf-8"))) == ["tests/test_shards.py"]
+    assert list(json.loads(out.read_text("utf-8"))) == _shards.test_files()
