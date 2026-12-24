@@ -1771,6 +1771,24 @@ if _plugin_launcher is not None:
         except Exception:  # noqa: BLE001 - the scheduler may not answer
             return False
 
+    # How often a waiting driver looks at a job on its own machine (seconds).
+    _LOCAL_LOOK_S = 0.05
+
+    def _wait_until_done(job) -> None:
+        """submitit's `Job.wait`, which looks once a second whatever the job,
+        at a closer pace for a job on this machine (`submitit_local`): there a
+        look asks the job's process, not a scheduler, and a sweep of quick
+        cells spent most of its time asleep after they had ended."""
+        import time
+
+        from submitit.local.local import LocalJob
+
+        if not isinstance(job, LocalJob):
+            job.wait()
+            return
+        while not job.done():
+            time.sleep(_LOCAL_LOOK_S)
+
     # How long a waiting driver watches a job's files before it asks the
     # controller about the job again (`_await_run`): at first, and at most
     # (the pause doubles each time). A run's process mostly exits within a
@@ -1801,7 +1819,7 @@ if _plugin_launcher is not None:
         told = None
         while True:
             try:
-                job.wait()
+                _wait_until_done(job)
             except Exception:  # noqa: BLE001 - `_outcome` meets it again
                 return False
             rerun = _rerun_of(job)

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
-import itertools
 import json
 import os
 import re
@@ -322,13 +321,13 @@ def test_the_code_filter_is_read():
     assert not _is_code("CHANGELOG.md")
 
 
-def test_every_test_leg_fails_where_pyyaml_lacks_libyaml():
+def test_every_full_leg_fails_where_pyyaml_lacks_libyaml():
     """Every leg installs PyYAML from a wheel, which bundles libyaml, so a leg
     without it built PyYAML from source and would skip its libyaml tests while
     staying green. The check runs on every leg (no `if:`), before the suite,
     and fails without libyaml; tests/test_no_libyaml.py covers the read
     without it instead."""
-    steps = _workflow("ci.yml")["jobs"]["test"]["steps"]
+    steps = _workflow("ci.yml")["jobs"]["test-full"]["steps"]
     [check] = [s for s in steps if "__with_libyaml__" in s.get("run", "")]
     assert "if" not in check and "continue-on-error" not in check
     [suite] = [s for s in steps if s.get("name") == "Run tests"]
@@ -340,73 +339,253 @@ def test_every_test_leg_fails_where_pyyaml_lacks_libyaml():
     assert without.returncode != 0
 
 
-def _test_legs(event: str) -> dict[tuple[str, str], str | None]:
-    """The legs ci.yml's test matrix has in a run ``event`` triggers, as
-    ``{(os, python-version): order}``, by GitHub's rules: each `exclude` entry
-    drops the combination it matches, then each `include` entry adds a leg.
-    (One that matched a combination would only add its other keys to it, and
-    GitHub would leave those out of the job's name.)"""
-    matrix = _workflow("ci.yml")["jobs"]["test"]["strategy"]["matrix"]
-    assert set(matrix) == {"os", "python-version", "exclude", "include"}
+#: The one condition of a job that only a PR's depth has, and the one of a job
+#: that only the full depth has. A job without either runs at both.
+_PR_ONLY = (
+    "needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'"
+)
+_FULL_ONLY = "needs.changes.outputs.full == 'true'"
 
-    def value(text: str) -> str:
-        """``text`` with the one expression form the matrix uses evaluated."""
-        if "${{" not in text:
-            return text
-        match = re.fullmatch(
-            r"\$\{\{ github\.event_name ([!=]=) '(\w+)'"
-            r" && '([^']+)' \|\| '([^']+)' \}\}",
-            text,
+
+def _command(step: dict) -> str:
+    """A step's script as one line, each run of spaces as one."""
+    return " ".join(step["run"].split())
+
+
+def test_a_pr_runs_the_whole_suite_once_split_over_machines():
+    """Each machine runs the share of its number out of as many as there are,
+    so adding one to the matrix is all it takes, and no number is missing:
+    tests/test_shards.py checks that the shares hold every test once."""
+    job = _workflow("ci.yml")["jobs"]["test"]
+    assert job["if"] == _PR_ONLY and job["runs-on"] == "ubuntu-24.04-arm"
+    assert set(job["strategy"]["matrix"]) == {"share"}
+    shares = job["strategy"]["matrix"]["share"]
+    assert shares == list(range(1, len(shares) + 1))
+    assert job["strategy"]["fail-fast"] is False
+    command = _command(job["steps"][-1])
+    assert _suite_runs(command) == [command]
+    assert command.endswith(
+        " -n logical --maxschedchunk 1"
+        " --shard ${{ matrix.share }}/${{ strategy.job-total }}"
+    )
+    assert "--quick" not in command
+    assert f"scripts/ci_env.sh {_newest_python()}" in _runs({"jobs": {"test": job}})[0]
+
+
+def test_a_pr_runs_a_quick_case_of_each_test_where_it_does_not_run_them_all():
+    """On Windows, at the floors and on Hydra's pre-release. At the full depth
+    the last two run every case, and `test-full` runs Windows."""
+    jobs = _workflow("ci.yml")["jobs"]
+    windows = jobs["test-windows"]
+    assert windows["runs-on"] == "windows-latest" and windows["if"] == _PR_ONLY
+    shares = windows["strategy"]["matrix"]["share"]
+    assert shares == list(range(1, len(shares) + 1))
+    assert _command(windows["steps"][-1]).endswith(
+        " --quick --shard ${{ matrix.share }}/${{ strategy.job-total }}"
+    )
+    quick_in_a_pr = re.compile(
+        r"\$\{\{ needs\.changes\.outputs\.full != 'true' && '[^']*--quick' \|\| '([^']*)' \}\}"
+    )
+    for name in ("min-versions", "hydra-prerelease"):
+        assert jobs[name]["if"] == "needs.changes.outputs.code == 'true'"
+        depth = quick_in_a_pr.search(
+            _command(_step(jobs[name]["steps"], name="Run tests"))
         )
-        assert match, f"an expression this test cannot evaluate: {text}"
-        operator, name, then, otherwise = match.groups()
-        return then if (event == name) == (operator == "==") else otherwise
-
-    legs = dict.fromkeys(itertools.product(matrix["os"], matrix["python-version"]))
-    for entry in matrix["exclude"]:
-        assert set(entry) == {"os", "python-version"}
-        legs.pop((value(entry["os"]), value(entry["python-version"])), None)
-    for entry in matrix["include"]:
-        leg = entry["os"], entry["python-version"]
-        assert leg not in legs, f"{leg} would lose `order` from its job's name"
-        legs[leg] = entry.get("order")
-    return legs
+        assert depth and "--quick" not in depth.group(1), name
 
 
+def test_windows_installs_from_a_cache_on_the_checkouts_drive():
+    """uv's own choice is on `C:`, from which it copies every file: 65 to 85
+    seconds, against 10 to 17."""
+    ci = _workflow("ci.yml")["jobs"]
+    for job in ("test-windows", "test-full"):
+        [sync] = [s for s in ci[job]["steps"] if "uv sync" in s.get("run", "")]
+        assert sync["env"] == {"UV_CACHE_DIR": "${{ runner.temp }}/uv-cache"}, job
+
+
+def test_the_full_depth_runs_every_supported_python_on_linux_and_windows():
+    """As uv.lock has them: the PRs' Linux jobs install torch's CPU build."""
+    job = _workflow("ci.yml")["jobs"]["test-full"]
+    assert job["if"] == _FULL_ONLY
+    assert job["strategy"]["matrix"] == {
+        "os": ["ubuntu-latest", "windows-latest"],
+        "python-version": ["3.11", "3.12", "3.13", "3.14", "3.15"],
+    }
+    commands = _runs({"jobs": {"test-full": job}})
+    assert commands[0] == (
+        "uv sync --extra eval --extra lightning --python ${{ matrix.python-version }}"
+    )
+    assert _suite_runs(commands[-1]) and commands[-1].endswith(" -n logical")
+
+
+def test_the_full_depth_runs_every_job():
+    """Each output a job's condition reads is true there, whatever changed."""
+    workflow = _workflow("ci.yml")
+    outputs = workflow["jobs"]["changes"]["outputs"]
+    assert outputs["full"] == "${{ inputs.full == true }}"
+    for name in set(outputs) - {"full"}:
+        assert outputs[name] == (
+            "${{ inputs.full == true || (steps.filter.outputs." + name + " == 'true'"
+            " && steps.tested.outputs.tested != 'true') }}"
+        ), name
+    # YAML 1.1 reads the key `on` as true.
+    for trigger in ("workflow_dispatch", "workflow_call"):
+        asked = workflow[True][trigger]["inputs"]["full"]
+        assert asked["type"] == "boolean" and asked["default"] is True
+
+
+def test_the_nightly_run_has_the_full_depth():
+    """With the permissions ci.yml's jobs ask for: a called workflow gets no
+    more than its caller gives, and one that asks for more does not start."""
+    full = _nightly()["jobs"]["full"]
+    assert full["uses"] == "./.github/workflows/ci.yml"
+    assert full["with"] == {"full": True}
+    ci = _workflow("ci.yml")
+    asked = [
+        ci["permissions"],
+        *(j.get("permissions", {}) for j in ci["jobs"].values()),
+    ]
+    assert full["permissions"] == {name: "read" for one in asked for name in one}
+    assert {access for one in asked for access in one.values()} == {"read"}
+
+
+def test_no_job_of_ci_waits_for_a_macos_runner():
+    """GitHub is short of them, and a job that gets none is cancelled, which
+    fails the run with no test failing: macos.yml runs the suite there."""
+    assert "macos-latest" not in (ROOT / ".github/workflows/ci.yml").read_text("utf-8")
+
+
+# What a push to main asks of GitHub (`gh api`), and what it answers.
+_MERGED, _HEAD = "a" * 40, "b" * 40
+_FAKE_API = """#!/usr/bin/env bash
+case "$2" in
+  "repos/owner/repo/pulls/7") body=$FAKE_PULL ;;
+  "repos/owner/repo/git/commits/$FAKE_HEAD") body=$FAKE_COMMIT ;;
+  "repos/owner/repo/commits/$FAKE_HEAD/check-runs?check_name=ci-ok") body=$FAKE_CHECKS ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+[ -n "$body" ] || exit 1
+jq -r "$4" <<< "$body"
+"""
+
+
+def _tested(tmp_path: Path, subject: str = "fix: a thing (#7)", **answers) -> bool:
+    """Whether ci.yml, on a push of a commit with this subject, takes the files
+    as tested by the PR's run. ``answers`` replace what GitHub says of it."""
+    step = _step(_workflow("ci.yml")["jobs"]["changes"]["steps"], id="tested")
+    assert step["if"] == "github.event_name == 'push'"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(_FAKE_API)
+    (bin_dir / "git").write_text(
+        '#!/bin/sh\ncase $1 in log) echo "$FAKE_SUBJECT" ;; rev-parse) echo tree ;; esac\n'
+    )
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    checks = answers.pop("conclusions", ["success"])
+    app = {"slug": "github-actions"}
+    said = {
+        "FAKE_PULL": {"merge_commit_sha": _MERGED, "head": {"sha": _HEAD}},
+        "FAKE_COMMIT": {"tree": {"sha": "tree"}},
+        "FAKE_CHECKS": {"check_runs": [{"app": app, "conclusion": c} for c in checks]},
+        **answers,
+    }
+    output = tmp_path / "output"
+    output.write_text("")
+    done = subprocess.run(
+        [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_SHA": _MERGED,
+            "GITHUB_OUTPUT": str(output),
+            "FAKE_SUBJECT": subject,
+            "FAKE_HEAD": _HEAD,
+            **{k: v if v == "" else json.dumps(v) for k, v in said.items()},
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return output.read_text() == "tested=true\n"
+
+
+_needs_bash_and_jq = pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("jq"),
+    reason="the steps run in Linux's bash; the fake gh filters with jq",
+)
+
+
+@_needs_bash_and_jq
+def test_a_merge_of_what_its_prs_run_tested_is_not_tested_again(tmp_path):
+    assert _tested(tmp_path)
+
+
+@_needs_bash_and_jq
 @pytest.mark.parametrize(
-    ("event", "macos"),
+    "case",
     [
-        ("pull_request", {"3.15"}),
-        ("push", set()),
-        ("workflow_dispatch", {"3.11", "3.13", "3.14", "3.15"}),
+        {"subject": "fix: pushed to main"},
+        {"subject": "fix: the bug of (#7) again"},
+        {"FAKE_PULL": {"merge_commit_sha": "c" * 40, "head": {"sha": _HEAD}}},
+        {"FAKE_COMMIT": {"tree": {"sha": "another"}}},
+        {"conclusions": ["failure"]},
+        {"conclusions": ["success", "failure"]},
+        {"conclusions": []},
+        {"conclusions": [None]},
+        {"FAKE_PULL": ""},
+        {"FAKE_COMMIT": ""},
+        {"FAKE_CHECKS": ""},
+    ],
+    ids=[
+        "no-pr",
+        "names-a-pr",
+        "another-merge",
+        "behind-main",
+        "failed",
+        "failed-once",
+        "never-ran",
+        "running",
+        "no-pull",
+        "no-commit",
+        "no-checks",
     ],
 )
-def test_macos_runs_on_one_python_in_a_pr_and_not_on_its_merge(event, macos):
-    """GitHub is short of macOS runners, and a leg that gets none fails the
-    run with no test failing: a merge that had such a leg turned main red. The
-    PR runs the newest Python and blocks on it, macos.yml the oldest daily,
-    and a manual run has four. Linux and Windows run every supported Python
-    every time."""
-    every = {"3.11", "3.12", "3.13", "3.14", "3.15"}
-    legs = _test_legs(event)
-    assert {os_ for os_, _ in legs} <= {
-        "ubuntu-latest",
-        "windows-latest",
-        "macos-latest",
-    }
-    assert {py for os_, py in legs if os_ == "ubuntu-latest"} == every
-    assert {py for os_, py in legs if os_ == "windows-latest"} == every
-    assert {py for os_, py in legs if os_ == "macos-latest"} == macos
-    assert [leg for leg, order in legs.items() if order] == [("ubuntu-latest", "3.15")]
+def test_any_other_push_is_tested(tmp_path, case):
+    """Whatever GitHub does not answer, too: the step then says nothing."""
+    assert not _tested(tmp_path, **case)
+
+
+def test_every_job_runs_on_a_machine_that_is_free():
+    """GitHub charges a public repository nothing for its standard runners,
+    these among them, and bills every larger one by the minute."""
+    free = {"ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm"}
+    free |= {"windows-latest", "macos-latest"}
+    used = set()
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for name, job in _workflow(path.name)["jobs"].items():
+            if "uses" in job:  # another workflow, whose jobs are read there
+                continue
+            label = job["runs-on"]
+            if label.startswith("${{"):
+                assert label == "${{ matrix.os }}", (path.name, name)
+                matrix = job["strategy"]["matrix"]
+                legs = matrix.get("include") or [{"os": os} for os in matrix["os"]]
+                used |= {leg["os"] for leg in legs}
+            else:
+                used.add(label)
+    assert used <= free and len(used) > 1
 
 
 def test_a_push_runs_ci_only_on_main():
-    """What makes "push" above mean a merge, whose PR ran macOS."""
+    """What makes a push mean a merge, whose PR ran CI."""
     # YAML 1.1 reads the key `on` as true.
     assert _workflow("ci.yml")[True]["push"] == {"branches": ["main"]}
 
 
-def test_macos_runs_daily_on_the_oldest_python_apart_from_ci():
+def test_macos_runs_daily_on_the_oldest_and_newest_python_apart_from_ci():
     """In a workflow of its own, which no push or PR triggers: main's CI badge
     is ci.yml's, and a job no runner took leaves its whole run cancelled."""
     macos = _workflow("macos.yml")
@@ -417,36 +596,32 @@ def test_macos_runs_daily_on_the_oldest_python_apart_from_ci():
     assert minute.isdigit() and hour.isdigit() and days == ["*", "*", "*"]
     [job] = macos["jobs"].values()
     assert job["runs-on"] == "macos-latest"
+    assert job["strategy"]["fail-fast"] is False
+    assert [leg["python-version"] for leg in _matrix_legs(job)] == [
+        _oldest_python(),
+        _newest_python(),
+    ]
     # What a hang leaves time to report is the step's timeout, not the job's.
     assert "timeout-minutes" not in job
     assert _step(job["steps"], name="Run tests")["timeout-minutes"] < 360
 
 
-def test_the_daily_macos_job_runs_what_a_macos_ci_leg_does():
+def test_the_daily_macos_job_runs_what_a_full_ci_leg_does():
     """Its steps, up to the ones that file and close its issue, are those of
-    ci.yml's `test` job for a macOS leg on the oldest supported Python."""
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
-    oldest = project["requires-python"].removeprefix(">=")
+    ci.yml's `test-full`, but for the two on the Python only macOS has, and
+    where uv's cache is, which is for Windows."""
 
-    def on_this_leg(step: dict) -> dict:
-        kept = {k: v for k, v in step.items() if k not in ("if", "timeout-minutes")}
-        for key in kept.keys() & {"name", "run"}:
-            kept[key] = (
-                kept[key]
-                .replace("${{ matrix.python-version }}", oldest)
-                .replace("${{ steps.order.outputs.args }}", "-n logical")
-            )
-        return kept
+    def kept(step: dict) -> dict:
+        own = ("timeout-minutes", "with", "env")
+        return {k: v for k, v in step.items() if k not in own}
 
-    ci = [
-        on_this_leg(s)
-        for s in _workflow("ci.yml")["jobs"]["test"]["steps"]
-        if s.get("name") != "Choose the test order"
-    ]
+    ci = [kept(s) for s in _workflow("ci.yml")["jobs"]["test-full"]["steps"]]
     daily = _workflow("macos.yml")["jobs"]["test"]["steps"]
-    assert [on_this_leg(s) for s in daily[: len(ci)]] == ci
-    assert [s["if"] for s in daily[len(ci) :]] == ["failure()", "success()"]
-    assert not any("if" in s or "continue-on-error" in s for s in daily[: len(ci)])
+    own = {"Use uv's own Python", "Check that the Python looks names up at once"}
+    same = [kept(s) for s in daily if s.get("name") not in own]
+    assert same[: len(ci)] == ci
+    assert [s["if"] for s in same[len(ci) :]] == ["failure()", "success()"]
+    assert not any("if" in s or "continue-on-error" in s for s in same[: len(ci)])
 
 
 _LOOKUP_CHECK = "scripts/check_name_lookups.py"
@@ -458,16 +633,14 @@ def test_macos_legs_run_on_uvs_own_python_and_check_it():
     makes several as each process group forms: the DDP tests took 110 minutes
     a leg on it. Every macOS leg runs on uv's own Python instead, set before
     the environment is made, and checks the Python it got before the suite."""
-    job = _workflow("ci.yml")["jobs"]["test"]
-    assert "macos-latest" in job["strategy"]["matrix"]["os"]
-    steps = job["steps"]
+    steps = _workflow("macos.yml")["jobs"]["test"]["steps"]
     names = [s.get("name") for s in steps]
     use = steps[names.index("Use uv's own Python")]
     check = steps[names.index("Check that the Python looks names up at once")]
     sync = next(
         i for i, s in enumerate(steps) if s.get("run", "").startswith("uv sync")
     )
-    assert use["if"] == check["if"] == "runner.os == 'macOS'"
+    assert not any("if" in s for s in (use, check))
     assert use["run"] == 'echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"'
     assert names.index("Use uv's own Python") < sync < names.index(check["name"])
     assert names.index(check["name"]) < names.index("Run tests")
@@ -511,12 +684,23 @@ def test_the_macos_lookup_check_fails_a_slow_lookup(clock, fails_on):
 # --- the shuffled order, and the nightly runs ---------------------------------
 
 
+def _pythons() -> list[str]:
+    """The Pythons the full depth runs, oldest first."""
+    versions = _workflow("ci.yml")["jobs"]["test-full"]["strategy"]["matrix"][
+        "python-version"
+    ]
+    return sorted(versions, key=lambda v: tuple(int(n) for n in v.split(".")))
+
+
 def _newest_python() -> str:
-    """The newest Python CI's test matrix runs."""
-    matrix = _workflow("ci.yml")["jobs"]["test"]["strategy"]["matrix"]
-    versions = {*matrix["python-version"]}
-    versions |= {leg["python-version"] for leg in matrix["include"]}
-    return max(versions, key=lambda v: tuple(int(n) for n in v.split(".")))
+    return _pythons()[-1]
+
+
+def _oldest_python() -> str:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]
+    oldest = project["requires-python"].removeprefix(">=")
+    assert oldest == _pythons()[0]
+    return oldest
 
 
 def _step(steps: list[dict], **match) -> dict:
@@ -542,84 +726,6 @@ def _extras(command: str) -> set[str]:
     return set(re.findall(r"--extra (\S+)", command))
 
 
-def test_one_pr_leg_runs_the_suite_shuffled_with_the_commits_seed():
-    """One leg, on Linux and the newest Python, shuffles the tests within
-    each module, with a seed taken from the commit under test: a re-run
-    replays the order and each commit draws another. The seed is printed.
-    Every other leg keeps the fixed order and runs on one xdist worker per
-    logical CPU; the shuffled one runs serially (no `-n`), so the seed
-    names the order the tests ran in. The step gives each leg its
-    arguments (the script is run below)."""
-    job = _workflow("ci.yml")["jobs"]["test"]
-    shuffled = [leg for leg in job["strategy"]["matrix"]["include"] if "order" in leg]
-    assert shuffled == [
-        {"os": "ubuntu-latest", "python-version": _newest_python(), "order": "shuffled"}
-    ]
-    steps = job["steps"]
-    order = _step(steps, id="order")
-    suite = _step(steps, name="Run tests")
-    assert "if" not in order
-    assert steps.index(order) < steps.index(suite)
-    assert order["env"] == {
-        "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
-        "ORDER": "${{ matrix.order }}",
-    }
-    assert suite["run"].endswith(" ${{ steps.order.outputs.args }}")
-    assert " -n " not in suite["run"]
-
-
-def _run_order_step(tmp_path: Path, order: str) -> tuple[str, str]:
-    """The test matrix's "Choose the test order" step run as a leg whose
-    `matrix.order` is ``order`` would run it: what it writes for the suite
-    step, and what it prints."""
-    step = _step(_workflow("ci.yml")["jobs"]["test"]["steps"], id="order")
-    output = tmp_path / "output"
-    sha = "0123abcd" + "e" * 32
-    env = {**os.environ, "HEAD_SHA": sha, "ORDER": order, "GITHUB_OUTPUT": str(output)}
-    # Actions substitutes its expressions before the shell runs the script.
-    script = step["run"].replace("${{ matrix.python-version }}", _newest_python())
-    assert "${{" not in script
-    done = subprocess.run(
-        [shutil.which("bash") or "bash", "-eo", "pipefail", "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return output.read_text(), done.stdout
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
-def test_a_fixed_order_pr_leg_runs_on_a_worker_per_logical_cpu(tmp_path):
-    """`logical`, not `auto`: with psutil installed, `auto` counts physical
-    cores, 2 on GitHub's 4-vCPU runners. A leg with no `order` in the matrix
-    reads it as empty."""
-    written, printed = _run_order_step(tmp_path, "")
-    assert written == "args=-n logical\n"
-    assert "-n logical" in printed
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="the step runs in Linux's bash")
-def test_the_pr_legs_seed_is_its_commits_first_eight_hex_digits(tmp_path):
-    """Runs the step's script: on the shuffled leg it writes the shuffling
-    arguments, with the seed, for the suite step, and no `-n`, and prints
-    them."""
-    written, printed = _run_order_step(tmp_path, "shuffled")
-    args = f"--random-order-bucket=module --random-order-seed={0x0123ABCD}"
-    assert written == f"args={args}\n"
-    assert f"Test order: {args}" in printed
-    # The reproduce command in the run's notice is the suite step's command.
-    suite = _step(_workflow("ci.yml")["jobs"]["test"]["steps"], name="Run tests")
-    [notice] = [line for line in printed.splitlines() if "::notice" in line]
-    reproduce = notice.split("To reproduce a failure of this leg: ")[1]
-    assert reproduce.startswith("CI=true uv run ")
-    assert f" --python {_newest_python()} " in reproduce
-    assert _pytest_args(reproduce) == _pytest_args(
-        suite["run"].replace("${{ steps.order.outputs.args }}", args)
-    )
-    assert _extras(reproduce) == _extras(suite["run"])
-
-
 @cache
 def _nightly() -> dict:
     return _workflow("nightly.yml")
@@ -637,7 +743,8 @@ def test_the_nightly_jobs_write_nothing_but_the_reports_issues():
     jobs = _nightly()["jobs"]
     assert "permissions" not in jobs["random-order"]
     assert "permissions" not in jobs["properties"]
-    assert jobs["report"]["permissions"] == {"issues": "write"}
+    # `actions`: the names of the full run's jobs that failed.
+    assert jobs["report"]["permissions"] == {"actions": "read", "issues": "write"}
 
 
 def test_the_nightly_shuffled_run_draws_a_fresh_seed_and_prints_it():
@@ -742,13 +849,14 @@ def test_the_nightly_property_run_keeps_its_example_database():
 
 
 def test_the_nightly_report_files_one_issue_per_kind():
-    """After both jobs, whatever they did: an issue per failing kind under
-    its own label, from the reports the failing legs upload, and the
-    properties kind's closed when it passed
-    (`test_a_passing_night_closes_the_properties_issue`)."""
+    """After every job, whatever they did: an issue per failing kind under
+    its own label, from the reports the failing legs upload (the full run's
+    from the names of its jobs that failed), and the full and properties
+    kinds' closed when they passed
+    (`test_a_passing_night_closes_what_it_answers`)."""
     jobs = _nightly()["jobs"]
     report = jobs["report"]
-    assert set(report["needs"]) == {"random-order", "properties"}
+    assert set(report["needs"]) == {"full", "random-order", "properties"}
     assert report["if"] == "${{ !cancelled() }}"
     download = _step(report["steps"], uses="actions/download-artifact@v8")
     # A night that passes uploads no report: nothing to download.
@@ -764,6 +872,7 @@ def test_the_nightly_report_files_one_issue_per_kind():
         assert upload["with"]["name"].startswith("nightly-report-")
     [issues] = [s for s in report["steps"] if "gh issue" in s.get("run", "")]
     env = issues["env"]
+    assert env["FULL"] == "${{ needs.full.result }}"
     assert env["RANDOM_ORDER"] == "${{ needs.random-order.result }}"
     assert env["PROPERTIES"] == "${{ needs.properties.result }}"
     assert env["GH_TOKEN"] == "${{ github.token }}"
@@ -771,6 +880,7 @@ def test_the_nightly_report_files_one_issue_per_kind():
     assert env["RUN_URL"].endswith("/actions/runs/${{ github.run_id }}")
     calls = re.findall(r'^file (\S+) "\$(\w+)" (\S+) \\$', issues["run"], re.M)
     assert calls == [
+        ("full", "FULL", "nightly-full"),
         ("random-order", "RANDOM_ORDER", "nightly-random-order"),
         ("properties", "PROPERTIES", "nightly-properties"),
     ]
@@ -793,7 +903,7 @@ def _matrix_legs(job: dict) -> list[dict]:
 
 def _resolved(value: str, leg: dict) -> str:
     """``value`` with a matrix leg's `${{ matrix.x }}` filled in."""
-    return re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: str(leg[m[1]]), value)
+    return re.sub(r"\$\{\{ matrix\.([\w-]+) \}\}", lambda m: str(leg[m[1]]), value)
 
 
 def _filed_and_closed() -> list[tuple[str, dict, dict, dict]]:
@@ -835,10 +945,11 @@ def test_each_issue_a_run_files_a_passing_run_closes(name, leg, filer, closer):
     assert env["TITLE"] == _filed_title(filer, leg)
 
 
-def test_the_nightly_report_closes_the_properties_issue_only():
-    """A night whose properties pass ran the saved failing examples first,
-    so it answers that kind's issue; a shuffled run that passes ran another
-    order than the one that failed, so it answers nothing."""
+def test_the_nightly_report_closes_every_issue_but_the_shuffled_runs():
+    """A full run that passes ran the tests that failed, and a night whose
+    properties pass the saved failing examples first, so each answers its
+    kind's issue; a shuffled run that passes ran another order than the one
+    that failed, so it answers nothing."""
     [issues] = [
         s
         for s in _nightly()["jobs"]["report"]["steps"]
@@ -848,7 +959,10 @@ def test_the_nightly_report_closes_the_properties_issue_only():
         re.findall(r'^file \S+ "\$\w+" (\S+) \\\n\s+"([^"]+)"', issues["run"], re.M)
     )
     closed = re.findall(r'^close "\$(\w+)" (\S+) \\\n\s+"([^"]+)"', issues["run"], re.M)
-    assert closed == [("PROPERTIES", "nightly-properties", filed["nightly-properties"])]
+    assert closed == [
+        ("FULL", "nightly-full", filed["nightly-full"]),
+        ("PROPERTIES", "nightly-properties", filed["nightly-properties"]),
+    ]
 
 
 _FAKE_GH = """#!/usr/bin/env bash
@@ -859,6 +973,7 @@ if [ "$1" = api ]; then
   case "$2" in
     "repos/$GH_REPO") body=$FAKE_REPO ;;
     "repos/$GH_REPO/issues?"*) body=$FAKE_ISSUES ;;
+    "repos/$GH_REPO/actions/runs/7/jobs?"*) body=$FAKE_JOBS ;;
     *) echo "unexpected: $*" >&2; exit 1 ;;
   esac
   [ "$3" = --jq ] || { echo "no --jq: $*" >&2; exit 1; }
@@ -877,6 +992,22 @@ def _open_issues(title: str) -> list[dict]:
         {"number": 3, "title": f"{title} (2)", "user": bot},
         {"number": 4, "title": title, "user": bot, "pull_request": {"url": "x"}},
         {"number": 5, "title": title, "user": bot},
+    ]
+
+
+def _nights_jobs() -> list[dict]:
+    """A night's jobs as GitHub lists them while the report runs: a called
+    workflow's under the name of the job that calls it."""
+    conclusions = {
+        "full / lint": "success",
+        "full / test-full (windows-latest, 3.12)": "failure",
+        "full / changelog": "skipped",
+        "random-order (ubuntu-latest, 3.15)": "failure",
+        "report": None,
+    }
+    return [
+        {"name": name, "conclusion": conclusion, "html_url": f"https://jobs/{n}"}
+        for n, (name, conclusion) in enumerate(conclusions.items())
     ]
 
 
@@ -909,6 +1040,7 @@ def _run_closing(tmp_path: Path, script: str, env: dict, title: str, ref: str):
             "RUN_URL": "https://github.com/owner/repo/actions/runs/7",
             "FAKE_REPO": json.dumps({"default_branch": "main"}),
             "FAKE_ISSUES": json.dumps(_open_issues(title)),
+            "FAKE_JOBS": json.dumps({"jobs": _nights_jobs()}),
             **env,
         },
         cwd=tmp_path,
@@ -922,12 +1054,6 @@ def _run_closing(tmp_path: Path, script: str, env: dict, title: str, ref: str):
 
 def _closed(calls: list[str]) -> list[str]:
     return [c.split()[2] for c in calls if c.startswith("issue close ")]
-
-
-_needs_bash_and_jq = pytest.mark.skipif(
-    sys.platform == "win32" or not shutil.which("jq"),
-    reason="the steps run in Linux's bash; the fake gh filters with jq",
-)
 
 
 @_needs_bash_and_jq
@@ -962,33 +1088,52 @@ def test_a_passing_run_closes_its_own_issue(tmp_path, name, leg, filer, closer, 
 
 @_needs_bash_and_jq
 @pytest.mark.parametrize(
-    "random_order, properties, closes",
+    "result, closes", [("success", True), ("failure", False), ("skipped", False)]
+)
+@pytest.mark.parametrize("random_order", ["success", "failure"])
+@pytest.mark.parametrize(
+    "kind, title",
     [
-        ("success", "success", True),
-        ("failure", "success", True),
-        ("success", "failure", False),
-        ("success", "skipped", False),
+        ("FULL", "The full CI run fails on main"),
+        ("PROPERTIES", "A property fails under the nightly Hypothesis profile"),
     ],
 )
-def test_a_passing_night_closes_the_properties_issue(
-    tmp_path, random_order, properties, closes
+def test_a_passing_night_closes_what_it_answers(
+    tmp_path, kind, title, random_order, result, closes
 ):
-    """Through the report job's own script, both kinds' results given."""
-    [issues] = [
-        s
-        for s in _nightly()["jobs"]["report"]["steps"]
-        if "gh issue" in s.get("run", "")
-    ]
-    title = "A property fails under the nightly Hypothesis profile"
+    """Through the report job's own script, every kind's result given. The
+    fake `gh` has the title's issues under any label, so only one kind may
+    pass at a time."""
     calls = _run_closing(
-        tmp_path,
-        issues["run"],
-        {"RANDOM_ORDER": random_order, "PROPERTIES": properties},
-        title,
-        "main",
+        tmp_path, _report_script(), _night(kind, result, random_order), title, "main"
     )
     assert _closed(calls) == (["1", "5"] if closes else [])
     assert not any("labels=nightly-random-order" in c for c in calls), calls
+
+
+@_needs_bash_and_jq
+def test_the_full_runs_issue_names_its_jobs_that_failed(tmp_path):
+    night = _night("FULL", "failure")
+    calls = _run_closing(tmp_path, _report_script(), night, "a title", "main")
+    logged = "\n".join(calls)
+    [created] = re.findall(r"^issue create .*", logged, re.M)
+    assert "--label nightly-full" in created
+    named = re.findall(r"^- \[(.+)\]\((.+)\): (.+)$", logged, re.M)
+    assert named == [
+        ("full / test-full (windows-latest, 3.12)", "https://jobs/1", "failure")
+    ]
+
+
+def _report_script() -> str:
+    steps = _nightly()["jobs"]["report"]["steps"]
+    [script] = [s["run"] for s in steps if "gh issue" in s.get("run", "")]
+    return script
+
+
+def _night(kind: str, result: str, random_order: str = "success") -> dict[str, str]:
+    """The report step's results: ``kind``'s, and "skipped" for the others."""
+    others = {"FULL": "skipped", "PROPERTIES": "skipped", "GITHUB_RUN_ID": "7"}
+    return {**others, "RANDOM_ORDER": random_order, kind: result}
 
 
 def _nightly_report():
@@ -1175,9 +1320,9 @@ def test_every_ci_job_is_required():
 def test_the_slurm_cluster_tests_run_in_their_job_and_only_there():
     """addopts deselects the tests marked `slurm_cluster`, which need a
     SLURM cluster, so the `slurm-cluster` job is the one place they run, on
-    every PR that touches code: it starts the cluster, runs the tests that
-    share it on several workers, then the `slurm_exclusive` ones, which
-    preempt or down the node, on one."""
+    every PR that touches what they test and in every full run: it starts the
+    cluster, runs the tests that share it on several workers, then the
+    `slurm_exclusive` ones, which preempt or down the node, on one."""
     ini = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     addopts = ini["tool"]["pytest"]["ini_options"]["addopts"]
     assert re.search(r"-m '[^']*not slurm_cluster\b", addopts)
@@ -1190,7 +1335,7 @@ def test_the_slurm_cluster_tests_run_in_their_job_and_only_there():
     assert marked == ["tests/test_slurm_cluster.py"]
     job = _workflow("ci.yml")["jobs"]["slurm-cluster"]
     assert job["needs"] == "changes"
-    assert job["if"] == "needs.changes.outputs.code == 'true'"
+    assert job["if"] == "needs.changes.outputs.slurm == 'true'"
     runs = [re.sub(r"\\\n\s*", " ", step.get("run", "")) for step in job["steps"]]
     [start] = [i for i, run in enumerate(runs) if "tests/slurm_cluster/start.sh" in run]
     [shared] = [
@@ -1209,9 +1354,9 @@ def test_the_multinode_tests_run_in_their_job_and_only_there():
     """addopts deselects the tests marked `slurm_multinode`, which need the
     Docker cluster tests/slurm_multinode/start.sh starts, so the
     `slurm-multinode` job is the one place they run, on every PR that
-    touches code: it starts the cluster, sharing the checkout, uv's
-    interpreter (the venv's, a build of uv's own) and the tests' temporary
-    directory, which pytest's basetemp is under."""
+    touches what they test and in every full run: it starts the cluster,
+    sharing the checkout, uv's interpreter (the venv's, a build of uv's own)
+    and the tests' temporary directory, which pytest's basetemp is under."""
     ini = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     addopts = ini["tool"]["pytest"]["ini_options"]["addopts"]
     assert re.search(r"-m '[^']*not slurm_multinode\b", addopts)
@@ -1224,9 +1369,10 @@ def test_the_multinode_tests_run_in_their_job_and_only_there():
     assert marked == ["tests/test_slurm_multinode.py"]
     job = _workflow("ci.yml")["jobs"]["slurm-multinode"]
     assert job["needs"] == "changes"
-    assert job["if"] == "needs.changes.outputs.code == 'true'"
+    assert job["if"] == "needs.changes.outputs.slurm == 'true'"
     runs = [re.sub(r"\\\n\s*", " ", step.get("run", "")) for step in job["steps"]]
-    assert any("--managed-python" in run and "uv sync" in run for run in runs)
+    [install] = [step for step in job["steps"] if "ci_env.sh" in step.get("run", "")]
+    assert install["env"] == {"UV_MANAGED_PYTHON": "1"}
     [start] = [
         i for i, run in enumerate(runs) if "tests/slurm_multinode/start.sh" in run
     ]
@@ -1267,24 +1413,18 @@ def test_ci_ok_counts_a_skipped_hydra_prerelease_job_as_passing(result, passes):
         assert f"hydra-prerelease: {result}" in done.stdout
 
 
-def test_the_hydra_prerelease_job_runs_where_the_test_matrix_does():
+def test_the_hydra_prerelease_job_runs_where_the_tests_do():
     """On every PR that touches code (docs-only ones skip it, as they skip
-    the matrix), on the locked environment the matrix syncs, on Linux and
-    the newest Python, with the workflow's read-only permissions."""
+    the tests), on the environment `test` installs, on Linux (x86-64, where
+    `test` runs on arm64) and the newest Python, with the workflow's
+    read-only permissions."""
     workflow = _workflow("ci.yml")
     job, test = _hydra_job(), workflow["jobs"]["test"]
     assert job["needs"] == test["needs"] == "changes"
-    assert job["if"] == test["if"] == "needs.changes.outputs.code == 'true'"
     assert job["runs-on"] == "ubuntu-latest"
     assert "permissions" not in job and workflow["permissions"] == {"contents": "read"}
-    newest = _newest_python()
-    sync = _step(job["steps"], name=f"Sync environment (Python {newest})")
-    matrix_sync = _step(
-        test["steps"], name="Sync environment (Python ${{ matrix.python-version }})"
-    )
-    assert sync["run"] == matrix_sync["run"].replace(
-        "${{ matrix.python-version }}", newest
-    )
+    install = f"Install (Python {_newest_python()}, CPU torch)"
+    assert _step(job["steps"], name=install) == _step(test["steps"], name=install)
 
 
 def test_the_hydra_prerelease_job_pins_latest_deps_packages_exactly_in_one_place():
@@ -1319,19 +1459,21 @@ def test_the_hydra_prerelease_job_pins_latest_deps_packages_exactly_in_one_place
 
 def test_the_hydra_prerelease_job_raises_hydras_deprecations():
     """The suite, after the pins are chosen, installed and checked, with
-    Hydra's deprecation warnings as errors, run as latest-deps.yml's
-    pre-release entry runs it, on one worker per logical CPU, as the test
-    matrix's fixed-order legs run it."""
+    Hydra's deprecation warnings as errors, run at the full depth as
+    latest-deps.yml's pre-release entry runs it, on one worker per logical
+    CPU, as the other jobs run it."""
     job = _hydra_job()
     steps = job["steps"]
     [suite] = [s for s in steps if _suite_runs(s.get("run", ""))]
     env = {**job.get("env", {}), **suite.get("env", {})}
     assert env.get("HYDRA_DEPRECATION_WARNINGS_AS_ERRORS") == "1"
-    [command] = _suite_runs(suite["run"])
+    command = _command(suite)
     assert command.startswith("uv run --no-sync pytest tests/")
-    assert command.endswith(" -n logical")
+    full = re.search(r"\$\{\{ .* \|\| '([^']+)' \}\}$", command)
+    command = command.replace(full.group(0), full.group(1))
     tests = _step(_workflow("latest-deps.yml")["jobs"]["latest"]["steps"], id="tests")
-    assert _pytest_args(command) == _pytest_args(tests["run"])
+    asked = set(_pytest_args(tests["run"]).split())
+    assert set(_pytest_args(command).split()) == asked and "logical" in asked
     pins = _step(steps, id="pins")
     install = _step(steps, name="Install the pinned pre-releases")
     check = _step(

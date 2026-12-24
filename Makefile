@@ -29,7 +29,7 @@ test-lowest: ## Run the suite against the LOWEST declared dep versions (x86_64 L
 		bash -c "apt-get update -qq && apt-get install -y -qq git >/dev/null \
 			&& mkdir /app && tar -C /src --exclude=./.venv --exclude=./.git -cf - . | tar -C /app --no-same-owner -xf - \
 			&& cd /app && git init -q && git add -A && git -c user.name=test-lowest -c user.email=test-lowest@localhost commit -qm snapshot \
-			&& uv sync --resolution lowest-direct --extra eval --extra lightning \
+			&& bash scripts/ci_env.sh 3.11 lowest-direct \
 			&& uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical"
 
 lint: ## Lint with ruff

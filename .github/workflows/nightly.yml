@@ -1,11 +1,14 @@
 name: Nightly
 
-# Two runs of the suite each night that a pull request cannot afford:
+# What a pull request cannot afford, each night on main:
 #
-# - `random-order` runs it once in an order shuffled across all modules
-#   (pytest-random-order's `global` bucket), with a fresh seed each night. A
-#   PR's CI shuffles on one leg only, within each module, with a seed fixed
-#   by its commit, so it tries few orders; this tries a new one every night.
+# - `full` is ci.yml at its full depth: the whole suite on every supported
+#   Python on Linux and Windows, at the oldest supported versions and on
+#   Hydra's pre-release, and the tests on a real SLURM. A PR runs the whole
+#   suite once, on arm64 Linux and the newest Python, and a quick case of each
+#   test on Windows and the last two, so that it has its answer in minutes.
+# - `random-order` runs the suite once in an order shuffled across all modules
+#   (pytest-random-order's `global` bucket), with a fresh seed each night.
 #   A test that fails here and passes in the usual order depends on what ran
 #   before it. The leak guard (tests/_global_state.py) names the tests that
 #   leave process-global state behind; this finds the rest.
@@ -16,11 +19,12 @@ name: Nightly
 #   between nights (actions/cache), so the example is tried first every
 #   night until it is fixed.
 #
-# Like latest-deps.yml, neither can block a merge. A failure files an issue,
+# Like latest-deps.yml, none can block a merge. A failure files an issue,
 # one per kind (the `report` job), or comments on the open one. A night whose
-# properties pass closes that kind's issue: they ran the saved failing
-# examples first. A shuffled run that passes does not close its kind's: it
-# ran another order than the one that failed.
+# full run or properties pass closes that kind's issue: the one ran the same
+# tests, the other the saved failing examples first. A shuffled run that
+# passes does not close its kind's: it ran another order than the one that
+# failed.
 on:
   schedule:
     # Daily, at an hour outside the busiest for GitHub's runners.
@@ -37,6 +41,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  full:
+    # What its jobs may read, which a called workflow gets from its caller.
+    permissions:
+      contents: read
+      checks: read
+      issues: read
+      pull-requests: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
   random-order:
     name: random-order (ubuntu-latest, 3.15)
     runs-on: ubuntu-latest
@@ -183,10 +198,11 @@ jobs:
   # nobody reads (latest-deps.yml files its issues the same way). It runs
   # on a night that passes too, to close what a passing kind answers.
   report:
-    needs: [random-order, properties]
+    needs: [full, random-order, properties]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read           # the names of the full run's jobs that failed
       issues: write
     steps:
       - uses: actions/download-artifact@v8
@@ -203,6 +219,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FULL: ${{ needs.full.result }}
           RANDOM_ORDER: ${{ needs.random-order.result }}
           PROPERTIES: ${{ needs.properties.result }}
         run: |
@@ -213,7 +230,10 @@ jobs:
             shopt -s nullglob
             local reports=(nightly-report/"$1"--*.md)
             local details
-            if [ ${#reports[@]} -gt 0 ]; then
+            if [ "$1" = full ]; then
+              details=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+                --jq '.jobs[] | select((.name | startswith("full / ")) and .conclusion != "success" and .conclusion != "skipped" and .conclusion != null) | "- [\(.name)](\(.html_url)): \(.conclusion)"')
+            elif [ ${#reports[@]} -gt 0 ]; then
               details=$(cat "${reports[@]}")
             else
               details="No leg left a report (one may have failed before its first step): read the run log."
@@ -257,6 +277,13 @@ jobs:
                 "Closed by this run. A later failure opens a new issue.")"
             done <<< "$open"
           }
+          file full "$FULL" nightly-full \
+            "The full CI run fails on main" \
+            "The suite ran on every supported Python on Linux and Windows, at the oldest supported versions, on Hydra's pre-release and on a real SLURM (ci.yml at its full depth). A PR runs every test only on arm64 Linux with the newest Python, and a quick case of each on Windows, the oldest versions and the pre-release, so a failure of the rest shows here first." \
+            "$(printf '%s\n' \
+              "1. Read the failing jobs' logs. A failure of the setup (a download, the runner) is transient if a re-run passes." \
+              "2. For a failing test, look at what merged since the last night that passed. Reproduce it on the job's Python (\`make test-py PYTHON=3.12\`) or versions (\`make test-lowest\`)." \
+              "3. Dispatch the \`CI\` workflow on the branch with the fix, which runs everything there, before merging it.")"
           file random-order "$RANDOM_ORDER" nightly-random-order \
             "A test fails in a shuffled order" \
             "The suite ran once in an order shuffled across modules (pytest-random-order, \`--random-order-bucket=global\`), with a fresh seed. A test that passes in the usual order and fails here depends on what ran before it: an earlier test left state behind, or this one relies on another's side effect." \
@@ -274,6 +301,9 @@ jobs:
               "3. A timing failure (a timeout with no failing test) points at a slow property: lower its examples, do not raise the job's timeout.")"
           # Not the shuffled run's: a pass in tonight's order says nothing of
           # the order that failed.
+          close "$FULL" nightly-full \
+            "The full CI run fails on main" \
+            "Every job of the full CI run passed"
           close "$PROPERTIES" nightly-properties \
             "A property fails under the nightly Hypothesis profile" \
             "Every leg passed under the nightly profile, the saved failing examples first"

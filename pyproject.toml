@@ -22,8 +22,9 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    # 3.14 and 3.15 are classified because their CI legs (linux and windows,
-    # and macos-arm64 for 3.15) run and block a merge like every other leg.
+    # 3.14 and 3.15 are classified because CI's full run tests them on Linux
+    # and Windows as it does every other version (and macos.yml tests 3.15 on
+    # Apple Silicon), nightly and before a release; PRs run on 3.15.
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "License :: OSI Approved :: MIT License",
@@ -199,9 +200,9 @@ dev = [
     "hypothesis>=6.161.6",
     "pytest-xdist >= 3.0",
     # Shuffles the test order when asked (`--random-order-bucket`, with
-    # `--random-order-seed` to replay one), and only then: one CI test leg
-    # and the nightly workflow run the suite shuffled, to find tests that
-    # pass only after another one. 1.1.1: the first release that works with
+    # `--random-order-seed` to replay one), and only then: the nightly
+    # workflow runs the suite shuffled, to find tests that pass only after
+    # another one. 1.1.1: the first release that works with
     # `-p no:cacheprovider`, which every suite run passes; 1.1.0 and earlier
     # read the cache plugin's `--failed-first` option at collection and fail
     # the run ("no option named 'failedfirst'"), shuffled or not.
@@ -249,7 +250,7 @@ mushin = ["py.typed", "agent_guide.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["examples", "tests", "tests/plugins"]  # tests: shared helpers and the leak guard (_global_state, _docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks, _slurm_ddp, _slurm_gpu); tests/plugins: hydra_plugins test sweeper
+pythonpath = ["examples", "tests", "tests/plugins"]  # tests: the leak guard (_global_state), CI's split of the suite (_shards) and shared helpers (_docs_site, _separated, _study_checkpoints, _modules_written, _lazy_annotation_tasks, _lazy_pkg, _submitit_tasks, _scheduler, _ddp_tasks, _slurm_tasks, _slurm_ddp, _slurm_gpu); tests/plugins: hydra_plugins test sweeper
 addopts = "-m 'not slurm_cluster and not slurm_multinode and not slurm_gpu'"
 markers = [
     "slurm_cluster: runs sweeps on a SLURM cluster, the one tests/slurm_cluster/start.sh starts (deselected by default; CI's slurm-cluster job runs them)",

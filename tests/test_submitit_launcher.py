@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -341,6 +342,40 @@ def test_a_local_jobs_controller_is_submitits_own():
     assert signature(executor._submit_command) == signature(
         local.LocalExecutor._submit_command
     )
+
+
+def test_a_local_jobs_end_is_seen_at_once():
+    """submitit looks at a job once a second, so a sweep of quick cells on
+    `submitit_local` slept for most of its time. A job on this machine is
+    looked at more often; a job of a scheduler, as submitit does."""
+    from submitit.local.local import LocalJob
+
+    from hydra_plugins.mushin_submitit import launcher as ours
+
+    class Local(LocalJob):
+        def __init__(self):
+            self.looks = 0
+
+        def done(self, force_check=False):
+            self.looks += 1
+            return self.looks > 3
+
+        def __del__(self):  # LocalJob's reads what its __init__ sets
+            pass
+
+    class Scheduled:
+        waited = False
+
+        def wait(self):
+            self.waited = True
+
+    local, scheduled = Local(), Scheduled()
+    before = time.monotonic()
+    ours._wait_until_done(local)
+    assert local.looks == 4
+    assert time.monotonic() - before < 1.5  # submitit's `wait` sleeps 3 s here
+    ours._wait_until_done(scheduled)
+    assert scheduled.waited
 
 
 def test_python_goes_to_the_executor_as_the_plugin_sends_it(tmp_path, monkeypatch):

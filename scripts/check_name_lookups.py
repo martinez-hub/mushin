@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Fail where this Python waits on the lookup of a name or loopback address.
 
-The macOS legs of .github/workflows/ci.yml and macos.yml run this before the
-suite. On those runners the python.org build waits 35 s on each such lookup,
+.github/workflows/macos.yml runs this before the suite. On those runners the python.org build waits 35 s on each such lookup,
 and torch.distributed makes several as each process group forms, so a leg
 whose Python waits again (a runner image or a uv release changing which
 Python it gets, say) fails here rather than taking hours over the DDP tests.

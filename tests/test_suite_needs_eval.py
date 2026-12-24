@@ -16,8 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # scipy is the `eval` extra's own module; pytorch_lightning, the `lightning`
 # extra's (a core dependency for this release only).
+# Under pytest-xdist, the controller must say so: a worker that stops at
+# startup leaves a run of no tests, with exit code 5.
+@pytest.mark.parametrize("workers", [[], ["-n", "1"]], ids=["serial", "xdist"])
 @pytest.mark.parametrize("hidden", ["scipy", "pytorch_lightning"])
-def test_without_an_extra_the_suite_stops_and_says_so(tmp_path, hidden):
+def test_without_an_extra_the_suite_stops_and_says_so(tmp_path, hidden, workers):
     plugin = tmp_path / "_without_extra.py"
     # A finder that refuses the package and its submodules, as an install
     # without the extra does: `import scipy.signal`, which importing
@@ -48,7 +51,7 @@ def test_without_an_extra_the_suite_stops_and_says_so(tmp_path, hidden):
     assert f"ModuleNotFoundError: No module named {hidden!r}" in refused.stderr
     out = subprocess.run(
         [sys.executable, "-m", "pytest", "tests", "-p", "_without_extra"]
-        + ["-p", "no:cacheprovider", "-q"],
+        + ["-p", "no:cacheprovider", "-q", *workers],
         cwd=ROOT,
         env=env,
         capture_output=True,

@@ -1,5 +1,6 @@
 # Adapted from MASSACHUSETTS INSTITUTE OF TECHNOLOGY's responsible-ai-toolbox
 # (tests/conftest.py). Copyright 2023 MIT. SPDX-License-Identifier: MIT
+import importlib.util
 import logging
 import os
 
@@ -17,7 +18,8 @@ from hypothesis import HealthCheck, Verbosity, settings
 # here, so that it is torn down after every other fixture of the test.
 # pytester: tests/test_global_state_guard.py runs leaking tests in a pytest
 # process of their own, to see the guard fail them.
-pytest_plugins = ["_global_state", "pytester"]
+# _shards: runs a share of the suite when asked (`--shard`, `--quick`).
+pytest_plugins = ["_global_state", "_shards", "pytester"]
 
 # usage:
 #   pytest tests --hypothesis-profile <profile-name>
@@ -65,6 +67,12 @@ settings.register_profile(
 _SUITE_EXTRAS = "the test suite needs the eval and lightning extras: uv sync --extra eval --extra lightning"
 
 
+def _is_xdist_controller(config) -> bool:
+    """Whether this process only hands tests to pytest-xdist's workers."""
+    distributed = getattr(config.option, "dist", "no") != "no"
+    return distributed and not hasattr(config, "workerinput")
+
+
 def pytest_sessionstart(session):
     """Stop, saying why, when the `eval` or `lightning` extra is missing: the
     suite imports mushin's evaluation layer throughout (the registry fixture
@@ -74,10 +82,21 @@ def pytest_sessionstart(session):
     needs is checked by the core-only CI job's script. scipy probes `eval`
     (its other module, torchmetrics, comes with pytorch-lightning), and
     pytorch_lightning, which brings torch, probes `lightning`: a core
-    dependency for this release only."""
+    dependency for this release only.
+
+    The import also comes before the first test, whose leak guard would
+    otherwise see the loggers it makes. pytest-xdist's controller runs no
+    test, and starts its workers only after this hook, so it looks the
+    modules up without importing them, which took it 6 s in which nothing
+    ran. It still checks: a worker that stops here says nothing."""
     try:
-        import pytorch_lightning  # noqa: F401
-        import scipy  # noqa: F401
+        if _is_xdist_controller(session.config):
+            for module in ("pytorch_lightning", "scipy"):
+                if importlib.util.find_spec(module) is None:
+                    raise ImportError(module)
+        else:
+            import pytorch_lightning  # noqa: F401
+            import scipy  # noqa: F401
     except ImportError:
         pytest.exit(_SUITE_EXTRAS, returncode=4)
 

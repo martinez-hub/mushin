@@ -2014,19 +2014,28 @@ print("LEAKED", L._group_count() - before, flush=True)
 if sys.argv[1] == "put-back":
     L._put_back_group_count(before)
 os.environ["MASTER_PORT"] = free_port()
+# How long the next rendezvous may take. With the count put back it must
+# form, so this is above a fresh rank's connect to this store, which took
+# more than 30 s on CI's macOS runners; left, it never forms, and the time
+# runs out whatever it is. Counted from when rank 1 is about to join, not
+# from its start: a rank 1 still importing torch would leave no group
+# formed either way.
+seconds = 90 if sys.argv[1] == "put-back" else 10
 rank_1 = subprocess.Popen(
     [
         sys.executable,
         "-c",
         "import torch, torch.distributed as dist; from datetime import timedelta; "
+        "print('joining', flush=True); "
         "dist.init_process_group('gloo', rank=1, world_size=2, "
-        "timeout=timedelta(seconds=90)); t = torch.ones(1); dist.all_reduce(t); "
-        "dist.destroy_process_group()",
-    ]
+        f"timeout=timedelta(seconds={seconds})); t = torch.ones(1); "
+        "dist.all_reduce(t); dist.destroy_process_group()",
+    ],
+    stdout=subprocess.PIPE,
+    text=True,
 )
-# Above a fresh rank's start and its connect to this store, which took more
-# than 30 s on CI's macOS runners.
-dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=90))
+print("RANK 1 IS", rank_1.stdout.readline().strip(), flush=True)
+dist.init_process_group("gloo", rank=0, world_size=2, timeout=timedelta(seconds=seconds))
 total = torch.ones(1)
 dist.all_reduce(total)
 print("SUM", total.item(), flush=True)
@@ -2066,11 +2075,15 @@ def test_torch_leaks_a_group_name_on_a_failed_rendezvous(tmp_path, put_back):
     # joined, or rank 0's own connect timed out, as on macOS): no group, and
     # the count advanced by one.
     assert out[0].startswith("RAISED "), done.stdout + done.stderr
-    assert out[1:3] == ["FORMED False", "LEAKED 1"], done.stdout + done.stderr
+    assert out[1:4] == ["FORMED False", "LEAKED 1", "RANK 1 IS joining"], (
+        done.stdout + done.stderr
+    )
     if put_back:
-        assert out[3:] == ["SUM 2.0", "RANK 1 0"], done.stdout + done.stderr
+        assert out[4:] == ["SUM 2.0", "RANK 1 0"], done.stdout + done.stderr
     else:
         assert "SUM 2.0" not in out, done.stdout
+        # Rank 0's second init is what failed, not something before it.
+        assert "init_process_group" in done.stderr, done.stdout + done.stderr
 
 
 @pytest.mark.parametrize(

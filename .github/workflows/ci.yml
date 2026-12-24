@@ -1,10 +1,28 @@
 name: CI
 
+# At one of two depths. A PR gets its answer in about two and a half minutes:
+# the whole suite once, on Linux (arm64) and the newest Python, split over 12
+# machines, and a quick case of each test on Windows, and on Linux (x86-64) at
+# the oldest supported versions and on Hydra's pre-release. The full depth runs the whole suite on
+# all of those and on every supported Python, and takes about half an hour:
+# nightly.yml calls it each night on main, filing an issue when it fails, and
+# a manual run of this workflow on a branch asks for it before a release or
+# for a change a quick case may not cover. macOS runs apart, in macos.yml.
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run everything, as the nightly run does, not what a PR runs
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: true
 
 # Least privilege: every job here only reads the repo (checkout, test, build
 # docs). No job writes contents, issues, or PRs.
@@ -21,6 +39,13 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# One thread for each process's array library: the suite already runs a worker
+# per CPU, each of which starts processes of its own, and a pool of threads
+# in every one of them costs more to start than its small arrays give back.
+env:
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+
 jobs:
   # Detect whether the change touches code, so docs-only PRs can skip the heavy
   # test matrix. The `ci-ok` summary job (bottom) is the single required status
@@ -29,21 +54,61 @@ jobs:
   # the suite tests scripts/release.py (which the release workflows run), the
   # launch model's README and names (tests/test_launch_model.py), the Claude
   # Code hooks, the README's BibTeX, CITATION.cff, and the Makefile's floor and
-  # suite commands.
+  # suite commands. At the full depth every one of them is true.
   changes:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read     # the PR's files; the PR a push to main merged
+      checks: read            # whether that PR's CI passed
     outputs:
-      code: ${{ steps.filter.outputs.code }}
-      notebooks: ${{ steps.filter.outputs.notebooks }}
-      notebook_prereqs: ${{ steps.filter.outputs.notebook_prereqs }}
-      model: ${{ steps.filter.outputs.model }}
+      full: ${{ inputs.full == true }}
+      code: ${{ inputs.full == true || (steps.filter.outputs.code == 'true' && steps.tested.outputs.tested != 'true') }}
+      slurm: ${{ inputs.full == true || (steps.filter.outputs.slurm == 'true' && steps.tested.outputs.tested != 'true') }}
+      notebooks: ${{ inputs.full == true || (steps.filter.outputs.notebooks == 'true' && steps.tested.outputs.tested != 'true') }}
+      notebook_prereqs: ${{ inputs.full == true || (steps.filter.outputs.notebook_prereqs == 'true' && steps.tested.outputs.tested != 'true') }}
+      model: ${{ inputs.full == true || (steps.filter.outputs.model == 'true' && steps.tested.outputs.tested != 'true') }}
     steps:
+      # In a PR the filter below asks GitHub for the changed files.
       - uses: actions/checkout@v7
+        if: github.event_name != 'pull_request'
+      # A merge mostly gives main the very files its PR's run tested, and
+      # testing them again only holds up the next PR's run, as GitHub runs 20
+      # of the repository's jobs at a time. So a push to main skips what a PR
+      # skips on its files, where they are, to the byte, those of the PR's
+      # head and `ci-ok` passed there. Anything else (a PR that was behind
+      # main, a direct push, an answer GitHub does not give) is tested.
+      - name: Ask whether the merged PR's run tested these files
+        id: tested
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          tested() {
+            local number merged head
+            # GitHub ends a squash merge's subject with the PR's number.
+            number=$(git log -1 --format=%s | sed -nE 's/^.* \(#([0-9]+)\)$/\1/p')
+            [ -n "$number" ] || { echo "Not a PR's merge."; return 1; }
+            read -r merged head < <(gh api "$repo/pulls/$number" \
+              --jq '[.merge_commit_sha, .head.sha] | join(" ")') || return 1
+            [ "$merged" = "$GITHUB_SHA" ] \
+              || { echo "PR #$number was not merged as this commit."; return 1; }
+            [ "$(gh api "$repo/git/commits/$head" --jq .tree.sha)" = "$(git rev-parse 'HEAD^{tree}')" ] \
+              || { echo "PR #$number was behind main: its run tested other files."; return 1; }
+            [ "$(gh api "$repo/commits/$head/check-runs?check_name=ci-ok" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions") | .conclusion] | unique | join(",")')" = success ] \
+              || { echo "CI did not pass on the head of PR #$number."; return 1; }
+            echo "PR #$number's run passed on these very files: not testing them again."
+          }
+          if tested; then
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dorny/paths-filter@v4
         id: filter
+        # A scheduled run has no change to look at, and needs none.
+        if: inputs.full != true
         with:
           filters: |
             code:
@@ -59,6 +124,19 @@ jobs:
               - 'README.md'
               - 'CITATION.cff'
               - 'Makefile'
+            # What the jobs on a real SLURM test, and those jobs. They take
+            # five to nine minutes, so other PRs leave them to the full run.
+            slurm:
+              - 'src/hydra_plugins/**'
+              - 'src/mushin/_slurm.py'
+              - 'src/mushin/_collect.py'
+              - 'src/mushin/_jobs.py'
+              - 'src/mushin/lightning/**'
+              - 'tests/slurm_cluster/**'
+              - 'tests/slurm_multinode/**'
+              - 'tests/test_slurm_*.py'
+              - 'tests/_slurm_*.py'
+              - '.github/workflows/ci.yml'
             notebooks:
               - 'docs/notebooks/**'
             # `notebook-prereqs` builds one venv per distinct install line (each
@@ -82,17 +160,20 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    env:
+      # The tools alone, without the project: its torch takes a minute.
+      UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       # Before the sync: `uv sync` re-resolves a stale lock instead of failing,
       # so a pyproject.toml change committed without its uv.lock would pass.
       - name: Check uv.lock is current
         run: make lock-check
-      - name: Sync dev environment
-        run: uv sync
+      - name: Install the dev tools
+        run: uv sync --only-group dev
       - name: Ruff lint
         run: uv run ruff check .
       - name: Ruff format check
@@ -104,63 +185,91 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.os }}
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'
+    # The whole suite, once: each machine runs one share of it, and the shares
+    # hold every test (tests/_shards.py). Serially it takes over an hour, and
+    # on one machine 20 minutes. More shares would not help: GitHub runs 20 of
+    # the repository's jobs at a time, so more of them would wait.
+    #
+    # On arm64, whose four CPUs are four cores. `ubuntu-latest` has two, with
+    # two threads each, and took 87 to 147 seconds over a share that takes 68
+    # to 103 here. Both are GitHub's standard runners, free for a public
+    # repository. x86-64 has the quick cases below, the notebooks, and every
+    # test at the full depth.
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        # All supported, advertised versions: every leg blocks.
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        exclude:
-          # macOS (Apple Silicon): researchers' most common dev platform, and its
-          # arm64 wheels are exercised nowhere else. But GitHub is short of
-          # macOS runners, and a leg that gets none is cancelled, which fails
-          # the run: with four legs on each PR and four more on its merge, main
-          # went red four times on 2026-12-22 with no test failing, and with
-          # one on each it went red on both merges of 2026-12-23. So a PR runs
-          # macOS on the newest Python, which must pass before it merges, and
-          # the push to main that merges it has no macOS leg; macos.yml runs
-          # the oldest Python there daily, outside CI. A manual run has all but
-          # 3.12. Of the 13 runs from 2026-11-20 on that failed on macOS alone,
-          # none failed for its Python: each hit a race on whichever leg was
-          # unlucky. Intel macOS is not supported (no x86_64 macOS torch wheels
-          # after 2.2).
-          #
-          # These are excludes, not a condition on `include`, because GitHub
-          # applies `exclude` first: it cannot drop an included leg.
-          - { os: "${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}", python-version: "3.11" }
-          - { os: macos-latest, python-version: "3.12" }
-          - { os: "${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}", python-version: "3.13" }
-          - { os: "${{ github.event_name != 'workflow_dispatch' && 'macos-latest' || 'none' }}", python-version: "3.14" }
-          - { os: "${{ github.event_name == 'push' && 'macos-latest' || 'none' }}", python-version: "3.15" }
-          # Included below instead, with its order.
-          - { os: ubuntu-latest, python-version: "3.15" }
-        include:
-          # This leg runs the suite in a shuffled order (the "Choose the test
-          # order" step); every other leg keeps the fixed one. It is excluded
-          # above because GitHub leaves a key that `include` adds to a leg the
-          # matrix has out of the job's name, which should say `shuffled`.
-          - { os: ubuntu-latest, python-version: "3.15", order: shuffled }
-
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      # The macOS legs run on uv's own Python (python-build-standalone), not
-      # on the python.org build the runner image installs, which uv picks
-      # otherwise. On these runners that build waits 35 s on each lookup of
-      # the machine's name or of a loopback address, and torch.distributed
-      # makes such lookups as each process group forms, so a DDP test there
-      # took minutes: tests/test_lightning_hydra_ddp.py ran 110 minutes on a
-      # macOS leg against 9 on Linux, and 16 on uv's Python. The wait is
-      # that build's alone: Apple's python3, a program compiled on the
-      # runner, and the same build run as root all answer at once.
-      - name: Use uv's own Python
-        if: runner.os == 'macOS'
-        run: echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
+          enable-cache: false
+      - name: Install (Python 3.15, CPU torch)
+        run: bash scripts/ci_env.sh 3.15
+      # One worker per logical CPU, 4 on these runners: `logical`, not `auto`,
+      # which counts physical cores where psutil is installed and starts 2.
+      # The share lists its longest tests first, and `--maxschedchunk 1` hands
+      # them out one by one, so that no worker is left with one at the end.
+      - name: Run a share of the tests
+        run: >-
+          uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+          -n logical --maxschedchunk 1 --shard ${{ matrix.share }}/${{ strategy.job-total }}
+
+  test-windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'
+    # A quick case of each test (`--quick`, tests/_shards.py). Windows fails
+    # more often than any other platform, for paths, open files and processes,
+    # and mostly in many tests at once.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        share: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+      - name: Sync environment (Python 3.15)
+        # uv unpacks into its cache and links the files from there. On the
+        # checkout's drive that takes 17 seconds, which restoring a saved cache
+        # does not beat; uv's own choice is the other drive, from which it
+        # copies them all, and that takes over a minute.
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: uv sync --extra eval --extra lightning --python 3.15
+      - name: Compile what is installed
+        # As scripts/ci_env.sh does. Without this the four workers each compile
+        # torch for themselves, and took 45 seconds to start.
+        run: .venv/Scripts/python -W ignore -m compileall -q -j 0 -x '[\\/](tests|networkx|debugpy)[\\/]' .venv/Lib
+      - name: Run a quick case of each test
+        run: >-
+          uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+          -n logical --quick --shard ${{ matrix.share }}/${{ strategy.job-total }}
+
+  test-full:
+    needs: changes
+    if: needs.changes.outputs.full == 'true'
+    # The whole suite on each supported Python, with the dependencies exactly
+    # as uv.lock has them (the PRs' Linux jobs use torch's CPU build).
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        # All supported, advertised versions.
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - name: Sync environment (Python ${{ matrix.python-version }})
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache  # for Windows: see `test-windows`
         run: uv sync --extra eval --extra lightning --python ${{ matrix.python-version }}
       - name: Show resolved environment
         run: uv pip list
@@ -171,65 +280,28 @@ jobs:
         # here instead. The read without libyaml is tested on every leg by
         # tests/test_no_libyaml.py, which hides libyaml from a subprocess.
         run: uv run --no-sync python -c "import sys, yaml; sys.exit(0 if yaml.__with_libyaml__ else 'PyYAML was built without libyaml')"
-      # Every leg but one runs the suite on one pytest-xdist worker per
-      # logical CPU (4 on GitHub's Linux and Windows runners, 3 on macOS):
-      # serially a leg took about an hour, and GitHub runs 20 of the
-      # repository's jobs at a time (5 on macOS), so open PRs queued for
-      # hours.
-      # `logical`, not `auto`, which counts physical cores where psutil is
-      # installed and starts 2 workers on those 4-vCPU runners. The leak
-      # guard judges each test in its worker (tests/conftest.py).
-      #
-      # The other leg shuffles the order of the tests within each test module
-      # (pytest-random-order), so a test that passes only after another one,
-      # or fails after one that leaves state behind, fails here rather than
-      # in the next reordering. The seed comes from the commit under test: a
-      # re-run of the job replays the same order, and each new commit draws
-      # a new one. Serial (no xdist), so the order the seed names is the
-      # order the tests ran in. `CI=true` in the reproduce command:
-      # Hypothesis's examples depend on it (under CI it loads its `ci`
-      # profile, derandomized, which `fast` inherits there). The nightly
-      # workflow shuffles across modules too, with a fresh seed.
-      - name: Choose the test order
-        id: order
-        shell: bash
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          ORDER: ${{ matrix.order }}
-        run: |
-          if [ "$ORDER" != shuffled ]; then
-            echo "args=-n logical" >> "$GITHUB_OUTPUT"
-            echo "Test order: fixed, one worker per logical CPU (-n logical)"
-            exit 0
-          fi
-          seed=$((16#${HEAD_SHA:0:8}))
-          args="--random-order-bucket=module --random-order-seed=$seed"
-          echo "args=$args" >> "$GITHUB_OUTPUT"
-          echo "Test order: $args (the seed is the first 8 hex digits of $HEAD_SHA)"
-          echo "::notice title=Shuffled test order::To reproduce a failure of this leg: CI=true uv run --extra eval --extra lightning --python ${{ matrix.python-version }} pytest tests/ --hypothesis-profile fast -p no:cacheprovider $args"
-      # Fails the leg if its Python waits on name lookups again (a runner
-      # image or a uv release changing which Python a leg gets, say), rather
-      # than letting the DDP tests take hours.
-      - name: Check that the Python looks names up at once
-        if: runner.os == 'macOS'
-        run: uv run --no-sync python scripts/check_name_lookups.py
+      # `-n logical`: see `test`. The leak guard judges each test in its
+      # worker (tests/conftest.py).
       - name: Run tests
-        run: uv run --extra eval --extra lightning pytest tests/ --hypothesis-profile fast -p no:cacheprovider ${{ steps.order.outputs.args }}
+        run: uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
 
+  # This job, `batteries-clean-install` and `core-only` run on every change: they
+  # take under half a minute, and started at once, without waiting for
+  # `changes`, they are done when the tests need the machines.
   inspect-ai-adapter:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     # The Inspect AI adapter example is tested two ways: duck-typed stand-ins in
     # the main `test` job, and REAL inspect_ai objects here. Duck-types encode our
     # belief about EvalLog's shape — if a field were renamed upstream they would
     # all keep passing while real logs broke. inspect-ai pulls ~110 packages, so
     # it is not a dev dependency; it gets its own throwaway venv instead.
     runs-on: ubuntu-latest
+    env:
+      UV_TORCH_BACKEND: cpu   # as scripts/ci_env.sh, which says why
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Clean-env install (inspect-ai + eval extra) and run the adapter tests
         # `shell: bash` runs the block with pipefail, so the pipeline below
         # fails when pytest does, not only when tee does.
@@ -248,19 +320,19 @@ jobs:
           fi
 
   batteries-clean-install:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     # Install the BUILT wheel (not the editable repo) with the eval extra into a
     # fresh environment and run the battery examples against it: catches
     # packaging and extra-resolution issues the editable `test` job misses.
     # Linux only: the eval extra carries no platform markers, so it resolves
-    # alike everywhere, and the `test` job runs the batteries on every platform.
+    # alike everywhere, and `test-full` runs the batteries on every platform.
     runs-on: ubuntu-latest
+    env:
+      UV_TORCH_BACKEND: cpu   # as scripts/ci_env.sh, which says why
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Build wheel
         run: uv build --wheel
       - name: Clean-env install (wheel + eval extra) and run the examples
@@ -283,16 +355,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
+      # viz: the plotting cells. netcdf: notebook 07 recommends the netCDF4
+      # engine; without it the to_netcdf cell silently exercises only scipy's
+      # netCDF3 fallback. The script adds eval (notebooks 02, 03 and 05 use
+      # compare or LLM evaluation) and lightning (01 to 04 import torch).
+      - name: Install (Python 3.13, CPU torch)
+        run: bash scripts/ci_env.sh 3.13 highest --extra viz --extra netcdf
       - name: Register python3 kernel
-        run: uv run python -m ipykernel install --user --name python3 --display-name "Python 3"
+        run: uv run --no-sync python -m ipykernel install --user --name python3 --display-name "Python 3"
       - name: Execute example notebooks
-        # --extra eval: notebooks 02/03/05 use compare / LLM eval, which
-        # live in the eval extra; --extra lightning: notebooks 01-04 import
-        # torch; --extra viz for the plotting cells.
-        # --extra netcdf: notebook 07 recommends the netCDF4 engine; without it
-        # the to_netcdf cell silently exercises only scipy's netCDF3 fallback.
-        run: uv run --extra eval --extra lightning --extra viz --extra netcdf pytest --nbmake docs/notebooks/ -p no:cacheprovider
+        run: uv run --no-sync pytest --nbmake docs/notebooks/ -p no:cacheprovider
 
   notebook-prereqs:
     needs: changes
@@ -304,13 +377,15 @@ jobs:
     # exactly the `%pip install` line that notebook shows, so an
     # under-specified callout fails CI instead of the reader.
     runs-on: ubuntu-latest
+    env:
+      UV_TORCH_BACKEND: cpu   # as scripts/ci_env.sh, which says why
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Run each notebook with only its declared prerequisites
-        run: uv run python scripts/check_notebook_prereqs.py
+        run: uv run --no-project python scripts/check_notebook_prereqs.py
 
   launch-model:
     needs: changes
@@ -359,9 +434,9 @@ jobs:
           fetch-depth: 0          # towncrier check diffs against the base branch
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      - name: Sync dev environment
-        run: uv sync
+          enable-cache: false
+      - name: Install the dev tools
+        run: uv sync --only-group dev
       # `towncrier check` auto-passes when CHANGELOG.md itself is edited, so a
       # PR that hand-edits the changelog (the old workflow) would bypass the
       # fragment gate. Reject direct CHANGELOG.md edits unless the PR carries the
@@ -391,33 +466,34 @@ jobs:
             exit 1
           fi
       - name: Changelog fragment check
-        run: uv run towncrier check --compare-with origin/${{ github.base_ref }}
+        run: uv run --no-sync towncrier check --compare-with origin/${{ github.base_ref }}
 
   min-versions:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     # Resolves the *lowest* declared dependency versions and runs the suite, so
-    # the floors in pyproject.toml stay honest. Runs on the oldest supported
-    # Python (3.11). Reproduce locally with `make test-lowest` (amd64 Docker).
+    # the floors in pyproject.toml stay honest: a quick case of each test in a
+    # PR (as `test-windows`), all of them at the full depth. Runs on the oldest
+    # supported Python (3.11). Reproduce locally with `make test-lowest` (amd64
+    # Docker).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      - name: Sync lowest-direct dependency versions (Python 3.11)
+          enable-cache: false
+      - name: Install the lowest direct dependency versions (Python 3.11)
         # No extra step installs anything: what this resolves is what a user
         # at the floors gets (setuptools comes in only as torch's dependency,
         # at a release without pkg_resources).
-        run: uv sync --resolution lowest-direct --extra eval --extra lightning --python 3.11
-      - name: Show resolved environment
-        run: uv pip list
+        run: bash scripts/ci_env.sh 3.11 lowest-direct
       - name: Run tests
         # --no-sync: never re-resolve here. A plain `uv run` would sync to the
         # default (highest) resolution and silently test latest deps instead of
-        # the floors this job exists to validate. `-n logical`, as the test
-        # matrix's fixed-order legs run (see "Choose the test order").
-        run: uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
+        # the floors this job exists to validate.
+        run: >-
+          uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
+          -n logical ${{ needs.changes.outputs.full != 'true' && '--quick' || '' }}
 
   hydra-prerelease:
     needs: changes
@@ -426,9 +502,9 @@ jobs:
     # Hydra's deprecations raised as errors, so a PR cannot merge a change
     # that breaks it. latest-deps.yml runs Hydra's pre-releases too, but daily
     # on main: a PR that broke the suite on the 1.4 pre-release passed every
-    # leg here, and the breakage surfaced only after it merged. Linux and the
-    # newest Python, as the one shuffled leg of the matrix; on one worker per
-    # logical CPU, as the matrix's other legs run.
+    # job here, and the breakage surfaced only after it merged. The newest
+    # Python, as `test`, on x86-64; a quick case of each test in a PR, all of them
+    # at the full depth.
     runs-on: ubuntu-latest
     env:
       # The pre-releases this job installs, named here and nowhere else: the
@@ -449,9 +525,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      - name: Sync environment (Python 3.15)
-        run: uv sync --extra eval --extra lightning --python 3.15
+          enable-cache: false
+      - name: Install (Python 3.15, CPU torch)
+        run: bash scripts/ci_env.sh 3.15
       # For each pin, whether the lock is behind it, in packaging's version
       # order (hydra-core depends on packaging, so the venv has it): a string
       # compare puts 1.4.0 before 1.4.0rc3, and 1.10 before 1.4. `want` holds an exact version for each package, its pin where
@@ -529,12 +605,15 @@ jobs:
       - name: Run tests
         # Hydra's own deprecation warnings raise under this (its
         # `deprecation_warning` reads it), so a new "change this before Hydra
-        # 1.5" in a path mushin uses fails the PR; no other PR leg sets it.
+        # 1.5" in a path mushin uses fails the PR; no other PR job sets it.
         # As latest-deps.yml's pre-release run: --no-sync, so `uv run` cannot
-        # sync the pins back to the lock, and the `ci` Hypothesis profile.
+        # sync the pins back to the lock, and, at the full depth, the `ci`
+        # Hypothesis profile.
         env:
           HYDRA_DEPRECATION_WARNINGS_AS_ERRORS: "1"
-        run: uv run --no-sync pytest tests/ --hypothesis-profile ci -p no:cacheprovider -n logical
+        run: >-
+          uv run --no-sync pytest tests/ -p no:cacheprovider -n logical
+          ${{ needs.changes.outputs.full != 'true' && '--hypothesis-profile fast --quick' || '--hypothesis-profile ci' }}
 
   docs:
     runs-on: ubuntu-latest
@@ -542,15 +621,17 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
+      - name: Install (Python 3.13, CPU torch)
+        run: bash scripts/ci_env.sh 3.13 highest --group docs
       - name: Build docs (strict)
-        run: uv run --group docs mkdocs build --strict
+        run: uv run --no-sync mkdocs build --strict
       # The strict build cannot see an include that ruff has respaced (it no
       # longer looks like an include). The guard needs the docs group, which
       # only this job installs, so it runs here, on every PR. It uses no
       # fixtures, and --noconftest keeps conftest.py from importing torch.
       - name: Check the docs' snippet includes
-        run: uv run --group docs pytest tests/test_docs_snippets.py -p no:cacheprovider --noconftest
+        run: uv run --no-sync pytest tests/test_docs_snippets.py -p no:cacheprovider --noconftest
       # Some docs content is pinned by tests: llms.txt must list every nav page
       # and state facts that match pyproject.toml, the numbers quoted in the
       # statistics guide must match the code, and the agent guide's code must
@@ -567,25 +648,25 @@ jobs:
       # CHANGELOG.md, no filter counts as code).
       # The `test` job skips docs-only PRs, which are the ones most likely to
       # break these, so they run here on every PR as well, after the strict
-      # build so a failure here does not hide a build error. --extra eval:
-      # test_docs_claims imports the stats code. --extra lightning:
-      # test_reference_pages imports mushin.lightning, whose pages it checks. --group docs: the agent
-      # guide's render test needs the Markdown extensions, and
-      # test_llms_full needs mkdocs, pymdownx and griffe.
+      # build so a failure here does not hide a build error. The environment
+      # has what they import: eval for test_docs_claims (the stats code),
+      # lightning for test_reference_pages (mushin.lightning, whose pages it
+      # checks), and the docs group for the agent guide's render test (the
+      # Markdown extensions) and test_llms_full (mkdocs, pymdownx, griffe).
       - name: Docs-pinning tests
-        run: uv run --extra eval --extra lightning --group docs pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py tests/test_release_script.py tests/test_release_metadata.py -p no:cacheprovider
+        run: uv run --no-sync pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py tests/test_release_script.py tests/test_release_metadata.py -p no:cacheprovider -n logical
 
   core-only:
     # Guards the eval-extra split: a core install (NO extras) must import, run a
     # real sweep, and give a clear install hint when the eval layer is accessed.
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    env:
+      UV_TORCH_BACKEND: cpu   # as scripts/ci_env.sh, which says why
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Install core only (no extras) and smoke-test
         run: |
           uv venv /tmp/core
@@ -677,7 +758,7 @@ jobs:
 
   slurm-cluster:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.slurm == 'true'
     # The checks of the cluster-validation runbook (#419) that one node can
     # make, on a real SLURM with accounting: Ubuntu 24.04's packages, started
     # by tests/slurm_cluster/start.sh. On the runner itself, not in a
@@ -708,9 +789,9 @@ jobs:
           sudo apt-get install -y -qq slurm-wlm slurmdbd munge mariadb-server
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --extra eval --extra lightning --python 3.12
+          enable-cache: false
+      - name: Install (Python 3.12, CPU torch)
+        run: bash scripts/ci_env.sh 3.12
       - name: Start the cluster
         run: sudo bash tests/slurm_cluster/start.sh
       - name: Run the tests that share the cluster
@@ -727,7 +808,7 @@ jobs:
 
   slurm-multinode:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.slurm == 'true'
     # The checks of the cluster-validation runbook (#419) that need two
     # nodes or two login nodes, without a GPU: a cell trained with HydraDDP
     # on two nodes, a requeue onto another node, and drivers, collect, show
@@ -745,9 +826,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
-          enable-cache: true
-      - name: Install dependencies
-        run: uv sync --extra eval --extra lightning --python 3.12 --managed-python
+          enable-cache: false
+      - name: Install (Python 3.12, CPU torch)
+        env:
+          UV_MANAGED_PYTHON: "1"
+        run: bash scripts/ci_env.sh 3.12
       - name: Start the cluster
         run: |
           mkdir -p "$RUNNER_TEMP/slurm"
@@ -765,11 +848,11 @@ jobs:
           done
 
   # Single required status check. Passes when no needed job failed or was
-  # cancelled — skipped jobs (e.g. the test matrix on a docs-only PR) are fine.
+  # cancelled — skipped jobs (e.g. the tests on a docs-only PR) are fine.
   # Set branch protection to require ONLY this check.
   ci-ok:
     if: always()
-    needs: [changes, lint, test, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only, slurm-cluster, slurm-multinode]
+    needs: [changes, lint, test, test-windows, test-full, batteries-clean-install, inspect-ai-adapter, notebooks, notebook-prereqs, launch-model, changelog, min-versions, hydra-prerelease, docs, core-only, slurm-cluster, slurm-multinode]
     runs-on: ubuntu-latest
     steps:
       # Fail CLOSED: require every needed job to be success/skipped rather than

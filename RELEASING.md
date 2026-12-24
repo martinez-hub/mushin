@@ -11,7 +11,13 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
    ```bash
    make changelog-draft VERSION=X.Y.Z
    ```
-2. In the Actions tab, run **Prepare release**. Its version defaults to
+2. In the Actions tab, run **CI** on `main` with its `full` box ticked, as it is
+   by default. A PR's run covers one Python on Linux and a quick part of the
+   suite on Windows, at the dependency floors and on Hydra's pre-release; this
+   runs every test there, and on every supported Python. The nightly run does the
+   same: skip this step if the last one tested the commit you release and
+   passed. Look at the last **macOS** run too.
+3. In the Actions tab, run **Prepare release**. Its version defaults to
    `auto`, which picks a minor release when a pending fragment adds, changes,
    removes or deprecates something, and a patch release when every fragment
    is a fix or misc; every release from 0.15.0 to 0.20.0 followed that rule.
@@ -44,10 +50,10 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
    opening with a link to the full section on the release branch. If the run
    fails after pushing `release/X.Y.Z`, the next run refuses to push over it:
    open the PR by hand (below), or delete the branch and run it again.
-3. Review the PR, and tidy the changelog wording by pushing to its branch if
+4. Review the PR, and tidy the changelog wording by pushing to its branch if
    needed. GitHub holds the CI runs of a PR that a workflow opened: approve
    them on the PR. Merge once CI is green.
-4. Merging runs **Tag and release**. It tags the merge commit `vX.Y.Z` (even
+5. Merging runs **Tag and release**. It tags the merge commit `vX.Y.Z` (even
    if `main` has moved on), creates the GitHub Release with that version's
    `CHANGELOG.md` section as its notes (cut to whole entries, with a link to
    the full section at the tag, when they are past GitHub's 125,000-character
@@ -65,7 +71,7 @@ verifies `tag == version`, builds the sdist + wheel, and publishes to PyPI.
 The workflows only automate these steps, so each can be done locally:
 
 ```bash
-uv run python scripts/release.py prepare auto    # step 2's edits; prints X.Y.Z
+uv run python scripts/release.py prepare auto    # step 3's edits; prints X.Y.Z
 git switch -c release/X.Y.Z && git commit -am "release: X.Y.Z"
 gh pr create --title "release: X.Y.Z" --label changelog-exempt ...
 ```
