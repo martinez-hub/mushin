@@ -561,8 +561,7 @@ _NUMBER_LIKE = st.text(st.sampled_from("0123456789._eE+-"), min_size=1, max_size
 def test_a_string_omegaconf_writes_reads_back_as_that_string(tmp_path, text):
     """Every string OmegaConf writes into a config (as Hydra writes a job's
     config.yaml), as a value and as a key, reads back as that string,
-    through `load_yaml` and through the parse the MCP server reads with
-    (`yaml_data`).
+    through `load_yaml`.
 
     Regression: unreleased (invariant audit, H2): OmegaConf writes a string
     such as ``'1.0_e5'`` unquoted (``float()`` refuses it, and so does
@@ -572,11 +571,9 @@ def test_a_string_omegaconf_writes_reads_back_as_that_string(tmp_path, text):
     path = Path(tempfile.mkdtemp(dir=tmp_path)) / "config.yaml"
     path.write_text(OmegaConf.to_yaml({"v": text, "k": {text: 0}}), encoding="utf-8")
     read = OmegaConf.to_container(load_yaml(path), resolve=False)
-    parsed = _hydra.yaml_data(path.read_bytes(), path)
-    for got in (read, parsed):
-        assert type(got["v"]) is str and got["v"] == text
-        ((key, _),) = got["k"].items()
-        assert type(key) is str and key == text
+    assert type(read["v"]) is str and read["v"] == text
+    ((key, _),) = read["k"].items()
+    assert type(key) is str and key == text
 
 
 @settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])

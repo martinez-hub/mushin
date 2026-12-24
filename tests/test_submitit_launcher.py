@@ -1524,7 +1524,7 @@ def test_a_dead_job_replaces_another_runs_end_with_this_runs(
     assert record["status"] == "failed"
     assert record["attempt"] == (3 if combo == THIS else 1)
     # Its first line names this run (`split_error_file`), then the error.
-    from mushin._sweep_io import split_error_file
+    from _sweep_files import split_error_file
 
     run, error = split_error_file((cell / "mushin_error.txt").read_text())
     assert run == "this"

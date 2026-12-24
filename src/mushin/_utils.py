@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -184,31 +184,24 @@ def load_from_checkpoint(
 
 @dataclass
 class Experiment:
-    """One run of an experiment directory, as `load_experiment` and the MCP
-    server read it.
+    """One run of an experiment directory, as `load_experiment` reads it.
 
     Attributes
     ----------
     working_dir : str
         The run's directory.
     cfg : dict | ListConfig | DictConfig | None
-        Its ``.hydra/config.yaml``; None when it has none, or (from the MCP
-        server) when it could not be read, which ``errors`` then names.
+        Its ``.hydra/config.yaml``; None when it has none.
     ckpts : list[str]
         Its checkpoint files.
     metrics : dict
         Its metrics files, by name.
-    errors : dict[str, str]
-        The files of the run that could not be read, by their path in the
-        run's directory, each with why. The MCP server serves a run without
-        such a file and says so; `load_experiment` raises instead.
     """
 
     working_dir: str
     cfg: dict | ListConfig | DictConfig | None
     ckpts: list[str]
     metrics: dict
-    errors: dict[str, str] = field(default_factory=dict)
 
 
 def load_experiment(
@@ -224,9 +217,7 @@ def load_experiment(
     file and can run code in it: use this only on directories you trust. A
     sweep's ``mushin_metrics.json`` (what a task returns) is not read here:
     `mushin.collect`, `mushin.show` or
-    ``MultiRunMetricsWorkflow().load_from_dir(...)`` read a sweep. The MCP
-    server serves a run's ``*metrics*.pt`` files and its
-    ``mushin_metrics.json``, and unpickles neither.
+    ``MultiRunMetricsWorkflow().load_from_dir(...)`` read a sweep.
 
     Parameters
     ----------

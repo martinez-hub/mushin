@@ -39,7 +39,7 @@ from mushin._resume import (
     build_resume_context,
     discover_last_ckpt,
     read_cell_status,
-    sidecar_job_fields,
+    sidecar_state,
     write_cell_status,
 )
 from mushin._sweep_io import (
@@ -758,7 +758,7 @@ def test_a_status_record_of_any_shape_degrades_instead_of_crashing_a_resume(
     rebuilt = Manifest.from_cell_status(root, ["x"])
     if not (isinstance(record, dict) and isinstance(record.get("combo"), dict)):
         assert rebuilt.cells == {}
-    sidecar_job_fields(d)  # never raises either
+    sidecar_state(d)  # never raises either
 
 
 @_SETTINGS

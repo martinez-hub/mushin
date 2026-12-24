@@ -326,11 +326,11 @@ itself, before any job runs: give the folder's name as it is.
 A subdir may put the cells more than one directory below `working_dir`
 (`hydra.sweep.subdir=a_${a}/b_${b}`, or a swept value holding `/` under
 `${hydra:job.override_dirname}`, which Hydra splits into a directory per
-part): the run, `load_from_dir`, a resume, `show` and the MCP server find
-each cell at any depth, and name its directory by its path below
-`working_dir` (`a_1/b_2`). They never look inside a cell's own directory
-(its job's outputs live there), so a cell whose directory lies inside
-another's, as one swept value that is a path prefix of another gives
+part): the run, `load_from_dir`, a resume and `show` find each cell at any
+depth, and name its directory by its path below `working_dir` (`a_1/b_2`).
+They never look inside a cell's own directory (its job's outputs live there),
+so a cell whose directory lies inside another's, as one swept value that is a
+path prefix of another gives
 (`data=/x` and `data=/x/y`), is in the run's results but read by none of
 them; `run()` warns when a sweep lays its cells out so.
 
@@ -472,7 +472,7 @@ list of values, and every combination is one cell.
   member. Every reader names such a cell by the value its job received, as
   its record holds it, whatever its type (an Enum's member as its text,
   `"Color.RED"`): `to_xarray`'s coordinate, in the run and on its reload,
-  `show`, the export, `diff` and the MCP server. A value whose cell has not
+  `show`, the export and `diff`. A value whose cell has not
   run keeps its written text as its coordinate until it runs. Two values that would reach the task as one
   cell's value, as each job takes it (`'1.5'` and `'1.50'` on a `str` field,
   `1` and `1.0` on a `float` field, `'true'` and `'yes'` on a `bool` field,
@@ -487,14 +487,13 @@ list of values, and every combination is one cell.
   (`optim=multirun([{"momentum": 0.5}, {"momentum": 0.5, "lr": 0.1}])` onto
   a default `lr` of `0.1`) both run. Such a sweep, or one that ran with two
   values that reach the task as one (from an earlier mushin), reads as that
-  one cell, with one row, in every reader of cells (the dataset, `show`, the
-  export, `diff`, the MCP server's failures): the cell is the last of its
-  jobs, as the sweep's manifest lists it. The MCP server's `get_metrics`,
-  which lists runs rather than cells, lists both jobs. An axis written with
-  `${...}` in any of its values is the exception: each of its values stays
-  a cell of its own in the dataset, so two that reach the task as one are
-  two cells there, and `show` and the export list both. This is about a
-  field converting the values given to it; the next item is about an axis
+  one cell, with one row, in every reader (the dataset, `show`, the export,
+  `diff`): the cell is the last of its jobs, as the sweep's manifest lists it.
+  An axis written with `${...}` in any of its values is the exception: each of
+  its values stays a cell of its own in the dataset, so two that reach the
+  task as one are two cells there, and `show` and the export list both. This
+  is about a field converting the values given to it; the next item is about
+  an axis
   whose values are of different types.
 - **An axis mixing strings with numbers or bools has a text coordinate.** A
   coordinate holds one type, so `batch_size=multirun([32, "auto"])` gives the

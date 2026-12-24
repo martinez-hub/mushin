@@ -86,7 +86,6 @@ nav:
       - Segmentation: guides/segmentation.md
       - Custom metrics & predict_fn: guides/custom.md
       - Understanding the statistics: guides/statistics.md
-      - Analyzing from Claude Code: guides/mcp.md
   - Examples: examples.md
   - Example notebooks:
       - Sweeps → datasets: notebooks/01_sweep_to_dataset.ipynb

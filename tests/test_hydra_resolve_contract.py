@@ -8,7 +8,7 @@ whitelist), how a job's config is resolved in place (`resolve_in_place`), what
 against (`_swept_keys`, `_shape`, `_place_mark`, `_take_out`, `_keys_read`,
 `_reads_a_node_alone`, `_unset_keys`), and the checks a YAML file of a sweep
 passes before OmegaConf reads it (`check_yaml_nesting`, `_not_a_container`,
-`_read_yaml`).
+`yaml_config`).
 
 Each test runs the helper in this process. Where a behaviour belongs to an upstream release other than the locked
 one (Hydra 1.4's whitelist, OmegaConf 2.4's ``TupleConfig``, a PyYAML without

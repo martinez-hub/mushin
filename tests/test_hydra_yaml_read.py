@@ -1,8 +1,7 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """`_hydra_yaml.read_hydra_job`, the fast read of a job's hydra.yaml that
-`load_from_dir` and the MCP server use: it must give what the full
-`OmegaConf.load` read gave, or fail with `YamlReadError` from the same error
+`load_from_dir` uses: it must give what the full `OmegaConf.load` read gave, or fail with `YamlReadError` from the same error
 type, for every file (one whose top is a scalar it refuses: see `_outcome`).
 Files Hydra wrote take the fast path; everything else goes to OmegaConf."""
 
@@ -42,8 +41,8 @@ def _hydra_text(tree) -> str:
 
 
 def _read_as_before(path):
-    """What load_from_dir and the MCP server did before the fast read: a full
-    OmegaConf load, then the two fields."""
+    """What load_from_dir did before the fast read: a full OmegaConf load,
+    then the two fields."""
     from hydra_zen import load_from_yaml
 
     hc = load_from_yaml(path)
@@ -464,8 +463,7 @@ def _alias_bomb(levels: int) -> str:
     ],
 )
 def test_a_file_whose_aliases_expand_it_out_of_proportion_is_refused(tmp_path, prefix):
-    """A sweep dir may come from elsewhere (the MCP server, a shared results
-    folder). OmegaConf 2.4.1 refuses YAML whose aliases expand it past 100
+    """A sweep dir may come from elsewhere (a shared results folder). OmegaConf 2.4.1 refuses YAML whose aliases expand it past 100
     times its own nodes; 2.3 bounds nothing, and read a 311-byte
     multirun.yaml for nine seconds, ten times longer per 59 bytes more, in
     `show` and `load_from_dir` alike. Regression: found in an invariant

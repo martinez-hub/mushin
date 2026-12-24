@@ -574,17 +574,10 @@ def sweep():
     W().run(seed=multirun([0, 1]), working_dir=wd, on_error="nan", capture_env=True)
 
 
-def failures():
-    from mushin.mcp.server import _get_failures
-
-    return _get_failures(wd)["failures"][0].get("traceback")
-
-
 steps = {}
 for name, step in [
     ("sweep", sweep),
     ("export", lambda: str(export.table(wd, path=csv))),
-    ("mcp", failures),
 ]:
     try:
         steps[name] = step()
@@ -596,9 +589,9 @@ print(json.dumps(steps))
 
 @pytest.fixture(scope="module")
 def ascii_locale_run(tmp_path_factory) -> tuple[Path, Path, dict]:
-    """One fail-soft sweep with ``capture_env=True``, its CSV export and its
-    MCP failure listing, all under an ASCII locale: the sweep's directory, the
-    CSV path and what each step returned (or raised)."""
+    """One fail-soft sweep with ``capture_env=True`` and its CSV export, under
+    an ASCII locale: the sweep's directory, the CSV path and what each step
+    returned (or raised)."""
     root = tmp_path_factory.mktemp("locale")
     wd, csv = root / "s", root / "cells.csv"
     # LC_ALL=C with UTF-8 mode and locale coercion off gives an ASCII locale on
@@ -647,14 +640,6 @@ def test_export_table_writes_utf8_under_a_locale_that_lacks_a_metric_name(
     _, csv, steps = ascii_locale_run
     assert steps["export"] == str(csv), steps["export"]
     assert METRIC in csv.read_text(encoding="utf-8").splitlines()[0]
-
-
-def test_mcp_get_failures_reads_the_traceback_under_that_locale(ascii_locale_run):
-    # `_get_failures` needs no `mcp` package (only `create_server` imports
-    # it), so an ImportError here is a failure like any other, not a skip.
-    _, _, steps = ascii_locale_run
-    assert isinstance(steps["mcp"], str), steps["mcp"]
-    assert f"ValueError: bad {ALPHA}" in steps["mcp"]
 
 
 @pytest.mark.parametrize(

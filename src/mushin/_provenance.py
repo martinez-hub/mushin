@@ -668,8 +668,8 @@ def write_provenance(job_dir, config: Any = None, base: dict | None = None) -> A
     ``record_accelerator`` to compare against after the task."""
     record = capture(config, base)
     # Atomic: under an external multi-rank launch every rank writes the same
-    # cell's record, and a reader (show, the MCP server, record_accelerator)
-    # must never see a torn file. Plain json.dumps, not the metrics
+    # cell's record, and a reader (record_accelerator) must never see a torn
+    # file. Plain json.dumps, not the metrics
     # normalizer: a config value of inf stays `Infinity`, as it always was. A
     # value json cannot write (a Path) is written as its text, rather than
     # costing the cell its record (#383). No mkdir: the cell directory

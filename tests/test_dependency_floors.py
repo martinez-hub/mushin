@@ -277,8 +277,8 @@ def test_a_floor_comment_is_read_where_it_is_written():
         '    "torch >= 2.8.0",\n'
         '    "pytorch-lightning >= 2.4.0",\n'
         "]\n"
-        "# The mcp extra, deprecated in 0.22.\n"
-        'mcp = ["mcp >= 2, < 3"]\n'
+        "# The viz extra, added in 0.38.\n"
+        'viz = ["matplotlib >= 3.8, < 4"]\n'
         'detection = ["mushin-py[eval]", "pycocotools >= 2.0.8"]\n'
         "\n"
         "[dependency-groups]\n"
@@ -298,7 +298,7 @@ def test_a_floor_comment_is_read_where_it_is_written():
         ("extra lightning", "torch >= 2.8.0"): True,
         # Names Lightning, not pytorch-lightning, which `torch` is no part of.
         ("extra lightning", "pytorch-lightning >= 2.4.0"): False,
-        ("extra mcp", "mcp >= 2, < 3"): False,  # 0.22 is not 2
+        ("extra viz", "matplotlib >= 3.8, < 4"): False,  # 0.38 is not 3.8
         # A list closed on one line does not lend its comment to the next.
         ("extra detection", "pycocotools >= 2.0.8"): False,
     }

@@ -5,7 +5,7 @@
 Facts to get right when writing code that uses mushin:
 
 - Install with `pip install mushin-py`, import with `import mushin`. The PyPI name is not `mushin`.
-- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, and LLM evaluation (`mushin.llm`) need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `mcp`, `slurm`, `zen`, `lightning`. Of those, `mcp` is deprecated in 0.22 and removed in 0.23, with the MCP server it serves.
+- The core install is the sweep -> dataset workflow. `compare`, the metric batteries, and LLM evaluation (`mushin.llm`) need the `eval` extra: `pip install "mushin-py[eval]"`. Other extras: `viz`, `netcdf`, `slurm`, `zen`, `lightning`.
 - mushin no longer imports hydra-zen; `mushin.multirun`, `mushin.hydra_list` and `run()`'s default task wrapper are mushin's own. hydra-zen is still installed with mushin, and from the next release only with the `zen` extra: code that imports hydra-zen (`builds`, `make_config`) should depend on `mushin-py[zen]`.
 - Supported Python: 3.11 to 3.15.
 - The public API is the top-level `mushin` namespace plus the documented `mushin.workflows`, `mushin.benchmark` and `mushin.llm` symbols. Modules whose names start with an underscore are internal.
@@ -58,7 +58,6 @@ experiment.workflow.to_dataframe()  # the same results as a tidy pandas table
 - [Segmentation](https://martinez-hub.github.io/mushin/guides/segmentation/): comparing segmentation models with the segmentation battery
 - [Custom metrics & predict_fn](https://martinez-hub.github.io/mushin/guides/custom/): custom tasks, metrics and prediction functions, `register_task`, and rebuilding a deprecated battery from torchmetrics metrics as a `Task`
 - [Understanding the statistics](https://martinez-hub.github.io/mushin/guides/statistics/): test selection, seed counts and the Holm correction
-- [Analyzing from Claude Code](https://martinez-hub.github.io/mushin/guides/mcp/): the read-only `mushin-mcp` server for inspecting completed runs from an MCP client, deprecated in 0.22 and removed in 0.23 (`mushin.show`, `mushin.best` and `mushin.diff` read the same runs from Python); it also serves the agent guide as the `guide` prompt and the `mushin://guide` resource
 
 ## API reference
 

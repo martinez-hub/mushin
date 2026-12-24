@@ -39,6 +39,7 @@ import submitit
 import _submitit_tasks as tasks
 import mushin
 from _drivers import second_driver
+from _sweep_files import split_error_file
 from mushin import multirun
 from mushin._hydra import (
     VERSION_BASE_DEFAULT,
@@ -46,7 +47,6 @@ from mushin._hydra import (
     version_base_kwargs,
 )
 from mushin._resume import snapshot_run_stamp
-from mushin._sweep_io import split_error_file
 from mushin.workflows import MultiRunMetricsWorkflow
 
 TESTS = Path(__file__).resolve().parent

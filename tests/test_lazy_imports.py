@@ -324,3 +324,19 @@ def test_require_eval_raises_the_install_hint(monkeypatch):
     with pytest.raises(ImportError, match="the install hint") as info:
         _extras.require_eval("the install hint")
     assert isinstance(info.value.__cause__, ModuleNotFoundError)
+
+
+def test_reading_the_whole_namespace_warns_of_nothing_deprecated():
+    """help(mushin), inspect and a star-import read every listed name: a name
+    kept for a release after it moved stays out of ``__all__`` and
+    ``dir(mushin)``, so none of them warns."""
+    out = _fresh_import_probe(
+        "import inspect, pydoc, warnings, mushin\n"
+        "with warnings.catch_warnings(record=True) as said:\n"
+        "    warnings.simplefilter('always')\n"
+        "    pydoc.render_doc(mushin)\n"
+        "    inspect.getmembers(mushin)\n"
+        "    exec('from mushin import *', {})\n"
+        "print([str(w.message) for w in said if 'mushin' in str(w.message)])"
+    )
+    assert out == "[]"

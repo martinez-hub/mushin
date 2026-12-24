@@ -29,7 +29,6 @@ extra. Accessing those features without it raises a clear install hint.
 | `eval` | `compare`, metric batteries, LLM eval (adds torchmetrics, scipy) | `pip install "mushin-py[eval]"` |
 | `viz` | matplotlib (for plotting results) | `pip install "mushin-py[viz]"` |
 | `netcdf` | netCDF4 (save/load datasets as `.nc` files) | `pip install "mushin-py[netcdf]"` |
-| `mcp` | MCP server (`mushin-mcp`) for Claude Code integration. Deprecated in 0.22, removed in 0.23 with the server: see [the MCP guide](guides/mcp.md) | `pip install "mushin-py[mcp]"` |
 | `slurm` | the Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell to a SLURM cluster (adds hydra-submitit-launcher) | `pip install "mushin-py[slurm]"` |
 | `zen` | hydra-zen, to build configs with `builds` and `make_config` (installed with mushin until the next release; see below) | `pip install "mushin-py[zen]"` |
 | `lightning` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and reading torch-format checkpoints and `*.pt` metrics (installed with mushin until the next release; see below) | `pip install "mushin-py[lightning]"` |

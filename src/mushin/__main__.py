@@ -32,9 +32,8 @@ def _guide_path():
 
 def guide_text() -> str:
     """The guide as ``python -m mushin guide`` prints it: a version comment
-    (valid Markdown, invisible when rendered), then the shipped file. The
-    MCP server's ``guide`` prompt and ``mushin://guide`` resource return the
-    same string, so every route to the guide shows the version of its code."""
+    (valid Markdown, invisible when rendered), then the shipped file, so what
+    is printed shows the version of its code."""
     return f"<!-- mushin {_version()} -->\n" + _guide_path().read_text(encoding="utf-8")
 
 

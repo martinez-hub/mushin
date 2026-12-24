@@ -16,7 +16,7 @@ from mushin._resume import (
     build_resume_context,
     discover_last_ckpt,
     read_cell_status,
-    sidecar_job_fields,
+    sidecar_state,
     write_cell_status,
 )
 
@@ -25,6 +25,11 @@ from mushin._resume import (
 #: appends to would be another value, and the task another's code, at the
 #: resume).
 _SEEN: list = []
+
+
+def _job_fields(cell_dir, hydra_yaml=None):
+    """The job number and choices the cell's sidecar gives (`sidecar_state`)."""
+    return sidecar_state(cell_dir, hydra_yaml)[0]
 
 
 def test_write_then_read_cell_status(tmp_path):
@@ -42,7 +47,7 @@ def test_write_cell_status_records_job_fields_only_when_known(tmp_path):
     write_cell_status(tmp_path, status="running", combo={}, attempt=1)
     got = read_cell_status(tmp_path)
     assert "job_num" not in got and "choices" not in got
-    assert sidecar_job_fields(tmp_path) is None
+    assert _job_fields(tmp_path) is None
     # Never one field without the other: a reload needs both to skip hydra.yaml.
     write_cell_status(tmp_path, status="running", combo={}, attempt=1, job_num=2)
     got = read_cell_status(tmp_path)
@@ -54,7 +59,7 @@ def test_write_cell_status_records_job_fields_only_when_known(tmp_path):
     )
     got = read_cell_status(tmp_path)
     assert got["job_num"] == 2 and got["choices"] == choices
-    assert sidecar_job_fields(tmp_path) == (2, choices)
+    assert _job_fields(tmp_path) == (2, choices)
 
     # The writer applies the reader's rule, and never coerces: a bool is not
     # job number 1, and a value that is not an option name is not recorded.
@@ -87,7 +92,7 @@ def test_sidecar_job_fields_defers_to_a_hydra_yaml_it_cannot_examine(
         return real_stat(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", stat)
-    assert sidecar_job_fields(tmp_path, hydra_yaml) is None
+    assert _job_fields(tmp_path, hydra_yaml) is None
 
 
 def test_sidecar_job_fields_without_the_file_it_read(tmp_path, monkeypatch):
@@ -100,8 +105,8 @@ def test_sidecar_job_fields_without_the_file_it_read(tmp_path, monkeypatch):
     )
     hydra_yaml = tmp_path / "hydra.yaml"
     hydra_yaml.write_text("hydra:\n  job:\n    num: 0\n")
-    assert sidecar_job_fields(tmp_path, hydra_yaml) is None
-    assert sidecar_job_fields(tmp_path) == (1, {})  # no hydra.yaml to defer to
+    assert _job_fields(tmp_path, hydra_yaml) is None
+    assert _job_fields(tmp_path) == (1, {})  # no hydra.yaml to defer to
 
 
 @pytest.mark.parametrize(
@@ -126,7 +131,7 @@ def test_sidecar_job_fields_rejects_what_hydra_does_not_write(
     payload = {"status": "completed", "combo": {}, "attempt": 1}
     payload["job_num"], payload["choices"] = job_num, choices
     (tmp_path / STATUS_FILE).write_text(json.dumps(payload))
-    assert sidecar_job_fields(tmp_path) is None
+    assert _job_fields(tmp_path) is None
 
 
 @pytest.mark.parametrize(
@@ -137,12 +142,12 @@ def test_sidecar_job_fields_accepts_what_hydra_writes(tmp_path, job_num, choices
     payload = {"status": "completed", "combo": {}, "attempt": 1}
     payload["job_num"], payload["choices"] = job_num, choices
     (tmp_path / STATUS_FILE).write_text(json.dumps(payload))
-    assert sidecar_job_fields(tmp_path) == (job_num, choices)
+    assert _job_fields(tmp_path) == (job_num, choices)
 
 
 def test_no_sidecar_reads_as_none(tmp_path):
     assert read_cell_status(tmp_path) is None
-    assert sidecar_job_fields(tmp_path) is None
+    assert _job_fields(tmp_path) is None
 
 
 def test_sidecar_job_fields_defers_to_a_newer_hydra_yaml(tmp_path):
@@ -153,16 +158,16 @@ def test_sidecar_job_fields_defers_to_a_newer_hydra_yaml(tmp_path):
         tmp_path, status="completed", combo={}, attempt=1, job_num=5, choices={}
     )
     hydra_yaml = tmp_path / "hydra.yaml"
-    assert sidecar_job_fields(tmp_path, hydra_yaml) == (5, {})  # no such file
+    assert _job_fields(tmp_path, hydra_yaml) == (5, {})  # no such file
 
     hydra_yaml.write_text("hydra:\n  job:\n    num: 0\n")
     t = (tmp_path / STATUS_FILE).stat().st_mtime_ns
     os.utime(hydra_yaml, ns=(t + 10**9, t + 10**9))
-    assert sidecar_job_fields(tmp_path, hydra_yaml) is None
+    assert _job_fields(tmp_path, hydra_yaml) is None
     os.utime(hydra_yaml, ns=(t, t))
-    assert sidecar_job_fields(tmp_path, hydra_yaml) == (5, {})
+    assert _job_fields(tmp_path, hydra_yaml) == (5, {})
     os.utime(hydra_yaml, ns=(t - 10**9, t - 10**9))
-    assert sidecar_job_fields(tmp_path, hydra_yaml) == (5, {})
+    assert _job_fields(tmp_path, hydra_yaml) == (5, {})
 
 
 @pytest.mark.parametrize(
@@ -178,11 +183,11 @@ def test_sidecar_job_fields_defers_to_a_newer_hydra_yaml(tmp_path):
     ids=["not-json", "not-utf8", "huge-int", "deep-nesting"],
 )
 def test_read_cell_status_treats_any_unreadable_file_as_corrupt(tmp_path, content):
-    """The MCP server lists directories it did not write; one planted or
-    damaged sidecar must not make the whole directory unqueryable."""
+    """A sweep dir may come from elsewhere; one planted or damaged sidecar
+    must not make the whole directory unreadable."""
     (tmp_path / STATUS_FILE).write_bytes(content)
     assert read_cell_status(tmp_path) is None
-    assert sidecar_job_fields(tmp_path) is None
+    assert _job_fields(tmp_path) is None
 
 
 def test_discover_last_ckpt_prefers_last_then_newest(tmp_path):

@@ -23,10 +23,11 @@ from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 import mushin
+from _sweep_files import split_error_file
 from mushin import _resume, multirun
 from mushin import workflows as _workflows
 from mushin._resume import read_cell_status
-from mushin._sweep_io import METRICS_FILE, combo_key, split_error_file
+from mushin._sweep_io import METRICS_FILE, combo_key
 from mushin.workflows import MultiRunMetricsWorkflow
 
 _SETTINGS = settings(

@@ -47,14 +47,11 @@ def test_the_guide_ships_as_ascii_markdown():
 
 
 def test_python_m_mushin_guide(capsys):
-    from mushin.__main__ import _version, guide_text, main
+    from mushin.__main__ import _version, main
 
     assert main(["guide"]) == 0
     out = capsys.readouterr().out
     assert out == f"<!-- mushin {_version()} -->\n" + _text()
-    # The MCP prompt and resource return guide_text(); it must be exactly what
-    # `python -m mushin guide` prints, so the two can never drift.
-    assert out == guide_text()
 
     assert main(["guide", "--path"]) == 0
     assert Path(capsys.readouterr().out.strip()).is_file()

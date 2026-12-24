@@ -147,22 +147,3 @@ def test_compare_rejects_unknown_test_or_correction_before_evaluating(kw):
     with pytest.raises(ValueError, match=f"unknown {next(iter(kw))} "):
         compare({"m": [_M()]}, data, task="classification", num_classes=3, **kw)
     assert called["n"] == 0  # no model was evaluated
-
-
-# --- MCP tolerant of wrong-type sidecar JSON --------------------------------
-def test_mcp_get_failures_tolerates_wrong_type_manifest(tmp_path):
-    from mushin.mcp.server import _get_failures
-
-    (tmp_path / "mushin_sweep_manifest.json").write_text("[1, 2, 3]")
-    out = _get_failures(tmp_path)  # must not raise
-    assert out["count"] == 0
-
-
-def test_mcp_get_provenance_tolerates_wrong_type_record(tmp_path):
-    from mushin.mcp.server import _get_provenance
-
-    d = tmp_path / "0"
-    d.mkdir()
-    (d / "mushin_provenance.json").write_text('"just a string"')
-    out = _get_provenance(tmp_path, include_config=True)  # must not raise
-    assert out["num_runs"] == 0

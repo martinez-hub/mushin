@@ -602,16 +602,13 @@ def test_every_reader_lists_a_cell_failed_in_a_claimed_dir_as_the_run_did(
     """The cells the run failed for finding their dir claimed hold no dir of
     their own: only the run's manifest says they failed, in the dir another
     cell holds. A reload lists each failed with the run's error and dir, as
-    the run did, and `show`, the export, `diff` and the MCP server's
-    `get_failures` list a failed row of it (no traceback: the dir's files
-    are the other cell's).
+    the run did, and `show`, the export and `diff` list a failed row of it.
 
     Regression: `show`, the export and `diff` listed no row of them (while
     `show`'s progress line counted them failed), and a reload counted them
     not run, in no dir."""
     import mushin.workflows as workflows
     from mushin import export
-    from mushin.mcp.server import _get_failures
 
     monkeypatch.setattr(workflows, "_refuse_cells_sharing_a_dir", lambda dirs: None)
     root = tmp_path / "s"
@@ -659,11 +656,6 @@ def test_every_reader_lists_a_cell_failed_in_a_claimed_dir_as_the_run_did(
         (0.2, 0),
         (0.2, 1),
     ]
-    served = _get_failures(root)["failures"]
-    assert [(f["combo"], f["dir"], f["error"]) for f in served] == [
-        (c, Path(d).name, e) for c, e, d in ran
-    ]
-    assert not any("traceback" in f for f in served)
 
 
 def test_a_job_writes_its_snapshot_again_as_hydra_wrote_it(tmp_path, monkeypatch):

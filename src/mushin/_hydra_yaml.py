@@ -3,8 +3,7 @@
 """A fast read of a Hydra job's ``.hydra/hydra.yaml`` that gives what
 ``OmegaConf.load`` gives.
 
-``load_from_dir`` and the MCP server need two fields from each job's
-hydra.yaml: the job number and the config-group choices. ``hydra_run_stamp``
+``load_from_dir`` needs two fields from each job's hydra.yaml: the job number and the config-group choices. ``hydra_run_stamp``
 reads a third, the run the job names (``hydra.job.mushin_run_id``). ``OmegaConf.load``
 parses the file with PyYAML's pure-Python loader and then builds a config from
 it, which was about 90% of a 1000-cell reload. Here libyaml parses the file,
@@ -474,7 +473,7 @@ def _omegaconf_would_create(tree: Any) -> bool:
 def _valid_interpolation(text: str) -> bool:
     """OmegaConf's syntax check on a string holding ``${``. Short strings are
     cached: the cells of a sweep repeat the same few, and a full grammar parse
-    is slow. Long ones are not, since the MCP server lives long."""
+    is slow. Long ones are not, so the cache holds little text."""
     if len(text) <= _CACHED_INTERPOLATION_LEN:
         return _valid_interpolation_cached(text)
     return _check_interpolation(text)

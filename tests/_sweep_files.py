@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MIT
 """Hand edits of a finished sweep's cell dirs that leave them as the cell's
 own writes would: a test that needs a metric value no task in it returns
-writes it with these; and a sweep made to look as an earlier mushin left
-it (`as_before_records`)."""
+writes it with these; a sweep made to look as an earlier mushin left it
+(`as_before_records`); and the two parts of a cell's error file
+(`split_error_file`)."""
 
 from __future__ import annotations
 
@@ -14,7 +15,23 @@ import time
 from pathlib import Path
 
 from mushin._resume import STATUS_FILE
-from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE, METRICS_FILE, _digest
+from mushin._sweep_io import (
+    _ERROR_RUN,
+    ERROR_FILE,
+    MANIFEST_FILE,
+    METRICS_FILE,
+    _digest,
+)
+
+
+def split_error_file(text: str) -> tuple[str | None, str]:
+    """``(run, error)`` of an `ERROR_FILE`'s text: the run its first line
+    names (`mushin._sweep_io.error_file_text`), and the error after it;
+    ``(None, text)`` for a file from before the line was written."""
+    first, sep, rest = text.partition("\n")
+    if sep and first.startswith(_ERROR_RUN):
+        return first[len(_ERROR_RUN) :].strip(), rest
+    return None, text
 
 
 def rewrite_metrics(cell_dir, text: str) -> None:

@@ -6649,7 +6649,7 @@ class _TaskRunner:
                     from ._sweep_io import ERROR_FILE, error_file_text
 
                     # Its first line names this run: a late job of another
-                    # run can write the file too (`split_error_file`).
+                    # run can write the file too (`error_file_text`).
                     Path(ERROR_FILE).write_text(
                         error_file_text(
                             getattr(self, "run_id", None), traceback.format_exc()
@@ -10994,8 +10994,8 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 f"{len(nested)} cell dir(s) of this sweep lie inside another "
                 f"cell's dir ({pairs}{', ...' if len(nested) > 3 else ''}). "
                 "This run's results hold them, but no reader of the sweep "
-                "looks inside a cell's dir: show, load_from_dir, a resume "
-                "and the MCP server read none of them. Give each cell a dir "
+                "looks inside a cell's dir: show, load_from_dir and a resume "
+                "read none of them. Give each cell a dir "
                 "no other cell's holds (under ${hydra:job.override_dirname}, "
                 "one swept value a path prefix of another, like data=/x and "
                 "data=/x/y, does this).",
@@ -11926,7 +11926,7 @@ class MultiRunMetricsWorkflow(BaseWorkflow):
                 # earlier run wrote over it. The manifest knows how it ended
                 # when this run wrote it, after Hydra's snapshot (an earlier
                 # run's would call the earlier cell completed): the rule the
-                # views and the MCP server take too (`run_failed_cell`).
+                # views take too (`run_failed_cell`).
                 verdict = run_failed_cell(*manifest, dir_, snapshot, key=job_key)
                 if verdict is not None:
                     failed.add(key)

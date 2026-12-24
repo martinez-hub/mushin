@@ -113,7 +113,6 @@ second login node. A local pass covers none of these markers; do not claim it do
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
 | `src/mushin/llm/` | `compare_scores` and `llm_judge` (`eval` extra). |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
-| `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra), which also serves the agent guide. Deprecated in 0.22 and removed in 0.23, with the extra. |
 | `src/hydra_plugins/mushin_submitit/` | The launchers `run()` uses in place of `submitit_slurm`/`submitit_local`: a cell that needs no job is settled in the driver, every job is waited on, and `cells_per_job` runs several cells in one job. Hydra imports this module in every Hydra app, so it imports nothing heavy and, without the `slurm` extra, defines nothing (CI's `core-only` job checks). |
 | `src/mushin/testing/` | Small Lightning modules and datasets the tests and a `HydraDDP` docstring example use. It ships in the wheel but is not public API. |
 | `.claude-plugin/`, `plugins/mushin/` | The Claude Code plugin marketplace and its one plugin, whose `guide` skill prints the installed agent guide (`tests/test_plugin.py`). The manifests set no `version`, which would keep installed copies from updating (`validate` warns of that). Nothing in CI runs Claude Code: after changing them, run `claude plugin validate plugins/mushin` and `claude plugin validate .` by hand. |
@@ -175,10 +174,10 @@ second login node. A local pass covers none of these markers; do not claim it do
   marker), and CI's `min-versions` job runs the suite at the floors
   (`make test-lowest` reproduces it in Docker; a PR runs a quick case of each
   test there, the nightly run every test). Avoid upper bounds: a ceiling
-  on a library propagates into every downstream resolution. Three caps
-  exist, `mcp < 3` (explained in `pyproject.toml`) and the docs group's
-  `mkdocs-material < 10` and `mkdocstrings[python] < 2`, which constrain only
-  the docs build. Ask the maintainer before adding or removing a cap.
+  on a library propagates into every downstream resolution. Two caps
+  exist, the docs group's `mkdocs-material < 10` and
+  `mkdocstrings[python] < 2`, which constrain only the docs build. Ask the
+  maintainer before adding or removing a cap.
 - **`uv.lock` is generated and must be current.** Change dependencies in
   `pyproject.toml`, run `uv lock`, and commit both; never edit the lockfile by
   hand. `make lock-check` (in CI's lint job) fails on a stale lock.
@@ -308,6 +307,4 @@ If you are writing code that *uses* mushin rather than changing it, run
 `python -m mushin guide` (mushin 0.16 or later), or read the docs index at
 <https://martinez-hub.github.io/mushin/llms.txt>. To inspect completed runs,
 call `mushin.show`, `mushin.best` and `mushin.diff`, or reload a sweep with
-`MultiRunMetricsWorkflow().load_from_dir`. The read-only `mushin-mcp` server
-([docs/guides/mcp.md](docs/guides/mcp.md)) is deprecated in 0.22 and removed
-in 0.23.
+`MultiRunMetricsWorkflow().load_from_dir`.

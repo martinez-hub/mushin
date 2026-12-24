@@ -316,21 +316,8 @@ def error_file_text(run_id: str | None, text: str) -> str:
     """What a run writes to a cell's `ERROR_FILE`: a first line naming the
     run (``run_id``; none for a runner from before runs were named), then
     ``text``. A late job of another run can write the file into a dir the
-    run took, so only the file's own word says whose error it holds
-    (`split_error_file`)."""
+    run took, so only the file's own word says whose error it holds."""
     return text if run_id is None else f"{_ERROR_RUN}{run_id}\n{text}"
-
-
-def split_error_file(text: str) -> tuple[str | None, str]:
-    """``(run, error)`` of an `ERROR_FILE`'s text: the run its first line
-    names (`error_file_text`), and the error after it; ``(None, text)`` for
-    a file from before the line was written."""
-    first, sep, rest = text.partition("\n")
-    if sep and first.startswith(_ERROR_RUN):
-        run = first[len(_ERROR_RUN) :].strip()
-        if run:
-            return run, rest
-    return None, text
 
 
 def decode_legacy(
@@ -661,8 +648,8 @@ def metrics_not_recorded(
     """Why the metrics file in ``cell_dir`` (``mushin_metrics.json``) is not
     the result of ``record``, the cell's status record there, or None when
     nothing says so. The one rule every reader of a cell's result takes
-    (`read_recorded_metrics`, `load_metrics`, the MCP server, a resume's
-    reuse), so none reads such a file as the cell's result:
+    (`read_recorded_metrics`, `load_metrics`, a resume's reuse), so none
+    reads such a file as the cell's result:
 
     - refused: a completed record names the file it wrote (its ``metrics``,
       the digest `write_metrics_sidecar` returned), and the file there is
@@ -1605,8 +1592,7 @@ def judge_record(
       a dir where an earlier run left one. A run after either changes
       neither file, so it cannot change whose cell the dir holds. A reader
       of the latest run's cells never takes such a dir when neither file
-      names ``latest_run`` (`latest_run_dirs` leaves it out); the MCP
-      server, which serves every run in a reused dir, does.
+      names ``latest_run`` (`latest_run_dirs` leaves it out).
 
     A snapshot that names no run (from before the stamp) says nothing, nor,
     beside one that names another run than ``latest_run``, does a record
@@ -1640,9 +1626,7 @@ def judge_record(
     return RecordJudgement(record, True, keyed)
 
 
-def job_override_texts(
-    snapshot_dir, within: Callable[[Path], bool] | None = None
-) -> tuple[list[str] | None, list]:
+def job_override_texts(snapshot_dir) -> tuple[list[str] | None, list]:
     """The overrides a job's Hydra snapshot (``snapshot_dir``, its
     ``<output_subdir>``) says it ran with, as written, and why not: its
     ``overrides.yaml``, else the same list in its ``hydra.yaml``
@@ -1652,11 +1636,10 @@ def job_override_texts(
     no record of which stands that a reload keys its cell by and the views
     list it by, so a dir whose snapshot cannot say names no cell in any.
 
-    A file is read only when it is a regular file, and, given ``within``
-    (the MCP server's ``--root``), only when ``within`` takes it: one that
-    is not, or that a symlink leads out of the root, is not read, as one
-    that cannot be. A ``snapshot_dir`` of None (``hydra.output_subdir=null``:
-    the job kept no snapshot) gives neither file."""
+    A file is read only when it is a regular file: one that is not is not
+    read, as one that cannot be. A ``snapshot_dir`` of None
+    (``hydra.output_subdir=null``: the job kept no snapshot) gives neither
+    file."""
     from hydra.errors import OverrideParseException
     from omegaconf import OmegaConf
 
@@ -1670,11 +1653,8 @@ def job_override_texts(
 
     def readable(path: Path) -> Path:
         # A FIFO would block the read forever and a device (/dev/zero) never
-        # end it; a file a symlink leads out of --root is not the server's to
-        # read, nor to quote in a warning.
+        # end it.
         # The reason first: a warning quotes only the start of an error.
-        if within is not None and not within(path):
-            raise OSError(f"outside the root it is read within: {str(path)!r}")
         if path.exists() and not path.is_file():
             raise OSError(f"not a regular file: {str(path)!r}")
         return path
@@ -1809,9 +1789,8 @@ def run_failed_cell(
     None when the run writes none) is there, for a dir with no record of
     that cell that stands (`judge_record`): its job died after Hydra's
     snapshot and before its first record, or a late job of an earlier run
-    wrote over its record. The one rule a reload, `show` and its siblings,
-    and the MCP server's ``get_failures`` take, so each lists the cell
-    failed, or none does.
+    wrote over its record. The one rule a reload and `show` and its
+    siblings take, so each lists the cell failed, or none does.
 
     ``(key, entry)`` of the ``manifest``'s entry (written at
     ``manifest_mtime``) when it is the one entry that names this dir
@@ -1855,8 +1834,8 @@ def read_without_record(
     key: str | None = None,
 ) -> Recordless | None:
     """The one reading of a cell dir with no status record that reads,
-    which a reload (`load_from_dir`), `show` and its siblings and the MCP
-    server's ``get_failures`` take, so they agree on it:
+    which a reload (`load_from_dir`) and `show` and its siblings take, so
+    they agree on it:
 
     - its run's manifest calls its cell failed (`run_failed_cell`): failed;
     - else, its Hydra ``snapshot`` names a run, which records every cell it
@@ -1892,7 +1871,7 @@ def read_without_record(
 
 
 def lost_records(
-    manifest: Manifest, run_id: Any, *, within=None, known: Container[str] = ()
+    manifest: Manifest, run_id: Any, *, known: Container[str] = ()
 ) -> list[tuple[str, str]]:
     """``(key, dir)`` of each cell the sweep ``manifest`` lists completed
     whose dir holds no status record of a cell that can be read (or is
@@ -1910,10 +1889,9 @@ def lost_records(
 
     Empty when the manifest names no run (a sweep from before runs were
     named, whose cells may have no record) or another than ``run_id``. A
-    record ``within`` fails (the MCP server's ``--root``) is not looked
-    for, nor is a cell in ``known``, the keys of the cells the caller has a
-    verdict of (read from a record elsewhere), whose records are not read
-    again."""
+    cell in ``known``, the keys of the cells the caller has a verdict of
+    (read from a record elsewhere), is not looked for: its record is not
+    read again."""
     from ._resume import STATUS_FILE, read_cell_status
 
     if not isinstance(run_id, str) or manifest.run_id != run_id:
@@ -1929,8 +1907,6 @@ def lost_records(
         ):
             continue
         record = Path(manifest.root) / where / STATUS_FILE
-        if within is not None and not within(record):
-            continue
         # A record that is there but does not read as a cell's (a dangling
         # link among them) is passed over by every reader as a missing one
         # is: it was dropped in silence, and still counted completed.
@@ -2036,13 +2012,12 @@ def latest_run_dirs(
     none to read), for a caller that has read it; else it is read here
     (`_read_multirun`): a file that is not there names no run, and one that
     cannot be read names none either, with a warning naming it. ``manifest``
-    is the sweep manifest (`Manifest`), for a caller that has read it, or
-    has not read it on purpose (the MCP server, where a symlink leads it out
-    of ``--root``: ``Manifest(root, [])``); else it is read here when it is
-    needed. Reads each dir's status record, its snapshot only when the
-    record does not settle it, and never a metrics file. A snapshot that
-    cannot be read for a job number leaves its dir's number unknown (kept),
-    with one warning naming every such snapshot and why."""
+    is the sweep manifest (`Manifest`), for a caller that has read it; else
+    it is read here when it is needed. Reads each dir's status record, its
+    snapshot only when the record does not settle it, and never a metrics
+    file. A snapshot that cannot be read for a job number leaves its dir's
+    number unknown (kept), with one warning naming every such snapshot and
+    why."""
     from ._resume import read_cell_status, snapshot_run_stamp
 
     root = Path(root)
@@ -2159,8 +2134,8 @@ def one_dir_per_cell(
     (`_newest_first`, the order a resume tries a cell's records in); the
     others are left out, with one warning naming them. Every reader of a
     sweep's cells takes its dirs through `latest_run_dirs`, which applies
-    this, so `show` and its siblings, a reload and the MCP server read the
-    same dir for a cell.
+    this, so `show` and its siblings and a reload read the same dir for a
+    cell.
 
     A dir with no record (a sweep from before records) holds no cell here
     and is kept, and so is one whose record does not stand for it
