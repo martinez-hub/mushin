@@ -61,6 +61,11 @@ jobs:
 
   deploy:
     needs: build
+    # Not the default condition, which wants every job before this one to have
+    # succeeded, `behind` included, though `build` went ahead without it: from
+    # #432 to 0.23 each push built the site, skipped its deployment and passed,
+    # and only the daily run published anything.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages
