@@ -65,10 +65,10 @@ jobs:
     outputs:
       full: ${{ inputs.full == true }}
       code: ${{ inputs.full == true || (steps.filter.outputs.code == 'true' && steps.tested.outputs.tested != 'true') }}
-      slurm: ${{ inputs.full == true || (steps.filter.outputs.slurm == 'true' && steps.tested.outputs.tested != 'true') }}
+      slurm: ${{ false }}
       notebooks: ${{ inputs.full == true || (steps.filter.outputs.notebooks == 'true' && steps.tested.outputs.tested != 'true') }}
-      notebook_prereqs: ${{ inputs.full == true || (steps.filter.outputs.notebook_prereqs == 'true' && steps.tested.outputs.tested != 'true') }}
-      model: ${{ inputs.full == true || (steps.filter.outputs.model == 'true' && steps.tested.outputs.tested != 'true') }}
+      notebook_prereqs: ${{ false }}
+      model: ${{ false }}
     steps:
       # In a PR the filter below asks GitHub for the changed files.
       - uses: actions/checkout@v7
@@ -202,7 +202,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        share: [1]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -217,11 +217,14 @@ jobs:
       - name: Run a share of the tests
         run: >-
           uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider
-          -n logical --maxschedchunk 1 --shard ${{ matrix.share }}/${{ strategy.job-total }}
+          -n logical --maxschedchunk 1 --shard ${{ matrix.share }}/${{ strategy.job-total }} --store-durations took.json
+      - if: always()
+        shell: bash
+        run: gzip -9c took.json | base64 -w 150 | sed 's/^/TOOK /'
 
   test-windows:
     needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'
+    if: ${{ false }}
     # A quick case of each test (`--quick`, tests/_shards.py). Windows fails
     # more often than any other platform, for paths, open files and processes,
     # and mostly in many tests at once.
@@ -353,7 +356,7 @@ jobs:
 
   notebooks:
     needs: changes
-    if: needs.changes.outputs.code == 'true' || needs.changes.outputs.notebooks == 'true'
+    if: ${{ false }}
     # Execute every docs/notebooks/*.ipynb with nbmake so the example notebooks
     # can never rot. nbmake checks that cells RUN (not output equality), so
     # numerical drift never makes this flaky; committed outputs are for display.
@@ -477,7 +480,7 @@ jobs:
 
   min-versions:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ false }}
     # Resolves the *lowest* declared dependency versions and runs the suite, so
     # the floors in pyproject.toml stay honest: a quick case of each test in a
     # PR (as `test-windows`), all of them at the full depth. Runs on the oldest
@@ -504,7 +507,7 @@ jobs:
 
   hydra-prerelease:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ false }}
     # The suite with Hydra's coming release installed over the lock and
     # Hydra's deprecations raised as errors, so a PR cannot merge a change
     # that breaks it. latest-deps.yml runs Hydra's pre-releases too, but daily

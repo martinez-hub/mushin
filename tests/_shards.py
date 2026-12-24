@@ -37,7 +37,7 @@ _TEST = re.compile(r"^\s*(?:async )?def (test_\w+)", re.MULTILINE)
 
 #: Seconds from which a test is listed on its own; the others of its file, the
 #: quick ones, are listed as one total, under the name "".
-LISTED = 0.4
+LISTED = 0.2
 #: A file longer than this is dealt out in pieces of about this length.
 PIECE = 60.0
 #: What a file that has no durations yet is taken to need.
