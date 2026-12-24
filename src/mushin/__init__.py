@@ -75,32 +75,6 @@ _LAZY_BENCHMARK = frozenset(
     }
 )
 
-# The battery factories, which also sat on this namespace until 0.22, live in
-# `mushin.benchmark` alone from 0.23. Until then each name here still resolves
-# to it, with a DeprecationWarning on every access: never cached in globals(),
-# so a later access warns too, and kept out of __all__, so help(mushin), dir()
-# and a star-import do not read it and warn.
-_MOVED_TO_BENCHMARK = frozenset(
-    {
-        "audio_battery",
-        "classification_battery",
-        "detection_battery",
-        "image_quality_battery",
-        "regression_battery",
-        "retrieval_battery",
-        "segmentation_battery",
-    }
-)
-# Of those, the batteries `mushin.benchmark` deprecates too (0.22, gone in 0.23).
-_GOING_FROM_BENCHMARK = frozenset(
-    {
-        "audio_battery",
-        "detection_battery",
-        "image_quality_battery",
-        "retrieval_battery",
-    }
-)
-
 if TYPE_CHECKING:  # help static analysers/IDEs see the lazy names
     from . import llm
     from .benchmark import (
@@ -131,21 +105,6 @@ def __getattr__(name: str):
         value = getattr(importlib.import_module("mushin.benchmark"), name)
         globals()[name] = value  # cache so later lookups skip __getattr__
         return value
-    if name in _MOVED_TO_BENCHMARK:
-        from ._zen import _warn_from_caller
-
-        if name in _GOING_FROM_BENCHMARK:
-            instead = (
-                f", as will mushin.benchmark.{name}: build the torchmetrics "
-                "metrics you want into a mushin.benchmark.Task instead."
-            )
-        else:
-            instead = f": use mushin.benchmark.{name}."
-        _warn_from_caller(
-            f"mushin.{name} is deprecated and will be removed in mushin 0.23" + instead,
-            DeprecationWarning,
-        )
-        return getattr(importlib.import_module("mushin.benchmark"), name)
     if name in _LAZY_LIGHTNING:
         value = getattr(importlib.import_module("mushin.lightning"), name)
         globals()[name] = value  # cache so later lookups skip __getattr__

@@ -15,8 +15,8 @@ def test_public_task_api_exports():
     for name in ["Task", "register_task", "get_task", "list_tasks"]:
         assert name in mushin.__all__, f"{name} missing from mushin.__all__"
         assert name in benchmark.__all__, f"{name} missing from benchmark.__all__"
-    # The batteries live in mushin.benchmark alone; the top-level names that
-    # still resolve until 0.23 are tested in tests/test_deprecations.py.
+    # The batteries live in mushin.benchmark alone, not on mushin itself
+    # (deprecated there in 0.22, then removed).
     for name in [
         "classification_battery",
         "segmentation_battery",
@@ -26,6 +26,7 @@ def test_public_task_api_exports():
         "image_quality_battery",
         "audio_battery",
     ]:
+        assert not hasattr(mushin, name), f"mushin.{name} still resolves"
         assert name not in mushin.__all__, f"{name} still in mushin.__all__"
         assert name in benchmark.__all__, f"{name} missing from benchmark.__all__"
     assert callable(benchmark.classification_battery)

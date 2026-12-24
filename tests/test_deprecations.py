@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 """What 0.22 deprecates warns where it is used, says what to use instead, and
 keeps working until 0.23 removes it: the detection, image quality, audio and
-retrieval batteries (with their built-in tasks), the battery names on the
-top-level namespace, the MCP server, `Study`, and `mushin.llm.compare_llms`
-with the aliases that type its arguments.
+retrieval batteries (with their built-in tasks), the MCP server, `Study`, and
+`mushin.llm.compare_llms` with the aliases that type its arguments.
 
 Each warning is a DeprecationWarning attributed to the caller's own line,
 which Python shows by default in a script or notebook."""
@@ -33,42 +32,7 @@ def _ours(record) -> list[warnings.WarningMessage]:
     return [w for w in record if REMOVAL in str(w.message)]
 
 
-# --- the battery names on the top-level namespace -----------------------------
-
-
-@pytest.mark.parametrize("task", [*KEPT, *GOING])
-def test_a_battery_name_on_mushin_still_resolves_with_a_warning(task):
-    import mushin
-    import mushin.benchmark
-
-    name = f"{task}_battery"
-    with pytest.warns(
-        DeprecationWarning, match=rf"^mushin\.{name} is deprecated"
-    ) as rec:
-        value = getattr(mushin, name)
-    assert value is getattr(mushin.benchmark, name)
-    assert rec[0].filename == __file__
-    if task in GOING:  # its new home goes too: say what to do instead
-        assert f"as will mushin.benchmark.{name}" in str(rec[0].message)
-        assert "mushin.benchmark.Task" in str(rec[0].message)
-    else:
-        assert str(rec[0].message).endswith(f"use mushin.benchmark.{name}.")
-    # Not cached, so the next access warns too, and not listed, so help(),
-    # dir() and a star-import never read it.
-    assert name not in vars(mushin)
-    with pytest.warns(DeprecationWarning, match=rf"^mushin\.{name} is deprecated"):
-        getattr(mushin, name)
-    assert name not in mushin.__all__
-    assert name not in dir(mushin)
-
-
-def test_from_mushin_import_a_battery_name_warns():
-    namespace: dict = {}
-    with pytest.warns(DeprecationWarning, match=r"^mushin\.regression_battery"):
-        exec("from mushin import regression_battery", namespace)
-    import mushin.benchmark
-
-    assert namespace["regression_battery"] is mushin.benchmark.regression_battery
+# --- the top-level namespace --------------------------------------------------
 
 
 def test_reading_the_namespace_whole_says_nothing_deprecated():
