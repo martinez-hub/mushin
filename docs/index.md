@@ -53,7 +53,6 @@ scores them: the two pillars above, joined, in a few lines
 ## Quick example
 
 ```python
-import torch as tr
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -61,8 +60,7 @@ from mushin.workflows import MultiRunMetricsWorkflow
 class LRSweep(MultiRunMetricsWorkflow):
     @staticmethod
     def task(lr: float, seed: int) -> dict:
-        tr.manual_seed(seed)
-        # ... train a model, then evaluate it ...
+        # ... seed, train a model, then evaluate it ...
         acc = ...  # your validation accuracy
         return dict(accuracy=acc)
 

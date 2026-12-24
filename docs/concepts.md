@@ -56,7 +56,8 @@ For a complete, runnable version see
 **Some convenience and evaluation tools are PyTorch/Lightning-specific.** These
 assume torch models and won't apply to a scikit-learn estimator:
 
-- `HydraDDP` and `MetricsCallback`: Lightning strategy/callback.
+- `HydraDDP` and `MetricsCallback`: Lightning strategy/callback, from the
+  [`lightning` extra](install.md#optional-extras).
 - `compare` and the batteries (`classification`, `segmentation`,
   `regression`) take `torch.nn.Module` models and score them with
   `torchmetrics`.

@@ -140,7 +140,7 @@ jobs:
               - '.github/workflows/ci.yml'
             notebooks:
               - 'docs/notebooks/**'
-            # `notebook-prereqs` builds one venv per distinct install line (each
+            # `notebook-prereqs` builds one venv per distinct install line (most
             # pulling torch), so it is too slow to run on every code change. It
             # only verifies "what a notebook declares covers what it imports",
             # which can change in four places: the notebooks, the extras they
@@ -162,7 +162,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     env:
-      # The tools alone, without the project: its torch takes a minute.
+      # The tools alone, without the project and its dependencies.
       UV_NO_SYNC: "1"
     steps:
       - uses: actions/checkout@v7
@@ -307,14 +307,16 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: false
-      - name: Clean-env install (inspect-ai + eval extra) and run the adapter tests
+      - name: Clean-env install (inspect-ai) and run the adapter tests
+        # The adapter needs only the eval extra; tests/conftest.py stops a run
+        # without the lightning one.
         # `shell: bash` runs the block with pipefail, so the pipeline below
         # fails when pytest does, not only when tee does.
         shell: bash
         run: |
           uv venv /tmp/inspect
           uv pip install --python /tmp/inspect/bin/python \
-            inspect-ai pytest hypothesis matplotlib ".[eval]"
+            inspect-ai pytest hypothesis matplotlib ".[eval,lightning]"
           # These must RUN: fail on any failure (pipefail keeps pytest's status
           # through tee) and on any skip.
           /tmp/inspect/bin/python -m pytest tests/test_examples_inspect_ai.py \
@@ -666,11 +668,10 @@ jobs:
   core-only:
     needs: lint
     if: ${{ !cancelled() }}
-    # Guards the eval-extra split: a core install (NO extras) must import, run a
-    # real sweep, and give a clear install hint when the eval layer is accessed.
+    # Guards the core/extras split: a core install (NO extras) must bring none
+    # of the extras' packages, import, run a real sweep, and give a clear
+    # install hint for each name that needs an extra.
     runs-on: ubuntu-latest
-    env:
-      UV_TORCH_BACKEND: cpu   # as scripts/ci_env.sh, which says why
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -681,11 +682,15 @@ jobs:
           uv venv /tmp/core
           uv pip install --python /tmp/core/bin/python .
           /tmp/core/bin/python - <<'PY'
+          import importlib.util
+
           import mushin
 
-          # 1. Core import must not pull torchmetrics/scipy.
-          import sys
-          assert "torchmetrics" not in sys.modules, "core import pulled torchmetrics"
+          # 1. The core brings none of the extras' packages, itself or through
+          #    a dependency. torch alone is most of a gigabyte.
+          extras = "torch pytorch_lightning hydra_zen torchmetrics scipy".split()
+          found = [name for name in extras if importlib.util.find_spec(name)]
+          assert not found, f"the core install brought {found}"
 
           # 2. A real sweep -> dataset works with the core install alone.
           @mushin.sweep
@@ -695,21 +700,24 @@ jobs:
           ds = experiment.run(x=mushin.multirun([1, 2, 3]))
           assert ds.sizes == {"x": 3} and float(ds["y"].sel(x=2)) == 4.0
 
-          # 3. Accessing the (lazy) eval layer gives an actionable install hint.
-          for name in ("compare", "benchmark", "llm"):
+          # 3. Accessing a (lazy) name that needs an extra gives an actionable
+          #    install hint, and no such name is advertised.
+          needs = {name: "eval" for name in ("compare", "benchmark", "llm")}
+          needs |= {name: "lightning" for name in mushin._LAZY_LIGHTNING}
+          for name, extra in needs.items():
+              assert name not in mushin.__all__, name
               try:
                   getattr(mushin, name)
                   raise SystemExit(f"expected ImportError accessing mushin.{name}")
               except ImportError as e:
-                  assert "mushin-py[eval]" in str(e), f"unhelpful error for {name}: {e}"
+                  assert f"mushin-py[{extra}]" in str(e), f"unhelpful error for {name}: {e}"
 
           # 4. help(mushin) renders on a core install and points to the agent
-          #    guide; star-import and getmembers work without the eval extra.
+          #    guide; star-import and getmembers work without the extras.
           import inspect
           import pydoc
 
           assert "python -m mushin guide" in pydoc.render_doc(mushin)
-          assert "compare" not in mushin.__all__
           inspect.getmembers(mushin)
           exec("from mushin import *", {})
           print("core-only smoke test passed")
@@ -727,42 +735,6 @@ jobs:
 
           names = {c.__name__ for c in Plugins.instance().discover(Launcher)}
           assert names == {"BasicLauncher"}, names
-          PY
-      # Last, since it changes the install: the core as the next release
-      # installs it, once torch and Lightning have left it for the
-      # `lightning` extra. It must import and sweep without them, and each
-      # name that needs them must say which extra to install.
-      - name: Without torch and Lightning, the core sweeps and names the extra
-        run: |
-          uv pip uninstall --python /tmp/core/bin/python torch pytorch-lightning lightning-utilities torchmetrics
-          /tmp/core/bin/python - <<'PY'
-          import inspect
-          import pydoc
-          import sys
-
-          import mushin
-
-          assert "torch" not in sys.modules, "core import pulled torch"
-
-          @mushin.sweep
-          def experiment(x):
-              return dict(y=float(x) * 2)
-
-          ds = experiment.run(x=mushin.multirun([1, 2, 3]))
-          assert ds.sizes == {"x": 3} and float(ds["y"].sel(x=2)) == 4.0
-
-          for name in sorted(mushin._LAZY_LIGHTNING):
-              assert name not in mushin.__all__, name
-              try:
-                  getattr(mushin, name)
-                  raise SystemExit(f"expected ImportError accessing mushin.{name}")
-              except ImportError as e:
-                  assert "mushin-py[lightning]" in str(e), f"unhelpful error for {name}: {e}"
-
-          assert "python -m mushin guide" in pydoc.render_doc(mushin)
-          inspect.getmembers(mushin)
-          exec("from mushin import *", {})
-          print("torch-free core smoke test passed")
           PY
 
   slurm-cluster:

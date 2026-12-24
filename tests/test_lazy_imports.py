@@ -38,11 +38,9 @@ def test_import_mushin_does_not_load_pytorch_lightning():
 
 
 def test_import_mushin_does_not_load_eval_dependencies():
-    # scipy comes only from the `eval` extra, so a core install does not have
-    # it: an eager import anywhere on the `import mushin` path turns the core
-    # install's first line into a ModuleNotFoundError. torchmetrics does reach a
-    # core install (pytorch-lightning depends on it), so for it this guards
-    # import time, like the Lightning check above.
+    # Both come only from the extras, so a core install has neither: an eager
+    # import anywhere on the `import mushin` path turns the core install's
+    # first line into a ModuleNotFoundError.
     out = _fresh_import_probe(
         "import sys, mushin;"
         "print('torchmetrics' in sys.modules, 'scipy' in sys.modules)"
@@ -51,8 +49,8 @@ def test_import_mushin_does_not_load_eval_dependencies():
 
 
 def test_import_mushin_does_not_load_hydra_zen():
-    # mushin has its own `zen`, markers and launch, and hydra-zen leaves its
-    # dependencies in the next release: a sweep must not need it, and
+    # mushin has its own `zen`, markers and launch, and hydra-zen is only the
+    # `zen` extra: a sweep must not need it, and
     # `import hydra_zen` patches Hydra and OmegaConf for the whole process.
     out = _fresh_import_probe("import sys, mushin; print('hydra_zen' in sys.modules)")
     assert out == "False"
@@ -119,12 +117,11 @@ def test_the_hydra_zen_import_scan_finds_one():
     assert lines == [1, 6, 10]
 
 
-# torch and PyTorch Lightning are the `lightning` extra's, core dependencies
-# for this release only: a module that imports them when it is imported fails
-# to import on an install without the extra. Only these subpackages may, and
+# torch and PyTorch Lightning are the `lightning` extra's: a module that
+# imports them when it is imported fails to import on a core install. Only these subpackages may, and
 # each checks for the extra first and names it (`_extras.require_lightning`),
 # or is reached only through one that does (`benchmark` and `llm` need the
-# `eval` extra, whose torchmetrics brings torch).
+# `eval` extra, which has torch).
 _TORCH_PACKAGES = frozenset({"torch", "pytorch_lightning", "lightning"})
 _MAY_IMPORT_TORCH = (
     "mushin/lightning/",

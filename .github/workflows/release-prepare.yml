@@ -52,7 +52,7 @@ jobs:
           enable-cache: false
 
       # towncrier comes from the dev group, at the version uv.lock pins.
-      # --only-group installs that group without mushin and its torch stack.
+      # --only-group installs that group without mushin and its dependencies.
       - name: Install the dev tools
         run: uv sync --only-group dev --frozen
 

@@ -54,7 +54,8 @@ class directly (shown next).
 
 For advanced control (custom `pre_task`, `jobs_post_process`), subclass
 `MultiRunMetricsWorkflow` and implement a static `task` method. This is exactly
-what `@mushin.sweep` builds for you:
+what `@mushin.sweep` builds for you. The example trains a small torch model, and
+mushin's core does not install torch: `pip install "mushin-py[lightning]"` does.
 
 ```python
 import torch as tr
@@ -151,7 +152,7 @@ plt.savefig("sweep_accuracy.png", dpi=120, bbox_inches="tight")
 ## Run the full example
 
 ```bash
-uv run python examples/sweep_to_dataset.py
+uv run --extra lightning python examples/sweep_to_dataset.py
 ```
 
 ## Next steps

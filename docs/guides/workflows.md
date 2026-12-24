@@ -637,7 +637,7 @@ best = study.best_params  # e.g. {"lr": 3.1e-4, "weight_decay": 4e-3}
 them over *seeds* for the reproducible, labeled dataset and the statistics you
 report. Because each candidate couples several values (`lr` + `weight_decay`),
 express the candidates as a [config group](#sweep-axis-support-and-limits) so one
-axis selects a whole config:
+axis selects a whole config (built here with hydra-zen, the `zen` extra):
 
 ```python
 from hydra.core.config_store import ConfigStore
@@ -710,7 +710,8 @@ workers.
 ### Two axes of parallelism: launchers vs. `HydraDDP`
 
 A launcher and [`HydraDDP`](../reference/lightning.md) parallelize different
-things:
+things. The second needs the `lightning` extra
+(`pip install "mushin-py[lightning]"`):
 
 | | Parallelizes | What it is | Where it goes |
 |---|---|---|---|
@@ -782,8 +783,8 @@ subclasses ...` on `hydra-core >= 1.3.6`, which hardened `instantiate` so a
 callable target may no longer return a subclass of `functools.partial`.
 hydra-zen returned one exactly when those two options were combined.
 
-**Resolved in hydra-zen 0.17.0.** mushin requires 0.17.1 or later, with
-`hydra-core >= 1.3.7`, so a supported install cannot hit it. Nothing in mushin
+**Resolved in hydra-zen 0.17.0.** mushin's `zen` extra requires 0.17.1 or
+later, and mushin `hydra-core >= 1.3.7`, so an install with it cannot hit it. Nothing in mushin
 uses `zen_wrappers` either way. If you see that error, check whether something
 else in your environment pins hydra-zen below 0.17. A hydra-core pinned to
 1.3.6 exactly is its own trap: hydra-zen 0.17.0 cannot instantiate a config
@@ -806,7 +807,7 @@ carrying a callable there, which is why the floor is 1.3.7.
 
 ## hydra-zen
 
-mushin no longer imports hydra-zen. `run()` launches each sweep through
+mushin does not import hydra-zen. `run()` launches each sweep through
 Hydra itself, and the pieces it took from hydra-zen are mushin's own, each
 behaving as hydra-zen's did: the wrapper `run()` applies to `task` and
 `pre_task` by default (`zen`), the `multirun` and `hydra_list` markers, and
@@ -828,16 +829,15 @@ the methods of OmegaConf's `DictConfig` (`items`, `keys`, `values`, `get`,
 `zen` reads each field by key, where hydra-zen's reads it by attribute,
 which finds the method first and hands the task that method.
 
-hydra-zen is still installed with mushin in this release, for the configs
-you build with it (`builds`, `make_config`, as this site's examples do). The
-next release makes it the `zen` extra. If your code imports hydra-zen,
-prepare by depending on it yourself, or on the extra:
+Since 0.23, mushin does not install hydra-zen either. If your code builds
+configs with it (`builds`, `make_config`, as some of this site's examples
+do), depend on it yourself, or on the `zen` extra:
 
 ```bash
 pip install "mushin-py[zen]"
 ```
 
-Code written against hydra-zen's pieces keeps working in this release:
+Code written against hydra-zen's pieces keeps working:
 
 - `run()` takes hydra-zen's `multirun` and `hydra_list` as mushin's, with a
   `DeprecationWarning`. Pass `mushin.multirun` and `mushin.hydra_list`.

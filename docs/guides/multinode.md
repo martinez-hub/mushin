@@ -42,9 +42,10 @@ slurm = submitit_slurm_config(
 )
 ```
 
-Hand the dict straight to `run()` (install the plugin first:
-`pip install "mushin-py[slurm]"`): no hand-rolled `hydra.launcher.*`
-overrides:
+Hand the dict straight to `run()` (install the plugin first, with Lightning
+and the hydra-zen that this page builds its configs with:
+`pip install "mushin-py[slurm,lightning,zen]"`): no hand-rolled
+`hydra.launcher.*` overrides:
 
 ```python
 wf.run(
@@ -186,7 +187,7 @@ with the world-size error. That covers the multi-node launch, but not what a
 GPU cluster adds (NCCL, several GPUs per node, the site's network and
 filesystem). To check a real multi-node run on your cluster, by hand:
 
-1. `pip install "mushin-py[slurm]"` on the cluster.
+1. `pip install "mushin-py[slurm,lightning,zen]"` on the cluster.
 2. Build the launcher config with `submitit_slurm_config(nodes=2, gpus_per_node=<G>, partition=<P>, account=<A>)`.
 3. Configure the Trainer with `devices=<G>`, `num_nodes=2`, `strategy=builds(HydraDDP)`.
 4. Launch your hydra-zen workflow with `hydra/launcher=submitit_slurm` and `--multirun`.

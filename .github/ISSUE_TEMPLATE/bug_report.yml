@@ -27,7 +27,7 @@ body:
     id: env
     attributes:
       label: Environment
-      description: "Output of: `uv run python -c \"import sys, torch, numpy, pytorch_lightning as pl, hydra_zen; print(sys.version); print('torch', torch.__version__); print('numpy', numpy.__version__); print('lightning', pl.__version__); print('hydra-zen', hydra_zen.__version__)\"`"
+      description: "Output of `python --version` and of `pip list` (or `uv pip list`), run in the environment that shows the problem."
       render: shell
     validations:
       required: true

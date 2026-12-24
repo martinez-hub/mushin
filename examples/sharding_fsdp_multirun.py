@@ -3,6 +3,7 @@
 """FSDP under Hydra multirun via HydraFSDP (requires >=2 GPUs; not run in CI).
 
 Run a 2-job sweep:
+  pip install "mushin-py[lightning,zen]"
   python examples/sharding_fsdp_multirun.py --multirun +run=a,b
 
 Each Hydra job saves its config.yaml; HydraFSDP re-execs the other ranks against
