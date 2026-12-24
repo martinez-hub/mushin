@@ -14,6 +14,7 @@ runs as a process of its own.
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import torch
@@ -204,12 +205,28 @@ class EndsUncleanAfterTheStage(Callback):
     meanwhile spends ``rank0_delay`` seconds in its own ``on_fit_end`` (a
     logger's upload, say), longer than Lightning's observer takes to poll.
     Every rank records that its ``on_fit_end`` ran
-    (``fit_end_rank{rank}.done``)."""
+    (``fit_end_rank{rank}.done``). In that cell rank 0 waits
+    ``exit_timeout`` seconds, if given, for a rank to exit before it kills
+    it, instead of `_RANK_EXIT_TIMEOUT` (which the test puts back)."""
 
-    def __init__(self, seed: int, failing_seed: int, how: str, rank0_delay: float):
+    def __init__(
+        self,
+        seed: int,
+        failing_seed: int,
+        how: str,
+        rank0_delay: float,
+        exit_timeout: float | None = None,
+    ):
         self.failing = seed == failing_seed
         self.how = how
         self.rank0_delay = rank0_delay
+        self.exit_timeout = exit_timeout
+
+    def on_fit_start(self, trainer, pl_module):
+        import mushin.lightning.launchers as L
+
+        if trainer.global_rank == 0 and self.exit_timeout is not None:
+            L._RANK_EXIT_TIMEOUT = self.exit_timeout if self.failing else 60.0
 
     def on_fit_end(self, trainer, pl_module):
         if self.failing and trainer.global_rank == 1:
@@ -229,10 +246,25 @@ class EndsUncleanAfterTheStage(Callback):
 class Rank0LagsAtStageEnd(Callback):
     """Rank 0 spends ``lag`` seconds in its own ``on_predict_end``
     (rank-zero-only work: an evaluation, an upload) after the other ranks
-    have ended their stage."""
+    have ended their stage. Before that, once the process group has formed,
+    every rank's `timeout` (the group's, and the strategy's, which mushin
+    reads) becomes ``timeout`` seconds: the one the strategy is made with
+    also bounds the group's rendezvous, which waits for a rank to start, so
+    a lag past that one would take minutes."""
 
-    def __init__(self, lag: float):
+    def __init__(self, lag: float, timeout: float):
         self.lag = lag
+        self.timeout = timeout
+
+    def on_predict_start(self, trainer, pl_module):
+        import torch.distributed as dist
+        from torch.distributed import distributed_c10d as c10d
+
+        shorter = timedelta(seconds=self.timeout)
+        # Newer torch has it public, and warns of the private one.
+        set_timeout = getattr(dist, "set_timeout", None) or c10d._set_pg_timeout
+        set_timeout(shorter)
+        trainer.strategy._timeout = shorter
 
     def on_predict_end(self, trainer, pl_module):
         if trainer.global_rank == 0:
@@ -315,6 +347,14 @@ class FailsToBuildInChild(SimpleLightningModule):
 
         if CHILD_RANK_ENV in os.environ:
             raise FileNotFoundError("weights.pt, relative to the child's dir")
+
+
+def timeout_of_the_cell(seed: int, short: float, long: float) -> timedelta:
+    """The strategy's `timeout` in a cell of a sweep over ``seed``: ``short``
+    seconds in cell 0, whose group never forms, so that rank 0 waits all of
+    it whatever it is, and ``long`` in every other, whose group must form
+    within it."""
+    return timedelta(seconds=short if seed == 0 else long)
 
 
 def module_cell_0s_child_cannot_import(seed: int) -> SimpleLightningModule:

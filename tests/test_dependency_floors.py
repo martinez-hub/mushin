@@ -56,16 +56,20 @@ def _makefile_recipe(target: str) -> str:
     return re.sub(r"\\\n\s*", " ", match.group(1))
 
 
-def _floor_sync_ci() -> str:
-    """The min-versions job's resolving command."""
+def _floor_job() -> tuple[str, str]:
+    """The min-versions job's two commands: one installs, one runs the suite."""
     runs = [step.get("run", "") for step in _ci()["jobs"]["min-versions"]["steps"]]
-    syncs = [run for run in runs if "--resolution lowest-direct" in run]
-    assert len(syncs) == 1, runs
-    return syncs[0]
+    install, suite = filter(None, runs)
+    return install, " ".join(suite.split())
 
 
-def _extras_of(command: str) -> set[str]:
-    return set(re.findall(r"--extra (\S+)", command))
+def _floor_install() -> str:
+    """How scripts/ci_env.sh installs the floors: its one command that takes
+    the resolution it was asked for."""
+    script = (ROOT / "scripts" / "ci_env.sh").read_text(encoding="utf-8")
+    joined = re.sub(r"\\\n\s*", " ", script)
+    [command] = [ln for ln in joined.splitlines() if '--resolution "$resolution"' in ln]
+    return command
 
 
 def _names(requirements: list[str]) -> set[str]:
@@ -88,7 +92,11 @@ def test_the_floor_job_installs_every_floor():
     as a core dependency, through the dev group, or because the job installs
     that extra."""
     project = _pyproject()["project"]
-    installed_extras = _extras_of(_floor_sync_ci())
+    assert _floor_job()[0] == "bash scripts/ci_env.sh 3.11 lowest-direct"
+    command = _floor_install()
+    assert "--group dev " in command
+    [extras] = re.findall(r'--editable "\.\[([\w,]+)\]"', command)
+    installed_extras = set(extras.split(","))
     assert installed_extras <= set(project["optional-dependencies"]), installed_extras
     covered = _names(project["dependencies"]) | _names(
         _pyproject()["dependency-groups"]["dev"]
@@ -102,30 +110,21 @@ def test_the_floor_job_installs_every_floor():
         if canonicalize_name(Requirement(req).name) not in covered | {own}
     }
     assert not untested, (
-        "floors no CI job tests (add the extra to min-versions' `uv sync` in "
-        f"ci.yml and to the Makefile's test-lowest): {sorted(untested)}"
+        "floors no CI job tests (add the extra to the floors' install in "
+        f"scripts/ci_env.sh): {sorted(untested)}"
     )
 
 
-def test_make_test_lowest_matches_the_floor_job():
-    """`make test-lowest` is how the floor job is reproduced locally."""
-    recipe = _makefile_recipe("test-lowest")
-    syncs = re.findall(r"uv sync [^&\"]*--resolution lowest-direct[^&\"]*", recipe)
-    assert len(syncs) == 1, recipe
-    assert _extras_of(syncs[0]) == _extras_of(_floor_sync_ci())
-
-
-def test_make_test_lowest_runs_the_suite_as_the_floor_job_does():
-    """The floor job runs the suite on one xdist worker per logical CPU, as
-    the test matrix's fixed-order legs do, and `make test-lowest` runs the
-    same command."""
-    [suite] = [
-        step["run"]
-        for step in _ci()["jobs"]["min-versions"]["steps"]
-        if step.get("name") == "Run tests"
-    ]
+def test_make_test_lowest_does_what_the_floor_job_does():
+    """`make test-lowest` is how the floor job is reproduced locally: the same
+    install, and the suite as the job runs it at its full depth (a PR's run
+    adds `--quick`)."""
+    install, suite = _floor_job()
+    suite, _, depth = suite.partition(" ${{ ")
     assert suite.endswith(" -n logical")
-    assert f'&& {suite}"' in _makefile_recipe("test-lowest")
+    assert depth == "needs.changes.outputs.full != 'true' && '--quick' || '' }}"
+    recipe = " ".join(_makefile_recipe("test-lowest").split())
+    assert f'&& {install} && {suite}"' in recipe
 
 
 def test_the_floor_job_installs_nothing_beyond_the_resolution():
@@ -133,9 +132,12 @@ def test_the_floor_job_installs_nothing_beyond_the_resolution():
     once was) makes the job test an environment no user at the floors has,
     and hides the breakage it would show them. A floor that needs another
     package is raised instead."""
-    runs = [step.get("run", "") for step in _ci()["jobs"]["min-versions"]["steps"]]
-    for command in [*runs, _makefile_recipe("test-lowest")]:
+    for command in [*_floor_job(), _makefile_recipe("test-lowest")]:
         assert not re.search(r"\bpip install\b", command), command
+    script = (ROOT / "scripts" / "ci_env.sh").read_text(encoding="utf-8")
+    floors = script[script.index("\nelse\n") : script.index("\nfi\n")]
+    after = script[script.index("\nfi\n") :]
+    assert floors.count("pip install") == 1 and "pip install" not in after
 
 
 @pytest.mark.parametrize("where", sorted(_all_requirements()))

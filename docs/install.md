@@ -88,5 +88,6 @@ A few notes:
   an older one from source, and without libyaml's headers that build has no
   C parser, so mushin reads each run's `hydra.yaml` through OmegaConf
   instead (the same results, more slowly when you reload a large sweep).
-- These floors are enforced by the `min-versions` CI job, which runs the test
-  suite at them (Python 3.11 on Linux) on every pull request that changes code.
+- These floors are enforced by the `min-versions` CI job, which tests at them
+  (Python 3.11 on Linux): a quick case of each test on every pull request that
+  changes code, and the whole suite every night.

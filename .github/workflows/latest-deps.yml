@@ -5,8 +5,8 @@ name: Latest dependencies
 # HIGHEST, ignoring uv.lock, so a breaking upstream release is found here rather
 # than on a user's machine.
 #
-# Why this is needed even though Dependabot bumps the lock weekly and CI runs the
-# full matrix on that PR: between an upstream release and our next Dependabot run,
+# Why this is needed even though Dependabot bumps the lock weekly and CI tests
+# that PR: between an upstream release and our next Dependabot run,
 # `pip install mushin-py` resolves to versions nothing has tested. hydra-core
 # 1.3.6 is the motivating case — it shipped a behaviour change in a PATCH release
 # (instantiate now rejects functools.partial subclasses), so no upper bound at
@@ -23,7 +23,7 @@ name: Latest dependencies
 # and a Hydra minor release has changed them: 1.4.0rc3 broke 26 tests here,
 # none of which a release-only job could see until 1.4.0 shipped to users. It
 # files its own issue, so a pre-release failure never hides a release one.
-# CI's `hydra-prerelease` job runs the suite on every PR against one of these
+# CI's `hydra-prerelease` job tests every PR against one of these
 # pre-releases, pinned in its `HYDRA_PRERELEASE` env; this entry chases the
 # newest, so a new pre-release that breaks mushin files an issue here rather
 # than turning every PR red. Moving CI's pin to it is a PR of its own.

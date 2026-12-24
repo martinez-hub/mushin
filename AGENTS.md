@@ -47,17 +47,29 @@ uv run --extra eval --extra lightning pytest tests/test_show.py -k mid_sweep \
     --hypothesis-profile fast -p no:cacheprovider
 ```
 
-CI runs the suite on one pytest-xdist worker per logical CPU (`-n logical`;
-add it locally to match), except in one Linux leg that runs it serially in an
-order shuffled within each module (pytest-random-order, seeded from the
-commit). GitHub's macOS runners are scarce, so a PR runs macOS only on the
-newest Python and a push to `main` not at all; `.github/workflows/macos.yml`
-runs it there on the oldest once a day, and a manual run of the CI workflow has
-four. The nightly workflow (`.github/workflows/nightly.yml`)
-shuffles across modules and runs the `nightly` Hypothesis profile. A shuffled
-failure comes with the command that reproduces it, in the leg's notice or the
-nightly issue. Run that command whole: one file alone runs in another order,
-and its `CI=true` makes Hypothesis draw what CI drew.
+CI (`.github/workflows/ci.yml`) has two depths. A PR's is kept short, about two
+and a half minutes: the whole suite once, on Linux (arm64) and the newest
+Python, split over machines (`--shard K/N`), and only a quick case of each test
+(`--quick`) on Windows, and on x86-64 Linux at the dependency floors and on
+Hydra's pre-release. `tests/_shards.py` implements both options from the test
+times in `tests/durations.json` (CONTRIBUTING.md says when to refresh them). The
+full depth runs every test on
+every supported Python on Linux and Windows, at the floors and on the
+pre-release, and the SLURM jobs whatever changed. The nightly workflow
+(`.github/workflows/nightly.yml`) runs it on `main` and files an issue when it
+fails, and a manual run of the CI workflow has it by default: start one for a
+PR that could break a platform or a version its own run does not cover, and
+before a release (`RELEASING.md`). A push to `main` whose files its PR's run
+tested runs only the jobs every change runs. No CI job runs macOS, whose
+GitHub runners are scarce: `.github/workflows/macos.yml` runs the suite there
+once a day, on the oldest and the newest Python.
+
+Every job uses one pytest-xdist worker per logical CPU (`-n logical`; add it
+locally to match). The nightly workflow also runs the suite in an order shuffled
+across modules, and with the `nightly` Hypothesis profile. A shuffled
+failure's issue has the command that reproduces it. Run that command whole:
+one file alone runs in another order, and its `CI=true` makes Hypothesis draw
+what CI drew.
 
 Execute the example notebooks the way CI does (only needed when you touch
 `docs/notebooks/` or code they exercise):
@@ -68,7 +80,11 @@ uv run --extra eval --extra lightning --extra viz --extra netcdf \
 ```
 
 Tests marked `slurm_cluster` (`tests/test_slurm_cluster.py`) run sweeps on a
-real SLURM and are deselected by default: CI's `slurm-cluster` job starts a
+real SLURM and are deselected by default. The two CI jobs that run them take
+several minutes, so a PR has them only when it touches the SLURM code or
+Lightning launchers, the tests of those, or `.github/workflows/ci.yml` (its
+`slurm` filter lists the paths).
+CI's `slurm-cluster` job starts a
 single-node cluster on its Ubuntu runner (`tests/slurm_cluster/start.sh`, run
 as root), runs them, then alone the ones marked `slurm_exclusive`, which
 preempt or down the node. Tests marked `slurm_multinode`
@@ -111,6 +127,7 @@ second login node. A local pass covers none of these markers; do not claim it do
 | `docs/llms.txt` | The LLM-facing index of the docs site, served at <https://martinez-hub.github.io/mushin/llms.txt>. |
 | `scripts/release.py` | Prepares a release's files and prints its notes; the release workflows run it (`RELEASING.md`). |
 | `scripts/llms_full.py` | The mkdocs hook that writes `llms-full.txt` (every page but the contributing guide and the changelog, as one Markdown file) into the built site. |
+| `scripts/ci_env.sh` | Makes the environment CI's Linux jobs test in: the locked packages with the CPU build of torch, or the lowest versions `pyproject.toml` admits (`make test-lowest`). |
 | `specs/launch-protocol/`, `scripts/check_launch_model.py` | A TLA+ model of how two `run()` calls on one `working_dir` keep from writing one cell (the driver lock, the sending record, launch files, the waiting marker, what `show` lists; on SLURM, the requeues that run a job again), and the script that model-checks it with TLC; CI's `launch-model` job runs it when either changes. A change to that protocol in the code needs one in the model: its README says what maps to what, and `tests/test_launch_model.py` pins the names. |
 | `.claude/settings.json`, `.claude/hooks/` | Claude Code hooks for contributors (`tests/test_claude_hooks.py`): an edit to `CHANGELOG.md` or `uv.lock` is refused with what to do instead, and each Python, notebook or Markdown file Claude edits is run through `ruff format`. They run in the project's environment (`uv run --no-sync`), so `uv sync` first. |
 | `changes/` | Towncrier news fragments (see below). |
@@ -160,7 +177,8 @@ second login node. A local pass covers none of these markers; do not claim it do
   the extras carries a comment that names the package and the floor and says
   why (`tests/test_dependency_floors.py`, which also refuses a platform
   marker), and CI's `min-versions` job runs the suite at the floors
-  (`make test-lowest` reproduces it in Docker). Avoid upper bounds: a ceiling
+  (`make test-lowest` reproduces it in Docker; a PR runs a quick case of each
+  test there, the nightly run every test). Avoid upper bounds: a ceiling
   on a library propagates into every downstream resolution. Three caps
   exist, `mcp < 3` (explained in `pyproject.toml`) and the docs group's
   `mkdocs-material < 10` and `mkdocstrings[python] < 2`, which constrain only
@@ -169,7 +187,8 @@ second login node. A local pass covers none of these markers; do not claim it do
   `pyproject.toml`, run `uv lock`, and commit both; never edit the lockfile by
   hand. `make lock-check` (in CI's lint job) fails on a stale lock.
 - **Python 3.11 is the floor** (`target-version = "py311"`); 3.11 to 3.15 are
-  the supported, CI-required versions.
+  the supported versions: a PR's CI runs the oldest and the newest, the full
+  run all of them.
 - **The citable version is the package version.** `CITATION.cff`'s `version`
   and `date-released`, the README's BibTeX `version`, the newest
   `CHANGELOG.md` section and its footer links, and `__version__` in

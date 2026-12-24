@@ -35,19 +35,36 @@ make test               # pytest (fast hypothesis profile)
 make test-py PYTHON=3.12 # run the suite on a specific Python version
 ```
 
-One leg of CI's test matrix runs the tests in a shuffled order, seeded by the
-commit, and a test that leaves global state changed (the working directory,
-an environment variable, Hydra's, OmegaConf's or PyYAML's global state, a
-torch process group) fails wherever it runs; [AGENTS.md](AGENTS.md#commands) says how to replay a shuffled order
-from its seed. A nightly workflow runs a shuffled order and many more
-Hypothesis examples, and files an issue when either fails. A later night whose
-properties pass closes theirs, since it tries the saved failing examples
-first. The shuffled order's issue stays open until a fix closes it: the next
-night tries another order. The other scheduled workflows (the newest
-dependencies, advisories, external links) close their issue too, once a run
-passes again.
+CI on a pull request is kept to about two and a half minutes. It runs every test
+once, on Linux (arm64) and the newest Python, split over machines, and only a
+quick case of each test on Windows, at the lowest dependency versions and on
+Hydra's pre-release. The rest (every test on every supported Python, on x86-64
+Linux and on Windows) runs each night on `main`, so a change can pass its PR and
+fail there. If yours might, start the **CI** workflow by hand on your branch (in the
+Actions tab), which runs everything. macOS has a daily run of its own.
 
-Another CI job runs the suite against a pre-release of Hydra, OmegaConf and
+A test that leaves global state changed (the working directory, an environment
+variable, Hydra's, OmegaConf's or PyYAML's global state, a torch process group)
+fails wherever it runs. The nightly workflow also runs the suite in a shuffled
+order and with many more Hypothesis examples, and files an issue for each of
+these that fails. A later night that passes closes the issue of the full run,
+and of the properties, since it tries the saved failing examples first. The
+shuffled order's issue stays open until a fix closes it: the next night tries
+another order ([AGENTS.md](AGENTS.md#commands) says how to replay one from its
+seed). The other scheduled workflows (macOS, the newest dependencies,
+advisories, external links) close their issue too, once a run passes again.
+
+CI splits the suite by the times in `tests/durations.json`. A test that is not
+in it still runs once, and a wrong time only makes one machine take longer than
+the others. When their times drift apart, measure anew on an idle machine and
+commit the file:
+
+```bash
+uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider \
+    -n logical --store-durations tests/durations.json
+```
+
+Another CI job runs against a pre-release of Hydra, OmegaConf and
 Hydra's launcher plugins, installed over the lock, with Hydra's deprecation
 warnings raised as errors (`HYDRA_DEPRECATION_WARNINGS_AS_ERRORS=1`). It
 fails a PR that breaks Hydra's coming release, which no user has yet. The
@@ -70,8 +87,8 @@ pre-commit run --all-files
 
 PyTorch's behavior changes across versions (e.g. `torch.load` defaults). If your
 change touches model/metric loading or anything torch/numpy-version sensitive,
-please verify against a recent torch: the CI matrix (Python 3.11–3.15) is the
-source of truth.
+please verify against a recent torch: the full CI run (Python 3.11–3.15, nightly
+on `main` or started by hand on your branch) is the source of truth.
 
 ## Submitting changes
 
@@ -81,8 +98,8 @@ source of truth.
 4. Add a news fragment under `changes/` (see [Changelog](#changelog) below).
 5. Open a pull request against `main`, filling out the PR template and linking
    any related issue.
-6. CI (lint, the Python test matrix, the Hydra pre-release job and the
-   changelog gate) must pass. `main` is protected and merges require a
+6. CI (lint, the tests, the Hydra pre-release job and the changelog gate) must
+   pass. `main` is protected and merges require a
    passing CI run.
 
 ### Changelog

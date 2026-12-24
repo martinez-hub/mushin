@@ -12,6 +12,7 @@ so the CPU run checks the same launch, reattach and teardown.
 """
 
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -776,10 +777,7 @@ Config = make_config(
         Trainer,
         accelerator="cpu",
         devices=2,
-        # Above the failing rank's start, which has to end before the
-        # rendezvous does for its failure to be said (FORMS_WITHIN in the
-        # tests; 10 s did not hold on a loaded machine).
-        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
+        strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=TIMEOUT)),
         logger=False,
         enable_progress_bar=False,
         enable_checkpointing=False,
@@ -814,30 +812,35 @@ def test_a_child_that_fails_before_the_group_exists_is_said_at_once(tmp_path):
     Regression: unreleased (found in review): rank 0 waited out the
     `timeout` (30 minutes by default) in silence."""
     import subprocess
-    import sys
 
     script = tmp_path / "fails_before_the_group.py"
-    script.write_text(_FAILS_BEFORE_THE_GROUP, encoding="utf-8")
-    done = subprocess.run(
-        [sys.executable, str(script)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=600,
-    )
-    out = done.stdout.splitlines()
-    assert any(line.startswith("RAISED") for line in out), done.stdout + done.stderr
-    said = [line for line in out if line.startswith("SAID")]
+    # The rank's start has to end before the rendezvous does for its failure
+    # to be said, and rank 0 waits all of the `timeout`: a short one, and
+    # again with a long one where the machine was too loaded for it.
+    for timeout in (20, FORMS_WITHIN):
+        source = f"TIMEOUT = {timeout}\n" + _FAILS_BEFORE_THE_GROUP
+        script.write_text(source, encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, str(script)],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+        )
+        out = done.stdout.splitlines()
+        assert any(x.startswith("RAISED") for x in out), done.stdout + done.stderr
+        said = [line for line in out if line.startswith("SAID")]
+        if said:
+            break
     assert len(said) == 1, done.stdout + done.stderr
-    assert "rank 1 (pid" in said[0] and f"`timeout` ({FORMS_WITHIN} s)" in said[0]
+    assert "rank 1 (pid" in said[0] and f"`timeout` ({timeout} s)" in said[0]
 
 
 _A_CELL_AFTER_A_FAILED_RENDEZVOUS = """
 import json
 import math
-from datetime import timedelta
 
 from hydra_zen import builds, make_config
 from pytorch_lightning import Trainer
@@ -845,7 +848,7 @@ from pytorch_lightning import Trainer
 from mushin import multirun
 from mushin.lightning import HydraDDP
 from mushin.workflows import MultiRunMetricsWorkflow
-from _ddp_tasks import module_cell_0s_child_cannot_import
+from _ddp_tasks import module_cell_0s_child_cannot_import, timeout_of_the_cell
 
 
 class Predicts(MultiRunMetricsWorkflow):
@@ -859,8 +862,12 @@ trainer = builds(
     Trainer,
     accelerator="cpu",
     devices=2,
-    # A process group's `timeout`, as FORMS_WITHIN in the tests.
-    strategy=builds(HydraDDP, timeout=builds(timedelta, seconds=90)),
+    # Cell 0's group never forms, and rank 0 waits all of its `timeout`;
+    # cell 1's must form within its own (FORMS_WITHIN in the tests).
+    strategy=builds(
+        HydraDDP,
+        timeout=builds(timeout_of_the_cell, seed="${seed}", short=15, long=90),
+    ),
     logger=False,
     enable_progress_bar=False,
     enable_checkpointing=False,
@@ -889,7 +896,6 @@ def test_a_cell_after_one_whose_rank_never_joined_runs(tmp_path):
     every later one, failed at the `timeout`."""
     import json
     import subprocess
-    import sys
 
     script = tmp_path / "sweep_after_a_failed_rendezvous.py"
     script.write_text(_A_CELL_AFTER_A_FAILED_RENDEZVOUS, encoding="utf-8")
@@ -1165,7 +1171,6 @@ def test_a_rank_torchrun_starts_destroys_its_group_as_it_exits(tmp_path, mode):
     the later stage failed at random, with gloo's "Connection reset by
     peer" or "Connection refused"."""
     import subprocess
-    import sys
 
     script = Path(__file__).with_name("_torchrun_group_exit.py")
     done = subprocess.run(
@@ -1223,10 +1228,10 @@ def test_a_rank_that_ends_uncleanly_after_the_stage_fails_its_cell(
 
     if how == "hang":
         # Rank 1 never exits, so the reap waits out the bound before it
-        # kills it: shorter than the product's 60 s, but comfortably above
-        # how long a clean rank (cell 1's) takes to exit after its stage on
-        # a loaded machine (seconds), which this bound applies to too.
-        monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", 30.0)
+        # kills it: 5 s in that cell (set by the callback, and put back by
+        # this), and the product's 60 s in cell 1, whose clean rank must
+        # exit within it, however loaded the machine.
+        monkeypatch.setattr(L, "_RANK_EXIT_TIMEOUT", L._RANK_EXIT_TIMEOUT)
     trainer = _rank_trainer(
         [
             builds(
@@ -1235,6 +1240,7 @@ def test_a_rank_that_ends_uncleanly_after_the_stage_fails_its_cell(
                 failing_seed=0,
                 how=how,
                 rank0_delay=7.0 if how == "crash" else 0.0,
+                exit_timeout=5.0 if how == "hang" else None,
             )
         ],
         max_epochs=1,
@@ -1308,15 +1314,16 @@ def test_a_rank_0_that_ends_its_stage_late_does_not_time_the_others_out():
     process, a sweep's driver.
 
     The `timeout` also bounds the process group's rendezvous, which waits
-    for rank 1 to start and connect (`FORMS_WITHIN`), and rank 0's lag is
-    above it."""
+    for rank 1 to start and connect (`FORMS_WITHIN`), so the callback
+    shortens it on every rank once the group has formed, and rank 0's lag
+    is above that one."""
     from _ddp_tasks import Rank0LagsAtStageEnd, WriteOnPredictEnd
 
     Config = make_config(
         trainer=_rank_trainer(
             [
                 builds(WriteOnPredictEnd),
-                builds(Rank0LagsAtStageEnd, lag=FORMS_WITHIN + 10.0),
+                builds(Rank0LagsAtStageEnd, lag=15.0, timeout=8.0),
             ],
             timeout=FORMS_WITHIN,
             limit_predict_batches=2,
