@@ -1185,10 +1185,9 @@ def _as_array(labels) -> np.ndarray | None:
 def check_cluster_labels_present(clusters) -> None:
     """Raise ValueError if any of ``clusters`` is missing (NaN or None).
 
-    `compare_llms` and `compare_scores` call this with their other checks,
-    before any system runs: in `_cluster_units` alone, a missing label was
-    found only by the item bootstrap, after every system call, and never with
-    ``item_bootstrap=0`` or a metric that scores no item."""
+    `compare_scores` calls this with its other checks: in `_cluster_units`
+    alone, a missing label was found only by the item bootstrap, and never
+    with ``item_bootstrap=0``."""
     # The labels both as given and as `np.asarray` makes them (by which
     # `_cluster_units` numbers them, where it groups alike). The array alone
     # misses a list of strings with a NaN among them (what a pandas text

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Property tests for the fixed bugs of the LLM evaluation layer.
 
-``mushin.llm`` (``parse_score``, ``compare_llms``) and the Inspect AI adapter in
+``mushin.llm``'s ``parse_score`` and the Inspect AI adapter in
 ``examples/inspect_ai_compare.py``, which feeds ``compare_scores``. Each test
 quantifies over the inputs its bug lived in and pins the reported input with
 ``@example``.
@@ -24,7 +24,6 @@ import pytest
 from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
-from mushin.llm import compare_llms
 from mushin.llm._judge import parse_score
 
 # --- parse_score --------------------------------------------------------------
@@ -2355,74 +2354,6 @@ def test_a_label_with_no_number_never_falls_back_to_a_verdict(
         reply += f"\nScore: {later[1]}"
     with pytest.raises(ValueError, match="not a number"):
         parse_score(reply)
-
-
-# --- compare_llms: a failing metric -------------------------------------------
-
-
-class _TwoArgError(Exception):
-    def __init__(self, code, detail):
-        super().__init__(code, detail)
-
-
-def _undecodable():
-    return UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-
-
-# Exceptions a metric may raise, several with constructors that do not take a
-# single message (UnicodeDecodeError takes five arguments).
-_FAILURES = st.sampled_from(
-    [
-        lambda: ValueError("bad output"),
-        lambda: KeyError("missing"),
-        lambda: ZeroDivisionError("empty"),
-        lambda: OSError(2, "No such file"),
-        _undecodable,
-        lambda: _TwoArgError(3, "detail"),
-    ]
-)
-# (number of items, index of the item the metric fails on)
-_ITEMS_AND_FAILURE = st.integers(1, 5).flatmap(
-    lambda n: st.tuples(st.just(n), st.integers(0, n - 1))
-)
-
-
-@settings(deadline=None)
-@given(
-    make=_FAILURES,
-    items=_ITEMS_AND_FAILURE,
-    name=st.sampled_from([None, "judge", "exact"]),
-)
-@example(make=_undecodable, items=(2, 1), name=None)
-def test_a_failing_metric_is_reported_with_its_name_and_example(make, items, name):
-    """Whatever a metric raises, ``compare_llms`` re-raises an error naming the
-    metric and the example it failed on, chained from the original exception,
-    rather than failing to rebuild the exception.
-
-    Regression: 0.10.1 (2aa2ff1, #147): the re-raise called the exception's
-    type with one message, so an exception with a multi-argument constructor
-    (UnicodeDecodeError) surfaced as an unrelated TypeError."""
-    n_items, fail_at = items
-    raised = []
-
-    def metric(out, ref):
-        if out == f"q{fail_at}":
-            raised.append(make())
-            raise raised[-1]
-        return 1.0
-
-    with pytest.raises(Exception) as err:
-        compare_llms(
-            {"a": lambda inputs, seed: list(inputs)},
-            [f"q{i}" for i in range(n_items)],
-            metric if name is None else {name: metric},
-            seeds=[0, 1],
-            item_bootstrap=0,
-        )
-    original = raised[0]
-    assert err.value.__cause__ is original
-    assert isinstance(err.value, (type(original), RuntimeError))
-    assert f"metric {name or 'score'!r} failed on example {fail_at}" in str(err.value)
 
 
 # --- The Inspect AI adapter ---------------------------------------------------

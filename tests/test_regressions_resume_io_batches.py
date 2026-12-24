@@ -76,28 +76,16 @@ def test_every_subpackage_is_reached_lazily_from_the_package(name):
 )
 @example(correction="nope")
 @example(correction="Holm")
-def test_an_unknown_correction_is_refused_before_any_system_runs(correction):
-    """`compare_llms` with any `correction=` that is not one it knows raises
-    ValueError before calling a single system.
+def test_an_unknown_correction_is_refused(correction):
+    """`compare_scores` with any `correction=` that is not one it knows raises
+    ValueError.
 
-    Regression: 0.10.0 (313bed0, #118): the correction was checked after
-    every (possibly token-spending) system call."""
-    from mushin.llm import compare_llms
-
-    calls = []
-
-    def system(prompt, seed):
-        calls.append(prompt)
-        return prompt
+    Regression: 0.10.0 (313bed0, #118): `mushin.llm` checked the correction
+    only after every (possibly token-spending) system call."""
+    from mushin.llm import compare_scores
 
     with pytest.raises(ValueError, match="unknown correction"):
-        compare_llms(
-            {"a": system, "b": system},
-            [("q", "q")],
-            metric=lambda out, ref: float(out == ref),
-            correction=correction,
-        )
-    assert calls == []
+        compare_scores({"a": [1.0, 0.0], "b": [0.0, 1.0]}, correction=correction)
 
 
 @_SETTINGS

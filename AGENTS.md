@@ -112,7 +112,7 @@ second login node. A local pass covers none of these markers; do not claim it do
 | `src/mushin/_slurm.py`, `_collect.py` | `mushin.slurm` (the resources a sweep's SLURM jobs ask for) and `mushin.collect` (finishes a run submitted with `wait=False`). |
 | `src/mushin/_packing.py` | GPU packing (`pin_gpu_round_robin`). |
 | `src/mushin/benchmark/` | `compare`, the task registry, the batteries, the statistics (`eval` extra). |
-| `src/mushin/llm/` | `compare_scores`, `llm_judge` and `compare_llms` (`eval` extra). `compare_llms`, its output cache and its `System`, `Metric` and `Example` aliases are deprecated in 0.22 and removed in 0.23. |
+| `src/mushin/llm/` | `compare_scores` and `llm_judge` (`eval` extra). |
 | `src/mushin/study/` | `Study`: a training sweep routed into `compare`, deprecated in 0.22 and removed in 0.23. Its features need the `eval` extra, but `import mushin` loads it. |
 | `src/mushin/lightning/` | `HydraDDP`, `HydraFSDP`, `MetricsCallback`, cluster helpers. |
 | `src/mushin/mcp/` | The read-only `mushin-mcp` server (`mcp` extra), which also serves the agent guide. Deprecated in 0.22 and removed in 0.23, with the extra. |

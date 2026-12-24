@@ -845,9 +845,8 @@ def llm_judge(
     and reproducible per, the trial."""
 
     def metric(output: Any, reference: Any, seed: int = seed) -> float:
-        # `seed` defaults to the llm_judge seed; the caller passes the trial's
-        # seed (compare_llms did), so a stochastic judge is tied to (and
-        # reproducible per) run.
+        # `seed` defaults to the llm_judge seed; the caller passes the trial's,
+        # so a stochastic judge is tied to (and reproducible per) run.
         prompt = template(rubric, output, reference)
         return parse(judge(prompt, seed))
 

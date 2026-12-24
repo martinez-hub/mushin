@@ -1,34 +1,31 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Property tests for the fixed bugs of the ``compare`` facades.
+"""Property tests for the fixed bugs of the ``compare`` facade.
 
-The bugs here lived in what ``mushin.benchmark.compare`` (and
-``mushin.llm.compare_llms``) do around the statistics: the warning they surface,
-the arguments they check before evaluating anything, the probability routing of
-a custom battery, and moving batches to a device. The statistics themselves are
+The bugs here lived in what ``mushin.benchmark.compare`` does around the
+statistics: the warning it surfaces, the arguments it checks before evaluating
+anything, the probability routing of a custom battery, and moving batches to a
+device. The statistics themselves are
 in ``test_regressions_stats.py``.
 """
 
 from __future__ import annotations
 
 import functools
-import tempfile
 import warnings
 from collections import namedtuple
-from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 import torchmetrics
-from hypothesis import HealthCheck, assume, example, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 from torch.utils.data import DataLoader, TensorDataset
 
 from mushin.benchmark import Task, compare
 from mushin.benchmark._inference import _to_device
 from mushin.benchmark._stats import available_corrections, available_tests
-from mushin.llm import compare_llms
 
 TESTS = available_tests()
 CORRECTIONS = available_corrections()
@@ -148,46 +145,21 @@ def _bad_test_or_correction(draw):
     return test, correction
 
 
-@settings(deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@settings(deadline=None)
 @given(names=_bad_test_or_correction())
 @example(names=("wilcoxon", "holmes"))
 @example(names=("wilcoxn", "holm"))
-def test_an_unknown_test_or_correction_is_refused_before_any_evaluation(
-    tmp_path, names
-):
-    """``compare`` and ``compare_llms`` refuse an unknown test or correction
-    with a ``ValueError`` before running a single model or system call (or
-    writing the output cache).
+def test_an_unknown_test_or_correction_is_refused_before_any_evaluation(names):
+    """``compare`` refuses an unknown test or correction with a
+    ``ValueError`` before running a single model.
 
-    Regression: 0.10.0 (313bed0, #118): `compare` evaluated every model, and
-    `compare_llms` called every system, before a typo'd correction (or test,
-    for `compare`) was rejected."""
+    Regression: 0.10.0 (313bed0, #118): it evaluated every model before a
+    typo'd correction or test was rejected."""
     test, correction = names
     models = _valued_models(_best_case(2, 3), ["a", "b"])
     with pytest.raises(ValueError, match="unknown (test|correction)"):
         compare(models, _LOADER, _VALUED, test=test, correction=correction)
     assert all(m.calls == 0 for ms in models.values() for m in ms)
-
-    calls = []
-
-    def system(inputs, seed):
-        calls.append(seed)
-        return list(inputs)
-
-    # A fresh directory per example: the cache must not exist afterwards.
-    cache = Path(tempfile.mkdtemp(dir=tmp_path)) / "cache"
-    with pytest.raises(ValueError, match="unknown (test|correction)"):
-        compare_llms(
-            {"s": system, "t": system},
-            ["q1", "q2"],
-            lambda out, ref: 1.0,
-            seeds=[0, 1, 2],
-            test=test,
-            correction=correction,
-            cache=cache,
-        )
-    assert calls == []
-    assert not cache.exists()
 
 
 class _RoutingSpy(torchmetrics.Metric):

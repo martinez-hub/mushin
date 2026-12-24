@@ -224,8 +224,8 @@ ds["ece"] = ds["ece"].round(6)  # below 1e-6, ECE here is rounding
 comparisons = compare_methods(ds, test="welch")
 ```
 
-The item bootstrap of `compare_llms` and `compare_scores` judges its per-item
-differences the same way, each against the size of the two scores it
+The item bootstrap of `compare_scores` judges its per-item differences the same
+way, each against the size of the two scores it
 subtracts: a difference that is only rounding reads as no difference, and one
 item scored near 1e6 does not hide real differences on the others.
 

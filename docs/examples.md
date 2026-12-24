@@ -39,7 +39,7 @@ uv run python examples/<name>.py
 | [`train_then_compare.py`](https://github.com/martinez-hub/mushin/blob/main/examples/train_then_compare.py) | Train each method across seeds in a sweep that saves the models, then `compare` them: what `Study` ran, written out. |
 | [`study_mnist.py`](https://github.com/martinez-hub/mushin/blob/main/examples/study_mnist.py) | `Study` (deprecated in 0.22, removed in 0.23): a multi-seed training sweep routed straight into `compare`, in one call. |
 | [`segmentation_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/segmentation_demo.py) | `compare(task="segmentation")` on synthetic masks (mIoU, Dice, …). |
-| [`compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py) | Compare LLM systems across reproducible seeds with significance: score each item and pass the scores to `llm.compare_scores`, or run a corpus-level metric in a sweep and use `compare_methods`; also the same comparison through `llm.compare_llms` (deprecated in 0.22, removed in 0.23). |
+| [`compare_llms_demo.py`](https://github.com/martinez-hub/mushin/blob/main/examples/compare_llms_demo.py) | Compare LLM systems across reproducible seeds with significance: score each item and pass the scores to `llm.compare_scores`, or run a corpus-level metric in a sweep and use `compare_methods`. |
 
 ## Benchmark batteries
 
