@@ -32,7 +32,7 @@ extra. Accessing those features without it raises a clear install hint.
 | `mcp` | MCP server (`mushin-mcp`) for Claude Code integration. Deprecated in 0.22, removed in 0.23 with the server: see [the MCP guide](guides/mcp.md) | `pip install "mushin-py[mcp]"` |
 | `slurm` | the Hydra launcher behind `launcher="submitit_slurm"`, which submits each cell to a SLURM cluster (adds hydra-submitit-launcher) | `pip install "mushin-py[slurm]"` |
 | `zen` | hydra-zen, to build configs with `builds` and `make_config` (installed with mushin until the next release; see below) | `pip install "mushin-py[zen]"` |
-| `lightning` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, the tuners, and reading torch-format checkpoints and `*.pt` metrics (installed with mushin until the next release; see below) | `pip install "mushin-py[lightning]"` |
+| `lightning` | torch and PyTorch Lightning, for `HydraDDP`, `HydraFSDP`, `MetricsCallback`, and reading torch-format checkpoints and `*.pt` metrics (installed with mushin until the next release; see below) | `pip install "mushin-py[lightning]"` |
 | `detection` / `image` / `audio` | extra metric batteries (imply `eval`). Deprecated in 0.22, removed in 0.23 with those batteries: see [Bring your own torchmetrics](guides/custom.md#bring-your-own-torchmetrics) | `pip install "mushin-py[detection]"` |
 
 Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
@@ -52,8 +52,7 @@ Combine extras with commas, e.g. `pip install "mushin-py[eval,viz]"`.
     with the `lightning` extra (the `eval` extra brings torch too, through
     torchmetrics, but not Lightning). If you use `HydraDDP`, `HydraFSDP`,
     `MetricsCallback`, `submitit_slurm_config`, `seed_everything_per_rank`,
-    the tuners (deprecated in 0.22) or `load_from_checkpoint`, read
-    torch-format (`*.pt`) metrics, or your own code imports torch or
+    or `load_from_checkpoint`, read torch-format (`*.pt`) metrics, or your own code imports torch or
     Lightning, add `mushin-py[lightning]` (or torch and pytorch-lightning
     themselves) to your dependencies now.
     Without them, each of these raises an `ImportError` that names the extra.
@@ -72,8 +71,7 @@ A few notes:
   Silicon on every pull request. The sweep engine has no device code, and
   training on the M-series GPU goes through Lightning's MPS accelerator: build
   your `Trainer` with `accelerator="mps"` (or `"auto"`, which selects MPS)
-  inside your task. Auto-tuning (deprecated in 0.22) and the eval layer
-  follow your model's device, and provenance records the MPS chip. The
+  inside your task. The eval layer follows your model's device, and provenance records the MPS chip. The
   multi-GPU / cluster features
   (`HydraDDP`/`HydraFSDP`, `pin_gpu_round_robin`, `submitit_slurm_config`) are
   simply not applicable on a single-chip Mac; `launcher="joblib"` still

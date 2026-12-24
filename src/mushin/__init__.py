@@ -42,7 +42,6 @@ from ._resume import ResumeContext
 from ._show import best, diff, show
 from ._slurm import slurm
 from ._sweep_decorator import sweep
-from ._tuning import tune_batch_size, tune_learning_rate
 from ._utils import load_experiment, load_from_checkpoint, original_cwd
 from .study import (
     Study,  # keep last of eager block: avoids circular import via .study -> _sweep
@@ -52,8 +51,7 @@ from .workflows import MultiRunMetricsWorkflow, hydra_list, multirun
 # The Lightning integration (`HydraDDP`, `MetricsCallback`) is loaded on first
 # attribute access (see __getattr__): `mushin.lightning.callbacks` imports
 # pytorch_lightning, which alone accounts for ~1.1s (~65%) of a cold `import
-# mushin` and is unused by the sweep -> xarray core. `_tuning`/`_study` import
-# pytorch_lightning only inside functions, so they stay eager and cheap.
+# mushin` and is unused by the sweep -> xarray core.
 _LAZY_LIGHTNING = frozenset(
     {
         "HydraDDP",
@@ -171,8 +169,6 @@ __all__ = [
     "original_cwd",
     "show",
     "sweep",
-    "tune_batch_size",
-    "tune_learning_rate",
     "MetricsCallback",
     "MultiRunMetricsWorkflow",
     "HydraDDP",

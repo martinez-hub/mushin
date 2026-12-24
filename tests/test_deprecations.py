@@ -3,8 +3,8 @@
 """What 0.22 deprecates warns where it is used, says what to use instead, and
 keeps working until 0.23 removes it: the detection, image quality, audio and
 retrieval batteries (with their built-in tasks), the battery names on the
-top-level namespace, the tuners, the MCP server, `Study`,
-and `mushin.llm.compare_llms` with the aliases that type its arguments.
+top-level namespace, the MCP server, `Study`, and `mushin.llm.compare_llms`
+with the aliases that type its arguments.
 
 Each warning is a DeprecationWarning attributed to the caller's own line,
 which Python shows by default in a script or notebook."""
@@ -174,39 +174,6 @@ def test_compare_by_a_deprecated_task_name_warns_once_from_the_callers_line():
     assert ours[0].filename == __file__
     assert str(ours[0].message).startswith("task='retrieval' is deprecated")
     assert "retrieval_map" in result.data  # and it still runs
-
-
-# --- the tuners ----------------------------------------------------------------
-
-
-class _Stop(Exception):
-    pass
-
-
-@pytest.mark.parametrize(
-    "name, finder, kwargs",
-    [
-        ("tune_batch_size", "scale_batch_size", {"effective_batch_size": 8}),
-        ("tune_learning_rate", "lr_find", {}),
-    ],
-)
-def test_a_tuner_warns_before_it_does_anything(monkeypatch, name, finder, kwargs):
-    import mushin
-    from mushin import _tuning
-
-    def stop(what):  # the tuner's first step after its warning
-        raise _Stop(what)
-
-    monkeypatch.setattr(_tuning, "require_lightning", stop)
-    with pytest.warns(
-        DeprecationWarning, match=rf"^mushin\.{name} is deprecated"
-    ) as rec:
-        with pytest.raises(_Stop):
-            getattr(mushin, name)(None, None, **kwargs)
-    assert rec[0].filename == __file__
-    assert REMOVAL in str(rec[0].message)
-    assert f"Tuner(trainer).{finder}(...)" in str(rec[0].message)
-    assert name in mushin.__all__  # deprecated, not moved: still listed
 
 
 # --- the MCP server ----------------------------------------------------------------

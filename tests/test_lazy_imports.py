@@ -192,17 +192,12 @@ for module in ("mushin.lightning", "mushin.testing.lightning"):
         assert hint in str(e), e
     else:
         raise AssertionError(module)
-for call in (
-    lambda: mushin.tune_batch_size(None, None, effective_batch_size=1),
-    lambda: mushin.tune_learning_rate(None, None),
-    lambda: mushin.load_from_checkpoint(None, ckpt="model.ckpt"),
-):
-    try:
-        call()
-    except ImportError as e:
-        assert hint in str(e), e
-    else:
-        raise AssertionError(call)
+try:
+    mushin.load_from_checkpoint(None, ckpt="model.ckpt")
+except ImportError as e:
+    assert hint in str(e), e
+else:
+    raise AssertionError("load_from_checkpoint")
 # The core runs, and a GPU pin needs no torch: one never imported cannot
 # have initialized CUDA.
 import os

@@ -3,9 +3,8 @@
 Each test pins a small robustness fix: corrupt-but-valid-JSON sidecars must
 degrade rather than crash resume; public load paths must raise real errors (not
 -O-stripped asserts); the resume contextvar must not leak on a failed status
-write; a malformed tuning pin must reach its friendly guard; lazy submodule
-access must work; a validation message must be well-formed; and `correction=`
-must be validated before any paid work.
+write; lazy submodule access must work; a validation message must be
+well-formed; and `correction=` must be validated before any paid work.
 """
 
 import json
@@ -96,14 +95,6 @@ def test_resume_contextvar_not_leaked_when_status_write_fails(tmp_path, monkeypa
 
 
 # --- resource / robustness --------------------------------------------------
-def test_malformed_pin_reaches_friendly_guard(tmp_path):
-    from mushin._tuning import _read_pin
-
-    (tmp_path / "pin.yaml").write_text("- 1\n- 2\n")  # a YAML list, not a mapping
-    pin = _read_pin(tmp_path / "pin.yaml")  # must not raise an opaque error
-    assert not isinstance(pin, dict)  # callers' isinstance(pin, dict) guard fires
-
-
 def test_lazy_submodule_access(monkeypatch):
     import subprocess
     import sys
