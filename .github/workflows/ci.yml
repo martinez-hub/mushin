@@ -1,10 +1,11 @@
 name: CI
 
 # At one of two depths. A PR gets its answer in about two and a half minutes:
-# the whole suite once, on Linux (arm64) and the newest Python, split over 12
+# the whole suite once, on Linux (arm64) and the newest Python, split over 10
 # machines, and a quick case of each test on Windows, and on Linux (x86-64) at
-# the oldest supported versions and on Hydra's pre-release. The full depth runs the whole suite on
-# all of those and on every supported Python, and takes about half an hour:
+# the oldest supported versions and on Hydra's pre-release. The full depth runs
+# the whole suite on all of those and on every supported Python, and takes over
+# half an hour:
 # nightly.yml calls it each night on main, filing an issue when it fails, and
 # a manual run of this workflow on a branch asks for it before a release or
 # for a change a quick case may not cover. macOS runs apart, in macos.yml.
@@ -188,8 +189,9 @@ jobs:
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.full != 'true'
     # The whole suite, once: each machine runs one share of it, and the shares
     # hold every test (tests/_shards.py). Serially it takes over an hour, and
-    # on one machine 20 minutes. More shares would not help: GitHub runs 20 of
-    # the repository's jobs at a time, so more of them would wait.
+    # on one machine 20 minutes. GitHub runs 20 of the repository's jobs at a
+    # time, and with 10 shares a PR's jobs, CodeQL's two included, just fit:
+    # with 12, some waited over a minute for a machine.
     #
     # On arm64, whose four CPUs are four cores. `ubuntu-latest` has two, with
     # two threads each, and took 87 to 147 seconds over a share that takes 68
@@ -200,7 +202,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        share: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -285,10 +287,13 @@ jobs:
       - name: Run tests
         run: uv run --no-sync pytest tests/ --hypothesis-profile fast -p no:cacheprovider -n logical
 
-  # This job, `batteries-clean-install` and `core-only` run on every change: they
-  # take under half a minute, and started at once, without waiting for
-  # `changes`, they are done when the tests need the machines.
+  # `lint`, `core-only`, `batteries-clean-install` and this job run on every
+  # change, one after the other: each takes 10 to 30 seconds, so together they
+  # end before the tests do, and they hold one of the 20 machines, not four. One
+  # that fails does not stop the next.
   inspect-ai-adapter:
+    needs: batteries-clean-install
+    if: ${{ !cancelled() }}
     # The Inspect AI adapter example is tested two ways: duck-typed stand-ins in
     # the main `test` job, and REAL inspect_ai objects here. Duck-types encode our
     # belief about EvalLog's shape — if a field were renamed upstream they would
@@ -320,6 +325,8 @@ jobs:
           fi
 
   batteries-clean-install:
+    needs: core-only
+    if: ${{ !cancelled() }}
     # Install the BUILT wheel (not the editable repo) with the eval extra into a
     # fresh environment and run the battery examples against it: catches
     # packaging and extra-resolution issues the editable `test` job misses.
@@ -657,6 +664,8 @@ jobs:
         run: uv run --no-sync pytest tests/test_llms_txt.py tests/test_docs_claims.py tests/test_agent_guide.py tests/test_plugin.py tests/test_reference_pages.py tests/test_llms_full.py tests/test_agents_md.py tests/test_release_script.py tests/test_release_metadata.py -p no:cacheprovider -n logical
 
   core-only:
+    needs: lint
+    if: ${{ !cancelled() }}
     # Guards the eval-extra split: a core install (NO extras) must import, run a
     # real sweep, and give a clear install hint when the eval layer is accessed.
     runs-on: ubuntu-latest

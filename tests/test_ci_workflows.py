@@ -372,6 +372,32 @@ def test_a_pr_runs_the_whole_suite_once_split_over_machines():
     assert f"scripts/ci_env.sh {_newest_python()}" in _runs({"jobs": {"test": job}})[0]
 
 
+def test_the_jobs_of_a_pr_fit_on_the_machines_github_runs_at_once():
+    """That is 20 of the repository's jobs, two of them CodeQL's, which GitHub
+    sets up itself. With 27 a share of the tests waited over a minute for a
+    machine, and the PR for that share. The jobs left out here are over within
+    some 20 seconds, or run only for a PR that touches what they test."""
+    jobs = _workflow("ci.yml")["jobs"]
+    short = {"changes", "changelog", "ci-ok"}
+    for_some = {"notebook-prereqs", "launch-model", "slurm-cluster", "slurm-multinode"}
+    at_once = 0
+    for name in set(jobs) - short - for_some:
+        job = jobs[name]
+        # One that waits for another takes over its machine.
+        if job.get("if") != _FULL_ONLY and job.get("needs", "changes") == "changes":
+            at_once += len(job.get("strategy", {}).get("matrix", {}).get("share", [0]))
+    assert at_once + 2 <= 20
+
+
+def test_the_short_checks_run_one_after_the_other_whatever_the_last_one_found():
+    jobs = _workflow("ci.yml")["jobs"]
+    chain = ["lint", "core-only", "batteries-clean-install", "inspect-ai-adapter"]
+    assert "needs" not in jobs["lint"] and "if" not in jobs["lint"]
+    for before, job in zip(chain, chain[1:]):
+        assert jobs[job]["needs"] == before
+        assert jobs[job]["if"] == "${{ !cancelled() }}", job
+
+
 def test_a_pr_runs_a_quick_case_of_each_test_where_it_does_not_run_them_all():
     """On Windows, at the floors and on Hydra's pre-release. At the full depth
     the last two run every case, and `test-full` runs Windows."""

@@ -37,7 +37,7 @@ _TEST = re.compile(r"^\s*(?:async )?def (test_\w+)", re.MULTILINE)
 
 #: Seconds from which a test is listed on its own; the others of its file, the
 #: quick ones, are listed as one total, under the name "".
-LISTED = 0.5
+LISTED = 0.4
 #: A file longer than this is dealt out in pieces of about this length.
 PIECE = 60.0
 #: What a file that has no durations yet is taken to need.
@@ -140,9 +140,11 @@ def read_durations(path: Path = DURATIONS) -> Durations:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def grouped(took: dict[str, float]) -> Durations:
-    """Each test's seconds, by its id, as tests/durations.json holds them."""
-    found: Durations = {}
+def grouped(took: dict[str, float], files: list[str]) -> Durations:
+    """Each test's seconds, by its id, as tests/durations.json holds them. One
+    of ``files`` that ran no test (those only the docs and SLURM jobs run) is
+    listed as taking none, or a share would keep `UNKNOWN` seconds for it."""
+    found: Durations = {file: {"": 0.0} for file in files}
     for nodeid, seconds in sorted(took.items()):
         file, name = split_name(nodeid)
         times = found.setdefault(file, {"": 0.0})
@@ -152,7 +154,7 @@ def grouped(took: dict[str, float]) -> Durations:
             times[""] += seconds
     for times in found.values():
         times[""] = round(times[""], 1)
-    return found
+    return dict(sorted(found.items()))
 
 
 def _shard(text: str) -> tuple[int, int]:
@@ -226,7 +228,8 @@ class _Stopwatch:
         self.took[report.nodeid] = self.took.get(report.nodeid, 0) + report.duration
 
     def pytest_sessionfinish(self):
-        text = json.dumps(grouped(self.took), indent=0, ensure_ascii=False)
+        found = grouped(self.took, test_files())
+        text = json.dumps(found, indent=0, ensure_ascii=False)
         self.path.write_text(text + "\n", encoding="utf-8")
 
 
