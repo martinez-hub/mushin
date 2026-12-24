@@ -264,8 +264,8 @@ that `started` is when you launched. A job of an earlier run that ends
 after a new run took its cell's dir (a resume started while it still ran)
 writes its record there late: `show` lists that record as the earlier
 run's row, in a `run` column that names each row's run by the first 8
-characters of its id, and `best`, `diff`, the export, a reload, `collect`
-and the MCP server give that dir no result.
+characters of its id, and `best`, `diff`, the export, a reload and `collect`
+give that dir no result.
 `mushin.show("/scratch/me/lr-sweep", jobs=True)` also lists each cell's job id
 (`job`), the node it ran on (`host`) and the folder of its logs (`logs`); a
 queued cell has only its job id. With `cells_per_job`, the cells a running job

@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: MIT
 """A sweep whose ``hydra.sweep.subdir`` puts its cells below the sweep root
 (``a_${a}/b_${b}``, or ``${hydra:job.override_dirname}`` over a value holding
-``/``), end to end: the run, a reload, a resume, `show` and its siblings,
-the export and the MCP server each read every cell, by its path under the
-root. Before, run() raised once every cell had run (it looked for the root
+``/``), end to end: the run, a reload, a resume, `show` and its siblings
+and the export each read every cell, by its path under the root. Before, run() raised once every cell had run (it looked for the root
 in the first cell's parent), and the readers named a dir by its last part
 or listed the root's direct children (`tests/test_cell_dirs.py`)."""
 
 from __future__ import annotations
 
-import shutil
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,36 +127,6 @@ def test_the_views_read_a_nested_sweep(tmp_path):
         "2,2,completed,22.0",
         "2,3,failed,",
     ]
-
-
-def test_the_mcp_server_reads_a_nested_sweep(tmp_path):
-    from mushin.mcp.server import _describe_experiment, _get_failures, _load_runs
-
-    root = tmp_path / "s"
-    _run(root)
-    failures = _get_failures(root)
-    assert [(f["combo"], f["dir"]) for f in failures["failures"]] == [
-        ("a=2,b=3", "a_2/b_3")
-    ]
-    assert _describe_experiment(root)["num_runs"] == 4
-    # Each run is named by its own dir, not the one above it.
-    assert sorted(r.working_dir for r in _load_runs(root)) == [
-        str(root / a / b) for a in ("a_1", "a_2") for b in ("b_2", "b_3")
-    ]
-
-
-def test_the_mcp_server_serves_a_copied_nested_cell_once(tmp_path):
-    """Copies of a cell are grouped by the sweep they are in, the dir
-    holding its multirun.yaml: under a nested subdir a copy can sit under
-    another parent than the cell's. Before, the server grouped them by
-    their parents and served the cell twice."""
-    from mushin.mcp.server import _describe_experiment
-
-    root = tmp_path / "s"
-    _run(root)
-    shutil.copytree(root / "a_1" / "b_2", root / "a_9" / "b_2")
-    with pytest.warns(UserWarning, match="more than one dir"):
-        assert _describe_experiment(root)["num_runs"] == 4
 
 
 class V(MultiRunMetricsWorkflow):

@@ -14,7 +14,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 
 import mushin
-from _sweep_files import as_before_records, as_mushin_0_20, rewrite_metrics
+from _sweep_files import as_before_records, rewrite_metrics
 from mushin import multirun
 from mushin.workflows import MultiRunMetricsWorkflow
 
@@ -169,14 +169,14 @@ def test_a_late_record_of_an_earlier_run_is_its_row_and_no_result(tmp_path, earl
     """An earlier run's job writes its record (completed, or failed) into a
     dir of the latest run after that run's job started there. `show` lists
     the record as the earlier run's row, in a `run` column naming each
-    row's run; `best`, `diff`, the export, a reload and the MCP server give
-    the dir no result, and `get_failures` no failure.
+    row's run; `best`, `diff`, the export and a reload give the dir no
+    result.
 
     Regression: unreleased (L4): `best`, `diff` and the export took the
     late record for one of the latest run's cells (`best` returned the
-    earlier run's 140 from the dir of x=2), while a reload, `collect` and
-    the MCP server gave the dir no result; and `show` listed two rows of
-    x=4 that only the progress line's count told apart."""
+    earlier run's 140 from the dir of x=2), while a reload and `collect`
+    gave the dir no result; and `show` listed two rows of x=4 that only the
+    progress line's count told apart."""
     import json
     import math
     import warnings
@@ -184,7 +184,6 @@ def test_a_late_record_of_an_earlier_run_is_its_row_and_no_result(tmp_path, earl
     from mushin import export
     from mushin._resume import STATUS_FILE, read_cell_status
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures, _get_metrics
 
     class W(MultiRunMetricsWorkflow):
         @staticmethod
@@ -222,8 +221,6 @@ def test_a_late_record_of_an_earlier_run_is_its_row_and_no_result(tmp_path, earl
         compared = mushin.diff(wd, wd)
         table = export.table(wd)
         ds = W().load_from_dir(wd, METRICS_FILE).to_xarray()
-        failures = _get_failures(wd)
-        served = _get_metrics(wd)
     theirs = {"x": 4, "status": earlier, "run": first[:8]}
     theirs["v"] = 140 if earlier == "completed" else None
     assert sorted(shown.rows, key=lambda r: r["run"] != first[:8]) == [
@@ -239,13 +236,6 @@ def test_a_late_record_of_an_earlier_run_is_its_row_and_no_result(tmp_path, earl
     assert table.splitlines() == ["x,status,v", "4,completed,40"]
     values = dict(zip(ds["x"].values.tolist(), ds["v"].values.tolist(), strict=True))
     assert math.isnan(values[2]) and values[4] == 40.0
-    assert failures["count"] == 0
-    assert [run.get("mushin_metrics") for run in served["per_run"]] == [
-        None,
-        {"v": 40},
-    ]
-    if earlier == "completed":  # a failed job wrote no metrics file
-        assert "another run's" in served["unreadable"]["0"][METRICS_FILE]
     # The record itself is untouched: still the first run's.
     assert json.loads((wd / "0" / STATUS_FILE).read_text())["run_id"] == first
 
@@ -302,21 +292,17 @@ def _put_back(d, files: dict, ns: int) -> None:
 def _what_readers_say(wd, workflow=_Failing, metrics=("v",)) -> dict:
     """Each reader's word on the latest run's failed cells, by combo key,
     and on every cell it lists: `show`'s rows of the latest run (combo,
-    status), the reload's failures (with its error), the MCP server's
-    `get_failures` (dir, error; and ``tracebacks``, each failure's last
-    traceback line, or None where it gives none), the export's rows and
+    status), the reload's failures (with its error), the export's rows and
     `diff`'s cells. ``metrics`` are the task's metric names."""
     import warnings
 
     from mushin import export
     from mushin._sweep_io import METRICS_FILE, combo_key
-    from mushin.mcp.server import _get_failures
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         shown = mushin.show(wd)
         loaded = workflow().load_from_dir(wd, METRICS_FILE)
-        failures = _get_failures(wd)["failures"]
         table = export.table(wd).splitlines()
         compared = mushin.diff(wd, wd)
     latest = None if shown.progress is None else shown.progress.run_id[:8]
@@ -334,13 +320,6 @@ def _what_readers_say(wd, workflow=_Failing, metrics=("v",)) -> dict:
             (cell(r), r["status"]) for r in shown.rows if r not in own
         ),
         "reload": sorted((f["combo"], f["exception"]) for f in loaded.failures),
-        "mcp": sorted((f["combo"], f["dir"], f["error"]) for f in failures),
-        "tracebacks": {
-            f["combo"]: (f["traceback"].strip().splitlines()[-1:] or [""])[0]
-            if "traceback" in f
-            else None
-            for f in failures
-        },
         "export": sorted(table[1:]),
         "diff": sorted(cell(r) for r in compared.rows),
     }
@@ -354,12 +333,12 @@ def test_a_cell_only_its_manifest_calls_failed_is_failed_in_every_reader(tmp_pat
     before its first record, so the dir keeps an earlier run's older record
     (`died before its record`). The run's manifest says the cell failed,
     with its error. `show`, `diff` and the export list it failed, with its
-    swept value as typed as any record's (from its snapshot); the reload and
-    the MCP server's `get_failures` list it failed with the manifest's
-    error; and a late record stays its own row of the earlier run.
+    swept value as typed as any record's (from its snapshot); the reload
+    lists it failed with the manifest's error; and a late record stays its
+    own row of the earlier run.
 
-    Regression: unreleased (round 8c): the views and `get_failures` left the
-    cell out while the reload listed it failed, and with a late record over
+    Regression: unreleased (round 8c): the views left the cell out while the
+    reload listed it failed, and with a late record over
     it the reload dropped the manifest's error, dating it by the late
     record."""
     from mushin._resume import STATUS_FILE
@@ -380,7 +359,6 @@ def test_a_cell_only_its_manifest_calls_failed_is_failed_in_every_reader(tmp_pat
     assert said["show"] == [("x=2", "failed"), ("x=5", "completed")]
     assert said["show_failed"][0]["x"] == 2  # typed, from the snapshot
     assert said["reload"] == [("x=2", error)]
-    assert said["mcp"] == [("x=2", "0", error)]
     assert said["export"] == ["2,failed,", "5,completed,5.0"]
     assert said["diff"] == ["x=2", "x=5"]
     # The late record is its own row, of the earlier run.
@@ -429,7 +407,6 @@ def test_a_cell_whose_swept_value_is_an_interpolation_is_failed_by_its_key(
     assert said["show"] == [("lr=0.01", "failed"), ("lr=0.1", "completed")]
     assert said["show_failed"][0]["lr"] == "0.01"  # the key's text
     assert said["reload"] == [("lr=0.01", error)]
-    assert said["mcp"] == [("lr=0.01", "0", error)]
     assert said["export"] == ["0.01,failed,", "0.1,completed,0.1"]
     assert said["diff"] == ["lr=0.01", "lr=0.1"]
 
@@ -465,12 +442,11 @@ def test_a_fresh_dir_whose_job_died_before_its_record_is_read_alike(tmp_path, en
         assert said["show"] == [("x=2", "failed"), ("x=5", "completed")]
         assert said["show_failed"][0]["x"] == 2
         assert said["reload"] == [("x=2", error)]
-        assert said["mcp"] == [("x=2", "0", error)]
         assert said["export"] == ["2,failed,", "5,completed,5.0"]
         assert said["diff"] == ["x=2", "x=5"]
     else:
         assert said["show"] == [("x=5", "running")]
-        assert said["reload"] == said["mcp"] == []
+        assert said["reload"] == []
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             loaded = _Failing().load_from_dir(wd, METRICS_FILE)
@@ -536,7 +512,7 @@ def test_an_earlier_runs_manifest_calls_no_cell_of_the_latest_run_failed(
     _put_back(wd / "0", earlier, then)
 
     said = _what_readers_say(wd)
-    assert said["reload"] == said["mcp"] == []
+    assert said["reload"] == []
     assert all(status != "failed" for _, status in said["show"])
     assert not any(line.endswith(",failed,") for line in said["export"])
     with warnings.catch_warnings():
@@ -594,7 +570,6 @@ def test_a_group_cell_only_its_manifest_calls_failed_is_failed_beside_a_late_rec
     error = "RuntimeError('boom small')"
     assert said["show"] == [("model=big", "completed"), ("model=small", "failed")]
     assert said["reload"] == [("model=small", error)]
-    assert said["mcp"] == [("model=small", "0", error)]
     assert said["export"] == ["big,completed,8.0", "small,failed,"]
     assert said["diff"] == ["model=big", "model=small"]
     assert said["show_others"] == [("model=big", "completed")]  # the late record
@@ -645,7 +620,6 @@ def test_a_root_group_cell_only_its_manifest_calls_failed_is_failed_beside_a_lat
     error = "RuntimeError('boom fast')"
     assert said["show"] == [("speed=fast", "failed"), ("speed=slow", "completed")]
     assert said["reload"] == [("speed=fast", error)]
-    assert said["mcp"] == [("speed=fast", "0", error)]
     assert said["export"] == ["fast,failed,", "slow,completed,8.0"]
     assert said["diff"] == ["speed=fast", "speed=slow"]
     assert said["show_others"] == [("speed=slow", "completed")]  # the late record
@@ -676,140 +650,12 @@ def test_an_earlier_runs_manifest_dated_with_the_snapshot_is_not_its_word(tmp_pa
     os.utime(wd / MANIFEST_FILE, ns=(snapshot, snapshot))
 
     said = _what_readers_say(wd)
-    assert said["reload"] == said["mcp"] == []
+    assert said["reload"] == []
     assert said["show"] == [("x=4", "running")]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         loaded = _Failing().load_from_dir(wd, METRICS_FILE)
     assert sorted(s["combo"] for s in loaded.skipped) == ["x=2", "x=4"]
-
-
-def test_the_mcp_server_serves_no_metrics_where_a_cell_lost_its_record(tmp_path):
-    """A finished sweep whose dir 0 has lost its record (deleted, or cut
-    short): the reload counts x=2 not run and the views list no row for it,
-    and the MCP server serves that run without its metrics file, saying
-    why. A plain Hydra run's dir, whose snapshot names no run, keeps its
-    file.
-
-    Regression: unreleased (round 9, F16): the server served the file as
-    the run's result, which no other reader gave."""
-    import warnings
-
-    from mushin._resume import STATUS_FILE
-    from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_metrics
-
-    wd = tmp_path / "s"
-    _sweep(wd, [2, 5], 0)
-    (wd / "0" / STATUS_FILE).write_text("{cut short")
-    said = _what_readers_say(wd)
-    assert said["show"] == [("x=5", "completed")]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        loaded = _Failing().load_from_dir(wd, METRICS_FILE)
-        served = _get_metrics(wd)
-    assert [s["combo"] for s in loaded.skipped] == ["x=2"]
-    assert served["per_run"] == [{}, {"mushin_metrics": {"v": 5.0}}]
-    assert "no record" in served["unreadable"]["0"][METRICS_FILE]
-
-    # A plain Hydra run: its snapshot names no run, and it keeps its file.
-    plain = tmp_path / "plain" / "0"
-    (plain / ".hydra").mkdir(parents=True)
-    (plain / ".hydra" / "config.yaml").write_text("x: 1\n")
-    (plain / ".hydra" / "hydra.yaml").write_text("hydra:\n  job:\n    num: 0\n")
-    (plain / METRICS_FILE).write_text('{"v": 1.0}')
-    served = _get_metrics(plain.parent)
-    assert served["per_run"] == [{"mushin_metrics": {"v": 1.0}}]
-
-
-@pytest.mark.parametrize(
-    "case", ["late job's", "own, named", "own, unnamed", "unnamed, after"]
-)
-def test_get_failures_shows_a_traceback_only_of_its_failures_run(tmp_path, case):
-    """x=2 failed in dir 0, which then holds no record of it, so only the
-    run's manifest calls it failed. Its `mushin_error.txt` is shown only
-    when it is that run's: it names that run on its first line (`own,
-    named`), or, from before the line was written, it dates between the
-    snapshot and the manifest (`own, unnamed`). A late job of an earlier
-    run's file (`late job's`), or an unnamed one written after the
-    manifest (`unnamed, after`), is not shown, and `traceback_error` says
-    so; x=5's own traceback is shown.
-
-    Regression: unreleased (round 9, F17): `get_failures` showed the late
-    job's traceback beside the latest run's error."""
-    from mushin._resume import STATUS_FILE
-    from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE, METRICS_FILE
-    from mushin.mcp.server import _get_failures
-
-    wd = tmp_path / "s"
-    _sweep(wd, [4], 1, fail=[4])
-    theirs = {n: (wd / "0" / n).read_bytes() for n in (STATUS_FILE, ERROR_FILE)}
-    _sweep(wd, [2, 5], 0, fail=[2, 5])
-    error = wd / "0" / ERROR_FILE
-    snapshot = (wd / "0" / ".hydra" / "hydra.yaml").stat().st_mtime_ns
-    manifest = (wd / MANIFEST_FILE).stat().st_mtime_ns
-    if case == "late job's":
-        _put_back(wd / "0", theirs, manifest + 10**9)
-    else:
-        (wd / "0" / STATUS_FILE).unlink()
-        if case != "own, named":
-            # As a mushin from before the run line wrote it.
-            error.write_text(error.read_text().split("\n", 1)[1])
-            t = manifest + 10**9 if case == "unnamed, after" else snapshot
-            os.utime(error, ns=(t, t))
-            os.utime(wd / MANIFEST_FILE, ns=(manifest, manifest))
-    (wd / "0" / METRICS_FILE).unlink(missing_ok=True)
-
-    said = _what_readers_say(wd)
-    assert said["reload"] == [
-        ("x=2", "RuntimeError('boom x=2 k=0')"),
-        ("x=5", "RuntimeError('boom x=5 k=0')"),
-    ]
-    assert said["mcp"] == [(c, d, e) for (c, e), d in zip(said["reload"], "01")]
-    shown = case in ("own, named", "own, unnamed")
-    assert said["tracebacks"] == {
-        "x=2": "RuntimeError: boom x=2 k=0" if shown else None,
-        "x=5": "RuntimeError: boom x=5 k=0",
-    }
-    if not shown:
-        (failure,) = [f for f in _get_failures(wd)["failures"] if f["dir"] == "0"]
-        assert "another run's" in failure["traceback_error"]
-
-
-@pytest.mark.parametrize("when", ["as written", "after the manifest"])
-def test_get_failures_shows_the_traceback_of_a_sweep_mushin_0_20_wrote(tmp_path, when):
-    """A sweep as mushin 0.20 left it: its records name their run, its
-    manifest names none, and its error files have no run line. A failed
-    cell's traceback is its own when it dates between the cell's snapshot
-    and the manifest, as it does as written: `get_failures` shows it beside
-    the manifest's error, as the reload gives that error. One dated after
-    the manifest is not shown, and `traceback_error` says why.
-
-    Regression: unreleased (round 10, G10): a failed record's traceback
-    without a run line was shown only when the record's run was the
-    manifest's, which a 0.20 manifest never names, so every 0.20 sweep's
-    tracebacks were hidden as another run's."""
-    from mushin._sweep_io import ERROR_FILE, MANIFEST_FILE
-    from mushin.mcp.server import _get_failures
-
-    wd = tmp_path / "s"
-    _sweep(wd, [2, 5], 0, fail=[2])
-    as_mushin_0_20(wd)
-    if when == "after the manifest":
-        t = (wd / MANIFEST_FILE).stat().st_mtime_ns + 10**9
-        os.utime(wd / "0" / ERROR_FILE, ns=(t, t))
-
-    said = _what_readers_say(wd)
-    error = "RuntimeError('boom x=2 k=0')"
-    assert said["reload"] == [("x=2", error)]
-    assert said["mcp"] == [("x=2", "0", error)]
-    shown = when == "as written"
-    assert said["tracebacks"] == {
-        "x=2": "RuntimeError: boom x=2 k=0" if shown else None
-    }
-    if not shown:
-        (failure,) = _get_failures(wd)["failures"]
-        assert "another run's" in failure["traceback_error"]
 
 
 @settings(
@@ -832,7 +678,7 @@ def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
     earlier run wrote its own, or the record was lost). The reload keys the
     dir by its snapshot's job number in the grid and takes the manifest
     entry naming the dir, as the views do, so it lists the cell failed, in
-    that dir, with the manifest's error, as `show` and `get_failures` do.
+    that dir, with the manifest's error, as `show` does.
 
     Regression: unreleased (round 10, G11): the reload looked the manifest
     up by a key recomputed for the job, which only the cell's own record
@@ -841,7 +687,6 @@ def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
 
     from mushin._resume import STATUS_FILE
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
 
     class PerJob(MultiRunMetricsWorkflow):
         @staticmethod
@@ -874,12 +719,10 @@ def test_an_interpolated_cell_without_a_standing_record_is_failed_alike(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         loaded = PerJob().load_from_dir(wd, METRICS_FILE)
-        failures = _get_failures(wd)["failures"]
         rows = mushin.show(wd).rows
     assert [(f["working_dir"], f["exception"]) for f in loaded.failures] == [
         (str(cell.absolute()), error)
     ]
-    assert [(f["dir"], f["error"]) for f in failures] == [(cell.name, error)]
     # Its row's values are the manifest key's text: its snapshot writes x
     # as the interpolation, which does not key as the cell does.
     (row,) = [r for r in rows if r["status"] == "failed"]
@@ -894,9 +737,9 @@ def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how, dama
     overrides.yaml is damaged and its hydra.yaml holds no
     ``hydra.overrides.task``, or its overrides name no element of the grid
     (``+x=99``), or two (``+x=2`` and ``+x=5``). It names no cell in any
-    reader: the reload counts x=2 not run, `show`, the export, `diff` and
-    `get_failures` list no row the manifest gives, and each warns, naming
-    the dir as unreadable. Nothing is guessed from its position or its
+    reader: the reload counts x=2 not run, `show`, the export and `diff`
+    list no row the manifest gives, and each warns, naming the dir as
+    unreadable. Nothing is guessed from its position or its
     config.
 
     Regression: unreleased (round 11, H7): the reload keyed such a dir by
@@ -933,7 +776,7 @@ def test_a_dir_whose_snapshot_cannot_say_its_cell_names_none(tmp_path, how, dama
 
     said = _what_readers_say(wd)
     assert said["show"] == [("x=5", "completed")]
-    assert said["reload"] == said["mcp"] == []
+    assert said["reload"] == []
     assert said["export"] == ["5,completed,5.0"] and said["diff"] == ["x=5"]
     # The reload and `show` each name the dir as one that names no cell.
     readers = {
@@ -977,7 +820,7 @@ def test_a_completed_dir_from_before_records_whose_snapshot_cannot_say_has_no_re
     said = _what_readers_say(wd)
     error = "RuntimeError('boom x=2 k=0')"
     assert said["show"] == [("x=2", "failed"), ("x=7", "completed")]
-    assert said["reload"] == [("x=2", error)] and said["mcp"] == [("x=2", "0", error)]
+    assert said["reload"] == [("x=2", error)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         loaded = _Failing().load_from_dir(wd, METRICS_FILE)
@@ -986,81 +829,11 @@ def test_a_completed_dir_from_before_records_whose_snapshot_cannot_say_has_no_re
     assert [s["combo"] for s in loaded.skipped] == ["x=5"]
 
 
-@pytest.mark.parametrize("layout", ["0.20", "0.21", "0.21, copied"])
-def test_get_failures_dates_an_older_traceback_by_its_age_alone(tmp_path, layout):
-    """A failed cell's traceback from before the run line, as 0.20 left it
-    (its manifest names no run) or as 0.21 did (its record and manifest
-    name one run), is the failure's by its age alone: shown as written, as
-    it dates between the cell's snapshot and the manifest. A copy that did
-    not keep the files' times leaves it undated: it is not shown, and
-    `traceback_error` says why, though the manifest's error stays.
-
-    Regression: unreleased (round 12, J13): round 11 took the record's and
-    the manifest's run ids as the file's, which names none, so an earlier
-    run's file beside a later failure was shown (see
-    `test_get_failures_hides_an_earlier_runs_unnamed_traceback`)."""
-    from _sweep_files import as_mushin_0_21, copied_without_times
-    from mushin.mcp.server import _get_failures
-
-    wd = tmp_path / "s"
-    _sweep(wd, [2, 5], 0, fail=[2])
-    if layout == "0.20":
-        as_mushin_0_20(wd)
-    else:
-        as_mushin_0_21(wd)
-    if layout.endswith("copied"):
-        copied_without_times(wd)
-    said = _what_readers_say(wd)
-    assert said["mcp"] == [("x=2", "0", "RuntimeError('boom x=2 k=0')")]
-    shown = not layout.endswith("copied")
-    assert said["tracebacks"] == {
-        "x=2": "RuntimeError: boom x=2 k=0" if shown else None
-    }
-    if not shown:
-        (failure,) = _get_failures(wd)["failures"]
-        assert "names no run" in failure["traceback_error"]
-
-
-def test_get_failures_hides_an_earlier_runs_unnamed_traceback(tmp_path):
-    """As mushin 0.21 left a sweep (records and manifest name their run, an
-    error file names none): x=2 failed in dir 0 in a first run, and a
-    resume completed it, which leaves the first run's error file there. The
-    resumed cell's metrics file is then not the one its record wrote, so
-    `get_failures` lists it failed (its record and the manifest name one
-    run). The first run's traceback is not shown as that failure's: it
-    names no run, and it dates before the cell's snapshot.
-
-    Regression: unreleased (round 12, J13): round 11 showed it as the
-    failure's, since the record and the manifest named one run."""
-    import json
-    import warnings
-
-    from _sweep_files import as_mushin_0_21
-    from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
-
-    wd = tmp_path / "s"
-    _sweep(wd, [2, 5], 0, fail=[2])
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        _Failing().run(x=multirun([2, 5]), k=0, working_dir=str(wd), resume=True)
-    (wd / "0" / METRICS_FILE).write_text(json.dumps({"v": 99.0}), encoding="utf-8")
-    as_mushin_0_21(wd)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        (failure,) = _get_failures(wd)["failures"]
-    assert failure["combo"] == "x=2" and "is not the one" in failure["error"]
-    assert "traceback" not in failure
-    assert "names no run" in failure["traceback_error"]
-
-
 def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):
     """A sweep from before cell records: every reader takes each cell as
     its manifest gives it, as a reload has always read it: `show`, the
     export and `diff` list x=5 and x=7 completed, with their values, and
-    x=2 failed, as the reload and `get_failures` (with its error and
-    traceback) do.
+    x=2 failed, as the reload (with its error) does.
 
     Regression: unreleased (round 9, F18): the views listed only the
     failed cell, which only the manifest's failure rule reached."""
@@ -1078,8 +851,6 @@ def test_a_sweep_from_before_records_is_read_alike_by_every_reader(tmp_path):
     assert said["export"] == ["2,failed,", "5,completed,5.0", "7,completed,7.0"]
     assert said["diff"] == ["x=2", "x=5", "x=7"]
     assert said["reload"] == [("x=2", error)]
-    assert said["mcp"] == [("x=2", "0", error)]
-    assert said["tracebacks"] == {"x=2": "RuntimeError: boom x=2 k=0"}
 
 
 def test_a_row_only_the_manifest_gives_keeps_the_grids_column_order(tmp_path):

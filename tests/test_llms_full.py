@@ -497,36 +497,36 @@ def test_code_on_every_page_is_left_as_written():
 
 def test_links_in_code_are_left_as_written():
     text = (
-        "See [a](mcp.md), `[b](mcp.md)` and `x[0][mushin.run]`.\n\n"
-        "```markdown\n[c](mcp.md)\n```\n\n"
-        "````markdown\n```python\n[d](mcp.md)\n```\n[e](mcp.md)\n````\n\n"
-        "[f](mcp.md) after.\n"
+        "See [a](slurm.md), `[b](slurm.md)` and `x[0][mushin.run]`.\n\n"
+        "```markdown\n[c](slurm.md)\n```\n\n"
+        "````markdown\n```python\n[d](slurm.md)\n```\n[e](slurm.md)\n````\n\n"
+        "[f](slurm.md) after.\n"
     )
     anchors = {"mushin.run": "https://e.org/api/#mushin.run"}
     out = _hook()._absolute_links(text, "guides/x.md", "https://e.org/", None, anchors)
-    assert "[a](https://e.org/guides/mcp/)" in out
-    for kept in ("`[b](mcp.md)`", "`x[0][mushin.run]`", "[c](mcp.md)"):
+    assert "[a](https://e.org/guides/slurm/)" in out
+    for kept in ("`[b](slurm.md)`", "`x[0][mushin.run]`", "[c](slurm.md)"):
         assert kept in out
     # A four-backtick fence holds a three-backtick one.
-    assert "[d](mcp.md)" in out and "[e](mcp.md)" in out
-    assert "[f](https://e.org/guides/mcp/) after." in out
+    assert "[d](slurm.md)" in out and "[e](slurm.md)" in out
+    assert "[f](https://e.org/guides/slurm/) after." in out
 
 
 def test_every_link_form_becomes_a_site_url():
     text = (
-        '[a](mcp.md "Title") [b](<mcp.md>) ![logo](../assets/logo.png)\n'
-        "[g](mcp.md 'Single') [h](mcp.md (Paren))\n\n"
-        "[c]: mcp.md#top\n\n"
-        "!!! note\n    [i]: mcp.md\n"
+        '[a](slurm.md "Title") [b](<slurm.md>) ![logo](../assets/logo.png)\n'
+        "[g](slurm.md 'Single') [h](slurm.md (Paren))\n\n"
+        "[c]: slurm.md#top\n\n"
+        "!!! note\n    [i]: slurm.md\n"
     )
     out = _hook()._absolute_links(text, "guides/x.md", "https://e.org/")
-    assert '[a](https://e.org/guides/mcp/ "Title")' in out
-    assert "[b](https://e.org/guides/mcp/)" in out
+    assert '[a](https://e.org/guides/slurm/ "Title")' in out
+    assert "[b](https://e.org/guides/slurm/)" in out
     assert "![logo](https://e.org/assets/logo.png)" in out
-    assert "[g](https://e.org/guides/mcp/ 'Single')" in out
-    assert "[h](https://e.org/guides/mcp/ (Paren))" in out
-    assert "[c]: https://e.org/guides/mcp/#top" in out
-    assert "    [i]: https://e.org/guides/mcp/" in out
+    assert "[g](https://e.org/guides/slurm/ 'Single')" in out
+    assert "[h](https://e.org/guides/slurm/ (Paren))" in out
+    assert "[c]: https://e.org/guides/slurm/#top" in out
+    assert "    [i]: https://e.org/guides/slurm/" in out
 
 
 def test_only_a_reference_to_a_documented_object_is_rewritten():

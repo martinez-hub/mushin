@@ -8,7 +8,7 @@ updates:
     # Move uv.lock only, never pyproject.toml: its floors and caps are
     # decisions about what mushin supports, not version bumps (see the note on
     # floors below). A new version that needs a manifest change, such as one
-    # past a cap (`mcp < 3`, the docs group's `mkdocs-material < 10` and
+    # past a cap (the docs group's `mkdocs-material < 10` and
     # `mkdocstrings < 2`), gets no PR: raise the cap by hand.
     versioning-strategy: lockfile-only
     open-pull-requests-limit: 5

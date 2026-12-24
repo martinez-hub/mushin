@@ -7,8 +7,8 @@ cut short, another cell's result, a hand edit) as a cell with no result, by
 one rule (`_sweep_io.metrics_not_recorded`). A record that names no digest
 (from before the field) is read as before.
 
-Its readers here: `load_from_dir`, `show`, `best`, `diff`, the export, the
-MCP server, a resume, and what a resume set aside (`clear_displaced` keeps
+Its readers here: `load_from_dir`, `show`, `best`, `diff`, the export, a
+resume, and what a resume set aside (`clear_displaced` keeps
 an entry while no dir records its cell completed with its result, and
 `show` counts those)."""
 
@@ -120,8 +120,7 @@ def test_no_reader_takes_a_metrics_file_its_record_did_not_write(
     cell's result. A reload gives the cell NaN and lists it failed with the
     reason, in one warning; `show`, the export and `diff` list it failed with
     no metrics, and its progress line counts it failed; `best` never picks
-    it; the MCP server serves the run without the file and says why; and a
-    resume runs exactly those cells again, leaving nothing set aside.
+    it; and a resume runs exactly those cells again, leaving nothing set aside.
 
     Regression: 0.21.0 (E5): every reader but a resume (which checks since
     R02, unreleased) read whatever metrics file was beside a completed
@@ -203,26 +202,6 @@ def test_no_reader_takes_a_metrics_file_its_record_did_not_write(
             assert not r["deltas"], r
         else:
             assert r["deltas"] == {"v": (good[r["x"]], good[r["x"]], 0.0)}, r
-
-    # The MCP server: the run without the file, and why.
-    try:
-        from mushin.mcp import server
-    except ImportError:  # no `mcp` extra
-        server = None
-    if server is not None:
-        runs = server._load_runs(wd)
-        by_x = {int(r.cfg.x): r for r in runs}
-        for x in grid:
-            if x in bad:
-                assert "mushin_metrics" not in by_x[x].metrics, by_x[x]
-                assert _REFUSED in by_x[x].errors[METRICS_FILE], by_x[x]
-            else:
-                assert by_x[x].metrics["mushin_metrics"] == {"v": good[x]}
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            listed = server._get_failures(wd)["failures"]
-        # Each with the reason a reload gives, not a manifest's error.
-        assert {f["combo"]: f["error"] for f in listed} == failures
 
     # A resume: exactly those cells run again, and nothing stays aside.
     _CALLS.clear()
@@ -373,8 +352,7 @@ def test_a_metrics_file_beside_a_current_record_that_wrote_none_is_ignored(
     beside it anyway, which no task of that attempt wrote: the file is not
     its result, and every reader ignores it, once warned. `show` lists the
     cell completed with no metrics, a reload gives NaN and the cell
-    completed, the MCP server serves the run without the file and says why,
-    and a resume reuses the cell with no metrics and leaves no such file in
+    completed, and a resume reuses the cell with no metrics and leaves no such file in
     its dir. A file the task wrote itself loads as before.
 
     Regression: 0.21.0 (N-B): every reader took the file for the cell's
@@ -408,15 +386,6 @@ def test_a_metrics_file_beside_a_current_record_that_wrote_none_is_ignored(
     assert back.is_complete and back.failures == []
     assert "v" not in ds  # no cell has the metric: the file is not read
     assert ds["w"].values.tolist() == [1.25, 2.25]  # the task's own file is
-
-    try:
-        from mushin.mcp import server
-    except ImportError:  # no `mcp` extra
-        server = None
-    if server is not None:
-        by_x = {int(r.cfg.x): r for r in server._load_runs(wd)}
-        assert "mushin_metrics" not in by_x[2].metrics
-        assert _IGNORED in by_x[2].errors[METRICS_FILE], by_x[2].errors
 
     _CALLS.clear()
     with warnings.catch_warnings(record=True) as caught:

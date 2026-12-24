@@ -110,7 +110,7 @@ def write_cell_status(
     reader applies, so nothing is recorded that a reload would then reject),
     never one without the other, they let a reload sort the cells and key
     config-group axes without parsing hydra.yaml, which is most of a reload's
-    time; see ``sidecar_job_fields``.
+    time; see ``sidecar_state``.
 
     ``budget_id`` names the run whose ``max_total_seconds`` budget the cell
     started under; the runner records it with 'running', so a cell that a
@@ -463,31 +463,27 @@ def _records_job_fields(num: Any, choices: Any) -> bool:
     return isinstance(choices, dict) and job_fields_as_written(num, choices)
 
 
-def sidecar_job_fields(cell_dir, hydra_yaml=None) -> tuple[int, dict] | None:
-    """The job number and config-group choices this cell's status sidecar
-    records, as ``read_hydra_job`` reads them from its hydra.yaml, or None
-    when the sidecar has none to use: a sweep from before they were recorded,
-    a field of the wrong shape (choices must be a mapping; a sidecar never
-    records a number without them), a sidecar older than ``hydra_yaml``, or a
-    ``hydra_yaml`` that is there but cannot be examined.
-
-    Hydra writes a job's hydra.yaml before the task runs, and the task writes
-    the sidecar, so a sidecar older than the hydra.yaml beside it predates
-    that job: a previous sweep's record of a reused directory (the new job was
-    killed before its first status write), or a copy that did not keep the
-    files' times. Either way that hydra.yaml is the one to read."""
-    return sidecar_state(cell_dir, hydra_yaml)[0]
-
-
 def sidecar_state(
     cell_dir, hydra_yaml=None, *, latest_run: str | None = None
 ) -> tuple[tuple[int, dict] | None, bool]:
-    """``sidecar_job_fields``, and whether the sidecar gives way to
-    ``hydra_yaml``: it is older (a record a later job's snapshot came
-    after, which `record_of_another_run` then judges by the run that
-    snapshot names), or, with ``latest_run`` (the run the sweep's
-    multirun.yaml names), it does not stand beside it (`judge_record`: a
-    late record of another run, newer than the latest run's snapshot). A
+    """The job number and config-group choices this cell's status sidecar
+    records, as ``read_hydra_job`` reads them from its hydra.yaml, and
+    whether the sidecar gives way to ``hydra_yaml``.
+
+    The first is None when the sidecar has none to use: a sweep from before
+    they were recorded, a field of the wrong shape (choices must be a
+    mapping; a sidecar never records a number without them), a sidecar that
+    gives way, or a ``hydra_yaml`` that is there but cannot be examined.
+
+    The sidecar gives way when it is older. Hydra writes a job's hydra.yaml
+    before the task runs, and the task writes the sidecar, so one older than
+    the hydra.yaml beside it predates that job: a previous sweep's record of
+    a reused directory (the new job was killed before its first status
+    write), or a copy that did not keep the files' times.
+    `record_of_another_run` then judges it by the run that snapshot names.
+    With ``latest_run`` (the run the sweep's multirun.yaml names), it also
+    gives way when it does not stand beside ``hydra_yaml`` (`judge_record`:
+    a late record of another run, newer than the latest run's snapshot). A
     record that does not stand is not the dir's cell's, so it keys nothing:
     the job number and config-group choices are the snapshot's, as every
     view takes them."""
@@ -6582,8 +6578,7 @@ def read_cell_status(cell_dir) -> dict | None:
     except (ValueError, OSError, RecursionError):
         # ValueError covers JSONDecodeError, a non-UTF-8 file and an integer
         # past Python's digit limit; RecursionError a file nested too deep. All
-        # read as a corrupt sidecar, as the MCP server lists a directory of runs
-        # it did not write.
+        # read as a corrupt sidecar: a sweep dir may come from elsewhere.
         return None
     if not isinstance(data, dict):
         return None

@@ -47,7 +47,6 @@ from mushin._hydra import (
     store_config,
     version_base_kwargs,
     yaml_config,
-    yaml_data,
     zen_resolves,
 )
 from mushin._zen import zen as mushin_zen
@@ -1740,52 +1739,59 @@ _YAML_VALUES = st.recursive(
         st.from_regex(r"[a-z][a-z0-9_]{0,4}", fullmatch=True), _YAML_VALUES, max_size=4
     )
 )
-def test_yaml_data_reads_the_values_omegaconf_builds_its_config_from(config):
-    """`yaml_data` parses a file as `OmegaConf.load` does, by OmegaConf's
+def test_yaml_config_reads_back_the_config_omegaconf_wrote(config):
+    """`yaml_config` parses a file as `OmegaConf.load` does, by OmegaConf's
     own loader (moved and rewritten in OmegaConf 2.4.1): a config's values,
-    as the config it builds holds them."""
+    as the config that was written held them."""
     from omegaconf import OmegaConf
 
-    text = OmegaConf.to_yaml(OmegaConf.create(config)).encode()
-    built = OmegaConf.to_container(yaml_config(text, "w"), resolve=False)
-    assert yaml_data(text, "w") == built
+    written = OmegaConf.create(config)
+    text = OmegaConf.to_yaml(written).encode()
+    assert yaml_config(text, "w") == written
 
 
 @pytest.mark.parametrize(
-    "text", ["x: 1e-3\n", "x: [1e5, .5, '1', 0x10, true, null]\n", "{a: {b: [c]}}\n"]
+    ("text", "values"),
+    [
+        ("x: 1e-3\n", {"x": 0.001}),
+        (
+            "x: [1e5, .5, '1', 0x10, true, null]\n",
+            {"x": [100000.0, 0.5, "1", 16, True, None]},
+        ),
+        ("{a: {b: [c]}}\n", {"a": {"b": ["c"]}}),
+    ],
 )
-def test_yaml_data_reads_hand_written_yaml_as_omegaconf_does(text):
+def test_yaml_config_reads_hand_written_yaml_as_omegaconf_does(text, values):
     """OmegaConf's loader reads YAML 1.2's floats (``1e-3``), which PyYAML's
     own reads as text."""
     from omegaconf import OmegaConf
 
-    built = OmegaConf.to_container(yaml_config(text.encode(), "w"), resolve=False)
-    assert yaml_data(text.encode(), "w") == built
+    assert yaml_config(text.encode(), "w") == OmegaConf.create(values)
 
 
-def test_yaml_data_keeps_keys_equal_only_as_text():
-    """Which OmegaConf 2.4.1 builds no config from (2.3 does), and the MCP
-    server serves without those keys."""
+def test_yaml_config_says_why_it_refuses_keys_equal_only_as_text():
+    """OmegaConf 2.4.1 builds no config from such a file (2.3 does)."""
     text = b"1: a\n'1': b\nn: [{0: c, '0': d}]\n"
-    assert yaml_data(text, "w") == {1: "a", "1": "b", "n": [{0: "c", "0": "d"}]}
     if hydra_at_least_14():  # OmegaConf 2.4.1, which hydra-core 1.4 requires
         with pytest.raises(YamlReadError, match="KeyValidationError"):
             yaml_config(text, "w")
+    else:
+        assert dict(yaml_config(text, "w"))[1] == "a"
 
 
-def test_yaml_data_reads_under_mushins_node_limit_or_the_users(monkeypatch):
+def test_yaml_config_reads_under_mushins_node_limit_or_the_users(monkeypatch):
     """As `load_yaml` reads: a long list past OmegaConf 2.4.1's default
     limit, unless the user set one, which then decides."""
     from omegaconf import OmegaConf
 
     text = OmegaConf.to_yaml(OmegaConf.create({"ws": list(range(12_000))})).encode()
-    assert len(yaml_data(text, "w")["ws"]) == 12_000
+    assert len(yaml_config(text, "w")["ws"]) == 12_000
     monkeypatch.setenv("OMEGACONF_MAX_YAML_EXPANDED_NODES", "100")
     if _hydra._load_takes_node_limit():
         with pytest.raises(YamlReadError, match="(?i)node"):
-            yaml_data(text, "w")
+            yaml_config(text, "w")
     else:  # an OmegaConf without the limit reads it
-        assert len(yaml_data(text, "w")["ws"]) == 12_000
+        assert len(yaml_config(text, "w")["ws"]) == 12_000
 
 
 @pytest.mark.parametrize(
@@ -1798,13 +1804,12 @@ def test_yaml_data_reads_under_mushins_node_limit_or_the_users(monkeypatch):
     ],
     ids=["scalar", "empty", "too deep", "duplicate key"],
 )
-def test_yaml_data_refuses_what_yaml_config_refuses(text):
+def test_yaml_config_refuses_what_is_no_config(text):
     """No mapping or list at the top, YAML nested deeper than OmegaConf can
     build a config from, and a key given twice, which OmegaConf's loader
     refuses (PyYAML's keeps the last value)."""
-    for read in (yaml_config, yaml_data):
-        with pytest.raises(YamlReadError):
-            read(text.encode(), "w")
+    with pytest.raises(YamlReadError):
+        yaml_config(text.encode(), "w")
 
 
 def _nested(depth: int) -> str:

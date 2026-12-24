@@ -2688,8 +2688,8 @@ def omegaconf_yaml_loader_factory() -> Any:
 #: OmegaConf 2.4.1 and later. OmegaConf's default (10,000 nodes) refuses a
 #: config that merely holds a long list, so a sweep that ran could not be
 #: reloaded. A number, not None: OmegaConf applies its alias-expansion ratio
-#: check only under a limit, and a sweep dir may come from elsewhere (the MCP
-#: server reads such dirs).
+#: check only under a limit, and a sweep dir may come from elsewhere (a
+#: shared results directory).
 YAML_READ_NODE_LIMIT = 10_000_000
 
 #: The variable through which a user sets OmegaConf's node limit (2.4.1 on).
@@ -2802,7 +2802,7 @@ def yaml_config(data: bytes, where: Any) -> Any:
     named in errors): `load_yaml` on bytes already read.
 
     Read as ``OmegaConf.load`` reads a file (UTF-8, universal newlines),
-    parsed by OmegaConf's own loader (`yaml_data`, which reads back as
+    parsed by OmegaConf's own loader (`_omegaconf_loader`, which reads back as
     written a string OmegaConf's loader would read as a float) and built by
     ``OmegaConf.create``, as ``OmegaConf.load`` builds it; with
     `YAML_READ_NODE_LIMIT` on an OmegaConf that limits nodes, unless the
@@ -2819,35 +2819,32 @@ def yaml_config(data: bytes, where: Any) -> Any:
     while it was written reads as nothing, not as a config. Every such
     failure, and any error from the parse, is raised as `YamlReadError`
     from it; a ``MemoryError`` is raised as it is."""
-    from omegaconf import OmegaConf
-
-    # `_read_yaml` has refused a file whose top is no mapping or list, so
-    # what the parse gives is one, which `OmegaConf.load` hands to
-    # `OmegaConf.create`, as here (its node limit bounds only the parse).
-    return _read_yaml(data, where, lambda text: OmegaConf.create(_parsed(text)))
-
-
-def yaml_data(data: bytes, where: Any) -> Any:
-    """The values the YAML text ``data`` holds (dicts, lists and scalars),
-    as ``OmegaConf.load`` parses them before it builds a config from them:
-    for a reader that serves a file OmegaConf will not build a config from.
-    OmegaConf 2.4.1 refuses one whose mapping holds keys equal only as text
-    (``1`` beside ``"1"``), which OmegaConf 2.3 builds, so Hydra 1.3 writes
-    such a config (the MCP server serves it without those keys).
-
-    Parsed by OmegaConf's own loader, with `yaml_config`'s checks and node
-    limit, and refused as `yaml_config` refuses: `YamlReadError`, or a
-    ``MemoryError`` as it is."""
-    return _read_yaml(data, where, _parsed)
-
-
-def _parsed(text: str) -> Any:
-    """The values the YAML ``text`` holds, parsed by `_omegaconf_loader`."""
     import io
 
     import yaml
+    from omegaconf import OmegaConf
 
-    return yaml.load(io.StringIO(text), Loader=_omegaconf_loader())
+    patch_yaml_loader_for_paths()
+    try:
+        # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
+        # a decoding error is the file's content, not its read.
+        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+        # OmegaConf 2.4.1 and later bound alias expansion themselves, as
+        # the user configures them (`NODE_LIMIT_ENV`); 2.2-2.3 do not.
+        check_yaml_nesting(text, where, aliases=not _load_takes_node_limit())
+        top = _not_a_container(text)
+        if top is None:
+            # A mapping or a list, which `OmegaConf.load` hands to
+            # `OmegaConf.create`, as here (its node limit bounds only the
+            # parse).
+            return OmegaConf.create(
+                yaml.load(io.StringIO(text), Loader=_omegaconf_loader())
+            )
+    except MemoryError:
+        raise
+    except Exception as e:
+        raise YamlReadError(f"{where}: not a config ({type(e).__name__}: {e})") from e
+    raise YamlReadError(f"{where}: not a config: {top}, not a mapping or a list")
 
 
 def _omegaconf_loader() -> Any:
@@ -2916,30 +2913,6 @@ def _written_bare(text: str) -> bool:
     except ValueError:
         return OmegaConf.to_yaml({"v": text}) == f"v: {text}\n"
     return False
-
-
-def _read_yaml(data: bytes, where: Any, parse: Callable[[str], Any]) -> Any:
-    """``parse`` (`yaml_config`'s, or `yaml_data`'s) of ``data``, decoded as
-    ``OmegaConf.load`` decodes a file, once `yaml_config`'s checks pass;
-    their failures and ``parse``'s errors raised as `YamlReadError`."""
-    import io
-
-    patch_yaml_loader_for_paths()
-    try:
-        # As `open(path, encoding="utf-8")` reads, which OmegaConf.load uses:
-        # a decoding error is the file's content, not its read.
-        text = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
-        # OmegaConf 2.4.1 and later bound alias expansion themselves, as
-        # the user configures them (`NODE_LIMIT_ENV`); 2.2-2.3 do not.
-        check_yaml_nesting(text, where, aliases=not _load_takes_node_limit())
-        top = _not_a_container(text)
-        if top is None:
-            return parse(text)
-    except MemoryError:
-        raise
-    except Exception as e:
-        raise YamlReadError(f"{where}: not a config ({type(e).__name__}: {e})") from e
-    raise YamlReadError(f"{where}: not a config: {top}, not a mapping or a list")
 
 
 def _not_a_container(text: str) -> str | None:

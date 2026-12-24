@@ -121,11 +121,6 @@ viz = ["matplotlib >= 3.8.4"]
 # NumPy 2 cannot import. Verified by the min-version CI job (netCDF4 is in the
 # dev group).
 netcdf = ["netCDF4 >= 1.7.0"]
-# The MCP server builds on the mcp 2.x SDK's `mcp.server.mcpserver`; 2.0
-# removed the 1.x `mcp.server.fastmcp` it was first built on (#163). The `< 3`
-# cap guards against the next major removing a module the same way.
-# Deprecated in 0.22, with the MCP server it installs for; both go in 0.23.
-mcp = ["mcp >= 2, < 3"]
 # hydra-submitit-launcher, the Hydra launcher behind
 # `launcher="submitit_slurm"`, which submits each cell to SLURM.
 # Floor 1.2.0: the first release whose SLURM config takes `account`,
@@ -143,13 +138,13 @@ slurm = ["hydra-submitit-launcher >= 1.2.0"]
 # 0.17.1, for the reasons given there.
 zen = ["hydra-zen >= 0.17.1"]
 # torch and PyTorch Lightning: `mushin.lightning` (HydraDDP, HydraFSDP,
-# MetricsCallback) and the torch-format files (checkpoints and `*.pt` metrics) that `load_from_checkpoint`, `load_experiment`,
-# `load_metrics` and the MCP server read. Without them each of these raises an
-# ImportError naming this extra, and the sweep -> dataset core runs. Both are
-# also core dependencies for this release only (see above), so this extra
-# changes nothing yet; it lets users depend on it ahead of the release that
-# drops them from the core. Same floors as there, for the reasons given
-# there: torch 2.8.0 is the first release that can destroy a process group
+# MetricsCallback) and the torch-format files (checkpoints and `*.pt`
+# metrics) that `load_from_checkpoint`, `load_experiment` and `load_metrics`
+# read. Without them each of these raises an ImportError naming this extra,
+# and the sweep -> dataset core runs. Both are also core dependencies for
+# this release only (see above), so this extra changes nothing yet; it lets
+# users depend on it ahead of the release that drops them from the core.
+# Same floors as there, for the reasons given there: torch 2.8.0 is the first release that can destroy a process group
 # safely, and the min-version CI job runs Lightning 2.4 with it.
 lightning = [
     "torch >= 2.8.0",
@@ -167,10 +162,6 @@ eval = [
     "torchmetrics >= 1.0",
     "scipy >= 1.13",
 ]
-
-[project.scripts]
-# Deprecated in 0.22 (it says so on stderr when it starts); removed in 0.23.
-mushin-mcp = "mushin.mcp.__main__:main"
 
 [project.urls]
 Homepage = "https://github.com/martinez-hub/mushin"
@@ -210,7 +201,6 @@ dev = [
     "towncrier >= 23.11",
     "matplotlib >= 3.8.4",  # the `viz` extra's floor (explained there)
     "netCDF4 >= 1.7.0",  # the `netcdf` extra's floor (explained there)
-    "mcp >= 2, < 3",  # the `mcp` extra's bounds (explained there)
     # dev-only: powers examples/sklearn_sweep.py (a non-Lightning sweep demo) and
     # its test. mushin itself has no scikit-learn dependency or integration.
     # Floor is 1.4.2 — the first release compatible with NumPy 2; earlier
@@ -264,12 +254,6 @@ filterwarnings = [
     # Scoped to pyparsing so real deprecations from torch/lightning/xarray are
     # not silently swallowed suite-wide.
     "ignore:.* deprecated - use .*:DeprecationWarning:pyparsing",
-    # What 0.22 deprecates, which its own tests use on purpose until 0.23
-    # removes it (take these lines out with it). tests/test_deprecations.py
-    # checks each warning; pytest.warns and simplefilter("always") record a
-    # warning whatever these say. Each names its message, so any other
-    # deprecation still shows.
-    "ignore:mushin's MCP server:DeprecationWarning",
 ]
 
 [tool.ruff]

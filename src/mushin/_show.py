@@ -72,15 +72,13 @@ class _Latest:
     started: float | None = None
 
 
-def _latest_run(root: Path, stacklevel: int, within=None) -> _Latest:
+def _latest_run(root: Path, stacklevel: int) -> _Latest:
     """``root/multirun.yaml``'s `_Latest`. No file names no run (a dir of
     hand-written cells, or a run killed before its sweeper wrote the file).
     One that cannot be read names none either, with a warning, placed
     ``stacklevel`` frames up from here (at the view's caller): the views
     then scope the dir as a sweep from before runs were named, and ``show``
-    prints no progress line. One that ``within`` fails (`_scan`'s, the MCP
-    server's ``--root``, which a symlink must not lead out of) is not read,
-    and names none, with no warning: the server says so itself."""
+    prints no progress line."""
     from omegaconf import OmegaConf
 
     from ._console import warn_best_effort
@@ -89,8 +87,6 @@ def _latest_run(root: Path, stacklevel: int, within=None) -> _Latest:
     from ._sweep_io import multirun_output_subdir, read_multirun
 
     path = multirun_path(root)
-    if within is not None and not within(path):
-        return _Latest()
     try:
         started = path.stat().st_mtime
         cfg = read_multirun(root)
@@ -181,8 +177,6 @@ def _scan(
     records: list | None = None,
     latest: _Latest | None = None,
     stacklevel: int = 3,
-    within=None,
-    outside: list | None = None,
     lost: list | None = None,
 ) -> tuple[list[dict], float]:
     """``_read_cells`` plus the mtime of the sweep's manifest (0.0 when none
@@ -190,17 +184,15 @@ def _scan(
     cell's record and Hydra snapshot are stat'ed (their ages), and the
     snapshot is read only when it is the newer. ``mtimes`` records every
     cell's ``status_mtime`` (``best(over=)`` reads it); otherwise the field
-    is 0.0, as is ``snapshot_mtime``, its Hydra snapshot's (which a cell's
-    files of its run all come after). Each cell also carries its record's
-    ``run_id``, ``job_num``,
+    is 0.0. Each cell also carries its record's ``run_id``, ``job_num``,
     ``job_id`` and ``job`` (the ``submitit`` entry naming its job, or None),
     and ``another_run``: True for a record of another run than the latest
     in a dir of the latest run, newer than its snapshot there
     (`judge_record`'s ``late``: a late job of an earlier run, or a copy that
     did not keep the files' times). Such a row is not the latest run's
-    result, which a reload, `collect` and the MCP server give that dir none
-    of: ``show`` lists it as that run's row, while `best`, `diff`,
-    `export.table` and the MCP server's ``get_failures`` leave it out.
+    result, which a reload and `collect` give that dir none of: ``show``
+    lists it as that run's row, while `best`, `diff` and `export.table`
+    leave it out.
 
     ``latest`` is the root's `_Latest`, for a caller that has read it;
     else it is read here, with a warning's ``stacklevel`` from here (`best`
@@ -212,23 +204,11 @@ def _scan(
     may be one of an earlier run, or of a dir another run took since
     (`_queued`).
 
-    ``within``, when given, is a test of a path (the MCP server's
-    ``--root``, which a symlink must not lead out of): a dir it fails, or
-    whose record, metrics file or Hydra snapshot it fails, is not read, and
-    is left out as a dir that holds no cell; a multirun.yaml or manifest it
-    fails is not read either, and the sweep is scoped as one without it
-    (the server names such a file itself). ``outside``, when given,
-    collects each such dir with the files ``within`` failed (the dir itself
-    among them, when it did), so the server can say which cells it did not
-    judge, and why.
-
     ``lost``, when given, collects the key of each cell the latest run's
     manifest lists completed whose dir holds no record (`lost_records`):
     no row is its, and the scan warns of it. `show` counts it not started."""
     from ._resume import STATUS_FILE
     from ._sweep_io import (
-        MANIFEST_FILE,
-        METRICS_FILE,
         Manifest,
         Recordless,
         cell_dirs,
@@ -251,32 +231,19 @@ def _scan(
     if not root.is_dir():
         raise FileNotFoundError(f"sweep directory not found: {root}")
     if latest is None:
-        latest = _latest_run(root, stacklevel + 1, within)
+        latest = _latest_run(root, stacklevel + 1)
     # Read once, for its time, for the cells only it calls failed and for
-    # the dirs it lists (`latest_run_dirs`, which is handed it); not through
-    # a symlink out of ``within``, as no other file is.
-    if within is None or within(root / MANIFEST_FILE):
-        manifest = Manifest.load_or_new(root, [])
-    else:
-        manifest = Manifest(root, [])
+    # the dirs it lists (`latest_run_dirs`, which is handed it).
+    manifest = Manifest.load_or_new(root, [])
     manifest_mtime = _manifest_mtime(root, manifest)
 
     def snapshot_of(d: Path) -> Path | None:
         return snapshot_path(d, SNAPSHOT_HYDRA, latest.output_subdir)
 
-    def readable(d: Path) -> bool:
-        if within is None:
-            return True
-        files = [d, d / STATUS_FILE, d / METRICS_FILE, snapshot_of(d)]
-        out = [f for f in files if f is not None and not within(f)]
-        if out and outside is not None:
-            outside.append((d, out))
-        return not out
-
     # The sweep's cell dirs at any depth, in number order (`cell_dirs`,
     # which a reload finds its job dirs by too), not the store where a
     # resume sets cells aside (`.mushin/`).
-    dirs = [p for p in cell_dirs(root, latest.output_subdir) if readable(p)]
+    dirs = cell_dirs(root, latest.output_subdir)
     # The one rule `load_from_dir` reloads by: a view lists no dir a reload
     # would not read, and none it would read is missing.
     ours = set(
@@ -317,12 +284,12 @@ def _scan(
             # it. One that cannot names no cell in any reader: no row the
             # manifest gives, and its grid cell is not run. A dir with no
             # snapshot at all is no job's, as a reload finds them: nothing
-            # to warn of. Its files are read within --root, as the dir's own.
+            # to warn of.
             snapshot = snapshot_path(d, output_subdir=sub)
             if not snapshot.is_dir():
                 names_none = True
             else:
-                texts, why = job_override_texts(snapshot, within=within)
+                texts, why = job_override_texts(snapshot)
                 if texts is None:
                     names_none = True
                     unnamed.append(
@@ -360,7 +327,7 @@ def _scan(
             if reading is not None and reading.status == "not run":
                 reading = None
         if reading is not None:
-            cells.append(_manifest_row(d, reading, latest, manifest, mtimes, within))
+            cells.append(_manifest_row(d, reading, latest, manifest, mtimes))
         if not has_cell:
             continue
         fields = {k: s.get(k) for k in ("run_id", "job_num", "job_id")}
@@ -369,20 +336,15 @@ def _scan(
         # A late record of an earlier run (`judge_record`) is that run's row
         # (`SweepProgress.earlier`), never the latest run's: marked, so
         # `show` labels it and the readers of results skip it.
-        status_mtime = snapshot_mtime = 0.0
+        status_mtime = 0.0
         if mtimes:
             try:
                 status_mtime = (d / STATUS_FILE).stat().st_mtime
             except FileNotFoundError:  # removed since it was read
                 status_mtime = 0.0
-            snapshot = snapshot_of(d)
-            try:
-                snapshot_mtime = 0.0 if snapshot is None else snapshot.stat().st_mtime
-            except OSError:  # none, or removed since: not known
-                snapshot_mtime = 0.0
         status = s.get("status", "pending")
         # Only the metrics file the record wrote (`metrics_not_recorded`),
-        # as a reload, the MCP server and a resume take it: beside another
+        # as a reload and a resume take it: beside another
         # one, a completed cell has no result, so it is listed failed; beside
         # one its record says its task never wrote, it completed with none.
         m, not_its = read_recorded_metrics(d, s)
@@ -401,7 +363,6 @@ def _scan(
                 "metrics": m,
                 "dir": d,
                 "status_mtime": status_mtime,
-                "snapshot_mtime": snapshot_mtime,
                 **fields,
                 "job": s["submitit"] if isinstance(s.get("submitit"), dict) else None,
                 # The job's own overrides, which tell two cells of one combo
@@ -409,8 +370,6 @@ def _scan(
                 "overrides": recorded_override_texts(s),
                 "refused": why,
                 "another_run": judged.late,
-                "by_manifest": False,
-                "dated": False,
             }
         )
     if refused:
@@ -466,10 +425,10 @@ def _scan(
         if not c["another_run"] and isinstance(c.get("combo"), dict)
     }
     for key, entry in failed_in_anothers_dir(manifest, latest.run_id, held).items():
-        if key not in listed and (within is None or within(root / entry["dir"])):
+        if key not in listed:
             cells.append(_failed_in_anothers_dir_row(root / entry["dir"], key, latest))
             listed.add(key)
-    gone = lost_records(manifest, latest.run_id, within=within, known=listed)
+    gone = lost_records(manifest, latest.run_id, known=listed)
     if lost is not None:
         lost.extend(key for key, _ in gone)
     if gone:
@@ -544,26 +503,24 @@ def _combo_of_key(key: str) -> dict[str, str]:
     return combo
 
 
-def _snapshot_combo(
-    d: Path, sub: str, key: str, within=None, order: Sequence[str] = ()
-) -> dict:
+def _snapshot_combo(d: Path, sub: str, key: str, order: Sequence[str] = ()) -> dict:
     """The combo of the cell the manifest's ``key`` names in dir ``d``,
     which holds no record of it (`_manifest_row`): its swept values
     as its Hydra snapshot (``d/<sub>/config.yaml``, and ``hydra.yaml``'s
     config-group choices) writes them, unresolved but for a swept dict
     (`_dict_as_received`), when they key as ``key`` does, so they are the
     cell's own values, as typed as a record's; else (a swept value written
-    as an interpolation, a file that cannot be read or lies outside
-    ``within``) the key's text (`_combo_of_key`).
+    as an interpolation, a file that cannot be read) the key's text
+    (`_combo_of_key`).
     Either way in ``order`` (the manifest's ``params``, the grid's order, as
     a record holds them), not the key's, which is sorted by name: the views
     take their columns' order from their rows'."""
-    combo = _snapshot_values(d, sub, key, within)
+    combo = _snapshot_values(d, sub, key)
     ranked = [p for p in order if p in combo] + [p for p in combo if p not in order]
     return {p: combo[p] for p in ranked}
 
 
-def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
+def _snapshot_values(d: Path, sub: str, key: str) -> dict:
     """`_snapshot_combo`'s values, in the key's order."""
     from omegaconf import OmegaConf
 
@@ -572,11 +529,8 @@ def _snapshot_values(d: Path, sub: str, key: str, within=None) -> dict:
     from ._sweep_io import combo_key
 
     text = _combo_of_key(key)
-    config = snapshot_path(d, SNAPSHOT_CONFIG, sub)
-    if within is not None and not within(config):
-        return text
     try:
-        cfg = load_yaml(config)
+        cfg = load_yaml(snapshot_path(d, SNAPSHOT_CONFIG, sub))
         tree = OmegaConf.to_container(cfg, resolve=False)
     except (OSError, YamlReadError, ValueError):
         return text
@@ -662,7 +616,7 @@ def _dict_as_received(cfg: Any, name: str, written: dict, job_hydra: Any) -> Any
         return written
 
 
-def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, within):
+def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool):
     """The row of the cell dir ``d`` held, which no record of it stands for
     and which the sweep's ``manifest`` gives as ``reading`` (`Recordless`:
     `run_failed_cell`'s failure, or the status of a cell of a sweep from
@@ -670,9 +624,7 @@ def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, wit
     status, its metrics file's metrics when it completed (a cell of a sweep
     from before records), its combo from the dir's snapshot
     (`_snapshot_combo`), and ``status_mtime`` the snapshot's (with
-    ``mtimes``). ``by_manifest`` marks the row as the manifest's word, and
-    ``dated`` says the manifest is the snapshot's run's, so its error
-    describes this attempt (`get_failures`)."""
+    ``mtimes``)."""
     from ._sweep_io import read_recorded_metrics
 
     sub = str(latest.output_subdir)
@@ -686,38 +638,32 @@ def _manifest_row(d: Path, reading, latest: _Latest, manifest, mtimes: bool, wit
     if reading.status == "completed":
         metrics, _ = read_recorded_metrics(d, None)
     return {
-        "combo": _snapshot_combo(d, sub, reading.key, within, manifest.params),
+        "combo": _snapshot_combo(d, sub, reading.key, manifest.params),
         "status": reading.status,
         "metrics": metrics if isinstance(metrics, dict) else {},
         "dir": d,
         "status_mtime": status_mtime,
-        "snapshot_mtime": status_mtime,
         "run_id": latest.run_id,
         "job_num": None,
         "job_id": None,
         "job": None,
         "refused": None,
         "another_run": False,
-        "by_manifest": True,
-        "dated": reading.dated,
     }
 
 
 def _failed_in_anothers_dir_row(d: Path, key: str, latest: _Latest) -> dict:
     """The row of the cell the manifest's ``key`` names, which the latest
     run failed in dir ``d``, held by another of its cells
-    (`_sweep_io.failed_in_anothers_dir`): failed, with no metrics, the
-    manifest's word (``by_manifest``) on this run (``dated``). Its combo is
-    each swept value as the grid's element of that text, typed (`_typed`).
-    ``held_by_another`` says the dir's files are another cell's (its
-    traceback, its Hydra snapshot)."""
+    (`_sweep_io.failed_in_anothers_dir`): failed, with no metrics. Its combo
+    is each swept value as the grid's element of that text, typed
+    (`_typed`)."""
     return {
         "combo": _typed(key, latest),
         "status": "failed",
         "metrics": {},
         "dir": d,
         "status_mtime": 0.0,
-        "snapshot_mtime": 0.0,
         "run_id": latest.run_id,
         "job_num": None,
         "job_id": None,
@@ -725,9 +671,6 @@ def _failed_in_anothers_dir_row(d: Path, key: str, latest: _Latest) -> dict:
         "overrides": None,
         "refused": None,
         "another_run": False,
-        "by_manifest": True,
-        "dated": True,
-        "held_by_another": True,
     }
 
 
@@ -1304,7 +1247,7 @@ def show(
     there (a late job of an earlier run, or a copy of the sweep that did not
     keep its files' times): ``show`` lists it as that run's row, counted
     under ``earlier``, while ``best``, ``diff``, ``mushin.export.table``, a
-    reload, ``collect`` and the MCP server give that dir no result. When a
+    reload and ``collect`` give that dir no result. When a
     row is another run's (such a row, or a ``queued`` row of an earlier
     run's launch), the table has a ``run`` column after ``status``, naming
     the run of each row by the first 8 characters of its id, as the
@@ -1312,8 +1255,8 @@ def show(
     named). A cell of the latest run that no record of it stands for (its
     job died after Hydra's snapshot and before its first record, or a late
     record of an earlier run took its dir), which the run's manifest calls
-    failed, is a ``failed`` row, as a reload lists it, here and in ``diff``,
-    the export and the MCP server's ``get_failures``. Its swept values are
+    failed, is a ``failed`` row, as a reload lists it, here and in ``diff``
+    and the export. Its swept values are
     its Hydra snapshot's (its ``.hydra/config.yaml``, where a swept dict is
     merged into its key's default, whose interpolations are resolved, as a
     reload reads them, and the config-group choices in its ``hydra.yaml``),
@@ -1341,7 +1284,7 @@ def show(
     A completed cell whose metrics file is not the one its record wrote (a
     write cut short, a file rewritten since) has no result: its row says
     ``failed``, with no metrics, and a warning names the cell and why, as a
-    reload, the MCP server and a resume take it. Beside a record that says
+    reload and a resume take it. Beside a record that says
     its task returned None (it wrote no metrics file; a record of 0.21.0 or
     earlier excepted, #374), such a file is ignored: the row says
     ``completed``, with no metrics, and a warning says so. And when a resume

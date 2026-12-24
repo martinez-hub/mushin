@@ -87,6 +87,6 @@ ds["accuracy"].mean("seed")  # average over seeds, per learning rate
   notebooks, executed in CI: sweeps → datasets, compare & batteries, train then compare,
   resilient sweeps, LLM eval, scikit-learn, analyzing results, and LLM examples
   end to end
-- [Guides](guides/workflows.md): workflows, compare, segmentation, and the MCP
-  server (deprecated in 0.22, removed in 0.23)
+- [Guides](guides/workflows.md): workflows, compare, resuming, SLURM, and the
+  statistics
 - [API Reference](reference/benchmark.md): full auto-generated docs

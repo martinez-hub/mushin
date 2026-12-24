@@ -787,23 +787,6 @@ def test_secret_shaped_value_under_innocent_key_is_redacted():
     assert rec["config"]["ok"] == "hello"
 
 
-def test_mcp_get_provenance_serves_redacted_config(tmp_path):
-    import json
-
-    from mushin.mcp.server import _get_provenance
-
-    d = tmp_path / "exp" / "0"
-    d.mkdir(parents=True)
-    (d / ".hydra").mkdir()
-    (d / "mushin_provenance.json").write_text(
-        json.dumps({"config": {"api_key": "***REDACTED***", "lr": 0.1}})
-    )
-    out = _get_provenance(tmp_path / "exp", include_config=True)
-    served = json.dumps(out)
-    assert "sk-" not in served
-    assert "***REDACTED***" in served
-
-
 def test_git_dirty_is_unknown_when_status_fails(monkeypatch):
     """A failed/timed-out `git status` must record dirty=None (unknown), never
     a confident dirty=False the tool could not verify."""

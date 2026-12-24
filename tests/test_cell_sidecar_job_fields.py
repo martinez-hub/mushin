@@ -11,7 +11,7 @@ import pytest
 
 from mushin import multirun
 from mushin._hydra_yaml import read_hydra_job
-from mushin._resume import STATUS_FILE, read_cell_status, sidecar_job_fields
+from mushin._resume import STATUS_FILE, read_cell_status, sidecar_state
 from mushin.workflows import MultiRunMetricsWorkflow
 
 
@@ -120,7 +120,8 @@ def test_skipped_cached_and_resumed_cells_record_them_too(tmp_path):
     _assert_fields(tmp_path / "cached")
     for cell in _cells(tmp_path / "cached"):
         # Not older than the hydra.yaml Hydra rewrote for the resumed job.
-        assert sidecar_job_fields(cell, cell / ".hydra" / "hydra.yaml") is not None
+        fields, _ = sidecar_state(cell, cell / ".hydra" / "hydra.yaml")
+        assert fields is not None
 
 
 def test_a_pre_task_failure_records_them_too(tmp_path, monkeypatch):

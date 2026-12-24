@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Property tests for the fixes that the resume_io batch entries hold
 outside the sweep records themselves: the rest of 0.10.0's defensive batch
-(#118: the lazy submodules, an unknown `correction=`, the MCP tools, a
-validation message), the rest of the exploration review (#140: the cell count,
+(#118: the lazy submodules, an unknown `correction=`, a validation message), the rest of the exploration review (#140: the cell count,
 `allow_incomplete`, `show`'s sort), and the battery's scalar check (#115).
 
 They live in other areas' code; they are here because the changelog entries
@@ -37,24 +36,11 @@ def _fresh(tmp_path) -> Path:
     return Path(tempfile.mkdtemp(dir=tmp_path))
 
 
-_json_values = st.recursive(
-    st.none()
-    | st.booleans()
-    | st.integers()
-    | st.floats(allow_nan=False, allow_infinity=False)
-    | st.text(max_size=6),
-    lambda c: (
-        st.lists(c, max_size=3) | st.dictionaries(st.text(max_size=6), c, max_size=3)
-    ),
-    max_leaves=10,
-)
-
-
 # --------------------------------------------------------------------------
 # #118 (0.10.0)
 
 
-@pytest.mark.parametrize("name", ["llm", "lightning", "benchmark", "mcp", "testing"])
+@pytest.mark.parametrize("name", ["llm", "lightning", "benchmark", "testing"])
 def test_every_subpackage_is_reached_lazily_from_the_package(name):
     """Each lazy subpackage name, asked of `mushin` (its module
     `__getattr__`), gives that subpackage's module. A finite set, so every
@@ -86,33 +72,6 @@ def test_an_unknown_correction_is_refused(correction):
 
     with pytest.raises(ValueError, match="unknown correction"):
         compare_scores({"a": [1.0, 0.0], "b": [0.0, 1.0]}, correction=correction)
-
-
-@_SETTINGS
-@given(manifest=_json_values, record=_json_values)
-@example(manifest=[1, 2, 3], record="just a string")
-@example(manifest={"cells": {"x=1": "failed"}}, record=[1])
-def test_the_mcp_failure_and_provenance_tools_survive_any_json(
-    tmp_path, manifest, record
-):
-    """The MCP server's `get_failures` and `get_provenance` read a run
-    directory whose manifest and provenance record hold any JSON without
-    raising, and list nothing they cannot read as a record.
-
-    Regression: 0.10.0 (313bed0, #118): a manifest or record of the wrong
-    type raised out of the tool."""
-    from mushin.mcp.server import _get_failures, _get_provenance
-
-    root = _fresh(tmp_path)
-    (root / "mushin_sweep_manifest.json").write_text(json.dumps(manifest))
-    (root / "0").mkdir()
-    (root / "0" / "mushin_provenance.json").write_text(json.dumps(record))
-    failures = _get_failures(root)
-    provenance = _get_provenance(root, include_config=True)
-    cells = manifest.get("cells") if isinstance(manifest, dict) else None
-    if not isinstance(cells, dict):
-        assert failures["count"] == 0
-    assert provenance["num_runs"] == (1 if isinstance(record, dict) else 0)
 
 
 @_SETTINGS

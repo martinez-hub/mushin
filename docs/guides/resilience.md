@@ -57,15 +57,9 @@ To debug a failed cell, look inside its `working_dir`: mushin writes the full
 stack trace to `mushin_error.txt` there (the one-line `exception` above is just
 the repr), alongside Hydra's own `.hydra/` config snapshot and job log for that
 cell. The file's first line names the run that wrote it (`mushin run: <id>`),
-so a reader can tell it from one a late job of another run wrote there: the
-MCP server's `get_failures` shows a traceback only when it is the failure's
-run's, and otherwise says it is another run's. A file written by mushin
-0.21.0 or earlier has no such line, and is the failure's when it dates
-between the cell's `.hydra/` snapshot and the run's manifest: the run ids
-the cell's record and the manifest name say nothing of a file that names
-none, so in a copy that did not keep the files' times it is not shown, and
-`get_failures` says why. After that
-line comes the traceback; or, when the cell's submitit job (`submitit_slurm`
+so you can tell it from one a late job of another run wrote there: the
+sweep's manifest names its own run as `run_id`. A file written by mushin
+0.21.0 or earlier has no such line. After that line comes the traceback; or, when the cell's submitit job (`submitit_slurm`
 or `submitit_local`) ended without returning, a one-line summary naming the
 job's log (the file's second line), then submitit's message: for a job
 killed out of memory, say, the job's error output (its start and end, when
@@ -115,21 +109,19 @@ else the one with the newest record, with a warning naming the others. A
 record an earlier run wrote in a dir of the latest run after that run's job
 started there (a late job of the earlier run, or a copy of the sweep that
 did not keep its files' times) is no result of the latest run: a reload,
-`collect`, the MCP server, `best`, `diff` and the export give that dir none,
-and `mushin.show` lists the record as the earlier run's row, in a `run`
-column it adds to name each row's run. When the latest run's manifest says
-that dir's cell failed, every reader lists the cell failed: the reload, with
-the manifest's error, `show`, `diff`, the export, and the MCP server's
-`get_failures`, with the error too. So too for a cell whose job died after
-Hydra wrote its snapshot and before the cell recorded anything, whether its
-dir kept an earlier run's record or holds none (a SLURM job killed before
-mushin's runner started); when the manifest says nothing of it (the run was
-killed too), every reader counts it not run, the MCP server included,
-which serves no metrics file of that dir. A manifest is the run's word when
-it names the run the dir's snapshot names; only one or the other from
-before runs were named is dated by its time, which a copy that lost its
-files' times (`cp -r`) or a coarse clock can blur. Such a
-row's swept values come from the cell's Hydra snapshot, as a reload reads
+`collect`, `best`, `diff` and the export give that dir none, and `mushin.show`
+lists the record as the earlier run's row, in a `run` column it adds to name
+each row's run. When the latest run's manifest says that dir's cell failed,
+every reader lists the cell failed: the reload, with the manifest's error,
+`show`, `diff` and the export. So too for a cell whose job died after Hydra
+wrote its snapshot and before the cell recorded anything, whether its dir kept
+an earlier run's record or holds none (a SLURM job killed before mushin's
+runner started); when the manifest says nothing of it (the run was killed
+too), every reader counts it not run. A manifest is the run's word when it
+names the run the dir's snapshot names; only one or the other from before runs
+were named is dated by its time, which a copy that lost its files' times
+(`cp -r`) or a coarse clock can blur. Such a row's swept values come from the
+cell's Hydra snapshot, as a reload reads
 them there (a swept dict merged into its key's default, the value its job
 received, with a `${hydra:...}` in that default read from the job's own
 `hydra.yaml`, as the job resolved it), or are text when the snapshot does
@@ -162,8 +154,7 @@ reload counts the cell not run (in `skipped`), `mushin.show` lists no row
 of it and counts it not started in its progress line, and a resume runs it
 again. When the run's manifest lists the cell completed, each of them (the
 reload, `show`, `best`, `diff`, the export and the resume) warns, naming
-the cell and its dir; where the dir remains, the MCP server lists its
-metrics file under `unreadable`, saying why. A sweep from before records,
+the cell and its dir. A sweep from before records,
 whose manifest names no run, is read by its manifest, as before.
 
 Every reader also reads the sweep's `multirun.yaml`, which Hydra writes at
@@ -231,11 +222,10 @@ A completed cell's result is the metrics file its record wrote: the record
 holds that file's digest. A different file beside it (a write cut short, or
 one written over it since) is not the cell's result, whoever reads it:
 `load_from_dir` gives the cell NaN and lists it in `failures` with the reason,
-`show`, `best`, `diff` and the export list it as failed with no metrics, the
-MCP server serves its run without the file, and a resume runs the cell again,
-unless it reuses an earlier result set aside for it. A record from a mushin
-before 0.20 (or of a result with a value written as its text) names no
-digest, and its file is read as before. A record now also says its format
+`show`, `best`, `diff` and the export list it as failed with no metrics, and a
+resume runs the cell again, unless it reuses an earlier result set aside for
+it. A record from a mushin before 0.20 (or of a result with a value written as
+its text) names no digest, and its file is read as before. A record now also says its format
 (`"format": 1`: one task writes each cell's record and metrics file), so
 when it says its task returned None, a `mushin_metrics.json` beside it is
 no task's of that attempt: every reader ignores the file, with a warning,

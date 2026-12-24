@@ -107,8 +107,7 @@ def test_a_cell_is_found_by_its_own_snapshot_folder(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
 def test_a_symlinked_dir_is_read_where_it_stands_but_not_walked(tmp_path):
-    """A symlink to a cell's dir is a cell (its reader checks where it
-    leads, as the MCP server's --root does); one to a dir of cells is not
+    """A symlink to a cell's dir is a cell; one to a dir of cells is not
     walked into, so no walk leaves the root or loops."""
     root, elsewhere = tmp_path / "s", tmp_path / "elsewhere"
     root.mkdir()

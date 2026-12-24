@@ -356,7 +356,7 @@ def test_lost_records_names_only_a_completed_cell_of_the_run_with_no_record(
     tmp_path,
 ):
     root = tmp_path
-    for d in ("kept", "lost", "failed", "dangling", "cut", "nocell", "outside"):
+    for d in ("kept", "lost", "failed", "dangling", "cut", "nocell"):
         (root / d).mkdir()
     (root / "kept" / STATUS_FILE).write_text('{"combo": {"x": "kept"}}')
     (root / "dangling" / STATUS_FILE).symlink_to(root / "nowhere.json")
@@ -375,26 +375,20 @@ def test_lost_records_names_only_a_completed_cell_of_the_run_with_no_record(
         "x=nocell": {"dir": "nocell", "status": "completed"},
         "x=aside": {"dir": ".mushin/displaced/abc-0000", "status": "completed"},
         "x=nodir": {"status": "completed"},
-        "x=outside": {"dir": "outside", "status": "completed"},
     }
     manifest = _manifest(root, cells)
-    outside = root / "outside"
-    assert lost_records(
-        manifest, "r1", within=lambda f: outside not in Path(f).parents
-    ) == [
+    assert lost_records(manifest, "r1") == [
         ("x=lost", "lost"),
         ("x=gone", "gone"),
         ("x=dangling", "dangling"),
         ("x=cut", "cut"),
         ("x=nocell", "nocell"),
     ]
-    assert ("x=outside", "outside") in lost_records(manifest, "r1")
     # A cell the caller has a verdict of is not looked for.
     assert lost_records(manifest, "r1", known={"x=lost", "x=cut"}) == [
         ("x=gone", "gone"),
         ("x=dangling", "dangling"),
         ("x=nocell", "nocell"),
-        ("x=outside", "outside"),
     ]
     # Only the latest run's manifest is its word, and only one that names a
     # run was written by a mushin that records every cell.
@@ -411,14 +405,3 @@ def test_lost_records_text_names_five_cells_and_counts_them_all(tmp_path):
     assert f"cell 'x=4' in {str(tmp_path / '4')!r} ..." in text
     assert "x=5" not in text
     assert text.endswith(". No record vouches for a metrics file there")
-
-
-def test_the_mcp_server_says_why_it_serves_no_metrics_for_the_cell(swept):
-    from mushin.mcp.server import _get_metrics
-
-    _lose(swept, "record")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        out = _get_metrics(swept)
-    assert out["per_run"][0] == {}
-    assert "the record was lost" in out["unreadable"]["0"][METRICS_FILE]

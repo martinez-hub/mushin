@@ -719,24 +719,13 @@ class _Steps(MultiRunMetricsWorkflow):
 
 
 def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
-    """``(views, reloaded, failed, not_run)``: `_views` of ``root`` (with
-    the MCP server's failures), and what `load_from_dir` reads of it: its
-    value per grid cell (NaN for one without), and the cells it records as
-    failed and as not run."""
-    from mushin.mcp.server import _get_failures
-
+    """``(views, reloaded, failed, not_run)``: `_views` of ``root``, and what
+    `load_from_dir` reads of it: its value per grid cell (NaN for one
+    without), and the cells it records as failed and as not run."""
     # A reload of failed cells warns: kept in `_WARNED`, not shown.
     with warnings.catch_warnings(record=True) as warned:
         warnings.simplefilter("always")
         views = _views(root)
-        failures = _get_failures(root)["failures"]
-        views["mcp_failures"] = sorted(f["combo"] for f in failures)
-        # Each traceback shown beside an error, by its last line.
-        views["mcp_tracebacks"] = [
-            (f["error"], f["traceback"].strip().splitlines()[-1])
-            for f in failures
-            if f.get("error") and f.get("traceback", "").strip()
-        ]
         wf = _Grid().load_from_dir(root, "mushin_metrics.json")
         reloaded = _values(wf.to_xarray())
     _WARNED.extend(str(w.message) for w in warned)
@@ -748,7 +737,7 @@ def _snapshot(root: Path) -> tuple[dict, dict, list, list]:
 def _assert_agree(snapshot) -> None:
     """The views list the cells a reload reads, each as the reload has it:
     the completed ones with its values, the failed ones as it records them
-    failed (as the MCP server's `get_failures` lists them), and the running ones (a killed cell, or the cell running now)
+    failed, and the running ones (a killed cell, or the cell running now)
     as cells it records as not run; and no other row, but `show`'s rows of
     another run (a late record), which come with the `run` column and are
     counted as earlier, and which no other view lists."""
@@ -760,12 +749,6 @@ def _assert_agree(snapshot) -> None:
     assert views["show_other"] == views["export_other"]
     other = views["show_other"]
     assert sorted(f"x={x}" for x, s in other.items() if s == "failed") == failed
-    assert views["mcp_failures"] == failed
-    # A traceback the MCP server shows is the failure's own, never another
-    # run's that a late job wrote (round 9, F17): its last line is the error.
-    for error, last in views["mcp_tracebacks"]:
-        assert error.startswith("RuntimeError('") and error.endswith("')"), error
-        assert last == f"RuntimeError: {error[len('RuntimeError(') + 1 : -2]}"
     running = [f"x={x}" for x, s in other.items() if s == "running"]
     assert set(running) <= set(not_run), (running, not_run)
     assert set(other.values()) <= {"failed", "running"}
@@ -902,9 +885,8 @@ def test_views_and_a_reload_agree_on_any_sequence_of_sweeps(tmp_path, steps):
     with another grid or fixed value, killed at a cell, with a failed cell
     (`on_error="nan"`), resumed, and a job of the run before it that ends
     late, writing its record again in a dir the run took. After each one,
-    and from inside any cell while it runs, `show`, the CSV export, `best`,
-    `diff` and the MCP server's `get_failures` list exactly the cells
-    `load_from_dir` reads, with its values, but for the late record, which
+    and from inside any cell while it runs, `show`, the CSV export, `best`
+    and `diff` list exactly the cells `load_from_dir` reads, with its values, but for the late record, which
     `show` lists as the earlier run's row alone; and after a run that
     finished, both give the values that run returned in-process, but for
     the cell whose dir the late record took, which has none.
@@ -1186,9 +1168,8 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
     earlier sweep's record in `show`, `best`, `diff` or the CSV export,
     which list the later sweep's other cells with its values, as
     `load_from_dir` does; where the later sweep's manifest says the cell
-    failed, every one of them, and the MCP server's `get_failures`, lists it
-    failed, as the reload does, with the manifest's error; else none lists
-    it, and the reload counts it not run. Whatever the earlier sweep's
+    failed, every one of them lists it failed, as the reload does, with the
+    manifest's error; else none lists it, and the reload counts it not run. Whatever the earlier sweep's
     cells, whichever jobs died, and whether the dir kept the earlier
     sweep's record or holds none (``fresh``); and the earlier sweep's
     manifest, which may say its own cells there failed and be dated with
@@ -1196,13 +1177,10 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
 
     Regression: 0.20.0 (#363): the views listed the earlier sweep's record
     and metrics for such a cell, as if this run's. Regression: unreleased
-    (round 8c): the views and `get_failures` left out a cell the reload
-    listed failed by its manifest; and a reload raised `FileNotFoundError`
+    (round 8c): the views left out a cell the reload listed failed by its manifest; and a reload raised `FileNotFoundError`
     for a dir with no record at all. Regression: unreleased (round 9, F15):
     an earlier sweep's manifest dated with the snapshots was taken for the
     later sweep's, by its time alone."""
-    from mushin.mcp.server import _get_failures
-
     wd = _a_job_died(
         _fresh(tmp_path),
         _templates,
@@ -1224,14 +1202,12 @@ def test_views_list_a_cell_whose_job_died_before_its_record_as_a_reload_does(
         # Beside the later sweep, the dead cells are the only difference.
         compared = mushin.diff(wd, _templates / later)
         loaded = _Grid().load_from_dir(wd, "mushin_metrics.json")
-        failures = _get_failures(wd)["failures"]
     assert compared.only_in_a == []
     gone = [] if manifest else [{"x": x} for x in sorted(died)]
     assert compared.only_in_b == gone
     assert all(d == 0 for r in compared.rows for _, _, d in r["deltas"].values())
     expected = sorted((f"x={x}", "died") for x in died) if manifest else []
     assert sorted((f["combo"], f["exception"]) for f in loaded.failures) == expected
-    assert sorted((f["combo"], f["error"]) for f in failures) == expected
 
 
 #: The (z, a) cells `_Pair`'s task fails, set per example.
@@ -1293,11 +1269,8 @@ def _exported_value(text: str):
 
 def _every_reader(wd: Path, workflow, params: list) -> dict:
     """What every reader gives of ``wd``'s cells, by combo key: `show`'s,
-    the export's and `diff`'s cells with their status (and value), the
-    reload's values and failures (with its error), and the MCP server's
-    failures (with its error, and whether its traceback is the error's)."""
-    from mushin.mcp.server import _get_failures
-
+    the export's and `diff`'s cells with their status (and value), and the
+    reload's values and failures (with its error)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         shown = mushin.show(wd)
@@ -1305,7 +1278,6 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
         compared = mushin.diff(wd, wd)
         loaded = workflow().load_from_dir(wd, "mushin_metrics.json")
         ds = loaded.to_xarray()
-        failures = _get_failures(wd)["failures"]
 
     def key(row: dict) -> str:
         return combo_key({p: row[p] for p in params})
@@ -1328,15 +1300,6 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
         "diff": sorted(key(r) for r in compared.rows),
         "reload": values,
         "reload_failed": {f["combo"]: f["exception"] for f in loaded.failures},
-        "mcp": {f["combo"]: f["error"] for f in failures},
-        "mcp_tracebacks": {
-            f["combo"]: f["traceback"].strip().splitlines()[-1]
-            for f in failures
-            if "traceback" in f
-        },
-        "mcp_hidden": {
-            f["combo"]: f["traceback_error"] for f in failures if "traceback_error" in f
-        },
     }
 
 
@@ -1347,8 +1310,7 @@ def _every_reader(wd: Path, workflow, params: list) -> dict:
     fails=st.sets(st.tuples(st.integers(1, 3), st.integers(1, 3)), max_size=2),
     layout=st.sampled_from(["before records", "0.20", "0.21", "0.21, copied"]),
 )
-# F18: one failed, one completed; G10: as 0.20 left them; H8, J13: as 0.21
-# left them, as written and copied without its files' times.
+# One failed, one completed (F18), as each mushin left them.
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="before records")
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.20")
 @example(zs=[2, 1], as_=[1], fails={(2, 1)}, layout="0.21")
@@ -1359,21 +1321,16 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     """A sweep as an earlier mushin left it: from before cell records (no
     records, no run named anywhere), as 0.20 did (records and snapshots
     name their run, the manifest none), or as 0.21 did (all name their
-    run), as written or copied without its files' times; either way its
-    error files have no line naming their run. Every reader takes each cell
-    alike, as a reload reads it: `show`, the export and `diff` list the
-    completed cells with the reload's values and the failed ones failed, as
-    the reload and the MCP server's `get_failures` do, with the manifest's
-    error and the cell's own traceback, by its age alone (it dates between
-    its snapshot and the manifest, which a copy that lost the times no
-    longer shows: then no traceback is shown, saying why); and the views
+    run), as written or copied without its files' times. Every reader takes
+    each cell alike, as a reload reads it: `show`, the export and `diff`
+    list the completed cells with the reload's values and the failed ones
+    failed, as the reload does, with the manifest's error; and the views
     keep the grid's column order (z, a).
 
     Regression: unreleased (round 9, F18): the views listed only the failed
     cells of a sweep from before records, which only the manifest's failure
     rule reached; (F19) a row only the manifest gives had its combo in the
-    key's (alphabetical) order; (round 10, G10) a 0.20 sweep's failed
-    records had their tracebacks hidden as another run's."""
+    key's (alphabetical) order."""
     from _sweep_files import (
         as_before_records,
         as_mushin_0_20,
@@ -1411,18 +1368,8 @@ def test_a_sweep_an_earlier_mushin_left_reads_alike_in_every_reader(
     }
     assert said["reload"] == done
     assert set(said["reload_failed"]) == failed
-    assert said["mcp"] == said["reload_failed"]
-    assert all(e and e.startswith("RuntimeError('boom") for e in said["mcp"].values())
-    # An error file names no run here: it is the failure's by its age alone,
-    # which a copy that lost the files' times leaves undated (J13).
-    copied = layout.endswith("copied")
-    assert said["mcp_tracebacks"] == {
-        k: f"RuntimeError: {e[len('RuntimeError(') + 1 : -2]}"
-        for k, e in said["mcp"].items()
-        if not copied
-    }
-    assert set(said["mcp_hidden"]) == (set(said["mcp"]) if copied else set())
-    assert all("names no run" in why for why in said["mcp_hidden"].values())
+    errors = said["reload_failed"].values()
+    assert all(e and e.startswith("RuntimeError('boom") for e in errors)
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
         **{k: ("failed", None) for k in failed},
@@ -1505,8 +1452,8 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(
     own there, or the whole sweep is laid out as a mushin from before
     records left it. Every reader reads each dir as the cell its job's own
     overrides name: the reload's values and failures (with the manifest's
-    error) are the cells' own, as `show`, the export, `diff` and the MCP
-    server's `get_failures` list them. A raw shuffle() of a string its job
+    error) are the cells' own, as `show`, the export and `diff` list them. A
+    raw shuffle() of a string its job
     would not read back as written is left out: it is Hydra's own grammar,
     which `_RECEIVED`'s test reads.
 
@@ -1566,7 +1513,7 @@ def test_a_shuffled_sweep_reads_alike_in_every_reader(
     error = f"RuntimeError('boom x={failing}')"
     done = {combo_key({"x": x}): _shuffled_value(x) for x in xs if x != failing}
     assert said["reload"] == done
-    assert said["reload_failed"] == said["mcp"] == {combo_key({"x": failing}): error}
+    assert said["reload_failed"] == {combo_key({"x": failing}): error}
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
         combo_key({"x": failing}): ("failed", None),
@@ -1699,8 +1646,7 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
     value its task receives (a bare '1e3' reaches a `str` field as
     '1000.0', a `float` field takes '1' as 1.0, an `int` field ' 1' as 1):
     every reader names each cell by the value its job received, with its
-    value: `show`, the export, `diff`, the MCP server's `get_failures`, and
-    the dataset, failures, skipped cells and completeness of the run in
+    value: `show`, the export, `diff`, and the dataset, failures, skipped cells and completeness of the run in
     process and of its reload. The dataset names it by that value as its
     axis's coordinate holds it, typed with the axis's other values
     (`_as_coordinate`): an untyped field's `1` beside `1e3` is `1.0`. Two
@@ -1777,7 +1723,7 @@ def test_every_reader_names_a_cell_by_the_value_its_job_received(
         }
     )
     assert said["reload"] == in_dataset
-    assert sorted(said["reload_failed"]) == sorted(said["mcp"]) == failed
+    assert sorted(said["reload_failed"]) == failed
     assert said["show"] == {
         **{k: ("completed", v) for k, v in done.items()},
         **{k: ("failed", None) for k in failed},
@@ -1812,7 +1758,7 @@ def test_an_enum_field_names_each_cell_as_its_record_does(tmp_path):
     "BLUE"])``): each job receives the member, which its record names
     (``_Color.RED``), and every reader names the cell so, with its value:
     the dataset, failures, skipped cells and completeness in process and on
-    reload, `show`, the export, `diff` and the MCP server.
+    reload, `show`, the export and `diff`.
 
     Regression: unreleased (round 13, K3): the grid held each name as
     written, so in process every cell was NaN, while the reload (whose
@@ -1837,7 +1783,7 @@ def test_an_enum_field_names_each_cell_as_its_record_does(tmp_path):
     }
     assert in_process == reloaded == expected
     assert said["reload"] == {red: 1.0}
-    assert sorted(said["mcp"]) == [blue]
+    assert sorted(said["reload_failed"]) == [blue]
     assert said["show"] == {red: ("completed", 1.0), blue: ("failed", None)}
     assert said["export"] == {red: "completed", blue: "failed"}
     assert said["diff"] == sorted(said["show"])
@@ -1914,8 +1860,8 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     as one (1 and 1.0 on a `float` field, jobs 0 and 1, which run() now
     refuses): one cell, the last of its jobs (job 1), as its manifest lists
     it, in every reader, with one row: the dataset, failures, skipped cells
-    and completeness in process and on reload, `show`, the export, `diff`
-    and the MCP server; whichever of the two jobs failed. So too when the
+    and completeness in process and on reload, `show`, the export and
+    `diff`; whichever of the two jobs failed. So too when the
     cell after them, x=2, failed and its dir lost its record: its job's own
     overrides name it, the grid's third element, though the grid has two
     cells.
@@ -1923,8 +1869,7 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     Regression: unreleased (round 12): the grid held 1 and 1.0 as two
     cells, and neither was the one the jobs were keyed by. (Round 13, K2):
     `show` and the export listed the cell twice, and with one of its jobs
-    failed, the run, its reload, `show` and the MCP server disagreed on
-    whether it failed. (Round 14, M8): beside a fixed override holding an
+    failed, the run, its reload and `show` disagreed on whether it failed. (Round 14, M8): beside a fixed override holding an
     interpolation (``tag=${y}``), which names no cell, `show` and the
     export still listed the cell twice."""
     import mushin.workflows as workflows
@@ -1980,7 +1925,7 @@ def test_a_sweep_two_of_whose_values_reached_its_task_as_one_reads_alike(
     if not lost:
         assert in_process == expected
     assert said["reload"] == done
-    assert sorted(said["mcp"]) == failed
+    assert sorted(said["reload_failed"]) == failed
     assert sorted(rows) == sorted(
         (float(k[2:]), "failed" if k in failed else "completed")
         for k in ("x=1.0", "x=2.0")
@@ -2021,7 +1966,7 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     written so or as `${base_lr}`) are compared as written, so the sweep
     runs, and reads as one cell, the value both jobs received, the last of
     its jobs (job 1), whichever job failed: the dataset in process and on
-    reload, `show`, the export, `diff`, and the MCP server's failures.
+    reload, `show`, the export and `diff`.
 
     Regression: unreleased (round 16, P1): the guard read each dict as its
     job merges it, with the default's interpolation unresolved, so it let
@@ -2029,7 +1974,6 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     and the docs promised the refusal of both. Lists and dicts are now
     compared as written only."""
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
 
     config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
     wd = _fresh(tmp_path) / "s"
@@ -2061,7 +2005,6 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
         shown = mushin.show(wd)
         _, *exported = _csv_rows(export.table(wd))
         compared = mushin.diff(wd, wd).rows
-        mcp = _get_failures(wd)["failures"]
     for w in (ran, reloaded):
         assert w.to_xarray()["optim"].values.tolist() == [received]
         assert _what_a_run_says(w, ["optim"]) == expected
@@ -2074,7 +2017,6 @@ def test_two_dicts_their_jobs_merge_into_one_value_run_as_one_cell(tmp_path, lr,
     # A dict param is written as its JSON text, as any non-scalar value.
     assert exported == [[json.dumps(received), status, *([] if failed else ["2.0"])]]
     assert [combo_key({"optim": r["optim"]}) for r in compared] == [cell]
-    assert [f["combo"] for f in mcp] == expected["failed"]
 
 
 @pytest.mark.config_group("optim")
@@ -2093,7 +2035,7 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
     record, is named by the value its job received, the dict merged into
     the default, which its Hydra snapshot holds: by the reload's coordinate
     and failures, as in process, and by `show` (that dict, not its text),
-    the export, `diff` and the MCP server's `get_failures`. The other cell,
+    the export and `diff`. The other cell,
     whose record holds its value, is named by it alike. A resume then
     reruns only the failed cell, in its own dir. So too where the key is a
     config group's that the defaults list names with no option
@@ -2107,7 +2049,6 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
     from hydra.core.config_store import ConfigStore
 
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
 
     config = OmegaConf.create({"base_lr": 0.1, "optim": {"lr": lr, "momentum": 0.9}})
     if group:
@@ -2147,7 +2088,6 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
         shown = mushin.show(wd)
         _, *exported = _csv_rows(export.table(wd))
         compared = mushin.diff(wd, wd).rows
-        mcp = _get_failures(wd)["failures"]
     assert reloaded.to_xarray()["optim"].values.tolist() == received
     assert _what_a_run_says(reloaded, ["optim"]) == expected
     assert [(r["optim"], r["status"]) for r in shown.rows] == [
@@ -2159,7 +2099,6 @@ def test_a_failed_dict_cell_whose_record_is_lost_is_named_as_its_job_received_it
         [json.dumps(received[1]), "completed", "2.0"],
     ]
     assert [r["optim"] for r in compared] == received
-    assert [f["combo"] for f in mcp] == [failed]
     # A resume after the reload matches each cell to its dir: it reruns
     # only the failed cell, in dir 0, and adds no dir.
     _MOMENTUM_RAN.clear()
@@ -2275,22 +2214,20 @@ def test_a_fixed_dict_beside_a_sweep_of_a_groups_options_names_each_cell_by_its_
     """A fixed dict on a config group's key (`++model={width:8}`) beside a
     sweep of its options merges into each job's option, and is not refused:
     every cell is named by its option, `small` and `big`, in the dataset in
-    process and on reload, the jobs' records, `show`, the export, `diff`
-    and the MCP server's failures, and a resume runs only the cell that
+    process and on reload, the jobs' records, `show`, the export and `diff`,
+    and a resume runs only the cell that
     failed; so too where the failed cell's dir lost its record and is read
     from its snapshot, and where the fixed dict sets every field the
     options differ in, so both jobs received one value.
 
     Regression: unreleased (round 16, Q5): the job's record, a reload,
-    `show`, the export and the MCP server named each cell by the dict its
-    option merged into, and the dataset in process by the option, so
+    `show` and the export named each cell by the dict its option merged into, and the dataset in process by the option, so
     `ds.sel(model="small")` failed after a reload; with every field set,
     the two cells read as one."""
     from hydra.core.config_store import ConfigStore
 
     from mushin._resume import read_cell_status
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
 
     cs = ConfigStore.instance()
     cs.store(group="model", name="small", node=_Small)
@@ -2335,7 +2272,6 @@ def test_a_fixed_dict_beside_a_sweep_of_a_groups_options_names_each_cell_by_its_
         shown = mushin.show(wd)
         _, *exported = _csv_rows(export.table(wd))
         compared = mushin.diff(wd, wd).rows
-        mcp = _get_failures(wd)["failures"]
     assert in_process == [["small", "big"], expected]
     assert [
         reloaded.to_xarray()["model"].values.tolist(),
@@ -2350,7 +2286,6 @@ def test_a_fixed_dict_beside_a_sweep_of_a_groups_options_names_each_cell_by_its_
         ("small", "completed"),
     ]
     assert sorted(combo_key({"model": r["model"]}) for r in compared) == [big, small]
-    assert [f["combo"] for f in mcp] == [big]
     # A resume runs only the cell that failed, which now completes.
     _MODELS_RAN.clear()
     with warnings.catch_warnings():
@@ -2512,16 +2447,14 @@ def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_recei
     job's config against the job's own HydraConfig, as its `hydra.yaml`
     records it, not against none, nor the reading process's (a
     `@hydra.main` app's own, while its body runs). So the reload's
-    coordinate and failures, `show` (that dict, not its text), the export,
-    `diff` and the MCP server's `get_failures` all name it as the run did,
-    and a resume reruns only that cell, in its own dir.
+    coordinate and failures, `show` (that dict, not its text), the export
+    and `diff` all name it as the run did, and a resume reruns only that cell, in its own dir.
 
     Regression: unreleased (#465): with no record, the reload could not
     resolve the default's `${hydra:...}` and kept the element as written
     (`{'max_epochs': 5}`), and `show`, `diff` and the export gave the text
     of the manifest's key for the received value."""
     from mushin._sweep_io import METRICS_FILE
-    from mushin.mcp.server import _get_failures
 
     config = OmegaConf.create(_READING_HYDRA[via])
     wd = _fresh(tmp_path) / "s"
@@ -2570,7 +2503,6 @@ def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_recei
         shown = mushin.show(wd)
         _, *exported = _csv_rows(export.table(wd))
         compared = mushin.diff(wd, wd).rows
-        mcp = _get_failures(wd)["failures"]
     assert coords == received
     assert said == expected
     assert subdirs == [str(wd / str(job)) for job in range(2)]
@@ -2584,7 +2516,6 @@ def test_a_failed_dict_cell_reading_hydra_whose_record_is_lost_is_named_as_recei
         [export._csv_cell(received[1]), "completed", "7.0"],
     ]
     assert [r["trainer"] for r in compared] == received
-    assert [f["combo"] for f in mcp] == [failed]
     # A resume after the reload matches each cell to its dir: it reruns
     # only the failed cell, in dir 0, and adds no dir.
     with warnings.catch_warnings(), app():
@@ -2900,7 +2831,7 @@ def _assert_said_as_run(said: dict, ran) -> None:
     assert said["export"] == {k: s for k, (s, _) in said["show"].items()}
     assert said["diff"] == sorted(said["show"])
     assert said["reload"] == done
-    assert sorted(said["mcp"]) == failed
+    assert sorted(said["reload_failed"]) == failed
 
 
 @pytest.mark.parametrize("axis", sorted(_RECORD_ONLY_AXES))
@@ -2911,8 +2842,8 @@ def test_a_cell_whose_snapshot_is_lost_is_read_by_its_record(
 ):
     """A cell, failed or completed, whose Hydra snapshot (its `.hydra/`
     dir, or its `config.yaml`) is lost while its status record stands, is
-    read by that record: every reader, the reload, `show`, the export,
-    `diff` and the MCP server's `get_failures`, names each cell as before
+    read by that record: every reader, the reload, `show`, the export and
+    `diff`, names each cell as before
     the loss, as the run did, with its value, its failure and its dir, on
     an axis of any kind (`_RECORD_ONLY_AXES`).
 
@@ -3240,7 +3171,7 @@ def test_a_group_sweeps_failed_cell_reads_alike_beside_a_late_record(
             own[f"model={m}"] = ("completed", {"small": 4.0, "big": 8.0}[m])
     if late and took != failing:
         own.pop(f"model={took}")  # its result is gone: not run
-    assert said["reload_failed"] == said["mcp"] == {f"model={failing}": error}
+    assert said["reload_failed"] == {f"model={failing}": error}
     assert said["reload"] == {k: v for k, (s, v) in own.items() if s == "completed"}
     assert said["show"] == own
     assert said["show_others"] == ({"model=big": ("completed", 108.0)} if late else {})
@@ -3250,27 +3181,13 @@ def test_a_group_sweeps_failed_cell_reads_alike_beside_a_late_record(
 
 def _readers(root: Path) -> dict:
     """What every reader of ``root`` gives, as values (never a dir's name):
-    the views, a reload (values, failures, cells not run) and the MCP
-    server's tools."""
-    import json
-
-    from mushin.mcp.server import _describe_experiment, _get_failures, _get_metrics
-
+    the views and a reload (values, failures, cells not run)."""
     views, reloaded, failed, not_run = _snapshot(root)
-    with warnings.catch_warnings(record=True) as warned:
-        warnings.simplefilter("always")
-        per_run = _get_metrics(root)["per_run"]
-        described = _describe_experiment(root)
-        failures = _get_failures(root)["failures"]
-    _WARNED.extend(str(w.message) for w in warned)
     return {
         "views": views,
         "reloaded": _nan_as_none(reloaded),
         "failed": failed,
         "not_run": not_run,
-        "mcp_metrics": sorted(json.dumps(m, sort_keys=True) for m in per_run),
-        "mcp_runs": described["num_runs"],
-        "mcp_failures": sorted((f["combo"], f.get("traceback")) for f in failures),
     }
 
 

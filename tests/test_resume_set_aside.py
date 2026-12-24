@@ -245,7 +245,6 @@ def _views(root: Path) -> dict:
             "progress": str(mushin.show(root).progress),
             "ends": sorted(map(repr, _jobs._recorded_ends(root))),
             "collect": _raised(mushin.collect, root),
-            "mcp": _mcp_views(root),
         }
 
 
@@ -258,24 +257,10 @@ def _raised(fn, *args):
     return None
 
 
-def _mcp_views(root: Path):
-    """What the MCP server's tools read of ``root`` (its `mcp` extra)."""
-    try:
-        from mushin.mcp import server
-    except ImportError:  # no `mcp` extra: nothing to compare
-        return None
-    return {
-        "describe": server._describe_experiment(root),
-        "metrics": server._get_metrics(root),
-        "failures": server._get_failures(root),
-    }
-
-
 def test_no_reader_of_a_sweep_takes_a_set_aside_entry_for_a_cell(tmp_path):
     """Every reader of a sweep dir's cells (`show` and its progress, `best`,
     `diff`, the export, a reload, the experiments, the records of job ends,
-    `collect`, the MCP server's tools) reads the same whether or not a
-    resume left entries set aside in it (one that raised, or was killed):
+    `collect`) reads the same whether or not a resume left entries set aside in it (one that raised, or was killed):
     an entry, two levels down with no `.hydra`, is not a cell."""
     root = tmp_path / "s"
     _W().run(x=multirun([1, 2]), working_dir=str(root))

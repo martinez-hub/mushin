@@ -401,47 +401,6 @@ def test_the_workflows_guide_gives_the_job_log_override_a_test_runs():
     assert f'overrides=["{override}"]' in guide
 
 
-def test_the_docs_name_the_mcp_guide_prompt_and_resource(tmp_path):
-    """The docs name the prompt and the resource as the server registers them,
-    in the forms each page uses (the MCP guide and llms.txt name them, the
-    For AI agents page shows Claude Code's slash command and @-mention).
-    Claude Code builds those from the name given to `claude mcp add`, which
-    the MCP guide's setup line fixes, not from the server's own name."""
-    import anyio
-    from mcp import Client
-
-    from mushin.mcp.server import create_server
-
-    server = create_server(root=tmp_path)
-
-    async def listed():
-        async with Client(server, raise_exceptions=True) as client:
-            return await client.list_prompts(), await client.list_resources()
-
-    prompts, resources = anyio.run(listed)
-    [prompt_name] = [p.name for p in prompts.prompts]
-    [resource_uri] = [str(r.uri) for r in resources.resources]
-    mcp_guide = (ROOT / "docs/guides/mcp.md").read_text(encoding="utf-8")
-    [client_name] = re.findall(r"^claude mcp add (\S+) ", mcp_guide, re.M)
-    assert client_name == server.name  # one name everywhere
-    expected = {
-        "docs/guides/mcp.md": (
-            f"`{prompt_name}`",
-            f"`{resource_uri}`",
-            f"/{client_name}:{prompt_name} (MCP)",
-        ),
-        "docs/llms.txt": (f"`{prompt_name}`", f"`{resource_uri}`"),
-        "docs/for-agents.md": (
-            f"/{client_name}:{prompt_name} (MCP)",
-            f"@{client_name}:{resource_uri}",
-        ),
-    }
-    for page, names in expected.items():
-        text = (ROOT / page).read_text(encoding="utf-8")
-        for name in names:
-            assert name in text, (page, name)
-
-
 LLM_GUIDE = ROOT / "docs" / "guides" / "llm.md"
 
 # How the LLM guide states what `parse_score` does with a judge reply, in
