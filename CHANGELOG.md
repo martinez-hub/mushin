@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The Claude Code plugin sets no version, so a change to its `/mushin:guide` skill reaches everyone who installed it; a fixed version would have kept them on the copy they had. The skill's description no longer names the deprecated `Study`. (#617)
 - The README is half as long, its links work on PyPI, and it and the docs home page no longer say that mushin's SLURM launcher has not run on a cluster: CI runs it on real SLURM clusters, without GPUs. (#617)
+- On Windows, `HydraDDP` and `HydraFSDP` no longer warn that ranks logging to the null device (`\\.\nul`) can lose lines. pytest puts such a handler on the root logger, so any test that trained on two ranks could show the warning. (#632)
 
 ### Removed
 
