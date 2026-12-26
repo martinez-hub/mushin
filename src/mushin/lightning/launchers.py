@@ -452,7 +452,9 @@ def _reopen_root_file_handlers(
     ``open_stream(path, encoding, errors)`` opens on its file, in place of
     its own, which is closed. The swap happens under the handler's lock, so
     no record is half written to either stream. One this has reopened
-    already is left as it is. A handler that opens its file itself (a
+    already is left as it is, as is one that writes to the null device,
+    which keeps no line to lose (pytest has such a handler on the root
+    logger in every test). A handler that opens its file itself (a
     ``RotatingFileHandler``, which reopens it on each rollover), one that
     has not opened it yet (``delay=True``), and one whose reopen fails are
     left as they are, with a warning, once per kind and reason; a failed
@@ -461,6 +463,11 @@ def _reopen_root_file_handlers(
         if not isinstance(handler, logging.FileHandler):
             continue
         if handler.stream in _APPEND_ONLY_STREAMS:
+            continue
+        # Compared as `FileHandler` names its file: absolute, which on Windows
+        # makes `nul` the device's path, in whichever case it was given.
+        null = os.path.abspath(os.devnull)
+        if os.path.normcase(handler.baseFilename) == os.path.normcase(null):
             continue
         kind = type(handler).__name__
         if type(handler) is not logging.FileHandler:

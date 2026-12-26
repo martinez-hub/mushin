@@ -1,0 +1,1 @@
+On Windows, `HydraDDP` and `HydraFSDP` no longer warn that ranks logging to the null device (`\\.\nul`) can lose lines. pytest puts such a handler on the root logger, so any test that trained on two ranks could show the warning.
