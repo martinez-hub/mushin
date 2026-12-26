@@ -1757,6 +1757,49 @@ def test_each_rank_reopens_its_job_log_to_append_in_one_step_on_windows(
     assert "has not opened its file yet" in said[1] and "delayed.log" in said[1]
 
 
+def test_a_log_to_the_null_device_is_left_alone_and_not_warned_of(monkeypatch):
+    """A handler on the root logger that writes to the null device keeps no
+    line two ranks could lose, so on Windows it is neither reopened nor
+    warned of, whatever its class. Regression: pytest puts one of its own
+    class on the root logger in every test, so under pytest the first stage
+    of each process on Windows warned that `\\\\.\\nul` could lose lines."""
+    import logging
+    import warnings
+
+    import mushin.lightning.launchers as L
+
+    class ItsOwn(logging.FileHandler):
+        pass
+
+    def open_stream(path, encoding, errors):
+        raise AssertionError(f"reopened {path}")
+
+    pytests = [
+        h
+        for h in logging.getLogger().handlers
+        if isinstance(h, logging.FileHandler)
+        and h.baseFilename == os.path.abspath(os.devnull)
+    ]
+    assert pytests, "pytest no longer logs to the null device"
+    monkeypatch.setattr(L.sys, "platform", "win32")
+    monkeypatch.setattr(L, "_append_only_stream", open_stream)
+    monkeypatch.setattr(L, "_WARNED_APPEND", set())
+    ours = [
+        logging.FileHandler(os.devnull),
+        logging.FileHandler(os.devnull, delay=True),
+        ItsOwn(os.devnull),
+    ]
+    monkeypatch.setattr(logging.getLogger(), "handlers", [*pytests, *ours])
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            L._append_atomically()
+    finally:
+        for handler in ours:
+            handler.close()
+    assert [str(w.message) for w in caught] == []
+
+
 def test_a_job_log_whose_reopen_fails_is_left_as_it_is(monkeypatch, tmp_path):
     """Where the job's log cannot be reopened to append in one step, its
     handler keeps its own stream, and the stage goes on: a warning, given
