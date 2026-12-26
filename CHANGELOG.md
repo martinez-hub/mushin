@@ -8,6 +8,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.23.0] - 2026-12-26
+
+### Changed
+
+- `run(launcher="submitit_local")` sees that a local job has ended within 0.05 seconds. It looked once a second before, so each round of jobs could cost up to a second more than its cells took. (#624)
+- `pip install mushin-py` no longer installs torch, PyTorch Lightning or hydra-zen, which no sweep needs. torch and Lightning come with the `lightning` extra, hydra-zen with the `zen` extra. The core is now a handful of packages (Hydra, OmegaConf, PyYAML, NumPy, pandas, xarray and what they need), about 120 MB on Linux, where torch alone brought several GB of CUDA libraries.
+
+    Migration: in your requirements, replace `mushin-py` with `mushin-py[lightning]` if you use `HydraDDP`, `HydraFSDP`, `MetricsCallback`, `submitit_slurm_config`, `seed_everything_per_rank` or `load_from_checkpoint`, read torch-format (`*.pt`) metrics, or your own code imports torch or Lightning, and with `mushin-py[zen]` if it imports hydra-zen (`mushin-py[lightning,zen]` for both). The `eval` extra still brings torch, but no longer Lightning. Without its extra, each of mushin's names raises an `ImportError` that says what to install; your own `import torch` raises Python's. An environment you upgrade in place keeps the packages it has, so the change first shows in a new one. (#628)
+
+### Fixed
+
+- The Claude Code plugin sets no version, so a change to its `/mushin:guide` skill reaches everyone who installed it; a fixed version would have kept them on the copy they had. The skill's description no longer names the deprecated `Study`. (#617)
+- The README is half as long, its links work on PyPI, and it and the docs home page no longer say that mushin's SLURM launcher has not run on a cluster: CI runs it on real SLURM clusters, without GPUs. (#617)
+- On Windows, `HydraDDP` and `HydraFSDP` no longer warn that ranks logging to the null device (`\\.\nul`) can lose lines. pytest puts such a handler on the root logger, so any test that trained on two ranks could show the warning. (#632)
+
+### Removed
+
+- `mushin.workflows.RobustnessCurve`, deprecated in 0.22, is removed.
+
+    Migration: subclass `MultiRunMetricsWorkflow`, sweep `epsilon` like any other parameter (`wf.run(epsilon=multirun([0.0, 0.1, 0.2]))`, with `multirun` around the list, which `RobustnessCurve.run` added for you), and plot the dataset `wf.to_xarray()` returns (`ds["accuracy"].sortby("epsilon").plot()`, with the `viz` extra). To get the dims in the order `RobustnessCurve` gave them, pass `epsilon` last. (#619)
+- `mushin.tune_batch_size` and `mushin.tune_learning_rate`, deprecated in 0.22, are removed.
+
+    Migration: run Lightning's `Tuner(trainer).scale_batch_size(model, ...)` or `Tuner(trainer).lr_find(model).suggestion()` once, outside the sweep, and set the value it finds in your config, so every run uses it (the [batch size and learning rate guide](https://martinez-hub.github.io/mushin/guides/auto-tuning/) has the code). To keep the values of an earlier run, read its pin files. `mushin_lr_pin.yaml` holds the learning rate. `mushin_batch_pin.yaml` holds the largest batch that fit, not the one used: with `per_device = effective_batch_size / num_devices`, the run used the largest divisor of `per_device` that is no larger than it, and `accumulate_grad_batches = per_device / that batch`. (#620)
+- The seven battery names on the top-level `mushin` namespace (`mushin.classification_battery` and the rest), deprecated in 0.22, are removed.
+
+    Migration: import `classification_battery`, `segmentation_battery` and `regression_battery` from `mushin.benchmark` (`from mushin.benchmark import classification_battery`). The other four batteries are removed there too: see the note on the detection, retrieval, image-quality and audio batteries. (#621)
+- The detection, retrieval, image-quality and audio batteries, deprecated in 0.22, are removed: `mushin.benchmark.detection_battery`, `retrieval_battery`, `image_quality_battery` and `audio_battery`, the built-in tasks `"detection"`, `"retrieval"`, `"image_quality"` and `"audio"`, and the `detection`, `image` and `audio` extras. The classification, segmentation and regression batteries stay.
+
+    Migration: build the torchmetrics metrics you want into a `mushin.benchmark.Task` and pass it to `compare` as `task=`. [Bring your own torchmetrics](https://martinez-hub.github.io/mushin/guides/custom/#bring-your-own-torchmetrics) lists the metrics each battery held and has a detection and a retrieval `Task` to copy. In your requirements, replace `mushin-py[detection]`, `[image]` or `[audio]` with `mushin-py[eval]` and the packages the metrics need: torchvision and pycocotools for detection, torchvision and lpips for LPIPS, pystoi for STOI. pip only warns about an extra that no longer exists, and then installs mushin without the evaluation layer.
+
+    Two things the batteries did are now yours to do. LPIPS: torch 2.16 refuses the weights torchmetrics ships for it, so set `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1` (it affects every `torch.load` in the process that does not say `weights_only`: load only files you trust there). Retrieval: `compare` no longer warns that torchmetrics 1.8.1 and later count a document scored 0 or below as not retrieved, so score every document above 0; the guide has a map that keeps their order. (#622)
+- `mushin.llm.compare_llms`, deprecated in 0.22, is removed, with its output cache (`cache=`) and the `mushin.llm.System`, `Metric` and `Example` aliases. `compare_scores` and `llm_judge` stay.
+
+    Migration: call each system yourself, once per seed, score every item, and pass the scores to `mushin.llm.compare_scores`, which runs the same tests, correction and item-level bootstrap. The [LLM evaluation guide](https://martinez-hub.github.io/mushin/guides/llm/#quickstart) has the loop, and [the 0.22 guide](https://github.com/martinez-hub/mushin/blob/v0.22.6/docs/guides/llm.md#moving-off-compare_llms) gives the replacement for each argument. A torchmetrics metric that scores a whole run at once has no per-item scores: [compute it in a sweep](https://martinez-hub.github.io/mushin/guides/llm/#a-metric-with-no-per-item-scores) and compare with `compare_methods`. To score outputs you paid for again, read them from the old `cache=` directory: `<system>/seed<N>.jsonl` holds one JSON object per line, its `output` beside a hash of the input, in the order of the data if one run wrote the file. (#623)
+- `mushin.Study`, deprecated in 0.22, is removed, with `Study.from_checkpoints` and the `mushin.study` module.
+
+    Migration: train each method for each seed in a sweep whose task saves its model, then call `mushin.compare` on the saved models. [Train, then compare](https://martinez-hub.github.io/mushin/guides/study/) has both steps to copy, with failed and resumed training runs. For checkpoints already trained, replace `Study.from_checkpoints(checkpoints, load_fn, data, ...).run()` with `mushin.compare({method: [load_fn(path) for path in paths] for method, paths in checkpoints.items()}, data, ...)`. The evaluation arguments and their defaults are the same. Two differences: `compare` checks them when it is called, so after training, and it numbers the `seed` axis 0, 1, ...; `result.data = result.data.assign_coords(seed=seeds)` puts your seeds back.
+
+    A sweep directory a `Study` wrote still opens with `mushin.show`, which lists each run's checkpoint: they are in `study_checkpoints/`, named `m<i>__seed<seed>.ckpt`, `i` being the method's position, from 0. (#625)
+- The MCP server, deprecated in 0.22, is removed: the `mushin-mcp` command, the `mushin.mcp` module and the `mcp` extra.
+
+    Migration: read finished runs with `mushin.show(root)`, `mushin.best(root, metric)` and `mushin.diff(root_a, root_b)`, or reload one sweep with `MultiRunMetricsWorkflow().load_from_dir(root, "mushin_metrics.json")`, whose `failures` and `skipped` list the cells with no result. An agent can call them from Python; `python -m mushin guide` prints the agent guide, which the server also offered, and the [Claude Code plugin](https://martinez-hub.github.io/mushin/for-agents/) loads it as a skill. Take `mcp` out of any `mushin-py[mcp]` requirement, and the `mushin-mcp` entry out of your MCP client's configuration.
+
+    `Experiment` (what `load_experiment` returns) loses its `errors` field. Only the server filled it: from `load_experiment` it was always empty. (#626)
+
+### Misc
+
+- #614, #615, #618, #624, #627, #629, #630
+
+
 ## [0.22.6] - 2026-12-22
 
 ### Fixed
@@ -1282,7 +1332,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.22.6...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.0...HEAD
+[0.23.0]: https://github.com/martinez-hub/mushin/compare/v0.22.6...v0.23.0
 [0.22.6]: https://github.com/martinez-hub/mushin/compare/v0.22.5...v0.22.6
 [0.22.5]: https://github.com/martinez-hub/mushin/compare/v0.22.4...v0.22.5
 [0.22.4]: https://github.com/martinez-hub/mushin/compare/v0.22.3...v0.22.4

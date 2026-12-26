@@ -1,1 +1,0 @@
-The Claude Code plugin sets no version, so a change to its `/mushin:guide` skill reaches everyone who installed it; a fixed version would have kept them on the copy they had. The skill's description no longer names the deprecated `Study`.
