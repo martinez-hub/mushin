@@ -106,15 +106,52 @@ def _wilcoxon_p(a, b) -> float:
     return _exact_two_sided(ways, int(ranks[nonzero > 0].sum()))
 
 
+def _unit_scaled(*groups) -> tuple[list[np.ndarray], int]:
+    """``groups`` times the one power of two, ``2**-e``, that brings their
+    largest magnitude into [0.5, 1), and ``e``. A group holding inf or NaN,
+    or nothing but zeros, has no such power: all come back as they are, with 0.
+
+    A variance is taken of these, never of the scores: the square of a number
+    under about 1e-154 is 0 in float64, and of one over about 1e154 inf, so
+    the units a metric is in decided its statistics (scores near 1e-186 had
+    no spread, hence an infinite effect size and p = 0). A power of two
+    multiplies exactly, so the results at any other size are the same to the
+    last bit."""
+    arrays = [np.asarray(g, dtype=float) for g in groups]
+    largest = max((float(np.max(np.abs(g))) for g in arrays if g.size), default=0.0)
+    if largest == 0.0 or not math.isfinite(largest):
+        return arrays, 0
+    exponent = math.frexp(largest)[1]
+    return [np.ldexp(g, -exponent) for g in arrays], exponent
+
+
+def _ttest_rel_p(a, b) -> float:
+    """The paired t-test's two-sided p-value. It reads the per-seed
+    differences alone, so it is given those, at a scale their squares keep
+    (`_unit_scaled`): scores near 1 can differ by 1e-186 where both have a
+    seed near 0."""
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return float(stats.ttest_rel(a, b).pvalue)
+    (d,), _ = _unit_scaled(np.asarray(a, dtype=float) - np.asarray(b, dtype=float))
+    return float(stats.ttest_rel(d, np.zeros_like(d)).pvalue)
+
+
+def _ttest_ind_p(a, b, *, equal_var: bool) -> float:
+    """The unpaired t-test's two-sided p-value (Welch's unless
+    ``equal_var``), at a scale the scores' squares keep (`_unit_scaled`). One
+    scale does for both groups, as each varies by more than float32 rounding
+    (`_test_pair` takes a constant one elsewhere): the larger's variance is
+    kept, and a smaller one's that is lost beside it counted for nothing."""
+    (a, b), _ = _unit_scaled(a, b)
+    return float(stats.ttest_ind(a, b, equal_var=equal_var).pvalue)
+
+
 # name -> (callable returning the two-sided p-value, is_paired)
 _TESTS = {
     "wilcoxon": (_wilcoxon_p, True),
-    "ttest_rel": (lambda a, b: float(stats.ttest_rel(a, b).pvalue), True),
-    "welch": (lambda a, b: float(stats.ttest_ind(a, b, equal_var=False).pvalue), False),
-    "ttest_ind": (
-        lambda a, b: float(stats.ttest_ind(a, b, equal_var=True).pvalue),
-        False,
-    ),
+    "ttest_rel": (_ttest_rel_p, True),
+    "welch": (lambda a, b: _ttest_ind_p(a, b, equal_var=False), False),
+    "ttest_ind": (lambda a, b: _ttest_ind_p(a, b, equal_var=True), False),
     "mannwhitney": (_mannwhitney_p, False),
 }
 
@@ -131,7 +168,8 @@ def confidence_interval(values, alpha: float = 0.05) -> tuple[float, float, floa
     mean = float(values.mean())
     if n < 2:
         return mean, mean, mean
-    sem = float(stats.sem(values))
+    (scaled,), exponent = _unit_scaled(values)
+    sem = float(np.ldexp(stats.sem(scaled), exponent))
     if sem == 0.0:
         # Identical values every seed: the honest interval is the degenerate
         # point. scipy's t.interval would return (nan, nan) here (inf * 0), which
@@ -139,6 +177,14 @@ def confidence_interval(values, alpha: float = 0.05) -> tuple[float, float, floa
         return mean, mean, mean
     low, high = stats.t.interval(1 - alpha, n - 1, loc=mean, scale=sem)
     return mean, float(low), float(high)
+
+
+def _variance(values) -> tuple[float, int]:
+    """``(v, e)``: the variance of ``values`` is ``v * 4**e``, with ``v``
+    taken at their own scale (`_unit_scaled`), so it is 0 only where they do
+    not vary."""
+    (scaled,), exponent = _unit_scaled(values)
+    return float(scaled.var(ddof=1)), exponent
 
 
 def cohens_d(a, b) -> float:
@@ -154,8 +200,15 @@ def cohens_d(a, b) -> float:
         # inf (a diverged loss) has no variance: NaN, without numpy's
         # "invalid value" warning from inf - inf.
         return float("nan")
-    pooled_var = ((na - 1) * a.var(ddof=1) + (nb - 1) * b.var(ddof=1)) / (na + nb - 2)
-    pooled_sd = float(np.sqrt(pooled_var))
+    (var_a, exp_a), (var_b, exp_b) = _variance(a), _variance(b)
+    # Pooled at the scale of the larger group that varies. A constant one has
+    # no spread to keep, and at its scale the other's could be lost: scores
+    # near 1 against a constant 2**700.
+    exponent = max((e for v, e in ((var_a, exp_a), (var_b, exp_b)) if v), default=0)
+    var_a = np.ldexp(var_a, 2 * (exp_a - exponent))
+    var_b = np.ldexp(var_b, 2 * (exp_b - exponent))
+    pooled_var = ((na - 1) * var_a + (nb - 1) * var_b) / (na + nb - 2)
+    pooled_sd = float(np.ldexp(np.sqrt(pooled_var), exponent))
     diff = float(a.mean() - b.mean())
     if pooled_sd == 0.0:
         # zero within-group variance: the effect is 0 only if the means also
@@ -164,7 +217,7 @@ def cohens_d(a, b) -> float:
         # undefined / infinite) and reporting 0.0 would hide a real difference.
         if _agree(a.mean(), b.mean()):
             return 0.0
-        return float("inf") if diff > 0 else float("-inf")
+        return math.copysign(math.inf, diff)
     return diff / pooled_sd
 
 
@@ -182,7 +235,8 @@ def cohens_dz(a, b) -> float:
         # NaN, without numpy's "invalid value" warning from inf - inf.
         return float("nan")
     d = a - b
-    sd = float(d.std(ddof=1))
+    (scaled,), exponent = _unit_scaled(d)
+    sd = float(np.ldexp(scaled.std(ddof=1), exponent))
     # The mean of the per-seed differences, which compare_methods also
     # reports as a paired test's `mean_diff`, so the two share a sign in every
     # row (mean(a) - mean(b) differs in its last bits, and at rounding level
@@ -193,10 +247,12 @@ def cohens_dz(a, b) -> float:
         # identical differences every seed: zero effect only if the two agree
         # at every seed (to float32 rounding, `_agree`, as compare_methods
         # judges scores); otherwise the shift is perfectly consistent (d_z is
-        # undefined/infinite) and 0.0 would hide a real difference.
-        if _agree(a, b):
+        # undefined/infinite) and 0.0 would hide a real difference. A mean
+        # of 0 is no shift: the differences vary by less than the smallest
+        # float a standard deviation can be.
+        if mean == 0.0 or _agree(a, b):
             return 0.0
-        return float("inf") if mean > 0 else float("-inf")
+        return math.copysign(math.inf, mean)
     return mean / sd
 
 
@@ -619,7 +675,14 @@ def _test_pair(test: str, va, vb, a_constant: bool, b_constant: bool) -> float:
             # from-stats form below would give p = 0.
             return float("nan")
 
+        # At the scale of the group that varies, which a far larger constant's
+        # would lose: Welch's degrees of freedom take the fourth power of its
+        # spread, 0 beside a constant 1e81 times it.
+        _, exponent = _unit_scaled(vb if a_constant else va)
+
         def moments(values, constant):
+            with np.errstate(over="ignore"):  # a constant 2**1024 times it: p = 0
+                values = np.ldexp(values, -exponent)
             sd = 0.0 if constant else float(np.std(values, ddof=1))
             return float(np.mean(values)), sd, values.size
 

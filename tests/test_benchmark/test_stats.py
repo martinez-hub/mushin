@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from _separated import separated, underpowered_warnings
@@ -14,6 +14,7 @@ from mushin.benchmark._result import BenchmarkResult
 from mushin.benchmark._stats import (
     _best_case_p,
     _bootstrap_prelude,
+    available_tests,
     cohens_d,
     cohens_dz,
     compare_methods,
@@ -22,6 +23,9 @@ from mushin.benchmark._stats import (
     paired_item_bootstrap,
     warn_if_underpowered,
 )
+
+#: A score whose square is 0 in float64: the nightly run's draw in #634.
+_TINY = 2.943867957350893e-186
 
 
 def test_confidence_interval_brackets_mean():
@@ -1649,14 +1653,90 @@ def test_paired_effect_size_has_the_sign_of_mean_diff(a, b):
         )
     ),
 )
+@example(test="wilcoxon", scores=[[0.0, 0.0, _TINY], [0.0, _TINY, 0.0]])
+@example(test="ttest_rel", scores=[[5.0, 0.0, _TINY], [5.0, _TINY, 0.0]])
+@example(test="wilcoxon", scores=[[0.0] * 6, [0.0] * 5 + [5e-324]])
+@example(test="welch", scores=[[0.0] * 6, [0.0] * 5 + [5e-324]])
 def test_effect_size_and_mean_diff_share_a_sign(test, scores):
     """Over any finite grid, every row's effect_size has mean_diff's sign, or
-    is 0 (a difference at rounding level), or is masked (NaN)."""
+    is 0 (a difference at rounding level), or is masked (NaN). Regression
+    (#634): the square of a score near 1e-186 is 0, so two methods with the
+    same mean had no spread to divide by, and an effect_size of -inf."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         df = compare_methods(_grid(scores), test=test)
     for eff, diff in zip(df["effect_size"], df["mean_diff"]):
         assert eff != eff or eff == 0 or np.sign(eff) == np.sign(diff)
+
+
+#: Scores whose products with any 2**k in [2**-900, 2**900] are normal
+#: floats, so multiplying by it is exact.
+_scalable = st.one_of(st.just(0.0), st.floats(1e-6, 1e3), st.floats(-1e3, -1e-6))
+
+
+@settings(deadline=None)
+@given(
+    test=st.sampled_from(available_tests()),
+    k=st.integers(-900, 900),
+    scores=st.integers(2, 6).flatmap(
+        lambda n: st.lists(
+            st.lists(_scalable, min_size=n, max_size=n), min_size=2, max_size=3
+        )
+    ),
+)
+@example(test="ttest_rel", k=-617, scores=[[1.0, 2.0, 3.0], [2.0, 3.0, 5.0]])
+@example(test="welch", k=-617, scores=[[1.0, 2.0, 3.0], [2.0, 3.0, 5.0]])
+@example(test="ttest_ind", k=617, scores=[[1.0, 2.0, 3.0], [2.0, 3.0, 5.0]])
+@example(test="welch", k=-617, scores=[[1.0, 1.0, 1.0], [2.0, 3.0, 5.0]])
+def test_the_units_of_a_metric_do_not_change_its_statistics(test, k, scores):
+    """Multiplying every score by 2**k, which floats do exactly, multiplies
+    mean_diff and the confidence interval by it and changes no other column,
+    to the last bit. Regression (#634): the variances were of the scores as
+    given, whose squares are 0 under about 1e-154 and inf over about 1e154, so
+    the paired t-test's p = 0.057 for [1, 2, 3] against [2, 3, 5] was 0 at
+    2**-617 and 1 at 2**617, and the interval had no width."""
+    unit = np.array(scores)
+    scaled = np.ldexp(unit, k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        want = compare_methods(_grid(unit), test=test)
+        got = compare_methods(_grid(scaled), test=test)
+    want["mean_diff"] = np.ldexp(want["mean_diff"], k)
+    pd.testing.assert_frame_equal(got, want, check_exact=True)
+    for row, scaled_row in zip(unit, scaled, strict=True):
+        interval = np.ldexp(confidence_interval(row), k)
+        np.testing.assert_array_equal(confidence_interval(scaled_row), interval)
+
+
+@pytest.mark.parametrize("test", ["welch", "ttest_ind", "mannwhitney"])
+@pytest.mark.parametrize("k", [300, 0, -300])
+@pytest.mark.parametrize("flip", [False, True])
+def test_a_constant_method_far_larger_does_not_hide_the_other_s_spread(test, k, flip):
+    """Each method's variance is taken at its own scale. Found in review of
+    the fix for #634: at the larger one's, [1, 2, 3] beside a constant 2**700
+    had no spread, and the effect_size was infinite."""
+    grid = np.ldexp([[2.0**700] * 3, [1.0, 2.0, 3.0]], k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_methods(_grid(grid[::-1] if flip else grid), test=test).iloc[0]
+    pooled_sd = np.sqrt(0.5)  # of variances 0 and 1
+    want = 2.0**700 / pooled_sd
+    assert row["effect_size"] == pytest.approx(-want if flip else want)
+
+
+@pytest.mark.parametrize("k", [600, 0, -600])
+@pytest.mark.parametrize("flip", [False, True])
+def test_a_constant_method_far_larger_keeps_welch_s_degrees_of_freedom(k, flip):
+    """Welch's degrees of freedom take the fourth power of the spread, which
+    at the scale of a constant 2**330 is 0 for [1, 2, 3], where its square is
+    not: p = 1e-100, at the 1 degree scipy then falls back on, for 1e-200."""
+    grid = np.ldexp([[2.0**330] * 3, [1.0, 2.0, 3.0]], k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = compare_methods(_grid(grid[::-1] if flip else grid), test="welch")
+    # Student's two-sided p at 2 degrees of freedom is 1 / t**2 for large t,
+    # and t is 2**330 over the standard error, sqrt(1 / 3).
+    assert df["p_value"].iloc[0] == pytest.approx(2.0**-660 / 3, rel=1e-6, abs=0)
 
 
 def test_cluster_labels_are_grouped_by_equality_not_by_numpy_coercion():
