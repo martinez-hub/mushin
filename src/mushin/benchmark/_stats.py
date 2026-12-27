@@ -138,7 +138,10 @@ def _ttest_rel_p(a, b) -> float:
 
 def _ttest_ind_p(a, b, *, equal_var: bool) -> float:
     """The unpaired t-test's two-sided p-value (Welch's unless
-    ``equal_var``), at a scale the scores' squares keep (`_unit_scaled`)."""
+    ``equal_var``), at a scale the scores' squares keep (`_unit_scaled`). One
+    scale does for both groups, as each varies by more than float32 rounding
+    (`_test_pair` takes a constant one elsewhere): the larger's variance is
+    kept, and a smaller one's that is lost beside it counted for nothing."""
     (a, b), _ = _unit_scaled(a, b)
     return float(stats.ttest_ind(a, b, equal_var=equal_var).pvalue)
 
@@ -176,6 +179,14 @@ def confidence_interval(values, alpha: float = 0.05) -> tuple[float, float, floa
     return mean, float(low), float(high)
 
 
+def _variance(values) -> tuple[float, int]:
+    """``(v, e)``: the variance of ``values`` is ``v * 4**e``, with ``v``
+    taken at their own scale (`_unit_scaled`), so it is 0 only where they do
+    not vary."""
+    (scaled,), exponent = _unit_scaled(values)
+    return float(scaled.var(ddof=1)), exponent
+
+
 def cohens_d(a, b) -> float:
     """Pooled-variance Cohen's d for two samples."""
     a = np.asarray(a, dtype=float)
@@ -189,8 +200,14 @@ def cohens_d(a, b) -> float:
         # inf (a diverged loss) has no variance: NaN, without numpy's
         # "invalid value" warning from inf - inf.
         return float("nan")
-    (ua, ub), exponent = _unit_scaled(a, b)
-    pooled_var = ((na - 1) * ua.var(ddof=1) + (nb - 1) * ub.var(ddof=1)) / (na + nb - 2)
+    (var_a, exp_a), (var_b, exp_b) = _variance(a), _variance(b)
+    # Pooled at the scale of the larger group that varies. A constant one has
+    # no spread to keep, and at its scale the other's could be lost: scores
+    # near 1 against a constant 2**700.
+    exponent = max((e for v, e in ((var_a, exp_a), (var_b, exp_b)) if v), default=0)
+    var_a = np.ldexp(var_a, 2 * (exp_a - exponent))
+    var_b = np.ldexp(var_b, 2 * (exp_b - exponent))
+    pooled_var = ((na - 1) * var_a + (nb - 1) * var_b) / (na + nb - 2)
     pooled_sd = float(np.ldexp(np.sqrt(pooled_var), exponent))
     diff = float(a.mean() - b.mean())
     if pooled_sd == 0.0:
@@ -658,9 +675,14 @@ def _test_pair(test: str, va, vb, a_constant: bool, b_constant: bool) -> float:
             # from-stats form below would give p = 0.
             return float("nan")
 
-        (va, vb), _ = _unit_scaled(va, vb)
+        # At the scale of the group that varies, which a far larger constant's
+        # would lose: Welch's degrees of freedom take the fourth power of its
+        # spread, 0 beside a constant 1e81 times it.
+        _, exponent = _unit_scaled(vb if a_constant else va)
 
         def moments(values, constant):
+            with np.errstate(over="ignore"):  # a constant 2**1024 times it: p = 0
+                values = np.ldexp(values, -exponent)
             sd = 0.0 if constant else float(np.std(values, ddof=1))
             return float(np.mean(values)), sd, values.size
 

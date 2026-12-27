@@ -1708,6 +1708,37 @@ def test_the_units_of_a_metric_do_not_change_its_statistics(test, k, scores):
         np.testing.assert_array_equal(confidence_interval(scaled_row), interval)
 
 
+@pytest.mark.parametrize("test", ["welch", "ttest_ind", "mannwhitney"])
+@pytest.mark.parametrize("k", [300, 0, -300])
+@pytest.mark.parametrize("flip", [False, True])
+def test_a_constant_method_far_larger_does_not_hide_the_other_s_spread(test, k, flip):
+    """Each method's variance is taken at its own scale. Found in review of
+    the fix for #634: at the larger one's, [1, 2, 3] beside a constant 2**700
+    had no spread, and the effect_size was infinite."""
+    grid = np.ldexp([[2.0**700] * 3, [1.0, 2.0, 3.0]], k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        row = compare_methods(_grid(grid[::-1] if flip else grid), test=test).iloc[0]
+    pooled_sd = np.sqrt(0.5)  # of variances 0 and 1
+    want = 2.0**700 / pooled_sd
+    assert row["effect_size"] == pytest.approx(-want if flip else want)
+
+
+@pytest.mark.parametrize("k", [600, 0, -600])
+@pytest.mark.parametrize("flip", [False, True])
+def test_a_constant_method_far_larger_keeps_welch_s_degrees_of_freedom(k, flip):
+    """Welch's degrees of freedom take the fourth power of the spread, which
+    at the scale of a constant 2**330 is 0 for [1, 2, 3], where its square is
+    not: p = 1e-100, at the 1 degree scipy then falls back on, for 1e-200."""
+    grid = np.ldexp([[2.0**330] * 3, [1.0, 2.0, 3.0]], k)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        df = compare_methods(_grid(grid[::-1] if flip else grid), test="welch")
+    # Student's two-sided p at 2 degrees of freedom is 1 / t**2 for large t,
+    # and t is 2**330 over the standard error, sqrt(1 / 3).
+    assert df["p_value"].iloc[0] == pytest.approx(2.0**-660 / 3, rel=1e-6, abs=0)
+
+
 def test_cluster_labels_are_grouped_by_equality_not_by_numpy_coercion():
     """Cluster labels went through np.asarray, so labels numpy coerces to one
     value shared a cluster: 1 and "1" both read "1", and 2**53 and 2**53 + 1
