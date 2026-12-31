@@ -903,6 +903,42 @@ def test_an_entry_that_lost_its_record_is_not_taken_for_one_that_never_had_one(
     assert wf.to_xarray()["v"].values.tolist() == [0.2 + x / 100 for x in (1, 2, 3)]
 
 
+class _KilledAtFour(MultiRunMetricsWorkflow):
+    @staticmethod
+    def task(x):
+        if x == 4:
+            raise _Killed
+        _CALLS.append(x)
+        return dict(v=float(x))
+
+
+def test_a_sweep_from_before_records_survives_a_killed_resume(tmp_path):
+    """A sweep from before records: its dirs hold metrics and no status record,
+    and its manifest names no run. A resume whose new cells take those dirs is
+    killed, so the old results are left in their entries alone. A later resume
+    reuses them from there, since an entry made without a record says so."""
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _KilledAtFour().run(x=multirun([1, 2]), working_dir=str(wd))
+        for file in wd.glob(f"*/{STATUS_FILE}"):
+            file.unlink()
+        manifest = json.loads((wd / MANIFEST_FILE).read_text())
+        del manifest["run_id"]
+        (wd / MANIFEST_FILE).write_text(json.dumps(manifest))
+        with pytest.raises(_Killed):
+            _KilledAtFour().run(
+                x=multirun([3, 4, 1, 2]), working_dir=str(wd), resume=True
+            )
+        assert read_cell_status(wd / "0")["combo"] == {"x": 3}  # over x=1's dir
+        assert set(displaced_records(wd)) >= {combo_key({"x": x}) for x in (1, 2)}
+        _CALLS.clear()
+        wf = _KilledAtFour()
+        wf.run(x=multirun([1, 2]), working_dir=str(wd), resume=True)
+    assert _CALLS == []
+    assert wf.to_xarray()["v"].values.tolist() == [1.0, 2.0]
+
+
 def test_an_entry_an_earlier_mushin_made_without_a_record_is_not_read(tmp_path):
     """mushin 0.23.2 and earlier wrote the key of every cell they set aside,
     under another name: an entry of theirs with no record may have lost it, so
