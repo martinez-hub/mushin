@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.23.1] - 2026-12-31
+
+### Fixed
+
+- `compare` and `compare_scores` give the same statistics whatever units a metric is in. Effect sizes, the t-tests and the confidence intervals square the scores, and a square rounds to 0 for scores under about 1e-154 and overflows for scores over about 1e154: such tiny scores could get an infinite effect size, p = 0 and an interval of no width, and such huge ones an effect size of 0 and p = 1. Results for scores of any other size do not change. (#635)
+
+### Misc
+
+- #633
+
+
 ## [0.23.0] - 2026-12-26
 
 ### Changed
@@ -1332,7 +1343,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/martinez-hub/mushin/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/martinez-hub/mushin/compare/v0.22.6...v0.23.0
 [0.22.6]: https://github.com/martinez-hub/mushin/compare/v0.22.5...v0.22.6
 [0.22.5]: https://github.com/martinez-hub/mushin/compare/v0.22.4...v0.22.5

@@ -430,8 +430,13 @@ def _notes_cli(*args):
 
 
 def test_the_notes_command_cuts_to_its_limit_and_links_the_full_section():
-    version = _current()
     changelog = _read("CHANGELOG.md")
+    # The longest section, not the current one: half of a small release's notes
+    # has no room for the line that says what was left out.
+    version = max(
+        re.findall(r"(?m)^## \[(\d+\.\d+\.\d+)\]", changelog),
+        key=lambda v: len(release.release_notes(changelog, v)),
+    )
     heading = f"## [{version}] - {release.section_date(changelog, version)}"
     full = "https://example.org/CHANGELOG.md"
     limit = len(release.release_notes(changelog, version).encode()) // 2
