@@ -32,6 +32,20 @@ def test_every_listing_is_a_file_with_the_lines_it_asks_for():
             assert f"# [{marker}]\n" in source, (file, marker)
 
 
+def test_the_scripts_of_the_comparison_are_laid_out_alike():
+    # The report counts their lines: a trailing comma must not add any.
+    done = subprocess.run(
+        [
+            *(sys.executable, "-m", "ruff", "format", "--isolated", "--diff"),
+            *("--config", "format.skip-magic-trailing-comma=true"),
+            *map(str, (PAPER / "comparison" / "tools").rglob("*.py")),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
 def test_the_archive_for_arxiv_holds_every_file_the_report_reads():
     tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
     read = re.findall(r"\\(?:input|lstinputlisting(?:\[.*?\])?)\{([^}]*)\}", tex)

@@ -3,6 +3,14 @@
   "packages": ["experimaestro", "pandas", "xarray"],
   "glue": ["sweep.py"],
   "run": ["sh", "-c", "XPM_WORKDIR=$PWD/.xpm exec python sweep.py"],
-  "parallel": {"file": "sweep.py", "old": "xp.token(\"cpu\", 1)", "new": "xp.token(\"cpu\", 2)"},
-  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+  "parallel": {
+    "file": "sweep.py",
+    "old": "\"study\"):\n        runs = [\n            Train.C(method=tag(m), n_train=tag(n), seed=tag(s))",
+    "new": "\"study\") as xp:\n        cpu = xp.token(\"cpu\", 2)\n        runs = [\n            cpu(1, Train.C(method=tag(m), n_train=tag(n), seed=tag(s)))"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["dataset"],
+  "records_commit": true,
+  "slurm": "yes",
+  "slurm source": "https://experimaestro-python.readthedocs.io/en/latest/launchers/index.html"
 }

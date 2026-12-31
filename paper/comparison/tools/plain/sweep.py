@@ -19,10 +19,7 @@ def cell(method, n_train, seed):
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(accuracy))
     return dict(
-        method=method,
-        n_train=n_train,
-        seed=seed,
-        accuracy=json.loads(path.read_text()),
+        method=method, n_train=n_train, seed=seed, accuracy=json.loads(path.read_text())
     )
 
 

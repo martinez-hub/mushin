@@ -21,14 +21,14 @@ also describes unreleased features. `S` is `site-packages/machinable`. No teleme
   `MACHINABLE_HEARTBEAT_WINDOW=12`. A cell that raises releases its claim: no wait.
 - **failing**: `launch` raises at the first failure and exits 1, so the 4 cells after it
   do not start (7 others finished); the next run computes those and the failed one, 5.
-  The docs name no option to go on. With `multiprocess.py` all 11 others finish, since
-  `Pool.map` runs every task before it raises (exit 1), and the next run computes 1.
+  The docs name no option to go on. With `multiprocess.py` (tried with a stub `train`) the
+  11 others finish, as `Pool.map` runs every task before it raises; the next run does 1.
 - **extended**: 4 new, 0 old.
 - **edited**: STALE by design: "changing code does not silently invalidate results; you
   decide when a result is stale and clear it explicitly (`cached(False)`)"
-  <https://machinable.org/comparison>. Both ways round it were tried and gave the right
-  scores: `cached(False)` on each run, or 3 lines by hand in `Digits`, an
-  `on_compute_predicate` that returns `file_hash("model.py")`, which names each file.
+  <https://machinable.org/comparison>. Any edit is alike: `train`'s body, SPLIT, `Digits`
+  itself. Two ways round it gave the right scores with a stub: `cached(False)` on each run,
+  or 3 lines by hand, an `on_compute_predicate` that returns `file_hash("model.py")`.
 - **parallel**: 2 at a time, by a hand-written `Execution` (`multiprocess.py`, 11 lines,
   NOT counted in `glue`; the serial study does not use it). The docs' own `Multiprocess`
   <https://machinable.org/guide/execution> maps `self.dispatch_interface` over

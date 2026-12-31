@@ -8,5 +8,9 @@
     "old": "raise_errors=False,",
     "new": "raise_errors=False, num_workers=2,"
   },
-  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": [],
+  "records_commit": false,
+  "slurm": "yes",
+  "slurm source": "https://xyzpy.readthedocs.io/en/latest/examples/crop%20example.html"
 }

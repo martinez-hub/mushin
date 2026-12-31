@@ -8,5 +8,10 @@
     "old": "    with Cell().infra.job_array() as cells:\n        for method, n_train, seed in product(METHODS, N_TRAIN, SEEDS):\n            cells.append(Cell(method=method, n_train=n_train, seed=seed))\n",
     "new": "    from joblib import Parallel, delayed\n\n    cells = [\n        Cell(method=method, n_train=n_train, seed=seed)\n        for method, n_train, seed in product(METHODS, N_TRAIN, SEEDS)\n    ]\n    Parallel(n_jobs=2)(delayed(cell.infra.job)() for cell in cells)\n"
   },
-  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["dataset"],
+  "records_commit": "option",
+  "commit note": "workdir={\"log_commit\": True}, with a cluster set",
+  "slurm": "yes",
+  "slurm source": "https://facebookresearch.github.io/exca/infra/introduction.html"
 }

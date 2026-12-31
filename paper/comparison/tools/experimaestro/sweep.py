@@ -20,10 +20,9 @@ class Train(Task):
 
 
 if __name__ == "__main__":
-    with experiment("results", "study", python_path=["."]) as xp:
-        cpu = xp.token("cpu", 1)
+    with experiment("results", "study"):
         runs = [
-            cpu(1, Train.C(method=tag(m), n_train=tag(n), seed=tag(s))).submit()
+            Train.C(method=tag(m), n_train=tag(n), seed=tag(s)).submit()
             for m, n, s in product(["logistic", "forest"], [100, 400], [0, 1, 2])
         ]
     rows = [{**run.tags(), **json.loads(run.path.read_text())} for run in runs]
