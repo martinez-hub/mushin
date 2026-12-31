@@ -10,11 +10,11 @@ D = https://experimaestro-python.readthedocs.io/en/latest ; S = `site-packages/e
 
 - **fresh**: right. The commit and all package versions are in `environment.json`, the tool's own. D/experiments/workspace.html: "The environment.json file captures the complete runtime environment when the experiment starts". The project is found by the first caller whose path does not contain "experimaestro" (S/scheduler/experiment.py, `__init__`), so in a folder of that name no commit is recorded.
 - **again**: 0 cells, the tool's own. D/concepts.html: "a task is run at most once per identifier".
-- **killed**: resumes, the tool's own: a job with a `.done` file is kept (S/scheduler/base.py:1275). No token in this script, so all 12 cells start at once and the number finished at the kill can vary (5 in the run kept). A finished cell runs again if the kill falls between `train`'s end and `.done`.
+- **killed**: resumes, the tool's own: a job with a `.done` file is kept (S/scheduler/base.py:1275). No token in this script, so all 12 cells start at once and the number finished at the kill can vary. A finished cell runs again if the kill falls between `train`'s end and `.done`.
 - **killed, with a token (not in the table): the next run waits forever.** See below.
 - **failing**: the other 11 cells finish and the next run computes only the failed one, the tool's own. D/troubleshooting.html: "Running the experiment again only runs the failed tasks again." The exit code 1 is this script's: line 28 finds no file. D/experiments/cli-runner.html: "the experiment context does not raise in that case: check xp.failed after xp.wait()"; `experimaestro run` exits with 1 by itself.
 - **extended**: only the 4 new cells, the tool's own (as in *again*).
-- **edited**: 0 cells, the old dataset; the only sign is the warning on uncommitted changes that every run here gives. The body of `train` and the constant `SPLIT` are the same to it: the identifier holds the task's name and parameter values, no code (known from the docs; only `SPLIT` was run). D/comparison.html, "What Experimaestro does not do": "Detecting code changes: changing the code of a task does not run it again."
+- **edited**: 0 cells, the old dataset; the only sign is the warning on uncommitted changes that every run here gives. The body of `train` and the constant `SPLIT` are the same to it: the identifier holds the task's name and parameter values, no code. D/comparison.html, "What Experimaestro does not do": "Detecting code changes: changing the code of a task does not run it again."
 - **parallel**: 2 at a time with `xp.token("cpu", 2)`, the tool's own. D/experiments/tokens.html: "at most 2 run at the same time". Without a token every cell starts at once.
 
 ## Optional features, off by default

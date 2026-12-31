@@ -32,11 +32,11 @@ RESUME is the same script with `resume=True` in place of the cache (11 lines, no
   run, cannot use `resume=True`" (`S/map/_run_info.py:634`). By design: "Shapes and
   MapSpecs are always validated regardless of this setting." <D/reference/pipefunc/>
   I found no documented way to extend a run folder.
-- **edited**: STALE: 0 computed, the old dataset, no warning; RESUME the same. The key
-  holds the source of `train` alone, and the edit is to a constant beside it: "The
-  fingerprint covers the function's own source only." <D/concepts/caching/> An edit in
-  the body of `train` changes the key, because lines 5-6 wrap `train` itself; on a toy
-  function the cache then computed every cell again and RESUME none.
+- **edited, the constant**: STALE: 0 computed, the old dataset, no warning; RESUME the
+  same. The key holds the source of `train` alone, and the edit is to a constant beside
+  it: "The fingerprint covers the function's own source only." <D/concepts/caching/>
+- **edited, the body**: 12 computed, right. The key changes, because lines 5-6 wrap
+  `train` itself. (RESUME, on a toy function: none computed again.)
   Optional, documented, by hand: "define a custom `__pipefunc_hash__` method if you need
   to include more context". With `model.train.__pipefunc_hash__ = lambda:
   inspect.getsource(model)` (2 more lines): 12 computed, right dataset; `again` still 0.

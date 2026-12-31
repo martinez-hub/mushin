@@ -203,14 +203,14 @@ def macros() -> dict[str, str]:
     out["TutorialRows"] = "\n".join(
         rf"{what} & {tutorial[key]} \\"
         for what, key in (
-            ("Nothing: it had been killed", "after the kill"),
-            ("Nothing: it was complete", "again"),
+            ("None: it had been killed", "after the kill"),
+            ("None: it was complete", "again"),
             (
                 r"Added two seeds: \code{range(12)} for \code{range(10)}",
                 "two more seeds",
             ),
             (
-                r"Changed a setting of one classifier in \code{models.py}",
+                r"Edited one classifier in \code{models.py}",
                 "the models changed",
             ),
         )
@@ -219,6 +219,10 @@ def macros() -> dict[str, str]:
     tools = compared()
     others = [t for t in tools if t["id"] not in ("mushin", "plain")]
     out["ComparedTools"] = word(len(others))
+    lines = {t["id"]: sum(t["lines"].values()) for t in tools}
+    out["MushinLines"], out["PlainLines"] = str(lines["mushin"]), str(lines["plain"])
+    out["FewestLines"] = str(min(lines[t["id"]] for t in others))
+    out["MostLines"] = str(max(lines[t["id"]] for t in others))
     out |= discussed(tools)
     out["ComparisonRows"] = "\n".join(
         " & ".join(

@@ -43,12 +43,9 @@ By hand in `sweep.py`: the table (lines 16, 23-25). `cache=False` (line 14) is t
 the contents of a plain Python function", so changes there "will not trigger re-execution. It
 becomes the responsibility of the user"; `hash_includes` is "especially useful to force
 re-execution of a task if its plain Python helper functions change" <D/tasks.html>. On constants
-they only advise against "module variables". `MODELS` cannot be listed (`PicklingError`, it holds
-lambdas). `File` covers all of `model.py`, not what it imports, and hashes path, size and mtime
+they only advise against "module variables". `File` covers all of `model.py`, not what it imports, and hashes path, size and mtime
 (`S/file.py:466`): after a `touch` all 12 are computed. A comment inside `train` counts as an
 edit too; undoing an edit brings the old results back, 0 computed (all three: stub).
-The wrapper around `train` hides nothing: `inspect.getsource` (`S/utils.py:324`) looks through it,
-and a `model.py` without it gives the same task hashes, before and after each edit.
 
 ## Questions
 - **SLURM**: no, nor a plugin that I found. Executors: local, Docker, AWS Batch, AWS Glue,

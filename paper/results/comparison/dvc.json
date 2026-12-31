@@ -18,7 +18,7 @@
    "cells computed": 12,
    "dataset right": true,
    "recorded": {
-    "git commit": ".dvc/tmp/exps/run/d37235fbe94e20d16a33c58e8308195887c32ae4/d37235fbe94e20d16a33c58e8308195887c32ae4.run",
+    "git commit": ".dvc/tmp/exps/run/d633b79d80f040fece0f065488e06825f18bfde8/d633b79d80f040fece0f065488e06825f18bfde8.run",
     "scikit-learn version": null,
     "files that are not text": []
    }
@@ -31,7 +31,7 @@
   "killed": {
    "exited 0": true,
    "cells finished before the kill": 5,
-   "finished cells computed again": 1,
+   "finished cells computed again": 0,
    "dataset right": true
   },
   "failing": {
@@ -62,7 +62,7 @@
   },
   "parallel": {
    "exited 0": true,
-   "cells at one time": 1,
+   "cells at one time": 2,
    "dataset right": true
   }
  }

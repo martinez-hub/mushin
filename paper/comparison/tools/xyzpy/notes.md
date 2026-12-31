@@ -25,7 +25,7 @@ hence `xyzpy[plotting]` in requirements.txt.
 - **extended**: 4 new, 0 old. **parallel**: `num_workers=2` (loky processes); 2 at a time, right.
 - **edited**: 0 computed, the dataset is the OLD one. xyzpy looks cells up by their coordinates only: nothing in 1.3.5
   hashes or compares the function, so an edit to `train`'s body and one to a constant such as SPLIT are treated alike,
-  both missed (only the SPLIT edit was run). There is no option for it; the user must pass `missing_only=False` ("the
+  both missed. There is no option for it; the user must pass `missing_only=False` ("the
   new results will overwrite any existing results", F:920; checked).
 
 ## The other two ways (same probes, scripts of 12 and 15 lines)

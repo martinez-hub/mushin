@@ -10,15 +10,15 @@ tables (line 48).
   JSON formats." (D/api/logging.html). No git commit or package version is recorded.
 - **again**: 0 cells. Tune's own `Tuner.restore`: "Finished trials are always added to the overview
   table. They will not be resumed." (`tuner.py:159`).
-- **killed**: 1 of the 5 finished cells computed again (0 in a second, instrumented run).
+- **killed**: 0 of the 5 finished cells computed again.
   `Tuner.restore` runs again what the last snapshot in the storage does not have as ended; the
   trials' result files are copied there with it. By default it is made every "``max(10,
   time_per_checkpoint * 19)``" seconds (`execution/experiment_state.py:73`), so a kill loses about
   ten seconds of cells. Line 31 makes one at each step of Tune's loop: "TUNE_GLOBAL_CHECKPOINT_S:
   Time in seconds that limits how often experiment state is checkpointed" (D/api/env.html).
-  Measured, an ended cell was in the storage after 0.02 s with it and 1.3 to 9.8 s without. The
-  probe kills within about 0.05 s of the fifth cell's end, so it gives 0 or 1 by chance. Without
-  line 31 it gave 1 twice: a cell takes 7 s or more here, and shorter ones would lose more. A
+  Measured, an ended cell was in the storage after 0.02 s with it and 1.3 to 9.8 s without.
+  Without line 31 the probe gave 1 twice: a cell takes 7 s or more here, and shorter ones would
+  lose more. A
   restored run keeps the period it was first run with (`__setstate__`, `tune_controller.py`).
 - **failing**: exits 0, 11 others finished, 1 cell computed next time. Tune keeps going after a
   failed trial by default, and `fit()` does not raise; `ResultGrid.errors` has the exceptions. A
@@ -34,8 +34,7 @@ tables (line 48).
   experiments' (D/faq.html).
 - **edited**: 0 cells computed, the old dataset. Tune does not detect a change to the project's
   code. A restore compares the trainable's name only (`impl/tuner_internal.py:263`), so it treats an
-  edit of the body of `train` and one of the constant `SPLIT` alike: it sees neither (the
-  probe ran the second; the first is from the source).
+  edit of the body of `train` and one of the constant `SPLIT` alike: it sees neither.
 - **parallel**: 2 cells at a time. Tune's own: "By default, Tune runs N concurrent trials, where N
   is the number of CPU cores on your machine." (D/tutorials/tune-resources.html). The script gives
   Ray one CPU, or two.

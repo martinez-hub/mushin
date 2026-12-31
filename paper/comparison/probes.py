@@ -33,7 +33,7 @@ means where it has them and by hand where it has not:
                 (gather the results into labeled axes)
     records_commit  whether the tool notes the git commit: true, false, or
                 "option" if it can and does not unless told; "commit note" says
-                how it is turned on, or where it is if the probe cannot find it
+                how it is turned on. report.py holds it to what `fresh` found
     slurm       "yes", "plugin" or "no", from the page "slurm source"
 
 Each probe starts from a fresh copy in a git repository, with a home directory
