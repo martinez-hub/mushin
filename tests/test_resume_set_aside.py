@@ -855,3 +855,61 @@ def test_a_cell_of_another_type_with_the_same_key_does_not_claim_an_entry(
         wf.run(x=multirun([1, 2]), resume=True, **sweep)
     assert _CALLS == []
     assert wf.to_xarray()["v"].values.tolist() == [1.0, 1.0]
+
+
+def test_an_entry_that_lost_its_record_is_not_taken_for_one_that_never_had_one(
+    tmp_path, monkeypatch
+):
+    """A resume is killed before it removed what it set aside, and then one
+    cell's status record goes from its dir and from its entry both (a copy or
+    a sync that leaves it out, a disk that lost it). No record vouches for the
+    metrics file left in either place, so the next resume, under another lr,
+    runs the cell, and says whose record is gone.
+
+    Regression: an entry named its cell's key whatever it held, for a cell of
+    a sweep from before records, so one whose record was gone was read as such
+    a cell's: the resume put the earlier lr's result among the new ones, with a
+    warning that it was recorded before fingerprints, and recorded it as its
+    own, so a later resume reused it without a word."""
+    wd = _fresh(tmp_path)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _Lr().run(x=multirun([1, 2, 3]), lr=0.1, working_dir=str(wd))
+
+        def killed(*args, **kwargs):
+            raise _Killed
+
+        monkeypatch.setattr(_sweep_io, "clear_displaced", killed)
+        with pytest.raises(_Killed):
+            _Lr().run(x=multirun([1, 2, 3]), lr=0.1, working_dir=str(wd), resume=True)
+        monkeypatch.undo()
+    records = [
+        file
+        for file in [
+            *wd.glob(f"*/{STATUS_FILE}"),
+            *wd.joinpath(*_sweep_io.DISPLACED_DIR).glob(f"*/{STATUS_FILE}"),
+        ]
+        if json.loads(file.read_text())["combo"] == {"x": 2}
+    ]
+    assert len(records) == 2, records
+    for file in records:
+        file.unlink()
+    assert combo_key({"x": 2}) not in displaced_records(wd)
+    _CALLS.clear()
+    wf = _Lr()
+    with pytest.warns(UserWarning, match="have no status record.*x=2.*each runs again"):
+        wf.run(x=multirun([1, 2, 3]), lr=0.2, working_dir=str(wd), resume=True)
+    assert sorted(_CALLS) == [(1, 0.2), (2, 0.2), (3, 0.2)]
+    assert wf.to_xarray()["v"].values.tolist() == [0.2 + x / 100 for x in (1, 2, 3)]
+
+
+def test_an_entry_an_earlier_mushin_made_without_a_record_is_not_read(tmp_path):
+    """mushin 0.23.2 and earlier wrote the key of every cell they set aside,
+    under another name: an entry of theirs with no record may have lost it, so
+    the key in it does not make it a cell from before records."""
+    root = _fresh(tmp_path)
+    entry = root.joinpath(*_sweep_io.DISPLACED_DIR, "abc-0000")
+    entry.mkdir(parents=True)
+    write_metrics_sidecar(entry, {"v": 1.5})
+    (entry / "mushin_displaced_key.txt").write_text(combo_key({"x": 1}))
+    assert displaced_records(root) == {}
