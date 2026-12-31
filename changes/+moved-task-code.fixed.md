@@ -1,0 +1,6 @@
+A resume went on reusing old results after an edit to the task's project code in two cases, without a word:
+
+- **The task's file had a new name, or the task had moved to another file.** A cell's record names each file it compared, so under a new name nothing of it was compared: not an edit made with the rename, nor any later one (an edit to the task function itself was still seen). A file is now also recognized by its content: renamed and unchanged, its cells are reused; changed since, they run again. The same holds for a script that a later program imports, for `python -m pkg.run`, and for a renamed package. A task moved into another file, or out of a notebook, cannot be compared with its old record, so its cells run again, once.
+- **A project module that the driver script imports only for what the import does** (`import my_models`, which registers the models the task looks up). Such a module, one that nothing in the script names, is now compared as the others are. The cells of a script with such an import, or with an unused import of a project module, run again once after this upgrade.
+
+`cache_dir=` and the checkpoint that `mushin_resume.last_ckpt` hands to a cell follow the same rules.
