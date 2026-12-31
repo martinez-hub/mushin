@@ -236,17 +236,18 @@ def test_a_failed_running_write_leaks_no_resume_context(tmp_path, grid, fails):
     sample=st.none() | st.integers(1, 3),
 )
 @example(grid=[1, 2], outcomes=["ok", "fail", "ok"], sample=None)
-def test_only_a_completed_cells_record_holds_the_project_code_record(
+def test_every_record_of_an_attempt_holds_the_project_code_record(
     tmp_path, grid, outcomes, sample
 ):
     """Whatever ends a cell (completed, failed in its task or `pre_task`,
     left out by `sample=`), its record holds the project-code record (the
-    files a resume compares) exactly when it completed.
+    files a resume compares) exactly when an attempt of it ran, from the
+    attempt's start.
 
-    Regression: 0.18.0 (9bd3462, #276): every record of a cell, 'running',
-    failed and skipped ones too, carried it, though a resume reads it from
-    completed cells alone; at a project's file cap it is most of a record's
-    size."""
+    Regression: 0.18.0 (#276): only a completed cell's record held it, to
+    keep the others small, so a checkpoint that an attempt killed or failed
+    under an old module had left could not be told from one of the new, and
+    the next attempt was handed it."""
     wd = _fresh(tmp_path)
     _Requeued.plan = dict(zip(grid, outcomes, strict=False))
     _Peeks.running = []
@@ -255,13 +256,13 @@ def test_only_a_completed_cells_record_holds_the_project_code_record(
         kwargs["sample"] = sample
     _quietly(_Peeks().run, **kwargs)
     # The 'running' record each task found in its dir while it ran.
-    assert all("code_deps" not in record for record in _Peeks.running)
+    assert all(isinstance(r.get("code_deps"), dict) for r in _Peeks.running)
     for i in range(len(grid)):
         record = read_cell_status(wd / str(i))
-        if record["status"] == "completed":
-            assert isinstance(record.get("code_deps"), dict), record
-        else:
+        if record["status"] == "skipped":  # no attempt ran
             assert "code_deps" not in record, record
+        else:
+            assert isinstance(record.get("code_deps"), dict), record
 
 
 class _Peeks(_Requeued):
