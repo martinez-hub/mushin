@@ -1,0 +1,234 @@
+{
+ "environment": {
+  "python": "3.13.18",
+  "system": "Linux",
+  "machine": "x86_64",
+  "cpus": 4,
+  "packages": {
+   "mushin-py": "0.23.1",
+   "hydra-core": "1.3.8",
+   "numpy": "2.6.0",
+   "scipy": "1.18.1",
+   "xarray": "2026.12.0",
+   "scikit-learn": "1.10.0"
+  }
+ },
+ "checks": [
+  {
+   "name": "design",
+   "breaks": null,
+   "states": 6525,
+   "seconds": 2.0
+  },
+  {
+   "name": "design-packed",
+   "breaks": null,
+   "states": 2778,
+   "seconds": 2.0
+  },
+  {
+   "name": "design-batches",
+   "breaks": null,
+   "states": 4942,
+   "seconds": 2.2
+  },
+  {
+   "name": "design-nfs",
+   "breaks": null,
+   "states": 6525,
+   "seconds": 2.4
+  },
+  {
+   "name": "design-slurm",
+   "breaks": null,
+   "states": 254574,
+   "seconds": 12.5
+  },
+  {
+   "name": "design-slurm-packed",
+   "breaks": null,
+   "states": 21741,
+   "seconds": 5.2
+  },
+  {
+   "name": "bug-504",
+   "breaks": "ShowListsWaitedCells",
+   "states": 342,
+   "seconds": 1.2
+  },
+  {
+   "name": "bug-547",
+   "breaks": "OneJobPerCell",
+   "states": 4377,
+   "seconds": 1.9
+  },
+  {
+   "name": "bug-547",
+   "breaks": "DoneRunsRecorded",
+   "states": 16236,
+   "seconds": 2.6
+  },
+  {
+   "name": "bug-547",
+   "breaks": "RecordsMoveForward",
+   "states": 4477,
+   "seconds": 1.7
+  },
+  {
+   "name": "bug-556",
+   "breaks": "OneJobPerCell",
+   "states": 2421,
+   "seconds": 1.4
+  },
+  {
+   "name": "bug-556",
+   "breaks": "DoneRunsRecorded",
+   "states": 2975,
+   "seconds": 1.6
+  },
+  {
+   "name": "bug-556",
+   "breaks": "RecordsMoveForward",
+   "states": 2450,
+   "seconds": 1.6
+  },
+  {
+   "name": "bug-569",
+   "breaks": "ShowListsWaitedCells",
+   "states": 1179,
+   "seconds": 1.3
+  },
+  {
+   "name": "bug-590",
+   "breaks": "CompletedCellsStay",
+   "states": 2797,
+   "seconds": 1.5
+  },
+  {
+   "name": "bug-590-failed",
+   "breaks": "RequeuedCellsRunAgain",
+   "states": 3590,
+   "seconds": 1.6
+  },
+  {
+   "name": "bug-591",
+   "breaks": "OneJobPerCell",
+   "states": 104823,
+   "seconds": 4.4
+  },
+  {
+   "name": "bug-591",
+   "breaks": "DoneRunsRecorded",
+   "states": 51063,
+   "seconds": 3.4
+  },
+  {
+   "name": "bug-591",
+   "breaks": "NoJobRunsAfterItsWait",
+   "states": 5438,
+   "seconds": 1.7
+  },
+  {
+   "name": "bug-591",
+   "breaks": "RecordsMoveForward",
+   "states": 105000,
+   "seconds": 3.5
+  },
+  {
+   "name": "bug-594",
+   "breaks": "OneJobPerCell",
+   "states": 102513,
+   "seconds": 4.4
+  },
+  {
+   "name": "bug-594",
+   "breaks": "DoneRunsRecorded",
+   "states": 49678,
+   "seconds": 2.7
+  },
+  {
+   "name": "bug-594",
+   "breaks": "NoJobRunsAfterItsWait",
+   "states": 5455,
+   "seconds": 1.5
+  },
+  {
+   "name": "bug-594",
+   "breaks": "RecordsMoveForward",
+   "states": 115306,
+   "seconds": 3.8
+  },
+  {
+   "name": "gap-driver-lock",
+   "breaks": "OneJobPerCell",
+   "states": 10919,
+   "seconds": 2.1
+  },
+  {
+   "name": "gap-driver-lock",
+   "breaks": "ShowListsWaitedCells",
+   "states": 7771,
+   "seconds": 1.9
+  },
+  {
+   "name": "gap-driver-lock",
+   "breaks": "DoneRunsRecorded",
+   "states": 53915,
+   "seconds": 3.3
+  },
+  {
+   "name": "gap-driver-lock",
+   "breaks": "RecordsMoveForward",
+   "states": 10800,
+   "seconds": 1.9
+  },
+  {
+   "name": "gap-driver-lock-batches",
+   "breaks": "OneJobPerCell",
+   "states": 5315,
+   "seconds": 1.5
+  },
+  {
+   "name": "gap-driver-lock-batches",
+   "breaks": "ShowListsWaitedCells",
+   "states": 3904,
+   "seconds": 1.4
+  },
+  {
+   "name": "gap-driver-lock-batches",
+   "breaks": "DoneRunsRecorded",
+   "states": 18433,
+   "seconds": 2.2
+  },
+  {
+   "name": "gap-driver-lock-batches",
+   "breaks": "RecordsMoveForward",
+   "states": 5345,
+   "seconds": 1.7
+  },
+  {
+   "name": "gap-sending",
+   "breaks": "OneJobPerCell",
+   "states": 4601,
+   "seconds": 1.5
+  },
+  {
+   "name": "gap-sending",
+   "breaks": "ShowListsWaitedCells",
+   "states": 352,
+   "seconds": 1.1
+  },
+  {
+   "name": "gap-sending",
+   "breaks": "DoneRunsRecorded",
+   "states": 17893,
+   "seconds": 2.0
+  },
+  {
+   "name": "gap-sending",
+   "breaks": "RecordsMoveForward",
+   "states": 4787,
+   "seconds": 1.5
+  }
+ ]
+}

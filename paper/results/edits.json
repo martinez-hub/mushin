@@ -1,0 +1,115 @@
+{
+ "environment": {
+  "python": "3.13.18",
+  "system": "Linux",
+  "machine": "x86_64",
+  "cpus": 4,
+  "packages": {
+   "mushin-py": "0.23.1",
+   "hydra-core": "1.3.8",
+   "numpy": "2.6.0",
+   "scipy": "1.18.1",
+   "xarray": "2026.12.0",
+   "scikit-learn": "1.10.0"
+  }
+ },
+ "cells": 6,
+ "changes": [
+  {
+   "change": "nothing",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a comment in an imported module",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a docstring in an imported module",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "the formatting of an imported module",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a print call in the driver script",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a module nothing imports",
+   "ran": 0,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a comment inside the task function",
+   "ran": 6,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a function of an imported module that the task never calls",
+   "ran": 6,
+   "needed": 0,
+   "right": true
+  },
+  {
+   "change": "a seed added to the grid",
+   "ran": 2,
+   "needed": 2,
+   "right": true
+  },
+  {
+   "change": "a learning rate put first in the grid",
+   "ran": 3,
+   "needed": 3,
+   "right": true
+  },
+  {
+   "change": "a seed added to the grid and to a table the task reads",
+   "ran": 8,
+   "needed": 2,
+   "right": true
+  },
+  {
+   "change": "the task function",
+   "ran": 6,
+   "needed": 6,
+   "right": true
+  },
+  {
+   "change": "a function in an imported module",
+   "ran": 6,
+   "needed": 6,
+   "right": true
+  },
+  {
+   "change": "a constant two imports away",
+   "ran": 6,
+   "needed": 6,
+   "right": true
+  },
+  {
+   "change": "a module loaded with \\code{importlib}",
+   "ran": 0,
+   "needed": 6,
+   "right": false
+  },
+  {
+   "change": "a data file the task reads",
+   "ran": 0,
+   "needed": 6,
+   "right": false
+  }
+ ]
+}
