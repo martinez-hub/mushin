@@ -11,5 +11,9 @@
   "parallel": {
     "run": ["snakemake", "--cores", "2", "--keep-going", "--rerun-incomplete"]
   },
-  "extend": {"file": "Snakefile", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+  "extend": {"file": "Snakefile", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["edits", "dataset"],
+  "records_commit": false,
+  "slurm": "plugin",
+  "slurm source": "https://snakemake.github.io/snakemake-plugin-catalog/plugins/executor/slurm.html"
 }

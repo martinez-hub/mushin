@@ -17,7 +17,8 @@
    "dataset right": true,
    "recorded": {
     "git commit": null,
-    "scikit-learn version": null
+    "scikit-learn version": null,
+    "files that are not text": []
    }
   },
   "again": {
@@ -43,7 +44,14 @@
    "old cells computed again": 0,
    "dataset right": true
   },
-  "edited": {
+  "edited_body": {
+   "exited 0": true,
+   "cells whose score changed": 12,
+   "cells computed": 0,
+   "dataset right": false,
+   "dataset is the old one": true
+  },
+  "edited_constant": {
    "exited 0": true,
    "cells whose score changed": 12,
    "cells computed": 0,

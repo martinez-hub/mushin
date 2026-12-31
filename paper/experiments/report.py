@@ -64,20 +64,32 @@ def behavior(tool: dict) -> dict[str, str]:
             return r"\no{}"
         return r"\byhand{}" if what in by_hand else r"\yes{}"
 
+    # A mark in the table means nothing beside a wrong dataset.
+    wrong = [n for n, p in probes.items() if p.get("dataset right") is False]
+    if set(wrong) - {"edited_body", "edited_constant"} or not (
+        probes["failing"]["dataset right after it"]
+    ):
+        sys.exit(f"{tool['name']}: a wrong dataset: {wrong}")
+
     reuses = (
         probes["again"]["cells computed"] == 0
         and probes["killed"]["finished cells computed again"] == 0
         and probes["extended"]["old cells computed again"] == 0
     )
-    noticed = probes["edited"]["dataset right"]
+    body = probes["edited_body"]["dataset right"]
+    constant = probes["edited_constant"]["dataset right"]
+    if constant and not body:
+        sys.exit(f"{tool['name']}: the table has no mark for this")
     return {
         "reuse": mark(reuses, "reuse"),
         "failures": mark(
             probes["failing"]["other cells that finished"] == 11, "failures"
         ),
         "edits": r"\notasked{}"
-        if "reuse" in by_hand and not noticed
-        else mark(noticed, "edits"),
+        if "reuse" in by_hand and not body
+        else "function"
+        if body and not constant
+        else mark(constant, "edits"),
         "dataset": mark(True, "dataset"),
         "commit": "option"
         if tool["declared"]["records_commit"] == "option"

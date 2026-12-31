@@ -43,7 +43,14 @@
    "old cells computed again": 0,
    "dataset right": true
   },
-  "edited": {
+  "edited_body": {
+   "exited 0": true,
+   "cells whose score changed": 12,
+   "cells computed": 12,
+   "dataset right": true,
+   "dataset is the old one": false
+  },
+  "edited_constant": {
    "exited 0": true,
    "cells whose score changed": 12,
    "cells computed": 12,
