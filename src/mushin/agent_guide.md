@@ -236,8 +236,10 @@ rules:
   editing one, use a new `working_dir`. `run()` can import an
   `importlib.util.LazyLoader` module that has not run yet, even one the task
   does not use: import such modules before `run()`. Resume does not see an installed
-  package, data files, or code reached only through some other string. After
-  such a
+  package, data files, code reached only through some other string, or a new
+  value of a command-line option or environment variable the task reads through
+  a global (`ARGS = parser.parse_args()`): pass such a value to `run()` as an
+  argument of the task (`lr=args.lr`), which is compared. After any other such
   change, use a new `working_dir`. A task whose source no file holds (piped
   to `python`, `python -c`, made by `exec`) has no code fingerprint: a
   resume does not see edits to it and `cache_dir=` is not used (a run with

@@ -165,7 +165,8 @@ resuming. Don't, and mushin actively stops you from doing it by accident.
   the task's module imports (directly or through your other modules; in a
   notebook, the functions and classes its cells define), so an
   edited task or helper re-runs its cells rather than reusing a stale result;
-  an upgraded dependency or changed data is not seen, and the only way to be
+  an upgraded dependency, changed data or a new value of a command-line option
+  that the task reads through a global is not seen, and the only way to be
   sure *every* cell in your paper grid came from one code era is to run that
   grid fresh. (See [Resilient & resumable sweeps](resilience.md) for how the
   fingerprint guard works.)
