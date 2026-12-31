@@ -9,7 +9,7 @@ is an unrelated project, and this study was limited to PyPI. **Row was not run.*
 docs give the same storage (signac), a `workflow.toml` and an `actions.py` with its
 own argparse block, and `row submit --cluster=none` to run locally.
 signac alone, with `if "accuracy" not in job.doc` and joblib by hand for flow's
-conditions and pool, takes 17 lines to flow's 19 and gives the same probe results.
+conditions and pool, takes about as many lines as flow and gives the same probe results.
 
 - **fresh**: right. Each cell is a signac *job*: a directory `workspace/<hash of the
   state point>` with the parameters and a job document, both JSON (the tool's).

@@ -1,0 +1,16 @@
+{
+  "name": "SweepExp",
+  "packages": ["sweepexp", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "save_path=f\"seed_{seed}.pkl\", auto_save=True)",
+    "new": "save_path=f\"seed_{seed}.pkl\", auto_save=True, mode=\"parallel\")"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["new cells"],
+  "records_commit": false,
+  "slurm": "no",
+  "slurm source": "https://sweepexp.readthedocs.io/en/latest/usage/mode.html"
+}

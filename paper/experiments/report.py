@@ -15,9 +15,7 @@ disagree with what was measured. Needs only the standard library.
 from __future__ import annotations
 
 import json
-import math
 import re
-import statistics
 import sys
 from pathlib import Path
 
@@ -47,7 +45,7 @@ MORE_EDITS = {
         {"checkpointer", "mandala", "krum"},
         {"checkpointer", "mandala", "krum"},
     ),
-    "by_importlib": ({"krum"}, {"krum"}),
+    "by_importlib": ({"mandala", "krum"}, {"mandala", "krum"}),
 }
 #: The changes after which it computed cells that did not need it.
 NEEDLESS = [
@@ -177,16 +175,16 @@ def discussed(tools: list[dict]) -> dict[str, str]:
     said = {
         "a labeled dataset, finished cells skipped, going on after a failure": (
             reusing & those("failures", r"\yes{}") & those("dataset", r"\yes{}"),
-            {"mushin", "pipefunc", "xyzpy", "xsweep"},
+            {"mushin", "pipefunc", "xyzpy", "xsweep", "sweepexp"},
         ),
-        "a store for each seed in xsweep": (
+        "new cells, taken in by the closest tools": (
             {
-                part
+                tool["id"]
                 for tool in tools
-                if tool["id"] == "xsweep"
-                for part in tool["declared"]["by_hand"]
+                if tool["id"] in {"pipefunc", "xyzpy", "xsweep", "sweepexp"}
+                and "new cells" not in tool["declared"]["by_hand"]
             },
-            {"new cells"},
+            {"pipefunc", "xyzpy"},
         ),
         "both edits, not told where to look": (
             those("edits", r"\yes{}", r"\yes{}$^{\dagger}$"),
@@ -215,7 +213,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             stale,
             {
                 *("exca", "experimaestro", "machinable", "joblib", "pipefunc"),
-                *("benchopt", "xyzpy", "signac", "ray_tune", "xsweep"),
+                *("benchopt", "xyzpy", "signac", "ray_tune", "xsweep", "sweepexp"),
             },
         ),
         "plain Python": (
@@ -251,7 +249,8 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             {"mushin", "krum"},
         ),
         "no commits": (
-            {"joblib", "pipefunc", "xyzpy", "xsweep"} & those("commit", r"\yes{}"),
+            {"joblib", "pipefunc", "xyzpy", "xsweep", "sweepexp"}
+            & those("commit", r"\yes{}"),
             set(),
         ),
     }
@@ -334,16 +333,6 @@ def macros() -> dict[str, str]:
             sys.exit(f"{name} {timed} was timed, {tool['versions'][name]} compared")
         if last[name]["ms_per_cell"] > last["mushin"]["ms_per_cell"] / 10:
             sys.exit(f"{name} is not far faster than mushin")
-    # How far the repeats of the measurements the text quotes are from their median.
-    out["OverheadSpread"] = str(
-        math.ceil(
-            max(
-                100 * abs(seconds / statistics.median(last[key]["seconds"]) - 1)
-                for key in ("hydra", "mushin", "resume", *overhead["others"])
-                for seconds in last[key]["seconds"]
-            )
-        )
-    )
     out["OverheadMinuteCell"] = f"{100 * last['mushin']['ms_per_cell'] / 60_000:.1f}"
 
     trials = crash["trials"]
@@ -362,9 +351,8 @@ def macros() -> dict[str, str]:
     different = [t for t in trials if not t["equal"]]
     if different:
         sys.exit(f"{len(different)} sweeps ended with another dataset")
-    out["CrashKept"] = count(sum(t["completed_records_kept"] for t in trials))
-    rerun = sum(t["completed_cells_rerun"] for t in trials)
-    out["CrashRerun"] = count(rerun) if rerun else "none"
+    if sum(t["completed_cells_rerun"] for t in trials):
+        sys.exit("an intact finished cell was computed again")
 
     # The first is a control, nothing changed, and no kind of change.
     kinds = [r for r in edits["changes"] if r["change"] != "nothing"]
@@ -372,9 +360,8 @@ def macros() -> dict[str, str]:
     # Every old result was wrong, and not only some cells new: what a cache that
     # does not look at the code gets wrong.
     stale = [r for r in kinds if r["needed"] == edits["cells"]]
-    out["EditStale"] = word(len(stale))
+    out["EditStaleCap"] = word(len(stale)).capitalize()
     out["EditNoticed"] = word(sum(r["right"] for r in stale))
-    out["EditMissed"] = word(sum(not r["right"] for r in stale))
     noticed = [r["change"] for r in stale if r["right"]]
     if noticed != NOTICED or not all(r["right"] for r in kinds if r not in stale):
         sys.exit(f"the text names other changes than mushin noticed: {noticed}")
@@ -382,7 +369,7 @@ def macros() -> dict[str, str]:
     if needless != NEEDLESS:
         sys.exit(f"the text names other needless work: {needless}")
     out["EditNeedless"] = word(len(needless))
-    out["EditRight"] = word(len(kinds) - len(stale) - len(needless))
+    out["EditOther"] = word(len(kinds) - len(stale))
     return out
 
 

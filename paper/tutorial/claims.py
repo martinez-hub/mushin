@@ -11,6 +11,7 @@ all of them there.
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -194,21 +195,24 @@ def settings(p):
 
 
 def blind_spots(p):
-    """a data file, a module loaded by a computed name or from a folder that the function adds to sys.path, an environment variable, a command-line option, a program that is started and a line that changes a setting or a state are not seen, an edit where the setting is defined is"""
+    """a data file, a module loaded by a computed name or from a folder that the function adds to sys.path, an environment variable, a command-line option, a program that is started and a line that changes a setting, a state or a parser's default are not seen, an edit where the setting is defined is"""
     p.edit(
         "study.py",
         "@mushin.sweep\n",
-        'CONFIG = {}\nCONFIG["lr"] = 1\nrandom.seed(0)\nOPTION = len(sys.argv)\n\n@mushin.sweep\n',
+        'CONFIG = {}\nCONFIG["lr"] = 1\nrandom.seed(0)\nOPTION = len(sys.argv)\n'
+        "PARSER = argparse.ArgumentParser()\n"
+        "PARSER.add_argument('--wd', default=1)\n"
+        "ARGS = PARSER.parse_args([])\n\n@mushin.sweep\n",
     )
     p.edit(
         "study.py",
         "+ seed + data",
-        '+ seed + data + CONFIG["lr"] + OPTION + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
+        '+ seed + data + CONFIG["lr"] + ARGS.wd + OPTION + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
     )
     p.edit(
         "study.py",
         "import importlib, os, sys",
-        "import importlib, os, random, subprocess, sys",
+        "import argparse, importlib, os, random, subprocess, sys",
     )
     p.edit(
         "study.py",
@@ -228,6 +232,7 @@ def blind_spots(p):
     (p.dir / "more" / "late.py").write_text("V = 7\n")
     p.edit("study.py", '["lr"] = 1', '["lr"] = 3')
     p.edit("study.py", "seed(0)", "seed(1)")
+    p.edit("study.py", "default=1", "default=2")
     assert p.cells(OFFSET="1") == 0
     assert p.python("study.py", "{}", "an option", OFFSET="1")[3] == 0
     p.edit("study.py", "CONFIG = {}", 'CONFIG = {"wd": 1}')
@@ -295,7 +300,7 @@ else:
 
 
 def records(p):
-    """a cell's record says whether files were not committed, the sweep's folder among them unless ignored, and lists seven packages, or all of them once per sweep"""
+    """a cell's record says whether files were not committed, the sweep's folder among them unless ignored, that there is no repository, and lists seven packages, or all of them once per sweep"""
     (p.dir / ".gitignore").write_text("out*\ncells\n__pycache__\n")
     p.commit("init", "-q")
 
@@ -323,6 +328,9 @@ def records(p):
     assert record("out4")["git"]["dirty"] is False
     (p.dir / "new.txt").write_text("")
     assert record("out2", ", capture_env=True")["git"]["dirty"] is True
+    shutil.rmtree(p.dir / ".git")
+    git = record("out5")["git"]
+    assert (git["sha"], git["dirty"]) == (None, None)
     named = [
         f
         for f in (p.dir / "out2").rglob("*")
@@ -634,13 +642,86 @@ if __name__ == "__main__":
     assert p.cells() == 2
 
 
-def killed_running(p):
-    """show still lists a cell that was killed while it was computing as running"""
-    p.edit(*SLEEPS)
-    with under_way(p):
-        pass
-    _, out, err, _ = p.python("-c", "import mushin; print(mushin.show('out'))")
-    assert "1 running" in out and "not finished" in out, out + err
+MEAN = """
+import warnings
+import mushin
+with warnings.catch_warnings():
+    warnings.simplefilter("error")
+    ds = mushin.collect("out")
+    mean = ds["score"].mean("x")
+assert ds["score"].isnull().sum() == 3, ds
+assert (mean == ds["score"].sel(x=1)).all(), mean
+"""
+
+
+def run_or_imported(p):
+    """once the file that was run is imported, or the reverse, edits to the rest of it are not seen, then or later"""
+    study = """
+import mushin
+
+BIAS = 0
+
+@mushin.sweep
+def study(x):
+    open(__import__("os").environ["CELLS"], "a").write("cell\\n")
+    return dict(y=x + BIAS)
+
+def go(folder):
+    study.run(x=mushin.multirun([1, 2]), working_dir=folder, resume=True)
+
+if __name__ == "__main__":
+    go("run")
+"""
+    (p.dir / "study.py").write_text(study)
+    imports = ("-c", "import study; study.go('{}')")
+    for first, then, folder in (
+        (("study.py",), (imports[0], imports[1].format("run")), "run"),
+        ((imports[0], imports[1].format("imported")), ("study.py",), "imported"),
+    ):
+        text = study.replace('go("run")', f'go("{folder}")')
+        for run, bias, computed in ((first, 0, 2), (then, 1, 0), (then, 2, 0)):
+            (p.dir / "study.py").write_text(text.replace("BIAS = 0", f"BIAS = {bias}"))
+            code, _, err, cells = p.python(*run)
+            assert (code, cells) == (0, computed), (folder, bias, cells, err)
+
+
+def killed_mean(p):
+    """in a sweep that was killed the missing cells are NaN, which xarray's mean skips, and nothing warns"""
+    p.edit(
+        "study.py", 'raise RuntimeError("this cell fails")', "os.kill(os.getpid(), 9)"
+    )
+    assert p.python("study.py", FAIL="1")[0] == -signal.SIGKILL
+    code, out, err, _ = p.python("-c", MEAN)
+    assert code == 0, out + err
+
+
+JOIN = """
+import mushin
+import xarray as xr
+from mushin.benchmark import compare_methods
+ds = xr.concat([mushin.collect("old"), mushin.collect("new")], "method")
+assert dict(ds.sizes) == {"method": 3, "seed": 8}, ds
+assert not ds["score"].isnull().any(), ds
+assert len(compare_methods(ds)) == 3
+"""
+
+
+def joined(p):
+    """a method swept in a folder of its own joins the others with xarray.concat, and compare_methods takes the result"""
+    study = """
+import sys
+import mushin
+
+@mushin.sweep
+def study(method, seed):
+    return dict(score=ord(method) + seed * ord(method) / 1000)
+
+study.run(method=mushin.multirun(list(sys.argv[1])), seed=mushin.multirun(range(8)), working_dir=sys.argv[2])
+"""
+    (p.dir / "study.py").write_text(study)
+    for command in (("study.py", "ab", "old"), ("study.py", "c", "new"), ("-c", JOIN)):
+        code, out, err, _ = p.python(*command)
+        assert code == 0, out + err
 
 
 def open_program(p):
@@ -749,9 +830,9 @@ CLAIMS = [
     *(settings, blind_spots, notebook, installed_package, failure, failure_nan),
     *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
     collect_first,
-    *(record_lost, own_comment, fixed_values, killed_running),
+    *(record_lost, own_comment, fixed_values, killed_mean, joined),
     for_its_effect,
-    *(moved, open_program, waiting_job),
+    *(moved, run_or_imported, open_program, waiting_job),
 ]
 
 

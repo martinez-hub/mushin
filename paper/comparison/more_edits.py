@@ -53,6 +53,10 @@ def setting(p):
 
 def by_importlib(p):
     """the function loads the module with importlib, and the constant is edited"""
+    if p.spec["name"] == "mandala":  # it follows what one marks for it
+        probe = "from probe import computing\n"
+        p.edit("model.py", probe, "from mandala.imports import track\n" + probe)
+        p.edit("model.py", "\ndef train(", "\n@track\ndef train(")
     p.edit("sweep.py", "from model import train\n", "")
     p.edit(
         "sweep.py",

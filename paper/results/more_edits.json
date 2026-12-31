@@ -68,8 +68,8 @@
       },
       "by_importlib": {
         "exited 0": true,
-        "cells computed": 0,
-        "dataset right": false
+        "cells computed": 12,
+        "dataset right": true
       }
     },
     "krum": {

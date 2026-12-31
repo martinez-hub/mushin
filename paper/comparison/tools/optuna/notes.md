@@ -34,8 +34,10 @@ One copy at a time: it takes every RUNNING trial for dead. Two copies started to
 ## The grid sampler instead (ran)
 `GridSampler` with `load_if_exists=True`, 22 lines, resumes the grid itself: 0 cells computed when run
 again, and 0 of 5 finished ones after the kill; both edits return the old results, as here. But a failed cell is never run again
-(0 computed by the next run, a hole in the dataset), and a seed added to the grid is not taken into the
-study (0 computed). So the script here queues the cells by hand.
+(0 computed by the next run, a hole in the dataset), and after a seed was added to the grid the 4 new cells
+were computed and the 12 old ones again: a larger grid is another one to the sampler. So the script here queues the cells by hand.
+With `seed` as a categorical parameter instead of an integer, the larger grid computes nothing at all: every trial raises
+"CategoricalDistribution does not support dynamic value space", which `catch=Exception` hides.
 
 ## Questions
 - **SLURM**: does not submit. The user writes the sbatch file; workers share a storage: "launch it from multiple nodes or

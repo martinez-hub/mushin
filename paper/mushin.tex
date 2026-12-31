@@ -92,9 +92,8 @@ missing or whose settings or code have changed; some kinds of change, such as to
 several local processes, or as jobs on a SLURM cluster. Each run leaves a record of its settings and
 code version, and a built-in comparison of methods warns when its default test has too few seeds to reach significance. We wrote one small study in \mushin{} (\MushinLines{} lines),
 in \ComparedTools{} similar tools (\FewestLines{} to \MostLines{}) and in plain Python (\PlainLines{}), and tested them all.
-In \ReusingTools{} of the tools we let the tool itself skip finished runs, and \StaleTools{} of these returned old results after an edit to the
-code, some by design. \mushin{} is open source under the MIT license:
-\mbox{\code{pip install "mushin-py[eval]"}}.
+Of the \ReusingTools{} tools whose own skipping of finished runs we used, \StaleTools{} returned old results after an edit to the
+code, some by design. \mushin{} is open source under the MIT license, at \url{https://github.com/martinez-hub/mushin}.
 \end{abstract}
 
 \section{What \mushin{} is}
@@ -121,7 +120,7 @@ dataset is labeled, so
 code, here in \code{models.py}: it trains one of three scikit-learn classifiers
 \citep{pedregosa2011scikit} on \code{n\_train} images of handwritten digits and returns its
 accuracy on the others. The grid has \TutorialCells{} cells: 3 methods, 4 training-set sizes
-and 10 seeds. Hydra also prints a line for each cell, computed or reused, which we leave out. Both files are in the repository, in \code{paper/tutorial}.}
+and 10 seeds. We leave out Hydra's ``Launching 120 jobs'' and one line per cell, printed even for reused cells. Both files are in the repository, in \code{paper/tutorial}.}
 \label{fig:first}
 \end{figure}
 
@@ -131,8 +130,8 @@ Cells run one by one, in local worker processes, or as jobs on a cluster.
 
 \mushin{} is built on Hydra \citep{yadan2019hydra}, which configures and launches programs over a grid. \mushin{} adds
 what comes before and after: a function in place of a configured program, the dataset, the reuse of finished cells and the
-comparison of methods. It grew out of a part of MIT Lincoln Laboratory's \code{responsible-ai-toolbox}
-\citep{soklaski2022tools}, in which a Hydra sweep already ended in a dataset.
+comparison of methods. It grew out of MIT Lincoln Laboratory's \code{responsible-ai-toolbox}
+\citep{soklaski2022tools}, whose code already turned a Hydra sweep into a dataset.
 
 The library is written for researchers and engineers who have a function that trains or
 evaluates something and need its results over a grid. It does not ask how the model is
@@ -187,23 +186,17 @@ machine-learning papers at four security conferences from 2013 to 2022, 56\% cou
 common problem was packages and dependencies, often without their versions
 \citep{olszewski2023reproducibility}. Recording them takes a moment during the run and is hard to do later.
 
-\paragraph{Seeds are few and tests are often missing.} In a survey of authors at NeurIPS 2019 and ICLR 2020, more than a quarter
+\paragraph{Seeds are few and tests are often missing.} In a survey of authors at NeurIPS 2019 and ICLR 2020, about a quarter
 of those with experiments reported a single result per model
 \citep{bouthillier2020survey}, and 117 of the 180 experimental long papers of ACL 2017 reported no
 significance test \citep{dror2018hitchhiker}. When there is a test, few seeds weaken it: in
 one example from reinforcement learning, five seeds per method left an estimated 51\% chance of
 missing a difference that ten seeds then showed \citep{colas2018seeds}.
 
-\paragraph{Glue code and stale results.} \citet{sculley2015hidden} warned that most of a mature machine-learning system may
-be ``glue code'', and in the sweeps we have written the experiment was the short part. Glue code is seldom
-tested, and its mistakes often raise no error: a result left from before a bug fix is
-averaged with results from after it. We know of no study that counts how often this happens.
-
 \section{Using \mushin{}}
 \label{sec:using}
 
-This section follows the study of Figure~\ref{fig:first}. The outputs shown were saved by a script
-that runs it (Section~\ref{sec:availability}).
+This section follows the study of Figure~\ref{fig:first}.
 
 \subsection{Installing it and preparing a function}
 
@@ -219,8 +212,7 @@ Scikit-learn is here for the example.
 To sweep existing code, call it from a small new function, as in Figure~\ref{fig:first}, and decorate that one:
 a decorated function can only be swept, and no longer called. An argument without \code{mushin.multirun} is the same for all
 cells. It can be a number, a string, a boolean, or a list in \code{mushin.hydra\_list}. Classes and functions are refused, so pass a model by its name.
-Metrics can be arrays as well as numbers. A call with \code{dry\_run=True} prints the grid and
-returns it, not a dataset, and runs nothing.
+Metrics can be arrays as well as numbers. A call with \code{dry\_run=True} only prints and returns the grid.
 Each cell runs in a folder of its own, so a function that reads a file from the folder where the program was started should open
 \code{mushin.original\_cwd() / "data.csv"} and not \code{"data.csv"}.
 
@@ -228,10 +220,10 @@ Each cell runs in a folder of its own, so a function that reads a file from the 
 \label{sec:resume}
 
 The program in Figure~\ref{fig:first} passes \code{resume=True}, so running it again
-continues it. (Without it, every cell is computed again.) We ran it and killed it part of the way (\code{SIGKILL}, which a program cannot catch). \code{mushin.show}, which reads a
+continues it. (Without it, every cell is computed again.) We ran it and killed it part of the way (\code{SIGKILL}). \code{mushin.show}, which reads a
 sweep's folder from any Python session, then ended its report with:
 \lstinputlisting[style=output,breaklines=true]{results/tutorial/killed.txt}
-\noindent (A cell that is killed while it is computing is still listed as running.) Then we ran the program four more times:
+\noindent Then we ran the program four more times:
 \begin{center}
 \small
 \begin{tabular}{@{}lr@{}}
@@ -242,8 +234,9 @@ Change before running again & Cells computed \\
 \bottomrule
 \end{tabular}
 \end{center}
-Values can be added along any axis and in any order, and only the new cells are computed. A new method often needs new
-code, though, and then all cells are computed again. In the last row the grid was the same, but \mushin{} saw the edit, and warned of it for each cell.
+Values can be added along any axis and in any order, and only the new cells are computed. In the last row the grid was the same, but \mushin{} saw the edit, and warned of it for each cell.
+A new method often needs new code, and then all cells are computed again. If the edit leaves the other methods alone, sweep the new one in a folder of its own
+and join the two datasets with \code{xarray.concat}.
 
 The rule is that a finished cell is reused only if \mushin{} sees no change in its settings, in the function, or in the project
 code that the function uses, whether in the same file or in files imported directly or through others. In the swept function itself every edit counts, even a comment. Elsewhere comments, docstrings and formatting
@@ -252,22 +245,22 @@ sometimes computes a cell that did not need it.
 
 It has blind spots, which a user should know. After a change to any of these, sweep in a new folder:
 \begin{itemize}
-\item \textbf{Files it does not follow}: a data file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
-\item \textbf{Values}: an environment variable, a command-line option, a setting that a later line changes, such as
-\mbox{\code{CONFIG["lr"] = 0.1}}, and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
-\item \textbf{Code that the function does not name}: in the program's own file, a module imported only for its effect, such as one that
-registers models, and a function looked up by its name.
-\item \textbf{A renamed file}: once the function's file has a new name, or the function is in another file, the rest of that file.
+\item \textbf{Files it does not follow}: a data or settings file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
+\item \textbf{Values}: an environment variable, a command-line option, a setting that a later line changes
+(\mbox{\code{CONFIG["lr"] = 0.1}}, \code{parser.add\_argument(...)}), and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
+\item \textbf{Code that the function does not name}: in the function's own file, a line run only for its effect, such as
+\code{random.seed(0)} or an import that registers models, and a function looked up by a string.
+\item \textbf{The rest of the function's file}, once it is renamed, imported instead of run (or the reverse), or the function is moved to another.
 \end{itemize}
-Restart a program or notebook after an edit, before it sweeps again: it goes on running the code that it has imported, and \mushin{} can record the
+After an edit, restart the program or notebook before it sweeps again: it still runs the code that it has imported, and \mushin{} can record the
 results as the new code's.
 
 A cell that raises an error does not stop the others. When they are done, \code{run}
-raises the error, and the next run computes only what is missing, or every cell if the function had to be corrected. With
+raises the error, and the next call computes only what is missing, or every cell if the function had to be corrected. With
 \code{on\_error="nan"} it returns the dataset instead, with NaN in the failed cells. A long
 training run can also continue from its own checkpoint: a function with a parameter
 named \code{mushin\_resume} finds in \code{mushin\_resume.last\_ckpt} the file \code{last.ckpt} that the cell left in its
-folder, or else the newest \code{.ckpt} file there, if the grid, the settings and the code are as they were. Subfolders, where Lightning saves
+folder, if the grid, the settings and the code are as they were. Subfolders, where Lightning saves
 by default, are not searched. The checkpoint is handed over without \code{resume=True} too; to train from the start, use a new folder.
 
 \subsection{Reading and comparing the results}
@@ -280,20 +273,19 @@ The results of a finished sweep can be loaded in another program with \code{mush
 \end{minipage}
 \noindent For the first complete sweep, before the changes above, the first \code{print} gives the mean accuracy of each method over its ten seeds:
 \lstinputlisting[style=output]{results/tutorial/means.txt}
-\noindent The second compares the methods at 400 training images:
+\noindent In an unfinished sweep the missing cells are NaN, which \code{mean} skips without a warning.
+The second compares the methods at 400 training images:
 \lstinputlisting[style=output]{results/tutorial/compare.txt}
 
 Each metric must have exactly two dimensions, called \code{method} and \code{seed}, so one picks a value of the others first, as here.
-A method is picked with \code{ds.sel(\{"method":\ "svm"\})}. The shorter \code{ds.sel(method="svm")} returns all of them without an error, because
-\code{method} is also an option of \code{xarray}'s \code{sel}. In the table each row is a pair of methods. \code{mean\_diff} is the first method's score minus the second's,
+Pick a method with \code{ds.sel(\{"method":\ "svm"\})}: \code{ds.sel(method="svm")} returns all of them, without an error. In the table each row is a pair of methods. \code{mean\_diff} is the first method's score minus the second's,
 matched seed by seed, and \code{effect\_size} is, for a paired test, that mean divided by the standard deviation of
 the differences. The support vector machine is ahead of both others, and the random forest and
 logistic regression cannot be told apart. Behind the table are a few decisions:
 \begin{itemize}
 \item The default test is the Wilcoxon signed-rank test \citep{wilcoxon1945individual} over
-seeds; Welch's and the paired t-test are options. The literature does not agree on one choice: \citet{colas2019hitchhiker} recommend Welch's
-test, for scores that are not paired; \citet{bouthillier2021accounting} a test of the probability of outperforming; and
-\citet{agarwal2021precipice} confidence intervals instead of significance tests. The table has no intervals.
+seeds; Welch's and the paired t-test are options. The literature does not agree on one choice
+\citep{colas2019hitchhiker, bouthillier2021accounting}, and \citet{agarwal2021precipice} prefer confidence intervals, which the table does not have.
 \item P-values are corrected for the number of pairs, within each metric, with Holm's method
 \citep{holm1979simple}.
 \item The default test says when it cannot succeed. With five seeds the smallest two-sided p-value the Wilcoxon
@@ -309,22 +301,22 @@ signed-rank test find differences that are not there more often than their level
 
 For common questions one need not load the dataset. \code{mushin.show(folder)}
 lists the cells and their state, during a sweep or after it. \code{mushin.best(folder, "accuracy")} finds the
-cell with the highest accuracy (\code{mode="min"} for an error), or with \code{over="seed"} the highest mean over the seeds. \code{mushin.diff} compares two sweeps.
+cell with the highest accuracy (\code{mode="min"} for a loss), or with \code{over="seed"} the highest mean over the seeds. \code{mushin.diff} compares two sweeps.
 
 \subsection{Running in parallel and on a cluster}
 \label{sec:cluster}
 
 By default the cells run one after another in the calling process. With
 \code{launcher="joblib"} and \code{launcher\_config=dict(n\_jobs=2)}, and the package \code{hydra-joblib-launcher} installed,
-the same call uses two worker processes; in our session it gave the same accuracies, digit for digit. SLURM
-\citep{yoo2003slurm} is the job queue of many shared clusters. To use it, install the \code{slurm} extra and, in a program that imports \code{digits} and \mushin{}, say what each job needs. The sweep's folder must be one that
+the same call uses two worker processes. For a SLURM cluster
+\citep{yoo2003slurm}, install the \code{slurm} extra and say what each job needs. The sweep's folder must be one that
 the cluster's nodes share:
-\lstinputlisting[linerange={\#\ [submit]-\#\ [end]},includerangemarker=false]{tutorial/cluster.py}
+\lstinputlisting{tutorial/cluster.py}
 
 \code{cells\_per\_job=30} puts 30 short cells in each job, so the
-\TutorialCells{} cells become \TutorialJobs{} jobs. With \code{wait=False} the call returns
+\TutorialCells{} cells become \TutorialJobs{} jobs; \code{gpus}, \code{partition} and \code{account} are arguments too. With \code{wait=False} the call returns
 once the jobs are submitted, and one can log out. A job imports the project's code when it starts, so do not edit it while jobs
-wait: the records name the commit of when \code{run} was called. When the jobs have ended,
+wait: they would run the edit, and record the older commit. When the jobs have ended,
 \code{mushin.collect("digits\_slurm")} returns the dataset; the first time it needs the study's code, so call it from the project's folder. Without \code{wait=False}, the call waits and
 returns the dataset itself. We ran this example on a one-node SLURM installation, and the
 analysis printed the same two tables. Section~\ref{sec:limits} says what has not been tested.
@@ -334,15 +326,14 @@ analysis printed the same two tables. Section~\ref{sec:limits} says what has not
 
 Each cell has a numbered folder, such as \code{digits\_sweep/0}, with its result, its log, its configuration and two small JSON files about
 where the result came from. Figure~\ref{fig:record} shows the main fields of the two. The Git entry says
-which commit was checked out when \code{run} was called, and \code{dirty} whether the project then had files or changes that were not committed. Of the packages, only \mushin{},
-PyTorch, Lightning, NumPy, Hydra, hydra-zen and OmegaConf are listed, so not scikit-learn here; \code{capture\_env=True} saves the version of every installed
-package, once per sweep.
+which commit was checked out when \code{run} was called, and \code{dirty} whether the project then had files or changes that were not committed; outside a repository both are empty. Only a few packages are listed, and scikit-learn is not one; \code{capture\_env=True} saves the version of every installed
+package.
 
 \begin{figure}[t]
 \lstinputlisting[style=output,breaklines=true]{results/tutorial/record.txt}
-\caption{The main fields of the two records of one cell: its state and settings, a fingerprint of the
-program and of each project file that the function uses, and when and with what it was computed. Among the fields left out are the digest of the
-file of results and the fingerprint of the settings (Section~\ref{sec:design}).}
+\caption{The main fields of the two files of one cell's record: its state and settings, a fingerprint of the
+program and of each project file that the function uses, and when and with what it was computed. Left out, among others: the digest of the results and the
+fingerprint of the settings (Section~\ref{sec:design}).}
 \label{fig:record}
 \end{figure}
 
@@ -400,9 +391,8 @@ nothing that finished is lost.
 \paragraph{A result counts only if its record vouches for it.} The record holds a digest of the file
 of results and a fingerprint of the settings and of the code. A file cut short by a
 full disk does not match its digest, and the cell is computed again. 
-Version \MushinVersion{} has a gap here, which our tests for this report found: if a resume was killed, and a finished cell's record is then lost both in
-its folder and in the copy that the resume had made, the next run reuses the result unchecked, even after an edit. The repository has the correction;
-no release has it yet.
+Version \MushinVersion{} has a gap here, which is corrected since: if a killed resume had copied a finished cell, and both copies of its record are then
+lost, the next call reuses the result unchecked, even after an edit.
 
 \paragraph{Results are placed by their values.} The dataset puts each result at the parameter values in
 its record, and not at the position at which it ran. Values can therefore be added to a grid
@@ -412,14 +402,14 @@ in any order. A cell without a result is NaN, and the dataset lists the cells th
 \label{sec:protocol}
 While \code{run} works in a folder it holds a lock there, and a second call stops with an error. SLURM jobs outlive the
 program that submitted them, so \mushin{} also keeps their numbers in the folder. The next call asks SLURM about each, and
-refuses to start while one may still run. Such rules are easy to get wrong in ways that tests rarely hit, so we also checked
-a formal model of them, in TLA+ \citep{lamport2002specifying}, over every order of events of two calls and two cells,
-crashes included. It found bugs that the tests had missed, which are fixed. Gaps remain. If the main process of a joblib sweep is killed and its
-workers are not, they must be stopped by hand. On a network filesystem without locks, \code{run} warns and goes on, and two runs can then write the same cells. On a machine without
+refuses to start while one may still run. We also checked a formal model of these rules, in
+TLA+ \citep{lamport2002specifying}, over every order of events of two calls and two cells,
+crashes included. It found bugs that the tests had missed, now fixed. Gaps remain. If only the main process of a joblib sweep is killed, stop its
+workers by hand: the next call does not notice them. On a network filesystem without locks, \code{run} warns and goes on, and two runs can then write the same cells. On a machine without
 SLURM's commands it cannot ask about old jobs, and may also warn and go on.
 
-\paragraph{Testing.} About 3{,}100 test functions run every night on Linux and Windows with Python 3.11 to 3.15,
-and the cluster tests on SLURM, which the tests set up themselves on one node and on two. None of these machines has a GPU (Section~\ref{sec:limits}).
+\paragraph{Testing.} About 3{,}100 test functions run every night on Linux and Windows with Python 3.11 to 3.15, and every day on macOS;
+others run on SLURM clusters of one and two nodes that they set up. None of these machines has a GPU (Section~\ref{sec:limits}).
 
 \section{Comparison with similar tools}
 \label{sec:comparison}
@@ -444,15 +434,15 @@ Tool & Lines & finished & after a & edited & dataset & Git & to SLURM \\
 \bottomrule
 \end{tabular}
 \caption{The same study in each tool. \emph{Lines}: what we wrote, without blank lines, comments and the
-experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: our own code does
-that part. For \emph{sees edited code} we edited the body of the function that every script calls, and in another test a constant that it uses.
+experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: our own code
+decides. For \emph{sees edited code} we edited the body of the function that every script calls, and in another test a constant that it uses.
 \emph{Function}: only the first was noticed; \emph{listed}: both were, because we had listed the file; \emph{own files}: neither was, since the tool compares other files.
 \emph{Option}: only if turned on; \emph{plugin}: with another package or module. \emph{Option} and the last column are from the documentation. The rest we saw
-in the tests, on one machine, and whether the tool did it or we did is our reading of the script. ${}^{*}$Takes no new cells into a grid; that part is ours. ${}^{\dagger}$Asks before it computes again; we answered yes.}
+in the tests; whether the tool did it or we did is our reading. ${}^{*}$Takes no new cells into a grid; that part is ours. ${}^{\dagger}$Asks before it computes again; we answered yes.}
 \label{tab:comparison}
 \end{table}
 
-The tools were made for different purposes. pipefunc \citep{pipefunc}, which also connects functions into pipelines, xyzpy \citep{xyzpy} and xsweep \citep{xsweep}
+The tools were made for different purposes. pipefunc \citep{pipefunc}, which also connects functions into pipelines, xyzpy \citep{xyzpy}, xsweep \citep{xsweep} and SweepExp \citep{sweepexp}
 run a function over a grid. joblib \citep{joblib}, checkpointer \citep{checkpointer}, exca \citep{exca} and mandala \citep{makelov2024mandala}
 save what functions return. Experimaestro \citep{piwowarski2020experimaestro}, MLXP \citep{arbel2024mlxp}, machinable
 \citep{machinable}, signac \citep{adorf2018signac} and benchopt \citep{moreau2022benchopt} organize experiments or
@@ -461,8 +451,8 @@ benchmarks. Krum \citep{krum2026}, a library for robust distributed learning, ha
 \citep{soklaski2022tools} configure and launch them. Optuna \citep{akiba2019optuna} and Ray Tune \citep{liaw2018tune}
 search for good settings.
 
-We chose these tests, and they ask for what \mushin{} is made for. For example, the study starts from a function and ends in a labeled dataset, which favors the tools that do the same.
-A test of search, dashboards or pipelines would rank the same tools differently.
+We chose these tests, and they favor \mushin{}: the study starts from a function and ends in a labeled dataset.
+A test of search, dashboards or pipelines would rank the tools differently.
 We left out Weights \& Biases Sweeps \citep{biewald2020wandb} and SEML \citep{seml2023}, which need an account or a server.
 
 In every test but the edits, every script ended with the right dataset; after the failed cell, that took a second
@@ -470,10 +460,10 @@ run. So the study can be written in any of these tools. What differs is how much
 Plain Python, for example, took \PlainLines{} lines, hardly more than \mushin{}, but that script returned old
 results after either edit, and it stops at a failure and records nothing about its runs.
 
-\paragraph{The closest tools.} pipefunc, xyzpy and xsweep also turn a grid over a function into a labeled dataset, skip
+\paragraph{The closest tools.} pipefunc, xyzpy, xsweep and SweepExp also turn a grid over a function into a labeled dataset, skip
 finished cells and go on after a failure (pipefunc in the worker processes that it uses by default). None of this is new in \mushin{}. Nor is its script the
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
-\JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. Unlike pipefunc, xyzpy, xsweep and joblib, \mushin{} noticed both edits, and it records the Git commit and
+\JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. Unlike these five, \mushin{} noticed both edits, and it records the Git commit and
 compares the methods with statistical tests, which we did not find in them. Krum does notice both edits and record the commit. It even computes again when an installed package changes,
 which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
 
@@ -482,19 +472,18 @@ which \mushin{} does not. But it stops at a failure, runs one cell at a time, an
 documentation: in machinable it is for the user to decide when a result is stale, and in xsweep, exca and Experimaestro one raises a version
 number by hand. joblib and pipefunc compare the source of
 the function itself: they noticed the edit in its body, but not the edit of a constant that it uses (both have a hook for comparing more, and so has machinable). benchopt compares
-the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, signac and Ray Tune do not look at the code. In Snakemake and DVC one
+the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, SweepExp, signac and Ray Tune do not look at the code. In Snakemake and DVC one
 lists the files that a cell depends on, and in redun those beyond the function itself. They noticed both edits because we had listed the module that the study imports, and would have missed one or both if we had forgotten it.
 
-Three tools noticed both without a list of files from us, as \mushin{} did. mandala, when told to, follows the functions that
-the user marks. checkpointer follows the functions that the cached one uses, and, when told to, the values
-of variables. Krum follows both without being told. \mushin{} compares whole files, which is coarser. We tried four more changes on these four tools. When a function that nothing
+Three tools noticed both without a list of files from us, as \mushin{} did: Krum, checkpointer when told to follow variables, and mandala when told to
+follow the functions that one marks. \mushin{} compares imported files whole, which is coarser. We tried four more changes on these four tools. When a function that nothing
 calls was added to the module, and when an edit was undone, \mushin{} computed every cell again and the others none. When the script gave the constant
-another value after importing the module, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum noticed.
+another value after importing the module, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum and mandala noticed.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
 which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
-moments. Optuna's grid sampler counts a failed cell as finished and takes no new ones, so we queued the cells ourselves. signac-flow is no longer maintained; we did not run its successor, row.
+moments. signac-flow is no longer maintained; we did not run its successor, row.
 machinable too has statistical
 tests, and so does MLflow, for language models. No developer of another tool has checked its script. A
 file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says; the versions are in \code{paper/results/comparison}.
@@ -507,25 +496,22 @@ These measurements use \mushin{} \MushinVersion{} from PyPI with Python \PythonV
 
 \paragraph{Overhead.} We swept a function that does nothing, serially, over a grid of
 \OverheadCells{} cells. Hydra alone takes \OverheadHydra{}~ms per cell and \mushin{}
-\OverheadMushin{}~ms (medians of \OverheadRepeats{} repeats, none more than \OverheadSpread{}\% from its median). Three of the closest tools of Section~\ref{sec:comparison}, which do not start
-from Hydra, are far faster: with every cell saved to disk, pipefunc takes \OverheadPipefunc{}~ms, joblib \OverheadJoblib{}~ms and xyzpy \OverheadXyzpy{}~ms. Going through a finished sweep takes as long,
-\OverheadResume{}~ms per cell. For a cell that trains for a minute, \OverheadMushin{}~ms is
+\OverheadMushin{}~ms (medians of \OverheadRepeats{} repeats). Three of the closest tools of Section~\ref{sec:comparison}, which do not start
+from Hydra, are far faster: with every cell saved to disk, pipefunc takes \OverheadPipefunc{}~ms, joblib \OverheadJoblib{}~ms and xyzpy \OverheadXyzpy{}~ms. \mushin{} also takes
+\OverheadResume{}~ms to skip a finished cell. For a cell that trains for a minute, \OverheadMushin{}~ms is
 \OverheadMinuteCell{}\% of its time. For a function that takes microseconds it is far too much: put many such calls in one cell, or use one of those tools.
 
 \paragraph{Recovery.} We ran \CrashTrials{} sweeps of \CrashCells{} cells, half of them serially and half on two worker processes. We killed each up to four times
 (\code{SIGKILL}, worker processes included), each time at a random moment after a new cell had started: \CrashKills{} kills in all. Then we let it finish.
 In half of each group we also damaged one or two finished cells after every kill, \CrashDamaged{} in all: we truncated or deleted
-a file of the cell in every copy that \mushin{} keeps. Every sweep ended with exactly the dataset of an undisturbed run. Counted at every restart,
-\CrashKept{} finished cells were intact, and \CrashRerun{} was computed again. But \CrashReused{} of the damaged cells were not computed again either: they had lost their record, and \mushin{}
+a file of the cell in every copy that \mushin{} keeps. Every sweep ended with exactly the dataset of an undisturbed run. No intact finished cell was
+computed again. But neither were \CrashReused{} of the damaged ones: they had lost their record, and \mushin{}
 reused their results unchecked, the gap of Section~\ref{sec:design}. The values were right only because the function never changed. None of these sweeps ran on SLURM.
 
-\paragraph{Edits.} We ran a small sweep, made one change to its project, ran it again, and compared the
-result with a sweep of the changed project from scratch. We chose the \EditKinds{} changes, some of them known blind spots, so the counts are not rates: \EditStale{} made the old results wrong.
-\mushin{} noticed \EditNoticed{}: an edit to the swept function, to a function that it imports, and to a constant two imports away.
-It missed the other \EditMissed{}, which are blind spots named in
-Section~\ref{sec:resume}: a data file, a module loaded with \code{importlib} and a line that changes a setting after its definition. It also
-computed cells that did not need it, after \EditNeedless{} changes: a comment inside the swept function, an edit to a function that is
-never called, and a new entry in a dictionary, defined next to the function, that the function reads. The other \EditRight{} it handled as it should.
+\paragraph{Edits.} We made \EditKinds{} changes, each to a finished sweep, and compared the next run with a sweep from scratch. Some
+of them are known blind spots, so the counts are not rates. \EditStaleCap{} changes made the old results wrong: \mushin{} noticed \EditNoticed{}, and missed
+a data file, a module loaded with \code{importlib} and a line that changes a setting after its definition
+(Section~\ref{sec:resume}). After \EditNeedless{} of the other \EditOther{} it computed cells that did not need it.
 
 \section{Limits, and when to use something else}
 \label{sec:limits}
@@ -538,9 +524,8 @@ For tuning, use Optuna \citep{akiba2019optuna} or Ray Tune \citep{liaw2018tune}.
 \item \textbf{It is not a pipeline tool.} A project of many steps that exchange files is better described in Snakemake
 \citep{molder2025snakemake} or DVC \citep{kuprieiev2026dvc}, which also notice changed data files. pipefunc
 \citep{pipefunc} connects many functions.
-\item \textbf{It does not see everything a result depends on} (Section~\ref{sec:resume}), and version \MushinVersion{} can reuse a result whose
-record was lost after a killed resume (Section~\ref{sec:design}).
-\item \textbf{One folder per cell.} We have measured hundreds of cells, and not hundreds of thousands. For many short cells
+\item \textbf{It does not see everything a result depends on} (Section~\ref{sec:resume}).
+\item \textbf{One folder per cell.} We have measured sweeps of hundreds of cells, not of thousands. For many short cells
 pipefunc, xyzpy \citep{xyzpy} and joblib cost far less (Section~\ref{sec:evaluation}).
 \item \textbf{Clusters are the least tested part.} The SLURM launcher has not been tested on a network filesystem, which is how
 most clusters share folders. Nothing has been run on GPU nodes since version 0.7.0, which is before that launcher.
@@ -560,8 +545,7 @@ measurements of Section~\ref{sec:evaluation} (\code{experiments}); and what they
 
 \mushin{} began as the \code{mushin} subpackage of MIT Lincoln Laboratory's
 \code{responsible-ai-toolbox} \citep{soklaski2022tools}, whose authors designed its
-original workflow layer, a Hydra sweep that ends in an \code{xarray} dataset. \code{multirun} was taken from their
-hydra-zen. This project maintains and extends that work independently;
+original workflow layer. \code{multirun}, \code{hydra\_list} and the task wrapper come from their hydra-zen. This project maintains and extends that work independently;
 MIT Lincoln Laboratory does not endorse it.
 
 \section*{Use of AI tools}
