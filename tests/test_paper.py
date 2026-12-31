@@ -71,9 +71,12 @@ def test_the_scripts_of_the_comparison_are_laid_out_alike():
     assert done.returncode == 0, done.stdout + done.stderr
 
 
-def test_the_archive_for_arxiv_holds_every_file_the_report_reads():
+def test_the_archive_for_arxiv_holds_the_files_the_report_reads_and_no_other():
     tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
     read = re.findall(r"\\(?:input|lstinputlisting(?:\[.*?\])?)\{([^}]*)\}", tex)
     read += re.findall(r"\\includegraphics(?:\[.*?\])?\{([^}]*)\}", tex)
     script = (PAPER / "make_arxiv.sh").read_text(encoding="utf-8")
-    assert [f for f in read if f not in script] == []
+    packed = re.search(r"-cf - \\\n(.*?) \|\n", script, re.S).group(1)
+    # Of the rest, latexmk makes the .bbl from paper.bib.
+    rest = {"mushin.tex", "mushin.bbl", "paper.bib"}
+    assert set(packed.replace("\\\n", " ").split()) - rest == set(read)

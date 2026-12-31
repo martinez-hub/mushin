@@ -16,8 +16,8 @@ tar --sort=name --mtime=2026-01-01 --owner=0 --group=0 --numeric-owner -cf - \
   mushin.tex mushin.bbl numbers.tex paper.bib figures/architecture.tex \
   tutorial/digits.py tutorial/analyze.py tutorial/cluster.py \
   results/tutorial/dataset.txt results/tutorial/killed.txt \
-  results/tutorial/changed.txt results/tutorial/means.txt \
-  results/tutorial/compare.txt results/tutorial/record.txt |
+  results/tutorial/means.txt results/tutorial/compare.txt \
+  results/tutorial/record.txt |
   gzip -n > "$out/mushin-arxiv.tar.gz"
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
