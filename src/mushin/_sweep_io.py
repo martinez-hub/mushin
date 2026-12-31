@@ -1290,10 +1290,12 @@ def set_aside(root, key: str, where: str) -> str:
     by renaming a new one over it, and removes one by unlinking it, so the
     entry keeps the file as it was), else copies. The dir keeps its files:
     the job that takes it reads them to mark the checkpoints there as
-    another cell's (#355). The entry also holds the cell's key, for a cell
-    from a sweep from before records, which has none to read it from. It is
-    made under a temporary name and renamed into place, so an entry a kill
-    cut short is never read (`displaced_records`).
+    another cell's (#355). An entry of a cell from a sweep from before
+    records, which has no record to read its key from, holds the key in a
+    file of its own (`_UNRECORDED_KEY`); no other does, so an entry whose
+    record is gone since is not read as such a cell's. It is made under a
+    temporary name and renamed into place, so an entry a kill cut short is
+    never read (`displaced_records`).
 
     An entry holds one record as it was: one already set aside for this
     cell and dir that holds the same files (left by a resume that was
@@ -1337,7 +1339,8 @@ def set_aside(root, key: str, where: str) -> str:
                 os.link(source / file, tmp / file)
             except OSError:
                 shutil.copy2(source / file, tmp / file)
-        (tmp / _DISPLACED_KEY).write_text(key, encoding="utf-8")
+        if STATUS_FILE not in files:
+            (tmp / _UNRECORDED_KEY).write_text(key, encoding="utf-8")
         tmp.rename(store / name)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1370,8 +1373,12 @@ def _holds_the_same(entry: Path, source: Path, files: list[str]) -> bool:
         return False
 
 
-#: The file of a set-aside entry that names its cell's key (`set_aside`).
-_DISPLACED_KEY = "mushin_displaced_key.txt"
+#: The file that names the cell's key in the set-aside entry of a cell that
+#: had no status record when it was set aside (`set_aside`). mushin 0.23.2 and
+#: earlier wrote `mushin_displaced_key.txt` into every entry, which says
+#: nothing about the record: one of theirs without a record may have lost it,
+#: so that name is not read.
+_UNRECORDED_KEY = "mushin_unrecorded_key.txt"
 
 
 def displaced_records(root) -> dict[str, list[str]]:
@@ -1379,8 +1386,10 @@ def displaced_records(root) -> dict[str, list[str]]:
     ``root`` (`set_aside`), each entry relative to ``root``, in name order
     (`Manifest.from_cell_status` orders them by time): an entry whose record
     reads and says completed, keyed by the combo it holds; or, with no
-    record (a cell from a sweep from before records, set aside as its
-    manifest said it completed), by the key the entry names. Empty when
+    record because it never had one (a cell from a sweep from before
+    records, set aside as its manifest said it completed), by the key the
+    entry names. An entry whose record is gone holds no result, as a cell
+    dir's metrics file with no record does not (`lost_records`). Empty when
     there is none."""
     found: dict[str, list[str]] = {}
     for key, where, _ in _displaced_entries(root):
@@ -1410,9 +1419,9 @@ def _displaced_entries(root) -> list[tuple[str, str, dict | None]]:
             if (entry / STATUS_FILE).exists():
                 continue  # a record that cannot be read: no cell's
             try:
-                key = (entry / _DISPLACED_KEY).read_text(encoding="utf-8")
+                key = (entry / _UNRECORDED_KEY).read_text(encoding="utf-8")
             except (OSError, ValueError):
-                continue  # not an entry `set_aside` made
+                continue  # its record is gone, or not an entry of `set_aside`
             found.append((key, where, None))
             continue
         if record.get("status") == "completed" and isinstance(
