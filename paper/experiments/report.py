@@ -25,7 +25,11 @@ OUT = PAPER / "numbers.tex"
 #: the report states it once for all of them.
 MEASURED = ("overhead", "crash", "edits", "tutorial", "claims")
 #: The changes of results/edits.json that the text names as not noticed.
-BLIND_SPOTS = ["a module loaded with \\code{importlib}", "a data file the task reads"]
+BLIND_SPOTS = [
+    "a module loaded with \\code{importlib}",
+    "a data file the task reads",
+    "a setting the driver script changes in place",
+]
 
 
 def load(name: str) -> dict:
@@ -262,7 +266,12 @@ def macros() -> dict[str, str]:
     # The first is a control, nothing changed, and no kind of change.
     kinds = [r for r in edits["changes"] if r["change"] != "nothing"]
     out["EditKinds"] = str(len(kinds))
-    out["EditRight"] = str(sum(r["right"] for r in kinds))
+    altered = [r for r in kinds if r["needed"]]
+    out["EditAltered"] = word(len(altered))
+    out["EditRight"] = word(sum(r["right"] for r in altered))
+    out["EditMissed"] = word(sum(not r["right"] for r in altered))
+    # Nothing to compute, and yet it did.
+    out["EditNeedless"] = word(sum(r["ran"] > 0 for r in kinds if not r["needed"]))
     return out
 
 

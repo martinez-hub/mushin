@@ -110,6 +110,12 @@
    "ran": 0,
    "needed": 6,
    "right": false
+  },
+  {
+   "change": "a setting the driver script changes in place",
+   "ran": 0,
+   "needed": 6,
+   "right": false
   }
  ]
 }

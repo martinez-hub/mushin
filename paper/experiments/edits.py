@@ -29,12 +29,14 @@ import mushin
 from model import score
 
 SHIFT = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+OPTIONS = {}
+OPTIONS["gain"] = 1.0
 
 @mushin.sweep
 def experiment(lr, seed):
     with open(os.environ["CELL_LOG"], "a") as log:
         log.write("start\\n")
-    return dict(score=score(lr, seed) + SHIFT[seed])
+    return dict(score=score(lr, seed) * OPTIONS["gain"] + SHIFT[seed])
 
 if __name__ == "__main__":
     ds = experiment.run(
@@ -123,6 +125,12 @@ CHANGES = [
     ("a constant two imports away", "scale.py", "2.0", "3.0"),
     ("a module loaded with \\code{importlib}", "plugin.py", "4.0", "5.0"),
     ("a data file the task reads", "data.txt", "0.5", "0.7"),
+    (
+        "a setting the driver script changes in place",
+        "driver.py",
+        '["gain"] = 1.0',
+        '["gain"] = 3.0',
+    ),
 ]
 
 

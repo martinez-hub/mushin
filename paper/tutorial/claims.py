@@ -9,6 +9,7 @@ Writes `../results/claims.json`, the claims that held; `report.py --check` wants
 all of them there.
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -143,11 +144,121 @@ def settings(p):
 
 
 def blind_spots(p):
-    """a data file, a module loaded by a computed name and an environment variable are not seen"""
+    """a data file, a module loaded by a computed name, an environment variable, a program that is started and a setting changed in place are not seen"""
+    p.edit(
+        "study.py",
+        "@mushin.sweep\n",
+        'CONFIG = {}\nCONFIG["lr"] = 1\n\n@mushin.sweep\n',
+    )
+    p.edit(
+        "study.py",
+        "+ seed + data",
+        '+ seed + data + CONFIG["lr"] + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
+    )
+    p.edit(
+        "study.py", "import importlib, os, sys", "import importlib, os, subprocess, sys"
+    )
+    (p.dir / "program.py").write_text("print(1)")
     assert p.cells() == 6
     (p.dir / "data.txt").write_text("100")
     (p.dir / "plugin.py").write_text("V = 10\n")
+    (p.dir / "program.py").write_text("print(5)")
+    p.edit("study.py", '["lr"] = 1', '["lr"] = 3')
     assert p.cells(OFFSET="1") == 0
+
+
+def notebook(p):
+    """in a notebook the values of variables are not seen, and a function's code is"""
+    cells = (
+        """
+from IPython.core.interactiveshell import InteractiveShell
+shell = InteractiveShell.instance()
+def run(cell): shell.run_cell(cell).raise_error()
+STUDY = """
+        + repr("@mushin.sweep\ndef study(x):\n    return dict(y=x * scale)")
+        + """
+RUN = "ys = study.run(x=mushin.multirun([1, 2]), working_dir='nb', resume=True)['y'].values.tolist()"
+run("import mushin"); run("scale = 1"); run(STUDY); run(RUN)
+assert shell.user_ns["ys"] == [1, 2]
+run("scale = 5"); run(STUDY); run(RUN)
+assert shell.user_ns["ys"] == [1, 2], "the variable was seen"
+run(STUDY.replace("x * scale", "scale * x + 1")); run(RUN)
+assert shell.user_ns["ys"] == [6, 11], "the function was not"
+"""
+    )
+    code, out, err, _ = p.python("-c", cells)
+    assert code == 0, out + err
+
+
+def corrected(p):
+    """every cell is computed again if the function had to be corrected after a failure"""
+    assert p.python("study.py", FAIL="1")[3] == 6
+    p.edit("study.py", "if x == 2 and", "if x == 3 and")
+    assert p.cells(FAIL="1") == 6
+
+
+def own_folder(p):
+    """a cell runs in a numbered folder of its own, original_cwd is where the program was started, and best can look for the lowest"""
+    code, out, err, _ = p.python("-c", FOLDERS)
+    assert code == 0, out + err
+
+
+FOLDERS = """
+import os
+from pathlib import Path
+import mushin
+
+@mushin.sweep
+def study(x):
+    assert mushin.original_cwd() == Path(START)
+    assert Path.cwd() == Path(START) / "out" / str(x)
+    return dict(error=[3.0, 1.0, 2.0][x])
+
+START = os.getcwd()
+study.run(x=mushin.multirun([0, 1, 2]), working_dir="out")
+assert mushin.best("out", "error").combo == {"x": 0}
+assert mushin.best("out", "error", mode="min").combo == {"x": 1}
+try:
+    study(0)
+except TypeError:
+    pass
+else:
+    raise SystemExit("the decorated function can still be called")
+"""
+
+
+def records(p):
+    """a cell's record says whether files were not committed and lists seven packages, or all of them once per sweep"""
+    git = ["git", "-c", "user.name=x", "-c", "user.email=x@localhost"]
+    (p.dir / ".gitignore").write_text("out*\ncells\n__pycache__\n")
+    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
+        subprocess.run([*git, *command], cwd=p.dir, check=True)
+
+    def record(name, *more):
+        p.cells(f"dict(working_dir='{name}'{''.join(more)})")
+        return json.loads((p.dir / name / "0" / "mushin_provenance.json").read_text())
+
+    clean = record("out1")
+    assert clean["git"]["dirty"] is False
+    assert sorted(clean["packages"]) == sorted(
+        [
+            "mushin-py",
+            "torch",
+            "numpy",
+            "pytorch-lightning",
+            "hydra-core",
+            "hydra-zen",
+            "omegaconf",
+        ]
+    )
+    (p.dir / "new.txt").write_text("")
+    assert record("out2", ", capture_env=True")["git"]["dirty"] is True
+    named = [
+        f
+        for f in (p.dir / "out2").rglob("*")
+        if f.is_file() and "scikit-learn" in f.read_text()
+    ]
+    assert len(named) == 1, named
 
 
 def installed_package(p):
@@ -206,7 +317,7 @@ if __name__ == "__main__":
 
 
 def checkpoint(p):
-    """mushin_resume.last_ckpt is the cell's newest .ckpt file, unless its settings or code changed"""
+    """mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, unless the grid, its settings or its code changed"""
     (p.dir / "study.py").write_text(CHECKPOINT)
 
     def found(lr="1", **env):
@@ -220,7 +331,16 @@ def checkpoint(p):
     assert found("2", FAIL="1") == "None"  # another learning rate
     assert found("2", FAIL="1") == "epoch2.ckpt"
     p.edit("helper.py", "return 2 * x", "return 3 * x")
-    assert found("2") == "None"
+    assert found("2", FAIL="1") == "None"
+    (p.dir / "out" / "0" / "last.ckpt").write_text("")
+    assert found("2", FAIL="1") == "last.ckpt"  # though epoch2.ckpt is newer
+    assert found("2") == "last.ckpt"
+    # In a grid that has grown the cell has another folder.
+    p.edit("study.py", "multirun([1])", "multirun([0, 1])")
+    _, out, err, _ = p.python("study.py", "3", FAIL="1")
+    p.edit("study.py", "multirun([0, 1])", "multirun([5, 0, 1])")
+    _, out, err, _ = p.python("study.py", "3", FAIL="1")
+    assert out.count("FOUND None") == 3, out + err
 
 
 READ = """
@@ -247,6 +367,10 @@ def readers(p):
 COMPARE = """
 import warnings
 import mushin
+import numpy as np
+import scipy.stats
+import xarray as xr
+DATA = np.random.default_rng(0).normal(size=(3, 10)) + [[0], [0.5], [2]]
 from mushin.benchmark import IncompleteSweepError, compare_methods
 
 @mushin.sweep
@@ -263,10 +387,27 @@ def warned(methods, seeds, **options):
         table = compare_methods(ds, **options)
     return any("cannot reach" in str(w.message) for w in caught), table
 
+def check_columns():
+    # Holm's correction, the difference and the effect size, computed here.
+    ds = xr.Dataset({"score": (("method", "seed"), DATA)},
+                    coords={"method": list("abc"), "seed": range(10)})
+    pairs = [(0, 1), (0, 2), (1, 2)]
+    raw = [scipy.stats.wilcoxon(DATA[i], DATA[j]).pvalue for i, j in pairs]
+    holm, low = [0] * 3, 0
+    for rank, k in enumerate(np.argsort(raw)):
+        low = holm[k] = max(low, min(1, raw[k] * (3 - rank)))
+    diffs = [DATA[i] - DATA[j] for i, j in pairs]
+    table = compare_methods(ds)
+    assert np.allclose(table["p_value"], raw) and np.allclose(table["p_corrected"], holm), table
+    assert np.allclose(table["mean_diff"], [d.mean() for d in diffs]), table
+    paired = compare_methods(ds, test="ttest_rel")
+    assert np.allclose(paired["effect_size"], [d.mean() / d.std(ddof=1) for d in diffs]), paired
+
 if __name__ == "__main__":
     for methods, enough in ((2, 6), (3, 7), (4, 8)):
         assert warned(methods, enough - 1)[0] and not warned(methods, enough)[0]
     assert abs(warned(2, 5)[1]["p_value"][0] - 0.0625) < 1e-12
+    check_columns()
     assert not warned(2, 4, test="welch")[0]
     ds = study.run(method=mushin.multirun(["a", "b"]), seed=mushin.multirun([1, 2, 3, 4, 5, 6, 7, 100]),
                    working_dir="failed", on_error="nan")
@@ -337,8 +478,8 @@ def job_left(p):
 
 CLAIMS = [
     *(dry_run, without_resume, new_values, same_code, unused_code, own_code),
-    *(settings, blind_spots, installed_package, failure, failure_nan, checkpoint),
-    *(readers, compare, one_run, job_left),
+    *(settings, blind_spots, notebook, installed_package, failure, failure_nan),
+    *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
 ]
 
 

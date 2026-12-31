@@ -73,7 +73,7 @@ library that takes its place. One decorator turns a function into a sweep, and t
 sweep returns a labeled \code{xarray.Dataset}. Run again, the same script computes only what is
 missing or what an edit to the project's code or settings has made out of date. The same function runs in one process, on
 several local processes, or as jobs on a SLURM cluster. Each run leaves a record of its settings and
-code version, and a built-in comparison of methods warns when its test cannot succeed with so few seeds. We wrote one small study in \mushin{} (\MushinLines{} lines),
+code version, and a built-in comparison of methods warns when its default test has too few seeds to reach significance. We wrote one small study in \mushin{} (\MushinLines{} lines),
 in \ComparedTools{} similar tools (\FewestLines{} to \MostLines{}) and in plain Python (\PlainLines{}), and tested them all.
 Of the \ReusingTools{} tools that skip finished runs themselves, \StaleTools{} returned old results after an edit to the
 code, some by design. \mushin{} is open source under the MIT license and is
@@ -226,20 +226,22 @@ code, though, and then all cells are computed again. In the last row the grid wa
 
 The rule is that a finished cell is reused only if its settings, the function, and the project code it uses, in its own
 file or imported directly or through other files, are as they were. In an imported file, comments, docstrings and formatting
-do not count and any other edit does, even to a function that the experiment never calls. The rule therefore
+do not count and nearly any other edit does, even to a function that the experiment never calls. The rule therefore
 sometimes computes a cell that did not need it.
 
 It has blind spots, which a user should know:
-it does not see a changed \emph{data file}, a new version of an \emph{installed package}, a
-module loaded with \code{importlib}, or an environment variable that the function reads itself. After such a change, sweep
+it does not see a changed \emph{data file}, a new version of an \emph{installed package}, a module loaded with
+\code{importlib}, a program that the function starts, or an environment variable that it reads. In the sweep's own file, it
+misses a setting that is \emph{changed in place}, such as \code{CONFIG["lr"] = 0.1}, and in a notebook the values of all
+variables. After such a change, sweep
 in a new folder, or make the data's version a parameter.
 
-A cell that raises an exception does not stop the others. When they are done, \code{run}
+A cell that fails with an error does not stop the others. When they are done, \code{run}
 raises the error, and the next run computes only what is missing, or every cell if the function had to be corrected. With
 \code{on\_error="nan"} it returns the dataset instead, with NaN in the failed cells. A long
 training run can also continue from its own checkpoint: a function with a parameter
-named \code{mushin\_resume} finds in \code{mushin\_resume.last\_ckpt} the newest \code{.ckpt} file that the same cell left in its
-folder, unless its settings or code have changed.
+named \code{mushin\_resume} finds in \code{mushin\_resume.last\_ckpt} the file \code{last.ckpt} that the cell left in its
+folder, or else the newest \code{.ckpt} file there, if the grid, the settings and the code are as they were.
 
 \subsection{Reading and comparing the results}
 \label{sec:compare}
@@ -262,7 +264,7 @@ seeds; Welch's and the paired t-test are options. There is no agreement on one t
 the table does not have.
 \item P-values are corrected for the number of pairs, with Holm's method
 \citep{holm1979simple}.
-\item A test that cannot succeed says so. With five seeds the smallest p-value the Wilcoxon
+\item The default test says when it cannot succeed. With five seeds the smallest p-value the Wilcoxon
 test can give is 0.0625, however different the methods are. \mushin{} warns when there are too few seeds
 to reach the chosen level: at 5\%, fewer than 6 for two methods, 7 for three and 8 for four. No warning does not mean that
 there are enough.
@@ -299,14 +301,14 @@ analysis printed the same two tables.
 
 Each cell has a numbered folder, such as \code{digits\_sweep/0}, with its result, its log, its configuration and two small JSON files about
 where the result came from. Figure~\ref{fig:record} shows the main fields of the two. The Git entry says
-which commit was checked out, and \code{dirty} whether the project then had files or changes that were not committed. Only the packages
-\mushin{} builds on are listed, so not scikit-learn here; \code{capture\_env=True} saves the version of every installed
+which commit was checked out, and \code{dirty} whether the project then had files or changes that were not committed. Of the packages, only \mushin{},
+PyTorch, Lightning, NumPy, Hydra, hydra-zen and OmegaConf are listed, so not scikit-learn here; \code{capture\_env=True} saves the version of every installed
 package, once per sweep.
 
 \begin{figure}[t]
 \lstinputlisting[style=output,breaklines=true]{results/tutorial/record.txt}
-\caption{Part of the two records of one cell: its state and settings, a fingerprint of each
-project file its result depends on, and when and with what it was computed.}
+\caption{Part of the two records of one cell: its state and settings, a fingerprint of the
+program and of each project file it imports, and when and with what it was computed.}
 \label{fig:record}
 \end{figure}
 
@@ -378,8 +380,9 @@ program that submitted them, so \mushin{} also keeps their numbers in the folder
 refuses to start while one may still run. Such rules are easy to get wrong in ways that tests rarely hit, so we also checked
 a formal model of them, in TLA+ \citep{lamport2002specifying}, over every order of events of two calls and two cells,
 crashes included. It found bugs that the tests had missed, which are fixed. Gaps remain. If a program that uses joblib is
-killed alone, its worker processes must be stopped by hand. Where the folder cannot be locked, or SLURM cannot be asked,
-\code{run} warns and goes on; for jobs submitted with \code{wait=False} it refuses.
+killed alone, its worker processes must be stopped by hand. Where the folder cannot be locked,
+\code{run} warns and goes on. It does so too on a machine without SLURM's commands, unless the jobs were submitted with
+\code{wait=False}: then, and when SLURM does not answer, it refuses.
 
 \paragraph{Testing.} About 3{,}100 test functions run every night on Linux and Windows with Python 3.11 to 3.15,
 and the cluster tests on real SLURM installations of one and two nodes. None has a GPU (Section~\ref{sec:limits}).
@@ -452,7 +455,8 @@ not ask, and therefore sometimes computes a cell that did not need it.
 \paragraph{What the table does not show.} Many of these tools do things that \mushin{} does not, such as search,
 pipelines and dashboards; Section~\ref{sec:limits} says when to use them. machinable, like \mushin{}, has statistical tests.
 The kill in these tests comes while a cell is computing, never while a result is being saved, so the table does not say
-which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} tests that, for \mushin{} only.
+which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
+moments.
 
 We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} or SEML \citep{seml2023}, which need a server or an
 account; xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and can be
@@ -473,14 +477,16 @@ These measurements use \mushin{} \MushinVersion{} from PyPI with Python \PythonV
 \OverheadMinuteCell{}\% of its time. For a function that takes microseconds it is far too much; put many such calls in one cell.
 
 \paragraph{Recovery.} We ran \CrashTrials{} sweeps of \CrashCells{} cells and killed each, with its worker processes, up to four times
-at a random moment with \code{SIGKILL}, \CrashKills{} kills in all, then let it finish. Half ran
+at a random moment after a new cell had started, with \code{SIGKILL}, \CrashKills{} kills in all, then let it finish. Half ran
 serially and half on two worker processes. In half of each we also truncated or deleted
 files of finished cells after every kill, \CrashDamaged{} times in all. Every sweep ended with exactly the dataset of an undisturbed run. Over all restarts, \mushin{}
 found an intact finished cell \CrashKept{} times and computed \CrashRerun{} of them again.
 
 \paragraph{Edits.} We ran a small sweep, made one change to its project, ran it again, and compared the
-result with a sweep of the changed project from scratch. Of \EditKinds{} kinds of change, \EditRight{} gave the right
-dataset. The other two are blind spots named in Section~\ref{sec:resume}: a data file and a module loaded with \code{importlib}.
+result with a sweep of the changed project from scratch. Of \EditKinds{} kinds of change, \EditAltered{} altered the results.
+\mushin{} returned the right dataset after \EditRight{} of these. The other \EditMissed{} are blind spots named in
+Section~\ref{sec:resume}: a data file, a module loaded with \code{importlib} and a setting changed in place. After
+\EditNeedless{} of the changes that altered nothing, it computed cells again that did not need it.
 
 \section{Limits, and when to use something else}
 \label{sec:limits}
@@ -504,7 +510,7 @@ before the present SLURM launcher, and that launcher has not been tested on a ne
 
 \mushin{} is open source under the MIT license at \url{https://github.com/martinez-hub/mushin}. Its documentation, at
 \url{https://martinez-hub.github.io/mushin/}, has guides for each topic of Section~\ref{sec:using} and notebooks that open in Google Colab. Releases since 0.7.0 are archived at Zenodo \citep{mushin_zenodo}. Everything behind this report is in the
-repository's \code{paper} folder: the study of Section~\ref{sec:using}, the script that ran it and tests of what that section says
+repository's \code{paper} folder: the study of Section~\ref{sec:using}, the script that ran it and tests of many of that section's statements
 (\code{tutorial}); the study of Section~\ref{sec:comparison} in each tool, and its tests (\code{comparison}); the
 measurements of Section~\ref{sec:evaluation} (\code{experiments}); and what they all gave (\code{results}). The model of Section~\ref{sec:protocol} is in \code{specs/launch-protocol}.
 
