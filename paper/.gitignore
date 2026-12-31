@@ -1,0 +1,10 @@
+# What a local build leaves; make_arxiv.sh writes to build/.
+/build/
+/mushin.pdf
+/mushin.aux
+/mushin.bbl
+/mushin.blg
+/mushin.fdb_latexmk
+/mushin.fls
+/mushin.log
+/mushin.out

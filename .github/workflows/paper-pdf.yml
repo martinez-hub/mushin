@@ -17,6 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # tests/test_paper.py runs this too, but the test jobs skip a change to
+      # paper/ alone.
+      - name: Check the numbers and references
+        run: python3 paper/experiments/report.py --check
       - name: Compile LaTeX
         uses: xu-cheng/latex-action@v4
         with:
