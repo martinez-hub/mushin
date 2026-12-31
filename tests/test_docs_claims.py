@@ -1195,3 +1195,52 @@ def test_the_slurm_guide_says_how_often_a_waiting_driver_asks_sacct():
     assert "within a minute of its end, however long the job ran" in text
     assert _SACCT_EVERY_S == 60
     assert _slurm_watcher()()._delay_s == _SACCT_EVERY_S
+
+
+def test_a_resume_sees_an_option_passed_to_run_and_not_one_read_through_a_global(
+    tmp_path,
+):
+    """The resilience guide says that a resume with another ``--lr`` reuses the
+    cells of the first when the task reads the option through a global, and runs
+    them again when it is passed to ``run``: the advice must work, and if mushin
+    learns to see the global, the guide and the agent guide must stop saying it
+    does not."""
+    import subprocess
+
+    page = (ROOT / "docs" / "guides" / "resilience.md").read_text(encoding="utf-8")
+    assert "`ARGS = parser.parse_args()`" in page and "`lr=args.lr`" in page
+    script = tmp_path / "study.py"
+    script.write_text(
+        "import argparse\n"
+        "import mushin\n"
+        "parser = argparse.ArgumentParser()\n"
+        'parser.add_argument("--lr", type=float, default=0.1)\n'
+        "ARGS = parser.parse_args()\n"
+        "@mushin.sweep\n"
+        "def read(x):\n"
+        "    return dict(score=ARGS.lr * x)\n"
+        "@mushin.sweep\n"
+        "def passed(x, lr):\n"
+        "    return dict(score=lr * x)\n"
+        'if __name__ == "__main__":\n'
+        "    x = mushin.multirun([1, 2])\n"
+        '    read.run(x=x, working_dir="read", resume=True)\n'
+        '    passed.run(x=x, lr=ARGS.lr, working_dir="passed", resume=True)\n'
+        "    for sweep in (read, passed):\n"
+        '        print("scores", sweep.workflow.to_xarray().score.values.tolist())\n',
+        encoding="utf-8",
+    )
+
+    def scores(*options: str) -> list[str]:
+        done = subprocess.run(
+            [sys.executable, str(script), *options],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert done.returncode == 0, done.stderr
+        return [x for x in done.stdout.splitlines() if x.startswith("scores")]
+
+    assert scores() == ["scores [0.1, 0.2]", "scores [0.1, 0.2]"]
+    assert scores("--lr", "0.5") == ["scores [0.1, 0.2]", "scores [0.5, 1.0]"]

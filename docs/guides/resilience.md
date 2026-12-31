@@ -272,6 +272,14 @@ definition registered inside a block, or a registry filled by
 `__init_subclass__` can hide an edit there; helpers kept in an imported module
 are compared as a whole file.
 
+What is compared is code, not the values a script or module holds once it has
+run. A **command-line option or environment variable** the task reads through a
+global (`ARGS = parser.parse_args()`, `SCALE = float(os.environ["SCALE"])`) is
+therefore not seen: with `python study.py --lr 0.5`, a resume reuses the cells
+that `--lr 0.1` computed, with no warning. Pass such a value to `run(...)` as an
+argument of the task, `lr=args.lr`: it is then part of each cell's config, which
+is compared, and of its record.
+
 The config's fingerprint tells apart values that read alike as text: an
 int key from a string one (`{0: ...}` and `{"0": ...}`), `True` from
 `"true"`, a path, an enum member or bytes from a string, two paths from one
