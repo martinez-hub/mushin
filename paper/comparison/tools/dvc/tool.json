@@ -13,7 +13,7 @@
     "run": ["sh", "-c", "dvc stage list --name-only | xargs -n 1 -P 2 dvc --wait-for-lock repro && python collect.py"]
   },
   "extend": {"file": "dvc.yaml", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
-  "by_hand": ["edits", "dataset"],
+  "by_hand": ["listed", "dataset"],
   "records_commit": true,
   "slurm": "no",
   "slurm source": "https://doc.dvc.org/user-guide/pipelines"

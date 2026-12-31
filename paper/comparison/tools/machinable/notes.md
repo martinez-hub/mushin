@@ -5,10 +5,11 @@ also describes unreleased features. `S` is `site-packages/machinable`. No teleme
 
 ## Probes
 
-- **fresh**: 12 cells, right dataset. The grid (`axis_grid`, `~~grid`), one record per
-  configuration, `save_result` and `as_dataframe` are the tool's. By hand: `sweep.py`
-  lines 8 (drop a column prefix), 9 (add the scores: the table holds the configurations,
-  not the results) and 11 (to xarray). The git commit is recorded only because of line 4:
+- **fresh**: 12 cells, right dataset. One record per configuration and `save_result` are the
+  tool's. The grid is a loop, as in the quickstart ("a sweep is just a loop"), and the table
+  of scores and its conversion to xarray are by hand. The tool has a grid (`axis_grid`,
+  `~~grid`) and a table (`as_dataframe`), which take four lines more here: the table holds the
+  configurations, not the results. The git commit is recorded only because of `Project(".")`:
   the docs say "For every run, three kinds of provenance are recorded automatically"
   <https://machinable.org/guide/provenance>, but `S/execution.py:427` returns if no
   `Project` is entered: the quickstart's script and command line record no commit. No
@@ -33,11 +34,12 @@ also describes unreleased features. `S` is `site-packages/machinable`. No teleme
   NOT counted in `glue`; the serial study does not use it). The docs' own `Multiprocess`
   <https://machinable.org/guide/execution> maps `self.dispatch_interface` over
   `self.interfaces`; run as printed it raises `PicklingError` in 5.2.0, because each
-  `get` executes the module again (`S/utils.py:448`) and leaves stale classes. Lines
-  13, 15 and 16 pass ids instead. It relies on fork, Linux's default before Python 3.14.
+  `get` executes the module again (`S/utils.py:448`) and leaves stale classes. Ours
+  passes ids instead. It relies on fork, Linux's default before Python 3.14.
 
-`grid.all()`, not the quickstart's `get("digits").all()`: in 5.2.0 that matches only the
-default configuration (1 of the quickstart's 3 runs) and raises here, without defaults.
+We keep the runs that `launch` returns. The quickstart's `get("digits").all()` matches only
+the default configuration in 5.2.0 (1 of the quickstart's 3 runs) and raises here, without
+defaults.
 
 ## Questions
 

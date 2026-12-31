@@ -5,7 +5,7 @@ Python 3.13, the newest it runs on: on 3.14 `import sacred` raises, as
 setuptools fails to import on 3.13 too: `dependencies.py:11` does `import pkg_resources`,
 undeclared and removed in setuptools 82; hence the pin to 81. No telemetry.
 DOC = https://sacred.readthedocs.io/en/stable (built from 0.8.4). Sacred records single
-runs; by hand are `completed()` (sweep.py 22-33), the loop (37-40), the table (41-42).
+runs; by hand are `completed()` in `sweep.py`, the loop and the table.
 
 - **fresh**: 12 runs, each a directory `runs/<id>/` written by the FileStorageObserver.
   Recorded by itself: git commit and dirty flag, a copy and md5 of source files, CPU,
@@ -17,13 +17,13 @@ runs; by hand are `completed()` (sweep.py 22-33), the loop (37-40), the table (4
   pandas and scipy wheels lack. Two one-line ways list it in the experiment info (tried
   apart from the probe): `SETTINGS.DISCOVER_DEPENDENCIES = "pkg"` (every installed
   package; only in a comment of `settings.py`) or `ex.add_package_dependency(...)`.
-- **again**: 0 computed. By hand: lines 30 and 39. Sacred never skips a run.
-- **killed**: a cut run stays `RUNNING`, and line 30 takes only `COMPLETED` ones: "the
+- **again**: 0 computed. By hand: `completed()` and the `if` in the loop. Sacred never skips a run.
+- **killed**: a cut run stays `RUNNING`, and `completed()` takes only `COMPLETED` ones: "the
   status of the crashed run will still be RUNNING" (same page). `run.json` is emptied and
-  rewritten in place (`file_storage.py:218-221`), so a kill can leave it empty; lines
-  26-29 pass over such a run. Without them 1 run of this probe in 9 did not exit 0 and
-  computed nothing; its output was not kept, but emptying a `run.json` by hand stops the
-  script the same way (`JSONDecodeError`). A kill between the end of `train` and Sacred's
+  rewritten in place (`file_storage.py:218-221`), so a kill at that moment can leave
+  it empty, which stops the script (`JSONDecodeError`; seen after emptying one by hand). A
+  `try` around the reading would pass over such a run. This probe kills while a cell
+  computes, so it does not meet that: 7 of 7 runs were right. A kill between the end of `train` and Sacred's
   `COMPLETED` loses a finished cell: 0 were computed again in 6 of 7 runs, 1 in the other.
 - **failing**: Sacred records `FAILED` and the traceback, then raises again
   (`run.py:255-256`), so the plain loop stops: 7 others ran, 5 cells are left. With a

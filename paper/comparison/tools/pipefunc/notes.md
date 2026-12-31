@@ -3,14 +3,14 @@
 `D` is <https://pipefunc.readthedocs.io/en/latest>, `S` the installed `pipefunc/`.
 No telemetry found in the source. Nothing in `sweep.py` is a hand-written workaround.
 pipefunc keeps results in two ways. `run_folder=..., resume=True` finishes one fixed
-grid. The disk cache (lines 9 and 13) is keyed by a function's source and each cell's
+grid. The disk cache (lines 6 and 9) is keyed by a function's source and each cell's
 arguments: "Cache survives across pipeline runs and process terminations."
 <D/concepts/caching/> We use the cache, because `resume=True` refuses a larger grid.
-RESUME is the same script with `resume=True` in place of the cache (11 lines, not 12).
+RESUME is the same script with `resume=True` in place of the cache.
 
 ## Probes (two full runs agree)
 
-- **fresh**: 12 cells, right dataset. The axis names in `mapspec` (line 8) become the
+- **fresh**: 12 cells, right dataset. The axis names in `mapspec` (line 5) become the
   dimensions and the inputs their coordinates; "Use Descriptive Indices"
   <D/concepts/mapspec/>. `accuracy` has dtype object: `to_xarray` casts by the return
   annotation, which `train` lacks (`S/map/_result.py`). No commit or library version is
@@ -35,7 +35,7 @@ RESUME is the same script with `resume=True` in place of the cache (11 lines, no
 - **edited, the constant**: STALE: 0 computed, the old dataset, no warning; RESUME the
   same. The key holds the source of `train` alone, and the edit is to a constant beside
   it: "The fingerprint covers the function's own source only." <D/concepts/caching/>
-- **edited, the body**: 12 computed, right. The key changes, because lines 5-6 wrap
+- **edited, the body**: 12 computed, right. The key changes, because line 6 wraps
   `train` itself. (RESUME, on a toy function: none computed again.)
   Optional, documented, by hand: "define a custom `__pipefunc_hash__` method if you need
   to include more context". With `model.train.__pipefunc_hash__ = lambda:

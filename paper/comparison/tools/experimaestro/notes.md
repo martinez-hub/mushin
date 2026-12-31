@@ -3,7 +3,7 @@
 D = https://experimaestro-python.readthedocs.io/en/latest ; S = `site-packages/experimaestro` of 3.1.2.
 
 - **Form.** D/experiments.html: the context manager is "Best for Notebooks, one-off scripts, tests"; "Stay there as long as it is enough." For sweeps the docs recommend a *plan* run by `experimaestro run`, but "Plans are in alpha", and it takes more files.
-- **By hand:** `execute` writes a JSON file (line 19); `rows` and the table (lines 28-30). The tool gives the folder, the path (`PathGenerator`) and the labels (`tag`).
+- **By hand:** `execute` writes a text file; `rows` and the table (the last three lines). The tool gives the folder, the path (`PathGenerator`) and the labels (`tag`).
 - **`XPM_WORKDIR` in `tool.json`** is for the harness, not something a user needs. D/experiments/tokens.html says "A token is stored as a file in the workspace", but the file is in the connector's folder, by default `~/.local/share/experimaestro` (S/connectors/local.py:276-307), so all projects of a machine share it.
 
 ## Probes
@@ -12,9 +12,9 @@ D = https://experimaestro-python.readthedocs.io/en/latest ; S = `site-packages/e
 - **again**: 0 cells, the tool's own. D/concepts.html: "a task is run at most once per identifier".
 - **killed**: resumes, the tool's own: a job with a `.done` file is kept (S/scheduler/base.py:1275). No token in this script, so all 12 cells start at once and the number finished at the kill can vary. A finished cell runs again if the kill falls between `train`'s end and `.done`.
 - **killed, with a token (not in the table): the next run waits forever.** See below.
-- **failing**: the other 11 cells finish and the next run computes only the failed one, the tool's own. D/troubleshooting.html: "Running the experiment again only runs the failed tasks again." The exit code 1 is this script's: line 28 finds no file. D/experiments/cli-runner.html: "the experiment context does not raise in that case: check xp.failed after xp.wait()"; `experimaestro run` exits with 1 by itself.
+- **failing**: the other 11 cells finish and the next run computes only the failed one, the tool's own. D/troubleshooting.html: "Running the experiment again only runs the failed tasks again." The exit code 1 is this script's: `rows` finds no file. D/experiments/cli-runner.html: "the experiment context does not raise in that case: check xp.failed after xp.wait()"; `experimaestro run` exits with 1 by itself.
 - **extended**: only the 4 new cells, the tool's own (as in *again*).
-- **edited**: 0 cells, the old dataset; the only sign is the warning on uncommitted changes that every run here gives. The body of `train` and the constant `SPLIT` are the same to it: the identifier holds the task's name and parameter values, no code. D/comparison.html, "What Experimaestro does not do": "Detecting code changes: changing the code of a task does not run it again."
+- **edited**: 0 cells, the old dataset; the only sign is the warning on uncommitted changes. Here every run gives it, because of `results/`; with `results/` in `.gitignore` two runs on a clean tree gave none, and a third, after an edit, did. The body of `train` and the constant `SPLIT` are the same to it: the identifier holds the task's name and parameter values, no code. D/comparison.html, "What Experimaestro does not do": "Detecting code changes: changing the code of a task does not run it again."
 - **parallel**: 2 at a time with `xp.token("cpu", 2)`, the tool's own. D/experiments/tokens.html: "at most 2 run at the same time". Without a token every cell starts at once.
 
 ## Optional features, off by default

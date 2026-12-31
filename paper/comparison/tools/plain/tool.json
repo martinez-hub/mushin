@@ -9,7 +9,7 @@
     "new": "    from multiprocessing import Pool\n    scores = Pool(2).starmap(cell, index)\n"
   },
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
-  "by_hand": ["reuse", "dataset"],
+  "by_hand": ["reuse", "loop", "dataset"],
   "records_commit": false,
   "slurm": "no",
   "slurm source": null

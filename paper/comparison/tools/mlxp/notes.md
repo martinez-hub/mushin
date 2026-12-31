@@ -5,14 +5,14 @@ so "Hydra" below is a feature it inherits. `D` is <https://inria-thoth.github.io
 
 ## Probes (version manager off, its default)
 - **fresh**: 12 cells, right dataset. The tool's: the grid (Hydra), a numbered directory per run,
-  `log_metrics`, the run's status, the `Reader` and its query. Written by us: lines 10-13 (which cells to
-  skip) and 20-23 (pandas to xarray). The docs put the grid on the command line (`optimizer.lr=0.01,0.1`,
+  `log_metrics`, the run's status, the `Reader` and its query. Written by us: the query in `cell` (which
+  cells to skip) and pandas to xarray. The docs put the grid on the command line (`optimizer.lr=0.01,0.1`,
   D/easy_launching.html); here it is in `config.yaml`, by Hydra's `hydra.sweeper.params`, because `extended`
-  edits a file. Saved per run: config, host, interpreter, times, status; no git commit, no versions.
-- **again**: 0 computed, because of lines 10-13. Alone MLXP would compute all 12 again: "Every time main.py
+  edits a file; the `+` is there because the three are not declared, which would take three lines more. Saved per run: config, host, interpreter, times, status; no git commit, no versions.
+- **again**: 0 computed, because of our query. Alone MLXP would compute all 12 again: "Every time main.py
   is executed with an active logger, the log_id of the new run is incremented by 1" (D/easy_logging.html).
   The query is the documented one (`info.status == 'COMPLETE' & ...`, D/easy_reading.html); using it to skip
-  is ours. MLXP still makes 12 new runs, `COMPLETE` and without a score, which `dropna` (line 22) leaves
+  is ours. MLXP still makes 12 new runs, `COMPLETE` and without a score, which `dropna` leaves
   out; they would hide a cell whose scored run was deleted. The documented resume is for one run, by number
   and not by config: "you need to force the log_id using the option logger.forced_log_id" (same page). By
   hand: `load_checkpoint(name)` misses what `log_checkpoint(name)` saved, unless given `pickle/name`.
@@ -40,7 +40,7 @@ true` and `interactive_mode: false` in `configs/mlxp.yaml` give the same, but **
 **edited** is still 0 computed and the old dataset: the edit is not committed, and MLXP only warns
 "Uncommitted changes will not be taken into account" (`S/mlxp/version_manager.py:27`).
 
-By hand: with the commit added to the query of line 13, the edit is still not seen until it is committed;
+By hand: with the commit added to the query, the edit is still not seen until it is committed;
 then all 12 are computed (the read at the end needs the commit too, or finds two scores per cell). In
 interactive mode, the default, MLXP offers to commit. A local run only changes directory and `sys.path`
 (`S/mlxp/launcher.py:425`): a module imported at the top of the script, as `model` is here, stays the edited

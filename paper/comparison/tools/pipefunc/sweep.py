@@ -2,12 +2,8 @@ from model import train
 from pipefunc import PipeFunc, Pipeline
 from probe import report  # probe
 
-accuracy = PipeFunc(
-    train,
-    "accuracy",
-    mapspec="method[method], n_train[n_train], seed[seed] -> accuracy[method, n_train, seed]",
-    cache=True,
-)
+AXES = "method[method], n_train[n_train], seed[seed] -> accuracy[method, n_train, seed]"
+accuracy = PipeFunc(train, "accuracy", mapspec=AXES, cache=True)
 
 if __name__ == "__main__":
     study = Pipeline([accuracy], cache_type="disk", cache_kwargs={"cache_dir": "cache"})

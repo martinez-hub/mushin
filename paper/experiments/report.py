@@ -15,7 +15,9 @@ disagree with what was measured. Needs only the standard library.
 from __future__ import annotations
 
 import json
+import math
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -112,6 +114,7 @@ def behavior(tool: dict) -> dict[str, str]:
     )
     if (commit is True) != (found is not None):
         sys.exit(f"{tool['name']}: records_commit is {commit}, found: {found}")
+    goes_on = probes["failing"]["other cells that finished"] == 11
     body = probes["edited_body"]["dataset right"]
     constant = probes["edited_constant"]["dataset right"]
     if constant and not body:
@@ -119,13 +122,15 @@ def behavior(tool: dict) -> dict[str, str]:
     return {
         # The caption says what the star stands for.
         "reuse": mark(reuses, "reuse") + "$^{*}$" * ("new cells" in by_hand),
-        "failures": mark(
-            probes["failing"]["other cells that finished"] == 11, "failures"
-        ),
+        "failures": r"\notasked{}"
+        if "loop" in by_hand and not goes_on
+        else mark(goes_on, "failures"),
         "edits": r"\notasked{}"
         if "reuse" in by_hand and not body
         else "function"
         if body and not constant
+        else "listed"
+        if constant and "listed" in by_hand
         else mark(constant, "edits") + r"$^{\dagger}$" * ("answer" in by_hand),
         "dataset": mark(True, "dataset"),
         "commit": "option"
@@ -163,7 +168,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             {"mushin", "mandala", "checkpointer"},
         ),
         "both edits, the file listed": (
-            those("edits", r"\byhand{}"),
+            those("edits", "listed"),
             {"snakemake", "dvc", "redun"},
         ),
         "old results, a choice": (
@@ -183,7 +188,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         ),
         "the shortest script": (
             {name for name in lines if lines[name] == min(lines.values())},
-            {"joblib"},
+            {"pipefunc"},
         ),
         "joblib stops at a failure and has no dataset": (
             {"joblib"}
@@ -206,7 +211,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
                 for tool in tools
                 if tool["probes"]["fresh"]["recorded"]["scikit-learn version"]
             },
-            {"experimaestro", "mlflow"},
+            {"experimaestro"},
         ),
     }
     for sentence, (found, written) in said.items():
@@ -216,6 +221,8 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         "ReusingTools": word(len(reusing - {"mushin"})),
         "StaleTools": word(len(stale)),
         "ShorterTools": word(sum(n < lines["mushin"] for n in lines.values())),
+        "PipefuncLines": word(lines["pipefunc"]),
+        "JoblibLines": word(lines["joblib"]),
     }
 
 
@@ -273,6 +280,30 @@ def macros() -> dict[str, str]:
     out["OverheadCells"] = str(last["cells"])
     for key, name in (("hydra", "Hydra"), ("mushin", "Mushin"), ("resume", "Resume")):
         out[f"Overhead{name}"] = f"{last[key]['ms_per_cell']:.0f}"
+    for key, name in (
+        ("joblib", "Joblib"),
+        ("pipefunc", "Pipefunc"),
+        ("xyzpy", "Xyzpy"),
+    ):
+        out[f"Overhead{name}"] = f"{last[key]['ms_per_cell']:.1f}"
+    # The text calls them far faster, and means the versions of the comparison.
+    for name, timed in overhead["others"].items():
+        (tool,) = (t for t in tools if t["id"] == name)
+        if timed != tool["versions"][name]:
+            sys.exit(f"{name} {timed} was timed, {tool['versions'][name]} compared")
+        if last[name]["ms_per_cell"] > last["mushin"]["ms_per_cell"] / 10:
+            sys.exit(f"{name} is not far faster than mushin")
+    # How far the repeats of a measurement the text quotes are from their median.
+    out["OverheadSpread"] = str(
+        math.ceil(
+            max(
+                100 * abs(seconds / statistics.median(row[key]["seconds"]) - 1)
+                for row in (first, last)
+                for key in ("hydra", "mushin", "resume")
+                for seconds in row[key]["seconds"]
+            )
+        )
+    )
     out["OverheadFirstCells"] = word(first["cells"])
     extra = first["mushin"]["ms_per_cell"] - first["hydra"]["ms_per_cell"]
     out["OverheadFirstExtra"] = f"{extra:.0f}"

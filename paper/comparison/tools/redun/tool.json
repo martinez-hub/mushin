@@ -8,7 +8,7 @@
   "run": ["redun", "run", "--exclude-user", "aws", "--exclude-user", "gcp", "sweep.py", "main"],
   "parallel": {"file": ".redun/redun.ini", "old": "max_workers = 1", "new": "max_workers = 2"},
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
-  "by_hand": ["dataset", "edits"],
+  "by_hand": ["dataset", "listed"],
   "records_commit": true,
   "slurm": "no",
   "slurm source": "https://insitro.github.io/redun/executors.html"

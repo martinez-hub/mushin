@@ -418,16 +418,16 @@ with a labeled dataset. We used a tool's own features wherever it has them and w
 briefly as good style allows. Then we put every script through the same tests. We ran it twice, killed it while a cell was running, made
 one cell fail, added a seed, and edited the module that the study imports. Table~\ref{tab:comparison} shows what happened.
 
-The tools were made for different purposes. pipefunc \citep{pipefunc}, xyzpy \citep{xyzpy} and MLXP
-\citep{arbel2024mlxp} run a function over a grid. joblib \citep{joblib}, checkpointer \citep{checkpointer}, exca \citep{exca} and mandala \citep{makelov2024mandala}
-save what functions return. Experimaestro \citep{piwowarski2020experimaestro}, machinable
+The tools were made for different purposes. pipefunc \citep{pipefunc} and xyzpy \citep{xyzpy}
+run a function over a grid. joblib \citep{joblib}, checkpointer \citep{checkpointer}, exca \citep{exca} and mandala \citep{makelov2024mandala}
+save what functions return. Experimaestro \citep{piwowarski2020experimaestro}, MLXP \citep{arbel2024mlxp}, machinable
 \citep{machinable}, signac \citep{adorf2018signac} and benchopt \citep{moreau2022benchopt} organize experiments or
-benchmarks. redun \citep{redun}, Snakemake \citep{molder2025snakemake} and DVC \citep{kuprieiev2026dvc} run workflows. MLflow
+benchmarks. redun \citep{redun}, Snakemake \citep{molder2025snakemake} and DVC \citep{kuprieiev2026dvc} run workflows, and DVC versions data too. MLflow
 \citep{zaharia2018mlflow} and Sacred \citep{greff2017sacred} track runs. Hydra \citep{yadan2019hydra} and hydra-zen
 \citep{soklaski2022tools} configure and launch them. Optuna \citep{akiba2019optuna} and Ray Tune \citep{liaw2018tune}
 search for good settings.
 
-We chose these tests, and they ask for what \mushin{} is made for. Ending in a labeled dataset, for one, favors the tools that return one.
+We chose these tests, and they ask for what \mushin{} is made for. Starting from a function and ending in a labeled dataset, for one, favors the tools that take the one and return the other.
 A test of search, dashboards or pipelines would rank the same tools differently.
 
 \begin{table}[t]
@@ -444,11 +444,12 @@ Tool & Lines & finished & after a & edited & dataset & Git & to SLURM \\
 \bottomrule
 \end{tabular}
 \caption{The same study in each tool. \emph{Lines}: what we wrote, without blank lines, comments and the
-experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: we wrote the
-skipping by hand, and it returned old results.
+experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: our own code does
+that part, not the tool: the skipping that we wrote returned old results, and the loop that we wrote stops at an error.
 We edited the body of the swept function, and in another test a constant that it uses; \emph{function}: only the first
-was noticed. All columns but the last are what we saw in the tests; the last is from each tool's documentation. The versions are in \code{paper/results/comparison}. \emph{Plugin}: with another package installed. \emph{Option}: only if
-turned on, which we did not do. ${}^{*}$Resumes a grid itself, but takes no new cells into it; the script finds
+was noticed; \emph{listed}: both were, because we had listed the file. These marks are what we saw in the tests, on one machine. The last column
+is from each tool's documentation, and so is \emph{option}: only if turned on, which we did not do. \emph{Plugin}: with another package installed.
+The versions are in \code{paper/results/comparison}. ${}^{*}$Resumes a grid itself, but takes no new cells into it; the script finds
 and submits those. ${}^{\dagger}$Once turned on, and asks before it computes again; we answered yes.}
 \label{tab:comparison}
 \end{table}
@@ -458,18 +459,19 @@ again. So the study can be written in any of these tools. What differs is how mu
 
 \paragraph{The closest tools.} pipefunc and xyzpy also turn a grid over a function into a labeled dataset, skip
 finished cells and go on after a failure, with nothing written by hand. None of this is new in \mushin{}. Nor is its script the
-shortest: \ShorterTools{} are shorter, and joblib, which scikit-learn already installs, needs only \FewestLines{} lines, although the dataset
-is then made by hand and a failure stops the sweep. pipefunc can also connect many functions into a pipeline, and xyzpy plots its
+shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
+\JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. pipefunc can also connect many functions into a pipeline, and xyzpy plots its
 datasets. What \mushin{} adds to these three is that it noticed both edits, records the Git commit, and
 compares the methods with statistical tests, which we did not find in them.
 
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools whose own skipping we used,
-\StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. For some this
-is a choice: the documentation of Experimaestro and of machinable says that changed code does not run a finished
-experiment again, and in exca one raises a version number by hand. joblib and pipefunc compare the source of
-the function itself: they noticed the edit in its body, but not the edit of a constant that it uses. benchopt compares
-the files that describe its solvers and objectives, and our edits were in a module that these import. Snakemake, DVC and redun noticed both edits because we
-had listed \code{model.py} as something that a cell depends on.
+\StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. Many say so in their
+documentation: in machinable it is for the user to decide when a result is stale, and in exca and Experimaestro one raises a version
+number by hand. Experimaestro also warns of changes that are not committed. joblib and pipefunc compare the source of
+the function itself: they noticed the edit in its body, but not the edit of a constant that it uses. In pipefunc one can add more
+to what is compared. benchopt compares
+the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. In Snakemake, DVC and redun one
+lists the files that a cell depends on. They noticed both edits because we had listed \code{model.py}, and would have missed one or both if we had forgotten it.
 
 Two tools, mandala and checkpointer, noticed both without a list of files from us, as \mushin{} did. mandala follows the functions that
 the user marks, and asks before it computes again. When an edit is undone it finds the old results, where \mushin{} computes them once more. checkpointer follows the functions that the cached one uses, and the values
@@ -478,13 +480,13 @@ sometimes computes a cell that did not need it.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
-which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
-moments. machinable, like \mushin{}, has statistical tests. Experimaestro and MLflow also recorded the version of
-scikit-learn, which \mushin{} does only with \code{capture\_env=True}. Optuna's grid sampler can resume a grid too, but it neither takes new values
-nor retries a failed cell, so we did that by hand. No developer of another tool has checked its script.
+which tool survives a kill at the worst moment. After the kill Snakemake had to be unlocked with a command of its own before it went on. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
+moments. machinable, like \mushin{}, has statistical tests. Experimaestro also recorded the version of
+scikit-learn, which \mushin{} does only with \code{capture\_env=True} and MLflow with its automatic logging. Optuna's grid sampler can resume a grid too, but it neither takes new values
+nor retries a failed cell, so we did that by hand. signac-flow, with which signac runs
+the cells, is no longer maintained, says its documentation. No developer of another tool has checked its script.
 
-We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} or SEML \citep{seml2023}, which need a server or an
-account; xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and can be
+We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} or SEML \citep{seml2023}, which runs Sacred's experiments on SLURM: they need an account or a server; xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and can be
 resumed; or Krum \citep{krum2026}, a library for one kind of distributed learning whose orchestration layer sweeps a function and,
 by its authors' account, runs again only what changed code or packages have made stale.
 
@@ -496,10 +498,11 @@ These measurements use \mushin{} \MushinVersion{} from PyPI with Python \PythonV
 
 \paragraph{Overhead.} We swept a function that does nothing, serially, over a grid of
 \OverheadCells{} cells. Hydra alone takes \OverheadHydra{}~ms per cell and \mushin{}
-\OverheadMushin{}~ms (medians of \OverheadRepeats{} runs). Over only \OverheadFirstCells{} cells it adds
-\OverheadFirstExtra{}~ms to each, because part of its cost is paid once per sweep. Going through a finished sweep again takes
+\OverheadMushin{}~ms (medians of \OverheadRepeats{} runs, none more than \OverheadSpread{}\% from its median). The closest tools of Section~\ref{sec:comparison}, which do not start
+from Hydra, are far faster: with every cell saved to disk, pipefunc takes \OverheadPipefunc{}~ms, joblib \OverheadJoblib{}~ms and xyzpy \OverheadXyzpy{}~ms. Over only \OverheadFirstCells{} cells \mushin{} adds
+\OverheadFirstExtra{}~ms to what Hydra takes for each, because part of its cost is paid once per sweep. Going through a finished sweep again takes
 \OverheadResume{}~ms per cell. For a cell that trains for a minute, \OverheadMushin{}~ms is
-\OverheadMinuteCell{}\% of its time. For a function that takes microseconds it is far too much; put many such calls in one cell.
+\OverheadMinuteCell{}\% of its time. For a function that takes microseconds it is far too much: put many such calls in one cell, or use one of those tools.
 
 \paragraph{Recovery.} We ran \CrashTrials{} sweeps of \CrashCells{} cells and killed each, with its worker processes, up to four times
 at a random moment after a new cell had started, with \code{SIGKILL}, \CrashKills{} kills in all, then let it finish. Half ran
@@ -523,9 +526,11 @@ For tuning, use Optuna \citep{akiba2019optuna} or Ray Tune \citep{liaw2018tune}.
 \item \textbf{It has no dashboard.} To browse, plot and share runs in a browser, use a tracker such as MLflow
 \citep{zaharia2018mlflow} or Weights \& Biases \citep{biewald2020wandb}. A sweep's function can call one.
 \item \textbf{It is not a pipeline tool.} A project of many steps that exchange files is better described in Snakemake
-\citep{molder2025snakemake} or DVC \citep{kuprieiev2026dvc}, which also notice changed data files.
+\citep{molder2025snakemake} or DVC \citep{kuprieiev2026dvc}, which also notice changed data files. pipefunc
+\citep{pipefunc} connects many functions.
 \item \textbf{It does not see everything a result depends on} (Section~\ref{sec:resume}).
-\item \textbf{One folder per cell.} We have measured hundreds of cells, and not hundreds of thousands.
+\item \textbf{One folder per cell.} We have measured hundreds of cells, and not hundreds of thousands. For many short cells
+pipefunc, xyzpy \citep{xyzpy} and joblib cost far less (Section~\ref{sec:evaluation}).
 \item \textbf{GPU clusters are the least tested part.} Nothing has been run on GPU nodes since version 0.7.0, which is
 before the present SLURM launcher, and that launcher has not been tested on a network filesystem.
 \item \textbf{It is young.} The interface may still change between minor versions, and the project has one maintainer.

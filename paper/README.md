@@ -21,7 +21,8 @@ In a fresh environment, with the release the report is about:
 
 ```bash
 python -m venv /tmp/paper && . /tmp/paper/bin/activate
-pip install "mushin-py[eval,slurm]==0.23.2" scikit-learn hydra-joblib-launcher psutil ipython
+pip install "mushin-py[eval,slurm]==0.23.2" scikit-learn hydra-joblib-launcher psutil ipython \
+    pipefunc==0.94.0 "xyzpy==1.3.5" h5netcdf
 
 cd paper/experiments
 python overhead.py               # 20 min; run it alone on an idle machine

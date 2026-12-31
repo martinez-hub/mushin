@@ -1,4 +1,3 @@
-import json
 from itertools import product
 from pathlib import Path
 
@@ -12,11 +11,10 @@ class Train(Task):
     method: Param[str]
     n_train: Param[int]
     seed: Param[int]
-    path: Meta[Path] = field(default_factory=PathGenerator("result.json"))
+    path: Meta[Path] = field(default_factory=PathGenerator("accuracy.txt"))
 
     def execute(self):
-        accuracy = train(self.method, self.n_train, self.seed)
-        self.path.write_text(json.dumps({"accuracy": accuracy}))
+        self.path.write_text(str(train(self.method, self.n_train, self.seed)))
 
 
 if __name__ == "__main__":
@@ -25,7 +23,6 @@ if __name__ == "__main__":
             Train.C(method=tag(m), n_train=tag(n), seed=tag(s)).submit()
             for m, n, s in product(["logistic", "forest"], [100, 400], [0, 1, 2])
         ]
-    rows = [{**run.tags(), **json.loads(run.path.read_text())} for run in runs]
-    table = pd.DataFrame(rows).set_index(["method", "n_train", "seed"])
-    ds = table.to_xarray()
+    rows = [{**run.tags(), "accuracy": float(run.path.read_text())} for run in runs]
+    ds = pd.DataFrame(rows).set_index(["method", "n_train", "seed"]).to_xarray()
     report(ds)  # probe

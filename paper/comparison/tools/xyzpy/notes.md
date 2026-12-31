@@ -28,7 +28,7 @@ hence `xyzpy[plotting]` in requirements.txt.
   both missed. There is no option for it; the user must pass `missing_only=False` ("the
   new results will overwrite any existing results", F:920; checked).
 
-## The other two ways (same probes, scripts of 12 and 15 lines)
+## The other two ways (same probes)
 - **Harvester.harvest_combos(missing_only=True)**: merges once, after the last cell (F:779-782). killed: 5 of 5
   computed again. failing: exit 1, all 12 computed again. The rest as above. `missing_only` is off by default there.
 - **Crop by hand** (sow_combos, grow_missing, reap): killed 0 of 5 again, failing 11 finish and 1 computed next, but a

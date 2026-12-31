@@ -28,9 +28,11 @@ means where it has them and by hand where it has not:
     by_hand     what the script does itself for want of the tool doing it:
                 "reuse" (skip finished cells), "new cells" (find those added to
                 a grid that the tool itself resumes), "failures" (go on after
-                one), "edits" (say what code the cells depend on), "answer"
-                (say yes when asked whether to compute again), "dataset"
-                (gather the results into labeled axes)
+                one), "loop" (go through the cells, which stops at a failure
+                where the tool runs one cell at a time), "listed" (name the
+                file that the cells depend on), "answer" (say yes when asked
+                whether to compute again), "dataset" (gather the results into
+                labeled axes)
     records_commit  whether the tool notes the git commit: true, false, or
                 "option" if it can and does not unless told; "commit note" says
                 how it is turned on. report.py holds it to what `fresh` found
@@ -298,7 +300,8 @@ def check(tool: Path, spec: dict) -> None:
         if "# probe" in line
     ]
     assert all(re.fullmatch(MARKED, line) for line in marked), marked
-    known = {"reuse", "new cells", "failures", "edits", "answer", "dataset"}
+    known = {"reuse", "new cells", "failures", "loop"}
+    known |= {"listed", "answer", "dataset"}
     assert set(spec["by_hand"]) <= known, spec["by_hand"]
 
 

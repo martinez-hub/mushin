@@ -10,12 +10,10 @@ FINISHED = "attributes.status = 'FINISHED'"
 
 def cell(**params):
     same = " and ".join(f"params.{name} = '{value}'" for name, value in params.items())
-    if not mlflow.search_runs(filter_string=f"{FINISHED} and {same}").empty:
-        return
-    mlflow.sklearn.autolog()  # here, for joblib's worker processes to have it too
-    with mlflow.start_run():
-        mlflow.log_params(params)
-        mlflow.log_metric("accuracy", train(**params))
+    if mlflow.search_runs(filter_string=f"{FINISHED} and {same}").empty:
+        with mlflow.start_run():
+            mlflow.log_params(params)
+            mlflow.log_metric("accuracy", train(**params))
 
 
 if __name__ == "__main__":

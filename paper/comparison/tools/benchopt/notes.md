@@ -51,8 +51,8 @@ split in the dataset file, where the docs' ML example has it, is not.
 ## Other questions
 - SLURM: its own feature, extra `submitit` (also Dask): "Running on SLURM with the
   submitit backend" (user_guide/distributed_run.html). Not run here.
-- Result: a pandas DataFrame in parquet, no xarray. By hand in `sweep.py`: `COLUMNS` and
-  the `table` and `ds` lines.
+- Result: a pandas DataFrame in parquet, no xarray. By hand in `sweep.py`: the
+  `table` and `ds` lines.
 - Statistical tests between methods: none in the package's source or the docs pages read.
 - No telemetry found.
 - More than a small library: HTML reports, convergence curves with stopping rules, conda
