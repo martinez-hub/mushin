@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 <!-- towncrier release notes start -->
 
+## [0.23.2] - 2026-12-31
+
+### Fixed
+
+- A resumed cell is no longer handed, as `mushin_resume.last_ckpt`, a checkpoint written before a module its task imports changed: the cell trains from scratch, with a warning naming the module, as it already did after a change to its config or its task's own code. mushin ran such a cell again for the edit but handed it the old checkpoint; a task that resumes a finished run's checkpoint trains no further (Lightning's `ckpt_path`), so the old module's result was recorded as the new one's. Each cell's record now holds its project code however the cell ends; an attempt that did not complete under 0.23.1 or earlier recorded none, and its checkpoint is still handed on. (#639)
+
+### Misc
+
+- #638, #640, #643
+
+
 ## [0.23.1] - 2026-12-31
 
 ### Fixed
@@ -1343,7 +1354,8 @@ First release of `mushin` as a standalone package — a fork of the
   `nan`/`inf`) from the generated-string strategy.
 - Updated deprecated `xarray.Dataset.dims` to `.sizes` in tests.
 
-[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/martinez-hub/mushin/compare/v0.23.2...HEAD
+[0.23.2]: https://github.com/martinez-hub/mushin/compare/v0.23.1...v0.23.2
 [0.23.1]: https://github.com/martinez-hub/mushin/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/martinez-hub/mushin/compare/v0.22.6...v0.23.0
 [0.22.6]: https://github.com/martinez-hub/mushin/compare/v0.22.5...v0.22.6
