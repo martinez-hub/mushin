@@ -7,7 +7,7 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "sweep.py": 12
+  "sweep.py": 8
  },
  "probes": {
   "fresh": {

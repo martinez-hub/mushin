@@ -25,7 +25,7 @@ pip install "mushin-py[eval,slurm]==0.23.2" scikit-learn hydra-joblib-launcher p
     pipefunc==0.94.0 "xyzpy==1.3.5" h5netcdf
 
 cd paper/experiments
-python overhead.py               # 20 min; run it alone on an idle machine
+python overhead.py               # 16 min; run it alone on an idle machine
 python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
 python ../tutorial/session.py    # 4 min; needs a SLURM, see its docstring

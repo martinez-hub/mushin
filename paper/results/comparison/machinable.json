@@ -9,8 +9,8 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "digits.py": 16,
-  "sweep.py": 8
+  "digits.py": 11,
+  "sweep.py": 9
  },
  "probes": {
   "fresh": {

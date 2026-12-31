@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 """The report quotes what its scripts measured and printed (paper/README.md)."""
 
+import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +32,29 @@ def test_every_listing_is_a_file_with_the_lines_it_asks_for():
         source = (PAPER / file).read_text(encoding="utf-8")
         for marker in re.findall(r"\\#\\ \[(\w+)\]", options):
             assert f"# [{marker}]\n" in source, (file, marker)
+
+
+def test_another_run_of_the_comparison_must_have_found_the_same(tmp_path):
+    # The README tells the reader to check a second run with this.
+    def against(results):
+        report = PAPER / "experiments" / "report.py"
+        return subprocess.run(
+            [sys.executable, str(report), "--against", str(results)],
+            capture_output=True,
+            text=True,
+        )
+
+    again = shutil.copytree(PAPER / "results" / "comparison", tmp_path / "again")
+    assert against(again).returncode == 0
+
+    # A fact that no column of the table shows.
+    file = again / "xyzpy.json"
+    results = json.loads(file.read_text(encoding="utf-8"))
+    results["probes"]["edited_body"]["cells computed"] = 1
+    file.write_text(json.dumps(results), encoding="utf-8")
+    done = against(again)
+    assert done.returncode == 1
+    assert done.stderr == "xyzpy: edited_body: cells computed: 0, there: 1\n"
 
 
 def test_the_scripts_of_the_comparison_are_laid_out_alike():

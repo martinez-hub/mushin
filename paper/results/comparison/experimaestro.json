@@ -8,7 +8,7 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "sweep.py": 23
+  "sweep.py": 20
  },
  "probes": {
   "fresh": {
@@ -16,8 +16,8 @@
    "cells computed": 12,
    "dataset right": true,
    "recorded": {
-    "git commit": "results/experiments/study/20261231_164427/environment.json",
-    "scikit-learn version": "results/experiments/study/20261231_164427/environment.json",
+    "git commit": "results/experiments/study/20261231_183139/environment.json",
+    "scikit-learn version": "results/experiments/study/20261231_183139/environment.json",
     "files that are not text": []
    }
   },
@@ -28,7 +28,7 @@
   },
   "killed": {
    "exited 0": true,
-   "cells finished before the kill": 6,
+   "cells finished before the kill": 5,
    "finished cells computed again": 0,
    "dataset right": true
   },

@@ -9,7 +9,7 @@ disagree with what was measured. Needs only the standard library.
                                 # an uncited or missing reference, a to-do or
                                 # a date that changes with the day
     python report.py --against DIR  # fail if another run of the comparison,
-                                # saved there, gives the table other rows
+                                # saved there, found anything else
 """
 
 from __future__ import annotations
@@ -205,14 +205,6 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             {"joblib", "pipefunc", "xyzpy"} & those("commit", r"\yes{}"),
             set(),
         ),
-        "the version of scikit-learn": (
-            {
-                tool["id"]
-                for tool in tools
-                if tool["probes"]["fresh"]["recorded"]["scikit-learn version"]
-            },
-            {"experimaestro"},
-        ),
     }
     for sentence, (found, written) in said.items():
         if found != written:
@@ -293,17 +285,20 @@ def macros() -> dict[str, str]:
             sys.exit(f"{name} {timed} was timed, {tool['versions'][name]} compared")
         if last[name]["ms_per_cell"] > last["mushin"]["ms_per_cell"] / 10:
             sys.exit(f"{name} is not far faster than mushin")
-    # How far the repeats of a measurement the text quotes are from their median.
-    out["OverheadSpread"] = str(
-        math.ceil(
-            max(
-                100 * abs(seconds / statistics.median(row[key]["seconds"]) - 1)
-                for row in (first, last)
-                for key in ("hydra", "mushin", "resume")
-                for seconds in row[key]["seconds"]
+    # How far the repeats of the measurements the text quotes are from their median.
+    for name, row, quoted in (
+        ("Spread", last, ("hydra", "mushin", "resume", "joblib", "pipefunc", "xyzpy")),
+        ("FirstSpread", first, ("hydra", "mushin")),
+    ):
+        out[f"Overhead{name}"] = str(
+            math.ceil(
+                max(
+                    100 * abs(seconds / statistics.median(row[key]["seconds"]) - 1)
+                    for key in quoted
+                    for seconds in row[key]["seconds"]
+                )
             )
         )
-    )
     out["OverheadFirstCells"] = word(first["cells"])
     extra = first["mushin"]["ms_per_cell"] - first["hydra"]["ms_per_cell"]
     out["OverheadFirstExtra"] = f"{extra:.0f}"
@@ -380,17 +375,32 @@ def problems() -> list[str]:
 
 
 def disagreements(results: Path) -> list[str]:
-    """Where another run of comparison/run_all.sh gives the table another row.
-    Paths, times and how far a sweep had come when it was killed may differ."""
+    """Where another run of comparison/run_all.sh found something else. Only the
+    path of a recorded file (it may hold a time or a hash) and how far a sweep
+    had come when it was killed may differ."""
 
-    def rows(tools: list[dict]) -> dict[str, tuple]:
-        return {t["name"]: (behavior(t), t["lines"], t["versions"]) for t in tools}
+    def facts(tools: list[dict]) -> dict[str, object]:
+        found = {}
+        for tool in tools:
+            behavior(tool)  # exits if a test did not do what it is for
+            found |= {f"{tool['name']}: {k}": tool[k] for k in ("lines", "versions")}
+            for probe, seen in tool["probes"].items():
+                for fact, value in seen.items():
+                    if fact == "cells finished before the kill":
+                        continue
+                    if fact == "recorded":
+                        value = {
+                            what: isinstance(where, str) or where
+                            for what, where in value.items()
+                        }
+                    found[f"{tool['name']}: {probe}: {fact}"] = value
+        return found
 
-    ours, theirs = rows(compared()), rows(compared(results))
+    ours, theirs = facts(compared()), facts(compared(results))
     return [
-        f"{name}: {ours.get(name)}, there: {theirs.get(name)}"
-        for name in sorted({*ours, *theirs})
-        if ours.get(name) != theirs.get(name)
+        f"{fact}: {ours.get(fact)}, there: {theirs.get(fact)}"
+        for fact in sorted({*ours, *theirs})
+        if ours.get(fact) != theirs.get(fact)
     ]
 
 

@@ -12,7 +12,7 @@
   "objective.py": 10,
   "datasets/digits.py": 6,
   "solvers/classifier.py": 11,
-  "sweep.py": 12
+  "sweep.py": 7
  },
  "probes": {
   "fresh": {

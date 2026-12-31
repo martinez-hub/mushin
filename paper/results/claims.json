@@ -19,7 +19,7 @@
   "new values are computed alone, in any order and along any axis",
   "comments, docstrings and formatting of an imported file do not count",
   "any other edit of an imported file counts, even to a function never called",
-  "an edit to a helper in the function's own file counts",
+  "an edit to a helper in the function's own file counts, and undoing it counts again",
   "a changed setting counts",
   "a data file, a module loaded by a computed name, an environment variable, a program that is started and a setting changed in place are not seen",
   "in a notebook the values of variables are not seen, and a function's code is",

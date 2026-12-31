@@ -12,7 +12,7 @@
  },
  "lines": {
   "sweep.py": 15,
-  "configs/config.yaml": 9
+  "configs/config.yaml": 6
  },
  "probes": {
   "fresh": {
