@@ -452,7 +452,8 @@ experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it d
 that part, not the tool. The skipping that we wrote returned old results, and the loop that we wrote stops at an error.
 We edited the body of the function that every script calls, and in another test a constant that it uses; \emph{function}: only the first
 was noticed; \emph{listed}: both were, because we had listed the file. These marks are what we saw in the tests, on one machine. The last column
-is from each tool's documentation, and so is \emph{option}: only if turned on, which we did not do. \emph{Plugin}: with another package installed.
+is from each tool's documentation, and so is \emph{option}: only if turned on, which we did not do. checkpointer sees the constant only
+with an option too, which we did turn on. \emph{Plugin}: with another package installed.
 The versions are in \code{paper/results/comparison}. ${}^{*}$Resumes a grid itself, but takes no new cells into it; the script finds
 and submits those. ${}^{\dagger}$Asks before it computes again; we answered yes.}
 \label{tab:comparison}
@@ -464,7 +465,7 @@ Plain Python, for example, took \PlainLines{} lines, hardly more than \mushin{},
 results after either edit, and records nothing about its runs.
 
 \paragraph{The closest tools.} pipefunc and xyzpy also turn a grid over a function into a labeled dataset, skip
-finished cells and go on after a failure, with nothing written by hand. None of this is new in \mushin{}. Nor is its script the
+finished cells and go on after a failure (pipefunc in the worker processes that it uses by default), with nothing written by hand. None of this is new in \mushin{}. Nor is its script the
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
 \JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. pipefunc can also connect many functions into a pipeline, and xyzpy plots its
 datasets. Unlike these three, \mushin{} noticed both edits, records the Git commit, and
@@ -479,15 +480,15 @@ the files that describe its solvers and objectives; our edits were in a module t
 lists the files that a cell depends on. They noticed both edits because we had listed \code{model.py}, and would have missed one or both if we had forgotten it.
 
 Two tools, mandala and checkpointer, noticed both without a list of files from us, as \mushin{} did. mandala, once told to, follows the functions that
-the user marks, and asks before it computes again. When an edit is undone it finds the old results, where \mushin{} computes them once more. checkpointer follows the functions that the cached one uses, and the values
-of variables too once told to. \mushin{} follows the project's imports. That is coarser: it needs no marks, and it
+the user marks, and asks before it computes again. checkpointer follows the functions that the cached one uses, and the values
+of variables too once told to. When an edit is undone, both find the old results, where \mushin{} computes them once more. \mushin{} follows the project's imports. That is coarser: it needs no marks, and it
 sometimes computes a cell that did not need it.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
 which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
 moments. After the kill, Snakemake had to be unlocked with a command before it went on. machinable, like \mushin{}, has statistical
-tests. No developer of another tool has checked its script. A
+tests, and so does MLflow, for evaluations of language models. No developer of another tool has checked its script. A
 file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says.
 
 We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} or SEML \citep{seml2023}, which need an account or a server, nor two
