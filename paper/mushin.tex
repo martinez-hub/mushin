@@ -442,13 +442,15 @@ Change & Must run & Ran \\
 \bottomrule
 \end{tabular}
 \caption{Cells that a resume ran after one change to a finished sweep of \EditCells{}
-cells, and how many had to run for the dataset to be right. In the last two rows the
-resumed dataset is stale.}
+cells, and how many had to run: those whose value in a fresh sweep of the changed project
+is new or differs. In the last two rows the resumed dataset is not that of the fresh sweep;
+in all others it is.}
 \label{tab:edits}
 \end{table}
 
 We took a small project (a driver script, a module it imports, and a module that one
-imports), ran a sweep of \EditCells{} cells to its end, made one change, and resumed.
+imports), ran a sweep of \EditCells{} cells to its end, made one change, and resumed. We
+then swept the changed project from scratch to learn what the resume should have returned.
 Table~\ref{tab:edits} lists what ran. An extended grid ran only the new cells, and a
 change to the code behind the results ran all of them, also when it was two imports away
 from the task. Most edits that cannot change a result ran nothing.

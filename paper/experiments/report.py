@@ -198,6 +198,9 @@ def problems() -> list[str]:
     found += [f"paper.bib's {key} is never cited" for key in entries - cited]
     # arXiv compiles a paper again later, and would then print that day's date.
     found += [f"mushin.tex holds {x}" for x in ("TODO", r"\today") if x in tex]
+    right = [r["right"] for r in load("edits")["changes"]]
+    if right != [True] * (len(right) - 2) + [False] * 2:
+        found.append("the caption of tab:edits says that the last two rows are stale")
     environments = {json.dumps(load(n)["environment"]) for n in MEASURED}
     if len(environments) != 1:
         found.append("the results come from several environments; measure again")
