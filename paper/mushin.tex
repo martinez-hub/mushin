@@ -394,9 +394,11 @@ nothing that finished is lost.
 
 \paragraph{A result counts only if its record vouches for it.} The record holds a digest of the file
 of results and a fingerprint of the settings and of the code. A file cut short by a
-full disk does not match its digest, and the cell is computed again. \label{sec:gap}Our tests for this report found a gap in version \MushinVersion{}. A resume first copies
-the finished cells to another folder, so that new cells cannot overwrite them. If it is killed there, and a cell then loses its record in both places, the next run
-takes the result unchecked, with a misleading warning. After an edit, an old value can so end up among the new ones. The repository has the correction, which no release has yet.
+full disk does not match its digest, and the cell is computed again. 
+Our tests for this report found a gap in version \MushinVersion{}. A resume first copies
+the finished cells aside, so that new cells cannot overwrite them. If it is killed, and a cell then loses its record in both places, the next run
+takes the result unchecked, with a warning that gives the wrong reason. After an edit, an old value can then stand among the new ones. The repository has the correction;
+no release has it yet.
 
 \paragraph{Results are placed by their values.} The dataset puts each result at the parameter values in
 its record, and not at the position at which it ran. Values can therefore be added to a grid
@@ -428,13 +430,14 @@ The tools were made for different purposes. pipefunc \citep{pipefunc}, xyzpy \ci
 run a function over a grid. joblib \citep{joblib}, checkpointer \citep{checkpointer}, exca \citep{exca} and mandala \citep{makelov2024mandala}
 save what functions return. Experimaestro \citep{piwowarski2020experimaestro}, MLXP \citep{arbel2024mlxp}, machinable
 \citep{machinable}, signac \citep{adorf2018signac} and benchopt \citep{moreau2022benchopt} organize experiments or
-benchmarks. Krum \citep{krum2026} is a library for learning that resists faulty or hostile participants, with an orchestrator that runs any function. redun \citep{redun}, Snakemake \citep{molder2025snakemake} and DVC \citep{kuprieiev2026dvc} run workflows, and DVC versions data too. MLflow
+benchmarks. Krum \citep{krum2026}, a library for robust distributed learning, has an orchestrator that runs any function. redun \citep{redun}, Snakemake \citep{molder2025snakemake} and DVC \citep{kuprieiev2026dvc} run workflows, and DVC versions data too. MLflow
 \citep{zaharia2018mlflow} and Sacred \citep{greff2017sacred} track runs. Hydra \citep{yadan2019hydra} and hydra-zen
 \citep{soklaski2022tools} configure and launch them. Optuna \citep{akiba2019optuna} and Ray Tune \citep{liaw2018tune}
 search for good settings.
 
 We chose these tests, and they ask for what \mushin{} is made for. For example, the study starts from a function and ends in a labeled dataset, which favors the tools that do the same.
 A test of search, dashboards or pipelines would rank the same tools differently.
+We left out Weights \& Biases Sweeps \citep{biewald2020wandb} and SEML \citep{seml2023}, which need an account or a server.
 
 \begin{table}[t]
 \centering
@@ -469,22 +472,21 @@ results after either edit, and records nothing about its runs.
 finished cells and go on after a failure (pipefunc in the worker processes that it uses by default). None of this is new in \mushin{}. Nor is its script the
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
 \JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. xsweep refuses new values on the axes of a grid that it has stored, so our script
-gives each seed a store of its own, which works because we knew that seeds would be added. pipefunc can also connect many functions into a pipeline, and xyzpy plots its
-datasets. Unlike these four, \mushin{} noticed both edits, records the Git commit, and
-compares the methods with statistical tests, which we did not find in them. Krum noticed both edits and records the commit too, and with it the version of
-every installed package, whose change makes it compute again. It stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
+gives each seed a store of its own, which works because we knew that seeds would be added. Unlike these four, \mushin{} noticed both edits, records the Git commit, and
+compares the methods with statistical tests, which we did not find in them. Krum does notice both edits and record the commit. It also records the version of
+every installed package, and computes again when one changes, which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
 
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools whose own skipping we used,
 \StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. Many say so in their
 documentation: in machinable it is for the user to decide when a result is stale, and in xsweep, exca and Experimaestro one raises a version
-number by hand. Experimaestro also warns of changes that are not committed. joblib and pipefunc compare the source of
+number by hand. joblib and pipefunc compare the source of
 the function itself: they noticed the edit in its body, but not the edit of a constant that it uses (pipefunc has a hook for comparing more). benchopt compares
 the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, signac and Ray Tune do not look at the code. In Snakemake, DVC and redun one
 lists the files that a cell depends on. They noticed both edits because we had listed \code{model.py}, and would have missed one or both if we had forgotten it.
 
 Three tools, mandala, checkpointer and Krum, noticed both without a list of files from us, as \mushin{} did. mandala, once told to, follows the functions that
 the user marks, and asks before it computes again. checkpointer follows the functions that the cached one uses, and the values
-of variables too once told to. Krum follows the names in the compiled function through all code that is not an installed package. When an edit is undone, all three find the old results, where \mushin{} computes them once more. \mushin{} follows the project's imports. That is coarser: it needs no marks, and it
+of variables too once told to. Krum follows them through all code outside the installed packages. When an edit is undone, all three find the old results, where \mushin{} computes them once more. \mushin{} follows the project's imports. That is coarser: it needs no marks, and it
 sometimes computes a cell that did not need it.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
@@ -493,8 +495,6 @@ which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kil
 moments. After the kill, Snakemake had to be unlocked with a command before it went on, and xsweep with an option. machinable, like \mushin{}, has statistical
 tests, and so does MLflow, for evaluations of language models. No developer of another tool has checked its script. A
 file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says.
-
-We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} or SEML \citep{seml2023}, which need an account or a server.
 
 \section{What it costs, and whether it recovers}
 \label{sec:evaluation}
@@ -514,7 +514,7 @@ at a random moment after a new cell had started, with \code{SIGKILL}, \CrashKill
 serially and half on two worker processes. In half of each we also truncated or deleted
 a file of one or two finished cells after every kill, wherever \mushin{} keeps a copy, \CrashDamaged{} times in all. Every sweep ended with exactly the dataset of an undisturbed run. Counted at every restart,
 \CrashKept{} finished cells were intact, and \CrashRerun{} was computed again. But \CrashReused{} of the damaged cells were not computed again either: they had lost their record, and \mushin{}
-reused their results unchecked, the gap described in Section~\ref{sec:design}. The values were right only because the function never changed. None of these sweeps ran on SLURM.
+reused their results unchecked, the gap of Section~\ref{sec:design}. The values were right only because the function never changed. None of these sweeps ran on SLURM.
 
 \paragraph{Edits.} We ran a small sweep, made one change to its project, ran it again, and compared the
 result with a sweep of the changed project from scratch. Of \EditKinds{} kinds of change, \EditStale{} made the old results wrong.
@@ -535,7 +535,8 @@ For tuning, use Optuna \citep{akiba2019optuna} or Ray Tune \citep{liaw2018tune}.
 \item \textbf{It is not a pipeline tool.} A project of many steps that exchange files is better described in Snakemake
 \citep{molder2025snakemake} or DVC \citep{kuprieiev2026dvc}, which also notice changed data files. pipefunc
 \citep{pipefunc} connects many functions.
-\item \textbf{It does not see everything a result depends on} (Section~\ref{sec:resume}).
+\item \textbf{It does not see everything a result depends on} (Section~\ref{sec:resume}), and version \MushinVersion{} can reuse a result whose
+record was lost after a killed resume (Section~\ref{sec:design}).
 \item \textbf{One folder per cell.} We have measured hundreds of cells, and not hundreds of thousands. For many short cells
 pipefunc, xyzpy \citep{xyzpy} and joblib cost far less (Section~\ref{sec:evaluation}).
 \item \textbf{GPU clusters are the least tested part.} Nothing has been run on GPU nodes since version 0.7.0, which is
@@ -566,6 +567,7 @@ An AI coding agent (Claude Code, by Anthropic) was used extensively, under the a
 direction, to write, review and test the software, to write and run the experiments of
 this report, and to draft its text. The author is responsible for all of its content.
 
+\renewcommand{\bibfont}{\small}
 \bibliographystyle{plainnat}
 \bibliography{paper}
 

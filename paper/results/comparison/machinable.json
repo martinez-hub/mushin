@@ -10,7 +10,7 @@
  },
  "lines": {
   "digits.py": 11,
-  "sweep.py": 9
+  "sweep.py": 8
  },
  "probes": {
   "fresh": {
@@ -18,7 +18,7 @@
    "cells computed": 12,
    "dataset right": true,
    "recorded": {
-    "git commit": ".machinable.sqlite",
+    "git commit": null,
     "scikit-learn version": null,
     "files that are not text": [
      ".sqlite"
