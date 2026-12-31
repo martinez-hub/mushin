@@ -3,6 +3,8 @@
 import enum
 import json
 import os
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -862,6 +864,131 @@ def test_a_rerun_with_changed_task_code_is_not_handed_the_old_checkpoint(tmp_pat
     assert seen == [None]
 
 
+# A sweep whose task trains in a module of its own: what it was handed goes to
+# a file beside the sweep, one line an attempt.
+_IMPORTED = """\
+import os, sys
+from pathlib import Path
+
+import mushin
+from recipe import LR
+
+ROOT = Path(__file__).parent
+
+
+@mushin.sweep
+def exp(x, mushin_resume=None):
+    last = mushin_resume.last_ckpt
+    with open(ROOT / "handed.txt", "a") as f:
+        print("nothing" if last is None else last.read_text(), file=f)
+    ckpt = mushin_resume.dir / "last.ckpt"
+    if last is None:
+        ckpt.write_text(f"LR={LR}")
+    end = os.environ["END"]
+    if end == "raises":
+        raise RuntimeError("fails after its checkpoint")
+    if end == "killed":
+        os._exit(1)
+    return dict(lr=float(ckpt.read_text().removeprefix("LR=")))
+
+
+if __name__ == "__main__":
+    jobs = {}
+    if os.environ["LAUNCHER"] != "basic":
+        jobs = dict(
+            launcher=os.environ["LAUNCHER"], launcher_config=dict(timeout_min=1)
+        )
+    ds = exp.run(x=mushin.multirun([1]), working_dir="s", resume=True, **jobs)
+    print("LR", ds["lr"].item())
+"""
+
+
+@pytest.mark.parametrize(
+    ("end", "launcher"),
+    [
+        ("completed", "basic"),
+        ("raises", "basic"),
+        ("killed", "basic"),
+        # The driver outlives the job, and records its end over the record the
+        # job left.
+        ("killed", "submitit_local"),
+    ],
+)
+def test_a_rerun_after_an_edit_to_an_imported_module_starts_fresh(
+    tmp_path, end, launcher
+):
+    """A cell run again after a module its task imports was edited is not
+    handed the checkpoint the old module wrote, however the attempt that
+    wrote it ended, and a warning names the module; one run again under the
+    same module is handed it.
+
+    Regression: 0.23.1: the cell was run again for the edit ("completed under
+    a different code the task reaches"), and handed the old checkpoint, so a
+    task that trains no further from a finished run's recorded the old
+    module's result as the new one's."""
+    (tmp_path / "exp.py").write_text(_IMPORTED)
+
+    def run(lr, end):
+        (tmp_path / "recipe.py").write_text(f"LR = {lr}\n")
+        return subprocess.run(
+            [sys.executable, "-B", "exp.py"],
+            cwd=tmp_path,
+            env={**os.environ, "END": end, "LAUNCHER": launcher},
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    handed = tmp_path / "handed.txt"
+    run(1.0, end)
+    # A completed cell is reused, and waiting for a killed job takes a while.
+    if end != "completed" and launcher == "basic":
+        run(1.0, end)
+        assert handed.read_text().splitlines() == ["nothing", "LR=1.0"]
+    handed.write_text("")
+    done = run(2.0, "completed")
+    assert handed.read_text().splitlines() == ["nothing"], done.stderr
+    assert "LR 2.0" in done.stdout
+    said = " ".join(done.stderr.split())
+    if launcher == "basic":  # a job's warnings are in its own log
+        assert "code the task reaches (recipe (file)) changed since" in said
+
+
+def test_a_job_that_recorded_nothing_keeps_the_code_of_the_checkpoints_there(
+    tmp_path,
+):
+    """An attempt's record keeps the entries of the one it replaces that its
+    own lacks, where that one's checkpoints go on: the next attempt compares
+    its code with all the code they were written under. A completed cell's
+    names its own attempt's code alone, which keys its cache entry."""
+    from mushin._resume import checkpoint_of_other_code
+
+    same = dict(config_hash="a", code_hash="c")
+
+    def code(**files):
+        return {"code": files}
+
+    _write(tmp_path, "running", run_id="r1", code_deps=code(a="1", b="1"), **same)
+    (tmp_path / "last.ckpt").write_text("own")
+    # Its driver could not import b.
+    _write(tmp_path, "failed", run_id="r2", code_deps=code(a="1", c="1"), **same)
+    joined = code(a="1", b="1", c="1")
+    assert read_cell_status(tmp_path)["code_deps"] == joined
+    # Nor say what the job ran.
+    _write(tmp_path, "failed", run_id="r3", code_deps=None, **same)
+    assert read_cell_status(tmp_path)["code_deps"] == joined
+    assert discover_last_ckpt(tmp_path).read_text() == "own"
+    now = code(a="1", b="2")
+    assert checkpoint_of_other_code(
+        tmp_path, {"x": 1}, "r4", code_deps=now, **same
+    ) == (tmp_path / "last.ckpt", ["b"])
+    _write(tmp_path, "running", run_id="r4", code_deps=now, **same)
+    assert discover_last_ckpt(tmp_path) is None
+    assert read_cell_status(tmp_path)["code_deps"] == now
+    _write(tmp_path, "completed", run_id="r4", code_deps=code(a="1"), **same)
+    assert read_cell_status(tmp_path)["code_deps"] == code(a="1")
+
+
 def test_a_rerun_under_the_same_config_is_handed_its_checkpoint(tmp_path):
     import warnings
 
@@ -899,7 +1026,7 @@ def test_a_record_without_a_fingerprint_hands_its_checkpoint(tmp_path):
     assert seen == [None, "lr=0.1"]
 
 
-def _write(d, status, *, run_id, config_hash, code_hash="c"):
+def _write(d, status, *, run_id, config_hash, code_hash="c", code_deps=None):
     write_cell_status(
         d,
         status=status,
@@ -907,6 +1034,7 @@ def _write(d, status, *, run_id, config_hash, code_hash="c"):
         attempt=1,
         config_hash=config_hash,
         code_hash=code_hash,
+        code_deps=code_deps,
         run_id=run_id,
     )
 

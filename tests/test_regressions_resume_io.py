@@ -782,7 +782,8 @@ def test_an_attempt_past_a_floats_range_degrades_too(tmp_path, exponent, sign):
 # The checkpoint a cell is handed (#390, #399).
 
 _COMBOS = ({"x": 1}, {"x": 2}, {"x": 3})
-_FINGERPRINTS = (("a", "c"), ("b", "c"), ("a", "d"))
+# A run's config, task code and the project code its task reaches.
+_FINGERPRINTS = (("a", "c", "m"), ("b", "c", "m"), ("a", "d", "m"), ("a", "c", "n"))
 _CKPTS = ("last.ckpt", "epoch=1.ckpt", "epoch=2.ckpt")
 
 _attempts = st.tuples(
@@ -790,7 +791,7 @@ _attempts = st.tuples(
     st.sampled_from([None, *_CKPTS]),  # the checkpoint it writes, if any
     st.sampled_from(["completed", "failed"]),
 )
-# Runs, each under one config and task code (a fingerprint), each running a
+# Runs, each under one config and code (a fingerprint), each running a
 # few attempts of cells that share one directory, as cells of sweeps over
 # other grids in one working_dir do.
 _runs = st.lists(
@@ -810,11 +811,12 @@ class _Dir:
         self.now = 1_600_000_000 * 10**9
 
     def writer(self, run: int, fingerprint: tuple):
-        config_hash, code_hash = fingerprint
+        config_hash, code_hash, module = fingerprint
         return functools.partial(
             write_cell_status,
             config_hash=config_hash,
             code_hash=code_hash,
+            code_deps={"code": {"module (file)": module}},
             run_id=f"run{run}",
         )
 
@@ -863,16 +865,21 @@ class _Dir:
 @example(  # ... and after a task-code change (#399)
     runs=[(0, [(0, "epoch=1.ckpt", "failed")]), (2, [(0, None, "failed")])]
 )
+@example(  # ... and after an edit to a module the task imports
+    runs=[(0, [(0, "last.ckpt", "completed")]), (3, [(0, None, "completed")])]
+)
+@example(runs=[(0, [(0, "last.ckpt", "failed")]), (3, [(0, None, "failed")])])
 def test_a_cell_is_handed_only_its_own_checkpoint_under_its_fingerprint(tmp_path, runs):
-    """Over any sequence of runs, each under one config and task code, whose
-    attempts of several cells share one directory, every checkpoint handed
-    to an attempt was written by an attempt of the same cell under the same
-    config and task code.
+    """Over any sequence of runs, each under one config, task code and project
+    code, whose attempts of several cells share one directory, every
+    checkpoint handed to an attempt was written by an attempt of the same
+    cell under the same three.
 
     Regression: 0.20.0 (8bd7aa6, #390): a cell in a directory another cell
     used was handed that cell's checkpoint once its own record replaced the
     other's. Regression: 0.20.0 (3ebf6c7, #399): a re-run under a changed
-    config or task code was handed the checkpoint of the old one."""
+    config or task code was handed the checkpoint of the old one. Regression:
+    0.23.1: so was one after an edit to a module the task imports."""
     d = _Dir(_fresh(tmp_path))
     for run, (fp, attempts) in enumerate(runs):
         for cell, ckpt, status in attempts:
@@ -942,16 +949,16 @@ def test_a_skipped_run_changes_no_checkpoint_handed_on(
     of a format, so it read as the record of a run whose config had none,
     and the next run trained from scratch where a resume over the record
     itself was handed its checkpoint."""
-    config_hash, code_hash = _FINGERPRINTS[fp]
+    config_hash, code_hash, module = _FINGERPRINTS[fp]
     if left == "unfingerprinted":
         config_hash = None
 
     def leave(d):
-        d.attempt(0, (config_hash, code_hash), 0, "last.ckpt", "failed")
+        d.attempt(0, (config_hash, code_hash, module), 0, "last.ckpt", "failed")
         if left.startswith("legacy"):
             status = d.path / STATUS_FILE
             record = json.loads(status.read_text())
-            dropped = ("format", "code_hash")
+            dropped = ("format", "code_hash", "code_deps")
             if left == "legacy":
                 dropped += ("config_hash",)
             for key in dropped:

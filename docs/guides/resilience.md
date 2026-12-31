@@ -438,7 +438,7 @@ class Train(MultiRunMetricsWorkflow):
         # mushin_resume.dir       -> this cell's directory (write your checkpoint here)
         # mushin_resume.is_resume -> True when a prior attempt of THIS cell ran here
         # mushin_resume.last_ckpt -> newest checkpoint in dir written under this
-        #                            config and task code, or None
+        #                            config and code, or None
         ckpt = mushin_resume.last_ckpt  # None on a first attempt, or a changed config
         # Lightning: save last.ckpt at the top of the cell's directory
         trainer = Trainer(
@@ -459,18 +459,23 @@ directories earlier cells used, and a cell there can be handed an earlier
 cell's checkpoint: run another grid in a new `working_dir`. Tasks that don't
 declare `mushin_resume` are unaffected.
 
-A checkpoint goes only to an attempt under the config and task code that wrote
-it. When either has changed since, `last_ckpt` is None and the cell trains from
-scratch, though `is_resume` is still True. So does a later run that cannot show
+A checkpoint goes only to an attempt under the config, the task code and the
+project code (the modules the task imports, as for a reused result) that wrote
+it. When one of them has changed since, `last_ckpt` is None and the cell trains
+from scratch, though `is_resume` is still True (when it is only a module the
+task imports, a warning names it). The same goes for a later run that cannot show
 they are the same: one whose config has no fingerprint (it holds a value mushin
 cannot compare, or cannot be resolved) or whose task has no source where the
 earlier run's had, and one after a run that had no such fingerprint where it
 has one, with a warning saying why. A requeued attempt of the same
 run is still handed its checkpoint. A task with no source in either run is
 handed it, as its completed cells are reused: a resume does not see an edit to
-such a task. To continue from the old checkpoint
-on purpose (a raised `max_epochs`, say), load it from `mushin_resume.dir`
-yourself before the task writes its own there.
+such a task. An attempt that did not complete under mushin 0.23.1 or earlier
+recorded no project code, so its checkpoint is handed on without that check.
+
+To continue from the old checkpoint on purpose (a raised `max_epochs`, or a fix
+to an imported module that leaves the training as it was), load it from
+`mushin_resume.dir` yourself before the task writes its own there.
 
 ## Provenance
 
