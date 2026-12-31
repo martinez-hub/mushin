@@ -251,14 +251,18 @@ code that the function uses, whether in the same file or in files imported direc
 do not; in an imported file nearly any other edit does, even to a function that the experiment never calls. The rule therefore
 sometimes computes a cell that did not need it.
 
-It has blind spots, which a user should know:
-it does not see a changed \emph{data file}, a new version of an \emph{installed package}, a module loaded with
-\code{importlib}, or a program that the function starts. It compares code and not the values of variables, so it also misses an
-\emph{environment variable} or a \emph{command-line option} with a new value, a later line that changes a setting, such as
-\mbox{\code{CONFIG["lr"] = 0.1}}, and in a notebook a new value of any variable. What the results depend on is best passed to \code{run}
-as an argument, which is compared. In the program's own file \mushin{} follows only what the function names. It therefore misses a module that is
-imported only for its effect, such as one that registers models, and a function that is looked up by its name. It is safer to keep the function in a file of its own: that file
-is compared, with every project file that it imports. After moving a function there, sweep in a new folder. Otherwise, sweep in a new folder after such a change.
+It has blind spots, which a user should know. After any of these changes, sweep in a new folder:
+\begin{itemize}
+\item \textbf{Things it does not look at}: a \emph{data file}, a new version of an \emph{installed package}, a module loaded with
+\code{importlib}, a program that the function starts.
+\item \textbf{Values.} It compares code and not the values of variables. So it misses a new value of an
+\emph{environment variable} or a \emph{command-line option}, a later line that changes a setting, such as
+\mbox{\code{CONFIG["lr"] = 0.1}}, and in a notebook a new value of any variable. Pass what the results depend on to \code{run}
+as an argument, which is compared.
+\item \textbf{Code that the function does not name.} In the program's own file \mushin{} follows only the names that the function uses, directly or through others. So it misses a module
+imported only for its effect, such as one that registers models, and a function looked up by its name. A function that has been in a file of its own
+from the start avoids this: that file is compared, with every project file that it imports.
+\end{itemize}
 
 A cell that raises an error does not stop the others. When they are done, \code{run}
 raises the error, and the next run computes only what is missing, or every cell if the function had to be corrected. With
