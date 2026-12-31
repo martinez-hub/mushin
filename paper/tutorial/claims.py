@@ -347,7 +347,7 @@ if __name__ == "__main__":
 
 
 def checkpoint(p):
-    """mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, unless the grid, its settings or its code changed"""
+    """mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, not one in a subfolder and also without resume=True, unless the grid, its settings or its code changed"""
     (p.dir / "study.py").write_text(CHECKPOINT)
 
     def found(lr="1", **env):
@@ -365,6 +365,16 @@ def checkpoint(p):
     (p.dir / "out" / "0" / "last.ckpt").write_text("")
     assert found("2", FAIL="1") == "last.ckpt"  # though epoch2.ckpt is newer
     assert found("2") == "last.ckpt"
+    # Without resume=True too, and never from a subfolder.
+    p.edit("study.py", "resume=True", "resume=False")
+    assert found("2") == "last.ckpt"
+    p.edit("study.py", "resume=False", "resume=True")
+    (p.dir / "out" / "0" / "checkpoints").mkdir()
+    for file in (p.dir / "out" / "0").glob("*.ckpt"):
+        file.rename(file.parent / "checkpoints" / file.name)
+    p.edit("study.py", "resume=True", "resume=False")
+    assert found("2") == "None"
+    p.edit("study.py", "resume=False", "resume=True")
     # In a grid that has grown the cell has another folder.
     p.edit("study.py", "multirun([1])", "multirun([0, 1])")
     _, out, err, _ = p.python("study.py", "3", FAIL="1")
@@ -432,6 +442,7 @@ def check_columns():
     table = compare_methods(ds)
     assert np.allclose(table["p_value"], raw) and np.allclose(table["p_corrected"], holm), table
     assert np.allclose(table["mean_diff"], [d.mean() for d in diffs]), table
+    assert np.allclose(table["effect_size"], [d.mean() / d.std(ddof=1) for d in diffs]), table
     paired = compare_methods(ds, test="ttest_rel")
     assert np.allclose(paired["effect_size"], [d.mean() / d.std(ddof=1) for d in diffs]), paired
 
@@ -504,7 +515,48 @@ def one_run(p):
     p.edit(*SLEEPS)
     with under_way(p):
         code, _, err, count = p.python("study.py")
-        assert (code, count) == (1, 0), err
+        assert (code, count) == (1, 0) and "another driver is running" in err, err
+
+
+def for_its_effect(p):
+    """in the program's own file a module imported only for its effect and a function looked up by its name are not seen; with the function in an imported file they are, but in cells from before it was moved there"""
+    study = """
+import mushin
+import models
+from registry import MODELS
+
+def train_b(x):
+    return x
+
+@mushin.sweep
+def study(x):
+    open(__import__("os").environ["CELLS"], "a").write("cell\\n")
+    return dict(a=MODELS["a"](x), b=globals()["train_" + "b"](x))
+"""
+    run = """
+if __name__ == "__main__":
+    study.run(x=mushin.multirun([1, 2]), working_dir="out", resume=True)
+"""
+    (p.dir / "registry.py").write_text("MODELS = {}\n")
+    models = "from registry import MODELS\n\nMODELS['a'] = lambda x: 1 * x\n"
+    (p.dir / "models.py").write_text(models)
+    (p.dir / "study.py").write_text(study + run)
+    assert p.cells() == 2
+    p.edit("models.py", "1 * x", "2 * x")
+    p.edit("study.py", "    return x\n", "    return x + 1\n")
+    assert p.cells() == 0
+    (p.dir / "task.py").write_text(study)
+    (p.dir / "study.py").write_text("import mushin\nfrom task import study\n" + run)
+    assert p.cells() == 0
+    p.edit("models.py", "2 * x", "1 * x")
+    assert p.cells() == 0
+    p.edit("models.py", "1 * x", "2 * x")
+    p.edit("study.py", '"out"', '"new"')
+    assert p.cells() == 2
+    p.edit("models.py", "2 * x", "3 * x")
+    assert p.cells() == 2
+    p.edit("task.py", "    return x\n", "    return x + 1\n")
+    assert p.cells() == 2
 
 
 def killed_running(p):
@@ -593,6 +645,7 @@ CLAIMS = [
     *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
     collect_first,
     *(record_lost, own_comment, fixed_values, killed_running),
+    for_its_effect,
 ]
 
 
