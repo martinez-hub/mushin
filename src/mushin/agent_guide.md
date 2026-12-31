@@ -198,9 +198,11 @@ rules:
   (`def task(x, factor=scale)`), a function among them by its own code,
   defaults and closure). In the driver
   script, only what the task's definition can
-  reach by name counts, not the `run(...)` call, top-level
+  reach by name counts, and a project module the script imports and never
+  names (it registers the models, say), not the `run(...)` call, top-level
   calls, `print` calls or what only they read, so extending the grid is not
-  an edit. In a notebook, the functions and classes its cells define that
+  an edit. Renaming the file is not one either; moving the task to another
+  file re-runs the cells. In a notebook, the functions and classes its cells define that
   the task reaches by name, or that an annotation of that code names (a
   string one too; not through a type alias such as `Opt = Optional[Helper]`),
   count, by their definitions, as the kernel holds

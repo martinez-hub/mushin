@@ -674,6 +674,12 @@ def test_resume_reuses_legacy_sidecars_without_project_code(project):
     assert float(ds["v"].sel(a=2)) == 20.0  # reused, as before the field
 
 
+def _as_stored(record):
+    """A record as a cell's sidecar holds it: not where the task is defined,
+    which only the run's own comparisons read."""
+    return {k: record[k] for k in ("python", "code")}
+
+
 def test_a_reused_cell_keeps_its_record_when_this_run_has_none(project, monkeypatch):
     """When the project code cannot be fingerprinted this run, a reused cell's
     sidecar keeps the record it had, so the next resume still compares."""
@@ -682,7 +688,7 @@ def test_a_reused_cell_keeps_its_record_when_this_run_has_none(project, monkeypa
     root, exp = project
     wd = root / "sweep"
     exp.W().run(a=multirun([1, 2]), working_dir=str(wd))
-    recorded = project_fingerprints(exp.W.task)
+    recorded = _as_stored(project_fingerprints(exp.W.task))
     monkeypatch.setattr(r, "project_fingerprints", lambda *a, **k: None)
     _resume(exp, str(wd))
     for status in wd.rglob(STATUS_FILE):
@@ -4414,8 +4420,8 @@ def test_sidecar_records_the_project_code(project):
     wd = root / "sweep"
     exp.W().run(a=multirun([1]), working_dir=str(wd))
     (status,) = wd.rglob(STATUS_FILE)
-    assert json.loads(status.read_text())["code_deps"] == project_fingerprints(
-        exp.W.task
+    assert json.loads(status.read_text())["code_deps"] == _as_stored(
+        project_fingerprints(exp.W.task)
     )
 
 
@@ -4425,7 +4431,7 @@ def test_a_cache_hit_and_a_resume_reuse_record_the_code(project):
     root, exp = project
     cache = root / "cache"
     first, second = root / "first", root / "second"
-    recorded = project_fingerprints(exp.W.task)
+    recorded = _as_stored(project_fingerprints(exp.W.task))
 
     def record_of(wd):
         (status,) = wd.rglob(STATUS_FILE)

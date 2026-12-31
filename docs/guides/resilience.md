@@ -243,7 +243,15 @@ file. An edit anywhere in such a file counts; a comment, a docstring or
 formatting does not. In the driver script, only what the task's definition
 can reach by name counts (its helpers and constants), not the `run(...)`
 call, other top-level calls, `print` calls or what only they read, so
-extending the grid and resuming reuses the completed cells. The task
+extending the grid and resuming reuses the completed cells. A project module
+that the driver script imports and never names again counts too, whether the
+script defines the task or imports it: such an import is there for what it
+does (`import my_models`, which registers the models). A
+renamed file, or one run as a script and later imported, is still compared:
+unchanged, its cells are reused; edited, they run again, as they do once the
+task has moved to another file, a notebook to a module included. (`cache_dir=`
+keys on the files' names too, so there a renamed file's cells are computed
+again.) The task
 function's own source is compared as text, so a comment inside its body is an
 edit. So are the arguments a `functools.partial` task binds: change one and
 its cells run again (a value mushin cannot compare faithfully, such as an

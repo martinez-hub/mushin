@@ -231,6 +231,11 @@ def write_cell_status(
     if status != "completed" and _hands_on(prior, combo, *ours, status=status):
         code_deps = joined_project_records(prior.get("code_deps"), code_deps)
     if code_deps is not None:
+        # Not where this run's task is defined, which only this run's
+        # comparisons read (`_record`). A damaged record can hand on one that
+        # is no dict.
+        if isinstance(code_deps, dict):
+            code_deps = {k: v for k, v in code_deps.items() if k != "roots"}
         payload["code_deps"] = code_deps
     _atomic_write_json(Path(cell_dir) / STATUS_FILE, payload)
 
@@ -2084,6 +2089,67 @@ def _warn_unrecorded_modules(failed: list[tuple[str, BaseException]]) -> None:
 _OWN_TYPE_PARAMS_RESOLVE = sys.version_info >= (3, 12, 5)
 
 
+def _imports_for_effect(tree) -> list:
+    """The import statements of a script, at any depth, of project modules
+    whose names nothing in the script reads. ``import pkg.models`` binds
+    ``pkg``: it is read where ``pkg.models`` is spelled, or ``pkg`` alone."""
+    import ast
+
+    def spelled(node) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            value = spelled(node.value)
+            return value and f"{value}.{node.attr}"
+        return None
+
+    imports: list = []
+    read: set[str] = set()
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(node)
+        elif isinstance(node, ast.If) and spelled(node.test) in (
+            "TYPE_CHECKING",
+            "typing.TYPE_CHECKING",
+        ):
+            pending += node.orelse
+            continue
+        elif (name := spelled(node)) is not None:
+            if not isinstance(node.ctx, ast.Store):
+                read.add(name)
+            continue
+        pending += ast.iter_child_nodes(node)
+
+    def reads(name: str) -> bool:
+        return any(f"{r}.".startswith(f"{name}.") for r in read) or any(
+            f"{name}.".startswith(f"{r}.") for r in read
+        )
+
+    found = []
+    for node in imports:
+        if isinstance(node, ast.Import):
+            aliases = [
+                alias
+                for alias in node.names
+                if not reads(alias.asname or alias.name)
+                and _project_file_of(alias.name) is not None
+            ]
+            if len(aliases) == len(node.names):
+                found.append(node)
+            elif aliases:
+                found.append(ast.copy_location(ast.Import(names=aliases), node))
+        elif (
+            node.module != "__future__"
+            and not any(a.name == "*" or reads(a.asname or a.name) for a in node.names)
+            # A relative import is of the script's own package.
+            and (node.level or _project_file_of(node.module) is not None)
+        ):
+            found.append(node)
+    return found
+
+
 def _script_digest(path: Path, roots: frozenset[str]):
     """``(digest, imports)`` for a driver script whose top-level names
     ``roots`` define the task (the class or function holding it,
@@ -2106,7 +2172,11 @@ def _script_digest(path: Path, roots: frozenset[str]):
     code reads (``@register`` defined in the script, or an alias of it,
     writing the ``MODELS`` the task reads)
     or comes from a project module; not one whose decorators are foreign
-    (``@click.command()``, ``@hydra.main``, ``@dataclass``). A ``__future__``
+    (``@click.command()``, ``@hydra.main``, ``@dataclass``). So does the
+    import of a project module whose name nothing in the script reads,
+    wherever it stands: it is there for what the import does (it registers
+    the models), and an unused import costs a recompute too many. Not one
+    under ``if TYPE_CHECKING:``, which never runs. A ``__future__``
     import always counts. A main block's body and its ``else`` (which runs
     where the script is imported, as in a spawn child) both count, the
     ``else`` marked as such. A name is bound by the statements
@@ -3466,6 +3536,8 @@ def _script_digest(path: Path, roots: frozenset[str]):
             read_code |= reads(n)
             typed |= hints(n)[1]
         pending = [(n, names) for n, names in pending if id(n) not in added]
+    counted = {id(sub) for n in kept for sub in ast.walk(n)}
+    kept += [n for n in _imports_for_effect(tree) if id(n) not in counted]
     kept.sort(key=lambda node: node.lineno)
 
     body = []
@@ -3624,6 +3696,10 @@ def _lazy_import_name(proxy) -> str | None:
 NOTEBOOK_ENTRIES = "<notebook>"
 NOTEBOOK_MODULES = "<notebook modules>"
 NOTEBOOK_LATER_MODULES = "<notebook later modules>"
+
+#: The key, there too, of the project modules that a driver script which
+#: defines no root imports for their effect (`_driver_modules`).
+DRIVER_MODULES = "<driver modules>"
 
 #: IPython's own names in a kernel's namespace (its input and output history
 #: and helpers): they change with every cell and are never the task's code.
@@ -6181,13 +6257,15 @@ def _root_entries(
     scripts: dict,
     depth: int = 0,
     notebooks: dict | None = None,
+    own: dict | None = None,
 ):
     """Add what a root gives: the project modules to follow to ``seeds``, and, for a root defined in a
     driver script, its top-level name and itself to ``scripts[file] =
     (namespace, names, objects)``; for one defined where there is no file (a
     notebook), itself to ``notebooks[id(namespace)] = (namespace, [(name,
     root)])``. A partial's bound functions and classes, and a bound method's
-    function and class, are roots too."""
+    function and class, are roots too. ``own``, when given, gets where each
+    root is defined, by the key of its entry (`_moved_code`)."""
     import sys
     import types
 
@@ -6198,12 +6276,14 @@ def _root_entries(
             if depth < 2:
                 bound = [*layer.args, *(layer.keywords or {}).values()]
                 for value in _bound_callables(bound):
-                    _root_entries(value, code, seeds, scripts, depth + 1, notebooks)
+                    _root_entries(
+                        value, code, seeds, scripts, depth + 1, notebooks, own
+                    )
             continue
         if type(layer) is types.MethodType:
             if depth < 2:
                 _root_entries(
-                    layer.__func__, code, seeds, scripts, depth + 1, notebooks
+                    layer.__func__, code, seeds, scripts, depth + 1, notebooks, own
                 )
             # A class method is bound to its class (whose type is a metaclass).
             owner = layer.__self__
@@ -6229,6 +6309,10 @@ def _root_entries(
                 _, names, objects = scripts.setdefault(file, (namespace, set(), []))
                 names |= tops
                 objects.append(identity)
+                stem, package = Path(file).stem, namespace.get("__package__")
+                key = f"{stem} (script)"
+                module = f"{package}.{stem}" if isinstance(package, str) else ""
+                _add_own(own, key, file, module.strip(".") or stem, tops)
         elif not isinstance(file, str):
             seeds.extend(_namespace_modules(namespace))  # a notebook
             if notebooks is not None:
@@ -6236,8 +6320,19 @@ def _root_entries(
                 key = identity.__qualname__.removesuffix(".__mushin_task__")
                 _, held = notebooks.setdefault(id(namespace), (namespace, []))
                 held.append((key, identity))
+                _add_own(own, f"{key} (notebook)", None, None, ())
         elif not _is_foreign_module(name, file):
             seeds.append(name)
+            _add_own(own, f"{name} (file)", file, name, tops)
+
+
+def _add_own(own: dict | None, key: str, file, module, tops) -> None:
+    """Note in ``own`` (when given) that a root's entry is ``key``: the file
+    that defines it, the name that file has as a module, and the top-level
+    names in it that the roots start from."""
+    if own is not None:
+        held = own.setdefault(key, {"file": file, "module": module, "names": []})
+        held["names"] = sorted({*held["names"], *tops})
 
 
 def _script_entry(file: str, namespace: dict, names, objects) -> tuple[str, list]:
@@ -6251,12 +6346,35 @@ def _script_entry(file: str, namespace: dict, names, objects) -> tuple[str, list
     return digest, imports
 
 
+def _driver_modules() -> list[str]:
+    """The project modules that this process's ``__main__`` script imports for
+    their effect (`_imports_for_effect`). For a script that defines no root (it
+    imports the task): one that does counts them in its digest."""
+    import ast
+    import sys
+
+    namespace = _module_attr(sys.modules.get("__main__"), "__dict__") or {}
+    file, package = namespace.get("__file__"), namespace.get("__package__")
+    if (
+        not isinstance(file, str)
+        or not file.endswith(".py")
+        or _foreign_by_path(file, "__main__")
+    ):
+        return []
+    tree = ast.parse(Path(file).read_bytes())
+    pairs = _import_pairs(ast.Module(body=_imports_for_effect(tree), type_ignores=[]))
+    package = package if isinstance(package, str) else None
+    return _resolved(pairs, "__main__", False, package=package)
+
+
 def driver_script_entries(roots) -> dict:
     """The entries of the driver scripts the roots are defined in, taken in
     the driver when a run starts: ``{file: (digest, imports, package)}``, and
     for roots defined in a notebook ``{NOTEBOOK_ENTRIES: {key: digest},
     NOTEBOOK_MODULES: [module, ...], NOTEBOOK_LATER_MODULES: [module, ...]}``
-    (``_notebook_record``; no script path can be those keys). A
+    (``_notebook_record``; no script path can be those keys), and where the
+    driver script defines none of them ``{DRIVER_MODULES: [module, ...]}``
+    (``_driver_modules``). A
     parallel worker runs the driver's pickled script functions, so the
     driver's view of the script is the one that runs; the runner ships these
     to every cell, so an edit to the script while the sweep runs is not
@@ -6294,6 +6412,8 @@ def driver_script_entries(roots) -> dict:
                 out[NOTEBOOK_MODULES],
                 out[NOTEBOOK_LATER_MODULES],
             ) = _notebook_record(notebooks)
+        if not scripts and (modules := _driver_modules()):
+            out[DRIVER_MODULES] = modules
         return out
     except Exception as error:  # noqa: BLE001 - each cell takes its own, as warned here
         warn_best_effort(
@@ -6407,9 +6527,10 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
     seeds: list[str] = []
     scripts: dict = {}
     notebooks: dict = {}
+    own: dict = {}
     for root in roots:
         if root is not None:
-            _root_entries(root, code, seeds, scripts, notebooks=notebooks)
+            _root_entries(root, code, seeds, scripts, notebooks=notebooks, own=own)
     for target in targets:
         _target_entries(target, seeds, scripts)
     _script_entries(scripts, code, seeds, scripts_given or {})
@@ -6430,6 +6551,8 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
         seeds[:0] = modules
     else:
         later = []
+    driver = (scripts_given or {}).get(DRIVER_MODULES)
+    seeds += driver if type(driver) is list else []
     # Two passes: the first is main's seeds in main's order, so it keeps what
     # main's record kept; the second, with what is left of the bound, what
     # only this record reads (the notebook's later modules).
@@ -6455,12 +6578,20 @@ def _record(roots, targets=(), scripts_given=None) -> dict:
             "that point may go unnoticed; use a fresh working_dir after editing one.",
             stacklevel=3,
         )
-    return {"python": f"{sys.version_info[0]}.{sys.version_info[1]}", "code": code}
+    return {
+        "python": f"{sys.version_info[0]}.{sys.version_info[1]}",
+        "code": code,
+        # For `changed_project_code` in this run; no cell's file keeps it
+        # (`write_cell_status`).
+        "roots": {key: where for key, where in own.items() if key in code},
+    }
 
 
 def project_fingerprints(fn, *more, scripts=None) -> dict | None:
     """What the project code a task can run looks like now, as recorded in
-    each cell's status sidecar: ``{"python": "3.11", "code": {key: hash}}``.
+    each cell's status sidecar: ``{"python": "3.11", "code": {key: hash}}``,
+    and ``roots``, which the sidecar does not keep: where the task is defined,
+    for `changed_project_code`.
 
     Every project file the task's module imports, directly or through other
     project files, at any depth (imports inside functions included), and the
@@ -6572,7 +6703,7 @@ def cell_project_record(token: str, roots, with_body, cfg, scripts=None):
                 _TARGET_RECORDS.pop(next(iter(_TARGET_RECORDS)))
             _TARGET_RECORDS[(token, target)] = entries
         code.update(entries)
-    return {"python": base["python"], "code": code}
+    return {**base, "code": code}
 
 
 #: The ``_target_`` strings `cell_project_record` warned it could not
@@ -6625,10 +6756,77 @@ def joined_project_records(prior, current):
     return {**current, "code": {**prior["code"], **current["code"]}}
 
 
+def _forms(key: str, digest: str, where) -> dict[str, str]:
+    """The entries the file of root entry ``key`` gives as the driver script
+    and as a module, by the keys they have. Empty when the file no longer
+    gives ``digest``, the entry the run took (it was edited since), and for a
+    root with no file (a notebook)."""
+    try:
+        path, module = Path(where["file"]), where["module"]
+        forms = {
+            f"{path.stem} (script)": _script_digest(path, frozenset(where["names"]))[0],
+            f"{module} (file)": _parsed(path)[0],
+        }
+    except Exception:  # noqa: BLE001 - not comparable under another name, so the cell runs
+        return {}
+    return forms if forms.get(key) == digest else {}
+
+
+def _moved_code(prior: dict, code: dict, roots) -> list[str]:
+    """The entries of ``code`` that ``prior`` holds under no name they can be
+    compared by, where the code that runs has moved since: an entry names its
+    file, so once a file has a new name none of it is compared on the keys two
+    records share, neither what was edited with the move nor any later edit.
+
+    - The file a root (the task, ``pre_task``) is defined in, that ``prior``
+      does not name. The same file run as a script and imported gives two
+      keys and two digests, so it is compared by the other one where
+      ``prior`` has that. Under neither name it was renamed, or the root was
+      moved to it, and it is unchanged if ``prior`` holds its digest as
+      either.
+    - Then also the files the root's file reaches: a package's files name
+      each other by relative imports, so none is edited when the package gets
+      a new name. One ``prior`` does not name is unchanged if a file that is
+      gone had its digest. With none gone it is one more file, not a renamed
+      one.
+    - A ``_target_`` in the driver script (``run:Net (script)``), which the
+      config names without the script's name: compared with the one of the
+      same name that is gone."""
+    # What a damaged record holds in place of a digest matches none.
+    prior = {k: digest for k, digest in prior.items() if isinstance(digest, str)}
+    moved = [key for key in roots if key in code and key not in prior]
+    changed: list[str] = []
+    renamed: set[str] = set()  # the digests of the roots' files, by either name
+    for key in moved:
+        forms = _forms(key, code[key], roots[key])
+        known = [k for k in forms if k in prior]
+        if known:
+            if any(prior[k] != forms[k] for k in known):
+                changed.append(key)
+            continue
+        renamed.update(forms.values() or {code[key]})
+        if not {code[key], *forms.values()} & set(prior.values()):
+            changed.append(f"{key}, which the cell's record does not name")
+    new = [k for k in code if k not in prior and k not in roots]
+    gone = {k: digest for k, digest in prior.items() if k not in code}
+    if renamed:
+        files = {digest for digest in gone.values() if digest not in renamed}
+        changed += [
+            k for k in new if files and k.endswith(" (file)") and code[k] not in files
+        ]
+    for k in new:
+        script, colon, name = k.partition(":")
+        same = [d for g, d in gone.items() if colon and g.partition(":")[2] == name]
+        if same and code[k] not in same:
+            changed.append(k)
+    return changed
+
+
 def changed_project_code(prior, current) -> list[str] | None:
     """The keys whose hashes differ between two ``project_fingerprints``
     records, compared on the keys both have (a key one run has and the other
-    lacks is not an edit: a module imported lazily in one process only). File
+    lacks is not an edit: a module imported lazily in one process only), and
+    what of ``current`` moved to a file of another name (`_moved_code`). File
     digests read alike on every supported Python (syntax trees, not
     bytecode), so records from two versions compare too; one that mushin
     0.22.1 or earlier took on Python 3.12.0 to 3.12.4, of a file holding an
@@ -6648,7 +6846,9 @@ def changed_project_code(prior, current) -> list[str] | None:
     a, b = prior.get("code"), current.get("code")
     if not isinstance(a, dict) or not isinstance(b, dict):
         return None
-    return sorted(k for k in a.keys() & b.keys() if a[k] != b[k])
+    roots = current.get("roots")
+    moved = _moved_code(a, b, roots if isinstance(roots, dict) else {})
+    return sorted({*(k for k in a.keys() & b.keys() if a[k] != b[k]), *moved})
 
 
 def same_cell(record_combo: Any, combo: Any) -> bool:
