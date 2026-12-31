@@ -1,0 +1,12 @@
+stages:
+  train:
+    matrix:
+      method: [logistic, forest]
+      n_train: [100, 400]
+      seed: [0, 1, 2]
+    cmd: python train.py ${item.method} ${item.n_train} ${item.seed} results/${key}.json
+    deps:
+      - train.py
+      - model.py
+    metrics:
+      - results/${key}.json

@@ -19,10 +19,11 @@ from pathlib import Path
 
 PAPER = Path(__file__).resolve().parent.parent
 OUT = PAPER / "numbers.tex"
-#: The results measured with an installed mushin, which must share one environment:
-#: the paper states it once for all of them. The model's check reads the
-#: specification, not the package.
-MEASURED = ("overhead", "crash", "edits", "calibration", "digits")
+#: What was measured with an installed mushin, which must share one environment:
+#: the report states it once for all of them.
+MEASURED = ("overhead", "crash", "edits", "tutorial", "claims")
+#: The changes of results/edits.json that the text names as not noticed.
+BLIND_SPOTS = ["a module loaded with \\code{importlib}", "a data file the task reads"]
 
 
 def load(name: str) -> dict:
@@ -38,140 +39,121 @@ def word(n: int) -> str:
     return small[n] if n < len(small) else str(n)
 
 
-def percent(rate: dict | float) -> str:
-    return f"{100 * (rate['rate'] if isinstance(rate, dict) else rate):.1f}"
+def compared() -> list[dict]:
+    """Each tool's results, with what its tool.json declares, mushin first and
+    then by the lines its script took."""
+    tools = []
+    for path in sorted((PAPER / "results" / "comparison").glob("*.json")):
+        tool = json.loads(path.read_text(encoding="utf-8"))
+        declared = PAPER / "comparison" / "tools" / path.stem / "tool.json"
+        tool["id"] = path.stem
+        tool["declared"] = json.loads(declared.read_text(encoding="utf-8"))
+        tools.append(tool)
+    return sorted(
+        tools, key=lambda t: (t["id"] != "mushin", sum(t["lines"].values()), t["name"])
+    )
 
 
-def small(p: float) -> str:
-    return f"{p:.4f}" if p < 0.01 else f"{p:.2f}"
+def behavior(tool: dict) -> dict[str, str]:
+    """What the probes saw a tool do, as the table's symbols. What a script does
+    by hand is marked as such, for the credit or the blame is then not the tool's."""
+    probes, by_hand = tool["probes"], tool["declared"]["by_hand"]
+
+    def mark(happened: bool, what: str) -> str:
+        if not happened:
+            return r"\no{}"
+        return r"\byhand{}" if what in by_hand else r"\yes{}"
+
+    reuses = (
+        probes["again"]["cells computed"] == 0
+        and probes["killed"]["finished cells computed again"] == 0
+        and probes["extended"]["old cells computed again"] == 0
+    )
+    noticed = probes["edited"]["dataset right"]
+    return {
+        "reuse": mark(reuses, "reuse"),
+        "failures": mark(
+            probes["failing"]["other cells that finished"] == 11, "failures"
+        ),
+        "edits": r"\notasked{}"
+        if "reuse" in by_hand and not noticed
+        else mark(noticed, "edits"),
+        "dataset": mark(True, "dataset"),
+        "commit": mark(tool["declared"]["records_commit"], "commit"),
+        "slurm": {"yes": r"\yes{}", "plugin": "plugin", "no": r"\no{}"}[
+            tool["declared"]["slurm"]
+        ],
+    }
 
 
 def macros() -> dict[str, str]:
-    overhead, crash = load("overhead"), load("crash")
-    edits, model = load("edits"), load("model")
-    calibration, digits = load("calibration"), load("digits")
+    overhead, crash, edits = load("overhead"), load("crash"), load("edits")
+    tutorial = load("tutorial")
     out = {}
 
     env = overhead["environment"]
     out["MushinVersion"] = env["packages"]["mushin-py"]
     out["PythonVersion"] = env["python"]
     out["HydraVersion"] = env["packages"]["hydra-core"]
-    out["ScipyVersion"] = env["packages"]["scipy"]
     out["Cpus"] = word(env["cpus"])
 
-    out["OverheadRepeats"] = str(overhead["repeats"])
-    out["OverheadRows"] = "\n".join(
+    out["TutorialCells"] = str(tutorial["cells"])
+    out["TutorialJobs"] = word(tutorial["slurm jobs"])
+    out["TutorialRows"] = "\n".join(
+        rf"{what} & {tutorial[key]} \\"
+        for what, key in (
+            ("Nothing: it had been killed", "after the kill"),
+            ("Nothing: it was complete", "again"),
+            (
+                r"Added two seeds: \code{range(12)} for \code{range(10)}",
+                "two more seeds",
+            ),
+            (
+                r"Changed a setting of one classifier in \code{models.py}",
+                "the models changed",
+            ),
+        )
+    )
+
+    tools = compared()
+    others = [t for t in tools if t["id"] not in ("mushin", "plain")]
+    out["ComparedTools"] = word(len(others))
+    out["ComparisonRows"] = "\n".join(
         " & ".join(
-            [str(r["cells"])]
-            + [f"{r[k]['ms_per_cell']:.0f}" for k in ("hydra", "mushin", "resume")]
+            (
+                r"\mushin{}" if t["id"] == "mushin" else t["name"],
+                str(sum(t["lines"].values())),
+                *behavior(t).values(),
+            )
         )
         + r" \\"
-        for r in overhead["rows"]
+        for t in tools
     )
-    last = overhead["rows"][-1]
+
+    out["OverheadRepeats"] = word(overhead["repeats"])
+    first, last = overhead["rows"][0], overhead["rows"][-1]
     out["OverheadCells"] = str(last["cells"])
     for key, name in (("hydra", "Hydra"), ("mushin", "Mushin"), ("resume", "Resume")):
         out[f"Overhead{name}"] = f"{last[key]['ms_per_cell']:.0f}"
-    first = overhead["rows"][0]
-    out["OverheadFirstCells"] = str(first["cells"])
+    out["OverheadFirstCells"] = word(first["cells"])
     extra = first["mushin"]["ms_per_cell"] - first["hydra"]["ms_per_cell"]
     out["OverheadFirstExtra"] = f"{extra:.0f}"
-    out["OverheadMinuteCell"] = f"{100 * last['mushin']['ms_per_cell'] / 60_000:.2f}"
+    out["OverheadMinuteCell"] = f"{100 * last['mushin']['ms_per_cell'] / 60_000:.1f}"
 
     trials = crash["trials"]
     out["CrashCells"] = str(crash["cells"])
     out["CrashTrials"] = str(len(trials))
     out["CrashKills"] = count(sum(t["kills"] for t in trials))
-    midway = [n for t in trials for n in t["completed_at_each_kill"]]
-    out["CrashMidway"] = count(sum(0 < n < crash["cells"] for n in midway))
-    out["CrashInterrupted"] = count(sum(t["interrupted_cells"] for t in trials))
     out["CrashDamaged"] = count(sum(t["damaged_cells"] for t in trials))
     out["CrashEqual"] = str(sum(t["equal"] for t in trials))
     out["CrashKept"] = count(sum(t["completed_records_kept"] for t in trials))
     rerun = sum(t["completed_cells_rerun"] for t in trials)
     out["CrashRerun"] = count(rerun) if rerun else "none"
 
-    out["EditCells"] = word(edits["cells"])
-    out["EditRows"] = "\n".join(
-        f"{r['change'][0].upper()}{r['change'][1:]} & {r['needed']} & {r['ran']}"
-        + r" \\"
-        for r in edits["changes"]
-    )
-
-    checks = model["checks"]
-    designs = [r for r in checks if r["breaks"] is None]
-    broken = sorted({r["name"] for r in checks if r["breaks"]})
-    out["ModelDesigns"] = word(len(designs))
-    out["ModelBugs"] = word(sum(n.startswith("bug") for n in broken))
-    out["ModelGaps"] = word(sum(n.startswith("gap") for n in broken))
-    out["ModelConfigurations"] = str(len(designs) + len(broken))
-    out["ModelMostStates"] = count(max(r["states"] for r in designs))
-    out["ModelRows"] = "\n".join(
-        rf"\texttt{{{r['name']}}} & {count(r['states'])} \\" for r in designs
-    )
-
-    pairs = calibration["pairs"]
-    names = {"normal": "normal", "accuracy": "accuracy of 100 items"}
-    tests = ("welch", "ttest_rel", "wilcoxon", "mannwhitney")
-    out["CalibrationReplicates"] = count(pairs[0]["welch"]["n"])
-    out["CalibrationRows"] = "\n".join(
-        " & ".join(
-            [names[r["scores"]], str(r["seeds"])] + [percent(r[t]) for t in tests]
-        )
-        + r" \\"
-        for r in pairs
-    )
-    tied = [r for r in pairs if r["scores"] == "accuracy"]
-    gap = max(
-        abs(r["mannwhitney"]["rate"] - r["scipy_mannwhitney"]["rate"]) for r in tied
-    )
-    out["TieLargestGap"] = percent(gap)
-    out["CalibrationMost"] = percent(max(r[t]["rate"] for r in pairs for t in tests))
-    out["CalibrationMostSe"] = (
-        f"{100 * max(r[t]['se'] for r in pairs for t in tests):.1f}"
-    )
-    family = calibration["families"][-1]
-    out["FamilyMethods"] = word(family["methods"])
-    out["FamilyPairs"] = str(family["methods"] * (family["methods"] - 1) // 2)
-    out["FamilyNone"] = percent(family["none"])
-    out["FamilyHolm"] = percent(family["holm"])
-    out["FamilyReplicates"] = count(family["holm"]["n"])
-    power = {(r["difference_in_sd"], r["seeds"]): r for r in calibration["power"]}
-    for seeds, name in ((5, "Five"), (6, "Six"), (10, "Ten")):
-        out[f"PowerWelch{name}"] = percent(power[2, seeds]["welch"])
-        out[f"PowerWilcoxon{name}"] = percent(power[2, seeds]["wilcoxon"])
-    items = {r["noise"]: r for r in calibration["items"]}
-    out["ItemSeeds"], out["ItemCount"] = (
-        word(items[0.1]["seeds"]),
-        str(items[0.1]["items"]),
-    )
-    out["ItemReplicates"] = count(items[0.1]["by_seed"]["n"])
-    for noise, name in ((0.1, "Low"), (0.3, "Middle"), (1.0, "High")):
-        out[f"ItemBySeed{name}"] = percent(items[noise]["by_seed"])
-    by_item = [r["by_item"]["rate"] for r in items.values()]
-    out["ItemByItemLeast"], out["ItemByItemMost"] = (
-        percent(min(by_item)),
-        percent(max(by_item)),
-    )
-
-    out["DigitsRows"] = "\n".join(
-        " & ".join(
-            [
-                r["method_a"],
-                r["method_b"],
-                f"${r['mean_diff']:+.4f}$",
-                f"${r['effect_size']:+.2f}$",
-                small(r["p_value"]),
-                small(r["p_corrected"]),
-                "yes" if r["significant"] else "no",
-            ]
-        )
-        + r" \\"
-        for r in digits["comparison"]
-    )
-    grid = digits["accuracy"]
-    out["DigitsCells"] = str(len(grid) * len(grid[0]) * len(grid[0][0]))
-    out["DigitsSeeds"] = str(len(grid[0][0]))
+    # The first is a control, nothing changed, and no kind of change.
+    kinds = [r for r in edits["changes"] if r["change"] != "nothing"]
+    out["EditKinds"] = str(len(kinds))
+    out["EditRight"] = str(sum(r["right"] for r in kinds))
     return out
 
 
@@ -198,9 +180,17 @@ def problems() -> list[str]:
     found += [f"paper.bib's {key} is never cited" for key in entries - cited]
     # arXiv compiles a paper again later, and would then print that day's date.
     found += [f"mushin.tex holds {x}" for x in ("TODO", r"\today") if x in tex]
-    right = [r["right"] for r in load("edits")["changes"]]
-    if right != [True] * (len(right) - 2) + [False] * 2:
-        found.append("the caption of tab:edits says that the last two rows are stale")
+    changes = load("edits")["changes"]
+    if [r["change"] for r in changes if not r["right"]] != BLIND_SPOTS:
+        found.append(f"the report says that only {BLIND_SPOTS} leave a stale dataset")
+    tutorial = load("tutorial")
+    same = ("joblib gives the same table", "slurm gives the same analysis")
+    if not all(tutorial[k] for k in same):
+        found.append("the report says that joblib and SLURM gave the same results")
+    claims = (PAPER / "tutorial" / "claims.py").read_text(encoding="utf-8")
+    listed = re.search(r"^CLAIMS = \[(.*?)^\]", claims, re.M | re.S).group(1)
+    if len(load("claims")["held"]) != len(re.findall(r"\w+(?=[,)])", listed)):
+        found.append("not every claim of tutorial/claims.py has held; run it")
     environments = {json.dumps(load(n)["environment"]) for n in MEASURED}
     if len(environments) != 1:
         found.append("the results come from several environments; measure again")

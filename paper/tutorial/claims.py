@@ -1,0 +1,362 @@
+# Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
+# SPDX-License-Identifier: MIT
+"""Check what Section 3 of the report says of `mushin` beyond what session.py
+runs: each function below is one claim, its docstring, and fails if it is false.
+
+    python claims.py            # about a minute; needs a SLURM, as session.py
+
+Writes `../results/claims.json`, the claims that held; `report.py --check` wants
+all of them there.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "experiments"))
+from common import save  # noqa: E402
+
+STUDY = """
+import importlib, os, sys
+import mushin
+from helper import double
+
+def own_helper(x):
+    return x
+
+@mushin.sweep
+def study(x, seed, scale=1):
+    open(os.environ["CELLS"], "a").write("cell\\n")
+    if x == 2 and "FAIL" in os.environ:
+        raise RuntimeError("this cell fails")
+    data = float((mushin.original_cwd() / "data.txt").read_text())
+    data += float(os.environ.get("OFFSET", 0)) + importlib.import_module("plug" + "in").V
+    return dict(score=double(own_helper(x)) * scale + seed + data, curve=[x, seed])
+
+if __name__ == "__main__":
+    grid = dict(x=mushin.multirun([1, 2]), seed=mushin.multirun([0, 1, 2]))
+    grid |= eval(sys.argv[1]) if len(sys.argv) > 1 else {}
+    ds = study.run(**{"working_dir": "out", "resume": True, **grid})
+    print(ds)
+"""
+HELPER = '''
+"""A module."""
+
+def double(x):
+    return 2 * x
+
+def never_called():
+    return 1
+'''
+
+
+class Project:
+    def __init__(self, tmp, study=STUDY):
+        self.dir = Path(tmp)
+        for file, text in (
+            ("study.py", study),
+            ("helper.py", HELPER),
+            ("plugin.py", "V = 0\n"),
+            ("data.txt", "0"),
+        ):
+            (self.dir / file).write_text(text)
+
+    def python(self, *args, **env):
+        """Run Python there: its exit code, what it printed, and how many cells
+        of `study` it computed."""
+        cells = self.dir / "cells"
+        cells.unlink(missing_ok=True)
+        done = subprocess.run(
+            [sys.executable, *args],
+            cwd=self.dir,
+            env={**os.environ, "CELLS": str(cells), **env},
+            text=True,
+            capture_output=True,
+        )
+        count = len(cells.read_text().splitlines()) if cells.exists() else 0
+        return done.returncode, done.stdout, done.stderr, count
+
+    def cells(self, arguments="{}", **env):
+        """How many cells a run that must succeed computes."""
+        code, _, err, count = self.python("study.py", arguments, **env)
+        assert code == 0, err
+        return count
+
+    def edit(self, file, old, new):
+        text = (self.dir / file).read_text()
+        assert text.count(old) == 1, (file, old)
+        (self.dir / file).write_text(text.replace(old, new))
+
+
+def dry_run(p):
+    """dry_run=True prints the grid and runs nothing"""
+    code, out, err, count = p.python("study.py", "dict(dry_run=True)")
+    assert code == 0 and count == 0 and "6" in out + err, out + err
+    assert not (p.dir / "out").exists()
+
+
+def without_resume(p):
+    """without resume=True every cell is computed again"""
+    assert (p.cells(), p.cells()) == (6, 0)
+    assert p.cells("dict(resume=False)") == 6
+
+
+def new_values(p):
+    """new values are computed alone, in any order and along any axis"""
+    assert p.cells() == 6
+    assert p.cells("dict(seed=mushin.multirun([5, 2, 0, 1]))") == 2
+    assert p.cells("dict(x=mushin.multirun([7, 2, 1]))") == 3
+
+
+def same_code(p):
+    """comments, docstrings and formatting of an imported file do not count"""
+    assert p.cells() == 6
+    p.edit("helper.py", '"""A module."""', '"""Another text."""  # and a comment\n\n')
+    assert p.cells() == 0
+
+
+def unused_code(p):
+    """any other edit of an imported file counts, even to a function never called"""
+    assert p.cells() == 6
+    p.edit("helper.py", "return 1", "return 3")
+    assert p.cells() == 6
+
+
+def own_code(p):
+    """an edit to a helper in the function's own file counts"""
+    assert p.cells() == 6
+    p.edit("study.py", "    return x\n", "    return x + 1\n")
+    assert p.cells() == 6
+
+
+def settings(p):
+    """a changed setting counts"""
+    assert p.cells() == 6
+    assert p.cells("dict(scale=3)") == 6
+
+
+def blind_spots(p):
+    """a data file, a module loaded by a computed name and an environment variable are not seen"""
+    assert p.cells() == 6
+    (p.dir / "data.txt").write_text("100")
+    (p.dir / "plugin.py").write_text("V = 10\n")
+    assert p.cells(OFFSET="1") == 0
+
+
+def installed_package(p):
+    """a new version of an installed package is not seen"""
+    p.edit("study.py", "import mushin\n", "import mushin\nimport installed\n")
+    p.edit("study.py", "+ seed + data", "+ seed + data + installed.V")
+    package = p.dir / "lib" / "site-packages" / "installed"
+    package.mkdir(parents=True)
+    # What makes it installed, and not a folder of the project's: its metadata.
+    about = package.parent / "installed-1.0.dist-info"
+    about.mkdir()
+    (about / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: installed\nVersion: 1.0\n"
+    )
+    (about / "top_level.txt").write_text("installed\n")
+    path = {"PYTHONPATH": str(package.parent)}
+    (package / "__init__.py").write_text("V = 0\n")
+    assert p.cells(**path) == 6
+    (package / "__init__.py").write_text("V = 5\n")
+    assert p.cells(**path) == 0
+
+
+def failure(p):
+    """after a failed cell the others finish, run raises, and the next run computes what is missing"""
+    code, _, err, count = p.python("study.py", FAIL="1")
+    assert (code, count) == (1, 6) and "this cell fails" in err, err
+    assert p.cells() == 3
+
+
+def failure_nan(p):
+    """on_error="nan" returns the dataset with NaN in the failed cells"""
+    code, out, err, _ = p.python("study.py", "dict(on_error='nan')", FAIL="1")
+    assert code == 0 and out.count("nan") >= 3, out + err
+
+
+CHECKPOINT = """
+import os, sys, time
+from pathlib import Path
+import mushin
+from helper import double
+
+@mushin.sweep
+def study(x, lr, mushin_resume):
+    found = mushin_resume.last_ckpt
+    print("FOUND", found and Path(found).name)
+    Path("epoch1.ckpt").write_text("")
+    time.sleep(0.05)
+    Path("epoch2.ckpt").write_text("")
+    if "FAIL" in os.environ:
+        raise RuntimeError("this cell fails")
+    return dict(score=double(x))
+
+if __name__ == "__main__":
+    study.run(x=mushin.multirun([1]), lr=float(sys.argv[1]), working_dir="out", resume=True)
+"""
+
+
+def checkpoint(p):
+    """mushin_resume.last_ckpt is the cell's newest .ckpt file, unless its settings or code changed"""
+    (p.dir / "study.py").write_text(CHECKPOINT)
+
+    def found(lr="1", **env):
+        _, out, err, _ = p.python("study.py", lr, **env)
+        lines = [x for x in out.splitlines() if x.startswith("FOUND")]
+        assert len(lines) == 1, out + err
+        return lines[0].split()[1]
+
+    assert found(FAIL="1") == "None"
+    assert found(FAIL="1") == "epoch2.ckpt"
+    assert found("2", FAIL="1") == "None"  # another learning rate
+    assert found("2", FAIL="1") == "epoch2.ckpt"
+    p.edit("helper.py", "return 2 * x", "return 3 * x")
+    assert found("2") == "None"
+
+
+READ = """
+import mushin
+ds = mushin.collect("out")
+assert ds["curve"].sizes["x"] == 2 and ds["curve"].size == 12
+shown = mushin.show("out")
+best = mushin.best("out", "score")
+assert best.combo == {"x": 2, "seed": 2}, best
+difference = mushin.diff("out", "other")
+"""
+
+
+def readers(p):
+    """show, best, diff and collect read a folder without the code that made it, arrays too"""
+    p.cells()
+    p.cells("dict(working_dir='other', scale=3)")
+    for file in ("study.py", "helper.py", "plugin.py"):
+        (p.dir / file).unlink()
+    code, out, err, _ = p.python("-c", READ)
+    assert code == 0 and out.count("score(b-a)") == 1, out + err
+
+
+COMPARE = """
+import warnings
+import mushin
+from mushin.benchmark import IncompleteSweepError, compare_methods
+
+@mushin.sweep
+def study(method, seed):
+    if method == "b" and seed == 100:
+        raise RuntimeError("this cell fails")
+    return dict(score=seed * seed / 1000 + ord(method) + seed * ord(method) / 1e4)
+
+def warned(methods, seeds, **options):
+    ds = study.run(method=mushin.multirun(list("abcd"[:methods])),
+                   seed=mushin.multirun(range(seeds)), working_dir=f"out{methods}{seeds}")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        table = compare_methods(ds, **options)
+    return any("cannot reach" in str(w.message) for w in caught), table
+
+if __name__ == "__main__":
+    for methods, enough in ((2, 6), (3, 7), (4, 8)):
+        assert warned(methods, enough - 1)[0] and not warned(methods, enough)[0]
+    assert abs(warned(2, 5)[1]["p_value"][0] - 0.0625) < 1e-12
+    assert not warned(2, 4, test="welch")[0]
+    ds = study.run(method=mushin.multirun(["a", "b"]), seed=mushin.multirun([1, 2, 3, 4, 5, 6, 7, 100]),
+                   working_dir="failed", on_error="nan")
+    try:
+        compare_methods(ds)
+    except IncompleteSweepError as error:
+        print("refused:", error)
+    else:
+        raise SystemExit("a sweep with a failed cell was not refused")
+    compare_methods(ds, allow_incomplete=True)
+"""
+
+
+def compare(p):
+    """compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, and refuses failed cells"""
+    (p.dir / "study.py").write_text(COMPARE)
+    code, out, err, _ = p.python("study.py")
+    assert code == 0, out + err
+
+
+def one_run(p):
+    """a second run in the same folder stops at once with an error"""
+    p.edit(
+        "study.py",
+        '    if x == 2 and "FAIL"',
+        '    if "SLEEP" in os.environ: __import__("time").sleep(60)\n    if x == 2 and "FAIL"',
+    )
+    env = {**os.environ, "CELLS": str(p.dir / "first"), "SLEEP": "1"}
+    first = subprocess.Popen(
+        [sys.executable, "study.py"],
+        cwd=p.dir,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        while not (p.dir / "first").exists():
+            assert first.poll() is None
+            time.sleep(0.05)
+        code, _, err, count = p.python("study.py")
+        assert (code, count) == (1, 0), err
+    finally:
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait()
+
+
+def job_left(p):
+    """a run refuses to start while a SLURM job of an earlier one may still run"""
+    p.edit(
+        "study.py",
+        '    if x == 2 and "FAIL"',
+        '    if "SLEEP" in os.environ: __import__("time").sleep(60)\n    if x == 2 and "FAIL"',
+    )
+    slurm = "launcher='submitit_slurm', launcher_config=mushin.slurm(cpus=1, mem_gb=1, timeout_min=5, cells_per_job=6), wait=False"
+    code, _, err, _ = p.python("study.py", f"dict({slurm})", SLEEP="1")
+    assert code == 0, err
+    names = ["squeue", "--noheader", "-o", "%A %Z"]
+    queue = subprocess.run(names, capture_output=True, text=True, check=True).stdout
+    ours = [x.split()[0] for x in queue.splitlines() if str(p.dir) in x]
+    try:
+        assert ours, queue
+        code, _, err, _ = p.python("study.py", f"dict({slurm})")
+        assert code == 1 and "jobs an earlier run submitted" in err, err
+    finally:
+        subprocess.run(["scancel", *ours], check=True)
+
+
+CLAIMS = [
+    *(dry_run, without_resume, new_values, same_code, unused_code, own_code),
+    *(settings, blind_spots, installed_package, failure, failure_nan, checkpoint),
+    *(readers, compare, one_run, job_left),
+]
+
+
+def held(claim):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        try:
+            claim(Project(Path(tmp).resolve()))
+        except AssertionError as error:
+            return f"{claim.__name__}: {str(error)[-1500:]!r} {traceback.format_exc()[-600:]}"
+    return None
+
+
+if __name__ == "__main__":
+    wanted = [c for c in CLAIMS if c.__name__ in sys.argv[1:]] or CLAIMS
+    with ThreadPoolExecutor(3) as pool:
+        wrong = [x for x in pool.map(held, wanted) if x]
+    if wrong:
+        sys.exit("\n\n".join(wrong))
+    print("held:", *(c.__doc__ for c in wanted), sep="\n  ")
+    if wanted == CLAIMS:
+        save("claims", {"held": [c.__doc__ for c in CLAIMS]})

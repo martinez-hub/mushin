@@ -1,0 +1,12 @@
+{
+  "name": "pipefunc",
+  "packages": ["pipefunc", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "    ds = study.map(grid).to_xarray()",
+    "new": "    from concurrent.futures import ProcessPoolExecutor\n\n    ds = study.map(grid, executor=ProcessPoolExecutor(2)).to_xarray()"
+  },
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+}

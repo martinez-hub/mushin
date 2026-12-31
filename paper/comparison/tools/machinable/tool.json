@@ -1,0 +1,12 @@
+{
+  "name": "machinable",
+  "packages": ["machinable", "pydantic", "pandas", "xarray"],
+  "glue": ["digits.py", "sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {
+    "file": "sweep.py",
+    "old": "    grid.launch()",
+    "new": "    with get(\"multiprocess\", {\"processes\": 2}):\n        grid.launch()"
+  },
+  "extend": {"file": "digits.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+}

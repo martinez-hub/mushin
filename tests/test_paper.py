@@ -1,7 +1,8 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""The paper quotes the numbers its experiments measured (paper/README.md)."""
+"""The report quotes what its scripts measured and printed (paper/README.md)."""
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,9 +21,20 @@ def test_the_paper_quotes_its_results_and_cites_its_references():
     assert done.returncode == 0, done.stderr
 
 
-def test_the_listing_the_paper_prints_is_there_to_print():
+def test_every_listing_is_a_file_with_the_lines_it_asks_for():
     # listings prints nothing, without an error, when a marker is missing.
-    source = (PAPER / "experiments" / "digits.py").read_text(encoding="utf-8")
-    start, end = source.index("# [listing]\n"), source.index("    # [end]\n")
-    assert "compare_methods(ds" in source[start:end]
-    assert r"{\#\ [listing]-\#\ [end]}" in (PAPER / "mushin.tex").read_text("utf-8")
+    tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
+    listings = re.findall(r"\\lstinputlisting(?:\[(.*?)\])?\{([^}]*)\}", tex)
+    assert len(listings) >= 5
+    for options, file in listings:
+        source = (PAPER / file).read_text(encoding="utf-8")
+        for marker in re.findall(r"\\#\\ \[(\w+)\]", options):
+            assert f"# [{marker}]\n" in source, (file, marker)
+
+
+def test_the_archive_for_arxiv_holds_every_file_the_report_reads():
+    tex = (PAPER / "mushin.tex").read_text(encoding="utf-8")
+    read = re.findall(r"\\(?:input|lstinputlisting(?:\[.*?\])?)\{([^}]*)\}", tex)
+    read += re.findall(r"\\includegraphics(?:\[.*?\])?\{([^}]*)\}", tex)
+    script = (PAPER / "make_arxiv.sh").read_text(encoding="utf-8")
+    assert [f for f in read if f not in script] == []

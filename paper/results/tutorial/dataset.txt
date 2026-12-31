@@ -1,0 +1,10 @@
+<xarray.Dataset> Size: 1kB
+Dimensions:   (method: 3, n_train: 4, seed: 10)
+Coordinates:
+  * method    (method) <U8 96B 'logistic' 'forest' 'svm'
+  * n_train   (n_train) int64 32B 50 100 200 400
+  * seed      (seed) int64 80B 0 1 2 3 4 5 6 7 8 9
+Data variables:
+    accuracy  (method, n_train, seed) float64 960B 0.8397 0.8529 ... 0.9678
+Attributes:
+    provenance:  {"timestamp": "2026-12-31T13:36:04.326439+00:00", "python": ...

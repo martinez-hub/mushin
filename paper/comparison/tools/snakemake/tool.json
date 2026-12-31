@@ -1,0 +1,15 @@
+{
+  "name": "Snakemake",
+  "packages": ["snakemake", "pandas", "xarray"],
+  "glue": ["Snakefile"],
+  "run": ["snakemake", "--cores", "1", "--keep-going", "--rerun-incomplete"],
+  "rerun": [
+    "sh",
+    "-c",
+    "snakemake --unlock && snakemake --cores 1 --keep-going --rerun-incomplete"
+  ],
+  "parallel": {
+    "run": ["snakemake", "--cores", "2", "--keep-going", "--rerun-incomplete"]
+  },
+  "extend": {"file": "Snakefile", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+}

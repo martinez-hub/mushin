@@ -1,0 +1,4 @@
+xyzpy[plotting]==1.3.5
+xarray==2026.12.0
+h5netcdf==1.9.0
+scikit-learn==1.10.0

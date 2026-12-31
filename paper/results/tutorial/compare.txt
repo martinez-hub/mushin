@@ -1,0 +1,4 @@
+  metric method_a method_b  mean_diff  effect_size  p_value  p_corrected  significant
+accuracy logistic   forest    -0.0011      -0.1574   0.6777       0.6777        False
+accuracy logistic      svm    -0.0212      -5.5029   0.0020       0.0059         True
+accuracy   forest      svm    -0.0200      -2.9661   0.0020       0.0059         True

@@ -1,0 +1,1 @@
+resume: cell 'method=logistic,n_train=50,seed=0' was completed under a different code the task reaches (models (file)) (fingerprint mismatch); re-running it instead of reusing the cached result.

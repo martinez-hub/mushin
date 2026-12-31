@@ -1,0 +1,9 @@
+{
+  "name": "DVC",
+  "packages": ["dvc", "pandas", "xarray"],
+  "glue": ["dvc.yaml", "train.py", "collect.py"],
+  "setup": [["env", "DVC_NO_ANALYTICS=1", "dvc", "init", "-q"], ["dvc", "config", "core.analytics", "false"]],
+  "run": ["sh", "-c", "dvc repro --keep-going && python collect.py"],
+  "parallel": {"run": ["sh", "-c", "dvc stage list --name-only | xargs -n 1 -P 2 dvc --wait-for-lock repro && python collect.py"]},
+  "extend": {"file": "dvc.yaml", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+}

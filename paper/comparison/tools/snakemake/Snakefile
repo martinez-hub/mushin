@@ -1,0 +1,27 @@
+from pathlib import Path
+
+import pandas as pd
+from model import train
+from probe import report  # probe
+
+GRID = dict(method=["logistic", "forest"], n_train=[100, 400], seed=[0, 1, 2])
+
+
+rule study:
+    input:
+        expand("results/{method}_{n_train}_{seed}.txt", **GRID),
+    run:
+        scores = [float(Path(file).read_text()) for file in input]
+        index = pd.MultiIndex.from_product(GRID.values(), names=GRID)
+        ds = pd.DataFrame({"accuracy": scores}, index).to_xarray()
+        report(ds)  # probe
+
+
+rule cell:
+    input:
+        "model.py",
+    output:
+        "results/{method}_{n_train}_{seed}.txt",
+    run:
+        score = train(wildcards.method, int(wildcards.n_train), int(wildcards.seed))
+        Path(output[0]).write_text(str(score))
