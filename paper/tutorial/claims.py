@@ -600,7 +600,7 @@ if __name__ == "__main__":
 
 
 def moved(p):
-    """once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later"""
+    """once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later, but edits to the function itself are"""
     study = """
 import mushin
 
@@ -630,6 +630,8 @@ if __name__ == "__main__":
     assert p.cells() == 0
     p.edit("task.py", "5 * x", "6 * x")
     assert p.cells() == 0
+    p.edit("task.py", "dict(y=helper(x))", "dict(y=helper(x) + 1)")
+    assert p.cells() == 2
 
 
 def killed_running(p):

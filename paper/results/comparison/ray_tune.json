@@ -8,7 +8,7 @@
   "scikit-learn": "1.10.0"
  },
  "lines": {
-  "sweep.py": 29
+  "sweep.py": 26
  },
  "probes": {
   "fresh": {
@@ -32,7 +32,7 @@
   },
   "killed": {
    "exited 0": true,
-   "cells finished before the kill": 5,
+   "cells finished before the kill": 6,
    "finished cells computed again": 0,
    "dataset right": true
   },

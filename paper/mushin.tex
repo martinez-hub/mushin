@@ -251,22 +251,17 @@ code that the function uses, whether in the same file or in files imported direc
 do not; in an imported file nearly any other edit does, even to a function that the experiment never calls. The rule therefore
 sometimes computes a cell that did not need it.
 
-It has blind spots, which a user should know. After any of these changes, sweep in a new folder:
+It has blind spots, which a user should know. After a change to any of these, sweep in a new folder:
 \begin{itemize}
-\item \textbf{Things it does not look at}: a \emph{data file}, a new version of an \emph{installed package}, a module that the function finds while it runs (with
-\code{importlib}, or in a folder it adds to \code{sys.path}), a program that the function starts.
-\item \textbf{Values.} It compares code and not the values of variables. So it misses a new value of an
-\emph{environment variable} or a \emph{command-line option}, a later line that changes a setting or a state, such as
-\mbox{\code{CONFIG["lr"] = 0.1}} or \code{random.seed(0)}, and in a notebook a new value of any variable. Pass what the results depend on to \code{run}
-as an argument, which is compared.
-\item \textbf{Code that the function does not name.} In the program's own file \mushin{} follows only the names that the function uses, directly or through
-others. So it misses a module imported only for its effect, such as one that registers models, and a function looked up by its name. If the function
-has been in a file of its own from the start, that file is compared, with every project file that it imports.
-\item \textbf{A file with a new name.} If the function's file is renamed, or the function moves to another file, that file is not compared,
-neither then nor later.
-\item \textbf{An open program.} A program or notebook goes on running the code that it has already imported. If the file is edited meanwhile, the results can be
-recorded as the new code's. Restart it after an edit.
+\item \textbf{Files it does not follow}: a data file, an installed package, a module loaded with \code{importlib}, a program that the function starts.
+\item \textbf{Values}: an environment variable, a command-line option, a setting that a later line changes, such as
+\mbox{\code{CONFIG["lr"] = 0.1}}, and in a notebook any variable. If the results depend on a value, pass it to \code{run} as an argument, which is compared.
+\item \textbf{Code that the function does not name}: in the program's own file, a module imported only for its effect, such as one that
+registers models, and a function looked up by its name.
+\item \textbf{A renamed file}: once the function's file has a new name, or the function is in another file, the rest of that file.
 \end{itemize}
+Restart a program or notebook after an edit, before it sweeps again: it goes on running the code that it has imported, and \mushin{} can record the
+results as the new code's.
 
 A cell that raises an error does not stop the others. When they are done, \code{run}
 raises the error, and the next run computes only what is missing, or every cell if the function had to be corrected. With
@@ -329,8 +324,8 @@ the cluster's nodes share:
 
 \code{cells\_per\_job=30} puts 30 short cells in each job, so the
 \TutorialCells{} cells become \TutorialJobs{} jobs. With \code{wait=False} the call returns
-once the jobs are submitted, and one can log out. A job imports the project's code when it starts, so do not edit the project while jobs
-wait: their results would be the new code's, recorded with the old commit. When the jobs have ended,
+once the jobs are submitted, and one can log out. A job imports the project's code when it starts, so do not edit it while jobs
+wait: the records name the commit of when \code{run} was called. When the jobs have ended,
 \code{mushin.collect("digits\_slurm")} returns the dataset; the first time it needs the study's code, so call it from the project's folder. Without \code{wait=False}, the call waits and
 returns the dataset itself. We ran this example on a one-node SLURM installation, and the
 analysis printed the same two tables. Section~\ref{sec:limits} says what has not been tested.
@@ -340,8 +335,7 @@ analysis printed the same two tables. Section~\ref{sec:limits} says what has not
 
 Each cell has a numbered folder, such as \code{digits\_sweep/0}, with its result, its log, its configuration and two small JSON files about
 where the result came from. Figure~\ref{fig:record} shows the main fields of the two. The Git entry says
-which commit was checked out when \code{run} was called, and \code{dirty} whether the project then had files or changes that were not committed. The
-sweep's folder and \code{digits.csv} count too, unless \code{.gitignore} lists them. Of the packages, only \mushin{},
+which commit was checked out when \code{run} was called, and \code{dirty} whether the project then had files or changes that were not committed. Of the packages, only \mushin{},
 PyTorch, Lightning, NumPy, Hydra, hydra-zen and OmegaConf are listed, so not scikit-learn here; \code{capture\_env=True} saves the version of every installed
 package, once per sweep.
 
