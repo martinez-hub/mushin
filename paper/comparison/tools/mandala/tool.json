@@ -10,7 +10,7 @@
     "new": "    from multiprocessing import Pool\n\n    def run(cell):\n        with storage:\n            return train(*cell)\n\n    with Pool(2) as pool:\n        scores = pool.map(run, product(*grid.values()), chunksize=1)\n"
   },
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
-  "by_hand": ["dataset"],
+  "by_hand": ["answer", "dataset"],
   "records_commit": false,
   "slurm": "no",
   "slurm source": "https://github.com/amakelov/mandala#roadmap-for-future-features"

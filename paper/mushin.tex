@@ -456,7 +456,7 @@ itself reuses no results, so none can be out of date; the skipping we wrote by h
 We edited the body of the swept function, and in another test a constant that it uses; \emph{function}: only the first
 was noticed. All columns but the last are what we saw in the tests; the last is from each tool's documentation. \emph{Plugin}: through an extension. \emph{Option}: only if
 turned on, which we did not do. ${}^{*}$Resumes a grid itself, but takes no new cells into it; the script finds
-and submits those.}
+and submits those. ${}^{\dagger}$Once turned on, and asks before it computes again; we answered yes.}
 \label{tab:comparison}
 \end{table}
 
@@ -473,16 +473,20 @@ compares the methods with statistical tests, which we did not find in either.
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools that skip finished cells themselves,
 \StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. For some this
 is a choice: the documentation of Experimaestro and of machinable says that changed code does not run a finished
-experiment again, and in exca one raises a version number by hand. Snakemake and DVC noticed both edits because we
+experiment again, and in exca one raises a version number by hand. pipefunc and redun compare the source of
+the function itself: they noticed the edit in its body, and not the one of a constant that it uses. benchopt compares the files that describe its solvers and
+objectives, and our edits were in a module that these import. Snakemake and DVC noticed both edits because we
 had listed \code{model.py} among the inputs of a cell. Only mandala, like \mushin{}, noticed both without a list of
-files from us. The two go about it differently. mandala, where this has to be turned on, follows the functions that the user marks, shows what
-changed and asks whether to compute again (we said yes). \mushin{} follows the project's imports, needs no marks and does
+files from us. The two go about it differently. mandala follows the functions that the user marks, shows what
+changed and asks whether to compute again. \mushin{} follows the project's imports, needs no marks and does
 not ask, and therefore sometimes computes a cell that did not need it.
 
 \paragraph{What the table does not show.} Many of these tools do things that \mushin{} does not, such as search,
 pipelines and dashboards; Section~\ref{sec:limits} says when to use them. machinable, like \mushin{}, has statistical tests.
 We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} and SEML \citep{seml2023}, which need a server or an
-account, nor xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and is resumed.
+account; xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and can be resumed; and
+row, the successor of signac-flow. And the kill in these tests comes between two cells' results, so
+the table does not say which tool survives one at the worst moment. Section~\ref{sec:evaluation} tests that, for \mushin{} only.
 
 \section{What it costs, and whether it recovers}
 \label{sec:evaluation}

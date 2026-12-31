@@ -4,10 +4,12 @@
 #
 #   paper/comparison/run_all.sh [tool ...]     # every tool unless given
 #
-# ENVS is where the environments go (a temporary folder unless set).
+# ENVS is where the environments go (a temporary folder unless set) and RESULTS
+# where the results do (paper/results/comparison). A second run, saved elsewhere,
+# has to agree with the first: experiments/report.py --against THERE
 set -euo pipefail
 cd "$(dirname "$0")"
-results=$PWD/../results/comparison
+results=${RESULTS:-$PWD/../results/comparison}
 envs=${ENVS:-$(mktemp -d)}
 mkdir -p "$results"
 tools=("$@")

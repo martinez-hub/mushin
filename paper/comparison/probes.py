@@ -28,7 +28,8 @@ means where it has them and by hand where it has not:
     by_hand     what the script does itself for want of the tool doing it:
                 "reuse" (skip finished cells), "new cells" (find those added to
                 a grid that the tool itself resumes), "failures" (go on after
-                one), "edits" (say what code the cells depend on), "dataset"
+                one), "edits" (say what code the cells depend on), "answer"
+                (say yes when asked whether to compute again), "dataset"
                 (gather the results into labeled axes)
     records_commit  whether the tool notes the git commit: true, false, or
                 "option" if it can and does not unless told; "commit note" says
@@ -36,7 +37,8 @@ means where it has them and by hand where it has not:
     slurm       "yes", "plugin" or "no", from the page "slurm source"
 
 Each probe starts from a fresh copy in a git repository, with a home directory
-of its own, so that no tool finds what another probe left. Needs psutil.
+and an environment of its own, so that no tool finds what another probe left or
+what its user has set. Needs psutil.
 """
 
 import argparse
@@ -68,6 +70,9 @@ MARKED = r"from probe import report|(probe\.)?report\(\w+\)|import probe"
 BODY = ("random_state=SPLIT + seed", "random_state=SPLIT + seed + 100")
 CONSTANT = ("SPLIT = 0", "SPLIT = 100")
 TIMEOUT = 300
+# All that a tool gets to see of the environment of whoever runs this: no
+# settings of theirs, and no credentials.
+PASSED_ON = ("LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "USER", "LOGNAME")
 SETTLED = 0.4  # seconds since the last cell ended, at least, when the kill comes
 
 
@@ -88,7 +93,7 @@ class Project:
         home = Path(tmp) / "home"
         home.mkdir()
         self.env = {
-            **{k: v for k, v in os.environ.items() if not k.startswith("XDG_")},
+            **{k: os.environ[k] for k in PASSED_ON if k in os.environ},
             "HOME": str(home),
             "PYTHONPATH": str(library),
             "PATH": f"{Path(python).parent}{os.pathsep}{os.environ['PATH']}",
@@ -96,6 +101,7 @@ class Project:
             "PROBE_RESULT": str(self.result),
             "PROBE_MARK": self.mark,
             "PYTHONDONTWRITEBYTECODE": "1",
+            "DVC_SITE_CACHE_DIR": str(Path(tmp) / "dvc"),  # /var/tmp/dvc if unset
             # No tool tells its makers about these runs.
             "DO_NOT_TRACK": "1",
             "DVC_NO_ANALYTICS": "1",
@@ -292,7 +298,7 @@ def check(tool: Path, spec: dict) -> None:
         if "# probe" in line
     ]
     assert all(re.fullmatch(MARKED, line) for line in marked), marked
-    known = {"reuse", "new cells", "failures", "edits", "dataset"}
+    known = {"reuse", "new cells", "failures", "edits", "answer", "dataset"}
     assert set(spec["by_hand"]) <= known, spec["by_hand"]
 
 

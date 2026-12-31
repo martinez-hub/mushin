@@ -8,6 +8,8 @@ disagree with what was measured. Needs only the standard library.
     python report.py --check    # fail if it is out of date, or if the paper has
                                 # an uncited or missing reference, a to-do or
                                 # a date that changes with the day
+    python report.py --against DIR  # fail if another run of the comparison,
+                                # saved there, gives the table other rows
 """
 
 from __future__ import annotations
@@ -42,11 +44,11 @@ def word(n: int) -> str:
     return small[n] if n < len(small) else str(n)
 
 
-def compared() -> list[dict]:
+def compared(results: Path = PAPER / "results" / "comparison") -> list[dict]:
     """Each tool's results, with what its tool.json declares, mushin first and
     then by the lines its script took."""
     tools = []
-    for path in sorted((PAPER / "results" / "comparison").glob("*.json")):
+    for path in sorted(results.glob("*.json")):
         tool = json.loads(path.read_text(encoding="utf-8"))
         declared = PAPER / "comparison" / "tools" / path.stem / "tool.json"
         tool["id"] = path.stem
@@ -75,11 +77,31 @@ def behavior(tool: dict) -> dict[str, str]:
     ):
         sys.exit(f"{tool['name']}: a wrong dataset: {wrong}")
 
+    # Nor beside a test that did not test anything.
+    if (
+        probes["fresh"]["cells computed"] != 12
+        or probes["extended"]["new cells computed"] != 4
+        or probes["killed"]["cells finished before the kill"] < 5
+        or probes["parallel"]["cells at one time"] < 2
+        or any(
+            probes[edit]["cells whose score changed"] != 12
+            for edit in ("edited_body", "edited_constant")
+        )
+    ):
+        sys.exit(f"{tool['name']}: a test did not do what it is for")
+
     reuses = (
         probes["again"]["cells computed"] == 0
         and probes["killed"]["finished cells computed again"] == 0
         and probes["extended"]["old cells computed again"] == 0
     )
+    # The table's column is what tool.json declares: hold it to what was found.
+    commit, found = (
+        tool["declared"]["records_commit"],
+        probes["fresh"]["recorded"]["git commit"],
+    )
+    if (commit is True) != (found is not None):
+        sys.exit(f"{tool['name']}: records_commit is {commit}, found: {found}")
     body = probes["edited_body"]["dataset right"]
     constant = probes["edited_constant"]["dataset right"]
     if constant and not body:
@@ -94,7 +116,7 @@ def behavior(tool: dict) -> dict[str, str]:
         if "reuse" in by_hand and not body
         else "function"
         if body and not constant
-        else mark(constant, "edits"),
+        else mark(constant, "edits") + r"$^{\dagger}$" * ("answer" in by_hand),
         "dataset": mark(True, "dataset"),
         "commit": "option"
         if tool["declared"]["records_commit"] == "option"
@@ -127,7 +149,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             {"mushin", "pipefunc", "xyzpy"},
         ),
         "both edits, not told where to look": (
-            those("edits", r"\yes{}"),
+            those("edits", r"\yes{}", r"\yes{}$^{\dagger}$"),
             {"mushin", "mandala"},
         ),
         "both edits, the file listed": (
@@ -280,7 +302,25 @@ def problems() -> list[str]:
     return sorted(found)
 
 
+def disagreements(results: Path) -> list[str]:
+    """Where another run of comparison/run_all.sh gives the table another row.
+    Paths, times and how far a sweep had come when it was killed may differ."""
+
+    def rows(tools: list[dict]) -> dict[str, tuple]:
+        return {t["name"]: (behavior(t), t["lines"], t["versions"]) for t in tools}
+
+    ours, theirs = rows(compared()), rows(compared(results))
+    return [
+        f"{name}: {ours.get(name)}, there: {theirs.get(name)}"
+        for name in sorted({*ours, *theirs})
+        if ours.get(name) != theirs.get(name)
+    ]
+
+
 if __name__ == "__main__":
+    if "--against" in sys.argv[1:]:
+        other = Path(sys.argv[sys.argv.index("--against") + 1])
+        sys.exit("\n".join(disagreements(other)) or None)
     text = render()
     if "--check" in sys.argv[1:]:
         if found := problems():
