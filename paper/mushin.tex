@@ -88,7 +88,7 @@ around it, which launches the runs, finishes the ones that died, gathers the res
 compares the methods, is often written again for each project. \mushin{} is a Python
 library, built on Hydra, that takes its place. One decorator turns a function into a sweep, and the
 sweep returns a labeled \code{xarray.Dataset}. Run again with \code{resume=True}, the same script computes only the runs that are
-missing or whose settings or code have changed; some kinds of change, such as to a data file or to a setting after its definition, it does not see. The same function runs in one process, in
+missing or whose settings or code have changed; some kinds of change, such as to a data file, it does not see. The same function runs in one process, in
 several local processes, or as jobs on a SLURM cluster. Each run leaves a record of its settings and
 code version, and a built-in comparison of methods warns when its default test has too few seeds to reach significance. We wrote one small study in \mushin{} (\MushinLines{} lines),
 in \ComparedTools{} similar tools (\FewestLines{} to \MostLines{}) and in plain Python (\PlainLines{}), and tested them all.
@@ -242,7 +242,6 @@ Change before running again & Cells computed \\
 \bottomrule
 \end{tabular}
 \end{center}
-We counted by the times in the cells' records; on the screen, Hydra lists reused cells too.
 Values can be added along any axis and in any order, and only the new cells are computed. A new method often needs new
 code, though, and then all cells are computed again. In the last row the grid was the same, but \mushin{} saw the edit, and warned of it for each cell.
 
@@ -475,8 +474,8 @@ results after either edit, and it stops at a failure and records nothing about i
 finished cells and go on after a failure (pipefunc in the worker processes that it uses by default). None of this is new in \mushin{}. Nor is its script the
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
 \JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. Unlike pipefunc, xyzpy, xsweep and joblib, \mushin{} noticed both edits, and it records the Git commit and
-compares the methods with statistical tests, which we did not find in them. Krum does notice both edits and record the commit. It also records the version of
-every installed package, as Experimaestro does and \mushin{} with an option, and computes again when one changes, which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
+compares the methods with statistical tests, which we did not find in them. Krum does notice both edits and record the commit. It even computes again when an installed package changes,
+which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
 
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools whose own skipping we used,
 \StaleTools{} returned the old results after one of our two edits or both, and exited with success. Many say so in their
@@ -486,18 +485,18 @@ the function itself: they noticed the edit in its body, but not the edit of a co
 the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, signac and Ray Tune do not look at the code. In Snakemake and DVC one
 lists the files that a cell depends on, and in redun those beyond the function itself. They noticed both edits because we had listed the module that the study imports, and would have missed one or both if we had forgotten it.
 
-Three tools, mandala, checkpointer and Krum, noticed both without a list of files from us, as \mushin{} did. mandala, when told to, follows the functions that
-the user marks, and asks before it computes again. checkpointer follows the functions that the cached one uses, and, when told to, the values
-of variables. Krum follows both without being told, through all code outside the installed packages. \mushin{} compares whole files, those that the function's code leads to, which is coarser. We tried four more changes on these four tools. When a function that nothing
+Three tools noticed both without a list of files from us, as \mushin{} did. mandala, when told to, follows the functions that
+the user marks. checkpointer follows the functions that the cached one uses, and, when told to, the values
+of variables. Krum follows both without being told. \mushin{} compares whole files, which is coarser. We tried four more changes on these four tools. When a function that nothing
 calls was added to the module, and when an edit was undone, \mushin{} computed every cell again and the others none. When the script gave the constant
 another value after importing the module, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum noticed.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
 which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
-moments. Optuna's grid sampler can skip finished cells itself, but it counts a failed cell as finished and takes no new ones, so we queued the cells ourselves. signac-flow, which runs signac's cells, is no longer maintained, and we did not run its successor, row.
-machinable, like \mushin{}, has statistical
-tests, and so does MLflow, for evaluations of language models. No developer of another tool has checked its script. A
+moments. Optuna's grid sampler counts a failed cell as finished and takes no new ones, so we queued the cells ourselves. signac-flow is no longer maintained; we did not run its successor, row.
+machinable too has statistical
+tests, and so does MLflow, for language models. No developer of another tool has checked its script. A
 file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says; the versions are in \code{paper/results/comparison}.
 
 \section{What it costs, and whether it recovers}

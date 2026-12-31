@@ -30,7 +30,7 @@ python overhead.py               # 16 min; run it alone on an idle machine
 python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
 python ../tutorial/session.py    # 4 min; needs a SLURM, see its docstring
-python ../tutorial/claims.py     # 1 min; needs a SLURM too
+python ../tutorial/claims.py     # 3 min; needs a SLURM too
 export ENVS=/tmp/envs            # an environment for each tool goes here
 ../comparison/run_all.sh         # 45 min; needs uv
 python ../comparison/more_edits.py   # 3 min
