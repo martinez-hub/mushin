@@ -16,25 +16,20 @@ ex.observers.append(FileStorageObserver("runs"))
 
 @ex.main
 def main(method, n_train, seed):
-    return train(method, n_train, seed)
+    return [method, n_train, seed, train(method, n_train, seed)]
 
 
 def completed():
     """The accuracy of each completed run, by cell."""
-    scores = {}
-    for path in Path("runs").glob("*/run.json"):
-        run = json.loads(path.read_text())
-        if run["status"] == "COMPLETED":
-            config = json.loads(path.with_name("config.json").read_text())
-            scores[tuple(config[name] for name in GRID)] = run["result"]
-    return scores
+    runs = [json.loads(path.read_text()) for path in Path("runs").glob("*/run.json")]
+    rows = [run["result"] for run in runs if run["status"] == "COMPLETED"]
+    return pd.DataFrame(rows, columns=[*GRID, "accuracy"]).set_index(list(GRID))
 
 
 if __name__ == "__main__":
-    done = completed()
+    done = completed().index
     for cell in product(*GRID.values()):
         if cell not in done:
             ex.run(config_updates=dict(zip(GRID, cell, strict=True)))
-    scores = pd.Series(completed(), name="accuracy").rename_axis(list(GRID))
-    ds = scores.to_xarray().to_dataset()
+    ds = completed().to_xarray()
     report(ds)  # probe

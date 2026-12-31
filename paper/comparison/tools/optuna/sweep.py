@@ -2,6 +2,8 @@ from itertools import product
 
 import optuna
 from model import train
+from optuna.storages import JournalStorage
+from optuna.storages.journal import JournalFileBackend
 from optuna.trial import TrialState
 from probe import report  # probe
 
@@ -17,14 +19,8 @@ def objective(trial):
 
 
 if __name__ == "__main__":
-    study = optuna.create_study(
-        study_name="digits",
-        storage=optuna.storages.JournalStorage(
-            optuna.storages.journal.JournalFileBackend("study.log")
-        ),
-        direction="maximize",
-        load_if_exists=True,
-    )
+    log = JournalStorage(JournalFileBackend("study.log"))
+    study = optuna.create_study(storage=log, study_name="digits", load_if_exists=True)
 
     # Queue the cells that have no result, whether new, failed or cut off by a kill.
     kept = study.get_trials(states=[TrialState.COMPLETE, TrialState.WAITING])

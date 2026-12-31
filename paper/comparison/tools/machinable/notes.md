@@ -9,8 +9,8 @@ also describes unreleased features. `S` is `site-packages/machinable`. No teleme
   tool's. The grid is a loop, as in the quickstart ("a sweep is just a loop"), and the table
   of scores and its conversion to xarray are by hand. The tool has a grid (`axis_grid`,
   `~~grid`) and a table (`as_dataframe`), which take four lines more here: the table holds the
-  configurations, not the results. The git commit is recorded only because of `Project(".")`:
-  the docs say "For every run, three kinds of provenance are recorded automatically"
+  configurations, not the results. The git commit is recorded only inside
+  `with Project("."):` (ran; one more line), which the study does not need: the docs say "For every run, three kinds of provenance are recorded automatically"
   <https://machinable.org/guide/provenance>, but `S/execution.py:427` returns if no
   `Project` is entered: the quickstart's script and command line record no commit. No
   scikit-learn version either way.

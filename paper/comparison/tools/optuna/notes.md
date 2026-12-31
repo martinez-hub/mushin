@@ -5,20 +5,20 @@ Docs quoted: `D` = <https://optuna.readthedocs.io/en/stable> (5.1.0). Source: th
 `sweep.py` does not use `GridSampler`: it queues each cell with `enqueue_trial`
 (D/tutorial/20_recipes/008_specify_params.html) and runs the queue. Optuna's exhaustive
 samplers never retry a failed cell and cannot grow a grid (last section). The hand-written
-part is lines 30-35: keep COMPLETE and WAITING trials, queue the other cells.
+part is lines 26-31: keep COMPLETE and WAITING trials, queue the other cells.
 
 ## Probes
 - **fresh**: 12 computed. Storage, resume (`load_if_exists=True`) and the result table are Optuna's.
   Neither git commit nor library versions are recorded (`set_user_attr` would, by hand).
-- **again**: 0 computed; lines 30-35 leave the queue empty, so `n_trials=0`.
+- **again**: 0 computed; lines 26-31 leave the queue empty, so `n_trials=0`.
 - **killed**: 0 of 5 finished cells again. The cell cut off stays RUNNING in the study ("they will be left
-  on the storage with their states `RUNNING`", D/faq.html); line 30 ignores it and queues the cell again.
+  on the storage with their states `RUNNING`", D/faq.html); line 26 ignores it and queues the cell again.
   The cells still WAITING are Optuna's queue and are taken up as they are.
 - **failing**: the other 11 finish and the script exits 0, by Optuna's `catch=`: "A study continues to run
   even when a trial raises one of the exceptions specified in this argument" (`study/study.py`). The next run
-  computes 1 cell, by lines 30-34. `catch=` is off by default: without it (dummy `train`) the script exits 1
+  computes 1 cell, by lines 26-30. `catch=` is off by default: without it (dummy `train`) the script exits 1
   at the failed cell with 7 others done, and the next run computes the 5 missing.
-- **extended**: 4 new, 0 old, by lines 30-34. `seed` must be a `suggest_int`: a categorical one raises
+- **extended**: 4 new, 0 old, by lines 26-30. `seed` must be a `suggest_int`: a categorical one raises
   "CategoricalDistribution does not support dynamic value space" (`distributions.py:657`).
 - **edited**: 0 computed, stale dataset. Optuna does not look at code, so an edit to
   the body of `train` and one to a constant are missed alike. The user renames the study.
@@ -40,7 +40,7 @@ study (0 computed). So the script here queues the cells by hand.
 ## Questions
 - **SLURM**: does not submit. The user writes the sbatch file; workers share a storage: "launch it from multiple nodes or
   SLURM array jobs" (D/tutorial/20_recipes/014_ablation_study_by_optuna.html, with `BruteForceSampler`).
-- **Arrays**: a DataFrame (`trials_dataframe`), no xarray; line 40 converts it with pandas.
+- **Arrays**: a DataFrame (`trials_dataframe`), no xarray; line 36 converts it with pandas.
 - **Tests between methods**: none. `WilcoxonPruner` tests "between the current trial and the current best
   trial" (`pruners/_wilcoxon.py:30`), to stop a trial early.
 - **Code changes**: not detected.

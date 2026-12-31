@@ -5,7 +5,9 @@ Python 3.13, the newest it runs on: on 3.14 `import sacred` raises, as
 setuptools fails to import on 3.13 too: `dependencies.py:11` does `import pkg_resources`,
 undeclared and removed in setuptools 82; hence the pin to 81. No telemetry.
 DOC = https://sacred.readthedocs.io/en/stable (built from 0.8.4). Sacred records single
-runs; by hand are `completed()` in `sweep.py`, the loop and the table.
+runs; by hand are `completed()` in `sweep.py`, the loop and the table. A run returns its cell
+with its score: Sacred keeps the configuration in another file, and reading both takes three
+lines more.
 
 - **fresh**: 12 runs, each a directory `runs/<id>/` written by the FileStorageObserver.
   Recorded by itself: git commit and dirty flag, a copy and md5 of source files, CPU,

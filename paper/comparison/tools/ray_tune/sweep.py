@@ -2,20 +2,17 @@ import os
 from pathlib import Path
 
 import pandas as pd
-import ray
 from model import train
 from probe import report  # probe
 from ray import tune
 
 RESULTS = Path("results").absolute()
-CELLS = pd.MultiIndex.from_product(
-    [["logistic", "forest"], [100, 400], [0, 1, 2]], names=["method", "n_train", "seed"]
-)
+GRID = {"method": ["logistic", "forest"], "n_train": [100, 400], "seed": [0, 1, 2]}
+CELLS = pd.MultiIndex.from_product(GRID.values(), names=GRID)
 
 
 def study(config):
-    cell = config["cell"]
-    return {**cell, "accuracy": train(**cell)}
+    return {**config["cell"], "accuracy": train(**config["cell"])}
 
 
 def finish(tuner):
@@ -28,7 +25,6 @@ if __name__ == "__main__":
     # A killed run loses the trials that ended since the last snapshot of the
     # experiment, by default every 10 seconds or more.
     os.environ["TUNE_GLOBAL_CHECKPOINT_S"] = "0"
-    ray.init(num_cpus=1)
     # An experiment is restored as it was submitted, so the cells that no earlier one
     # has a result for, new to the grid or failed, are submitted as another.
     tables = [

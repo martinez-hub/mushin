@@ -15,7 +15,7 @@ several processes. Neither knows a grid or a dataset: pandas makes both, by hand
 - **recorded**: nothing but the arguments, the times and the function's source.
 
 ## Questions
-- **SLURM**: through an extension. PARALLEL: "there are several cluster-specific backends you can use:
-  Dask backend for Dask clusters", and dask-jobqueue (<https://jobqueue.dask.org>) starts such a
-  cluster on SLURM. Not run.
+- **SLURM**: the documentation does not name it. PARALLEL lists backends for Dask, Ray and Spark
+  clusters; another project, dask-jobqueue (<https://jobqueue.dask.org>), starts a Dask cluster on
+  SLURM. Not run.
 - **Statistical tests**, search, dashboards: none.
