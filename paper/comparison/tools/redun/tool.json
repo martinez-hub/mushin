@@ -1,0 +1,15 @@
+{
+  "name": "redun",
+  "packages": ["redun", "pandas", "xarray"],
+  "glue": ["sweep.py"],
+  "uncounted": {
+    ".redun/redun.ini": "redun writes this file itself on a first run, with 20 threads; the study runs without ours, but then no cell is left to compute when the kill comes"
+  },
+  "run": ["redun", "run", "--exclude-user", "aws", "--exclude-user", "gcp", "sweep.py", "main"],
+  "parallel": {"file": ".redun/redun.ini", "old": "max_workers = 1", "new": "max_workers = 2"},
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["dataset"],
+  "records_commit": true,
+  "slurm": "no",
+  "slurm source": "https://insitro.github.io/redun/executors.html"
+}

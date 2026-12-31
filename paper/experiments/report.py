@@ -35,7 +35,10 @@ def count(n: int) -> str:
 
 
 def word(n: int) -> str:
-    small = "zero one two three four five six seven eight nine ten".split()
+    small = (
+        "zero one two three four five six seven eight nine ten eleven twelve "
+        "thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty"
+    ).split()
     return small[n] if n < len(small) else str(n)
 
 
@@ -66,8 +69,9 @@ def behavior(tool: dict) -> dict[str, str]:
 
     # A mark in the table means nothing beside a wrong dataset.
     wrong = [n for n, p in probes.items() if p.get("dataset right") is False]
-    if set(wrong) - {"edited_body", "edited_constant"} or not (
-        probes["failing"]["dataset right after it"]
+    if (
+        set(wrong) - {"edited_body", "edited_constant"}
+        or not (probes["failing"]["dataset right after it"])
     ):
         sys.exit(f"{tool['name']}: a wrong dataset: {wrong}")
 
@@ -81,7 +85,8 @@ def behavior(tool: dict) -> dict[str, str]:
     if constant and not body:
         sys.exit(f"{tool['name']}: the table has no mark for this")
     return {
-        "reuse": mark(reuses, "reuse"),
+        # The caption says what the star stands for.
+        "reuse": mark(reuses, "reuse") + "$^{*}$" * ("new cells" in by_hand),
         "failures": mark(
             probes["failing"]["other cells that finished"] == 11, "failures"
         ),
@@ -97,6 +102,66 @@ def behavior(tool: dict) -> dict[str, str]:
         "slurm": {"yes": r"\yes{}", "plugin": "plugin", "no": r"\no{}"}[
             tool["declared"]["slurm"]
         ],
+    }
+
+
+def discussed(tools: list[dict]) -> dict[str, str]:
+    """The counts in the discussion of the table, once the results bear out the
+    sentences that name tools: change the text and this together."""
+    seen = {tool["id"]: behavior(tool) for tool in tools if tool["id"] != "plain"}
+    lines = {tool["id"]: sum(tool["lines"].values()) for tool in tools}
+
+    def those(what: str, *marks: str) -> set[str]:
+        return {name for name, marked in seen.items() if marked[what] in marks}
+
+    reusing = {name for name in seen if seen[name]["reuse"].startswith(r"\yes{}")}
+    stale = {
+        tool["id"]
+        for tool in tools
+        for edit in ("edited_body", "edited_constant")
+        if tool["id"] in reusing and tool["probes"][edit]["dataset is the old one"]
+    }
+    said = {
+        "a labeled dataset, nothing by hand": (
+            {t["id"] for t in tools if not t["declared"]["by_hand"]},
+            {"mushin", "pipefunc", "xyzpy"},
+        ),
+        "both edits, not told where to look": (
+            those("edits", r"\yes{}"),
+            {"mushin", "mandala"},
+        ),
+        "both edits, the file listed": (
+            those("edits", r"\byhand{}"),
+            {"snakemake", "dvc"},
+        ),
+        "old results, a choice": (
+            stale & {"experimaestro", "machinable", "exca"},
+            {"experimaestro", "machinable", "exca"},
+        ),
+        "old results, though the script exited with 0": (
+            {
+                tool["id"]
+                for tool in tools
+                for edit in ("edited_body", "edited_constant")
+                if tool["id"] in stale
+                and tool["probes"][edit]["dataset is the old one"]
+                and not tool["probes"][edit]["exited 0"]
+            },
+            set(),
+        ),
+        "one line shorter than ours": (
+            {name for name in lines if lines[name] < lines["mushin"]},
+            {"pipefunc"} if lines["pipefunc"] == lines["mushin"] - 1 else {None},
+        ),
+        "commits": ({"mushin"} & those("commit", r"\yes{}"), {"mushin"}),
+        "no commits": ({"pipefunc", "xyzpy"} & those("commit", r"\yes{}"), set()),
+    }
+    for sentence, (found, written) in said.items():
+        if found != written:
+            sys.exit(f"the text on {sentence!r} is wrong: {found} for {written}")
+    return {
+        "ReusingTools": word(len(reusing - {"mushin"})),
+        "StaleTools": word(len(stale)),
     }
 
 
@@ -132,6 +197,7 @@ def macros() -> dict[str, str]:
     tools = compared()
     others = [t for t in tools if t["id"] not in ("mushin", "plain")]
     out["ComparedTools"] = word(len(others))
+    out |= discussed(tools)
     out["ComparisonRows"] = "\n".join(
         " & ".join(
             (

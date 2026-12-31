@@ -1,0 +1,4 @@
+ray[tune]==2.61.0
+pandas==3.1.2
+scikit-learn==1.10.0
+xarray==2026.12.0

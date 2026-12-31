@@ -419,11 +419,20 @@ real SLURM installations of one and two nodes. No automated test has a GPU (Sect
 \section{Comparison with similar tools}
 \label{sec:comparison}
 
-We wrote the same small study in \ComparedTools{} tools and in plain Python: two classifiers, two training-set sizes and three
+We wrote the same small study in \mushin{}, in \ComparedTools{} other tools and in plain Python: two classifiers, two training-set sizes and three
 seeds, twelve cells. Each script must run every cell and keep its result, compute only the missing cells when it is run again, and end
 with a labeled dataset. We used a tool's own features wherever it has them and wrote by hand what it lacks, as
-briefly as good style allows. Then we put every script through the same tests. We ran it twice, killed it part of the way, made
+briefly as good style allows. Then we put every script through the same tests. We ran it twice, killed it while a cell was running, made
 one cell fail, added a seed, and edited the module that the study imports. Table~\ref{tab:comparison} shows what happened.
+
+The tools were made for different purposes: to run a function over a grid (pipefunc \citep{pipefunc}, xyzpy
+\citep{xyzpy}, MLXP \citep{arbel2024mlxp}), to cache what functions return (exca \citep{exca}, mandala
+\citep{makelov2024mandala}, redun \citep{redun}), to organize experiments and benchmarks (Experimaestro
+\citep{piwowarski2020experimaestro}, machinable \citep{machinable}, signac \citep{adorf2018signac}, benchopt
+\citep{moreau2022benchopt}), to run workflows of files (Snakemake \citep{molder2025snakemake}, DVC
+\citep{kuprieiev2026dvc}), to track runs (MLflow \citep{zaharia2018mlflow}, Sacred \citep{greff2017sacred}), to
+configure them (Hydra \citep{yadan2019hydra}, hydra-zen \citep{soklaski2022tools}), and to search for good
+settings (Optuna \citep{akiba2019optuna}, Ray Tune \citep{liaw2018tune}).
 
 We chose these tests, and they ask for what \mushin{} is made for. Ending in a labeled dataset, for one, favors the tools that return one.
 A test of search, dashboards or pipelines would rank the same tools differently.
@@ -446,11 +455,34 @@ experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it d
 itself reuses no results, so none can be out of date; the skipping we wrote by hand does not look at the code.
 We edited the body of the swept function, and in another test a constant that it uses; \emph{function}: only the first
 was noticed. All columns but the last are what we saw in the tests; the last is from each tool's documentation. \emph{Plugin}: through an extension. \emph{Option}: only if
-turned on, which we did not do.}
+turned on, which we did not do. ${}^{*}$Resumes a grid itself, but takes no new cells into it; the script finds
+and submits those.}
 \label{tab:comparison}
 \end{table}
 
-[Discussion to come.]
+In every test but the last, every script ended with the right dataset, the one with the failed cell once it was run
+again. After an edit, some returned old results. So the study can be written in any of these tools. What differs is how much one writes, and what
+goes wrong in silence.
+
+\paragraph{The closest tools.} pipefunc and xyzpy also turn a grid over a function into a labeled dataset, skip
+finished cells and go on after a failure, with nothing written by hand. None of this is new in \mushin{}, and pipefunc's
+script is one line shorter than ours. pipefunc can also connect many functions into a pipeline, and xyzpy plots its
+datasets. What \mushin{} adds to these two is that it noticed both edits, records the Git commit, and
+compares the methods with statistical tests, which we did not find in either.
+
+\paragraph{Old results after an edit.} Of the \ReusingTools{} tools that skip finished cells themselves,
+\StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. For some this
+is a choice: the documentation of Experimaestro and of machinable says that changed code does not run a finished
+experiment again, and in exca one raises a version number by hand. Snakemake and DVC noticed both edits because we
+had listed \code{model.py} among the inputs of a cell. Only mandala, like \mushin{}, noticed both without a list of
+files from us. The two go about it differently. mandala, where this has to be turned on, follows the functions that the user marks, shows what
+changed and asks whether to compute again (we said yes). \mushin{} follows the project's imports, needs no marks and does
+not ask, and therefore sometimes computes a cell that did not need it.
+
+\paragraph{What the table does not show.} Many of these tools do things that \mushin{} does not, such as search,
+pipelines and dashboards; Section~\ref{sec:limits} says when to use them. machinable, like \mushin{}, has statistical tests.
+We did not run Weights \& Biases Sweeps \citep{biewald2020wandb} and SEML \citep{seml2023}, which need a server or an
+account, nor xsweep \citep{xsweep}, whose documentation describes a grid that ends in an \code{xarray} dataset and is resumed.
 
 \section{What it costs, and whether it recovers}
 \label{sec:evaluation}

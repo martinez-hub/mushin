@@ -1,0 +1,12 @@
+{
+  "name": "Ray Tune",
+  "packages": ["ray", "pandas", "xarray"],
+  "glue": ["sweep.py"],
+  "run": ["python", "sweep.py"],
+  "parallel": {"file": "sweep.py", "old": "num_cpus=1", "new": "num_cpus=2"},
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["new cells", "dataset"],
+  "records_commit": false,
+  "slurm": "no",
+  "slurm source": "https://docs.ray.io/en/latest/cluster/vms/user-guides/community/slurm.html"
+}

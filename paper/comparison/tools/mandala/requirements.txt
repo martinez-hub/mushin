@@ -1,0 +1,8 @@
+pymandala==0.2.0a0
+graphviz==0.21
+ipython==9.19.1
+pandas==2.3.3
+pyarrow==27.0.0
+scikit-learn==1.10.0
+tqdm==4.70.2
+xarray==2026.12.0

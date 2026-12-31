@@ -19,13 +19,24 @@ means where it has them and by hand where it has not:
     name        the tool's name in the paper
     packages    the distributions whose versions are recorded, the tool's first
     glue        the files a user writes, whose lines are counted
+    uncounted   optional {file: why it is not in "glue"}
     run         the command; `python` stands for the interpreter given
     rerun       the command to run it again, if the tool wants another one
     parallel    {"run": [...]} or {"file", "old", "new"}: two cells at a time
     extend      {"file", "old", "new"}: the edit that adds seed 3 to the grid
     setup       optional commands run once in a fresh project, not counted
+    by_hand     what the script does itself for want of the tool doing it:
+                "reuse" (skip finished cells), "new cells" (find those added to
+                a grid that the tool itself resumes), "failures" (go on after
+                one), "edits" (say what code the cells depend on), "dataset"
+                (gather the results into labeled axes)
+    records_commit  whether the tool notes the git commit: true, false, or
+                "option" if it can and does not unless told; "commit note" says
+                how it is turned on, or where it is if the probe cannot find it
+    slurm       "yes", "plugin" or "no", from the page "slurm source"
 
-Each probe starts from a fresh copy in a git repository. Needs psutil.
+Each probe starts from a fresh copy in a git repository, with a home directory
+of its own, so that no tool finds what another probe left. Needs psutil.
 """
 
 import argparse
@@ -33,6 +44,7 @@ import ast
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -50,8 +62,13 @@ HERE = Path(__file__).resolve().parent
 METHODS, SIZES, SEEDS = ["logistic", "forest"], [100, 400], [0, 1, 2]
 CELLS = [[m, n, s] for m in METHODS for n in SIZES for s in SEEDS]
 FAILS = ["forest", 100, 1]
-EDIT = ("SPLIT = 0", "SPLIT = 100")
+MARKED = r"from probe import report|(probe\.)?report\(\w+\)|import probe"
+# Two edits of model.py with the same effect on the scores: one in the body of
+# the function that is swept, one of a constant that it uses.
+BODY = ("random_state=SPLIT + seed", "random_state=SPLIT + seed + 100")
+CONSTANT = ("SPLIT = 0", "SPLIT = 100")
 TIMEOUT = 300
+SETTLED = 0.4  # seconds since the last cell ended, at least, when the kill comes
 
 
 class Project:
@@ -63,18 +80,28 @@ class Project:
         self.log, self.result = Path(tmp) / "log", Path(tmp) / "result.json"
         self.mark = uuid.uuid4().hex
         shutil.copytree(tool, self.dir)
-        for shared in ("model.py", "probe.py"):
-            shutil.copy(HERE / shared, self.dir)
+        shutil.copy(HERE / "model.py", self.dir)
+        library = Path(tmp) / "library"
+        library.mkdir()
+        shutil.copy(HERE / "probe.py", library)
         (self.dir / "tool.json").unlink()
+        home = Path(tmp) / "home"
+        home.mkdir()
         self.env = {
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.startswith("XDG_")},
+            "HOME": str(home),
+            "PYTHONPATH": str(library),
             "PATH": f"{Path(python).parent}{os.pathsep}{os.environ['PATH']}",
             "PROBE_LOG": str(self.log),
             "PROBE_RESULT": str(self.result),
             "PROBE_MARK": self.mark,
             "PYTHONDONTWRITEBYTECODE": "1",
+            # No tool tells its makers about these runs.
+            "DO_NOT_TRACK": "1",
+            "DVC_NO_ANALYTICS": "1",
+            "MLFLOW_DISABLE_TELEMETRY": "true",
+            "RAY_USAGE_STATS_ENABLED": "0",
         }
-        self.env.pop("PYTHONPATH", None)
         git = ["git", "-c", "user.name=probe", "-c", "user.email=probe@localhost"]
         for command in (
             [*git, "init", "-q"],
@@ -102,6 +129,14 @@ class Project:
         lines = [json.loads(x) for x in self.log.read_text().splitlines()]
         return [x["cell"] for x in lines if x["event"] == event]
 
+    def between_saves(self):
+        """Whether a cell is computing and none ended in the last SETTLED seconds.
+        A tool that runs one cell at a time has then gone on to the next, having
+        saved the one before; one that starts them all has had SETTLED seconds."""
+        events = [json.loads(x) for x in self.log.read_text().splitlines()]
+        ends = [e["time"] for e in events if e["event"] == "end"]
+        return len(events) > 2 * len(ends) and time.time() - max(ends) > SETTLED
+
     def overlap(self):
         """The most cells that were computing at one time."""
         now = most = 0
@@ -114,7 +149,9 @@ class Project:
 
     def run(self, command="run", kill_after=None, **env):
         """Run the script; None if it was killed, else whether it exited with 0.
-        `kill_after`: SIGKILL everything it started once that many cells ended."""
+        `kill_after`: SIGKILL everything it started once that many cells ended
+        and another is computing. (A kill in the moment in which a tool saves a
+        cell can cost that cell, which tells more about the moment.)"""
         self.log.unlink(missing_ok=True)
         self.result.unlink(missing_ok=True)
         words = self.spec.get(command) or self.spec["run"]
@@ -134,7 +171,9 @@ class Project:
             if time.time() > deadline:
                 self.kill()
                 raise TimeoutError(f"{words}: no end after {TIMEOUT} s")
-            if kill_after is not None and len(self.cells("end")) >= kill_after:
+            if kill_after is not None and (
+                len(self.cells("end")) >= kill_after and self.between_saves()
+            ):
                 self.kill()
                 killed = True
             time.sleep(0.05)
@@ -149,11 +188,11 @@ class Project:
             ours = []
             for process in psutil.process_iter():
                 try:
-                    if process.environ().get("PROBE_MARK") == self.mark:
+                    mine = process.environ().get("PROBE_MARK") == self.mark
+                    if mine and process.status() != psutil.STATUS_ZOMBIE:
                         ours.append(process)
-                except (psutil.Error, OSError):
+                except (psutil.Error, OSError):  # ended while we looked at it
                     pass
-            ours = [p for p in ours if p.status() != psutil.STATUS_ZOMBIE]
             if not ours:
                 return
             for process in ours:
@@ -185,22 +224,27 @@ class Project:
         return dict(zip(map(tuple, cells), json.loads(done.stdout), strict=True))
 
     def files_with(self, *needles):
-        """For each string, whether a file the tool wrote holds it. The files it
-        was given, and git's own, are left out."""
+        """For each string, a file the tool wrote that holds it, in the project or
+        the home directory, and the files that are not text, where a string may
+        hide (compressed, say). Files it was given, and git's own, are left out."""
         given = subprocess.run(
             ["git", "ls-files"], cwd=self.dir, check=True, capture_output=True
         )
         given = set(given.stdout.decode().splitlines())
-        found = dict.fromkeys(needles)
-        for path in sorted(self.dir.rglob("*")):
-            name = path.relative_to(self.dir).as_posix()
+        found, binary = dict.fromkeys(needles), []
+        home = self.dir.parent / "home"
+        for path in [*sorted(self.dir.rglob("*")), *sorted(home.rglob("*"))]:
+            name = path.relative_to(self.dir.parent).as_posix()
+            name = name.removeprefix("project/")
             if name in given or name.startswith(".git/") or not path.is_file():
                 continue
             data = path.read_bytes()
+            if b"\0" in data:
+                binary.append(name)
             for needle in needles:
                 if found[needle] is None and needle.encode() in data:
                     found[needle] = name
-        return found
+        return found, binary
 
 
 def lines(path: Path) -> int:
@@ -231,16 +275,39 @@ def lines(path: Path) -> int:
     return len(kept)
 
 
+def check(tool: Path, spec: dict) -> None:
+    """The count of lines must hold for all a user writes, and only for that."""
+    files = {
+        f.relative_to(tool).as_posix()
+        for f in tool.rglob("*")
+        if f.is_file() and "__pycache__" not in f.parts
+    }
+    notes = {"tool.json", "notes.md", "requirements.txt", ".python-version"}
+    named = {*spec["glue"], *spec.get("uncounted", {})}
+    assert files - notes == named, (files - notes, named)
+    marked = [
+        line.split("# probe")[0].strip()
+        for f in spec["glue"]
+        for line in (tool / f).read_text().splitlines()
+        if "# probe" in line
+    ]
+    assert all(re.fullmatch(MARKED, line) for line in marked), marked
+    known = {"reuse", "new cells", "failures", "edits", "dataset"}
+    assert set(spec["by_hand"]) <= known, spec["by_hand"]
+
+
 def fresh(p):
     """All twelve cells run once and the dataset is right."""
     ok = p.run()
+    found, binary = p.files_with(p.commit, p.sklearn)
     return {
         "exited 0": ok,
         "cells computed": len(p.cells("start")),
         "dataset right": p.dataset() == p.truth(CELLS),
         "recorded": {
-            "git commit": p.files_with(p.commit)[p.commit],
-            "scikit-learn version": p.files_with(p.sklearn)[p.sklearn],
+            "git commit": found[p.commit],
+            "scikit-learn version": found[p.sklearn],
+            "files that are not text": sorted({Path(b).suffix or b for b in binary}),
         },
     }
 
@@ -257,8 +324,9 @@ def again(p):
 
 
 def killed(p):
-    """Everything is killed once five cells have ended; then it is run again."""
-    assert p.run(kill_after=5, PROBE_SLEEP="0.7") is None, "it ended before the kill"
+    """Everything is killed while a cell computes, five or more having ended;
+    then it is run again."""
+    assert p.run(kill_after=5, PROBE_SLEEP="1") is None, "it ended before the kill"
     finished = p.cells("end")
     ok = p.run("rerun")
     computed = p.cells("start")
@@ -298,11 +366,10 @@ def extended(p):
     }
 
 
-def edited(p):
-    """The module the study imports is edited, which changes the scores."""
+def after_edit(p, edit):
     p.run()
     old = p.truth(CELLS)
-    p.edit("model.py", *EDIT)
+    p.edit("model.py", *edit)
     ok = p.run("rerun")
     new = p.truth(CELLS)
     got = p.dataset()
@@ -315,14 +382,24 @@ def edited(p):
     }
 
 
+def edited_body(p):
+    """The function that the study imports and sweeps is edited."""
+    return after_edit(p, BODY)
+
+
+def edited_constant(p):
+    """A constant that this function uses is edited, not the function."""
+    return after_edit(p, CONSTANT)
+
+
 def parallel(p):
     """Two cells at a time."""
     how = p.spec["parallel"]
     if "run" in how:
-        ok = p.run("parallel run", PROBE_SLEEP="0.7")
+        ok = p.run("parallel run", PROBE_SLEEP="2")
     else:
         p.edit(**how)
-        ok = p.run(PROBE_SLEEP="0.7")
+        ok = p.run(PROBE_SLEEP="2")
     return {
         "exited 0": ok,
         "cells at one time": p.overlap(),
@@ -330,7 +407,16 @@ def parallel(p):
     }
 
 
-PROBES = [fresh, again, killed, failing, extended, edited, parallel]
+PROBES = [
+    fresh,
+    again,
+    killed,
+    failing,
+    extended,
+    edited_body,
+    edited_constant,
+    parallel,
+]
 
 
 def main():
@@ -342,6 +428,7 @@ def main():
     parser.add_argument("--save", type=Path, help="write the results to this file")
     args = parser.parse_args()
     spec = json.loads((args.tool / "tool.json").read_text())
+    check(args.tool, spec)
     python = os.path.abspath(args.python)  # not resolved: a venv's is a link
     versions = subprocess.run(
         [

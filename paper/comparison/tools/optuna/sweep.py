@@ -29,7 +29,7 @@ if __name__ == "__main__":
     # Queue the cells that have no result, whether new, failed or cut off by a kill.
     kept = study.get_trials(states=[TrialState.COMPLETE, TrialState.WAITING])
     for values in product(*GRID.values()):
-        cell = dict(zip(GRID, values))
+        cell = dict(zip(GRID, values, strict=True))
         if cell not in [trial.user_attrs for trial in kept]:
             study.enqueue_trial(cell, user_attrs=cell)
     queue = study.get_trials(states=[TrialState.WAITING])

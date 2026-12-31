@@ -23,7 +23,10 @@ def completed():
     """The accuracy of each completed run, by cell."""
     scores = {}
     for path in Path("runs").glob("*/run.json"):
-        run = json.loads(path.read_text())
+        try:
+            run = json.loads(path.read_text())
+        except json.JSONDecodeError:  # killed while Sacred was rewriting it
+            continue
         if run["status"] == "COMPLETED":
             config = json.loads(path.with_name("config.json").read_text())
             scores[tuple(config[name] for name in GRID)] = run["result"]

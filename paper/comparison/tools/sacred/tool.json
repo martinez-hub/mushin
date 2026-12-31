@@ -8,5 +8,9 @@
     "old": "if __name__ == \"__main__\":\n    done = completed()\n    for cell in product(*GRID.values()):\n        if cell not in done:\n            ex.run(config_updates=dict(zip(GRID, cell, strict=True)))\n",
     "new": "def run(cell):\n    ex.run(config_updates=dict(zip(GRID, cell, strict=True)))\n\n\nif __name__ == \"__main__\":\n    from multiprocessing import Pool\n\n    done = completed()\n    todo = [cell for cell in product(*GRID.values()) if cell not in done]\n    with Pool(2) as pool:\n        pool.map(run, todo)\n"
   },
-  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"}
+  "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
+  "by_hand": ["reuse", "dataset"],
+  "records_commit": true,
+  "slurm": "no",
+  "slurm source": "https://sacred.readthedocs.io/en/stable/"
 }

@@ -1,10 +1,10 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """What the probes see of a sweep: a line in a log as each cell starts and ends,
-and the dataset the sweep's script ends with. No tool's script knows of the log:
-`model.train` writes it, whoever calls it."""
+and the dataset the sweep's script ends with. To the tools this is a library like
+any other: it lies outside of the project, on the PYTHONPATH."""
 
-import functools
+import contextlib
 import json
 import os
 import time
@@ -18,19 +18,16 @@ def _log(event, cell):
     os.close(fd)
 
 
-def watched(train):
-    @functools.wraps(train)
-    def wrapper(method, n_train, seed):
-        cell = [str(method), int(n_train), int(seed)]
-        _log("start", cell)
-        time.sleep(float(os.environ.get("PROBE_SLEEP", 0)))
-        if os.environ.get("PROBE_FAIL") == json.dumps(cell):
-            raise RuntimeError(f"cell {cell} fails")
-        value = train(method=cell[0], n_train=cell[1], seed=cell[2])
-        _log("end", cell)
-        return value
-
-    return wrapper
+@contextlib.contextmanager
+def computing(method, n_train, seed):
+    """Around the computation of a cell. No "end" for one that fails."""
+    cell = [str(method), int(n_train), int(seed)]
+    _log("start", cell)
+    time.sleep(float(os.environ.get("PROBE_SLEEP", 0)))
+    if os.environ.get("PROBE_FAIL") == json.dumps(cell):
+        raise RuntimeError(f"cell {cell} fails")
+    yield
+    _log("end", cell)
 
 
 def report(ds):
