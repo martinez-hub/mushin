@@ -911,7 +911,15 @@ if __name__ == "__main__":
         ("killed", "basic"),
         # The driver outlives the job, and records its end over the record the
         # job left.
-        ("killed", "submitit_local"),
+        pytest.param(
+            "killed",
+            "submitit_local",
+            marks=pytest.mark.skipif(
+                sys.platform == "win32",
+                reason="submitit's local executor sends POSIX signals (SIGKILL) "
+                "Windows lacks",
+            ),
+        ),
     ],
 )
 def test_a_rerun_after_an_edit_to_an_imported_module_starts_fresh(
