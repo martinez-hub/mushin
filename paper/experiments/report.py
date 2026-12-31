@@ -38,6 +38,12 @@ BLIND_SPOTS = [
     "a data file the task reads",
     "a setting the driver script changes in place",
 ]
+#: The changes after which it computed cells that did not need it.
+NEEDLESS = [
+    "a comment inside the task function",
+    "a function of an imported module that the task never calls",
+    "a seed added to the grid and to a table the task reads",
+]
 
 
 def load(name: str) -> dict:
@@ -186,6 +192,23 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             },
             set(),
         ),
+        "every tool with old results is accounted for": (
+            stale,
+            {
+                *("exca", "experimaestro", "machinable", "joblib", "pipefunc"),
+                *("benchopt", "xyzpy", "signac", "ray_tune"),
+            },
+        ),
+        "plain Python": (
+            {
+                fact
+                for fact in ("edited_body", "edited_constant")
+                if next(t for t in tools if t["id"] == "plain")["probes"][fact][
+                    "dataset is the old one"
+                ]
+            },
+            {"edited_body", "edited_constant"},
+        ),
         "the shortest script": (
             {name for name in lines if lines[name] == min(lines.values())},
             {"pipefunc"},
@@ -268,7 +291,7 @@ def macros() -> dict[str, str]:
     )
 
     out["OverheadRepeats"] = word(overhead["repeats"])
-    first, last = overhead["rows"][0], overhead["rows"][-1]
+    last = overhead["rows"][-1]
     out["OverheadCells"] = str(last["cells"])
     for key, name in (("hydra", "Hydra"), ("mushin", "Mushin"), ("resume", "Resume")):
         out[f"Overhead{name}"] = f"{last[key]['ms_per_cell']:.0f}"
@@ -286,22 +309,15 @@ def macros() -> dict[str, str]:
         if last[name]["ms_per_cell"] > last["mushin"]["ms_per_cell"] / 10:
             sys.exit(f"{name} is not far faster than mushin")
     # How far the repeats of the measurements the text quotes are from their median.
-    for name, row, quoted in (
-        ("Spread", last, ("hydra", "mushin", "resume", "joblib", "pipefunc", "xyzpy")),
-        ("FirstSpread", first, ("hydra", "mushin")),
-    ):
-        out[f"Overhead{name}"] = str(
-            math.ceil(
-                max(
-                    100 * abs(seconds / statistics.median(row[key]["seconds"]) - 1)
-                    for key in quoted
-                    for seconds in row[key]["seconds"]
-                )
+    out["OverheadSpread"] = str(
+        math.ceil(
+            max(
+                100 * abs(seconds / statistics.median(last[key]["seconds"]) - 1)
+                for key in ("hydra", "mushin", "resume", *overhead["others"])
+                for seconds in last[key]["seconds"]
             )
         )
-    out["OverheadFirstCells"] = word(first["cells"])
-    extra = first["mushin"]["ms_per_cell"] - first["hydra"]["ms_per_cell"]
-    out["OverheadFirstExtra"] = f"{extra:.0f}"
+    )
     out["OverheadMinuteCell"] = f"{100 * last['mushin']['ms_per_cell'] / 60_000:.1f}"
 
     trials = crash["trials"]
@@ -329,8 +345,10 @@ def macros() -> dict[str, str]:
     noticed = [r["change"] for r in stale if r["right"]]
     if noticed != NOTICED or not all(r["right"] for r in kinds if r not in stale):
         sys.exit(f"the text names other changes than mushin noticed: {noticed}")
-    # Nothing to compute, and yet it did.
-    out["EditNeedless"] = word(sum(r["ran"] > 0 for r in kinds if not r["needed"]))
+    needless = [r["change"] for r in kinds if r["ran"] > r["needed"]]
+    if needless != NEEDLESS:
+        sys.exit(f"the text names other needless work: {needless}")
+    out["EditNeedless"] = word(len(needless))
     return out
 
 
