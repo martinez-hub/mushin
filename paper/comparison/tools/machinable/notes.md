@@ -20,7 +20,7 @@ also describes unreleased features. `S` is `site-packages/machinable`. No teleme
   next run waits until its heartbeat is stale: "The default window is 90 s"
   <https://machinable.org/design/format>. With a stub the rerun took 95 s, or 17 s with
   `MACHINABLE_HEARTBEAT_WINDOW=12`. A cell that raises releases its claim: no wait.
-- **failing**: `launch` raises at the first failure and exits 1, so the 4 cells after it
+- **failing**: the loop is ours, so "n/a" in the table: `launch` raises at the first failure and exits 1, so the 4 cells after it
   do not start (7 others finished); the next run computes those and the failed one, 5.
   The docs name no option to go on. With `multiprocess.py` (tried with a stub `train`) the
   11 others finish, as `Pool.map` runs every task before it raises; the next run does 1.

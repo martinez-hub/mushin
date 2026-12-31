@@ -5,17 +5,12 @@ from model import train
 from probe import report  # probe
 from xsweep import SweepPolicy, sweep
 
-
-@sweep(
-    "loop(method, n_train, seed) -> accuracy()",
-    store_chunks={"method": 1, "n_train": 1, "seed": 1},
-    force_unlock="--unlock" in sys.argv,
-)
-def study(method, n_train, seed):
-    return train(method, n_train, seed)
-
-
 if __name__ == "__main__":
+    study = sweep(
+        "loop(method, n_train, seed) -> accuracy()",
+        store_chunks={"method": 1, "n_train": 1, "seed": 1},
+        force_unlock="--unlock" in sys.argv,
+    )(train)
     # A store refuses a larger grid, so each seed gets one of its own.
     parts = []
     for seed in [0, 1, 2]:

@@ -10,7 +10,7 @@
     "new": "with get(\"multiprocess\", {\"processes\": 2}):\n    runs = [get(\"digits\", cell).launch() for cell in cells]"
   },
   "extend": {"file": "sweep.py", "old": "[0, 1, 2]", "new": "[0, 1, 2, 3]"},
-  "by_hand": ["dataset"],
+  "by_hand": ["loop", "dataset"],
   "records_commit": "option",
   "commit note": "with Project(\".\"): around the calls of launch",
   "slurm": "plugin",

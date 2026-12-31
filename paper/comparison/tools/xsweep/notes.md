@@ -5,7 +5,7 @@ Sources: installed files as `file:line`; STORE, PLAN, WHY and LIMITS are `guide/
 measured, the rest is read. Its README says "v0 - experimental". No network calls, so no telemetry.
 
 ## The script
-`@sweep` lifts the function, an `xr.Dataset` holds the grid, a Zarr store holds results and a `status`.
+`sweep(...)` lifts the function, an `xr.Dataset` holds the grid, a Zarr store holds results and a `status`.
 - **A store per seed**, by hand ("new cells"): a store refuses a grid that has grown. STORE: "Extending an
   axis and resuming is refused rather than silently misaligned. There is no store reindexing." Its advice,
   given for clusters, is ours for seeds: "partition the space at submission, one store per task, and merge
@@ -17,8 +17,9 @@ measured, the rest is read. Its README says "v0 - experimental". No network call
 - **`--unlock`**, in `rerun`: a store that is being written has a lock file, which SIGKILL leaves. STORE:
   "`force_unlock=True` is the honest override rather than a staleness heuristic". Always on, it would
   let two runs write one store (`lock.py:63`), so our script takes it as a flag.
-- **`@sweep`, not `sweep(...)(train)`**, two lines shorter: with that, `executor="process"` ends in
-  "is not a sweeper" and a `BrokenProcessPool` (ran; `sweeper.py:210`).
+- **`sweep(...)(train)`**, not `@sweep` on a function of ours, as in its guide, which takes two lines more. The
+  shorter form cannot use `executor="process"`, which ends in "is not a sweeper" and a `BrokenProcessPool` (ran;
+  `sweeper.py:210`); `"thread"` works.
 
 ## The probes
 - **fresh**: 12 cells, right. The dataset is what the call returns; `xr.concat` joins the seeds.
@@ -41,7 +42,7 @@ measured, the rest is read. Its README says "v0 - experimental". No network call
   (`sweeper.py:246`), and STORE: "keep one store per version". Raised on the same store, it is refused,
   0 computed; with a new path 12 are (ran). With a hash of `model.py` as version and
   folder, four lines more and not in the documentation, both edits: 12 computed, right (ran).
-- **parallel**: 2 at a time by `executor="process", max_workers=2`; `"thread"` too (ran). Cells of one seed
+- **parallel**: 2 at a time by `executor="thread", max_workers=2`; with `@sweep`, `"process"` too (ran). Cells of one seed
   only: the seeds' stores come one after the other. The parent alone writes.
 
 ## The other ways (same probes)

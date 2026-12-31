@@ -85,9 +85,9 @@ class Project:
         count = len(cells.read_text().splitlines()) if cells.exists() else 0
         return done.returncode, done.stdout, done.stderr, count
 
-    def cells(self, arguments="{}", **env):
+    def cells(self, arguments="{}", file="study.py", **env):
         """How many cells a run that must succeed computes."""
-        code, _, err, count = self.python("study.py", arguments, **env)
+        code, _, err, count = self.python(file, arguments, **env)
         assert code == 0, err
         return count
 
@@ -95,6 +95,29 @@ class Project:
         text = (self.dir / file).read_text()
         assert text.count(old) == 1, (file, old)
         (self.dir / file).write_text(text.replace(old, new))
+
+    def jobs_end(self):
+        """Wait until no SLURM job of this project's is left."""
+        names = ["squeue", "--noheader", "-o", "%Z"]
+        for _ in range(600):
+            done = subprocess.run(names, capture_output=True, text=True, check=True)
+            if str(self.dir) not in done.stdout:
+                return
+            time.sleep(0.2)
+        raise AssertionError("a job is still there after two minutes")
+
+    def commit(self, *first):
+        """Commit everything, after the git command `first` if there is one,
+        and return the commit."""
+        git = ["git", "-c", "user.name=x", "-c", "user.email=x@localhost"]
+        for command in (first, ["add", "-A"], ["commit", "-qm", "x"]):
+            if command:
+                subprocess.run([*git, *command], cwd=self.dir, check=True)
+        head = [*git, "rev-parse", "HEAD"]
+        done = subprocess.run(
+            head, cwd=self.dir, check=True, text=True, capture_output=True
+        )
+        return done.stdout.strip()
 
 
 def dry_run(p):
@@ -171,11 +194,11 @@ def settings(p):
 
 
 def blind_spots(p):
-    """a data file, a module loaded by a computed name, an environment variable, a command-line option, a program that is started and a line that changes a setting are not seen, an edit where it is defined is"""
+    """a data file, a module loaded by a computed name or from a folder that the function adds to sys.path, an environment variable, a command-line option, a program that is started and a line that changes a setting or a state are not seen, an edit where the setting is defined is"""
     p.edit(
         "study.py",
         "@mushin.sweep\n",
-        'CONFIG = {}\nCONFIG["lr"] = 1\nOPTION = len(sys.argv)\n\n@mushin.sweep\n',
+        'CONFIG = {}\nCONFIG["lr"] = 1\nrandom.seed(0)\nOPTION = len(sys.argv)\n\n@mushin.sweep\n',
     )
     p.edit(
         "study.py",
@@ -183,14 +206,28 @@ def blind_spots(p):
         '+ seed + data + CONFIG["lr"] + OPTION + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
     )
     p.edit(
-        "study.py", "import importlib, os, sys", "import importlib, os, subprocess, sys"
+        "study.py",
+        "import importlib, os, sys",
+        "import importlib, os, random, subprocess, sys",
     )
+    p.edit(
+        "study.py",
+        "    return dict(",
+        "    sys.path.insert(0, str(mushin.original_cwd() / 'more'))\n"
+        "    from late import V\n"
+        "    data += V + random.random()\n"
+        "    return dict(",
+    )
+    (p.dir / "more").mkdir()
+    (p.dir / "more" / "late.py").write_text("V = 0\n")
     (p.dir / "program.py").write_text("print(1)")
     assert p.cells() == 6
     (p.dir / "data.txt").write_text("100")
     (p.dir / "plugin.py").write_text("V = 10\n")
     (p.dir / "program.py").write_text("print(5)")
+    (p.dir / "more" / "late.py").write_text("V = 7\n")
     p.edit("study.py", '["lr"] = 1', '["lr"] = 3')
+    p.edit("study.py", "seed(0)", "seed(1)")
     assert p.cells(OFFSET="1") == 0
     assert p.python("study.py", "{}", "an option", OFFSET="1")[3] == 0
     p.edit("study.py", "CONFIG = {}", 'CONFIG = {"wd": 1}')
@@ -258,11 +295,9 @@ else:
 
 
 def records(p):
-    """a cell's record says whether files were not committed and lists seven packages, or all of them once per sweep"""
-    git = ["git", "-c", "user.name=x", "-c", "user.email=x@localhost"]
+    """a cell's record says whether files were not committed, the sweep's folder among them unless ignored, and lists seven packages, or all of them once per sweep"""
     (p.dir / ".gitignore").write_text("out*\ncells\n__pycache__\n")
-    for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
-        subprocess.run([*git, *command], cwd=p.dir, check=True)
+    p.commit("init", "-q")
 
     def record(name, *more):
         p.cells(f"dict(working_dir='{name}'{''.join(more)})")
@@ -281,6 +316,11 @@ def records(p):
             "omegaconf",
         ]
     )
+    # Its own folder makes the next run dirty, unless it is ignored.
+    assert record("sweep")["git"]["dirty"] is False
+    assert record("out3")["git"]["dirty"] is True
+    p.commit()
+    assert record("out4")["git"]["dirty"] is False
     (p.dir / "new.txt").write_text("")
     assert record("out2", ", capture_env=True")["git"]["dirty"] is True
     named = [
@@ -559,6 +599,39 @@ if __name__ == "__main__":
     assert p.cells() == 2
 
 
+def moved(p):
+    """once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later"""
+    study = """
+import mushin
+
+def helper(x):
+    return 1 * x
+
+@mushin.sweep
+def study(x):
+    open(__import__("os").environ["CELLS"], "a").write("cell\\n")
+    return dict(y=helper(x))
+"""
+    run = """
+if __name__ == "__main__":
+    study.run(x=mushin.multirun([1, 2]), working_dir="out", resume=True)
+"""
+    (p.dir / "study.py").write_text(study + run)
+    assert p.cells() == 2
+    p.edit("study.py", "1 * x", "2 * x")
+    assert p.cells() == 2
+    p.edit("study.py", "2 * x", "3 * x")
+    (p.dir / "study.py").rename(p.dir / "renamed.py")
+    assert p.cells(file="renamed.py") == 0
+    p.edit("renamed.py", "3 * x", "4 * x")
+    assert p.cells(file="renamed.py") == 0
+    (p.dir / "task.py").write_text(study.replace("1 * x", "5 * x"))
+    (p.dir / "study.py").write_text("import mushin\nfrom task import study\n" + run)
+    assert p.cells() == 0
+    p.edit("task.py", "5 * x", "6 * x")
+    assert p.cells() == 0
+
+
 def killed_running(p):
     """show still lists a cell that was killed while it was computing as running"""
     p.edit(*SLEEPS)
@@ -566,6 +639,41 @@ def killed_running(p):
         pass
     _, out, err, _ = p.python("-c", "import mushin; print(mushin.show('out'))")
     assert "1 running" in out and "not finished" in out, out + err
+
+
+def open_program(p):
+    """a program that imported a file before it was edited runs the old code, and its results are recorded as the new code's"""
+    p.edit(
+        "study.py",
+        "    ds = study.run(",
+        "    if 'EDIT' in os.environ:\n"
+        "        open('helper.py', 'w').write('def double(x): return 5 * x')\n"
+        "    ds = study.run(",
+    )
+    assert p.cells(EDIT="1") == 6
+    result = json.loads((p.dir / "out" / "0" / "mushin_metrics.json").read_text())
+    assert result["score"] == 2, result
+    assert p.cells() == 0
+
+
+def waiting_job(p):
+    """a SLURM job runs the code as it is when the job starts, and records the commit of when run was called"""
+    (p.dir / ".gitignore").write_text("out*\ncells\n__pycache__\n")
+    old = p.commit("init", "-q")
+    slurm = "launcher='submitit_slurm', launcher_config=mushin.slurm(cpus=1, mem_gb=1, timeout_min=5, cells_per_job=6, additional_parameters=dict(begin='now+15')), wait=False"
+    code, _, err, _ = p.python("study.py", f"dict({slurm})")
+    assert code == 0, err
+    p.edit("helper.py", "2 * x", "5 * x")
+    new = p.commit()
+    folder = p.dir / "out" / "0"
+    for _ in range(600):
+        if (folder / "mushin_metrics.json").exists():
+            break
+        time.sleep(0.2)
+    assert json.loads((folder / "mushin_metrics.json").read_text())["score"] == 5
+    sha = json.loads((folder / "mushin_provenance.json").read_text())["git"]["sha"]
+    assert sha == old != new
+    p.jobs_end()
 
 
 def record_lost(p):
@@ -605,12 +713,7 @@ def collect_first(p):
     assert code == 0, err
     elsewhere = Path(tempfile.mkdtemp(dir=p.dir))
     collect = f"import mushin; print(mushin.collect({str(p.dir / 'out')!r}).score.size)"
-    names = ["squeue", "--noheader", "-o", "%Z"]
-    for _ in range(600):
-        queue = subprocess.run(names, capture_output=True, text=True, check=True).stdout
-        if str(p.dir) not in queue:
-            break
-        time.sleep(0.2)
+    p.jobs_end()
     was, p.dir = p.dir, elsewhere
     code, out, err, _ = p.python("-c", collect)
     assert code == 1 and "importable" in err, out + err
@@ -646,6 +749,7 @@ CLAIMS = [
     collect_first,
     *(record_lost, own_comment, fixed_values, killed_running),
     for_its_effect,
+    *(moved, open_program, waiting_job),
 ]
 
 
