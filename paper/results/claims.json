@@ -21,15 +21,15 @@
   "any other edit of an imported file counts, even to a function never called",
   "an edit to a helper in the function's own file counts, and undoing it counts again",
   "a changed setting counts",
-  "a data file, a module loaded by a computed name, an environment variable, a command-line option, a program that is started and a line that changes a setting are not seen, an edit where it is defined is",
+  "a data file, a module loaded by a computed name or from a folder that the function adds to sys.path, an environment variable, a command-line option, a program that is started and a line that changes a setting or a state are not seen, an edit where the setting is defined is",
   "in a notebook the values of variables are not seen, and a function's code is",
   "a new version of an installed package is not seen",
   "after a cell that raises an exception the others finish, run raises, and the next run computes what is missing",
   "on_error=\"nan\" returns the dataset with NaN in the failed cells",
   "every cell is computed again if the function had to be corrected after a failure",
   "a cell runs in a numbered folder of its own, original_cwd is where the program was started, and best can look for the lowest",
-  "a cell's record says whether files were not committed and lists seven packages, or all of them once per sweep",
-  "mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, unless the grid, its settings or its code changed",
+  "a cell's record says whether files were not committed, the sweep's folder among them unless ignored, and lists seven packages, or all of them once per sweep",
+  "mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, not one in a subfolder and also without resume=True, unless the grid, its settings or its code changed",
   "show, best (over seeds too), diff and collect read a folder without the code that made it, arrays too",
   "compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, refuses failed cells and a third dimension, and ds.sel(method=...) picks no method",
   "a second run in the same folder stops at once with an error",
@@ -38,6 +38,10 @@
   "a cell that lost its record runs again, but not (the gap) if a killed resume had copied it and the copy lost its record too",
   "a comment counts inside the swept function, and not elsewhere in its file",
   "an argument that is not swept is a number, a string, a boolean or a list in hydra_list, and run refuses a bare list, a dict, an array, None, and swept classes or functions",
-  "show still lists a cell that was killed while it was computing as running"
+  "show still lists a cell that was killed while it was computing as running",
+  "in the program's own file a module imported only for its effect and a function looked up by its name are not seen; with the function in an imported file they are, but in cells from before it was moved there",
+  "once the function's file has a new name, or the function is in another file, edits to that file are not seen, then or later, but edits to the function itself are",
+  "a program that imported a file before it was edited runs the old code, and its results are recorded as the new code's",
+  "a SLURM job runs the code as it is when the job starts, and records the commit of when run was called"
  ]
 }
