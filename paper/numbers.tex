@@ -9,37 +9,39 @@
 None: it was complete & 0 \\
 Added two seeds: \code{range(12)} for \code{range(10)} & 24 \\
 Edited one classifier in \code{models.py} & 144 \\}
-\newcommand{\ComparedTools}{twenty}
+\newcommand{\ComparedTools}{22}
 \newcommand{\MushinLines}{13}
 \newcommand{\PlainLines}{15}
 \newcommand{\FewestLines}{8}
 \newcommand{\MostLines}{34}
-\newcommand{\ReusingTools}{fourteen}
-\newcommand{\StaleTools}{nine}
-\newcommand{\ShorterTools}{five}
-\newcommand{\PipefuncLines}{eight}
-\newcommand{\JoblibLines}{nine}
+\newcommand{\ReusingTools}{16}
+\newcommand{\StaleTools}{ten}
+\newcommand{\ShorterTools}{six}
+\newcommand{\PipefuncLines}{8}
+\newcommand{\JoblibLines}{9}
 \newcommand{\ComparisonRows}{\mushin{} & 13 & \yes{} & \yes{} & \yes{} & \yes{} & \yes{} & plugin \\
 pipefunc & 8 & \yes{} & \yes{} & function & \yes{} & \no{} & plugin \\
-joblib & 9 & \yes{} & \no{} & function & \byhand{} & \no{} & plugin \\
+joblib & 9 & \yes{} & \no{} & function & \byhand{} & \no{} & \no{} \\
 checkpointer & 10 & \yes{} & \notasked{} & \yes{} & \byhand{} & \no{} & \no{} \\
+Krum & 11 & \yes{} & \no{} & \yes{} & \byhand{} & \yes{} & \no{} \\
 mandala & 12 & \yes{} & \notasked{} & \yes{}$^{\dagger}$ & \byhand{} & \no{} & \no{} \\
 xyzpy & 12 & \yes{} & \yes{} & \no{} & \yes{} & \no{} & \yes{} \\
 plain Python & 15 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \no{} & \no{} \\
 redun & 16 & \yes{} & \yes{} & listed & \byhand{} & \yes{} & \no{} \\
 signac + signac-flow & 16 & \yes{} & \no{} & \no{} & \byhand{} & option & \yes{} \\
+xsweep & 18 & \yes{}$^{*}$ & \yes{} & \no{} & \yes{} & \no{} & \no{} \\
 Snakemake & 19 & \yes{} & \yes{} & listed & \byhand{} & \no{} & plugin \\
+machinable & 19 & \yes{} & \no{} & \no{} & \byhand{} & option & plugin \\
 Experimaestro & 20 & \yes{} & \yes{} & \no{} & \byhand{} & \yes{} & \yes{} \\
 exca & 20 & \yes{} & \yes{} & \no{} & \byhand{} & option & \yes{} \\
-machinable & 20 & \yes{} & \no{} & \no{} & \byhand{} & \yes{} & plugin \\
 MLXP & 21 & \byhand{} & \yes{} & \notasked{} & \byhand{} & option & \yes{} \\
 MLflow Tracking & 21 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \yes{} & \no{} \\
+Sacred & 23 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \yes{} & \no{} \\
 Hydra & 24 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & plugin \\
 DVC & 25 & \yes{} & \yes{} & listed & \byhand{} & \yes{} & \no{} \\
+Optuna & 26 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & \no{} \\
 hydra-zen & 27 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & plugin \\
-Sacred & 28 & \byhand{} & \notasked{} & \notasked{} & \byhand{} & \yes{} & \no{} \\
-Optuna & 30 & \byhand{} & \yes{} & \notasked{} & \byhand{} & \no{} & \no{} \\
-Ray Tune & 33 & \yes{}$^{*}$ & \yes{} & \no{} & \byhand{} & \no{} & \no{} \\
+Ray Tune & 29 & \yes{}$^{*}$ & \yes{} & \no{} & \byhand{} & \no{} & \no{} \\
 benchopt & 34 & \yes{} & \yes{} & \no{} & \byhand{} & \no{} & plugin \\}
 \newcommand{\OverheadRepeats}{five}
 \newcommand{\OverheadCells}{500}
@@ -53,12 +55,14 @@ benchopt & 34 & \yes{} & \yes{} & \no{} & \byhand{} & \no{} & plugin \\}
 \newcommand{\OverheadMinuteCell}{0.1}
 \newcommand{\CrashCells}{30}
 \newcommand{\CrashTrials}{200}
-\newcommand{\CrashKills}{745}
-\newcommand{\CrashDamaged}{562}
-\newcommand{\CrashKept}{15{,}602}
+\newcommand{\CrashKills}{740}
+\newcommand{\CrashDamaged}{563}
+\newcommand{\CrashReused}{37}
+\newcommand{\CrashKept}{15{,}486}
 \newcommand{\CrashRerun}{none}
 \newcommand{\EditKinds}{16}
 \newcommand{\EditStale}{six}
 \newcommand{\EditNoticed}{three}
 \newcommand{\EditMissed}{three}
 \newcommand{\EditNeedless}{three}
+\newcommand{\EditRight}{seven}
