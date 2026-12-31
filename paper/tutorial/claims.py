@@ -147,16 +147,16 @@ def settings(p):
 
 
 def blind_spots(p):
-    """a data file, a module loaded by a computed name, an environment variable, a program that is started and a line that changes a setting are not seen, an edit where it is defined is"""
+    """a data file, a module loaded by a computed name, an environment variable, a command-line option, a program that is started and a line that changes a setting are not seen, an edit where it is defined is"""
     p.edit(
         "study.py",
         "@mushin.sweep\n",
-        'CONFIG = {}\nCONFIG["lr"] = 1\n\n@mushin.sweep\n',
+        'CONFIG = {}\nCONFIG["lr"] = 1\nOPTION = len(sys.argv)\n\n@mushin.sweep\n',
     )
     p.edit(
         "study.py",
         "+ seed + data",
-        '+ seed + data + CONFIG["lr"] + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
+        '+ seed + data + CONFIG["lr"] + OPTION + int(subprocess.check_output([sys.executable, mushin.original_cwd() / "program.py"]))',
     )
     p.edit(
         "study.py", "import importlib, os, sys", "import importlib, os, subprocess, sys"
@@ -168,6 +168,7 @@ def blind_spots(p):
     (p.dir / "program.py").write_text("print(5)")
     p.edit("study.py", '["lr"] = 1', '["lr"] = 3')
     assert p.cells(OFFSET="1") == 0
+    assert p.python("study.py", "{}", "an option", OFFSET="1")[3] == 0
     p.edit("study.py", "CONFIG = {}", 'CONFIG = {"wd": 1}')
     assert p.cells(OFFSET="1") == 6
 
@@ -287,7 +288,7 @@ def installed_package(p):
 
 
 def failure(p):
-    """after a failed cell the others finish, run raises, and the next run computes what is missing"""
+    """after a cell that raises an exception the others finish, run raises, and the next run computes what is missing"""
     code, _, err, count = p.python("study.py", FAIL="1")
     assert (code, count) == (1, 6) and "this cell fails" in err, err
     assert p.cells() == 3
@@ -472,6 +473,30 @@ def one_run(p):
         first.wait()
 
 
+def collect_first(p):
+    """after wait=False, the first collect needs the code, and a later one does not"""
+    slurm = "launcher='submitit_slurm', launcher_config=mushin.slurm(cpus=1, mem_gb=1, timeout_min=5, cells_per_job=6), wait=False"
+    code, _, err, _ = p.python("study.py", f"dict({slurm})")
+    assert code == 0, err
+    elsewhere = Path(tempfile.mkdtemp(dir=p.dir))
+    collect = f"import mushin; print(mushin.collect({str(p.dir / 'out')!r}).score.size)"
+    names = ["squeue", "--noheader", "-o", "%Z"]
+    for _ in range(600):
+        queue = subprocess.run(names, capture_output=True, text=True, check=True).stdout
+        if str(p.dir) not in queue:
+            break
+        time.sleep(0.2)
+    was, p.dir = p.dir, elsewhere
+    code, out, err, _ = p.python("-c", collect)
+    assert code == 1 and "importable" in err, out + err
+    p.dir = was
+    code, out, err, _ = p.python("-c", collect)
+    assert code == 0 and out.strip().endswith("6"), out + err
+    p.dir = elsewhere
+    code, out, err, _ = p.python("-c", collect)
+    assert code == 0 and out.strip().endswith("6"), out + err
+
+
 def job_left(p):
     """a run refuses to start while a SLURM job of an earlier one may still run"""
     p.edit(
@@ -497,6 +522,7 @@ CLAIMS = [
     *(dry_run, without_resume, new_values, same_code, unused_code, own_code),
     *(settings, blind_spots, notebook, installed_package, failure, failure_nan),
     *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
+    collect_first,
 ]
 
 

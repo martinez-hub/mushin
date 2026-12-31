@@ -126,7 +126,7 @@ and 10 seeds. Hydra also prints a line for each cell, computed or reused, which 
 \end{figure}
 
 We call one combination of values a \emph{cell}. Each cell keeps its own record in the folder \code{working\_dir}, so with
-\code{resume=True} the program, run again, computes only the cells that are missing or out of date.
+\code{resume=True} the program, run again, computes only the cells that are missing or may be out of date.
 Cells run one by one, in local worker processes, or as jobs on a cluster.
 
 \mushin{} is built on Hydra \citep{yadan2019hydra}, which configures and launches programs over a grid. \mushin{} adds
@@ -169,7 +169,7 @@ Two sweeps, or forgotten jobs, write to the same folder.
  & One sweep at a time per folder; a new one checks for jobs left by an old one
  (Section~\ref{sec:protocol}). \\
 Methods are compared over too few seeds, or with some runs missing.
- & A comparison that warns in the first case and refuses in the second
+ & A comparison that warns when its default test has too few seeds to reach significance, and that refuses missing runs
  (Section~\ref{sec:compare}). \\
 \bottomrule
 \end{tabular}
@@ -255,12 +255,12 @@ sometimes computes a cell that did not need it.
 
 It has blind spots, which a user should know:
 it does not see a changed \emph{data file}, a new version of an \emph{installed package}, a module loaded with
-\code{importlib}, a program that the function starts, or an environment variable that it reads. In the sweep's own file, it
-sees an edit where a setting is defined, but not in a \emph{later line that changes it}, such as \code{CONFIG["lr"] = 0.1}. In a notebook it
-misses a new value of any variable. After such a change, sweep
-in a new folder, or make the data's version a parameter.
+\code{importlib}, or a program that the function starts. It compares code and not the values of variables, so it also misses an
+\emph{environment variable} or a \emph{command-line option} with a new value, a later line that changes a setting, such as
+\code{CONFIG["lr"] = 0.1}, and in a notebook a new value of any variable. What the results depend on is best passed to \code{run}
+as an argument, which is compared. Otherwise, sweep in a new folder after such a change.
 
-A cell that fails with an error does not stop the others. When they are done, \code{run}
+A cell that raises an exception does not stop the others. When they are done, \code{run}
 raises the error, and the next run computes only what is missing, or every cell if the function had to be corrected. With
 \code{on\_error="nan"} it returns the dataset instead, with NaN in the failed cells. A long
 training run can also continue from its own checkpoint: a function with a parameter
@@ -321,7 +321,7 @@ the same call uses two worker processes; in our session it gave the same table, 
 \code{cells\_per\_job=30} puts thirty short cells in each job, so the
 \TutorialCells{} cells become \TutorialJobs{} jobs. With \code{wait=False} the call returns
 once the jobs are submitted, and one can log out. When the jobs have ended,
-\code{mushin.collect("digits\_slurm")} returns the dataset. Without \code{wait=False}, the call waits and
+\code{mushin.collect("digits\_slurm")} returns the dataset; the first time it needs the study's code, so call it from the project's folder. Without \code{wait=False}, the call waits and
 returns the dataset itself. We ran this example on a one-node SLURM installation, and the
 analysis printed the same two tables. Section~\ref{sec:limits} says what has not been tested.
 
@@ -336,7 +336,7 @@ package, once per sweep.
 
 \begin{figure}[t]
 \lstinputlisting[style=output,breaklines=true]{results/tutorial/record.txt}
-\caption{Part of the two records of one cell, without the packages that are not installed: its state and settings, a fingerprint of the
+\caption{The two records of one cell, slightly shortened (packages that are not installed are left out): its state and settings, a fingerprint of the
 program and of each project file it imports, and when and with what it was computed.}
 \label{fig:record}
 \end{figure}
@@ -379,7 +379,7 @@ that writes a sweep. & none \\
 \input{figures/architecture.tex}
 \caption{From a function to a table. Hydra composes and launches the cells, on SLURM through \mushin{}'s own launcher. \mushin{} decides which
 ones need computing, records each where it runs, and assembles the dataset. On SLURM the check comes before the jobs are
-submitted, so a finished cell gets no job, and one job can run several cells.}
+submitted, so a finished cell normally gets no job, and one job can run several cells.}
 \label{fig:architecture}
 \end{figure}
 
