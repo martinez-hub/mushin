@@ -15,6 +15,7 @@ produce in a test's time.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import string
@@ -71,6 +72,8 @@ def _runner(on_error="nan"):
     runner.on_error, runner.run_id = on_error, RUN
     runner.cache_dir, runner.cache_ok = None, True
     runner.code_hash, runner.code_roots = None, ()
+    runner.code_body_roots, runner.script_entries = (), {}
+    runner._code_token = "this run"
     return runner
 
 
@@ -470,18 +473,25 @@ _BEFORE = st.sampled_from(["nothing", "this cell's", "another cell's"])
 def _job_write(runner, cell: Path, write: str, attempts: dict) -> None:
     """One of the job's writes, as its runner makes it: this run's record of
     this cell, with the attempt the task counted over the record there when
-    it started (kept in ``attempts``, by task), the config's fingerprint as
-    the job computes it, and the runner's code fingerprint."""
+    it started (kept in ``attempts``, by task), the config's fingerprint and
+    the project code as the job computes them, and the runner's code
+    fingerprint."""
     from omegaconf import OmegaConf
 
     from mushin._resume import (
         build_resume_context,
+        cell_project_record,
         resolved_config,
         resolved_config_hash,
     )
 
-    chash = resolved_config_hash(resolved_config(OmegaConf.create(THIS)))
-    write_status = runner._status_writer(chash, NUM, {}, JOB)
+    resolved = resolved_config(OmegaConf.create(THIS))
+    write_status = functools.partial(
+        runner._status_writer(resolved_config_hash(resolved), NUM, {}, JOB),
+        code_deps=cell_project_record(
+            runner._code_token, runner.code_roots, (), resolved
+        ),
+    )
     task, _, step = write.rpartition(" ")
     if step == "running":
         attempts[task] = build_resume_context(cell, THIS).attempt
@@ -504,9 +514,9 @@ def test_a_dead_jobs_failed_record_is_the_same_whatever_the_job_wrote_first(
     """However far a dead job of two tasks got, and in whatever order its
     tasks' records landed before the driver read the cell's, the failed
     record the driver writes holds the fingerprints of the attempt the run
-    launched (the config's as the job computes it, the run's code's), never
-    an earlier run's, and is otherwise the same record, but for the attempt
-    a task counted over its sibling's record.
+    launched (the config's and the project code's as the job computes them,
+    the run's code's), never an earlier run's, and is otherwise the same
+    record, but for the attempt a task counted over its sibling's record.
 
     Regression: none released; found by CI (macOS 3.15): a waited run and a
     collected one recorded a job that died before its tasks wrote anything
@@ -523,6 +533,8 @@ def test_a_dead_jobs_failed_record_is_the_same_whatever_the_job_wrote_first(
 
     runner = _runner()
     runner.code_hash = "this run's code"
+    runner.code_roots = (_runner,)  # a function of a project file: this one
+    runner._code_token = "a run whose task has project code"
     expected = resolved_config_hash(resolved_config(OmegaConf.create(THIS)))
     records = []
     for landed in ([], writes):
@@ -536,6 +548,7 @@ def test_a_dead_jobs_failed_record_is_the_same_whatever_the_job_wrote_first(
                 attempt=1,
                 config_hash="an earlier config",
                 code_hash="earlier code",
+                code_deps={"code": {"earlier (file)": "0"}},
                 run_id="earlier",
                 job_id="3",
             )
@@ -547,6 +560,9 @@ def test_a_dead_jobs_failed_record_is_the_same_whatever_the_job_wrote_first(
     nothing_landed, after = records
     assert after["status"] == "failed"
     assert (after["config_hash"], after["code_hash"]) == (expected, "this run's code")
+    reached = set(after["code_deps"]["code"])
+    assert any("test_regressions_launchers_dead_jobs" in entry for entry in reached)
+    assert "earlier (file)" not in reached
     # The attempt the job's first task counts over what the dir held; the
     # second task counts one more over its sibling's 'running' record.
     counted = 2 if before == "this cell's" else 1

@@ -1241,6 +1241,13 @@ def test_a_requeue_at_the_time_limit_that_slurm_is_told_to_refuse_is_refused(
 THIS, OTHER = {"lr": 0.2}, {"lr": 0.1}
 
 
+def _without_code(runner):
+    """Give a bare `_TaskRunner` what one has whose task has no code
+    fingerprint and reaches no project code."""
+    runner.code_hash, runner._code_token = None, "no code"
+    runner.code_roots, runner.code_body_roots, runner.script_entries = (), (), {}
+
+
 @pytest.mark.parametrize(
     ("prior", "metrics", "keepable", "returns", "recorded"),
     [
@@ -1404,7 +1411,7 @@ def test_a_dead_job_keeps_its_own_end_and_records_only_over_what_it_may(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=keepable)
     status, value = runner.record_dead_cell(_dead_ret(tmp_path), dead)
 
@@ -1494,7 +1501,7 @@ def test_a_dead_job_replaces_another_runs_end_with_this_runs(
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], sampled
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     dead = _DeadJob(
         RuntimeError("x"),
         "RuntimeError('died')",
@@ -1546,7 +1553,7 @@ def test_a_snapshot_it_cannot_write_never_fails_the_run(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')")
     ret = _dead_ret(tmp_path, output_subdir="blocker/.hydra")
     assert runner.record_dead_cell(ret, dead) == (JobStatus.COMPLETED, dead)
@@ -1564,7 +1571,7 @@ def test_a_dead_jobs_completed_record_takes_its_cache_entry_with_it(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     runner.cache_dir, runner.cache_ok = str(tmp_path / "cache"), True
     runner.code_hash, runner.code_roots = "k", ()
     deps = {"code": {"pkg/a.py": "1"}}
@@ -1860,7 +1867,7 @@ def test_a_dead_job_keeps_a_swept_non_finite_cells_own_result(tmp_path, x):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED
@@ -1895,7 +1902,7 @@ def test_a_dead_job_keeps_its_result_when_its_value_resolves_anew(tmp_path):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     dead = _DeadJob(RuntimeError("x"), "RuntimeError('died')", keepable=True)
     status, value = runner.record_dead_cell(ret, dead)
     assert status is JobStatus.COMPLETED and value == {"v": 1.0}
@@ -1920,7 +1927,7 @@ def test_a_dead_jobs_record_keeps_the_combo_its_job_resolved(tmp_path, status):
     runner = object.__new__(_TaskRunner)
     runner.swept_names, runner.sampled_indices = ["lr"], None
     runner.on_error, runner.run_id = "nan", "this"
-    runner.code_hash = None  # a task without a code fingerprint
+    _without_code(runner)
     runner.record_dead_cell(ret, _DeadJob(RuntimeError("x"), "died"))
     record = read_cell_status(cell)
     assert record["status"] == "failed" and record["combo"] == {"lr": "t1"}

@@ -47,11 +47,12 @@ class ResumeContext:
         The newest checkpoint in ``dir`` that is this cell's own, or None. One
         another cell left in ``dir`` before this cell took it over (a sweep
         over another grid in the same ``working_dir``) is not, nor is one this
-        cell wrote under another config or task code (a resume after either
-        changed), nor one an earlier run wrote when this run cannot show it
-        is under the same (its config has no fingerprint, or its task no
-        source where that run's had; a requeue of the same run is handed
-        it): ``is_resume`` can then be True while this is None.
+        cell wrote under another config, task code or project code the task
+        reaches (a resume after one of them changed), nor one an earlier run
+        wrote when this run cannot show it is under the same (its config has
+        no fingerprint, or its task no source where that run's had; a requeue
+        of the same run is handed it): ``is_resume`` can then be True while
+        this is None.
     attempt : int
         1 on the first run; increments on each re-execution of this combo.
 
@@ -126,6 +127,18 @@ def write_cell_status(
     job's own, and can then take a completed record's metrics file, if it is
     still the one the record names, as the job's result (#345).
 
+    ``code_deps`` is the record of the project code the attempt runs
+    (`cell_project_record`): what a resume compares a completed cell's result
+    with, and what the next attempt compares the checkpoints beside any record
+    with (`_same_fingerprint`), so the runner passes it with every status. A
+    record of an attempt that did not complete also keeps the entries of the
+    record it replaces that ``code_deps`` lacks, where that record's
+    checkpoints go on under this one: the code they were written under is
+    what the next attempt must not have changed (a file only one of the
+    processes imports, a job that died before it could say what it ran). A
+    completed cell's record names the code of its own attempt alone, which its
+    ``cache_dir`` entry is keyed on.
+
     ``no_metrics`` marks a completed cell whose task returned None, so it
     wrote no metrics file: a reload gives it no metrics instead of looking
     for the file (#364).
@@ -181,8 +194,6 @@ def write_cell_status(
         payload["config_hash"] = config_hash
     if code_hash is not None:
         payload["code_hash"] = code_hash
-    if code_deps is not None:
-        payload["code_deps"] = code_deps
     if _records_job_fields(job_num, choices):
         payload["job_num"] = job_num
         payload["choices"] = choices
@@ -211,12 +222,16 @@ def write_cell_status(
     # A record that replaces another cell's marks the checkpoints that cell
     # left in the dir; this cell is never handed one of them, and its later
     # records carry the mark (#355). So does one of this cell under another
-    # config or task code (#391).
-    mark = _foreign_mark(
-        Path(cell_dir), combo, run_id, config_hash, code_hash, status=status
-    )
+    # config, task code (#391) or project code.
+    ours = (run_id, config_hash, code_hash, code_deps)
+    prior = read_cell_status(cell_dir)
+    mark = _foreign_mark(Path(cell_dir), combo, *ours, status=status, prior=prior)
     if mark is not None:
         payload["foreign_ckpts"] = mark
+    if status != "completed" and _hands_on(prior, combo, *ours, status=status):
+        code_deps = joined_project_records(prior.get("code_deps"), code_deps)
+    if code_deps is not None:
+        payload["code_deps"] = code_deps
     _atomic_write_json(Path(cell_dir) / STATUS_FILE, payload)
 
 
@@ -268,20 +283,48 @@ def wrote_no_metrics(record: Any) -> bool:
 _UNREAD = object()
 
 
+def _hands_on(
+    prior: Any,
+    combo: Any,
+    run_id: str | None,
+    config_hash: Any,
+    code_hash: Any,
+    code_deps: Any,
+    *,
+    status: str | None = None,
+) -> bool:
+    """Whether the checkpoints beside ``prior``, the record in a cell's dir,
+    go on under the record of ``combo`` about to replace it: ``prior`` is a
+    record of the same cell, of this run, or of the same config and code
+    (`_same_fingerprint`), or one a skipped record stands in for
+    (`_foreign_mark` says why each)."""
+    if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
+        return False
+    if not same_cell(prior["combo"], combo):
+        return False
+    ours = run_id is not None and prior.get("run_id") == run_id
+    kept = status == "skipped" and (config_hash, code_hash) == (
+        prior.get("config_hash"),
+        prior.get("code_hash"),
+    )
+    return ours or kept or _same_fingerprint(prior, config_hash, code_hash, code_deps)
+
+
 def _foreign_mark(
     cell_dir: Path,
     combo: Any,
     run_id: str | None = None,
     config_hash: str | None = None,
     code_hash: str | None = None,
+    code_deps: dict | None = None,
     status: str | None = None,
     prior: Any = _UNREAD,
 ) -> dict | None:
     """For the record of ``combo`` about to be written in ``cell_dir``: the
     mark of a record of this cell, carried; when it replaces another cell's
     record (or one that cannot be read, failing closed), or a record of this
-    cell under another config or task code, or one it cannot be shown to
-    share them with (`_same_fingerprint`), the checkpoints there
+    cell under another config, task code or project code, or one it cannot be
+    shown to share them with (`_same_fingerprint`), the checkpoints there
     (`_checkpoints_mark`); None over no record.
 
     A record of this run (``run_id``) is this cell's whatever its
@@ -303,15 +346,10 @@ def _foreign_mark(
         if not (cell_dir / STATUS_FILE).exists():
             return None
         return _checkpoints_mark(cell_dir)
-    if isinstance(prior.get("combo"), dict) and same_cell(prior["combo"], combo):
-        ours = run_id is not None and prior.get("run_id") == run_id
-        kept = status == "skipped" and (config_hash, code_hash) == (
-            prior.get("config_hash"),
-            prior.get("code_hash"),
-        )
-        if ours or kept or _same_fingerprint(prior, config_hash, code_hash):
-            carried = prior.get("foreign_ckpts")
-            return carried if _is_mark(carried) else None
+    ours = (run_id, config_hash, code_hash, code_deps)
+    if _hands_on(prior, combo, *ours, status=status):
+        carried = prior.get("foreign_ckpts")
+        return carried if _is_mark(carried) else None
     return _checkpoints_mark(cell_dir)
 
 
@@ -341,13 +379,25 @@ def lacked_fingerprints(prior: dict, code_hash: Any) -> list[str]:
     return lacked
 
 
-def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
+def _same_fingerprint(
+    prior: dict, config_hash: Any, code_hash: Any, code_deps: Any = None
+) -> bool:
     """Whether a record of a cell from another run can be shown to have the
-    config and task code of the record about to replace it, so that the
-    checkpoints it left are the new record's to resume from (#391). The rule
-    is resume reuse's for a completed result
+    config, the task code and the project code the task reaches of the record
+    about to replace it, so that the checkpoints it left are the new record's
+    to resume from (#391). The rule is resume reuse's for a completed result
     (`workflows._TaskRunner._reuse_prior`), so a cell is resumed from its
     checkpoint where its result would have been reused.
+
+    The project code (``code_deps``) was left out of it up to mushin 0.23.1:
+    a cell run again because a module it imports had changed was handed the
+    checkpoint the old module wrote. A task that restores a finished run's
+    checkpoint trains no further (Lightning's ``ckpt_path``), so the old
+    code's result was recorded as the new code's. It is judged as the reuse
+    of a result judges it (`changed_project_code`): on the files both records
+    have, and as unchanged where one of them has no such record. A cell that
+    did not complete under 0.23.1 or earlier left none, and its checkpoint
+    still goes on.
 
     A config with no fingerprint (one that holds a value mushin cannot
     compare, such as an object a resolver returns, or that cannot be
@@ -377,7 +427,46 @@ def _same_fingerprint(prior: dict, config_hash: Any, code_hash: Any) -> bool:
     ):
         if was is not None and was != now:
             return False
-    return True
+    return not changed_project_code(prior.get("code_deps"), code_deps)
+
+
+def _record_of_an_earlier_run(cell_dir, combo: Any, run_id: str | None) -> dict | None:
+    """The record in ``cell_dir`` when it is one of ``combo`` that another
+    run than ``run_id`` wrote; else None."""
+    prior = read_cell_status(cell_dir)
+    if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
+        return None
+    if not same_cell(prior["combo"], combo):
+        return None
+    if run_id is not None and prior.get("run_id") == run_id:
+        return None
+    return prior
+
+
+def checkpoint_of_other_code(
+    cell_dir,
+    combo: Any,
+    run_id: str | None,
+    config_hash: Any,
+    code_hash: Any,
+    code_deps: Any,
+) -> tuple[Path, list[str]] | None:
+    """The checkpoint an attempt of ``combo`` about to record itself in
+    ``cell_dir`` is refused only because project code the task reaches has
+    changed since the run that left it, with the entries that changed
+    (`changed_project_code`); None when there is no such checkpoint, or
+    another reason to refuse it. The runner warns of it: an edit to a module
+    the task imports, made to fix what stopped the cell, otherwise restarts a
+    long training without a word."""
+    prior = _record_of_an_earlier_run(cell_dir, combo, run_id)
+    if prior is None or not _same_fingerprint(prior, config_hash, code_hash):
+        return None
+    changed = changed_project_code(prior.get("code_deps"), code_deps)
+    if not changed:
+        return None
+    mark = prior.get("foreign_ckpts")
+    found = discover_last_ckpt(cell_dir, mark=mark)
+    return None if found is None else (found, changed)
 
 
 def checkpoint_refused(
@@ -395,12 +484,8 @@ def checkpoint_refused(
     `_same_fingerprint` asks of it, or the record is this run's or another
     cell's, or of another config or task code, or there is no checkpoint to
     hand over; the runner warns of the refusal (#391)."""
-    prior = read_cell_status(cell_dir)
-    if not isinstance(prior, dict) or not isinstance(prior.get("combo"), dict):
-        return None
-    if not same_cell(prior["combo"], combo):
-        return None
-    if run_id is not None and prior.get("run_id") == run_id:
+    prior = _record_of_an_earlier_run(cell_dir, combo, run_id)
+    if prior is None:
         return None
     lacks = []
     if config_hash is None:
@@ -6526,6 +6611,20 @@ def merge_project_records(prior, current):
     return current if current is not None else prior
 
 
+def joined_project_records(prior, current):
+    """``current`` with the entries only ``prior`` has: the record of a cell
+    whose checkpoints were written under either (`write_cell_status`). The one
+    that is a record, when the other is none."""
+    records = [
+        r
+        for r in (prior, current)
+        if isinstance(r, dict) and isinstance(r.get("code"), dict)
+    ]
+    if len(records) < 2:
+        return records[0] if records else current
+    return {**current, "code": {**prior["code"], **current["code"]}}
+
+
 def changed_project_code(prior, current) -> list[str] | None:
     """The keys whose hashes differ between two ``project_fingerprints``
     records, compared on the keys both have (a key one run has and the other
@@ -6739,7 +6838,7 @@ def build_resume_context(
     combo: dict[str, Any],
     *,
     adopt: dict[str, Any] | None = None,
-    fingerprint: tuple[Any, Any, Any] | None = None,
+    fingerprint: tuple[Any, Any, Any, Any] | None = None,
 ) -> ResumeContext:
     """Compute the ResumeContext for a cell about to (re-)execute in ``cell_dir``.
 
@@ -6766,14 +6865,14 @@ def build_resume_context(
     FileNotFoundError when it lacks the context or names a checkpoint that
     is not there: the tasks would then resume from different points.
 
-    ``fingerprint`` is the ``(run_id, config_hash, code_hash)`` of the
-    record the attempt writes. Given, a checkpoint is looked for as that
+    ``fingerprint`` is the ``(run_id, config_hash, code_hash, code_deps)`` of
+    the record the attempt writes. Given, a checkpoint is looked for as that
     record will mark the dir's (`_foreign_mark`), not as the record it
     replaces marked them: the task takes its context before it writes its
     record, and looks for the checkpoint again after ``pre_task``, once its
     record is there, so both looks must allow what that record allows. Over
     a record of another config, or one this run cannot show is of its config
-    and task code (`_same_fingerprint`), a look as the old record marked the
+    and code (`_same_fingerprint`), a look as the old record marked the
     dir found a checkpoint the new record marks foreign (#391). A task that
     adopts its first task's context does not use it."""
     return resume_context_and_mark(
@@ -6786,7 +6885,7 @@ def resume_context_and_mark(
     combo: dict[str, Any],
     *,
     adopt: dict[str, Any] | None = None,
-    fingerprint: tuple[Any, Any, Any] | None = None,
+    fingerprint: tuple[Any, Any, Any, Any] | None = None,
 ) -> tuple[ResumeContext, Any]:
     """`build_resume_context`, and the foreign mark its ``last_ckpt`` was
     found under, for `discover_last_ckpt` to look again as it looked then
@@ -6801,10 +6900,7 @@ def resume_context_and_mark(
     if fingerprint is None:
         mark = (prior or {}).get("foreign_ckpts")
     else:
-        run_id, config_hash, code_hash = fingerprint
-        mark = _foreign_mark(
-            cell_dir, combo, run_id, config_hash, code_hash, prior=prior
-        )
+        mark = _foreign_mark(cell_dir, combo, *fingerprint, prior=prior)
     matches = prior is not None and same_cell(prior.get("combo"), combo)
     last = discover_last_ckpt(cell_dir, mark=mark) if matches else None
     attempt = attempt_of(prior.get("attempt")) + 1 if matches else 1

@@ -3756,6 +3756,7 @@ def _kept_fingerprint(cell_dir, combo) -> dict:
     return {
         "config_hash": prior.get("config_hash"),
         "code_hash": prior.get("code_hash"),
+        "code_deps": prior.get("code_deps"),
         "legacy": record_format(prior) is None,
     }
 
@@ -3868,8 +3869,8 @@ def _record_dead_cell(
     'running', or none (the job died before the runner wrote anything,
     perhaps before Hydra made the cell's dir), or the job's own completed
     record when it cannot stand for the job's result (#406).
-    ``launched`` is the record's ``attempt``, ``config_hash`` and
-    ``code_hash``, and for a skipped cell ``legacy``
+    ``launched`` is the record's ``attempt``, ``config_hash``, ``code_hash``
+    and ``code_deps``, and for a skipped cell ``legacy``
     (`_TaskRunner._launched_attempt`): those the job's runner would have
     written for the attempt the run launched, whatever it got to write
     before it died.
@@ -3946,6 +3947,7 @@ def _record_dead_cell(
             attempt=launched["attempt"],
             config_hash=launched["config_hash"],
             code_hash=launched["code_hash"],
+            code_deps=launched.get("code_deps"),
             legacy=launched.get("legacy", False),
             job_num=num,
             choices=_group_choices_of_job(ret),
@@ -4143,24 +4145,34 @@ def _no_record(*args: Any, **kwargs: Any) -> None:
 
 def _config_hash_in_driver(ret: JobReturn) -> str | None:
     """The fingerprint a job computes for its config, computed in the driver
-    from the config mushin's launcher composed for it, under the variables
-    Hydra sets for the job (``hydra.job.env_set``), as `settle_in_driver`
-    computes it; called, as that is, with HydraConfig set to the job's
-    config. None when the driver cannot compute it as the job would: the
-    config reads the environment (`_reads_environment`), its variables do not
-    resolve or cannot be set here, or the config does not resolve."""
+    (`_resolved_in_driver`); None when the driver cannot compute it as the
+    job would."""
+    from ._resume import resolved_config_hash
+
+    resolved = _resolved_in_driver(ret)
+    return None if resolved is None else resolved_config_hash(resolved)
+
+
+def _resolved_in_driver(ret: JobReturn) -> Any:
+    """The config mushin's launcher composed for a job, resolved in the driver
+    under the variables Hydra sets for the job (``hydra.job.env_set``), as
+    `settle_in_driver` resolves it; called, as that is, with HydraConfig set
+    to the job's config. None when the driver cannot resolve it as the job
+    would: the config reads the environment (`_reads_environment`), its
+    variables do not resolve or cannot be set here, or the config does not
+    resolve."""
     from hydra.core.utils import env_override
     from omegaconf import OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
-    from ._resume import resolved_config, resolved_config_hash
+    from ._resume import resolved_config
 
     if _reads_environment(ret):
         return None
     try:
         env_set = OmegaConf.select(ret.hydra_cfg, "hydra.job.env_set", default=None)
         with env_override(dict(env_set or {})):
-            return resolved_config_hash(resolved_config(ret.cfg))
+            return resolved_config(ret.cfg)
     # A variable that does not resolve (OmegaConf's errors), or a value the
     # environment refuses (not a string, or one holding a NUL): the job is
     # where such a config resolves.
@@ -4883,6 +4895,22 @@ def _checkpoint_refused(combo, refused, resolved) -> str:
     )
 
 
+def _checkpoint_of_other_code(combo, outdated) -> str:
+    """The warning for a resumed cell that trains from scratch because code
+    the task reaches has changed since an earlier run left a checkpoint in
+    its dir (``outdated``, from `checkpoint_of_other_code`)."""
+    from ._sweep_io import combo_key
+
+    checkpoint, changed = outdated
+    return (
+        f"resume: cell {combo_key(combo)!r}: code the task reaches "
+        f"({', '.join(changed)}) changed since an earlier run left a checkpoint "
+        f"in its dir ({checkpoint.name}); it is not resumed from, and the cell "
+        "trains from scratch. To continue from it under the changed code, load "
+        "it from `mushin_resume.dir` before the task writes its own there."
+    )
+
+
 def _error_line(error: BaseException) -> str:
     """``Type: first line of the message``: OmegaConf's errors go on to
     list the key and the object's type on lines of their own."""
@@ -5388,7 +5416,9 @@ class _TaskRunner:
                     # hold another cell's completed record, which a kill
                     # between the two files must not leave beside this
                     # cell's result.
-                    write_status(cwd, status="running", combo=combo, attempt=1)
+                    write_status(
+                        cwd, status="running", combo=combo, attempt=1, code_deps=deps
+                    )
                     # The record of the run that computed the result, read
                     # from the entry with its metrics; an entry from before
                     # entries held one has none, and the dir then keeps none
@@ -5700,7 +5730,14 @@ class _TaskRunner:
             )
 
         def running():
-            write_status(cwd, status="running", combo=sc, attempt=1, **kept)
+            write_status(
+                cwd,
+                status="running",
+                combo=sc,
+                attempt=1,
+                code_deps=merged,
+                **kept,
+            )
             # The provenance record of the run that computed the result, from
             # where it was reused: ``cwd`` may hold another cell's (the grid
             # moved the cells) or none. A no-op when it is ``cell_dir``.
@@ -5979,6 +6016,7 @@ class _TaskRunner:
                 attempt=max(attempt_of(prior.get("attempt")), 1),
                 config_hash=prior.get("config_hash"),
                 code_hash=prior.get("code_hash"),
+                code_deps=prior.get("code_deps"),
                 job_num=prior.get("job_num"),
                 choices=prior.get("choices"),
                 run_id=self.run_id,
@@ -6012,9 +6050,8 @@ class _TaskRunner:
 
     def _remove_cache_entry(self, record: dict) -> list[Path]:
         """Remove the ``cache_dir`` entry a completed ``record`` of this run
-        wrote, keyed from the record (a failed record keeps no project-code
-        record); return what could not be removed (the entry's file, or the
-        cache dir when the key cannot be taken). A record of a result the
+        wrote, keyed from the record; return what could not be removed (the
+        entry's file, or the cache dir when the key cannot be taken). A record of a result the
         attempt took rather than computed (its ``reused``: a resume's earlier
         record, or a cache entry another run wrote) wrote no entry, and the
         one its key names is another computation's, which the failure of
@@ -6036,9 +6073,9 @@ class _TaskRunner:
     def _launched_attempt(
         self, ret: JobReturn, verdict: str, prior: dict, own: bool, cell_dir, combo
     ) -> dict:
-        """The ``attempt``, ``config_hash`` and ``code_hash`` of a dead
-        cell's record: those the job's runner would have written for the
-        attempt the run launched, so the record says the same whether the job
+        """The ``attempt``, ``config_hash``, ``code_hash`` and ``code_deps``
+        (its project-code record) of a dead cell's record: those the job's
+        runner would have written for the attempt the run launched, so the record says the same whether the job
         died before its tasks wrote anything or after one or both of them
         wrote 'running' or more, and whichever of them, or the driver, wrote
         last. ``prior`` is the cell's record as the driver read it, and
@@ -6053,9 +6090,10 @@ class _TaskRunner:
         the config's is the one the driver computes from the config it
         composed for the job (`_config_hash_in_driver`) and the attempt is
         counted over ``prior`` as the job's runner counts it
-        (`build_resume_context`). Never an earlier run's fingerprint, which a
-        'running' record that run left holds."""
-        from ._resume import attempt_of, same_cell
+        (`build_resume_context`), and the project code is what the driver
+        reads for the job (`cell_project_record`). Never an earlier run's
+        fingerprint, which a 'running' record that run left holds."""
+        from ._resume import attempt_of, cell_project_record, same_cell
 
         if verdict == "skipped":
             kept = (
@@ -6070,12 +6108,20 @@ class _TaskRunner:
                 "attempt": max(attempt_of(prior.get("attempt")), 1),
                 "config_hash": prior.get("config_hash"),
                 "code_hash": self.code_hash,
+                "code_deps": prior.get("code_deps"),
             }
         this_cell = combo is not None and same_cell(prior.get("combo"), combo)
         return {
             "attempt": attempt_of(prior.get("attempt")) + 1 if this_cell else 1,
             "config_hash": _config_hash_in_driver(ret),
             "code_hash": self.code_hash,
+            "code_deps": cell_project_record(
+                self._code_token,
+                self.code_roots,
+                self.code_body_roots,
+                _resolved_in_driver(ret),
+                scripts=self.script_entries,
+            ),
         }
 
     def record_dead_cell(self, ret: JobReturn, dead: _DeadJob) -> tuple[Any, Any]:
@@ -6225,8 +6271,8 @@ class _TaskRunner:
                 keep_metrics=unkept and metrics_sidecar_differs(cell_dir, written),
             )
             if unkept:
-                # Keyed from the record as read: the failed one that replaced
-                # it keeps no project-code record. As in `record_a_failed_task`.
+                # Keyed from the record as read, the completed one that wrote
+                # the entry. As in `record_a_failed_task`.
                 stays = self._remove_cache_entry(prior)
                 if stays:
                     _warn_unrecorded_failure(cell_dir, stays, None)
@@ -6265,6 +6311,7 @@ class _TaskRunner:
         from ._resume import (
             _CURRENT_RESUME,
             attempt_identity,
+            checkpoint_of_other_code,
             checkpoint_refused,
             discover_last_ckpt,
             read_cell_status,
@@ -6291,9 +6338,9 @@ class _TaskRunner:
         # Hydra's job number and config-group choices go into every status
         # write below, so a reload of this sweep sorts and keys its cells from
         # mushin's own sidecar instead of parsing hydra.yaml (`load_from_dir`).
-        # The project-code record goes only into the 'completed' writes (each
-        # passes it): a resume reads it from completed cells alone, and at a
-        # project's file cap it is most of a sidecar's size.
+        # So does the project-code record once `_settle` has taken it: a resume
+        # compares a completed cell's result with it, and the next attempt the
+        # checkpoints this one leaves, however it ends (`_same_fingerprint`).
         job_num, choices = _current_job_fields()
         job_id = _current_job_id()
         # The cell's dir is this job's alone in its run, claimed before
@@ -6341,6 +6388,7 @@ class _TaskRunner:
             if first:
                 record()
             return settled
+        write_status = functools.partial(write_status, code_deps=deps)
 
         # (1.5) wall-clock budget: once the deadline passes, skip the remaining
         # cells (no compute) so a long sweep ends gracefully instead of running
@@ -6434,7 +6482,7 @@ class _TaskRunner:
                 else attempt_identity(
                     run_id=self.run_id, job_id=job_id, job_num=job_num, choices=choices
                 ),
-                fingerprint=(self.run_id, chash, self.code_hash),
+                fingerprint=(self.run_id, chash, self.code_hash, deps),
             )
             if several:
                 write_status = functools.partial(
@@ -6461,6 +6509,16 @@ class _TaskRunner:
             # cell is known to train from scratch, below.
             refused = (
                 checkpoint_refused(cwd, combo, self.run_id, chash, self.code_hash)
+                if first and rc.is_resume
+                else None
+            )
+            # One it takes as foreign because a module the task reaches was
+            # edited since: said too, as the edit may be the fix for what
+            # stopped the cell, and a long training starts again for it.
+            outdated = (
+                checkpoint_of_other_code(
+                    cwd, combo, self.run_id, chash, self.code_hash, deps
+                )
                 if first and rc.is_resume
                 else None
             )
@@ -6517,6 +6575,11 @@ class _TaskRunner:
                     # warn <- here (__call__) <- its caller
                     warn_best_effort(
                         _checkpoint_refused(combo, refused, resolved), stacklevel=2
+                    )
+                if outdated is not None and rc.last_ckpt is None:
+                    # warn <- here (__call__) <- its caller
+                    warn_best_effort(
+                        _checkpoint_of_other_code(combo, outdated), stacklevel=2
                     )
             # Set the contextvar AFTER the (fallible) status write, so a failed
             # write can't leave the token set with no matching reset -> a stale
@@ -6600,7 +6663,6 @@ class _TaskRunner:
                 status="completed",
                 combo=combo,
                 attempt=rc.attempt,
-                code_deps=deps,
                 # The digest of this attempt's metrics file, when it holds the
                 # result whole: a launcher may take the file for the job's
                 # result if the job's own return is lost, while it is still

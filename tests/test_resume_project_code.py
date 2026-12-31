@@ -4356,9 +4356,12 @@ def test_a_notebook_objects_parent_package_is_recorded(project):
         _drop("mushin_t_nbpar")
 
 
-def test_only_a_completed_status_carries_the_record(project):
-    """The record is read back only from completed cells, so the running,
-    failed and skipped writes leave it out: a cell writes it once."""
+def test_every_attempts_status_carries_the_record(project):
+    """An attempt's record names the project code it runs from its start and
+    however it ends: a resume compares a completed cell's result with it, and
+    the next attempt the checkpoints any attempt left
+    (`_resume._same_fingerprint`). A cell `sample=` leaves out runs no
+    attempt, so its record names none."""
     root, exp = project
     (root / "mushin_t_probe.py").write_text(
         textwrap.dedent("""
@@ -4394,8 +4397,8 @@ def test_only_a_completed_status_carries_the_record(project):
         seen = statuses(failing)
         assert {k: len(v) for k, v in seen.items()} == {"completed": 1, "failed": 1}
         assert "code_deps" in seen["completed"][0]
-        assert "code_deps" not in seen["failed"][0]
-        assert float(wf.to_xarray()["running_has"].sel(a=1)) == 0.0  # nor 'running'
+        assert seen["failed"][0]["code_deps"] == seen["completed"][0]["code_deps"]
+        assert float(wf.to_xarray()["running_has"].sel(a=1)) == 1.0
         sampled = root / "sampled"
         probe.W().run(a=multirun([1, 3]), working_dir=str(sampled), sample=1)
         seen = statuses(sampled)
