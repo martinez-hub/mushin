@@ -38,6 +38,17 @@ BLIND_SPOTS = [
     "a data file the task reads",
     "a setting the driver script changes in place",
 ]
+#: What the text says of the changes in results/more_edits.json: the tools that
+#: ended with the right dataset, and those that computed cells for it.
+MORE_EDITS = {
+    "unused": ({"mushin", "checkpointer", "mandala", "krum"}, {"mushin"}),
+    "undone": ({"mushin", "checkpointer", "mandala", "krum"}, {"mushin"}),
+    "setting": (
+        {"checkpointer", "mandala", "krum"},
+        {"checkpointer", "mandala", "krum"},
+    ),
+    "by_importlib": ({"krum"}, {"krum"}),
+}
 #: The changes after which it computed cells that did not need it.
 NEEDLESS = [
     "a comment inside the task function",
@@ -134,6 +145,8 @@ def behavior(tool: dict) -> dict[str, str]:
         if body and not constant
         else "listed"
         if constant and "listed" in by_hand
+        else tool["declared"]["compares"]
+        if not body and "compares" in tool["declared"]
         else mark(constant, "edits") + r"$^{\dagger}$" * ("answer" in by_hand),
         "dataset": mark(True, "dataset"),
         "commit": "option"
@@ -399,6 +412,16 @@ def problems() -> list[str]:
     changes = load("edits")["changes"]
     if [r["change"] for r in changes if not r["right"]] != BLIND_SPOTS:
         found.append(f"the report says that only {BLIND_SPOTS} leave a stale dataset")
+    tried = load("more_edits")["tools"]
+    for change, said in MORE_EDITS.items():
+        right = {t for t, seen in tried.items() if seen[change]["dataset right"]}
+        # All twelve cells or none: the text says "every cell" and "none".
+        computed = {t: seen[change]["cells computed"] for t, seen in tried.items()}
+        again = {t for t, n in computed.items() if n == 12}
+        if (right, again) != said or set(computed.values()) - {0, 12}:
+            found.append(f"the text says otherwise of {change!r}: {right}, {computed}")
+        if not all(seen[change]["exited 0"] for seen in tried.values()):
+            found.append(f"a tool failed after {change!r}")
     tutorial = load("tutorial")
     same = ("joblib gives the same table", "slurm gives the same analysis")
     if not all(tutorial[k] for k in same):

@@ -36,6 +36,8 @@ means where it has them and by hand where it has not:
     records_commit  whether the tool notes the git commit: true, false, or
                 "option" if it can and does not unless told; "commit note" says
                 how it is turned on. report.py holds it to what `fresh` found
+    compares    optional: the table's word for what it compares, where it saw
+                neither edit and yet looks at some of the code
     slurm       "yes", "plugin" or "no", from the page "slurm source"
 
 Each probe starts from a fresh copy in a git repository, with a home directory

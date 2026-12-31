@@ -427,7 +427,7 @@ and the cluster tests on SLURM, which the tests set up themselves on one node an
 
 We wrote the same small study in \mushin{}, in \ComparedTools{} other tools and in plain Python: two classifiers, two training-set sizes and three
 seeds, twelve cells. Each script must run every cell and keep its result, compute only the missing cells when it is run again, and end
-with a labeled dataset. We used a tool's own features wherever it has them and wrote by hand what it lacks, as
+with a labeled dataset. We used a tool's own features where they fit the task and wrote the rest by hand, as
 briefly as good style allows. Then we put every script through the same tests. We ran it twice, killed it while a cell was running, made
 one cell fail, added a seed, and edited the module that the study imports. Table~\ref{tab:comparison} shows what happened.
 
@@ -446,16 +446,14 @@ Tool & Lines & finished & after a & edited & dataset & Git & to SLURM \\
 \end{tabular}
 \caption{The same study in each tool. \emph{Lines}: what we wrote, without blank lines, comments and the
 experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: our own code does
-that part, not the tool. The skipping that we wrote returned old results, and the loop that we wrote stops at an error.
-We edited the body of the function that every script calls, and in another test a constant that it uses; \emph{function}: only the first
-was noticed; \emph{listed}: both were, because we had listed the file. These marks are what we saw in the tests, on one machine. The last column
-is from each tool's documentation, and so is \emph{option}: only if turned on, which we did not do. checkpointer needs an option to see the constant, and that one we turned on. \emph{Plugin}: with another package or module installed.
-The versions are in \code{paper/results/comparison}. ${}^{*}$Resumes a grid itself, but takes no new cells into it; that part is ours. ${}^{\dagger}$Asks before it computes again; we answered yes. Optuna's own grid sampler skips finished cells too, but it counts a failed cell as
-finished and takes no new ones, so we queued the cells ourselves.}
+that part. For \emph{sees edited code} we edited the body of the function that every script calls, and in another test a constant that it uses.
+\emph{Function}: only the first was noticed; \emph{listed}: both were, because we had listed the file; \emph{own files}: neither was, since the tool compares other files.
+\emph{Option}: only if turned on; \emph{plugin}: with another package or module. \emph{Option} and the last column are from the documentation. The rest we saw
+in the tests, on one machine, and whether the tool did it or we did is our reading of the script. ${}^{*}$Takes no new cells into a grid; that part is ours. ${}^{\dagger}$Asks before it computes again; we answered yes.}
 \label{tab:comparison}
 \end{table}
 
-The tools were made for different purposes. pipefunc \citep{pipefunc}, xyzpy \citep{xyzpy} and xsweep \citep{xsweep}
+The tools were made for different purposes. pipefunc \citep{pipefunc}, which also connects functions into pipelines, xyzpy \citep{xyzpy} and xsweep \citep{xsweep}
 run a function over a grid. joblib \citep{joblib}, checkpointer \citep{checkpointer}, exca \citep{exca} and mandala \citep{makelov2024mandala}
 save what functions return. Experimaestro \citep{piwowarski2020experimaestro}, MLXP \citep{arbel2024mlxp}, machinable
 \citep{machinable}, signac \citep{adorf2018signac} and benchopt \citep{moreau2022benchopt} organize experiments or
@@ -478,27 +476,29 @@ finished cells and go on after a failure (pipefunc in the worker processes that 
 shortest: \ShorterTools{} are shorter, pipefunc's (\PipefuncLines{} lines) most of all. joblib, which scikit-learn already installs, needs
 \JoblibLines{}, although the dataset is then made by hand and a failure stops the sweep. Unlike pipefunc, xyzpy, xsweep and joblib, \mushin{} noticed both edits, and it records the Git commit and
 compares the methods with statistical tests, which we did not find in them. Krum does notice both edits and record the commit. It also records the version of
-every installed package, and computes again when one changes, which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
+every installed package, as Experimaestro does and \mushin{} with an option, and computes again when one changes, which \mushin{} does not. But it stops at a failure, runs one cell at a time, and returns a table rather than a dataset.
 
 \paragraph{Old results after an edit.} Of the \ReusingTools{} tools whose own skipping we used,
-\StaleTools{} returned the old results after one of our two edits or both, and exited as if all were well. Many say so in their
+\StaleTools{} returned the old results after one of our two edits or both, and exited with success. Many say so in their
 documentation: in machinable it is for the user to decide when a result is stale, and in xsweep, exca and Experimaestro one raises a version
 number by hand. joblib and pipefunc compare the source of
-the function itself: they noticed the edit in its body, but not the edit of a constant that it uses (pipefunc and machinable have a hook for comparing more). benchopt compares
-the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, signac and Ray Tune do not look at the code. In Snakemake, DVC and redun one
-lists the files that a cell depends on. They noticed both edits because we had listed the module that the study imports, and would have missed one or both if we had forgotten it.
+the function itself: they noticed the edit in its body, but not the edit of a constant that it uses (both have a hook for comparing more, and so has machinable). benchopt compares
+the files that describe its solvers and objectives; our edits were in a module that our solver imports, a case its guide warns of. xyzpy, signac and Ray Tune do not look at the code. In Snakemake and DVC one
+lists the files that a cell depends on, and in redun those beyond the function itself. They noticed both edits because we had listed the module that the study imports, and would have missed one or both if we had forgotten it.
 
 Three tools, mandala, checkpointer and Krum, noticed both without a list of files from us, as \mushin{} did. mandala, when told to, follows the functions that
 the user marks, and asks before it computes again. checkpointer follows the functions that the cached one uses, and, when told to, the values
-of variables. Krum follows both without being told, through all code outside the installed packages. When an edit is undone, all three find the old results; \mushin{} computes them once more. \mushin{} compares whole files, those that the function's code leads to. That is coarser: it needs no marks, and it
-sometimes computes a cell that did not need it. It noticed both of our edits, but it misses others (Sections~\ref{sec:resume} and~\ref{sec:evaluation}).
+of variables. Krum follows both without being told, through all code outside the installed packages. \mushin{} compares whole files, those that the function's code leads to, which is coarser. We tried four more changes on these four tools. When a function that nothing
+calls was added to the module, and when an edit was undone, \mushin{} computed every cell again and the others none. When the script gave the constant
+another value after importing the module, the others noticed and \mushin{} returned old results. When the module was loaded with \code{importlib} and then edited, only Krum noticed.
 
 \paragraph{What the table does not show.} We killed the scripts while a cell was computing,
 never while a result was being saved, so the table does not say
 which tool survives a kill at the worst moment. Section~\ref{sec:evaluation} kills \mushin{}, and only \mushin{}, at random
-moments. machinable, like \mushin{}, has statistical
+moments. Optuna's grid sampler can skip finished cells itself, but it counts a failed cell as finished and takes no new ones, so we queued the cells ourselves. signac-flow, which runs signac's cells, is no longer maintained, and we did not run its successor, row.
+machinable, like \mushin{}, has statistical
 tests, and so does MLflow, for evaluations of language models. No developer of another tool has checked its script. A
-file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says.
+file of notes beside each script (in \code{paper/comparison/tools}) says what we tried and what the tool's documentation says; the versions are in \code{paper/results/comparison}.
 
 \section{What it costs, and whether it recovers}
 \label{sec:evaluation}

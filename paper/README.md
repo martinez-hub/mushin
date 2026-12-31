@@ -8,7 +8,7 @@ No measured number and no program output is typed into it:
 | Folder | What it holds | What it gives |
 | --- | --- | --- |
 | `tutorial/` | the study of Section 3, `session.py`, which runs it as described, and `claims.py`, which checks the section's other statements | `results/tutorial.json`, the outputs shown (`results/tutorial/`) and `results/claims.json` |
-| `comparison/` | the study of Section 5 in each tool, and `probes.py`, which puts them all through the same tests | `results/comparison/` |
+| `comparison/` | the study of Section 5 in each tool, `probes.py`, which puts them all through the same tests, and `more_edits.py`, which makes four more changes for four of them | `results/comparison/`, `results/more_edits.json` |
 | `experiments/` | the measurements of Section 6 | `results/overhead.json`, `crash.json`, `edits.json` |
 
 `experiments/report.py` writes `numbers.tex` from `results/`. CI fails when the
@@ -31,7 +31,9 @@ python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
 python ../tutorial/session.py    # 4 min; needs a SLURM, see its docstring
 python ../tutorial/claims.py     # 1 min; needs a SLURM too
-../comparison/run_all.sh         # 45 min; needs uv; makes an environment for each tool
+export ENVS=/tmp/envs            # an environment for each tool goes here
+../comparison/run_all.sh         # 45 min; needs uv
+python ../comparison/more_edits.py   # 3 min
 
 python report.py
 ```
