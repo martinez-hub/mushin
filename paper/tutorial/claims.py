@@ -97,9 +97,10 @@ class Project:
 
 
 def dry_run(p):
-    """dry_run=True prints the grid and runs nothing"""
+    """dry_run=True prints the grid, returns it as a dict and runs nothing"""
     code, out, err, count = p.python("study.py", "dict(dry_run=True)")
     assert code == 0 and count == 0 and "6" in out + err, out + err
+    assert "{'x': [1, 2], 'seed': [0, 1, 2]}" in out, out
     assert not (p.dir / "out").exists()
 
 
@@ -146,7 +147,7 @@ def settings(p):
 
 
 def blind_spots(p):
-    """a data file, a module loaded by a computed name, an environment variable, a program that is started and a setting changed in place are not seen"""
+    """a data file, a module loaded by a computed name, an environment variable, a program that is started and a line that changes a setting are not seen, an edit where it is defined is"""
     p.edit(
         "study.py",
         "@mushin.sweep\n",
@@ -167,6 +168,8 @@ def blind_spots(p):
     (p.dir / "program.py").write_text("print(5)")
     p.edit("study.py", '["lr"] = 1', '["lr"] = 3')
     assert p.cells(OFFSET="1") == 0
+    p.edit("study.py", "CONFIG = {}", 'CONFIG = {"wd": 1}')
+    assert p.cells(OFFSET="1") == 6
 
 
 def notebook(p):
@@ -352,12 +355,14 @@ assert ds["curve"].sizes["x"] == 2 and ds["curve"].size == 12
 shown = mushin.show("out")
 best = mushin.best("out", "score")
 assert best.combo == {"x": 2, "seed": 2}, best
+mean = mushin.best("out", "score", over="seed")
+assert mean.combo == {"x": 2} and mean.value == ds["score"].mean("seed").max(), mean
 difference = mushin.diff("out", "other")
 """
 
 
 def readers(p):
-    """show, best, diff and collect read a folder without the code that made it, arrays too"""
+    """show, best (over seeds too), diff and collect read a folder without the code that made it, arrays too"""
     p.cells()
     p.cells("dict(working_dir='other', scale=3)")
     for file in ("study.py", "helper.py", "plugin.py"):
@@ -420,11 +425,21 @@ if __name__ == "__main__":
     else:
         raise SystemExit("a sweep with a failed cell was not refused")
     compare_methods(ds, allow_incomplete=True)
+    done = ds.sel({"seed": [1, 2, 3]})
+    for more in (done.expand_dims(n=[1, 2]), done.assign(curve=done.score.expand_dims(step=[1, 2]))):
+        try:
+            compare_methods(more)
+        except ValueError as error:
+            assert "exactly the dims ('method', 'seed')" in str(error), error
+        else:
+            raise SystemExit("a metric with a third dimension was not refused")
+    assert dict(ds.sel({"method": "b"}).sizes) == {"seed": 8}
+    assert dict(ds.sel(method="b").sizes) == dict(ds.sel(method="no such").sizes) == dict(ds.sizes)
 """
 
 
 def compare(p):
-    """compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, and refuses failed cells"""
+    """compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, refuses failed cells and a third dimension, and ds.sel(method=...) picks no method"""
     (p.dir / "study.py").write_text(COMPARE)
     code, out, err, _ = p.python("study.py")
     assert code == 0, out + err

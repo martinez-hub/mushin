@@ -177,7 +177,7 @@ Methods are compared over too few seeds, or with some runs missing.
 \label{tab:problems}
 \end{table}
 
-\paragraph{Runs do fail.} In 11 months of jobs on one of Meta's SLURM research clusters, 60\%
+\paragraph{Runs do fail.} In 11 months of jobs on one of Meta's research clusters, 60\%
 completed, 24\% ended with an error code, and 10\% were preempted
 \citep{kokolis2025reliability}. Whoever runs a hundred jobs should
 expect to lose some.
@@ -215,13 +215,14 @@ pip install "mushin-py[eval]" scikit-learn
 
 The package is called \code{mushin-py} and is imported as \code{mushin}. It needs Python 3.11
 to 3.15 on Linux, Windows or a Mac with Apple Silicon. The core installs no deep-learning framework. The \code{eval} extra adds
-the statistics of Section~\ref{sec:compare}, and with them PyTorch, several gigabytes on Linux; other extras add SLURM, Lightning and plotting.
+the statistics of Section~\ref{sec:compare}, and with them PyTorch, several gigabytes on Linux; other extras add clusters, Lightning and plotting.
 Scikit-learn is here for the example.
 
 To sweep existing code, call it from a small new function, as in Figure~\ref{fig:first}, and decorate that one:
 a decorated function can only be swept, and no longer called. An argument without \code{mushin.multirun} is the same for all
-cells, and metrics can be arrays as well as numbers. A call with \code{dry\_run=True} prints the grid and runs nothing.
-Each cell runs in a folder of its own, so a function that reads a file beside the program should open
+cells, and metrics can be arrays as well as numbers. A call with \code{dry\_run=True} prints the grid and
+returns it, not a dataset, and runs nothing.
+Each cell runs in a folder of its own, so a function that reads a file from the folder where the program was started should open
 \code{mushin.original\_cwd() / "data.csv"} and not \code{"data.csv"}.
 
 \subsection{Stopping, resuming and changing it}
@@ -242,6 +243,7 @@ Change before running again & Cells computed \\
 \bottomrule
 \end{tabular}
 \end{center}
+We counted by the times in the cells' records; on the screen, Hydra lists reused cells too.
 Values can be added along any axis and in any order, and only the new cells are computed. A new method often needs new
 code, though, and then all cells are computed again. In the last row the grid was the same, but \mushin{} saw the edit, and said so for each cell:
 \lstinputlisting[style=output,breaklines=true]{results/tutorial/changed.txt}
@@ -254,8 +256,8 @@ sometimes computes a cell that did not need it.
 It has blind spots, which a user should know:
 it does not see a changed \emph{data file}, a new version of an \emph{installed package}, a module loaded with
 \code{importlib}, a program that the function starts, or an environment variable that it reads. In the sweep's own file, it
-misses a setting that is \emph{changed in place}, such as \code{CONFIG["lr"] = 0.1}, and in a notebook it misses a new value of any
-variable. After such a change, sweep
+sees an edit where a setting is defined, but not in a \emph{later line that changes it}, such as \code{CONFIG["lr"] = 0.1}. In a notebook it
+misses a new value of any variable. After such a change, sweep
 in a new folder, or make the data's version a parameter.
 
 A cell that fails with an error does not stop the others. When they are done, \code{run}
@@ -268,7 +270,7 @@ folder, or else the newest \code{.ckpt} file there, if the grid, the settings an
 \subsection{Reading and comparing the results}
 \label{sec:compare}
 
-The results can be loaded in another program, which does not need the code that made them:
+The results can be loaded in another program with \code{mushin.collect}, without the code that made them:
 
 \noindent\begin{minipage}{\linewidth}
 \lstinputlisting{tutorial/analyze.py}
@@ -278,7 +280,9 @@ The results can be loaded in another program, which does not need the code that 
 \noindent The second compares the methods at 400 training images:
 \lstinputlisting[style=output]{results/tutorial/compare.txt}
 
-The dimensions must be called \code{method} and \code{seed}. Each row is a pair of methods. \code{mean\_diff} is the first method's score minus the second's,
+Each metric must have exactly two dimensions, called \code{method} and \code{seed}, so one picks a value of the others first, as here.
+A method is picked with \code{ds.sel(\{"method": "svm"\})}. The shorter \code{ds.sel(method="svm")} returns all of them without an error, because
+\code{method} is also an option of \code{xarray}'s \code{sel}. In the table each row is a pair of methods. \code{mean\_diff} is the first method's score minus the second's,
 matched seed by seed, and \code{effect\_size} is, for a paired test, that mean divided by the standard deviation of
 the differences. The support vector machine is ahead of both others, and the random forest and
 logistic regression cannot be told apart. Behind the table are a few decisions:
@@ -301,9 +305,9 @@ Here every seed draws a new split of the same
 signed-rank test find differences that are not there more often than their level promises
 \citep{dietterich1998approximate, bouckaert2004estimating}.
 
-Three functions answer common questions without loading the dataset first. \code{mushin.show(folder)}
+For common questions one need not load the dataset. \code{mushin.show(folder)}
 lists the cells and their state, during a sweep or after it. \code{mushin.best(folder, "accuracy")} finds the
-cell with the highest accuracy (\code{mode="min"} for an error). \code{mushin.diff} compares two sweeps.
+cell with the highest accuracy (\code{mode="min"} for an error), or with \code{over="seed"} the highest mean over the seeds. \code{mushin.diff} compares two sweeps.
 
 \subsection{Running in parallel and on a cluster}
 \label{sec:cluster}
@@ -513,7 +517,7 @@ found an intact finished cell \CrashKept{} times and computed \CrashRerun{} of t
 result with a sweep of the changed project from scratch. Of \EditKinds{} kinds of change, \EditStale{} made the old results wrong.
 \mushin{} noticed \EditNoticed{}: an edit to the swept function, to a function that it imports, and to a constant two imports away.
 It missed the other \EditMissed{}, which are blind spots named in
-Section~\ref{sec:resume}: a data file, a module loaded with \code{importlib} and a setting changed in place. It also
+Section~\ref{sec:resume}: a data file, a module loaded with \code{importlib} and a line that changes a setting after its definition. It also
 computed cells that did not need it, after \EditNeedless{} changes: a comment inside the swept function, an edit to a function that is
 never called, and a new entry in a table that the function reads.
 

@@ -14,14 +14,14 @@
   }
  },
  "held": [
-  "dry_run=True prints the grid and runs nothing",
+  "dry_run=True prints the grid, returns it as a dict and runs nothing",
   "without resume=True every cell is computed again",
   "new values are computed alone, in any order and along any axis",
   "comments, docstrings and formatting of an imported file do not count",
   "any other edit of an imported file counts, even to a function never called",
   "an edit to a helper in the function's own file counts, and undoing it counts again",
   "a changed setting counts",
-  "a data file, a module loaded by a computed name, an environment variable, a program that is started and a setting changed in place are not seen",
+  "a data file, a module loaded by a computed name, an environment variable, a program that is started and a line that changes a setting are not seen, an edit where it is defined is",
   "in a notebook the values of variables are not seen, and a function's code is",
   "a new version of an installed package is not seen",
   "after a failed cell the others finish, run raises, and the next run computes what is missing",
@@ -30,8 +30,8 @@
   "a cell runs in a numbered folder of its own, original_cwd is where the program was started, and best can look for the lowest",
   "a cell's record says whether files were not committed and lists seven packages, or all of them once per sweep",
   "mushin_resume.last_ckpt is the cell's last.ckpt or else its newest .ckpt file, unless the grid, its settings or its code changed",
-  "show, best, diff and collect read a folder without the code that made it, arrays too",
-  "compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, and refuses failed cells",
+  "show, best (over seeds too), diff and collect read a folder without the code that made it, arrays too",
+  "compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, refuses failed cells and a third dimension, and ds.sel(method=...) picks no method",
   "a second run in the same folder stops at once with an error",
   "a run refuses to start while a SLURM job of an earlier one may still run"
  ]
