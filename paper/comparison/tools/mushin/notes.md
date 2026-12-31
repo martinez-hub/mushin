@@ -7,8 +7,8 @@ computed again.
 ## Probes
 
 - **fresh**: 12 cells, right dataset. Each cell's record holds the git commit, a flag for files
-  that are not committed, and the versions of seven packages. scikit-learn is not one of
-  them: it takes `capture_env=True`, which the study does not need.
+  that are not committed, and the versions of a few packages. scikit-learn is not one of
+  them: that takes `capture_env=True`, which the study does not need.
 - **again**, **killed**, **extended**: no finished cell runs again. A cell is found by its
   parameters, wherever it stands in the grid.
 - **failing**: the other 11 finish, then `run` raises and the script exits 1. With

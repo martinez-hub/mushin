@@ -1,11 +1,13 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
 """Kill a sweep up to four times at random moments, damaging its files in
-between, and resume it until it completes. Then check two things:
+between, and resume it until it completes. Then check three things:
 
 - the dataset's values, dimensions and coordinates equal, to the bit, those of
   the same sweep run undisturbed;
-- no cell that had a valid completed record at a kill ran again.
+- no cell that had a valid completed record at a kill ran again;
+- every cell whose files were damaged did, or how many did not. The first check
+  cannot see those: the function never changes, so an old result is right.
 
 The driver is killed with SIGKILL, its worker processes with it, as a lost node
 or an out-of-memory kill would. The moment is drawn over what is left of the
@@ -145,7 +147,8 @@ def undisturbed(launcher: str) -> dict:
 
 def trial(seed: int, launcher: str, damaging: bool, reference: dict) -> dict:
     rng = random.Random(f"{seed} {launcher} {damaging}")
-    kills = damaged = kept = rerun = interrupted = 0
+    kills = damaged = kept = rerun = interrupted = reused = 0
+    owed = set()  # damaged cells that have not run since
     done_at_kill = []
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -159,6 +162,8 @@ def trial(seed: int, launcher: str, damaging: bool, reference: dict) -> dict:
                 if damaging and kills:
                     hit = damage(safe, rng)
                     damaged += len(hit)
+                    reused += len(hit & owed)  # completed again, and never ran
+                    owed |= hit
                     safe = {c: d for c, d in safe.items() if c not in hit}
             driver = launch(script, sweep, launcher, env)
             killed = False
@@ -173,6 +178,7 @@ def trial(seed: int, launcher: str, damaging: bool, reference: dict) -> dict:
                     killed = True
             out, _ = driver.communicate()
             again = set(starts(log)[before:])
+            owed -= again
             kept += len(safe)
             rerun += len(again & set(safe))
             if killed:
@@ -188,6 +194,7 @@ def trial(seed: int, launcher: str, damaging: bool, reference: dict) -> dict:
                 "kills": kills,
                 "completed_at_each_kill": done_at_kill,
                 "damaged_cells": damaged,
+                "damaged_cells_reused": reused + len(owed),
                 "exit": driver.returncode,
                 "equal": result(out) == reference,
                 "interrupted_cells": interrupted,
@@ -227,6 +234,7 @@ def main() -> None:
                 f"trials {len(arm)} kills {sum(r['kills'] for r in arm)}",
                 f"interrupted {sum(r['interrupted_cells'] for r in arm)}",
                 f"damaged {sum(r['damaged_cells'] for r in arm)}",
+                f"of them reused {sum(r['damaged_cells_reused'] for r in arm)}",
                 f"equal {sum(r['equal'] for r in arm)}",
                 f"kept {sum(r['completed_records_kept'] for r in arm)}",
                 f"rerun {sum(r['completed_cells_rerun'] for r in arm)}",

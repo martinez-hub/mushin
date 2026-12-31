@@ -1,6 +1,6 @@
 # Copyright 2023, MASSACHUSETTS INSTITUTE OF TECHNOLOGY
 # SPDX-License-Identifier: MIT
-"""Check what Section 3 of the report says of `mushin` beyond what session.py
+"""Check what Sections 3 and 4 of the report say of `mushin` beyond what session.py
 runs: each function below is one claim, its docstring, and fails if it is false.
 
     python claims.py            # about a minute; needs a SLURM, as session.py
@@ -18,6 +18,7 @@ import tempfile
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -446,16 +447,12 @@ def compare(p):
     assert code == 0, out + err
 
 
-def one_run(p):
-    """a second run in the same folder stops at once with an error"""
-    p.edit(
-        "study.py",
-        '    if x == 2 and "FAIL"',
-        '    if "SLEEP" in os.environ: __import__("time").sleep(60)\n    if x == 2 and "FAIL"',
-    )
+@contextmanager
+def under_way(p, *args):
+    """A run of the study that is computing a cell, killed at the end."""
     env = {**os.environ, "CELLS": str(p.dir / "first"), "SLEEP": "1"}
     first = subprocess.Popen(
-        [sys.executable, "study.py"],
+        [sys.executable, "study.py", *args],
         cwd=p.dir,
         env=env,
         stdout=subprocess.DEVNULL,
@@ -466,11 +463,55 @@ def one_run(p):
         while not (p.dir / "first").exists():
             assert first.poll() is None
             time.sleep(0.05)
-        code, _, err, count = p.python("study.py")
-        assert (code, count) == (1, 0), err
+        yield
     finally:
         os.killpg(first.pid, signal.SIGKILL)
         first.wait()
+
+
+SLEEPS = (
+    "study.py",
+    '    if x == 2 and "FAIL"',
+    '    if "SLEEP" in os.environ: __import__("time").sleep(60)\n    if x == 2 and "FAIL"',
+)
+
+
+def one_run(p):
+    """a second run in the same folder stops at once with an error"""
+    p.edit(*SLEEPS)
+    with under_way(p):
+        code, _, err, count = p.python("study.py")
+        assert (code, count) == (1, 0), err
+
+
+def record_lost(p):
+    """a cell that lost its record runs again, but not (the gap) if a killed resume had copied it and the copy lost its record too"""
+
+    def lose():
+        """Delete each record of the cell x=2, seed=0, and say how many."""
+        files = [
+            file
+            for file in (p.dir / "out").rglob("mushin_cell_status.json")
+            if json.loads(file.read_text())["combo"] == {"x": 2, "seed": 0}
+        ]
+        for file in files:
+            file.unlink()
+        return len(files)
+
+    p.edit(*SLEEPS)
+    assert p.cells() == 6
+    assert lose() == 1
+    assert p.cells() == 1
+    with under_way(p, "dict(x=mushin.multirun([1, 2, 3]))"):
+        pass
+    assert lose() == 2
+    p.edit("helper.py", "return 2 * x", "return 3 * x")
+    code, _, err, count = p.python("study.py")
+    assert (code, count) == (0, 5), err
+    assert "'seed=0,x=2' has a result recorded before mushin" in err, err
+    show = "import mushin; print(mushin.collect('out').score.values.tolist())"
+    _, out, err, _ = p.python("-c", show)
+    assert out.splitlines()[-1] == "[[3.0, 4.0, 5.0], [4.0, 7.0, 8.0]]", out + err
 
 
 def collect_first(p):
@@ -499,11 +540,7 @@ def collect_first(p):
 
 def job_left(p):
     """a run refuses to start while a SLURM job of an earlier one may still run"""
-    p.edit(
-        "study.py",
-        '    if x == 2 and "FAIL"',
-        '    if "SLEEP" in os.environ: __import__("time").sleep(60)\n    if x == 2 and "FAIL"',
-    )
+    p.edit(*SLEEPS)
     slurm = "launcher='submitit_slurm', launcher_config=mushin.slurm(cpus=1, mem_gb=1, timeout_min=5, cells_per_job=6), wait=False"
     code, _, err, _ = p.python("study.py", f"dict({slurm})", SLEEP="1")
     assert code == 0, err
@@ -523,6 +560,7 @@ CLAIMS = [
     *(settings, blind_spots, notebook, installed_package, failure, failure_nan),
     *(corrected, own_folder, records, checkpoint, readers, compare, one_run, job_left),
     collect_first,
+    record_lost,
 ]
 
 

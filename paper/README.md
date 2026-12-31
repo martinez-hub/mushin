@@ -17,12 +17,13 @@ the text that rests on them no longer holds.
 
 ## Measure again
 
-In a fresh environment, with the release the report is about:
+In a fresh environment, with the release the report is about. Name Hydra's
+version: the requirement of `hydra-joblib-launcher` lets pip take a pre-release.
 
 ```bash
 python -m venv /tmp/paper && . /tmp/paper/bin/activate
-pip install "mushin-py[eval,slurm]==0.23.2" scikit-learn hydra-joblib-launcher psutil ipython \
-    pipefunc==0.94.0 "xyzpy==1.3.5" h5netcdf
+pip install "mushin-py[eval,slurm]==0.23.2" hydra-core==1.3.8 omegaconf==2.3.1 \
+    hydra-joblib-launcher scikit-learn psutil ipython pipefunc==0.94.0 "xyzpy[plotting]==1.3.5" h5netcdf
 
 cd paper/experiments
 python overhead.py               # 16 min; run it alone on an idle machine
@@ -30,7 +31,7 @@ python crash.py                  # 25 min on 4 cores
 python edits.py                  # 1 min
 python ../tutorial/session.py    # 4 min; needs a SLURM, see its docstring
 python ../tutorial/claims.py     # 1 min; needs a SLURM too
-../comparison/run_all.sh         # 40 min; makes an environment for each tool
+../comparison/run_all.sh         # 45 min; needs uv; makes an environment for each tool
 
 python report.py
 ```

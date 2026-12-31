@@ -165,21 +165,30 @@ def discussed(tools: list[dict]) -> dict[str, str]:
         if tool["id"] in reusing and tool["probes"][edit]["dataset is the old one"]
     }
     said = {
-        "a labeled dataset, nothing by hand": (
-            {t["id"] for t in tools if not t["declared"]["by_hand"]},
-            {"mushin", "pipefunc", "xyzpy"},
+        "a labeled dataset, finished cells skipped, going on after a failure": (
+            reusing & those("failures", r"\yes{}") & those("dataset", r"\yes{}"),
+            {"mushin", "pipefunc", "xyzpy", "xsweep"},
+        ),
+        "a store for each seed in xsweep": (
+            {
+                part
+                for tool in tools
+                if tool["id"] == "xsweep"
+                for part in tool["declared"]["by_hand"]
+            },
+            {"new cells"},
         ),
         "both edits, not told where to look": (
             those("edits", r"\yes{}", r"\yes{}$^{\dagger}$"),
-            {"mushin", "mandala", "checkpointer"},
+            {"mushin", "mandala", "checkpointer", "krum"},
         ),
         "both edits, the file listed": (
             those("edits", "listed"),
             {"snakemake", "dvc", "redun"},
         ),
         "old results, a choice": (
-            stale & {"experimaestro", "machinable", "exca"},
-            {"experimaestro", "machinable", "exca"},
+            stale & {"experimaestro", "machinable", "exca", "xsweep"},
+            {"experimaestro", "machinable", "exca", "xsweep"},
         ),
         "old results, though the script exited with 0": (
             {
@@ -196,7 +205,7 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             stale,
             {
                 *("exca", "experimaestro", "machinable", "joblib", "pipefunc"),
-                *("benchopt", "xyzpy", "signac", "ray_tune"),
+                *("benchopt", "xyzpy", "signac", "ray_tune", "xsweep"),
             },
         ),
         "plain Python": (
@@ -223,9 +232,16 @@ def discussed(tools: list[dict]) -> dict[str, str]:
             those("edits", "function"),
             {"joblib", "pipefunc"},
         ),
-        "commits": ({"mushin"} & those("commit", r"\yes{}"), {"mushin"}),
+        "Krum stops at a failure and has no dataset": (
+            {"krum"} & those("failures", r"\no{}") & those("dataset", r"\byhand{}"),
+            {"krum"},
+        ),
+        "commits": (
+            {"mushin", "krum"} & those("commit", r"\yes{}"),
+            {"mushin", "krum"},
+        ),
         "no commits": (
-            {"joblib", "pipefunc", "xyzpy"} & those("commit", r"\yes{}"),
+            {"joblib", "pipefunc", "xyzpy", "xsweep"} & those("commit", r"\yes{}"),
             set(),
         ),
     }
@@ -325,6 +341,13 @@ def macros() -> dict[str, str]:
     out["CrashTrials"] = str(len(trials))
     out["CrashKills"] = count(sum(t["kills"] for t in trials))
     out["CrashDamaged"] = count(sum(t["damaged_cells"] for t in trials))
+    out["CrashReused"] = count(sum(t["damaged_cells_reused"] for t in trials))
+    # Counted another way: each start is a cell's first, or one that was cut short,
+    # or one of a damaged cell.
+    for t in trials:
+        ran_again = t["starts"] - crash["cells"] - t["interrupted_cells"]
+        if t["damaged_cells"] - ran_again != t["damaged_cells_reused"]:
+            sys.exit(f"the starts of crash trial {t['seed']} do not add up: {t}")
     # The text says "every sweep" and "none of them": no number would show a miss.
     different = [t for t in trials if not t["equal"]]
     if different:
