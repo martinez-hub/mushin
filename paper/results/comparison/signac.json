@@ -1,0 +1,60 @@
+{
+ "name": "signac + signac-flow",
+ "versions": {
+  "python": "3.13.18",
+  "signac": "2.4.2",
+  "signac-flow": "0.29.1",
+  "pandas": "3.1.2",
+  "xarray": "2026.12.0",
+  "scikit-learn": "1.10.0"
+ },
+ "lines": {
+  "sweep.py": 19
+ },
+ "probes": {
+  "fresh": {
+   "exited 0": true,
+   "cells computed": 12,
+   "dataset right": true,
+   "recorded": {
+    "git commit": null,
+    "scikit-learn version": null
+   }
+  },
+  "again": {
+   "exited 0": true,
+   "cells computed": 0,
+   "dataset right": true
+  },
+  "killed": {
+   "exited 0": true,
+   "cells finished before the kill": 5,
+   "finished cells computed again": 0,
+   "dataset right": true
+  },
+  "failing": {
+   "exited 0 with a failed cell": false,
+   "other cells that finished": 5,
+   "cells computed by the next run": 7,
+   "dataset right after it": true
+  },
+  "extended": {
+   "exited 0": true,
+   "new cells computed": 4,
+   "old cells computed again": 0,
+   "dataset right": true
+  },
+  "edited": {
+   "exited 0": true,
+   "cells whose score changed": 12,
+   "cells computed": 0,
+   "dataset right": false,
+   "dataset is the old one": true
+  },
+  "parallel": {
+   "exited 0": true,
+   "cells at one time": 2,
+   "dataset right": true
+  }
+ }
+}

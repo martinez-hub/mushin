@@ -1,0 +1,34 @@
+{
+ "environment": {
+  "python": "3.13.18",
+  "system": "Linux",
+  "machine": "x86_64",
+  "cpus": 4,
+  "packages": {
+   "mushin-py": "0.23.2",
+   "hydra-core": "1.3.8",
+   "numpy": "2.6.0",
+   "scipy": "1.18.1",
+   "xarray": "2026.12.0",
+   "scikit-learn": "1.10.0"
+  }
+ },
+ "held": [
+  "dry_run=True prints the grid and runs nothing",
+  "without resume=True every cell is computed again",
+  "new values are computed alone, in any order and along any axis",
+  "comments, docstrings and formatting of an imported file do not count",
+  "any other edit of an imported file counts, even to a function never called",
+  "an edit to a helper in the function's own file counts",
+  "a changed setting counts",
+  "a data file, a module loaded by a computed name and an environment variable are not seen",
+  "a new version of an installed package is not seen",
+  "after a failed cell the others finish, run raises, and the next run computes what is missing",
+  "on_error=\"nan\" returns the dataset with NaN in the failed cells",
+  "mushin_resume.last_ckpt is the cell's newest .ckpt file, unless its settings or code changed",
+  "show, best, diff and collect read a folder without the code that made it, arrays too",
+  "compare_methods warns below 6, 7 and 8 seeds for 2, 3 and 4 methods, and refuses failed cells",
+  "a second run in the same folder stops at once with an error",
+  "a run refuses to start while a SLURM job of an earlier one may still run"
+ ]
+}

@@ -79,7 +79,9 @@ def behavior(tool: dict) -> dict[str, str]:
         if "reuse" in by_hand and not noticed
         else mark(noticed, "edits"),
         "dataset": mark(True, "dataset"),
-        "commit": mark(tool["declared"]["records_commit"], "commit"),
+        "commit": "option"
+        if tool["declared"]["records_commit"] == "option"
+        else mark(tool["declared"]["records_commit"], "commit"),
         "slurm": {"yes": r"\yes{}", "plugin": "plugin", "no": r"\no{}"}[
             tool["declared"]["slurm"]
         ],
@@ -145,7 +147,10 @@ def macros() -> dict[str, str]:
     out["CrashTrials"] = str(len(trials))
     out["CrashKills"] = count(sum(t["kills"] for t in trials))
     out["CrashDamaged"] = count(sum(t["damaged_cells"] for t in trials))
-    out["CrashEqual"] = str(sum(t["equal"] for t in trials))
+    # The text says "every sweep" and "none of them": no number would show a miss.
+    different = [t for t in trials if not t["equal"]]
+    if different:
+        sys.exit(f"{len(different)} sweeps ended with another dataset")
     out["CrashKept"] = count(sum(t["completed_records_kept"] for t in trials))
     rerun = sum(t["completed_cells_rerun"] for t in trials)
     out["CrashRerun"] = count(rerun) if rerun else "none"

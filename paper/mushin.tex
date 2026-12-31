@@ -443,13 +443,13 @@ Tool & Lines & finished & after a & edited & dataset & Git & to SLURM \\
 \end{tabular}
 \caption{The same study in each tool. \emph{Lines}: what we wrote, without blank lines, comments and the
 experiment itself. \yes{}: the tool does it; \byhand{}: we wrote it; \no{}: it does not happen; \notasked{}: the tool
-keeps no results to reuse, so an edit cannot make them stale, though what we wrote by hand did not notice it either. All
-columns but the last are what we saw in the tests; the last is from each tool's documentation (\code{plugin}: through an
-extension).}
+itself reuses no results, so none can be out of date; the skipping we wrote by hand does not look at the code. All
+columns but the last are what we saw in the tests; the last is from each tool's documentation. \emph{Plugin}: through an extension. \emph{Option}: only if
+turned on, which we did not do.}
 \label{tab:comparison}
 \end{table}
 
-\ComparisonDiscussion
+[Discussion to come.]
 
 \section{What it costs, and whether it recovers}
 \label{sec:evaluation}
@@ -469,8 +469,7 @@ such a grid belongs in a vectorized computation, inside one cell.
 \paragraph{Recovery.} We ran \CrashTrials{} sweeps of \CrashCells{} cells and killed each, with its worker processes, up to four times
 at a random moment with \code{SIGKILL}, \CrashKills{} kills in all, then let it finish. Half ran
 serially and half on two worker processes. In half of each we also truncated or deleted
-files of finished cells after every kill, \CrashDamaged{} times in all. All
-\CrashEqual{} of the \CrashTrials{} sweeps ended with exactly the dataset of an undisturbed run. Over all restarts, \mushin{}
+files of finished cells after every kill, \CrashDamaged{} times in all. Every sweep ended with exactly the dataset of an undisturbed run. Over all restarts, \mushin{}
 found an intact finished cell \CrashKept{} times and computed \CrashRerun{} of them again.
 
 \paragraph{Edits.} We ran a small sweep, made one change to its project, ran it again, and compared the
